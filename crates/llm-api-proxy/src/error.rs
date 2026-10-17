@@ -85,6 +85,27 @@ pub enum Error {
         /// not include the header. Used by the retry loop to honor capacity
         /// throttles without surfacing the failure to the agent.
         retry_after: Option<std::time::Duration>,
+        /// The response headers (lowercase names), from which the automated
+        /// credential switcher reads rate/usage-limit reset timestamps
+        /// (`RAR5`). Empty for errors that never reached a provider.
+        headers: std::collections::HashMap<String, String>,
+    },
+
+    /// The automated credential switcher parked the session `Dormant` until
+    /// its account's rate/usage limit resets (`RAR5`): the agent's request is
+    /// answered with a 429 carrying `Retry-After`, and the daemon resumes the
+    /// session on the same account at `reset_at_ms`.
+    #[error(
+        "Session parked: {provider} account {account} is rate limited until {reset_at_ms} \
+         (Unix ms); the session resumes on the same account then"
+    )]
+    SessionParked {
+        provider: String,
+        account: String,
+        reset_at_ms: u64,
+        wait: std::time::Duration,
+        status: u16,
+        message: String,
     },
 
     #[error("Timeout error: {message}")]

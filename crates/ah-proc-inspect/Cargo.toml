@@ -16,6 +16,9 @@ default = []
 mock = []
 # Enable Linux-specific process inspection via procfs
 linux = []
+# macOS process inspection via libproc. Like `linux`, a marker: the module is
+# compiled on its target OS regardless.
+macos = []
 
 [dependencies]
 serde = { workspace = true }
@@ -25,4 +28,7 @@ thiserror = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }

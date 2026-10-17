@@ -45,8 +45,8 @@
 //!
 //! This module provides the cross-platform core. Platform-specific implementations:
 //! - **Linux**: Uses `/proc/[pid]/fd` and `/proc/net/*` (M18)
-//! - **macOS**: Uses `lsof` or `libproc` APIs (M19)
-//! - **Windows**: Uses Windows Socket API (M20)
+//! - **macOS**: Uses `libproc` (`proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`) (M20)
+//! - **Windows**: Uses Windows TCP tables (M19)
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
@@ -62,6 +62,8 @@ mod types;
 // Platform-specific implementations
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 // Re-export all public types
 pub use classify::{ClassificationHelpers, TcpStateClassification};
@@ -74,6 +76,8 @@ pub use types::{AddressFamily, Protocol, TcpState};
 // Platform-specific re-exports
 #[cfg(target_os = "linux")]
 pub use linux::LinuxNetworkClassifier;
+#[cfg(target_os = "macos")]
+pub use macos::MacosNetworkClassifier;
 
 #[cfg(test)]
 mod tests;

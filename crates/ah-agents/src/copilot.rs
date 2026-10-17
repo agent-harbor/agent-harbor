@@ -835,6 +835,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 
@@ -1708,6 +1709,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1832,6 +1834,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1885,6 +1888,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let result = agent.prepare_launch(config).await;

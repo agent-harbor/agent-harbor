@@ -940,3 +940,207 @@ async fn test_monitor_finds_the_database_without_the_session_environment() {
     let bound_events = events(&output.stdout, &mut fixture.log);
     assert_eq!(bound_events.len(), 1, "{bound_events:?}");
 }
+
+/// Agent notification channel M9: a monitor streaming the session it runs
+/// inside (its `AH_SESSION_ID` names the session it reads) records its
+/// presence while it streams and withdraws it when the session ends; a
+/// supervisor's monitor following a session it launched (`AH_SESSION_ID`
+/// names the supervisor) records nothing — so watching a child never stops
+/// the child's own proxy from bootstrapping the child's monitor.
+#[tokio::test]
+async fn test_only_a_sessions_own_monitor_records_its_presence() {
+    use ah_notification_routing::MonitorPresence;
+    use std::io::BufRead as _;
+    let mut fixture = MonitorFixture::new("own-monitor-presence").await;
+    fixture.record_session(ORG_A, "ses_own", "running").await;
+    fixture.record_session(ORG_A, "ses_child", "running").await;
+    let presence = MonitorPresence::new(fixture.store.pool().clone());
+    let attached = |session: &'static str| {
+        let presence = presence.clone();
+        async move {
+            presence
+                .attached(ORG_A, session, chrono::Utc::now())
+                .await
+                .expect("read presence")
+        }
+    };
+
+    let spawn = |fixture: &MonitorFixture, enclosing: &str, target: &str| {
+        let mut command = fixture.command(ORG_A);
+        command
+            .env("AH_SESSION_ID", enclosing)
+            .args(["agent", "monitor", "--session", target])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command.spawn().expect("spawn ah agent monitor")
+    };
+    let mut own = spawn(&fixture, "ses_own", "ses_own");
+    let mut supervisor = spawn(&fixture, "ses_parent", "ses_child");
+
+    let started = Instant::now();
+    let mut own_attached = false;
+    while started.elapsed() < PROCESS_DEADLINE {
+        if attached("ses_own").await {
+            own_attached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    fixture.log.record(format!("own monitor attached: {own_attached}"));
+    assert!(
+        own_attached,
+        "the session's own monitor records its presence"
+    );
+
+    // The supervisor's monitor is demonstrably streaming — it delivers the
+    // child's event — and still records nothing for the child.
+    fixture.append(ORG_A, "ses_child", "child event").await;
+    let stdout = supervisor.stdout.take().expect("supervisor stdout");
+    let line = std::io::BufReader::new(stdout)
+        .lines()
+        .next()
+        .expect("a line")
+        .expect("read the supervisor's stdout");
+    fixture.log.record(format!("supervisor line: {line}"));
+    assert!(line.contains("child event"), "{line}");
+    assert!(
+        !attached("ses_child").await,
+        "a supervisor watching a session it launched is not that session's monitor"
+    );
+
+    fixture.set_status(ORG_A, "ses_own", "completed").await;
+    fixture.set_status(ORG_A, "ses_child", "completed").await;
+    for child in [&mut own, &mut supervisor] {
+        assert!(
+            wait_for(PROCESS_DEADLINE, || child
+                .try_wait()
+                .ok()
+                .flatten()
+                .is_some()),
+            "the monitor exits when its session ends"
+        );
+    }
+    assert!(
+        !attached("ses_own").await,
+        "an exited monitor withdraws its presence"
+    );
+}
+
+/// Agent Notification Channel M5: the session's own `ah agent monitor` and the
+/// Active Proxy note deliver into the same agent and never hand it one event
+/// twice. The note delivers what was queued before any monitor; the real
+/// monitor, started without `--since`, begins after those events; while it is
+/// attached the note claims nothing; and once it has exited, the note skips
+/// what the monitor wrote out and delivers only what came after.
+///
+/// Fails if the monitor replays the note's events from the start of the queue,
+/// if the note claims while the monitor is attached, or if the note redelivers
+/// what the monitor wrote out after the monitor withdraws.
+#[tokio::test]
+async fn test_the_own_monitor_and_the_proxy_note_never_deliver_one_event_twice() {
+    use ah_domain_types::proxy_note::ProxyNoteSpec;
+    use llm_api_proxy::notification_injection::{NoteInjector, NoteWire, note_complete_body};
+    use std::io::BufRead as _;
+    use std::sync::Arc;
+
+    let mut fixture = MonitorFixture::new("monitor-and-note-no-duplicate").await;
+    fixture.record_session(ORG_A, "ses_own", "running").await;
+    let injector = Arc::new(
+        NoteInjector::new(ProxyNoteSpec {
+            agent: "claude_code".into(),
+            agent_version: None,
+            session_id: "ses_own".into(),
+            org_id: ORG_A.into(),
+            database: fixture.database.clone(),
+            ledger: Some(fixture.directory.path().join("synthesized-turns.jsonl")),
+            endpoint: None,
+        })
+        .expect("injector"),
+    );
+    let body = serde_json::json!({
+        "id": "msg_provider", "type": "message", "role": "assistant", "model": "m",
+        "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+        "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string();
+    let note_ids = |injector: Arc<NoteInjector>| {
+        let body = body.clone();
+        async move {
+            let noted = note_complete_body(
+                injector,
+                NoteWire::AnthropicMessages,
+                false,
+                body.as_bytes(),
+            )
+            .await?;
+            let message: serde_json::Value = serde_json::from_slice(&noted).ok()?;
+            let note = message["content"][1]["text"].as_str()?.to_string();
+            Some(
+                note.lines()
+                    .filter_map(|line| line.strip_prefix("[event "))
+                    .filter_map(|rest| rest.split(']').next()?.parse::<u64>().ok())
+                    .collect::<Vec<_>>(),
+            )
+        }
+    };
+
+    let first = fixture.append(ORG_A, "ses_own", "one").await;
+    let second = fixture.append(ORG_A, "ses_own", "two").await;
+    assert_eq!(note_ids(injector.clone()).await, Some(vec![first, second]));
+
+    let mut command = fixture.command(ORG_A);
+    command
+        .env("AH_SESSION_ID", "ses_own")
+        .args(["agent", "monitor", "--session", "ses_own"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut monitor = command.spawn().expect("spawn ah agent monitor");
+    let presence = ah_notification_routing::MonitorPresence::new(fixture.store.pool().clone());
+    let started = Instant::now();
+    while !presence.attached(ORG_A, "ses_own", chrono::Utc::now()).await.unwrap_or(false) {
+        assert!(
+            started.elapsed() < PROCESS_DEADLINE,
+            "the session's own monitor attaches"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut lines = std::io::BufReader::new(monitor.stdout.take().expect("stdout")).lines();
+    let event_id = |line: String| -> u64 {
+        serde_json::from_str::<serde_json::Value>(&line).expect("one JSON event per line")["id"]
+            .as_u64()
+            .expect("an id")
+    };
+
+    let third = fixture.append(ORG_A, "ses_own", "three").await;
+    let line = lines.next().expect("a line").expect("read the monitor");
+    fixture.log.record(format!("monitor line: {line}"));
+    assert_eq!(
+        event_id(line),
+        third,
+        "the monitor starts after the events the note already delivered"
+    );
+    assert_eq!(
+        note_ids(injector.clone()).await,
+        None,
+        "while the monitor is attached the note claims nothing"
+    );
+    let fourth = fixture.append(ORG_A, "ses_own", "four").await;
+    let line = lines.next().expect("a line").expect("read the monitor");
+    assert_eq!(event_id(line), fourth);
+
+    fixture.set_status(ORG_A, "ses_own", "completed").await;
+    assert!(
+        wait_for(PROCESS_DEADLINE, || monitor
+            .try_wait()
+            .ok()
+            .flatten()
+            .is_some()),
+        "the monitor exits when its session ends"
+    );
+    let fifth = fixture.append(ORG_A, "ses_own", "five").await;
+    assert_eq!(
+        note_ids(injector).await,
+        Some(vec![fifth]),
+        "after the monitor withdrew, the note skips what it wrote out"
+    );
+}

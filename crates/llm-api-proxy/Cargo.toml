@@ -27,6 +27,13 @@ ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 # EP14: the shared usage normaliser, cache directives and prefix fingerprints.
 ah-llm-cost = { workspace = true }
+# M9 (Agent Notification Channel): the default tenant the first-response
+# monitor bootstrap reads monitor presence under, as `ah agent monitor` does.
+ah-local-db = { workspace = true }
+# M9: whether a session's own `ah agent monitor` is already attached
+# (`MonitorPresence`). Already in this crate's dependency closure through
+# ah-credentials -> ah-authenticator, so this adds no build.
+ah-notification-routing = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
@@ -96,24 +103,47 @@ tokio = { version = "1.0", features = ["full"] }
 tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+# Remote proxy: the [credentials] table of an Agent Harbor configuration file
+# (`serve-remote --credentials-config`, src/remote/injection.rs).
+toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
 
 # Logging and tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-uuid = { version = "1.0", features = ["v4", "serde"] }
+# v7: remote-proxy capture session ids (time-ordered, src/remote/capture.rs).
+uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
+# Remote proxy CA inspection: read back the name-constraints extension, validity
+# and basicConstraints of a CA certificate (src/remote/ca.rs). Same version rcgen
+# uses for its own x509-parser feature.
+x509-parser = "0.16"
 
 [dev-dependencies]
+# M9: the monitor-bootstrap tests resolve the bootstrap from the real agent
+# capability record, so a version outside its verified range is proven to
+# skip end to end. ah-agents depends on this crate only as a dev-dependency,
+# so its normal build carries no second copy of llm-api-proxy.
+ah-agents = { workspace = true }
 base64 = "0.22"
 # TPWI M20: a missing multi-UID user namespace is a recorded SKIP, not a silent
 # pass — it has to show up in the skip report rather than vanishing.
 ci-skip-tracker = { workspace = true }
 pretty_assertions = "1.4"
+# Agent Notification Channel M5: the response-note boundary property test
+# (`tests/notification_injection_properties.rs`) runs over arbitrary provider
+# responses and arbitrary stream chunk boundaries.
+proptest = "1.6"
 serial_test = "3.5"
+# M5: the note tests seed a real daemon database's session record, as the
+# daemon writes it, before the proxy resolves the session within its
+# organization.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+] }
 tempfile = "3.0"
 tokio-test = "0.4"
-x509-parser = "0.16"
 
 # TPWI M18: the credential isolation profile, so this launcher can REFUSE to serve a
 # third-party grant from a single-uid process tree rather than silently doing it.

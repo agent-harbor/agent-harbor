@@ -85,11 +85,23 @@ impl BrowserEngine {
 /// [`crate::browser_profiles::commands::find_chromium_binary`], but keyed by the
 /// requested name so `--browser brave` doesn't silently pick Chrome.
 fn resolve_browser_name(name: &str) -> Result<PathBuf> {
-    let candidates: &[&str] = match name.to_lowercase().as_str() {
-        "chromium" => &["chromium", "chromium-browser"],
-        "chrome" | "google-chrome" => &["google-chrome", "google-chrome-stable", "chrome"],
-        "brave" | "brave-browser" => &["brave-browser", "brave"],
-        "edge" | "microsoft-edge" => &["microsoft-edge", "microsoft-edge-stable"],
+    let (candidates, macos_apps): (&[&str], &[&str]) = match name.to_lowercase().as_str() {
+        "chromium" => (
+            &["chromium", "chromium-browser"],
+            &["/Applications/Chromium.app/Contents/MacOS/Chromium"],
+        ),
+        "chrome" | "google-chrome" => (
+            &["google-chrome", "google-chrome-stable", "chrome"],
+            &["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"],
+        ),
+        "brave" | "brave-browser" => (
+            &["brave-browser", "brave"],
+            &["/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"],
+        ),
+        "edge" | "microsoft-edge" => (
+            &["microsoft-edge", "microsoft-edge-stable"],
+            &["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"],
+        ),
         other => {
             bail!(
                 "unknown --browser name {other:?}; expected one of \
@@ -104,6 +116,16 @@ fn resolve_browser_name(name: &str) -> Result<PathBuf> {
             return Ok(path);
         }
     }
+
+    #[cfg(target_os = "macos")]
+    for app_path in macos_apps {
+        let path = PathBuf::from(app_path);
+        if path.exists() && is_executable(&path) {
+            return Ok(path);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = macos_apps;
 
     bail!(
         "could not find a {name} executable on PATH (tried {}). \

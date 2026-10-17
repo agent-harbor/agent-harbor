@@ -1,0 +1,937 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `llm-api-proxy serve-remote`: the remote proxy's TLS-first listener, CA
+//! lifecycle, published certificate, device-token authentication and routing
+//! (`specs/Remote-LLM-Proxy.md`; milestone M1 of
+//! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
+//!
+//! Every test runs the real `llm-api-proxy` binary as a separate process on a
+//! `127.0.0.1` port, with its own state directory, and talks to it over real
+//! sockets with real TLS (rustls clients that trust only the proxy's CA).
+//!
+//! # Mocks
+//!
+//! - **Simulated provider.** A loopback HTTPS server (a throwaway CA and a
+//!   `localhost` leaf, as in `tests/raw_tls_mitm.rs`) stands in for the
+//!   provider; the proxy reaches it through `--route
+//!   api.anthropic.com=https://localhost:<port>` and trusts its CA through
+//!   `--upstream-ca-cert`. Justification: external determinism and no metered
+//!   or credentialed calls to a real provider. It counts accepted TCP
+//!   connections, which is how the tests prove that a refused request never
+//!   caused an upstream connection.
+//! - **Decoy listener.** A loopback TCP listener that is *not* in the route
+//!   table stands in for an arbitrary non-provider host. Justification:
+//!   blast-radius containment; it counts accepted connections so a refused
+//!   `CONNECT` is proven not to have dialed it.
+//!
+//! The device tokens are throwaway test values listed (as SHA-256 digests) in
+//! a static token file; nothing here touches a real credential. Since M2 a
+//! forwarded request must name a capture session, so the requests that reach
+//! the provider open one first; the proxy host's registry is a temporary
+//! `ah-credentials` registry holding fake keys (the injection itself is
+//! verified in `tests/remote_injection.rs`). The fixtures live in
+//! `tests/support/remote_proxy.rs`.
+
+#[path = "support/remote_proxy.rs"]
+mod support;
+
+use llm_api_proxy::mitm::GeneratedCa;
+use llm_api_proxy::remote::ca as remote_ca;
+use support::*;
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn serve_remote_generates_ca_once_with_0600_key_and_never_serves_key() {
+    let mut log = TestLog::new("serve_remote_generates_ca_once");
+    let work = tempfile::tempdir().expect("tempdir");
+    let setup = ProxySetup::new(work.path()).await;
+    log.check(
+        !setup.state_dir.exists(),
+        "the state directory starts absent",
+    );
+
+    let first = setup.start(&mut log, "first").await;
+    let ca_pem = setup.ca_pem();
+    let key_pem = setup.key_pem();
+    let ca_json = std::fs::read_to_string(setup.state_dir.join("ca.json")).expect("ca.json");
+
+    // Vacuity guard: the key exists and is the certificate's key.
+    let key = rcgen::KeyPair::from_pem(&key_pem).expect("ca-key.pem parses as a private key");
+    log.check(
+        key.public_key_der() == spki_of_cert(&ca_pem),
+        "ca-key.pem is the private key of ca.pem",
+    );
+    #[cfg(unix)]
+    {
+        log.check(
+            mode_of(&setup.state_dir.join("ca-key.pem")) == 0o600,
+            "ca-key.pem is 0600",
+        );
+        log.check(
+            mode_of(&setup.state_dir.join("ca.pem")) == 0o644,
+            "ca.pem is 0644",
+        );
+    }
+
+    // Collect every response body the listener gives, authenticated or not.
+    let addr = first.addr();
+    let valid = first.session_auth(&ca_pem).await;
+    let mut bodies = Vec::new();
+    let pem_response = fetch(
+        addr,
+        &ca_pem,
+        &get("/.well-known/agent-harbor/proxy-ca.pem", None),
+    )
+    .await;
+    log.check(
+        pem_response.status == 200,
+        "proxy-ca.pem is served without a token",
+    );
+    // Negative control: the scan reads real bodies (the certificate is there).
+    log.check(
+        pem_response.body_text() == ca_pem,
+        "proxy-ca.pem body is exactly ca.pem",
+    );
+    bodies.push(("proxy-ca.pem", pem_response));
+    let json_response = fetch(
+        addr,
+        &ca_pem,
+        &get("/.well-known/agent-harbor/proxy-ca.json", None),
+    )
+    .await;
+    log.check(
+        json_response.status == 200,
+        "proxy-ca.json is served without a token",
+    );
+    bodies.push(("proxy-ca.json", json_response));
+    for (path, auth) in [
+        ("/", None),
+        ("/ca-key.pem", None),
+        ("/.well-known/agent-harbor/ca-key.pem", None),
+        ("/", Some(valid.as_str())),
+        ("/ca-key.pem", Some(valid.as_str())),
+        ("/.well-known/agent-harbor/ca-key.pem", Some(valid.as_str())),
+        (
+            "/.well-known/agent-harbor/proxy-ca-key.pem",
+            Some(valid.as_str()),
+        ),
+        ("/p/state/ca-key.pem", Some(valid.as_str())),
+    ] {
+        let response = fetch(addr, &ca_pem, &get(path, auth)).await;
+        log.line(format!(
+            "GET {path} auth={} -> {}",
+            auth.is_some(),
+            response.status
+        ));
+        log.check(response.status != 200, format!("GET {path} is not served"));
+        bodies.push((path, response));
+    }
+    for (label, response) in &bodies {
+        let text = format!("{}\r\n\r\n{}", response.head, response.body_text());
+        assert_no_key_material(&mut log, label, &text, &key_pem);
+    }
+
+    // Restart: the CA is reused, not regenerated.
+    let first_output = first.output();
+    let first_sha = first.ca_sha256.clone();
+    drop(first);
+    let second = setup.start(&mut log, "second").await;
+    log.check(
+        second.ca_sha256 == first_sha,
+        "the CA fingerprint survives a restart",
+    );
+    log.check(
+        setup.ca_pem() == ca_pem,
+        "ca.pem is unchanged after a restart",
+    );
+    log.check(
+        setup.key_pem() == key_pem,
+        "ca-key.pem is unchanged after a restart",
+    );
+    log.check(
+        std::fs::read_to_string(setup.state_dir.join("ca.json")).expect("ca.json") == ca_json,
+        "ca.json is unchanged after a restart",
+    );
+    let pem_again = fetch(
+        second.addr(),
+        &ca_pem,
+        &get("/.well-known/agent-harbor/proxy-ca.pem", None),
+    )
+    .await;
+    log.check(
+        pem_again.body_text() == ca_pem,
+        "the restarted proxy serves the same CA",
+    );
+
+    // Logs of both runs hold no key material and no device token.
+    let output = format!("{first_output}\n{}", second.output());
+    log.check(
+        output.contains(&first_sha),
+        "the scanned logs are the proxy's real output",
+    );
+    assert_no_key_material(&mut log, "proxy logs", &output, &key_pem);
+    log.check(
+        !output.contains(VALID_TOKEN),
+        "proxy logs hold no device token",
+    );
+}
+
+#[tokio::test]
+async fn serve_remote_ca_json_matches_served_pem() {
+    let mut log = TestLog::new("serve_remote_ca_json_matches_served_pem");
+    let work = tempfile::tempdir().expect("tempdir");
+    let setup = ProxySetup::new(work.path()).await;
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    let pem = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &get("/.well-known/agent-harbor/proxy-ca.pem", None),
+    )
+    .await
+    .body_text();
+    let json_response = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &get("/.well-known/agent-harbor/proxy-ca.json", None),
+    )
+    .await;
+    log.check(
+        json_response
+            .head
+            .to_ascii_lowercase()
+            .contains("content-type: application/json"),
+        "proxy-ca.json is served as JSON",
+    );
+    let json = fetch_json(&json_response);
+    log.line(format!("proxy-ca.json: {json}"));
+
+    let keys: std::collections::BTreeSet<&str> =
+        json.as_object().expect("object").keys().map(String::as_str).collect();
+    log.check(
+        keys == ["name_constraints", "not_after", "rotated_at", "sha256"].into_iter().collect(),
+        "proxy-ca.json has exactly sha256, not_after, name_constraints and rotated_at",
+    );
+
+    let inspected = remote_ca::inspect(&pem).expect("served PEM is one certificate");
+    let sha = json["sha256"].as_str().expect("sha256 string");
+    // Vacuity guards.
+    log.check(
+        sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+        "sha256 is 64 hex characters",
+    );
+    let constraints: remote_ca::NameConstraintSet =
+        serde_json::from_value(json["name_constraints"].clone()).expect("name_constraints");
+    log.check(
+        !constraints.permitted_dns.is_empty(),
+        "name_constraints is non-empty",
+    );
+
+    log.check(
+        sha == inspected.sha256,
+        "sha256 equals the fingerprint of the served DER",
+    );
+    let not_after: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(json["not_after"].clone()).expect("not_after");
+    log.check(
+        not_after == inspected.not_after,
+        "not_after equals the served certificate's",
+    );
+    log.check(
+        Some(&constraints)
+            == inspected.name_constraints.as_ref().map(|extension| &extension.constraints),
+        "name_constraints equal the served certificate's extension",
+    );
+    log.check(
+        proxy.ca_sha256 == sha,
+        "the startup line reports the same fingerprint",
+    );
+
+    // Negative control: an unrelated CA has a different fingerprint.
+    let unrelated: GeneratedCa = remote_ca::generate("unrelated", &[]).expect("unrelated CA");
+    log.check(
+        remote_ca::fingerprint(&unrelated.cert_der) != sha,
+        "an unrelated CA's fingerprint differs",
+    );
+}
+
+#[tokio::test]
+async fn serve_remote_rejects_missing_and_unknown_token_before_upstream_connection() {
+    let mut log = TestLog::new("serve_remote_rejects_missing_and_unknown_token");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let addr = proxy.addr();
+    let target = format!("{PROVIDER_HOST}:443");
+    let unknown = bearer(UNKNOWN_TOKEN);
+
+    // CONNECT: missing -> 407, unknown or malformed -> 401.
+    let (status, head, _) = connect_tunnel(addr, &ca_pem, &target, None).await;
+    log.line(format!("CONNECT without token: {head:?}"));
+    log.check(status == 407, "CONNECT without Proxy-Authorization is 407");
+    log.check(
+        head.to_ascii_lowercase().contains("proxy-authenticate: bearer"),
+        "the 407 carries a Proxy-Authenticate challenge",
+    );
+    let (status, _, _) = connect_tunnel(addr, &ca_pem, &target, Some(&unknown)).await;
+    log.check(status == 401, "CONNECT with an unknown token is 401");
+    let (status, _, _) = connect_tunnel(addr, &ca_pem, &target, Some("Bearer")).await;
+    log.check(
+        status == 401,
+        "CONNECT with a malformed Proxy-Authorization is 401",
+    );
+
+    // Base-URL: the same.
+    let path = format!("/p/{PROVIDER_HOST}/v1/messages");
+    let response = fetch(addr, &ca_pem, &post(&path, None, "{}")).await;
+    log.check(
+        response.status == 407,
+        "base-URL request without a token is 407",
+    );
+    let response = fetch(addr, &ca_pem, &post(&path, Some(&unknown), "{}")).await;
+    log.check(
+        response.status == 401,
+        "base-URL request with an unknown token is 401",
+    );
+
+    // None of them reached the provider.
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == 0,
+        "no rejected request opened an upstream connection",
+    );
+
+    // Vacuity guard and negative control: a valid token gets through.
+    let response = fetch(
+        addr,
+        &ca_pem,
+        &post(&path, Some(&proxy.session_auth(&ca_pem).await), "{}"),
+    )
+    .await;
+    log.line(format!(
+        "valid base-URL: {} {}",
+        response.status,
+        response.body_text()
+    ));
+    log.check(response.status == 200, "a valid token is forwarded");
+    log.check(
+        response.body_text() == PROVIDER_BODY,
+        "the valid request gets the provider's body",
+    );
+    provider.next_request(&mut log).await;
+    log.check(
+        provider.accepted() == 1,
+        "the valid request is the first upstream connection",
+    );
+}
+
+#[tokio::test]
+async fn serve_remote_refuses_unrouted_connect_without_dialing() {
+    let mut log = TestLog::new("serve_remote_refuses_unrouted_connect");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let decoy = Decoy::start().await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let valid = proxy.session_auth(&ca_pem).await;
+
+    // Vacuity guard: the decoy is reachable directly.
+    let mut direct = TcpStream::connect(decoy.addr).await.expect("decoy reachable");
+    let mut greeting = [0_u8; 5];
+    direct.read_exact(&mut greeting).await.expect("decoy greeting");
+    log.check(
+        &greeting == b"decoy" && decoy.accepted() == 1,
+        "the decoy accepts a direct connection",
+    );
+    drop(direct);
+
+    for target in [
+        decoy.addr.to_string(),
+        format!("localhost:{}", decoy.addr.port()),
+        "www.example.com:443".to_string(),
+    ] {
+        let (status, head, tunnel) =
+            connect_tunnel(proxy.addr(), &ca_pem, &target, Some(&valid)).await;
+        log.line(format!("CONNECT {target}: {head:?}"));
+        log.check(
+            status == 403 && tunnel.is_none(),
+            format!("CONNECT {target} is 403"),
+        );
+    }
+    sleep(Duration::from_millis(300)).await;
+    log.check(
+        decoy.accepted() == 1,
+        "the refused CONNECTs never dialed the decoy",
+    );
+    log.check(provider.accepted() == 0, "nor the provider");
+
+    // Negative control: a routed host is tunnelled and intercepted.
+    let (status, _, tunnel) = connect_tunnel(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{PROVIDER_HOST}:443"),
+        Some(&valid),
+    )
+    .await;
+    log.check(status == 200, "CONNECT to a routed host is 200");
+    let mut inner = tunnel_tls(tunnel.expect("tunnel"), &ca_pem, PROVIDER_HOST)
+        .await
+        .expect("TLS to the routed host through the tunnel");
+    let response = exchange(&mut inner, intercepted_post("{}").as_bytes()).await;
+    log.check(
+        response.status == 200,
+        "the routed host answers through the tunnel",
+    );
+    provider.next_request(&mut log).await;
+}
+
+#[tokio::test]
+async fn serve_remote_connect_over_tls_intercepts_routed_host() {
+    let mut log = TestLog::new("serve_remote_connect_over_tls_intercepts_routed_host");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // Negative control: plaintext CONNECT (no listener TLS) is refused.
+    let mut plain = TcpStream::connect(proxy.addr()).await.expect("connect plaintext");
+    plain
+        .write_all(
+            format!(
+                "CONNECT {PROVIDER_HOST}:443 HTTP/1.1\r\nHost: {PROVIDER_HOST}:443\r\nProxy-Authorization: Bearer {VALID_TOKEN}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("write plaintext CONNECT");
+    let mut reply = Vec::new();
+    let _ = timeout(STEP_TIMEOUT, plain.read_to_end(&mut reply)).await;
+    let reply_text = String::from_utf8_lossy(&reply);
+    log.line(format!("plaintext CONNECT reply: {reply_text:?}"));
+    log.check(
+        !reply_text.contains("200"),
+        "a plaintext CONNECT is not established",
+    );
+    log.check(
+        !reply_text.starts_with("HTTP/"),
+        "the listener does not speak plaintext HTTP",
+    );
+    log.check(
+        provider.accepted() == 0,
+        "the plaintext CONNECT reached no provider",
+    );
+
+    // TLS to the listener, CONNECT, TLS to the routed host trusting only the
+    // proxy CA, then a request.
+    let (status, head, tunnel) = connect_tunnel(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{PROVIDER_HOST}:443"),
+        Some(&proxy.session_auth(&ca_pem).await),
+    )
+    .await;
+    log.line(format!("CONNECT: {head:?}"));
+    log.check(
+        status == 200,
+        "authenticated CONNECT to a routed host is 200",
+    );
+    let mut inner = tunnel_tls(tunnel.expect("tunnel"), &ca_pem, PROVIDER_HOST)
+        .await
+        .expect("the intercepted leaf chains to the proxy CA");
+    let body = r#"{"model":"test-model","messages":[{"role":"user","content":"hello through the remote proxy"}]}"#;
+    let response = exchange(&mut inner, intercepted_post(body).as_bytes()).await;
+    log.line(format!(
+        "response: {} {}",
+        response.status,
+        response.body_text()
+    ));
+
+    let observed = provider.next_request(&mut log).await;
+    log.check(
+        observed.request_line() == "POST /v1/messages HTTP/1.1",
+        "the provider receives the exact request path",
+    );
+    log.check(
+        observed.body == body.as_bytes(),
+        "the provider receives the exact body",
+    );
+    log.check(
+        response.status == 200,
+        "the client sees the provider's status",
+    );
+    log.check(
+        response.body_text() == PROVIDER_BODY,
+        "the client sees the provider's body",
+    );
+    log.check(provider.accepted() == 1, "exactly one upstream connection");
+}
+
+#[tokio::test]
+async fn serve_remote_base_url_prefix_routes_to_provider_host() {
+    let mut log = TestLog::new("serve_remote_base_url_prefix_routes_to_provider_host");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let valid = proxy.session_auth(&ca_pem).await;
+    let body =
+        r#"{"model":"test-model","messages":[{"role":"user","content":"hello via base URL"}]}"#;
+
+    let response = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post(
+            &format!("/p/{PROVIDER_HOST}/v1/messages"),
+            Some(&valid),
+            body,
+        ),
+    )
+    .await;
+    log.line(format!(
+        "response: {} {}",
+        response.status,
+        response.body_text()
+    ));
+    let observed = provider.next_request(&mut log).await;
+    log.check(
+        observed.request_line() == "POST /v1/messages HTTP/1.1",
+        "the provider sees the path with the /p/<host> prefix stripped",
+    );
+    log.check(
+        observed.body == body.as_bytes(),
+        "the provider sees the forwarded body",
+    );
+    log.check(
+        observed.head.contains("x-test-header: preserved"),
+        "request headers are forwarded",
+    );
+    log.check(
+        !observed.has_header("proxy-authorization"),
+        "the device token is not forwarded upstream",
+    );
+    log.check(
+        response.status == 200,
+        "the client sees the provider's status",
+    );
+    log.check(
+        response.body_text() == PROVIDER_BODY,
+        "the client sees the provider's body",
+    );
+    log.check(provider.accepted() == 1, "one upstream connection");
+
+    // Negative control: unrouted prefix and missing prefix are refused.
+    let response = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post("/p/www.example.com/v1/messages", Some(&valid), body),
+    )
+    .await;
+    log.check(
+        response.status == 403,
+        "/p/www.example.com/ is refused with 403",
+    );
+    let response = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post("/v1/messages", Some(&valid), body),
+    )
+    .await;
+    log.check(
+        response.status == 404,
+        "a path without the /p/ prefix is 404",
+    );
+    let response = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post(
+            &format!("/p/{PROVIDER_HOST}//www.example.com/v1"),
+            Some(&valid),
+            body,
+        ),
+    )
+    .await;
+    log.check(
+        response.status == 404,
+        "a scheme-relative path cannot leave the provider",
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == 1,
+        "the refused requests opened no upstream connection",
+    );
+}
+
+#[tokio::test]
+async fn serve_remote_rotate_ca_changes_fingerprint_and_rotated_at() {
+    let mut log = TestLog::new("serve_remote_rotate_ca_changes_fingerprint");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+
+    let first = setup.start(&mut log, "first").await;
+    let old_ca = setup.ca_pem();
+    let old_key = setup.key_pem();
+    let old_json = fetch_json(
+        &fetch(
+            first.addr(),
+            &old_ca,
+            &get("/.well-known/agent-harbor/proxy-ca.json", None),
+        )
+        .await,
+    );
+    drop(first);
+
+    // Negative control: a restart without rotate-ca keeps the fingerprint.
+    let restarted = setup.start(&mut log, "restart").await;
+    let same_json = fetch_json(
+        &fetch(
+            restarted.addr(),
+            &old_ca,
+            &get("/.well-known/agent-harbor/proxy-ca.json", None),
+        )
+        .await,
+    );
+    log.check(same_json == old_json, "a plain restart keeps proxy-ca.json");
+    drop(restarted);
+
+    setup.rotate_ca(&mut log);
+    let new_ca = setup.ca_pem();
+    let new_key = setup.key_pem();
+    log.check(new_key != old_key, "rotate-ca writes a new key");
+    log.check(new_ca != old_ca, "rotate-ca writes a new certificate");
+    #[cfg(unix)]
+    log.check(
+        mode_of(&setup.state_dir.join("ca-key.pem")) == 0o600,
+        "the new key is 0600",
+    );
+
+    let rotated = setup.start(&mut log, "rotated").await;
+    // The old CA no longer authenticates the listener.
+    log.check(
+        listener_tls(rotated.addr(), &old_ca).await.is_err(),
+        "the rotated listener is not trusted through the old CA",
+    );
+    let new_json = fetch_json(
+        &fetch(
+            rotated.addr(),
+            &new_ca,
+            &get("/.well-known/agent-harbor/proxy-ca.json", None),
+        )
+        .await,
+    );
+    log.line(format!("old: {old_json}\nnew: {new_json}"));
+    let old_sha = old_json["sha256"].as_str().expect("old sha256");
+    let new_sha = new_json["sha256"].as_str().expect("new sha256");
+    for sha in [old_sha, new_sha] {
+        log.check(
+            sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "fingerprints are well-formed",
+        );
+    }
+    log.check(
+        old_sha != new_sha,
+        "proxy-ca.json reports a different sha256",
+    );
+    log.check(
+        new_sha == remote_ca::inspect(&new_ca).expect("new CA").sha256,
+        "the new sha256 is the new ca.pem's",
+    );
+    let old_rotated: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(old_json["rotated_at"].clone()).expect("old rotated_at");
+    let new_rotated: chrono::DateTime<chrono::Utc> =
+        serde_json::from_value(new_json["rotated_at"].clone()).expect("new rotated_at");
+    log.check(new_rotated > old_rotated, "rotated_at moves forward");
+
+    // Intercepted leaves chain to the new CA, and not to the old one.
+    let valid = rotated.session_auth(&new_ca).await;
+    let target = format!("{PROVIDER_HOST}:443");
+    let (status, _, tunnel) = connect_tunnel(rotated.addr(), &new_ca, &target, Some(&valid)).await;
+    log.check(status == 200, "CONNECT after rotation is 200");
+    log.check(
+        tunnel_tls(tunnel.expect("tunnel"), &old_ca, PROVIDER_HOST).await.is_err(),
+        "the intercepted leaf does not chain to the old CA",
+    );
+    let (_, _, tunnel) = connect_tunnel(rotated.addr(), &new_ca, &target, Some(&valid)).await;
+    let mut inner = tunnel_tls(tunnel.expect("tunnel"), &new_ca, PROVIDER_HOST)
+        .await
+        .expect("the intercepted leaf chains to the new CA");
+    let response = exchange(&mut inner, intercepted_post("{}").as_bytes()).await;
+    log.check(
+        response.status == 200,
+        "interception works under the new CA",
+    );
+    provider.next_request(&mut log).await;
+}
+
+/// A running proxy switches to a rotated CA for new connections, without a
+/// restart (rotation takes effect immediately).
+#[tokio::test]
+async fn serve_remote_reloads_rotated_ca_without_restart() {
+    let mut log = TestLog::new("serve_remote_reloads_rotated_ca_without_restart");
+    let work = tempfile::tempdir().expect("tempdir");
+    let setup = ProxySetup::new(work.path()).await;
+    let proxy = setup.start(&mut log, "only").await;
+    let old_ca = setup.ca_pem();
+    let before = fetch_json(
+        &fetch(
+            proxy.addr(),
+            &old_ca,
+            &get("/.well-known/agent-harbor/proxy-ca.json", None),
+        )
+        .await,
+    );
+
+    setup.rotate_ca(&mut log);
+    let new_ca = setup.ca_pem();
+    let served = fetch(
+        proxy.addr(),
+        &new_ca,
+        &get("/.well-known/agent-harbor/proxy-ca.pem", None),
+    )
+    .await;
+    log.check(
+        served.body_text() == new_ca,
+        "the running proxy serves the rotated CA",
+    );
+    let after = fetch_json(
+        &fetch(
+            proxy.addr(),
+            &new_ca,
+            &get("/.well-known/agent-harbor/proxy-ca.json", None),
+        )
+        .await,
+    );
+    log.check(
+        before["sha256"] != after["sha256"],
+        "proxy-ca.json reports the new fingerprint",
+    );
+    log.check(
+        listener_tls(proxy.addr(), &old_ca).await.is_err(),
+        "new connections are no longer served under the old CA",
+    );
+}
+
+/// A `CONNECT` tunnel is bound to the host it was opened for: inside a
+/// tunnel to one provider host, neither a request for another routed
+/// provider host, nor one for an unrouted host, nor an absolute-form target,
+/// nor a TLS SNI for another host reaches anything upstream. The same holds
+/// for HTTP/2 streams inside the tunnel.
+#[tokio::test]
+async fn serve_remote_connect_tunnel_is_bound_to_its_connect_host() {
+    const OTHER_PROVIDER_HOST: &str = "api.openai.com";
+    let mut log = TestLog::new("serve_remote_connect_tunnel_is_bound_to_its_connect_host");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let decoy = Decoy::start().await;
+    let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    // The second provider host is routed to the same simulator, so a request
+    // that reached it would be counted (and nothing contacts a real provider).
+    setup.routes.push(format!(
+        "{OTHER_PROVIDER_HOST}=https://localhost:{}",
+        provider.addr.port()
+    ));
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+
+    // HTTP/1.1, Host naming another routed provider host: 421, not forwarded.
+    let mut inner =
+        authenticated_tunnel_tls(&proxy, &ca_pem, PROVIDER_HOST, PROVIDER_HOST, b"http/1.1")
+            .await
+            .expect("TLS inside the tunnel");
+    let response = exchange(
+        &mut inner,
+        intercepted_post_to(OTHER_PROVIDER_HOST, "/v1/messages", "{}").as_bytes(),
+    )
+    .await;
+    log.line(format!("Host {OTHER_PROVIDER_HOST}: {}", response.status));
+    log.check(
+        response.status == 421,
+        "a request for another routed host inside the tunnel is 421",
+    );
+
+    // Host naming an unrouted host.
+    let mut inner =
+        authenticated_tunnel_tls(&proxy, &ca_pem, PROVIDER_HOST, PROVIDER_HOST, b"http/1.1")
+            .await
+            .expect("TLS inside the tunnel");
+    let response = exchange(
+        &mut inner,
+        intercepted_post_to("www.example.com", "/v1/messages", "{}").as_bytes(),
+    )
+    .await;
+    log.check(
+        response.status == 421,
+        "a request for an unrouted host inside the tunnel is 421",
+    );
+
+    // Absolute-form target naming the decoy, with the tunnel's own Host.
+    let mut inner =
+        authenticated_tunnel_tls(&proxy, &ca_pem, PROVIDER_HOST, PROVIDER_HOST, b"http/1.1")
+            .await
+            .expect("TLS inside the tunnel");
+    let absolute = format!("https://localhost:{}/v1/messages", decoy.addr.port());
+    let response = exchange(
+        &mut inner,
+        intercepted_post_to(PROVIDER_HOST, &absolute, "{}").as_bytes(),
+    )
+    .await;
+    log.line(format!("absolute-form target: {}", response.status));
+    log.check(
+        response.status != 200,
+        "an absolute-form target leaving the route is refused",
+    );
+
+    // TLS SNI naming another routed host than the CONNECT target.
+    match authenticated_tunnel_tls(
+        &proxy,
+        &ca_pem,
+        PROVIDER_HOST,
+        OTHER_PROVIDER_HOST,
+        b"http/1.1",
+    )
+    .await
+    {
+        Ok(mut inner) => {
+            // The Host matches the CONNECT target, so only the SNI check
+            // stands between this request and the provider.
+            let response = try_exchange(
+                &mut inner,
+                intercepted_post_to(PROVIDER_HOST, "/v1/messages", "{}").as_bytes(),
+            )
+            .await;
+            log.line(format!(
+                "SNI mismatch: {:?}",
+                response.as_ref().map(|r| r.status)
+            ));
+            log.check(
+                response.is_none_or(|response| response.status != 200),
+                "a tunnel whose SNI names another host serves nothing",
+            );
+        }
+        Err(error) => log.line(format!("SNI mismatch: handshake refused ({error})")),
+    }
+
+    // HTTP/2 stream whose :authority names another routed host.
+    let inner = authenticated_tunnel_tls(&proxy, &ca_pem, PROVIDER_HOST, PROVIDER_HOST, b"h2")
+        .await
+        .expect("h2 TLS inside the tunnel");
+    log.check(
+        inner.get_ref().1.alpn_protocol() == Some(&b"h2"[..]),
+        "the tunnel negotiates h2",
+    );
+    let status = h2_post_status(inner, OTHER_PROVIDER_HOST).await.expect("h2 response");
+    log.check(
+        status == 421,
+        "an h2 stream for another routed host inside the tunnel is 421",
+    );
+
+    sleep(Duration::from_millis(300)).await;
+    log.check(
+        provider.accepted() == 0,
+        "no misdirected request opened an upstream connection",
+    );
+    log.check(
+        decoy.accepted() == 0,
+        "the absolute-form target was never dialed",
+    );
+
+    // Negative controls: each host works through its own tunnel, over
+    // HTTP/1.1 and h2, so the refusals above are the binding and not a
+    // missing route.
+    let mut inner = authenticated_tunnel_tls(
+        &proxy,
+        &ca_pem,
+        OTHER_PROVIDER_HOST,
+        OTHER_PROVIDER_HOST,
+        b"http/1.1",
+    )
+    .await
+    .expect("TLS inside the tunnel");
+    let response = exchange(
+        &mut inner,
+        intercepted_post_to(OTHER_PROVIDER_HOST, "/v1/messages", "{}").as_bytes(),
+    )
+    .await;
+    log.check(
+        response.status == 200 && response.body_text() == PROVIDER_BODY,
+        "the other provider host is served through its own tunnel",
+    );
+    provider.next_request(&mut log).await;
+    let inner = authenticated_tunnel_tls(&proxy, &ca_pem, PROVIDER_HOST, PROVIDER_HOST, b"h2")
+        .await
+        .expect("h2 TLS inside the tunnel");
+    let status = h2_post_status(inner, PROVIDER_HOST).await.expect("h2 response");
+    log.check(
+        status == 200,
+        "an h2 stream for the tunnel's own host is served",
+    );
+    provider.next_request(&mut log).await;
+    log.check(
+        provider.accepted() == 2,
+        "only the two matching requests reached the provider",
+    );
+}
+
+/// The token is checked on the request head: a request without a valid token
+/// is refused at once, without the proxy waiting for (and buffering) the body
+/// it announced.
+#[tokio::test]
+async fn serve_remote_refuses_unauthenticated_request_before_reading_its_body() {
+    let mut log = TestLog::new("serve_remote_refuses_before_reading_body");
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    let proxy = setup.start(&mut log, "only").await;
+    let ca_pem = setup.ca_pem();
+    let path = format!("/p/{PROVIDER_HOST}/v1/messages");
+
+    for (auth, expected) in [(None, 407), (Some(bearer(UNKNOWN_TOKEN)), 401)] {
+        let auth_header = auth
+            .as_deref()
+            .map(|value| format!("Proxy-Authorization: {value}\r\n"))
+            .unwrap_or_default();
+        // Announce a large body and send none of it. A proxy that read the
+        // body before authenticating would wait for it until the test's step
+        // timeout (and its own 120 s read timeout).
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\n{auth_header}content-length: 8000000\r\n\r\n"
+        );
+        let mut tls = listener_tls(proxy.addr(), &ca_pem).await.expect("TLS to listener");
+        let response = exchange(&mut tls, head.as_bytes()).await;
+        log.line(format!("auth={} -> {}", auth.is_some(), response.status));
+        log.check(
+            response.status == expected,
+            format!("a bodiless request is refused with {expected} on its head"),
+        );
+    }
+    log.check(
+        provider.accepted() == 0,
+        "no refused request reached the provider",
+    );
+
+    // Negative control: with a valid token the announced body is read and
+    // forwarded.
+    let body = r#"{"model":"test-model"}"#;
+    let response = fetch(
+        proxy.addr(),
+        &ca_pem,
+        &post(&path, Some(&proxy.session_auth(&ca_pem).await), body),
+    )
+    .await;
+    log.check(response.status == 200, "a valid request is forwarded");
+    let observed = provider.next_request(&mut log).await;
+    log.check(
+        observed.body == body.as_bytes(),
+        "the provider receives the body read after authentication",
+    );
+}

@@ -29,6 +29,7 @@ pub(crate) mod browser_engine;
 pub mod browser_guest;
 pub mod browser_profiles;
 pub mod bundle;
+pub mod chat_history_cmd;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -56,6 +57,8 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod implement;
+/// The serving half shared by the capability endpoints handed into sandboxes.
+pub mod line_endpoint;
 pub mod lint;
 pub mod login;
 pub mod login_acquisition;
@@ -64,6 +67,8 @@ pub mod manager;
 pub mod messages;
 pub mod milestone;
 pub(crate) mod mount_info;
+/// The session-scoped drain endpoint a sandboxed notification hook drains through.
+pub mod notification_drain;
 pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
@@ -309,6 +314,9 @@ pub enum Commands {
     Ask(ask::AskArgs),
     /// List and download existing chat/research threads from a provider profile
     Threads(threads::ThreadsArgs),
+    /// Backfill, list, search, and inspect the encrypted local chat history database
+    #[command(name = "chat-history")]
+    ChatHistory(chat_history_cmd::ChatHistoryArgs),
     /// Discover features for a new project (or legacy deep research)
     Research(research_cmd::ResearchArgs),
     /// Generate a specification suite for a project
@@ -773,6 +781,7 @@ impl Cli {
             Some(Commands::Bundle(_)) => {}
             Some(Commands::Ask(_)) => {}
             Some(Commands::Threads(_)) => {}
+            Some(Commands::ChatHistory(_)) => {}
             Some(Commands::Research(_)) => {}
             Some(Commands::Spec(_)) => {}
             Some(Commands::Plan(_)) => {}

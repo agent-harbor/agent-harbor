@@ -145,6 +145,15 @@ pub struct UnifiedServerConfig {
     /// would be a no-op for the REST side.
     pub executor_session_router:
         Option<Arc<ah_rest_server::executor_routing::StaticExecutorRouter>>,
+
+    /// Self-Hosted-Fleet M3: the hub's persistent token-signing key, loaded
+    /// from `ah server start --server-token-key`. When `Some`, bootstrap tokens
+    /// are signed with a key derived from it (so a token minted before a
+    /// restart still redeems after it) and, when API-key authentication is
+    /// configured without an explicit `AH_JWT_SECRET`, so are the sessions the
+    /// API-key exchange mints (so `ah login` sessions survive restarts too).
+    /// `None` keeps the per-process ephemeral token key.
+    pub token_signing_key: Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>,
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
@@ -526,6 +535,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         executor_presence,
         host_registry,
         executor_session_router,
+        token_signing_key,
     } = config;
 
     // Convert to absolute paths so the PID file always records canonical
@@ -705,9 +715,27 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     );
     let reconcile_stale_sessions_on_startup =
         should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref());
-    let env_jwt_secret = nonempty_env("AH_JWT_SECRET");
-    let env_api_key = nonempty_env("AH_API_KEY");
-    let rest_auth_configured = env_jwt_secret.is_some() || env_api_key.is_some();
+    // Self-Hosted-Fleet M3: the shared key may come from `AH_API_KEY` or the
+    // file `AH_API_KEY_FILE`, and named per-client keys from the directory
+    // `AH_API_KEYS_DIR`. Resolve them up front so a broken key file fails
+    // startup instead of starting a server that rejects every client.
+    let (env_api_key, env_named_api_keys) =
+        ah_rest_server::config::ApiKeySources::from_process_env()
+            .resolve()
+            .map_err(anyhow::Error::msg)
+            .context("reading the REST API keys")?;
+    let api_key_auth_configured = env_api_key.is_some() || env_named_api_keys.is_some();
+    // Without an explicit `AH_JWT_SECRET`, an API-key-authenticated hub with a
+    // persistent token-signing key signs its exchanged sessions with a secret
+    // derived from that key, so `ah login` works out of the box and sessions
+    // survive restarts. Never derived for an unauthenticated server: a JWT
+    // secret alone would make every unauthenticated loopback client fail.
+    let env_jwt_secret = nonempty_env("AH_JWT_SECRET").or_else(|| {
+        api_key_auth_configured
+            .then(|| token_signing_key.as_ref().map(|key| key.session_jwt_secret()))
+            .flatten()
+    });
+    let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
     let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
     // The REST server's task controller, handed to the recording aggregator so
     // an ACP client that registers for prompts on `task_manager_sock` lands in
@@ -933,6 +961,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             token_encryption_key_path,
             public_base_url,
             platform_bot_token_source,
+            named_api_keys: env_named_api_keys.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -1018,6 +1047,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         if let Some(shared_issuer) = svid_issuer.clone() {
             if let Some(enrollment) = state.enrollment_service.take() {
                 state.enrollment_service = Some(enrollment.with_svid_issuer(shared_issuer));
+            }
+        }
+        // Self-Hosted-Fleet M3: sign bootstrap tokens with the hub's persistent
+        // key so a token minted before a restart still redeems after it.
+        if let Some(key) = token_signing_key.as_ref() {
+            if let Some(enrollment) = state.enrollment_service.take() {
+                state.enrollment_service =
+                    Some(enrollment.with_token_issuer(Arc::new(key.bootstrap_token_issuer())));
             }
         }
 
@@ -3002,6 +3039,7 @@ mod tests {
             executor_presence: None,
             host_registry: None,
             executor_session_router: None,
+            token_signing_key: None,
         };
 
         assert_send(run_unified_server(config));

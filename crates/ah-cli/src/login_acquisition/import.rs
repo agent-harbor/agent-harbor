@@ -111,6 +111,11 @@ where
                 self.import_candidate(candidate.profile, candidate.browser.id, &target_store, spec);
             match import_result {
                 Ok(report) if report.cookies_written > 0 => {
+                    // Mirror imported cookies into Default/Cookies so both
+                    // `<profile>/browsers/chromium/Cookies` and
+                    // `<profile>/browsers/chromium/Default/Cookies` stay in sync.
+                    let default_store = ChromiumCookieStore::new(target_dir.join("Default"));
+                    let _ = migrate_cookies(&target_store, &default_store, spec.domains);
                     tighten_imported_chromium_artifacts(&target_dir)?;
                     return Ok(ImportAttempt {
                         imported: true,
@@ -282,6 +287,47 @@ impl CookieBackend for RookieCookieBackend {
         cookie_store_path: &Path,
         domains: &[&str],
     ) -> Result<Vec<Cookie>> {
+        // On macOS (or when v10 decryption is available), prefer direct SQLite +
+        // decrypt_v10_value_for_host so Chromium DB v24 32-byte SHA256(host_key)
+        // domain-binding prefixes and subdomain cookies are handled cleanly.
+        if let Some(parent) = cookie_store_path.parent() {
+            let profile_dir = if parent.file_name().is_some_and(|n| n == "Network") {
+                parent.parent().unwrap_or(parent)
+            } else {
+                parent
+            };
+            let store = ChromiumCookieStore::new(profile_dir);
+            if let Ok(mut raw_cookies) = store.read_cookies(domains) {
+                let mut decrypted_any = false;
+                let mut all_ok = true;
+                for cookie in &mut raw_cookies {
+                    match &cookie.value {
+                        CookieValue::Plaintext(_) => {
+                            decrypted_any = true;
+                        }
+                        CookieValue::ChromiumEncrypted { encrypted_blob, .. } => {
+                            if let Some(plaintext) =
+                                browser_credentials_migration::chromium::decrypt_v10_value_for_host(
+                                    encrypted_blob,
+                                    Some(&cookie.domain),
+                                )
+                            {
+                                cookie.value = CookieValue::Plaintext(
+                                    String::from_utf8_lossy(&plaintext).into_owned(),
+                                );
+                                decrypted_any = true;
+                            } else {
+                                all_ok = false;
+                            }
+                        }
+                    }
+                }
+                if decrypted_any && all_ok {
+                    return Ok(raw_cookies);
+                }
+            }
+        }
+
         let rookie_name = rookie_name_for_browser(browser_id);
         let config = get_browser_config(rookie_name);
         let cookies = rookie::chromium_based(
@@ -409,7 +455,7 @@ pub(crate) fn session_spec(service: ChatService) -> SessionCookieSpec {
                 ".grok.com",
                 "grok.com",
             ],
-            names: &["auth_token", "ct0"],
+            names: &["auth_token", "ct0", "sso", "sso-rw"],
             min_matches: 1,
         },
     }
@@ -462,6 +508,7 @@ fn cookie_matches_domains(cookie: &Cookie, domains: &[&str]) -> bool {
         cookie.domain == *domain
             || cookie.domain == host
             || cookie.domain.strip_prefix('.') == Some(host)
+            || cookie.domain.ends_with(&format!(".{host}"))
     })
 }
 

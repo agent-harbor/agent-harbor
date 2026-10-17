@@ -3,6 +3,7 @@
 
 use super::*;
 use clap::Parser;
+use std::collections::HashMap;
 
 /// The agent-home credential-ownership check must not log the credential
 /// registry's *source* when the registry fails to load.
@@ -1835,20 +1836,21 @@ fn minted_claude_setup_token_account_is_a_subscription_credential() {
         "token_kind": "setup-token",
         "expires_at": "2027-10-12T00:00:00Z",
     });
-    let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Claude,
-        &credentials,
-    )
-    .expect("setup-token account should yield a proxy credential");
+    let (provider_kind, credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Claude,
+            &credentials,
+        )
+        .expect("setup-token account should yield a proxy credential");
     assert_eq!(provider_kind, ProxyProviderKind::Anthropic);
     assert_eq!(credential.token, "sk-ant-oat01-minted");
     assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(
-        AgentStartArgs::claude_setup_token(&credentials).as_deref(),
+        ah_credentials::provider_headers::claude_setup_token(&credentials).as_deref(),
         Some("sk-ant-oat01-minted")
     );
     assert!(
-        AgentStartArgs::claude_setup_token(
+        ah_credentials::provider_headers::claude_setup_token(
             &serde_json::json!({"claudeAiOauth": {"accessToken": "a"}})
         )
         .is_none()
@@ -1911,18 +1913,19 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
         }
     });
 
-    let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Codex,
-        &credentials,
-    )
-    .expect("codex credential should be extracted");
+    let (provider_kind, credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Codex,
+            &credentials,
+        )
+        .expect("codex credential should be extracted");
 
     assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
     assert_eq!(credential.token, "codex-access-token");
     assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(credential.chatgpt_account_id.as_deref(), Some("acct_123"));
 
-    let headers = AgentStartArgs::proxy_headers_for_credential("openai", &credential);
+    let headers = ah_credentials::provider_headers::provider_headers("openai", &credential);
     assert_eq!(
         headers.get("authorization").map(String::as_str),
         Some("Bearer codex-access-token")
@@ -1940,7 +1943,7 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
         }
     });
     let (_provider_kind, native_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Codex,
             &native_credentials,
         )
@@ -2012,7 +2015,7 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
             "accessToken": "sk-ant-oat01-test"
         }
     });
-    let (oauth_provider, oauth) = AgentStartArgs::proxy_credential_from_stored_credentials(
+    let (oauth_provider, oauth) = ah_credentials::provider_headers::credential_info_from_stored(
         AgentSoftware::Claude,
         &oauth_credentials,
     )
@@ -2020,7 +2023,7 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
     assert_eq!(oauth_provider, ProxyProviderKind::Anthropic);
     assert_eq!(oauth.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("anthropic", &oauth)
+        ah_credentials::provider_headers::provider_headers("anthropic", &oauth)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer sk-ant-oat01-test")
@@ -2029,15 +2032,16 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
     let api_key_credentials = serde_json::json!({
         "ANTHROPIC_API_KEY": "sk-ant-api03-test"
     });
-    let (api_key_provider, api_key) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Claude,
-        &api_key_credentials,
-    )
-    .expect("claude api key should be extracted");
+    let (api_key_provider, api_key) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Claude,
+            &api_key_credentials,
+        )
+        .expect("claude api key should be extracted");
     assert_eq!(api_key_provider, ProxyProviderKind::Anthropic);
     assert_eq!(api_key.auth_mode, AgentAuthMode::ApiKey);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("anthropic", &api_key)
+        ah_credentials::provider_headers::provider_headers("anthropic", &api_key)
             .get("x-api-key")
             .map(String::as_str),
         Some("sk-ant-api03-test")
@@ -2115,11 +2119,11 @@ fn proxy_credential_info_covers_open_source_agent_auth_schemes() {
         ),
     ] {
         let (provider_kind, credential) =
-            AgentStartArgs::proxy_credential_from_stored_credentials(agent, &credentials)
+            ah_credentials::provider_headers::credential_info_from_stored(agent, &credentials)
                 .expect("credential should be extracted");
         assert_eq!(provider_kind, expected_provider);
         let headers =
-            AgentStartArgs::proxy_headers_for_credential(provider_kind.name(), &credential);
+            ah_credentials::provider_headers::provider_headers(provider_kind.name(), &credential);
         assert_eq!(
             headers.get(expected_header.0).map(String::as_str),
             Some(expected_header.1),
@@ -2159,11 +2163,12 @@ fn proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers() {
     ];
 
     for (credentials, expected_mode, expected_token) in cases {
-        let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-            AgentSoftware::Grok,
-            &credentials,
-        )
-        .expect("Grok credential should be extracted");
+        let (provider_kind, credential) =
+            ah_credentials::provider_headers::credential_info_from_stored(
+                AgentSoftware::Grok,
+                &credentials,
+            )
+            .expect("Grok credential should be extracted");
         assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
         assert_eq!(credential.auth_mode, expected_mode);
         assert_eq!(credential.token, expected_token);
@@ -2178,7 +2183,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
         "cursorAuth/apiKey": "cursor-metered-api-key"
     });
     let (cursor_provider, cursor_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::CursorCli,
             &cursor_credentials,
         )
@@ -2187,18 +2192,19 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
     assert_eq!(cursor_credential.auth_mode, AgentAuthMode::BearerToken);
     assert_eq!(cursor_credential.token, "cursor-access-token");
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("cursor", &cursor_credential)
+        ah_credentials::provider_headers::provider_headers("cursor", &cursor_credential)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer cursor-access-token")
     );
 
     let cursor_api_key = serde_json::json!({"apiKey": "cursor-api-key"});
-    let (_, cursor_api_key_credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::CursorCli,
-        &cursor_api_key,
-    )
-    .expect("cursor api key should be extracted");
+    let (_, cursor_api_key_credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::CursorCli,
+            &cursor_api_key,
+        )
+        .expect("cursor api key should be extracted");
     assert_eq!(cursor_api_key_credential.auth_mode, AgentAuthMode::ApiKey);
 
     let copilot_credentials = serde_json::json!({
@@ -2211,7 +2217,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
         }
     });
     let (copilot_provider, copilot_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Copilot,
             &copilot_credentials,
         )
@@ -2219,7 +2225,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
     assert_eq!(copilot_provider, ProxyProviderKind::GitHub);
     assert_eq!(copilot_credential.auth_mode, AgentAuthMode::BearerToken);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("github", &copilot_credential)
+        ah_credentials::provider_headers::provider_headers("github", &copilot_credential)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer github-copilot-token")
@@ -2239,7 +2245,7 @@ fn gemini_code_assist_oauth_credentials_fail_closed_for_proxy_switching() {
     });
 
     assert!(
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Gemini,
             &oauth_credentials,
         )
@@ -4775,8 +4781,11 @@ async fn managed_proxy_local_selected_claude_refreshes_before_provider_capture()
                     .context("refreshed projection should be re-readable")?,
             )
             .context("refreshed projection should remain valid JSON")?;
-            AgentStartArgs::json_string_at(&credentials, &["claudeAiOauth", "accessToken"])
-                .context("captured projection should contain an access token")
+            ah_credentials::provider_headers::json_string_at(
+                &credentials,
+                &["claudeAiOauth", "accessToken"],
+            )
+            .context("captured projection should contain an access token")
         },
     )
     .await
@@ -6663,6 +6672,7 @@ async fn test_mcp_config_tilde_expansion() {
         llm_api: None,
         llm_api_key: None,
         llm_api_proxy_url: None,
+        wait_out_session_limit_up_to: None,
         working_copy: WorkingCopyMode::Isolated,
         fs_snapshots: FsSnapshotsType::Auto,
         home_isolation: HomeIsolationMode::Isolated,
@@ -6708,6 +6718,9 @@ async fn test_mcp_config_tilde_expansion() {
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
+        launch_affinity: Default::default(),
+        proxy_note: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6783,6 +6796,7 @@ async fn test_mcp_config_absolute_path() {
         llm_api: None,
         llm_api_key: None,
         llm_api_proxy_url: None,
+        wait_out_session_limit_up_to: None,
         working_copy: WorkingCopyMode::Isolated,
         fs_snapshots: FsSnapshotsType::Auto,
         home_isolation: HomeIsolationMode::Isolated,
@@ -6828,6 +6842,9 @@ async fn test_mcp_config_absolute_path() {
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
+        launch_affinity: Default::default(),
+        proxy_note: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -7409,6 +7426,14 @@ fn agent_start_removes_internal_env_vars() {
         ah_agents::notification_capability::BOUND_SESSION_ENV,
         ah_agents::notification_capability::BOUND_DATABASE_ENV,
         ah_agents::notification_capability::BOUND_TENANT_ENV,
+        ah_agents::notification_capability::BOUND_ENDPOINT_ENV,
+        // A drain endpoint handed down by an enclosing `ah sandbox` is read
+        // before the scrub and reaches the agent only through its hook
+        // binding; a session declaration must not make the agent's own `ah
+        // sandbox` runs host endpoints implicitly.
+        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+        crate::notification_drain::ENV_SANDBOX_SESSION_ID,
     ];
     for var in &expected {
         assert!(
@@ -9608,6 +9633,7 @@ fn vm_orch_test_args(
         llm_api: None,
         llm_api_key: None,
         llm_api_proxy_url: None,
+        wait_out_session_limit_up_to: None,
         working_copy: WorkingCopyMode::Isolated,
         fs_snapshots: FsSnapshotsType::Auto,
         home_isolation: HomeIsolationMode::Isolated,
@@ -9653,6 +9679,9 @@ fn vm_orch_test_args(
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
+        launch_affinity: Default::default(),
+        proxy_note: None,
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -11436,6 +11465,301 @@ async fn the_notification_hook_launch_probes_only_hook_agents() {
     assert_eq!(agent.probes(), 1);
 }
 
+/// A nested launch that inherited its parent's `AH_SESSION_ID` and was minted
+/// a session of its own by sub-session reporting binds its notification
+/// readers to its **own** session: binding before adopting the minted id would
+/// have the child's hook drain, and its monitor stream, the parent's queue.
+#[test]
+fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args =
+        Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_parent"]).args;
+    let config = AgentLaunchConfig::new("/home/agent").env("AH_SESSION_ID", "ses_child");
+    let binding = args
+        .bind_launch_session(
+            &config,
+            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            "org_a",
+        )
+        .expect("bindable");
+    assert_eq!(binding.session_id(), "ses_child");
+    assert_eq!(args.session_id.as_deref(), Some("ses_child"));
+
+    let mut top_level =
+        Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_top"]).args;
+    let binding = top_level
+        .bind_launch_session(
+            &AgentLaunchConfig::new("/home/agent"),
+            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            "org_a",
+        )
+        .expect("bindable");
+    assert_eq!(
+        binding.session_id(),
+        "ses_top",
+        "a top-level launch keeps its own id"
+    );
+}
+
+/// Agent notification channel M9: the first-response `ah agent monitor`
+/// bootstrap is resolved only for a session whose traffic passes an LLM API
+/// proxy and whose agent's background stream-watching tool the capability
+/// record verifies for the version it reports. Nothing else is probed: an
+/// unproxied launch, or an agent with no verified stream tool, costs no
+/// `--version` run. The spec carries the session binding, the bound command and
+/// a ledger in the session's capture directory, and a version the hook probe
+/// already read is reused rather than probed again.
+#[tokio::test]
+async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent() {
+    use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    let binding = notification_hook_binding(
+        Some("ses_m9"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bindable");
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+
+    for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
+        assert!(
+            monitor_bootstrap_for_launch(agent, &claude, ah.clone(), Some(&binding), proxied, None)
+                .await
+                .is_none(),
+            "{agent:?} proxied={proxied} gets no bootstrap"
+        );
+    }
+    assert_eq!(
+        claude.probes(),
+        0,
+        "a launch the bootstrap cannot apply to probes nothing"
+    );
+
+    let (spec, launch) = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah.clone(),
+        Some(&binding),
+        true,
+        None,
+    )
+    .await
+    .expect("claude-code 2.1.272 behind a proxy is bootstrapped");
+    assert_eq!(claude.probes(), 1);
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(spec.agent, "claude_code");
+    assert_eq!(spec.agent_version, "2.1.272");
+    assert_eq!(spec.session_id, "ses_m9");
+    assert_eq!(
+        spec.org_id, "org_a",
+        "the proxy reads the session's presence in the organization the launcher authenticated"
+    );
+    let pinned = spec
+        .conversation
+        .as_ref()
+        .and_then(|conversation| conversation.pinned_id.clone())
+        .expect("a conversation id is pinned for Claude Code");
+    assert!(uuid::Uuid::parse_str(&pinned).is_ok(), "{pinned}");
+    assert_eq!(
+        launch.conversation_id.as_deref(),
+        Some(pinned.as_str()),
+        "the adapter starts the conversation the proxy will recognise"
+    );
+    assert_eq!(launch.command, spec.command);
+    assert_eq!(launch.permission_tool.as_deref(), Some("Bash"));
+    assert_eq!(spec.tool.name, "Monitor");
+    assert_eq!(
+        spec.database,
+        Some(PathBuf::from("/var/lib/ah/daemon.sqlite"))
+    );
+    assert!(
+        spec.command.contains("--session=ses_m9")
+            && spec.command.contains("--database=/var/lib/ah/daemon.sqlite")
+            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+        "{}",
+        spec.command
+    );
+    let ledger = spec.ledger.as_ref().expect("a ledger");
+    assert!(
+        ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
+        "{}",
+        ledger.display()
+    );
+    assert_eq!(
+        ledger.parent(),
+        Some(
+            crate::agent_launchers::request_capture_out_dir(AgentSoftware::Claude, "ses_m9")
+                .as_path()
+        ),
+        "the ledger sits in the session's capture directory, beside its other capture records"
+    );
+
+    let reused = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah.clone(),
+        Some(&binding),
+        true,
+        Some(Some("2.1.272".to_string())),
+    )
+    .await
+    .expect("reused");
+    assert_eq!(claude.probes(), 1, "an already-probed version is reused");
+    assert_ne!(
+        reused.0.conversation, spec.conversation,
+        "every launch pins a conversation id of its own"
+    );
+
+    for behaviour in [
+        VersionProbeBehaviour::Reports("2.1.139"),
+        VersionProbeBehaviour::Reports("2.1.301"),
+        VersionProbeBehaviour::Fails,
+    ] {
+        let agent = VersionProbeAgent::new(behaviour);
+        assert!(
+            monitor_bootstrap_for_launch(
+                AgentSoftware::Claude,
+                &agent,
+                ah.clone(),
+                Some(&binding),
+                true,
+                None
+            )
+            .await
+            .is_none(),
+            "a version outside the verified range, or none, degrades"
+        );
+    }
+    assert!(
+        monitor_bootstrap_for_launch(AgentSoftware::Claude, &claude, ah, None, true, None)
+            .await
+            .is_none(),
+        "without a session binding the command could not name its session"
+    );
+}
+
+/// Agent Notification Channel M5: the Active Proxy note is resolved for a
+/// proxied `proxy-inject` session (its delivery) and a `native-stream` session
+/// (Claude Code in its verified range: the fallback until its own monitor
+/// attaches, the two sharing reader positions), never for a `native-hook`
+/// session (Codex in its verified range). A version outside a verified range degrades to
+/// `proxy-inject`, an agent with no verified row is `proxy-inject` without a
+/// probe, and the spec names the session, the daemon database and a ledger in
+/// the session's capture directory.
+#[tokio::test]
+async fn the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_only() {
+    use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
+    let binding = notification_hook_binding(
+        Some("ses_m5"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bindable");
+
+    let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert!(
+        proxy_note_for_launch(AgentSoftware::Codex, &codex, Some(&binding), true, None)
+            .await
+            .is_none(),
+        "Codex 0.162.1 is served by its hook, so it gets no note"
+    );
+    assert_eq!(codex.probes(), 1, "the tier depends on the version");
+    // A native-stream session gets the note as its fallback until its own
+    // monitor attaches (the bootstrap needs a request that offers the tool).
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let fallback =
+        proxy_note_for_launch(AgentSoftware::Claude, &claude, Some(&binding), true, None)
+            .await
+            .expect("a native-stream session gets the note as its fallback");
+    assert_eq!(fallback.agent, "claude_code");
+
+    let unverified = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.0"));
+    let spec = proxy_note_for_launch(
+        AgentSoftware::Codex,
+        &unverified,
+        Some(&binding),
+        true,
+        None,
+    )
+    .await
+    .expect("a Codex outside its verified hook range falls back to proxy-inject");
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(spec.agent, "codex");
+    assert_eq!(spec.agent_version.as_deref(), Some("0.162.0"));
+    assert_eq!(spec.session_id, "ses_m5");
+    assert_eq!(spec.database, PathBuf::from("/var/lib/ah/daemon.sqlite"));
+    let ledger = spec.ledger.as_ref().expect("a ledger");
+    assert!(
+        ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
+        "{}",
+        ledger.display()
+    );
+    assert_eq!(
+        ledger.parent(),
+        Some(
+            crate::agent_launchers::request_capture_out_dir(AgentSoftware::Codex, "ses_m5")
+                .as_path()
+        )
+    );
+
+    let failed_probe = VersionProbeAgent::new(VersionProbeBehaviour::Fails);
+    assert!(
+        proxy_note_for_launch(
+            AgentSoftware::Claude,
+            &failed_probe,
+            Some(&binding),
+            true,
+            None
+        )
+        .await
+        .is_some(),
+        "an unreported version degrades the verified stream tool to proxy-inject"
+    );
+
+    let goose = VersionProbeAgent::new(VersionProbeBehaviour::Reports("1.0.0"));
+    let spec = proxy_note_for_launch(AgentSoftware::Goose, &goose, Some(&binding), true, None)
+        .await
+        .expect("Goose has no native tier");
+    assert_eq!(spec.agent, "goose");
+    assert_eq!(
+        goose.probes(),
+        0,
+        "an agent with no verified row is not probed"
+    );
+
+    let reused = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert!(
+        proxy_note_for_launch(
+            AgentSoftware::Codex,
+            &reused,
+            Some(&binding),
+            true,
+            Some(Some("0.162.0".to_string()))
+        )
+        .await
+        .is_some(),
+        "an already-probed version decides the tier"
+    );
+    assert_eq!(reused.probes(), 0, "and is not probed again");
+
+    assert!(
+        proxy_note_for_launch(AgentSoftware::Goose, &goose, Some(&binding), false, None)
+            .await
+            .is_none(),
+        "unproxied, nothing can add a note"
+    );
+    assert!(
+        proxy_note_for_launch(AgentSoftware::Goose, &goose, None, true, None)
+            .await
+            .is_none(),
+        "without a session binding the proxy could not find the queue"
+    );
+}
+
 /// The hook is bound to the launch's session and to the daemon database
 /// resolved before the internal scrub, made absolute because the hook runs in
 /// the agent's working directory; anything that cannot be bound leaves the
@@ -11489,6 +11813,175 @@ fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
     );
 }
 
+/// A sandboxed launch binds the hook to a live drain endpoint scoped to the
+/// binding's own session and organization: the socket the binding names
+/// exists and answers for exactly that session, and the endpoint is gone once
+/// the launch drops it. No binding, no endpoint.
+///
+/// Fails if `bind_notification_drain_endpoint` stops adding the socket to the
+/// binding (the statically sandboxed hook falls back to the denied database
+/// write) or scopes the endpoint to anything but the binding's session.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag unit
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() {
+    use crate::notification_drain::{DrainResponse, request_drain};
+
+    assert!(matches!(
+        bind_notification_drain_endpoint(None),
+        (None, None)
+    ));
+
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let binding = notification_hook_binding(
+        Some("ses_01"),
+        Ok(scratch.path().join("absent-daemon.sqlite")),
+        "org_a",
+    );
+    let (bound, endpoint) = bind_notification_drain_endpoint(binding);
+    let bound = bound.expect("the binding survives");
+    let endpoint = endpoint.expect("an endpoint is bound");
+    assert_eq!(bound.endpoint(), Some(endpoint.socket_path()));
+    assert_eq!(bound.session_id(), "ses_01");
+    // The database does not exist, so the endpoint — reached through the path
+    // the binding names — refuses, naming the database it is scoped to.
+    match request_drain(bound.endpoint().expect("endpoint")).await {
+        Ok(DrainResponse::Refused { reason }) => {
+            assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
+        }
+        other => panic!("the bound endpoint must answer for its own scope: {other:?}"),
+    }
+    let dir = endpoint.socket_dir().to_path_buf();
+    drop(endpoint);
+    assert!(!dir.exists(), "the endpoint is torn down with the launch");
+}
+
+/// Agent Notification Channel M5: a proxy note whose transparent-capture
+/// proxy runs in the local sandbox is pointed at a live drain endpoint scoped
+/// to the note's session, organization and database, for the `proxy-inject`
+/// reader — never the hook's — and the endpoint is gone once the launch drops
+/// it.
+///
+/// Fails if `bind_proxy_note_drain_endpoint` stops putting the socket into the
+/// spec (the sandboxed proxy falls back to the denied database write) or binds
+/// the endpoint for another reader or scope.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag unit
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint() {
+    use crate::notification_drain::{
+        DrainOp, DrainReader, DrainRequest, DrainResponse, ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+        exchange,
+    };
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let mut spec = ah_domain_types::proxy_note::ProxyNoteSpec {
+        agent: "goose".into(),
+        agent_version: None,
+        session_id: "ses_m5".into(),
+        org_id: "org_a".into(),
+        database: scratch.path().join("absent-daemon.sqlite"),
+        ledger: None,
+        endpoint: None,
+    };
+    let endpoint = bind_proxy_note_drain_endpoint(&mut spec).expect("an endpoint is bound");
+    assert_eq!(spec.endpoint.as_deref(), Some(endpoint.socket_path()));
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(endpoint.reader(), DrainReader::ProxyInject);
+    assert_eq!(
+        endpoint.handoff_environment()[0].0,
+        ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+        "handed down under the note's variable, not the hook's"
+    );
+    let peek = DrainRequest::phase(DrainOp::Peek, None, None);
+    match exchange(spec.endpoint.as_deref().expect("endpoint"), &peek).await {
+        Ok(DrainResponse::Refused { reason }) => {
+            assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
+        }
+        other => panic!("the bound endpoint must answer for its own scope: {other:?}"),
+    }
+    let dir = endpoint.socket_dir().to_path_buf();
+    drop(endpoint);
+    assert!(!dir.exists(), "the endpoint is torn down with the launch");
+}
+
+/// Agent Notification Channel M5: the session's own monitor, inside this
+/// launch's local sandbox, is given a live monitor endpoint scoped to the
+/// binding's session, organization and database, for the `monitor` reader —
+/// never the note's or the hook's — handed down under its own variable. And a
+/// note is handed only to a session whose monitor can record: never inside
+/// this launch's own Linux sandbox without that endpoint, and elsewhere only
+/// when this process (whose privileges the agent inherits) can write the
+/// database.
+///
+/// Fails if `bind_monitor_drain_endpoint` binds for another reader or scope,
+/// or if `own_monitor_can_record` answers "yes" for a monitor that could
+/// record neither through an endpoint nor in the database (the note would
+/// then deliver every event that monitor streams).
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag unit
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint() {
+    use crate::notification_drain::{
+        DrainOp, DrainReader, DrainRequest, DrainResponse, ENV_NOTIFICATION_MONITOR_SOCKET,
+        exchange,
+    };
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let database = scratch.path().join("absent-daemon.sqlite");
+    let binding = ah_agents::notification_capability::HookBinding::new("ses_m5", database.clone())
+        .and_then(|binding| binding.with_tenant("org_a"))
+        .expect("binding");
+    let endpoint = bind_monitor_drain_endpoint(&binding).expect("an endpoint is bound");
+    assert_eq!(endpoint.reader(), DrainReader::Monitor);
+    assert_eq!(
+        endpoint.handoff_environment(),
+        [
+            (
+                ENV_NOTIFICATION_MONITOR_SOCKET,
+                endpoint.socket_path().to_string_lossy().into_owned()
+            ),
+            (
+                crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                "ses_m5".to_string()
+            ),
+        ]
+    );
+    let record = DrainRequest::monitor(DrainOp::RecordDelivery, Some(0));
+    match exchange(endpoint.socket_path(), &record).await {
+        Ok(DrainResponse::Refused { reason }) => {
+            assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
+        }
+        other => panic!("the bound endpoint must answer for its own scope: {other:?}"),
+    }
+    let dir = endpoint.socket_dir().to_path_buf();
+    drop(endpoint);
+    assert!(!dir.exists(), "the endpoint is torn down with the launch");
+
+    // Without an endpoint: never in this launch's own Linux sandbox; else
+    // as this process can write the database.
+    let writable = scratch.path().join("daemon.sqlite");
+    drop(
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&writable)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("create a database"),
+    );
+    assert!(!own_monitor_can_record(true, &writable).await);
+    assert!(own_monitor_can_record(false, &writable).await);
+}
+
 /// The sandbox environment keeps the session's tenant — the notification
 /// queue's in-session readers resolve the session within it — and admits a
 /// notification-hook binding only as an explicit entry from the adapter,
@@ -11497,7 +11990,7 @@ fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
 #[test]
 fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
     use ah_agents::notification_capability::{
-        BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+        BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
     };
     let parent = vec![
         ("AH_TENANT_ID".to_string(), "org_b".to_string()),
@@ -11506,6 +11999,10 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
         (
             BOUND_DATABASE_ENV.to_string(),
             "/parent/daemon.sqlite".to_string(),
+        ),
+        (
+            BOUND_ENDPOINT_ENV.to_string(),
+            "/run/parent/drain.sock".to_string(),
         ),
     ];
     let inherited: BTreeMap<_, _> =
@@ -11519,6 +12016,7 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
     assert!(!inherited.contains_key(BOUND_SESSION_ENV), "{inherited:?}");
     assert!(!inherited.contains_key(BOUND_DATABASE_ENV), "{inherited:?}");
     assert!(!inherited.contains_key(BOUND_TENANT_ENV), "{inherited:?}");
+    assert!(!inherited.contains_key(BOUND_ENDPOINT_ENV), "{inherited:?}");
 
     let explicit: BTreeMap<_, _> = build_sandbox_process_environment(
         parent,
@@ -11527,6 +12025,10 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
             (
                 BOUND_DATABASE_ENV.to_string(),
                 Some("/child/daemon.sqlite".to_string()),
+            ),
+            (
+                BOUND_ENDPOINT_ENV.to_string(),
+                Some("/run/child/drain.sock".to_string()),
             ),
         ],
     )
@@ -11539,5 +12041,9 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
     assert_eq!(
         explicit.get(BOUND_DATABASE_ENV).map(String::as_str),
         Some("/child/daemon.sqlite")
+    );
+    assert_eq!(
+        explicit.get(BOUND_ENDPOINT_ENV).map(String::as_str),
+        Some("/run/child/drain.sock")
     );
 }

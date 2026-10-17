@@ -76,7 +76,9 @@ a local capability; a session on another machine takes its prompt up front
 
 1. **Do not poll.** A working session and a wedged one look identical from
    outside. Start `ah agent monitor` once, in the background, and act on what it
-   delivers; nothing starts it for you. Its silence means healthy only where a
+   delivers. Unless your first turn carries Agent Harbor's `[Agent Harbor]`
+   note that it started one for you (a proxied Claude Code launch), nothing
+   starts it for you. Its silence means healthy only where a
    detector exists — today `session.slow` exists only for `ah review`, so for a
    core-loop session check each turn's result yourself
    ([Notifications](agentic-development/Notifications.md)).

@@ -1319,44 +1319,14 @@ fn build_server_tls_from_shared_issuer_inner(
     };
     let spiffe_id = format!("spiffe://ah.local/ah/serve/{}", hostname);
 
-    // Default DNS SANs the in-VM client may target: localhost (loopback
-    // dev) + the loopback IP literal. If `--fleet-listen` resolved to
-    // an interface address, add that too so a client dialing by IP/host
-    // passes the rustls `ServerName` check.
-    let mut sans: Vec<String> = vec![
-        "localhost".to_string(),
-        "127.0.0.1".to_string(),
-        // QEMU user networking exposes the host to Linux guests at this
-        // fixed gateway. VM sessions rewrite loopback fleet URLs to it,
-        // so the development fleet cert must be valid for that TLS name.
-        "10.0.2.2".to_string(),
-    ];
-    if !hostname.is_empty() {
-        sans.push(hostname.clone());
-    }
-    if let Some(addr_str) = bind_addr {
-        if let Some(host_part) = parse_bind_host(addr_str) {
-            if !host_part.is_empty()
-                && host_part != "0.0.0.0"
-                && host_part != "::"
-                && !sans.contains(&host_part)
-            {
-                sans.push(host_part);
-            }
-        }
-    }
-    // For dev `0.0.0.0` binds the client may dial another bridge IP
-    // (e.g. `192.168.64.1` on macOS Tart). Operators export
-    // `AH_FLEET_SERVER_EXTRA_SANS=ip1,ip2,...` to attach extra SANs the
-    // build script can't infer.
-    if let Ok(extra) = std::env::var("AH_FLEET_SERVER_EXTRA_SANS") {
-        for s in extra.split(',') {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() && !sans.contains(&trimmed.to_string()) {
-                sans.push(trimmed.to_string());
-            }
-        }
-    }
+    let gateway_url = std::env::var("AH_EXECUTOR_GATEWAY_URL").ok();
+    let extra_sans = std::env::var("AH_FLEET_SERVER_EXTRA_SANS").ok();
+    let sans = fleet_server_sans(
+        &hostname,
+        bind_addr,
+        gateway_url.as_deref(),
+        extra_sans.as_deref(),
+    );
 
     // 30-day TTL: dev-mode certs are short-lived enough to discourage
     // production reuse but long enough not to expire across a typical
@@ -1399,6 +1369,214 @@ fn build_server_tls_from_shared_issuer_inner(
         server_config,
         rotator: None,
     })
+}
+
+/// QUIC application error code of the CONNECTION_CLOSE a hub sends its
+/// executors when it shuts down in an orderly way. `0` is "no error": the
+/// executor treats it like any other lost connection and reconnects.
+const FLEET_SHUTDOWN_CLOSE_CODE: u32 = 0;
+
+/// Reason phrase of [`FLEET_SHUTDOWN_CLOSE_CODE`].
+const FLEET_SHUTDOWN_CLOSE_REASON: &[u8] = b"hub shutting down";
+
+/// How long an orderly shutdown waits for the fleet CONNECTION_CLOSE frames to
+/// be delivered before the process exits regardless.
+const FLEET_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The fleet QUIC endpoint, published by [`AccessPointArgs::run_fleet_service`]
+/// once it is bound, so the process can close it when it shuts down.
+///
+/// Self-Hosted-Fleet M3: an executor only learns that its hub went away from a
+/// QUIC CONNECTION_CLOSE, a stateless reset, or its idle timeout (hours). A hub
+/// with `--server-token-key` can reset stale connections after a restart; one
+/// without it cannot, so on SIGTERM/SIGINT the hub closes every fleet
+/// connection with an application close ([`Self::close_gracefully`]) before
+/// it exits, and executors reconnect as soon as a hub is back.
+#[derive(Clone, Default)]
+struct FleetEndpointHandle(Arc<std::sync::OnceLock<Endpoint>>);
+
+impl FleetEndpointHandle {
+    fn publish(&self, endpoint: &Endpoint) {
+        // Set once per process; a second fleet listener is not a thing.
+        let _ = self.0.set(endpoint.clone());
+    }
+
+    /// Close every fleet connection with an application close (RFC 9000
+    /// §10.2, <https://www.rfc-editor.org/rfc/rfc9000#section-10.2>) and wait,
+    /// at most `drain_timeout`, until the CONNECTION_CLOSE frames are sent.
+    /// A no-op when the endpoint was never bound.
+    async fn close_gracefully(&self, drain_timeout: Duration) {
+        let Some(endpoint) = self.0.get() else {
+            return;
+        };
+        let open = endpoint.open_connections();
+        endpoint.close(
+            quinn::VarInt::from_u32(FLEET_SHUTDOWN_CLOSE_CODE),
+            FLEET_SHUTDOWN_CLOSE_REASON,
+        );
+        if tokio::time::timeout(drain_timeout, endpoint.wait_idle()).await.is_err() {
+            warn!(
+                open_connections = open,
+                "fleet connections did not drain before shutdown; executors will reconnect \
+                 when their connection times out"
+            );
+        } else {
+            info!(
+                closed_connections = open,
+                "closed fleet executor connections for shutdown"
+            );
+        }
+    }
+}
+
+/// Log how the unified REST/daemon runtime ended inside a service `select!`.
+/// It returns `Ok` only after an orderly shutdown request (SIGTERM/SIGINT),
+/// which is not an error worth alarming an operator with.
+fn log_unified_runtime_exit(result: Result<()>) -> Result<()> {
+    match &result {
+        Ok(()) => info!("unified REST/daemon runtime stopped; shutting down the fleet services"),
+        Err(_) => error!("Unified REST/daemon runtime terminated unexpectedly"),
+    }
+    result
+}
+
+/// HMAC-SHA256 key for QUIC stateless resets (RFC 9000 §10.3,
+/// <https://www.rfc-editor.org/rfc/rfc9000#section-10.3>), implementing
+/// quinn's [`quinn::crypto::HmacKey`] without pulling in a second crypto
+/// backend. quinn derives each connection ID's reset token by signing the ID
+/// with this key; keeping the key stable across restarts is what lets a
+/// restarted hub's resets be accepted (see
+/// `TokenSigningKey::quic_stateless_reset_key`).
+struct StatelessResetKey {
+    key: [u8; 32],
+}
+
+impl StatelessResetKey {
+    fn new(key: &[u8; 32]) -> Self {
+        Self { key: *key }
+    }
+
+    fn mac(&self) -> hmac::Hmac<sha2::Sha256> {
+        use hmac::Mac as _;
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.key)
+            .expect("HMAC-SHA256 accepts any key length")
+    }
+}
+
+impl Drop for StatelessResetKey {
+    fn drop(&mut self) {
+        // Best-effort scrub; the derived key is secret.
+        self.key.iter_mut().for_each(|byte| *byte = 0);
+    }
+}
+
+impl quinn::crypto::HmacKey for StatelessResetKey {
+    fn sign(&self, data: &[u8], signature_out: &mut [u8]) {
+        use hmac::Mac as _;
+        let mut mac = self.mac();
+        mac.update(data);
+        let tag = mac.finalize().into_bytes();
+        let len = signature_out.len().min(tag.len());
+        signature_out[..len].copy_from_slice(&tag[..len]);
+    }
+
+    fn signature_len(&self) -> usize {
+        32
+    }
+
+    fn verify(&self, data: &[u8], signature: &[u8]) -> Result<(), quinn::crypto::CryptoError> {
+        use hmac::Mac as _;
+        let mut mac = self.mac();
+        mac.update(data);
+        mac.verify_slice(signature).map_err(|_| quinn::crypto::CryptoError)
+    }
+}
+
+/// Random 8-byte connection IDs without per-process validation — the
+/// behavior of quinn's `RandomConnectionIdGenerator`, which quinn does not
+/// re-export. The default `HashedConnectionIdGenerator` only answers packets
+/// whose CID it signed itself, so after a restart it would drop an executor's
+/// packets for the old connection instead of sending the stateless reset that
+/// tells the executor to reconnect. Resets stay rate-limited by quinn
+/// (`EndpointConfig::min_reset_interval`) and are always smaller than the
+/// packet that provoked them, so they cannot be used for amplification.
+struct UnvalidatedCidGenerator;
+
+impl quinn::ConnectionIdGenerator for UnvalidatedCidGenerator {
+    fn generate_cid(&mut self) -> quinn::ConnectionId {
+        let mut bytes = [0u8; 8];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+        quinn::ConnectionId::new(&bytes)
+    }
+
+    fn cid_len(&self) -> usize {
+        8
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// The names the fleet QUIC server certificate is valid for.
+///
+/// An executor verifies the server certificate against the host of the
+/// fleet URL it dials, so every name an executor may be given must be here:
+///
+/// - `localhost`, `127.0.0.1` (loopback development), and the QEMU
+///   user-networking host gateway `10.0.2.2` (VM sessions rewrite loopback
+///   fleet URLs to it);
+/// - the machine's host name (`hostname`);
+/// - the `--fleet-listen` host, unless it is a wildcard;
+/// - the host of the advertised gateway URL (`AH_EXECUTOR_GATEWAY_URL`) —
+///   Self-Hosted-Fleet M3: a hub listening on `0.0.0.0` hands executors this
+///   URL, often an IP address, and the certificate must cover it or every
+///   enrollment by IP fails the TLS name check;
+/// - `extra_sans` (`AH_FLEET_SERVER_EXTRA_SANS`, comma-separated) for names
+///   nothing above can infer.
+///
+/// IP literals become IP-address SANs and everything else DNS SANs (rcgen's
+/// `CertificateParams::new` makes that split).
+fn fleet_server_sans(
+    hostname: &str,
+    bind_addr: Option<&str>,
+    gateway_url: Option<&str>,
+    extra_sans: Option<&str>,
+) -> Vec<String> {
+    let mut sans: Vec<String> = Vec::new();
+    let mut push = |name: String| {
+        if !name.is_empty() && !sans.contains(&name) {
+            sans.push(name);
+        }
+    };
+    for default in ["localhost", "127.0.0.1", "10.0.2.2"] {
+        push(default.to_string());
+    }
+    push(hostname.to_string());
+    if let Some(host) = bind_addr.and_then(parse_bind_host) {
+        if host != "0.0.0.0" && host != "::" {
+            push(host);
+        }
+    }
+    if let Some(host) = gateway_url.and_then(gateway_url_host) {
+        push(host);
+    }
+    for extra in extra_sans.unwrap_or_default().split(',') {
+        push(extra.trim().to_string());
+    }
+    sans
+}
+
+/// The host of a gateway URL as a certificate name: a bare IP literal (IPv6
+/// without brackets) or a DNS name. `None` for an unparsable URL or one
+/// without a host; the server still starts, and executors dialing that URL
+/// fail the TLS name check exactly as before.
+fn gateway_url_host(url: &str) -> Option<String> {
+    match url::Url::parse(url.trim()).ok()?.host()? {
+        url::Host::Domain(domain) => Some(domain.to_string()),
+        url::Host::Ipv4(ip) => Some(ip.to_string()),
+        url::Host::Ipv6(ip) => Some(ip.to_string()),
+    }
 }
 
 fn parse_bind_host(addr_str: &str) -> Option<String> {
@@ -1477,22 +1655,35 @@ pub struct FleetServerIdentityArgs {
     #[arg(long = "server-ca")]
     pub server_ca: Option<PathBuf>,
 
-    /// SC22 D2: PEM-encoded CA certificate used to mint SVIDs handed
-    /// out via `POST /api/v1/executors/enroll`. When set together with
-    /// `--server-ca-key`, the in-process SvidIssuer is constructed
-    /// from these PEMs instead of a fresh self-signed CA. The fleet
-    /// QUIC leaf cert then chains to THIS CA, so an enrolled
-    /// executor's SVID and the QUIC server's cert share a trust root
-    /// without operator-managed PEM rotation between subsystems.
-    /// Honored in `files` and `spiffe` modes; ignored in `dev` mode
-    /// (which derives an ephemeral CA per process).
+    /// Persistent executor SVID CA certificate (PEM). With
+    /// `--server-ca-key`, the CA that signs the SVIDs handed out via
+    /// `POST /api/v1/executors/enroll` and the fleet QUIC server
+    /// certificate is loaded from these files instead of being
+    /// generated per process, so enrollments survive restarts and
+    /// upgrades (Self-Hosted-Fleet.md §3.3). When both files are absent
+    /// the server generates them on first start (mode 0600); a
+    /// certificate whose key is missing is refused. Honored in every
+    /// identity mode.
     #[arg(long = "server-ca-cert")]
     pub server_ca_cert: Option<PathBuf>,
 
-    /// SC22 D2: PEM-encoded private key matching `--server-ca-cert`.
-    /// Required when `--server-ca-cert` is set.
+    /// Private key (PEM) of the persistent executor CA. Required with
+    /// `--server-ca-cert`.
     #[arg(long = "server-ca-key", requires = "server_ca_cert")]
     pub server_ca_key: Option<PathBuf>,
+
+    /// Persistent token-signing key file. Bootstrap tokens (and, on an
+    /// API-key server without `AH_JWT_SECRET`, exchanged login sessions)
+    /// are signed with keys derived from it, so they stay valid across
+    /// restarts. Generated on first start (mode 0600) when absent.
+    #[arg(long = "server-token-key")]
+    pub server_token_key: Option<PathBuf>,
+
+    /// Set by roles that must share operator-provisioned identity material
+    /// (the production executor gateway): absent CA or token-key files are
+    /// an error there instead of being generated.
+    #[arg(skip)]
+    pub require_existing_identity: bool,
 
     /// Path to the SPIFFE Workload API Unix socket (spiffe mode).
     #[arg(long = "server-spiffe-socket")]
@@ -1519,6 +1710,16 @@ pub struct ExecutorPolicyArgs {
 }
 
 impl FleetServerIdentityArgs {
+    /// Whether absent persistent identity material may be generated.
+    fn generation_policy(&self) -> ah_rest_server::enrollment::persistent::GenerationPolicy {
+        use ah_rest_server::enrollment::persistent::GenerationPolicy;
+        if self.require_existing_identity {
+            GenerationPolicy::RequireExisting
+        } else {
+            GenerationPolicy::GenerateIfAbsent
+        }
+    }
+
     fn default_executor_spiffe_pattern(&self) -> Option<String> {
         if self.mode != FleetServerIdentityMode::Spiffe {
             return None;
@@ -1865,6 +2066,9 @@ impl AccessPointArgs {
 
         self.no_rest = true;
         self.no_access_point_loop = true;
+        // A gateway pool shares the deployment's CA; a gateway that minted its
+        // own because a path was mistyped would reject every executor.
+        self.fleet_identity.require_existing_identity = true;
         info!(%node_id, "starting dedicated production executor-gateway role");
         self.run().await
     }
@@ -1984,14 +2188,11 @@ impl AccessPointArgs {
             // through `POST /api/v1/executors/enroll` chains back to a
             // CA the fleet QUIC verifier trusts.
             //
-            // SC22 D2: when the operator passes `--server-ca-cert` +
-            // `--server-ca-key`, use those PEMs as the CA materials
-            // instead of minting a fresh self-signed CA on each
-            // process start. The `dev` identity mode keeps the
-            // ephemeral CA (it's the documented default); `files` and
-            // `spiffe` modes honor the override so the REST-stack-
-            // minted SVIDs share a trust root with the operator-
-            // supplied fleet QUIC leaf cert.
+            // Self-Hosted-Fleet M3: when the operator passes
+            // `--server-ca-cert` + `--server-ca-key` (any identity mode),
+            // the CA is the persistent one at those paths — generated on
+            // first start — instead of a fresh self-signed CA per process,
+            // so enrollments survive restarts.
             let shared_svid_issuer = std::sync::Arc::new(
                 self.build_shared_svid_issuer().await.context("construct shared SvidIssuer")?,
             );
@@ -2085,6 +2286,8 @@ impl AccessPointArgs {
             // PostgreSQL production store used by a gateway pool.
             let database = self.open_fleet_database().await?;
 
+            let fleet_endpoint = FleetEndpointHandle::default();
+
             let fleet_future = self.run_fleet_service(
                 fleet_listen_addr.clone(),
                 fleet_inventory.clone(),
@@ -2095,10 +2298,11 @@ impl AccessPointArgs {
                 Some(shared_executor_router.clone()),
                 Some(shared_host_registry.clone()),
                 pid_file_path,
+                fleet_endpoint.clone(),
             );
 
             // Optionally start HTTP CONNECT service for SSH tunneling
-            if let Some(connect_addr) = &self.fleet_connect_listen {
+            let result = if let Some(connect_addr) = &self.fleet_connect_listen {
                 let connect_auth_token = self.resolve_fleet_connect_token()?;
                 let connect_future = self.run_http_connect_service(
                     connect_addr.clone(),
@@ -2120,10 +2324,7 @@ impl AccessPointArgs {
                         error!("HTTP CONNECT service terminated unexpectedly");
                         result
                     }
-                    result = unified_future => {
-                        error!("Unified REST/daemon runtime terminated unexpectedly");
-                        result
-                    }
+                    result = unified_future => log_unified_runtime_exit(result),
                 }
             } else {
                 // Use tokio::select! to run all three services concurrently.
@@ -2137,12 +2338,11 @@ impl AccessPointArgs {
                         error!("Fleet service terminated unexpectedly");
                         result
                     }
-                    result = unified_future => {
-                        error!("Unified REST/daemon runtime terminated unexpectedly");
-                        result
-                    }
+                    result = unified_future => log_unified_runtime_exit(result),
                 }
-            }
+            };
+            fleet_endpoint.close_gracefully(FLEET_SHUTDOWN_DRAIN_TIMEOUT).await;
+            result
         } else {
             // ACP-only mode (backward compatible)
             self.run_acp_loop(listener, agents, idx, registry, agent_pool).await
@@ -2237,6 +2437,7 @@ impl AccessPointArgs {
             executor_presence: shared_executor_presence,
             host_registry: shared_host_registry,
             executor_session_router: shared_executor_router,
+            token_signing_key: self.load_token_signing_key().await?,
         })
     }
 
@@ -2321,6 +2522,7 @@ impl AccessPointArgs {
             executor_presence: shared_executor_presence,
             host_registry: shared_host_registry,
             executor_session_router: shared_executor_router,
+            token_signing_key: self.load_token_signing_key().await?,
         })
     }
 
@@ -2395,6 +2597,8 @@ impl AccessPointArgs {
 
         let database = self.open_fleet_database().await?;
 
+        let fleet_endpoint = FleetEndpointHandle::default();
+
         let fleet_future = self.run_fleet_service(
             fleet_listen_addr,
             fleet_inventory,
@@ -2405,9 +2609,10 @@ impl AccessPointArgs {
             Some(shared_executor_router),
             Some(shared_host_registry),
             pid_file_path,
+            fleet_endpoint.clone(),
         );
 
-        if let Some(connect_addr) = &self.fleet_connect_listen {
+        let result = if let Some(connect_addr) = &self.fleet_connect_listen {
             let connect_auth_token = self.resolve_fleet_connect_token()?;
             let connect_future = self.run_http_connect_service(
                 connect_addr.clone(),
@@ -2424,10 +2629,7 @@ impl AccessPointArgs {
                     error!("HTTP CONNECT service terminated unexpectedly");
                     result
                 }
-                result = unified_future => {
-                    error!("Unified REST/daemon runtime terminated unexpectedly");
-                    result
-                }
+                result = unified_future => log_unified_runtime_exit(result),
             }
         } else {
             tokio::select! {
@@ -2435,12 +2637,14 @@ impl AccessPointArgs {
                     error!("Fleet service terminated unexpectedly");
                     result
                 }
-                result = unified_future => {
-                    error!("Unified REST/daemon runtime terminated unexpectedly");
-                    result
-                }
+                result = unified_future => log_unified_runtime_exit(result),
             }
-        }
+        };
+        // Self-Hosted-Fleet M3: an orderly stop (the unified runtime returns
+        // after SIGTERM/SIGINT) tells every connected executor, so it
+        // reconnects as soon as a hub is back instead of after its idle timeout.
+        fleet_endpoint.close_gracefully(FLEET_SHUTDOWN_DRAIN_TIMEOUT).await;
+        result
     }
 
     /// Run the ACP IPC listener loop
@@ -2541,6 +2745,9 @@ impl AccessPointArgs {
         // stack (tests, legacy wiring).
         host_registry: Option<Arc<ah_rest_server::fleet_assignment::DynamicHostRegistry>>,
         pid_file_path: PathBuf,
+        // Receives the bound endpoint so an orderly shutdown can close the
+        // executors' connections ([`FleetEndpointHandle`]).
+        endpoint_handle: FleetEndpointHandle,
     ) -> Result<()> {
         // Log the fleet inventory on startup
         let org_id = {
@@ -2564,13 +2771,34 @@ impl AccessPointArgs {
             rotator,
         } = server_tls;
 
-        // Create QUIC server endpoint
-        let endpoint = Endpoint::server(server_config, parsed_addr)
-            .with_context(|| format!("bind QUIC endpoint at {}", listen_addr))?;
+        // Create QUIC server endpoint. With a persistent hub key, the endpoint's
+        // stateless-reset key is derived from it (Self-Hosted-Fleet M3), so a
+        // restarted hub can tell executors their old connection is gone and
+        // they reconnect at once instead of after the QUIC idle timeout.
+        let endpoint = match self.load_token_signing_key().await? {
+            Some(hub_key) => {
+                let socket = std::net::UdpSocket::bind(parsed_addr)
+                    .with_context(|| format!("bind QUIC endpoint at {}", listen_addr))?;
+                let runtime =
+                    quinn::default_runtime().context("no async runtime for the QUIC endpoint")?;
+                let mut endpoint_config = quinn::EndpointConfig::new(Arc::new(
+                    StatelessResetKey::new(&hub_key.quic_stateless_reset_key()),
+                ));
+                // quinn's default CID generator validates incoming CIDs with a
+                // per-process key, so a restarted endpoint would silently drop the
+                // old connection's packets instead of resetting them.
+                endpoint_config.cid_generator(|| Box::new(UnvalidatedCidGenerator));
+                Endpoint::new(endpoint_config, Some(server_config), socket, runtime)
+                    .with_context(|| format!("start QUIC endpoint at {}", listen_addr))?
+            }
+            None => Endpoint::server(server_config, parsed_addr)
+                .with_context(|| format!("bind QUIC endpoint at {}", listen_addr))?,
+        };
 
         if let Some(rotator) = rotator {
             rotator.spawn(endpoint.clone());
         }
+        endpoint_handle.publish(&endpoint);
 
         let local_addr = endpoint.local_addr()?;
         info!(
@@ -2842,73 +3070,90 @@ impl AccessPointArgs {
         }
     }
 
-    /// SC22 D2: construct the in-process SVID issuer that BOTH the
-    /// REST `/api/v1/executors/enroll` endpoint and the fleet QUIC
-    /// listener anchor against.
+    /// Construct the in-process SVID issuer that BOTH the REST
+    /// `/api/v1/executors/enroll` endpoint and the fleet QUIC listener
+    /// anchor against.
     ///
-    /// Mode mapping:
-    ///
-    /// - `dev`: always a fresh self-signed CA generated at process
-    ///   start. Documented and intentional — `dev` is for loopback
-    ///   workstation use.
-    /// - `files`: when `--server-ca-cert` + `--server-ca-key` are set,
-    ///   load those PEMs into the issuer so leaf SVIDs chain to the
-    ///   operator-managed CA. When unset, fall back to a self-signed
-    ///   CA (legacy behavior).
-    /// - `spiffe`: when `--server-ca-cert` + `--server-ca-key` are
-    ///   set, honor them too — this is the documented path for
-    ///   operators who run SPIRE for the FLEET QUIC leaf but want a
-    ///   distinct (offline) CA for the in-process SVID issuance. When
-    ///   unset, fall back to a self-signed CA; reusing the SPIRE
-    ///   workload-API bundle as a runtime trust root is a follow-up
-    ///   (the SPIRE Workload API exposes a `FetchX509Bundles` RPC
-    ///   that would land the CA cert without supplying a key, which
-    ///   is sufficient for the issuer's VERIFICATION path but not its
-    ///   SIGNING path — that's why SPIFFE mode still needs explicit
-    ///   `--server-ca-*` flags today).
+    /// When `--server-ca-cert` + `--server-ca-key` are set (in any identity
+    /// mode), the issuer is the persistent CA at those paths, generated on
+    /// first start unless this role requires existing material
+    /// (Self-Hosted-Fleet.md §3.3; see
+    /// [`ah_rest_server::enrollment::persistent::load_or_generate_svid_ca`]).
+    /// An operator-provisioned pair from the earlier `files`/`spiffe`
+    /// configuration is loaded unchanged, so that deployment keeps its
+    /// enrollments across the upgrade. Without the flags the issuer is a
+    /// fresh self-signed CA per process — the historical `dev` behavior,
+    /// under which every restart invalidates every enrollment.
     async fn build_shared_svid_issuer(
         &self,
     ) -> Result<ah_rest_server::enrollment::svid::SvidIssuer> {
+        use ah_rest_server::enrollment::persistent::{MaterialOrigin, load_or_generate_svid_ca};
         use ah_rest_server::enrollment::svid::SvidIssuer;
 
-        match self.fleet_identity.mode {
-            FleetServerIdentityMode::Dev => Ok(SvidIssuer::new_self_signed_ca(
-                "AH Server Start Shared CA (dev)",
-            )),
-            FleetServerIdentityMode::Files | FleetServerIdentityMode::Spiffe => {
-                match (
-                    self.fleet_identity.server_ca_cert.as_ref(),
-                    self.fleet_identity.server_ca_key.as_ref(),
-                ) {
-                    (Some(cert_path), Some(key_path)) => {
-                        let cert_pem =
-                            tokio::fs::read_to_string(cert_path).await.with_context(|| {
-                                format!("read --server-ca-cert {}", cert_path.display())
-                            })?;
-                        let key_pem =
-                            tokio::fs::read_to_string(key_path).await.with_context(|| {
-                                format!("read --server-ca-key {}", key_path.display())
-                            })?;
-                        info!(
-                            ca_cert = %cert_path.display(),
-                            "SC22 D2: shared SvidIssuer using operator-supplied CA materials"
-                        );
-                        SvidIssuer::from_pem_materials(&cert_pem, &key_pem)
-                    }
-                    (None, None) => {
-                        // Backwards-compatible default for operators who
-                        // haven't migrated to the SC22 flags yet.
-                        info!(
-                            "SC22 D2: --server-ca-cert/--server-ca-key not provided; \
-                             falling back to ephemeral self-signed CA. Pass both to share \
-                             the CA across REST + fleet QUIC + executor enrollments."
-                        );
-                        Ok(SvidIssuer::new_self_signed_ca("AH Server Start Shared CA"))
-                    }
-                    _ => bail!("--server-ca-cert and --server-ca-key must be supplied together"),
+        match (
+            self.fleet_identity.server_ca_cert.as_ref(),
+            self.fleet_identity.server_ca_key.as_ref(),
+        ) {
+            (Some(cert_path), Some(key_path)) => {
+                let policy = self.fleet_identity.generation_policy();
+                let (cert_path, key_path) = (cert_path.clone(), key_path.clone());
+                let (issuer, origin) = tokio::task::spawn_blocking({
+                    let (cert_path, key_path) = (cert_path.clone(), key_path.clone());
+                    move || load_or_generate_svid_ca(&cert_path, &key_path, policy)
+                })
+                .await
+                .context("join executor CA loader")??;
+                match origin {
+                    MaterialOrigin::Generated => info!(
+                        ca_cert = %cert_path.display(),
+                        ca_key = %key_path.display(),
+                        "generated a persistent executor CA (first start)"
+                    ),
+                    MaterialOrigin::RepairedCertificate => warn!(
+                        ca_cert = %cert_path.display(),
+                        "executor CA certificate was missing; re-derived it from the persisted key"
+                    ),
+                    MaterialOrigin::Loaded => info!(
+                        ca_cert = %cert_path.display(),
+                        "loaded the persistent executor CA"
+                    ),
                 }
+                Ok(issuer)
             }
+            (None, None) => {
+                info!(
+                    "--server-ca-cert/--server-ca-key not provided; using an ephemeral executor \
+                     CA, so enrollments do not survive a restart"
+                );
+                Ok(SvidIssuer::new_self_signed_ca("AH Server Start Shared CA"))
+            }
+            _ => bail!("--server-ca-cert and --server-ca-key must be supplied together"),
         }
+    }
+
+    /// Load (or, on first start, generate) the persistent token-signing key
+    /// named by `--server-token-key`. `None` without the flag.
+    async fn load_token_signing_key(
+        &self,
+    ) -> Result<Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>> {
+        use ah_rest_server::enrollment::persistent::{MaterialOrigin, TokenSigningKey};
+
+        let Some(path) = self.fleet_identity.server_token_key.clone() else {
+            return Ok(None);
+        };
+        let policy = self.fleet_identity.generation_policy();
+        let (key, origin) = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || TokenSigningKey::load_or_generate(&path, policy)
+        })
+        .await
+        .context("join token-signing key loader")??;
+        if origin == MaterialOrigin::Generated {
+            info!(path = %path.display(), "generated a persistent token-signing key (first start)");
+        } else {
+            info!(path = %path.display(), "loaded the persistent token-signing key");
+        }
+        Ok(Some(Arc::new(key)))
     }
 
     async fn build_server_tls(
@@ -5859,6 +6104,130 @@ mod tests {
         args: AccessPointArgs,
     }
 
+    // Self-Hosted-Fleet M3: a hub listening on 0.0.0.0 must present a fleet
+    // certificate valid for the address it advertises in
+    // AH_EXECUTOR_GATEWAY_URL, or executors enrolling by IP fail TLS.
+    #[test]
+    fn fleet_sans_cover_the_gateway_url_host_on_a_wildcard_listener() {
+        let sans = fleet_server_sans(
+            "hub-host",
+            Some("0.0.0.0:4433"),
+            Some("https://192.0.2.10:4433"),
+            None,
+        );
+        assert!(sans.contains(&"192.0.2.10".to_string()), "{sans:?}");
+        assert!(!sans.iter().any(|name| name == "0.0.0.0"), "{sans:?}");
+        assert!(sans.contains(&"hub-host".to_string()));
+        assert!(
+            sans.contains(&"127.0.0.1".to_string()),
+            "loopback stays covered"
+        );
+
+        let v6 = fleet_server_sans(
+            "h",
+            Some("[::]:4433"),
+            Some("https://[2001:db8::7]:4433"),
+            None,
+        );
+        assert!(v6.contains(&"2001:db8::7".to_string()), "{v6:?}");
+        assert!(!v6.iter().any(|name| name == "::"), "{v6:?}");
+
+        let dns = fleet_server_sans(
+            "h",
+            None,
+            Some("https://hub.example.test:4433"),
+            Some(" a , ,b"),
+        );
+        assert!(dns.contains(&"hub.example.test".to_string()), "{dns:?}");
+        assert!(
+            dns.contains(&"a".to_string()) && dns.contains(&"b".to_string()),
+            "{dns:?}"
+        );
+        assert!(!dns.iter().any(|name| name.is_empty()), "{dns:?}");
+
+        // Duplicates collapse; a garbage URL adds nothing and does not fail.
+        let dup = fleet_server_sans(
+            "h",
+            Some("127.0.0.1:1"),
+            Some("not a url"),
+            Some("127.0.0.1"),
+        );
+        assert_eq!(dup.iter().filter(|name| *name == "127.0.0.1").count(), 1);
+    }
+
+    #[test]
+    fn fleet_certificate_carries_the_gateway_ip_as_an_ip_san() {
+        use x509_parser::prelude::*;
+        let issuer = ah_rest_server::enrollment::svid::SvidIssuer::new_self_signed_ca("test ca");
+        let sans = fleet_server_sans(
+            "h",
+            Some("0.0.0.0:4433"),
+            Some("https://192.0.2.10:4433"),
+            None,
+        );
+        let leaf = issuer.issue_leaf("spiffe://ah.local/ah/serve/h", &sans, 60).expect("leaf");
+        let (_, cert) = X509Certificate::from_der(&leaf.cert_der).expect("parse leaf");
+        let san = cert.subject_alternative_name().expect("SAN").expect("SAN present");
+        assert!(
+            san.value
+                .general_names
+                .iter()
+                .any(|name| matches!(name, GeneralName::IPAddress(ip) if *ip == [192, 0, 2, 10])),
+            "the gateway IP must be an IP-address SAN so rustls accepts it as a server name"
+        );
+    }
+
+    // Self-Hosted-Fleet M3: two endpoints built from the same hub key (a hub
+    // and its restarted self) derive identical stateless-reset tokens, so
+    // the restarted hub's resets are accepted by executors.
+    #[test]
+    fn stateless_reset_key_is_stable_and_verifies() {
+        use quinn::crypto::HmacKey as _;
+        let before = StatelessResetKey::new(&[3u8; 32]);
+        let after_restart = StatelessResetKey::new(&[3u8; 32]);
+        let other_hub = StatelessResetKey::new(&[4u8; 32]);
+        let cid = b"connection-id-01";
+        let mut a = vec![0u8; before.signature_len()];
+        let mut b = vec![0u8; after_restart.signature_len()];
+        let mut c = vec![0u8; other_hub.signature_len()];
+        before.sign(cid, &mut a);
+        after_restart.sign(cid, &mut b);
+        other_hub.sign(cid, &mut c);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert!(after_restart.verify(cid, &a).is_ok());
+        assert!(other_hub.verify(cid, &a).is_err());
+    }
+
+    #[test]
+    fn persistent_identity_flags_parse() {
+        let cli = TestCli::try_parse_from([
+            "test",
+            "--server-ca-cert",
+            "/var/lib/hub/ca.crt",
+            "--server-ca-key",
+            "/var/lib/hub/ca.key",
+            "--server-token-key",
+            "/var/lib/hub/token.key",
+        ])
+        .expect("parse");
+        let identity = &cli.args.fleet_identity;
+        assert_eq!(
+            identity.mode,
+            FleetServerIdentityMode::Dev,
+            "honored in the default mode"
+        );
+        assert_eq!(
+            identity.server_token_key.as_deref(),
+            Some(Path::new("/var/lib/hub/token.key"))
+        );
+        assert!(!identity.require_existing_identity);
+        assert_eq!(
+            identity.generation_policy(),
+            ah_rest_server::enrollment::persistent::GenerationPolicy::GenerateIfAbsent
+        );
+    }
+
     struct FailureLog(PathBuf);
 
     impl FailureLog {
@@ -6542,6 +6911,8 @@ mod tests {
                 server_ca: None,
                 server_ca_cert: None,
                 server_ca_key: None,
+                server_token_key: None,
+                require_existing_identity: false,
                 spiffe_socket: None,
                 spiffe_server_id: None,
             },
@@ -6594,6 +6965,8 @@ mod tests {
                 server_ca: None,
                 server_ca_cert: None,
                 server_ca_key: None,
+                server_token_key: None,
+                require_existing_identity: false,
                 spiffe_socket: None,
                 spiffe_server_id: None,
             },

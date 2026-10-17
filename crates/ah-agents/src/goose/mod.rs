@@ -726,6 +726,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 

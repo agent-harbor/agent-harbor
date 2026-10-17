@@ -51,9 +51,9 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, ParentChainGate, SessionEntryType,
-    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
-    reopen_session_file_if_size_changed,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, ParentChainGate,
+    SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
+    SessionWatcherResult, reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
@@ -86,6 +86,8 @@ pub struct ClaudeCodeSessionWatcher {
     /// that has not arrived. Shared with the watch loop so `is_caught_up`
     /// reports "drained" only once the gate is empty too.
     held_records: Arc<AtomicUsize>,
+    /// Entries that failed to parse; see [`EntryParseFailures`].
+    parse_failures: Arc<EntryParseFailures>,
     /// Shutdown signal sender (used to stop the background task)
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -107,6 +109,7 @@ impl ClaudeCodeSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             held_records: Arc::new(AtomicUsize::new(0)),
+            parse_failures: EntryParseFailures::new(),
             shutdown_tx: None,
         }
     }
@@ -342,25 +345,36 @@ impl ClaudeCodeSessionWatcher {
         true
     }
 
+    /// A handle that shares this watcher's path and counters, for the watch
+    /// loop running in a background task.
+    fn shared_handle(&self) -> Self {
+        Self {
+            session_path: self.session_path.clone(),
+            running: Arc::clone(&self.running),
+            offset: Arc::clone(&self.offset),
+            held_records: Arc::clone(&self.held_records),
+            parse_failures: Arc::clone(&self.parse_failures),
+            shutdown_tx: None,
+        }
+    }
+
     /// Watch the file and emit events on the channel.
     ///
     /// This is the main loop that runs in a background task.
+    ///
+    /// `watcher` is a handle sharing the owning watcher's path and counters
+    /// (built by [`Self::shared_handle`]).
     async fn watch_loop(
-        session_path: PathBuf,
-        running: Arc<AtomicBool>,
-        offset: Arc<AtomicU64>,
-        held_records: Arc<AtomicUsize>,
+        watcher: ClaudeCodeSessionWatcher,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
-        let watcher = ClaudeCodeSessionWatcher {
-            session_path: session_path.clone(),
-            running: running.clone(),
-            offset: offset.clone(),
-            held_records: held_records.clone(),
-            shutdown_tx: None,
-        };
+        let session_path = watcher.session_path.clone();
+        let running = Arc::clone(&watcher.running);
+        let offset = Arc::clone(&watcher.offset);
+        let held_records = Arc::clone(&watcher.held_records);
+        let parse_failures = Arc::clone(&watcher.parse_failures);
 
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0u8; 8192]; // Read buffer
@@ -521,9 +535,10 @@ impl ClaudeCodeSessionWatcher {
                                 }
                             }
                             Err(e) => {
-                                warn!(
-                                    "ClaudeCodeSessionWatcher: Error parsing entry at offset {}: {}",
-                                    line_offset, e
+                                parse_failures.record(
+                                    "ClaudeCodeSessionWatcher",
+                                    Some(line_offset),
+                                    &e,
                                 );
                             }
                         }
@@ -589,22 +604,10 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
 
-        let session_path = self.session_path.clone();
-        let running = self.running.clone();
-        let offset = self.offset.clone();
-        let held_records = self.held_records.clone();
+        let watcher = self.shared_handle();
 
         tokio::spawn(async move {
-            Self::watch_loop(
-                session_path,
-                running,
-                offset,
-                held_records,
-                event_tx,
-                shutdown_rx,
-                start_from_end,
-            )
-            .await;
+            Self::watch_loop(watcher, event_tx, shutdown_rx, start_from_end).await;
         });
 
         debug!(
@@ -639,6 +642,10 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 
     /// Bytes consumed is not enough for this watcher: a record whose parent

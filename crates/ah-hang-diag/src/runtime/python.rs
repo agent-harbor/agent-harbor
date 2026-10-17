@@ -111,6 +111,14 @@ impl RuntimeProbe for PythonProbe {
         // Use the platform-specific capture implementation
         capture_python_diagnostic(pid, timeout)
     }
+
+    /// Never automatically: `SIGUSR1` terminates a Python process unless it
+    /// called `faulthandler.register(signal.SIGUSR1)`, which cannot be seen
+    /// from outside (`-X faulthandler` only covers fatal signals). Explicit
+    /// callers that installed the handler themselves may still `capture`.
+    fn capture_is_safe(&self, _process: &ProcessInfo) -> bool {
+        false
+    }
 }
 
 /// Platform-specific capture implementation for Unix systems.

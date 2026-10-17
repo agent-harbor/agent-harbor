@@ -221,6 +221,10 @@ mod tests {
         }
     }
 
+    // Both call sites are `#[cfg(target_os = "linux")]`, so without the same
+    // gate this is dead code on macOS and `-D warnings` fails the whole
+    // `ah-core` lib test there.
+    #[cfg(target_os = "linux")]
     fn covered(roots: &[PathBuf], path: &Path) -> bool {
         roots.iter().any(|root| path.starts_with(root))
     }

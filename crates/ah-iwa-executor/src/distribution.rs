@@ -756,18 +756,52 @@ mod tests {
     }
 
     /// **No locator of any length makes `parse` abort** — the premise the
-    /// `split_at_checked` above rests on. See the sibling sweep in `swbn.rs`
-    /// for why census row `P06` is expected to stay SURVIVED after the fix:
-    /// a panic-to-refusal repair removes the detection along with the abort,
-    /// and the row becomes a genuine equivalent mutant.
+    /// `split_at_checked` above rests on.
+    ///
+    /// # CORRECTED by M26 unit 8 (M24 residual 6, pass 3)
+    ///
+    /// This comment used to say census row `P06` "becomes a genuine equivalent
+    /// mutant". It does not. `P06` did stay SURVIVED, as M24 predicted — but
+    /// not because the two forms agree: with the length check deleted a
+    /// 9-character locator reaches `if prefix != CID_PREFIX` and refuses
+    /// `WrongCidPrefix`, a different variant from the shipped `NotAContentId`.
+    /// The divergence domain is non-empty and this sweep already generates its
+    /// closing input; it survived only because the sweep discarded the error.
+    /// The refusal value is now asserted below, which is what pins it.
     #[test]
     fn no_locator_of_any_length_makes_parse_abort() {
         let real = ContentId::from_bytes(b"a release");
         for len in 0..=72usize {
             let candidate: String = real.as_str().chars().cycle().take(len).collect();
             assert_eq!(candidate.len(), len);
-            if let Ok(parsed) = ContentId::parse(&candidate) {
-                assert_eq!(parsed.as_str().len(), CID_STRING_LEN);
+            match ContentId::parse(&candidate) {
+                Ok(parsed) => assert_eq!(parsed.as_str().len(), CID_STRING_LEN),
+                // The refusal VALUE, for the reason the sibling sweep in
+                // `swbn.rs` records: M26 unit 8 measured row `P06` SURVIVED in
+                // pass 3, and at `len == 9` the mutant that deletes the length
+                // check reaches `if prefix != CID_PREFIX` and refuses
+                // `WrongCidPrefix` -- a DIFFERENT VARIANT from the shipped
+                // `NotAContentId`. `59` is a bare literal, not `CID_STRING_LEN`.
+                Err(error) => {
+                    assert_ne!(len, 59, "length 59 must parse, not refuse");
+                    let DistributionError::NotAContentId { locator, detail } = &error else {
+                        panic!(
+                            "every length but 59 must be refused as NOT A CONTENT ID; \
+                             length {len} gave {error:?}"
+                        );
+                    };
+                    if len == 0 {
+                        assert_eq!(locator, "");
+                        assert_eq!(detail, "the locator is empty");
+                    } else {
+                        assert_eq!(locator, &candidate);
+                        assert!(
+                            detail.contains("59"),
+                            "the refusal must name the exact length it required, so a \
+                             mutant refusing for another reason is visible: {detail}"
+                        );
+                    }
+                }
             }
         }
         // The positive control: the one length that can succeed does.

@@ -26,6 +26,32 @@ set shell := ["./scripts/nix-env.sh", "-c"]
 # This replaced `./env.ps1`. See milestones/Reprobuild-Dev-Environment.milestones.org.
 set windows-shell := ["repro", "exec", "--", "bash", "-euo", "pipefail", "-c"]
 
+# Forwarding a recipe's variadic `*args`
+# ---------------------------------------
+# `{{args}}` is NOT a safe way to pass a recipe's arguments on: `just` joins
+# them with spaces and splices the result into the recipe line as raw text, so
+# the shell re-parses whatever the caller had quoted. A nextest filter such as
+# `just test-rust-package-focused ah-cli -E 'test(a) | test(b)'` became a pipe
+# into a command named `test(b)` (or a syntax error), not one `-E` value.
+#
+# Recipes that forward `*args` therefore take `[positional-arguments]` and
+# pass `"$@"` (or `"${@:N}"` past their named parameters) to the command they
+# run. When the command is a `bash -c` STRING, `"$@"` cannot be passed as that
+# shell's arguments: `scripts/run-test-suite.sh` extracts the string and `eval`s
+# it with `--no-run` to pre-build outside its memory cgroup, where "$@" would
+# mean its own arguments. Such recipes append `"$({{quote-args}})"` to the
+# string instead (after `shift N;` inside the substitution to drop named
+# parameters). It prints every positional argument re-quoted with `printf %q`,
+# whose output is valid bash input, each preceded by one space, and prints
+# nothing at all when there are none, so a bare run gains no `''` argument.
+# https://just.systems/man/en/positional-arguments.html
+# https://www.gnu.org/software/bash/manual/html_node/Bash-Builtins.html#index-printf
+#
+# scripts/test_just_variadic_args.py runs each of these recipes against
+# recording stand-ins and fails if a multi-word argument reaches the final
+# command as anything but one word.
+quote-args := 'for a in "$@"; do printf " %q" "$a"; done'
+
 # Define REPOMIX_OUT_DIR with a default value
 REPOMIX_OUT_DIR := env('REPOMIX_OUT_DIR', 'repomix')
 # Cargo build output dir. The devshell relocates this per-worktree (out of the
@@ -192,6 +218,12 @@ CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
 CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON := "-p ah-fs-snapshots-daemon"
+# The anti-halting hang fixtures (`hang_stdin_block`, `hang_deadlock`, ...) are
+# spawned by path from `target/debug` by the ah-hang-diag classifier/engine
+# tests and the ah-command-trace-server monitor tests. A missing fixture fails
+# those tests (they must not skip), so the package has to be built before
+# nextest starts.
+CARGO_BUILD_HANG_DIAG_FIXTURES := "-p ah-hang-diag-fixtures"
 # The remote-session daemon bin is deployed+launched by the SSH-remote loopback
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
@@ -212,6 +244,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_SBX_HELPER + " " + \
   CARGO_BUILD_AGENTHARBORFS_DAEMON + " " + \
   CARGO_BUILD_AH_FS_SNAPSHOTS_DAEMON + " " + \
+  CARGO_BUILD_HANG_DIAG_FIXTURES + " " + \
   CARGO_BUILD_AGENTHARBORFS_INTERPOSE_TEST + " " + \
   CARGO_BUILD_DEBUGGING_ENFORCEMENT + " " + \
   CARGO_BUILD_TUI_TESTING + " " + \
@@ -566,6 +599,11 @@ test-nix-home-manager-switch:
 test-nixos-system-switch:
     {{root-dir}}/tests/nix-nixos-system-switch/run-switch-test.sh
 
+# Self-Hosted-Fleet M3: NixOS VM test of the fleet-hub module and declarative
+# executor enrollment, against the locally built `ah` (build it first).
+test-nixos-fleet-hub:
+    {{root-dir}}/tests/nix-nixos-fleet-hub/run-fleet-hub-test.sh
+
 # Exercise the exact SC28 devcontainer entrypoint in a NixOS VM, including
 # AgentHarborFS socket permissions, readiness failures, and process cleanup.
 test-devcontainer-agentharborfs-entrypoint:
@@ -874,33 +912,40 @@ report-skipped-tests-github:
 # Run any test target first to generate the XML, then inspect results here.
 
 # Show test-result summary (pass/fail/skip/error counts)
+[positional-arguments]
 test-results *args:
-    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} summary
+    python3 "{{root-dir}}/scripts/parse-test-results.py" "$@" summary
 
 # List failed and errored tests
+[positional-arguments]
 test-results-failed *args:
-    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} failed
+    python3 "{{root-dir}}/scripts/parse-test-results.py" "$@" failed
 
 # List passed tests with execution time
+[positional-arguments]
 test-results-passed *args:
-    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} passed
+    python3 "{{root-dir}}/scripts/parse-test-results.py" "$@" passed
 
 # List skipped tests
+[positional-arguments]
 test-results-skipped *args:
-    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} skipped
+    python3 "{{root-dir}}/scripts/parse-test-results.py" "$@" skipped
 
 # Print captured output for all failed tests
+[positional-arguments]
 test-results-failures *args:
-    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} failure-output
+    python3 "{{root-dir}}/scripts/parse-test-results.py" "$@" failure-output
 
 # Print captured output for a specific test (substring match)
+[positional-arguments]
 test-results-output name *args:
-    python3 "{{root-dir}}/scripts/parse-test-results.py" {{args}} test-output "{{name}}"
+    python3 "{{root-dir}}/scripts/parse-test-results.py" "${@:2}" test-output "{{name}}"
 
 # Rerun only the tests that failed in the last nextest run.
 # Reads the JUnit XML (auto-detected) to build a nextest filter expression,
 # then runs those tests with the single profile.
 # Pass extra nextest args after the target name (e.g. --no-capture).
+[positional-arguments]
 test-rust-rerun-failed *args: build-rust-test-binaries
     #!/usr/bin/env bash
     set -euo pipefail
@@ -908,7 +953,7 @@ test-rust-rerun-failed *args: build-rust-test-binaries
     echo "Rerunning failed tests with filter:"
     echo "  $filter"
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
-        bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter' {{args}}"
+        bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter'$({{quote-args}})"
 
 # Two legs: this workspace, then the commercial platform workspace when the
 # `platform/` submodule is checked out. BOTH legs always run — the platform leg
@@ -917,23 +962,24 @@ test-rust-rerun-failed *args: build-rust-test-binaries
 # parent one. Set AH_SKIP_PLATFORM_TESTS=1 to run only this workspace.
 
 # Run Rust tests (this workspace + the commercial platform workspace)
+[positional-arguments]
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}}'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
     # The platform leg runs only for an UNQUALIFIED `just test-rust`. Two
-    # reasons, both about not doing something surprising with {{args}}:
+    # reasons, both about not doing something surprising with the arguments:
     #   1. Meaning. Selectors written for this workspace do not transfer — an
     #      `-E 'package(ah-cli)'` matches nothing over there, and nextest exits 4
     #      on an empty selection, so forwarding would fail a run the user had
     #      deliberately narrowed.
-    #   2. Quoting. `just` interpolates {{args}} as a raw string with the
-    #      caller's quotes already stripped, so passing it through an extra
-    #      recipe hop re-parses filter syntax like `package(x)` as shell.
+    #   2. Surprise. A narrowed run is a request about THIS workspace; widening
+    #      it to a second workspace the caller did not name would run tests
+    #      they did not ask for.
     # Narrowed runs therefore say so rather than half-doing it; `just
     # test-platform <args>` remains available for narrowing the platform side.
-    if [ -z "{{args}}" ]; then
+    if [ "$#" -eq 0 ]; then
       just test-platform || status=$?
     else
       echo "note: extra args given, so the commercial platform leg was skipped."
@@ -953,11 +999,12 @@ test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driv
 # other workflows) run the compiled ah-lib loops: a test that drives the real
 # `ah review` against a checkout without `ah-lib/dist` would fail on a missing
 # artifact rather than on its own subject.
+[positional-arguments]
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -uo pipefail
     status=0
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status' || status=$?
     # Only fall through when there is actually a second workspace to search.
     # Without the `-f` guard an absent submodule would turn nextest's exit 4
     # ("no tests to run") into the no-op success of `test-platform-impl`, so a
@@ -965,7 +1012,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
     if [ "$status" -eq 4 ] && [ -f "{{commercial-manifest}}" ]; then
       echo "No match in this workspace — retrying in the commercial platform workspace..."
       status=0
-      just test-platform-single {{args}} || status=$?
+      just test-platform-single "$@" || status=$?
     fi
     exit $status
 
@@ -977,16 +1024,23 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 
 # Run tests for a single package in either workspace. `build-loop-driver` for the
 # same reason as `test-rust-single`: `ah review` runs the compiled ah-lib loop.
+#
+# `*args` reach nextest one-for-one with their quoting intact, so a multi-term
+# filter works: `just test-rust-package ah-rest-server -E 'test(a) | test(b)'`
+# (see `quote-args` at the top of this file).
+[positional-arguments]
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -euo pipefail
+    # "$1" is `pkg`; what remains is the caller's `*args`.
+    shift
     if [ -f "{{commercial-manifest}}" ] && \
        cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
          | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then
       echo "{{pkg}} is a commercial platform crate — running it there."
-      exec just test-platform-package "{{pkg}}" {{args}}
+      exec just test-platform-package "{{pkg}}" "$@"
     fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single$({{quote-args}})"
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
@@ -1004,32 +1058,35 @@ test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries bui
 # runtime, so it is a separate target rather than part of `just test-rust`:
 # a gate that silently skipped when its second machine was missing would be
 # worse than one that is not run at all.
+[positional-arguments]
 test-fleet-connect-e2e *args:
     #!/usr/bin/env bash
     set -euo pipefail
     echo "Fleet-Connect acceptance gate — harness guard"
-    just test-rust-package-focused fleet-connect-e2e {{args}}
+    just test-rust-package-focused fleet-connect-e2e "$@"
     echo "Fleet-Connect acceptance gate — two-machine walk"
     # The walk is `#[ignore]`d, so it needs `--run-ignored`: without it nextest
     # reports a green run having executed nothing, which is the one outcome a
     # gate must never produce. It fails loudly when host B is unconfigured —
     # see `RemoteHostConfig::from_env` for the variables and why it refuses to
-    # skip. `{{args}}` is deliberately NOT forwarded here: a filter meant for
+    # skip. The arguments are deliberately NOT forwarded here: a filter meant for
     # the guard package matches nothing in this binary, and nextest's exit 4
     # for "no tests to run" would fail the recipe for the wrong reason.
     just test-rust-package-focused ah-cli \
       --test fleet_connect_acceptance_walk_m13 --run-ignored ignored-only
 
+[positional-arguments]
 test-rust-package-focused pkg *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single'"$(shift; {{quote-args}})"
 
 # Plugin Framework X10: the complete `ah-plugin-host` package — its unit tests
 # and the integration tests the generic `--lib` shard never runs — except the
 # namespace tests (foreign /proc, hidepid), which need unprivileged user
 # namespaces (see `test-plugin-host-namespaces`). Required on Linux and macOS
 # (ci.yml `test`).
+[positional-arguments]
 test-plugin-host *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single -E "not test(/^process::tests::namespace::/)" {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single -E "not test(/^process::tests::namespace::/)"'"$({{quote-args}})"
 
 # Plugin Framework X10: `ah-plugin-host`'s namespace tests — the foreign-/proc
 # test, the RR4-1 `hidepid` test (a dead tree is never provable through a
@@ -1044,8 +1101,9 @@ test-plugin-host *args: clean-ci-skipped-tests
 # `sandbox-isolation` job (Linux). `--no-tests=fail`: a renamed test cannot
 # turn this into a run of nothing. Not covered here: the `LinuxCgroup`
 # containment (this run is not pinned to a delegated cgroup).
+[positional-arguments]
 test-plugin-host-namespaces *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single --lib --no-tests=fail -E "test(/^process::tests::namespace::/)" {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-plugin-host --profile single --lib --no-tests=fail -E "test(/^process::tests::namespace::/)"'"$({{quote-args}})"
 
 # The ah-cli integration suites that need only the `ah` binary nextest builds,
 # python3 and the ephemeral Postgres the wrapper provides -- no namespaces, no
@@ -1055,8 +1113,9 @@ test-plugin-host-namespaces *args: clean-ci-skipped-tests
 # sandbox and run in `test-sandboxed-session-suites-linux`; the two filters are
 # complements of the same expression. `--no-tests=fail`: a renamed suite cannot
 # turn this into a run of nothing. Pinned by tests/agents_branch_ci_contract.py.
+[positional-arguments]
 test-ah-cli-integration-linux *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test session_report --test supervisor_notify_endpoint --test daemon_rest --test recorder_daemon_channel --test unsandboxed_stop_reaps_agent_tree --test sub_session_reporting -E "not (binary(sub_session_reporting) & test(/sandbox/))" {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test session_report --test supervisor_notify_endpoint --test daemon_rest --test recorder_daemon_channel --test unsandboxed_stop_reaps_agent_tree --test sub_session_reporting -E "not (binary(sub_session_reporting) & test(/sandbox/))"'"$({{quote-args}})"
 
 # The ah-cli suites that launch the real sandbox: the sandboxed
 # `sub_session_reporting` tests (`ah <agent>` in the default posture) and
@@ -1071,15 +1130,17 @@ test-ah-cli-integration-linux *args: clean-ci-skipped-tests
 # No `clean-ci-skipped-tests` here: it runs after `test-sandbox-isolation` in the
 # same CI job, and wiping the root records would drop that step's skips before
 # the job uploads them.
+[positional-arguments]
 test-sandboxed-session-suites-linux *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))" {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sub_session_reporting --test sandbox_repository_boundary -E "(binary(sub_session_reporting) & test(/sandbox/)) | (binary(sandbox_repository_boundary) & not test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/))"'"$({{quote-args}})"
 
 # The ZFS-only `sandbox_repository_boundary` tests, for a host with a ZFS pool
 # and the ah-fs-snapshots daemon (`just create-test-filesystems`,
 # `just start-ah-fs-snapshots-daemon`). CI lists these instead of running them.
 # The same suite, so the same delegated cgroup (`in-delegated-cgroup.sh`).
+[positional-arguments]
 test-sandbox-repository-boundary-zfs *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sandbox_repository_boundary -E "test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/)" {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/in-delegated-cgroup.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --profile single --no-tests=fail --test sandbox_repository_boundary -E "test(/^({{SANDBOX_REPOSITORY_BOUNDARY_ZFS_TESTS}})$/)"'"$({{quote-args}})"
 
 # One `zfs-only-test: <name>` line per test the sandbox-isolation job does not
 # run. The prefix is what ci.yml selects: the recipe shell prints the dev-shell
@@ -1092,8 +1153,9 @@ list-sandbox-repository-boundary-zfs-tests:
 # subprocess AND `vm-harness serve`) against the Nix-pinned gosti binary on its
 # deterministic mock backend. AH_REQUIRE_GOSTI_FIXTURE=1 turns a missing
 # `vm-harness-fixture` into a failure instead of a recorded skip.
+[positional-arguments]
 test-gosti-binding *args: clean-ci-skipped-tests
-    AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)" {{args}}'
+    AH_REQUIRE_GOSTI_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-vm --profile single --test t_ah_creates_vm_via_gosti --test gosti_crud_contract --lib -E "binary(t_ah_creates_vm_via_gosti) | binary(gosti_crud_contract) | test(/^backends::gosti::/)"'"$({{quote-args}})"
 
 # Active Proxy M0 mutation gate. Run every generated semantic mutant in the
 # M0 architecture contract, cost harness, fixture, and report CLI. The
@@ -1108,8 +1170,9 @@ test-active-proxy-m0-mutations:
 # (logical items, SSE framer, provider decoders, limits, release gate), with the
 # same hard-fail rules as the M0 gate. Extra arguments are passed to the runner;
 # `--jobs N` runs N mutants concurrently in separate copies of the tree.
+[positional-arguments]
 test-active-proxy-m2-mutations *args:
-    "{{root-dir}}/scripts/run-test-suite.sh" python3 "{{root-dir}}/scripts/run-active-proxy-m0-mutations.py" --scope m2 {{args}}
+    "{{root-dir}}/scripts/run-test-suite.sh" python3 "{{root-dir}}/scripts/run-active-proxy-m0-mutations.py" --scope m2 "$@"
 
 # Build both reviewed M0 binaries, then write a create-only 20-sample native
 # platform baseline. The CLI refuses to overwrite existing evidence.
@@ -1129,8 +1192,9 @@ active-proxy-m0-baseline output:
 #
 # The walk needs `unshare`, the setuid `newuidmap`/`newgidmap` helpers, and an
 # `/etc/subuid` range for the invoking user. It does NOT need root.
+[positional-arguments]
 test-tpwi-m18-credential-isolation *args: clean-ci-skipped-tests build-rust-test-binaries
-    AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)" {{args}}'
+    AH_REQUIRE_UID_ISOLATION_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-credential-broker -p ah-cli -p ah-config-types -p config-core --profile single -E "package(ah-credential-broker) | binary(tpwi_m18_credential_isolation) | test(/credential_storage::/) | test(/paths::tests::/) | test(/policy_floor::tests::/)"'"$({{quote-args}})"
 
 # M68 live dependency-first OCI cache regression. This is deliberately an
 # explicit daemon-backed suite: it never skips or degrades when Docker,
@@ -1171,18 +1235,23 @@ test-platform-runner:
     set -euo pipefail
     AH_TEST_JUST="{{just_executable()}}" python3 "{{root-dir}}/scripts/test_platform_runner.py"
 
+# Verify that every test recipe forwards its `*args` with the caller's quoting
+# intact (see `quote-args` at the top of this file).
+test-just-variadic-args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    AH_TEST_JUST="{{just_executable()}}" python3 -m unittest "{{root-dir}}/scripts/test_just_variadic_args.py"
+
 # Shared implementation. `profile` picks the nextest profile from
 # .config/nextest-platform.toml; remaining args go to nextest.
 #
-# A nextest FILTER EXPRESSION must not be passed through `*args`. `just` joins
-# `*args` into one raw string with the caller's quotes already stripped, so
-# `just test-platform -E "not binary(/_pg$/)"` reaches nextest as the three
-# words `-E`, `not`, `binary(/_pg$/)` and the run fails. That is not an artefact
-# of this recipe hop — the quoting is lost at the *first* hop, so adding quotes
-# here cannot recover it. Use `just test-platform-filter '<expr>'`, which carries
-# the expression in AH_NEXTEST_FILTER_EXPR and expands it as a quoted array
-# element below, where word splitting cannot reach it.
+# `*args` reach nextest with their quoting intact (see `quote-args` at the top
+# of this file), so `just test-platform -E "not binary(/_pg$/)"` works.
+# `just test-platform-filter '<expr>'`, which predates that, carries the
+# expression in AH_NEXTEST_FILTER_EXPR instead and expands it as a quoted array
+# element below; both routes remain supported.
 [private]
+[positional-arguments]
 test-platform-impl profile *args:
     #!/usr/bin/env bash
     set -uo pipefail
@@ -1211,12 +1280,13 @@ test-platform-impl profile *args:
     # otherwise the *_pg suites can return early and falsely report success.
     exec "{{root-dir}}/scripts/run-test-suite.sh" \
       "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
-      bash -c 'filter_args=(); if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then filter_args=(-E "$AH_NEXTEST_FILTER_EXPR"); fi; CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} "${filter_args[@]}" {{args}}'
+      bash -c 'filter_args=(); if [ -n "${AH_NEXTEST_FILTER_EXPR:-}" ]; then filter_args=(-E "$AH_NEXTEST_FILTER_EXPR"); fi; CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run --manifest-path "{{commercial-manifest}}" --config-file "{{commercial-nextest-config}}" --profile {{profile}} "${filter_args[@]}"'"$(shift; {{quote-args}})"
 
 # No-ops with a message when the submodule is absent, so it is safe to chain
 # from `test-rust` in an open-source checkout.
 
 # Run the whole commercial platform workspace test suite (against real Postgres)
+[positional-arguments]
 test-platform *args:
     #!/usr/bin/env bash
     set -uo pipefail
@@ -1224,7 +1294,7 @@ test-platform *args:
       echo "AH_SKIP_PLATFORM_TESTS=1 — skipping commercial platform tests."
       exit 0
     fi
-    exec just test-platform-impl platform {{args}}
+    exec just test-platform-impl platform "$@"
 
 # Re-render every artifact the platform generator writes into BOTH repositories
 # and require each committed copy to be byte-identical to the render.
@@ -1338,45 +1408,43 @@ check-cross-tree-generated-artifacts:
 # normally do not need to call them directly.
 
 # Run one test by name in the commercial platform workspace
+[positional-arguments]
 test-platform-single *args:
-    just test-platform-impl platform-single {{args}}
+    just test-platform-impl platform-single "$@"
 
 # Run one commercial platform package's tests
+[positional-arguments]
 test-platform-package pkg *args:
-    just test-platform-impl platform-single -p {{pkg}} {{args}}
+    just test-platform-impl platform-single -p {{pkg}} "${@:2}"
 
 # Alias for the recipe platform CI invokes as
 # `just -f platform/Justfile test-platform-pg`, so the same gate is reachable
 # from the repo root without remembering the `-f` indirection.
 
 # Alias for `test-platform` (matches platform CI's recipe name)
+[positional-arguments]
 test-platform-pg *args:
-    just test-platform {{args}}
+    just test-platform "$@"
 
 # Run the platform suite narrowed by ONE nextest filter expression.
 #
-# `filter` is a named parameter, not part of `*args`, so `just` hands it to this
-# recipe as a single value with its spaces intact; it then travels in the
-# environment, which no further recipe hop can word-split. This is the recipe to
-# use instead of `just test-platform -E '<expr>'`, which cannot work — see the
-# comment on `test-platform-impl`.
+# `filter` travels in the environment (AH_NEXTEST_FILTER_EXPR), so it reaches
+# nextest as one argument. It predates the quoting fix described at
+# `quote-args`, since which `just test-platform -E '<expr>'` works as well;
+# this recipe is kept for the callers that use it.
 #
 #     just test-platform-filter 'not binary(/_pg$/)'
 #     just test-platform-filter 'test(/third_party::/)' --no-capture
 #
-# LIMITATION, stated rather than papered over: this fixes the *filter* case only.
-# Every other recipe in this file that forwards `*args` still loses the caller's
-# quoting at the first hop, because `just` strips it before any recipe body runs.
-# Fixing the general case needs `set positional-arguments` plus `"$@"`, whose
-# blast radius is this whole file and whose interaction with the custom
-# `set shell` wrapper is untested. `{{quote(filter)}}` below quotes the value for
-# the shell that runs this line; the array expansion in `test-platform-impl` is
-# what keeps it one argument all the way to nextest.
+# `{{quote(filter)}}` below quotes the value for the shell that runs this line;
+# the array expansion in `test-platform-impl` is what keeps it one argument all
+# the way to nextest. The remaining arguments are "$@" past `filter`.
+[positional-arguments]
 test-platform-filter filter *args:
     #!/usr/bin/env bash
     set -uo pipefail
     export AH_NEXTEST_FILTER_EXPR={{quote(filter)}}
-    exec just test-platform-impl platform {{args}}
+    exec just test-platform-impl platform "${@:2}"
 
 # ============================================================================
 # Test-In-VM — guest-isolated test execution
@@ -1505,8 +1573,9 @@ test-in-vm-electron-app:
 # Requires a one-time VM build (see scripts/run-test-suite-in-vm.sh
 # header for the prereq checklist). Forward extra args to nextest after
 # `--`, e.g.  just test-in-vm-tart -- -p ah-tui --no-fail-fast
+[positional-arguments]
 test-in-vm-tart *args:
-    ./scripts/run-test-suite-in-vm.sh {{args}}
+    ./scripts/run-test-suite-in-vm.sh "$@"
 
 # ============================================================================
 # M15 — Tart + Incus local substrate lane (macOS-runnable container harness)
@@ -1581,6 +1650,7 @@ alias test := test-all
 # directly during development (`just test-rust`, `just test-typescript`,
 # `just webui-test-all`, `just electron-test-all`, etc.) so the command's
 # scope is explicit.
+[positional-arguments]
 test-all *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1609,7 +1679,7 @@ test-all *args:
     # it. This recipe's arguments are a nextest filter expression and mean
     # nothing to vitest, so they go only to test-rust.
     just test-typescript
-    just test-rust {{args}}
+    just test-rust "$@"
 
 # Run the local Linux-verifiable nFPM activation contract tests for M3.
 test-native-linux-nfpm-activation:
@@ -1880,16 +1950,18 @@ test-portable-linux-evidence-gate:
     @./tests/portable-linux-upgrade/run-portable-linux-evidence-gate.sh
 
 # Validate completed Linux package-activation coverage evidence in release or developer mode.
+[positional-arguments]
 test-linux-package-activation-gate *args:
-    @./tests/package-activation-gate/run-linux-package-activation-gate.sh {{args}}
+    @./tests/package-activation-gate/run-linux-package-activation-gate.sh "$@"
 
 # Run fast fixture-backed policy tests for the Linux package-activation gate.
 test-linux-package-activation-gate-self-test:
     @./tests/package-activation-gate/run-linux-package-activation-gate.sh --self-test
 
 # Validate top-level package activation release-gate evidence summaries.
+[positional-arguments]
 test-package-activation-release-gate *args:
-    @./tests/package-release-gate/run-package-activation-release-gate.sh {{args}}
+    @./tests/package-release-gate/run-package-activation-release-gate.sh "$@"
 
 # Run fast fixture-backed policy tests for the package activation release gate.
 test-package-activation-release-gate-self-test:
@@ -1931,22 +2003,26 @@ voice-samples config="configs/voice/local-models.toml" output-dir=".ah/voice-sam
 # parsed by exactly one shell as a single literal word and handed to nextest
 # as one argv element — it is never re-parsed as a script, so the parens are
 # safe. `env` carries the CI_SKIP_TRACKER and cargo-debug env vars.
+[positional-arguments]
 test-voice-local-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile real-loop
-    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-voice --features local-whisper --profile single -E 'test(/provisioned_real_loop_model_cache_is_complete|local_piper_tts_audio_is_recognized_by_local_whisper/)' {{args}}
+    "{{root-dir}}/scripts/run-test-suite.sh" env CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-voice --features local-whisper --profile single -E 'test(/provisioned_real_loop_model_cache_is_complete|local_piper_tts_audio_is_recognized_by_local_whisper/)' "$@"
 
 # Run TUI in-process harness tests (fast, parallelizable)
 # Exercises the render→hit-test→click cycle via DashboardTestHarness
+[positional-arguments]
 test-tui-harness *args: build-rust-test-binaries
-    cargo nextest run --test event_loop_harness_tests -p ah-tui {{args}}
+    cargo nextest run --test event_loop_harness_tests -p ah-tui "$@"
 
 # Run TUI PTY-level integration tests (slow, spawns real processes)
 # The mock-tui-dashboard binary is built as part of build-rust-test-binaries.
+[positional-arguments]
 test-tui-integration *args: build-rust-test-binaries
-    cargo nextest run --test dashboard_integration_tests -p ah-tui {{args}}
+    cargo nextest run --test dashboard_integration_tests -p ah-tui "$@"
 # Run Rust tests with verbose output
+[positional-arguments]
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose'"$({{quote-args}})"'; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
@@ -1954,8 +2030,9 @@ test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries build-l
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 # `build-loop-driver`: the full workspace includes the suites that drive the real
 # `ah review`, which runs the compiled ah-lib loop.
+[positional-arguments]
 test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
 
 # Run the library-unit baseline used by generic PR workers. The complete
 # workspace suite also contains real-agent, VM, remote-SSH, editor, and
@@ -1993,8 +2070,9 @@ test-rust-shard shard total *args: build-rust-test-binaries build-loop-driver
 # further edit. Removing the mention rather than leaving it is the point: a
 # comment that claims a gate covers a fixture it cannot reach is how the
 # coverage gap survives review.
+[positional-arguments]
 test-rust-unit-shard shard total *args: build-rust-unit-test-binaries
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}} {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{RUST_TEST_UNIT_EXCLUDES}} --lib -E "{{RUST_TEST_UNIT_FILTER}}" --partition hash:{{shard}}/{{total}}'"$(shift 2; {{quote-args}})"
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -2932,6 +3010,7 @@ build-sandbox-isolation-tests:
 # setup script refuses to run otherwise). CARGO_TARGET_DIR is unset so each of
 # cargo-mutants' scratch copies builds into its own target directory instead
 # of contending for the shared one.
+[positional-arguments]
 mutants-sandbox-isolation *args:
     mkdir -p target/mutants
     "{{root-dir}}/scripts/run-test-suite.sh" env -u CARGO_TARGET_DIR cargo mutants --test-tool nextest --no-shuffle --output target/mutants \
@@ -2942,7 +3021,7 @@ mutants-sandbox-isolation *args:
         -f crates/sandbox-core/src/process/fs_policy.rs \
         -f crates/sandbox-core/src/process/mod.rs \
         -E 'raise_net_admin_ambient|spawn_filtering_resolver|setup_egress_firewall|setup_dynamic_egress_firewall|load_nft_ruleset|wire_guest_resolv_conf|hide_nscd_socket|spawn_slirp4netns_with_fd|build_egress_nft_ruleset|default_dns_upstream|exec_command|fork_and_exec' \
-        {{args}} -- -E 'not test(/_enforcement_e2e$/)'
+        "$@" -- -E 'not test(/_enforcement_e2e$/)'
 
 # Linux sandbox isolation suites (AH4 gate `t_ah_sandbox_isolation_confirmed`):
 # process enumeration, signal/kill, same-port TCP+UDP, filesystem default-deny
@@ -2950,9 +3029,10 @@ mutants-sandbox-isolation *args:
 # suites fail -- they never skip -- when a prerequisite (user namespaces,
 # cgroup delegation, a helper binary) is missing. See
 # docs/Sandbox-Isolation-Testing.md.
+[positional-arguments]
 test-sandbox-isolation *args: build-sandbox-isolation-tests
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration {{args}}
-    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest {{args}}
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p sandbox-fs -p sandbox-core -p sandbox-integration "$@"
+    CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" "{{root-dir}}/scripts/run-test-suite.sh" cargo nextest run --no-fail-fast -p ah-cli --test sandbox_isolation_linux --test sandbox_jobs_rest "$@"
 
 # Build debugging enforcement test binaries (debugging_test_orchestrator, ptrace_tester, process_visibility_tester, mount_test)
 build-debugging-test-binaries:
@@ -3337,8 +3417,9 @@ wayland-run-stream *args:
 # Tests are in the `gui` module and selected via regex filter
 # Usage: just test-mux-gui-all           # Run tests in Xvfb
 #        just test-mux-gui-all --record  # Run tests with video recording
+[positional-arguments]
 test-mux-gui-all *args:
-    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/xvfb-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
+    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/xvfb-run-test.sh "$@" cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::
 
 # Run ALL GUI multiplexer tests in LOCAL desktop session (for debugging)
 # This will spawn windows on your current display - useful for observing test behavior
@@ -3363,32 +3444,37 @@ test-mux-pty-all:
 #        just test-mux-wayland-all --record             # Run tests with video recording (Sway)
 #        just test-mux-wayland-all --compositor sway    # Force Sway compositor
 #        just test-mux-wayland-all --compositor cage    # Force Cage compositor
+[positional-arguments]
 test-mux-wayland-all *args:
-    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh "$@" cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 # Run Wayland tests with a specific compositor (convenience targets)
 # Sway: Has active render loop, best for recording (uses wlr-screencopy)
 # Weston: Lightweight, good for basic tests, no wlr-screencopy support
 # Cage: Kiosk mode, has damage-based rendering issues in headless mode
+[positional-arguments]
 test-mux-wayland-sway *args:
-    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh --compositor sway {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh --compositor sway "$@" cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
+[positional-arguments]
 test-mux-wayland-weston *args:
-    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh --compositor weston {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh --compositor weston "$@" cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
+[positional-arguments]
 test-mux-wayland-cage *args:
-    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh --compositor cage {{args}} cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
+    "{{ root-dir }}/scripts/run-test-suite.sh" ./scripts/wayland-run-test.sh --compositor cage "$@" cargo test -p ah-mux --features testing --test integration_tests -- --nocapture --test-threads=1 gui::test_wezterm
 
 # Run ALL multiplexer tests (GUI in Xvfb + PTY without display)
 # This is the master target that runs the complete multiplexer test suite
 # GUI tests run in a single Xvfb session, PTY tests run without display
 # Usage: just test-mux-all           # Run all tests
 #        just test-mux-all --record  # Run all tests with GUI recording
+[positional-arguments]
 test-mux-all *args:
     @echo "========================================="
     @echo "Running GUI tests in Xvfb..."
     @echo "========================================="
-    just test-mux-gui-all {{args}}
+    just test-mux-gui-all "$@"
     @echo ""
     @echo "========================================="
     @echo "Running PTY tests..."
@@ -3546,19 +3632,23 @@ ide-build-vscode-vsix:
 
 # Run warning-only Editor Support benchmark smoke/full profiles.
 # Set AH_IDE_BENCH_FULL=1 for the 30-sample cold-start and 50x100x300s stress profile.
+[positional-arguments]
 ide-bench-emacs-cold-start *args:
-    just test-rust-single bench_emacs_cold_start {{args}}
+    just test-rust-single bench_emacs_cold_start "$@"
 
+[positional-arguments]
 ide-bench-neovim-cold-start *args:
-    just test-rust-single bench_neovim_cold_start {{args}}
+    just test-rust-single bench_neovim_cold_start "$@"
 
+[positional-arguments]
 ide-bench-stress *args:
-    just test-rust-single bench_stress_50_tasks {{args}}
+    just test-rust-single bench_stress_50_tasks "$@"
 
+[positional-arguments]
 ide-bench-rust *args:
-    just ide-bench-emacs-cold-start {{args}}
-    just ide-bench-neovim-cold-start {{args}}
-    just ide-bench-stress {{args}}
+    just ide-bench-emacs-cold-start "$@"
+    just ide-bench-neovim-cold-start "$@"
+    just ide-bench-stress "$@"
 
 ide-bench-vscode-cold-start:
     yarn workspace agent-harbor-vscode-extension run test:wdio:bench:cold-start
@@ -3709,8 +3799,9 @@ webui-format:
 webui-test-unit: webui-build-libs
     yarn workspace ah-webui-ssr-sidecar run test:run
 
+[positional-arguments]
 webui-test *args: webui-build-libs webui-build-mock
-    cd webui/e2e-tests && ./start-servers.sh {{args}}
+    cd webui/e2e-tests && ./start-servers.sh "$@"
 
 # Run WebUI E2E tests in headless X11 (Xvfb)
 # Uses virtual framebuffer for running Playwright tests without a display
@@ -3718,8 +3809,9 @@ webui-test *args: webui-build-libs webui-build-mock
 # Usage: just webui-test-xvfb                    # Run tests in headless X11
 #        just webui-test-xvfb --record           # Run tests with video recording (30 FPS)
 #        just webui-test-xvfb --stream           # Run tests with live streaming to mpv
+[positional-arguments]
 webui-test-xvfb *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    ./scripts/xvfb-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in headless Wayland
 # Uses nested Wayland compositor (Weston/Sway/Cage) for running Playwright tests
@@ -3728,33 +3820,39 @@ webui-test-xvfb *args: webui-build-libs webui-build-mock
 #        just webui-test-wayland --record           # Run tests with video recording (Sway)
 #        just webui-test-wayland --compositor sway  # Force Sway compositor
 #        just webui-test-wayland --compositor cage  # Force Cage compositor
+[positional-arguments]
 webui-test-wayland *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    ./scripts/wayland-run-test.sh "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI tests in Wayland with specific compositor (convenience targets)
 # Sway: Has active render loop, best for recording (uses wlr-screencopy)
 # Weston: Lightweight, good for basic tests, no wlr-screencopy support
 # Cage: Kiosk mode, has damage-based rendering issues in headless mode
+[positional-arguments]
 webui-test-wayland-sway *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor sway {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    ./scripts/wayland-run-test.sh --compositor sway "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
+[positional-arguments]
 webui-test-wayland-weston *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor weston {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    ./scripts/wayland-run-test.sh --compositor weston "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
+[positional-arguments]
 webui-test-wayland-cage *args: webui-build-libs webui-build-mock
-    ./scripts/wayland-run-test.sh --compositor cage {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    ./scripts/wayland-run-test.sh --compositor cage "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests with video recording (default: Xvfb)
 # Automatically enables recording and saves video to test-output/
 # Useful for debugging test failures and visual regression testing
+[positional-arguments]
 webui-test-headless-record *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh --record {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run WebUI E2E tests in CI mode (headless with recording on failure)
 # This is the recommended target for CI/CD pipelines
 # Records video automatically for failed tests, keeps logs minimal on success
+[positional-arguments]
 webui-test-ci *args: webui-build-libs webui-build-mock
-    ./scripts/xvfb-run-test.sh --record {{args}} bash -c "cd webui/e2e-tests && ./start-servers.sh"
+    ./scripts/xvfb-run-test.sh --record "$@" bash -c "cd webui/e2e-tests && ./start-servers.sh"
 
 # Run only API contract tests (mock server only)
 webui-test-api: webui-build-mock
@@ -3859,8 +3957,9 @@ webui-test-failed:
 # Each story file is transformed into a test case run in a headless Playwright browser.
 # Usage: just webui-test-storybook              # Run all story tests
 #        just webui-test-storybook --junit      # Generate JUnit XML output for CI
+[positional-arguments]
 webui-test-storybook *args: webui-build-libs
-    ./scripts/webui-test-storybook.sh {{args}}
+    ./scripts/webui-test-storybook.sh "$@"
 
 # WebUI include patterns as a multiline string
 REPOMIX_WEBUI_PATTERNS := replace("""
@@ -4094,11 +4193,12 @@ electron-test-all: electron-build-webui electron-build-mock-server
 # Wraps the full electron test suite in a virtual framebuffer for headless environments
 # Usage: just electron-test-xvfb                    # Run tests in headless X11
 #        just electron-test-xvfb --record           # Run tests with video recording
+[positional-arguments]
 electron-test-xvfb *args: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."
     yarn workspace agent-harbor-gui run build:dev
     @echo "Running Playwright tests in Xvfb..."
-    ./scripts/xvfb-run-test.sh {{args}} yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
+    ./scripts/xvfb-run-test.sh "$@" yarn workspace agent-harbor-gui playwright test --project=unit --project=electron
 
 # Run Electron integration tests in CI (assumes builds are already done)
 # This is called from within xvfb-run-test.sh in the CI workflow
@@ -4150,6 +4250,10 @@ test-release-shell-tools:
 # Validate that collecting the Windows installers needs nothing beyond pwsh.
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
+
+# Validate that CI collects Nix store garbage only when the runner is short of space.
+test-ci-reclaim-nix-store:
+    @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
@@ -5809,13 +5913,14 @@ start-rest-server-multi-tenant:
 # the M1/M4-style multi-bind INSERT regression guard + durable_execution_m9/m11)
 # and the `ah-cli` durable_execution_* tests, which run the same stores against
 # the configured Postgres when DATABASE_URL is a Postgres URL.
+[positional-arguments]
 test-durable-ha-pg *args:
     "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- \
         env AH_TEST_RESOURCE_GUARD=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" \
         {{CARGO_DEBUG_ENV}} \
         cargo nextest run \
             -E '(package(ah-local-db) & binary(/durable_execution_|test_postgres|scheduled_tasks_integration|executor_features|test_channel_messages|test_tenant/)) | (package(ah-cli) & binary(/durable_execution_|local_refresh_m8|remote_refresh_m9/))' \
-            {{args}}
+            "$@"
 
 # Database migration policy gate (docs/Database-Migrations.md): the genesis
 # migration must reproduce the pinned schema of the retired migration chain on
@@ -7832,17 +7937,20 @@ computer-use-linux-pointer:
     tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
 
 # Run the unified E2E test
+[positional-arguments]
 test-unified-e2e *args:
-    AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}
+    AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e "$@"
 
 # Run the mock-LLM-driven voice dialogue E2E against provisioned local models.
+[positional-arguments]
 test-unified-voice-audio *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" --profile real-loop
-    AH_UNIFIED_E2E=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p unified-e2e --features local-voice-models --test voice_audio_channels --profile single {{args}}'
+    AH_UNIFIED_E2E=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p unified-e2e --features local-voice-models --test voice_audio_channels --profile single'"$({{quote-args}})"
 
 # Run the Complete REST focused E2E harness suite
+[positional-arguments]
 test-complete-rest-e2e *args:
-    AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e --test complete_rest_harness {{args}}
+    AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e --test complete_rest_harness "$@"
 
 # Make sure the persistent AgentHarborFS-FUSE test mount the bench harness
 # expects (`~/.cache/agent-harbor/fuse_mount`) is mounted via the daemon.

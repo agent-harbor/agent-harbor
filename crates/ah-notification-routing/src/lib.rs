@@ -33,10 +33,12 @@ pub mod agent_event_pointer;
 pub mod agent_event_queue;
 pub mod agent_session_anti_halting;
 pub mod agent_session_inbound;
+pub mod agent_session_presence;
 pub mod agent_session_producers;
 pub mod agent_session_records;
 pub mod agent_session_workflow;
 pub mod builtin;
+pub mod drain_endpoint;
 pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
@@ -57,7 +59,10 @@ pub use agent_event::{
 pub use agent_event_pointer::{
     MAX_POINTER_ID_CHARS, PointerId, PointerIdError, Responder, shell_quoted_path,
 };
-pub use agent_event_queue::{AgentEventQueue, Drained, QueueError, RETRACTION_SOURCE, Retraction};
+pub use agent_event_queue::{
+    AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTION_SOURCE, ReaderPeek,
+    Retraction,
+};
 pub use agent_session_anti_halting::{
     AntiHaltingChannel, EVIDENCE_SHOW_COMMAND, LadderOutcome, STALL_CONCLUDED, evidence_follow_up,
     register_anti_halting_producer, stall_concluded_event, stall_concluded_kind,
@@ -72,11 +77,15 @@ pub use agent_session_inbound::{
     publish_response_to_raising_session, raising_session, register_inbound_message_producers,
     session_delivery_command,
 };
+pub use agent_session_presence::{
+    MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL, MONITOR_READER,
+    MonitorPresence,
+};
 pub use agent_session_producers::{
     AgentSessionProgress, ArtifactName, ArtifactNameError, ConfirmationClaim, ConfirmationRefusal,
     ConfirmationWorkspace, ConfirmedArtifact, DEFAULT_SLOW_THRESHOLD, FinishedRun, ISSUE_CONFIRMED,
-    ISSUES_DIR, MILESTONES_DIR, ReportedOutcome, ResolvedSlowThreshold, RunStep, RunTally,
-    SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
+    ISSUES_DIR, MILESTONES_DIR, RateLimitWaitGate, ReportedOutcome, ResolvedSlowThreshold, RunStep,
+    RunTally, SESSION_FINISHED, SESSION_SLOW, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
     SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, TerminalOutcome, ThresholdError,
     ThresholdSource, VerifiedConfirmation, VerifiedWithdrawal, WithdrawalRefusal, WorkerVerdict,
     artifact_path, confirmation_follow_up, confirmation_summary, executive_summary_of,

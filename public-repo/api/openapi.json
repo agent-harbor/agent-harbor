@@ -20,6 +20,17 @@
   "paths": {},
   "components": {
     "schemas": {
+      "AccountPortability": {
+        "type": "string",
+        "description": "How an account's credential can reach another executor, per the\nportability model of `specs/Credential-Automation.md` (§ Credential Kinds\nand Multi-Executor Sync Strategy).",
+        "enum": [
+          "static_key",
+          "long_lived_issued_token",
+          "migratable_session_bundle",
+          "target_executor_lineage",
+          "host_bound"
+        ]
+      },
       "AcpLaunchCommand": {
         "type": "object",
         "description": "Typed representation of an ACP stdio launch command (binary plus args)",
@@ -5195,6 +5206,17 @@
             "type": "boolean",
             "description": "Whether the contract has no error diagnostic."
           },
+          "llmPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContractLlmPolicy",
+                "description": "The repository LLM policy the preview resolved (`RAR6`): the governed\nrepositories, the intersected providers and accounts, and the account a\nlaunch would bind. `None` when no policy applies, or when the caller\nreported no account inventory -- without this field a server-side\nresolution is invisible to the caller that asked for it."
+              }
+            ]
+          },
           "origins": {
             "type": "object",
             "description": "Every resolved field's origins (several for grants and narrowed\nfields, which every contributing layer constrains).",
@@ -5254,6 +5276,16 @@
         "type": "object",
         "description": "`POST /api/v1/execution-profiles/preview`.",
         "properties": {
+          "configuredAccounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PreviewConfiguredAccount"
+            },
+            "description": "The caller's configured credential accounts (`RAR6`), so the preview can\nresolve the repository LLM policy the server cannot see by itself.\n\nLabels only, never secret material. Omitted or empty leaves the policy\nunresolved, as before: with no inventory no account could be bound and\nevery governed repository would read as refused.\n\nNote that this struct is `deny_unknown_fields`, so a client that sends\nthis to a server predating it is refused rather than silently ignored."
+          },
           "launch": {
             "oneOf": [
               {
@@ -9260,6 +9292,32 @@
           }
         }
       },
+      "PreviewConfiguredAccount": {
+        "type": "object",
+        "description": "One credential account a preview caller reports (`RAR6`): the agent\nspelling, the account label, and the upstream provider when the caller\nknows it. Deliberately not a credential -- nothing here can authenticate.",
+        "required": [
+          "agent",
+          "name"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string",
+            "description": "The agent software spelling (`claude`, `codex`, …) that qualifies the\naccount token (`claude:company-a`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The account label."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The upstream provider, when the caller knows it."
+          }
+        },
+        "additionalProperties": false
+      },
       "PreviewConnections": {
         "type": "object",
         "description": "Connections the run needs.",
@@ -9435,6 +9493,16 @@
         "type": "object",
         "description": "`POST /api/v1/execution-profiles/{name}/publish`.",
         "properties": {
+          "configuredAccounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PreviewConfiguredAccount"
+            },
+            "description": "The caller's configured credential accounts (`RAR6`), as on\n[`ExecutionProfilePreviewRequest::configured_accounts`]: labels only, so\nthe published contract's repository LLM policy resolves against the same\ninventory a preview would."
+          },
           "workspace": {
             "type": [
               "string",
@@ -11319,6 +11387,65 @@
         ],
         "description": "Session information"
       },
+      "SessionAccountSwitchedEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the session was **re-bound to another account**\n(`RAR-AREQ6`, `RAR-AREQ8`), updating its durable `associated_account`. The\n`reason` is one of `rate_limit`, `auth_failure`,\n`resume_account_unavailable` and `executor_migration`\n([`ah_domain_types::AccountLineageReason`]). Account labels only — never\ncredential material.",
+        "required": [
+          "toAccount",
+          "reason",
+          "timestamp"
+        ],
+        "properties": {
+          "fromAccount": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The previously bound account, when one was recorded. UTF-8 encoded."
+          },
+          "provider": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The new account's upstream provider, when known. UTF-8 encoded."
+          },
+          "reason": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Why the switch happened. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "toAccount": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The newly bound account. UTF-8 encoded."
+          }
+        }
+      },
       "SessionActivity": {
         "type": "object",
         "description": "Event-derived session metadata shared by show, list and REST clients.",
@@ -13188,6 +13315,75 @@
               }
             ],
             "description": "Click-to-open-file source map: a batch of resolved link spans produced\neagerly by the executor's path resolver (see\n`specs/Click-To-Open-File.md`). Carried as an ordinary session\nevent and persisted as an AHR `RecAgentEvent` (event-kind tag\n`EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionWaitingForRateLimitResetEvent",
+                "description": "Session-lifecycle: the automated credential switcher is waiting out a\nrate/usage limit on the session's associated account (`RAR5`)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_waiting_for_rate_limit_reset"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the automated credential switcher is waiting out a\nrate/usage limit on the session's associated account (`RAR5`)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionRateLimitWaitCompletedEvent",
+                "description": "Session-lifecycle: a rate/usage-limit wait-out finished (`RAR5`)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_rate_limit_wait_completed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: a rate/usage-limit wait-out finished (`RAR5`)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAccountSwitchedEvent",
+                "description": "Session-lifecycle: the session was re-bound to another account\n(`RAR4` resume/migration fallbacks, `RAR5` runtime switching)."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_account_switched"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Session-lifecycle: the session was re-bound to another account\n(`RAR4` resume/migration fallbacks, `RAR5` runtime switching)."
           }
         ]
       },
@@ -13850,6 +14046,18 @@
           "timestamp"
         ],
         "properties": {
+          "associatedAccount": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The account the session continues on at the target executor: its\npreserved `associated_account`, or the permitted alternate an\n`--allow-account-switch` migration bound (a `SessionAccountSwitched`\nwith reason `executor_migration` precedes this event then). `None` for a\nsession with no bound account. UTF-8 encoded for SSZ compatibility."
+          },
           "flushedSeq": {
             "type": "integer",
             "format": "int64",
@@ -14738,6 +14946,41 @@
           }
         }
       },
+      "SessionRateLimitWaitCompletedEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: a rate/usage-limit wait-out **finished**\n(`RAR-AREQ8`; emitted by `RAR5`), unpausing the session watchdogs.",
+        "required": [
+          "account",
+          "outcome",
+          "timestamp"
+        ],
+        "properties": {
+          "account": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The account the wait was on. UTF-8 encoded."
+          },
+          "outcome": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "`resumed_same_account`, `cancelled` or `switched_after_retry_failure`.\nUTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          }
+        }
+      },
       "SessionRecordingEvent": {
         "type": "object",
         "description": "One event in the session recording download response.",
@@ -14845,6 +15088,18 @@
           "timestamp"
         ],
         "properties": {
+          "associatedAccount": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The account the resumed process is re-bound to — the session's\npersisted `associated_account` (`RAR-AREQ6`). `None` for a session on\nambient credentials and for events recorded before `RAR4`. UTF-8 encoded\nfor SSZ compatibility."
+          },
           "deliverer": {
             "$ref": "#/components/schemas/SessionDeliverer",
             "description": "Who delivered the resuming message."
@@ -15006,6 +15261,37 @@
           "timestamp"
         ],
         "properties": {
+          "associatedAccount": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The account the session's first process is bound to (`RAR-AREQ6`), an\nAgent Harbor account label (never credential material). `None` for a\nsession on ambient or custom-endpoint credentials, and for events\nrecorded before `RAR4`. UTF-8 encoded for SSZ compatibility."
+          },
+          "associatedProvider": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The bound account's upstream provider (`anthropic`, `openai`, ...).\nUTF-8 encoded for SSZ compatibility."
+          },
+          "llmPolicy": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The effective repository LLM policy the session started under, a JSON\nobject `{allowed_providers?, allowed_accounts?,\nhistory_exposed_repositories?}`\n([`ah_domain_types::SessionLlmPolicySummary`]). Stored as JSON bytes so\nthe SSZ union stays a flat list; the JSON surface renders the object."
+          },
           "timestamp": {
             "type": "integer",
             "format": "int64",
@@ -15504,6 +15790,79 @@
               "minimum": 0
             },
             "description": "User display name (for collaborative sessions)"
+          }
+        }
+      },
+      "SessionWaitingForRateLimitResetEvent": {
+        "type": "object",
+        "description": "Session-lifecycle event: the automated credential switcher is **waiting out\na rate/usage limit** on the session's associated account instead of\nswitching away from it (`RAR-AREQ8`; emitted by `RAR5`), because the limit's\nreset is within `wait-out-session-limit-up-to` or no permitted alternate\nexists. The account is preserved, so its warm prompt cache survives.",
+        "required": [
+          "account",
+          "resetAtMs",
+          "waitSeconds",
+          "mode",
+          "timestamp"
+        ],
+        "properties": {
+          "account": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The limited (and preserved) account. UTF-8 encoded."
+          },
+          "limitWindow": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The exhausted limit window (`5h`, `7d`, ...), when known. UTF-8 encoded."
+          },
+          "mode": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "`hold_in_flight` or `park_dormant`. UTF-8 encoded."
+          },
+          "provider": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The account's upstream provider, when known. UTF-8 encoded."
+          },
+          "resetAtMs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The limit's reset time, Unix milliseconds.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp.",
+            "minimum": 0
+          },
+          "waitSeconds": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The planned wait, seconds.",
+            "minimum": 0
           }
         }
       },
@@ -16627,6 +16986,53 @@
           "expired"
         ]
       },
+      "SwitchOsAccountHandoff": {
+        "type": "object",
+        "description": "The account-affinity part of a `switch-os` handoff: what the target\nexecutor must preserve (`specs/Credentials-Management.md` § Executor\nMigration).",
+        "properties": {
+          "associated_account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The account the session is bound to."
+          },
+          "associated_provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its upstream provider."
+          },
+          "effective_allowed_accounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "$\\text{EffectiveAccounts}(S)$, or `null` when unrestricted. An\n`--allow-account-switch` alternate is chosen strictly within it."
+          },
+          "effective_allowed_providers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "$\\text{EffectiveProviders}(S)$, or `null` when unrestricted."
+          },
+          "history_exposed_repositories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "$\\text{GovernedRepos}(S)$: the repositories whose code is in the\nsession's transcript, which the target continues to be governed by."
+          }
+        }
+      },
       "SwitchOsFence": {
         "type": "object",
         "description": "The leader's fenced, version-controlled working-tree state, captured at the\nmigration fence. Files outside version control are never carried.",
@@ -16736,6 +17142,21 @@
           "flushed_seq"
         ],
         "properties": {
+          "account_handoff": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SwitchOsAccountHandoff",
+                "description": "The session's account affinity as the caller knows it. The server's\ndurable `SessionRecord` is authoritative: a handoff that names a\ndifferent `associated_account` than the server records is refused\nbefore confirmation. `None` lets the server use its record as is."
+              }
+            ]
+          },
+          "allow_account_switch": {
+            "type": "boolean",
+            "description": "`--allow-account-switch`: authorize binding a policy-permitted alternate\naccount on the target executor when the session's `associated_account`\nis `HostBound` or otherwise unavailable there, accepting a cold\nprompt-cache rebuild. Without it such a migration fails closed before\nstep 3, leaving the session on its current executor."
+          },
           "executor": {
             "type": [
               "string",
@@ -16844,6 +17265,17 @@
             ],
             "description": "The source executor id, when it was known."
           },
+          "target_account": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SwitchOsTargetAccount",
+                "description": "The account the session continues on at the target executor and how it\nis materialized there. `null` when the session has no bound account."
+              }
+            ]
+          },
           "target_executor": {
             "type": "string",
             "description": "The enrolled target executor the new leader runs on."
@@ -16855,6 +17287,38 @@
           "target_os": {
             "$ref": "#/components/schemas/OperatingSystem",
             "description": "The target OS the new leader runs on."
+          }
+        }
+      },
+      "SwitchOsTargetAccount": {
+        "type": "object",
+        "description": "The account a migrated session continues on at the target executor.",
+        "required": [
+          "account",
+          "portability"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The bound account."
+          },
+          "portability": {
+            "$ref": "#/components/schemas/AccountPortability",
+            "description": "How the target materializes it."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its upstream provider, when known."
+          },
+          "switched_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The previous account when an `--allow-account-switch` migration bound\nan alternate; `null` when the associated account was preserved."
           }
         }
       },

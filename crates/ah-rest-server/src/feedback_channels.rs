@@ -160,6 +160,30 @@ impl FeedbackDeliveryContext {
     }
 }
 
+/// Parse a feedback-request timestamp as the store returns it: RFC 3339 from
+/// SQLite, PostgreSQL's `timestamptz` text (`2026-10-11 10:00:00.123+00`)
+/// from PostgreSQL.
+pub(crate) fn parse_feedback_timestamp(
+    text: &str,
+) -> Result<chrono::DateTime<chrono::Utc>, String> {
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(text) {
+        return Ok(at.with_timezone(&chrono::Utc));
+    }
+    chrono::DateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f%#z")
+        .map(|at| at.with_timezone(&chrono::Utc))
+        .map_err(|err| format!("'{text}' is not a timestamp: {err}"))
+}
+
+/// Whether `record` has an `expires_at` that has passed. An unparsable expiry
+/// is not treated as passed: the request keeps the answerability it had
+/// before deadlines were enforced here, and the store compares the stored
+/// text itself.
+pub(crate) fn is_past_expiry(record: &FeedbackRequestRecord) -> bool {
+    record.expires_at.as_deref().is_some_and(|expires_at| {
+        parse_feedback_timestamp(expires_at).is_ok_and(|at| at <= chrono::Utc::now())
+    })
+}
+
 fn now_iso8601() -> String {
     chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
 }

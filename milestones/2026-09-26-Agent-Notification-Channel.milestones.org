@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M7, and M8 are completed. Execute M9 -> M10 -> M11 -> M12 on primary macOS host `m4` (M10 instantiates the Anti-Halting Monitor and attaches M7's `LadderEventForwarder` / `AntiHaltingChannel`; M11 sets each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]`), and execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M5 waits on M9).
-  :last_updated: 2026-10-16
-  :current_milestone: M9
+  :next_steps: M1, M2, M3, M4, M5, M7, M8, and M9 are completed; M10 phase 1 (the real `HangDiagnosticEngine` behind `AntiHaltingMonitor::check_hang_conditions`, with macOS process inspection, classification, `sample(1)` stacks, libproc sockets and progress signals) is done on `m4`. Next on `m4`: M10 phase 2 (instantiate the monitor in `CommandTraceBridge` and `ah-rest-server`'s executor, `ah-output-guard` on chunks, `StallIncident` → `AntiHaltingResumeConfirmed`, M7's `LadderEventForwarder` / `AntiHaltingChannel` on every live monitor, and M10's two bridge tests), then M11 → M12 (M11 sets each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]`, resolving `mode = "auto"` against M9's `NotificationCapability::acts_during_foreground_command`); execute M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend` and the M10 monitor test on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :last_updated: 2026-10-17
+  :current_milestone: M10
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
   :END:
 
@@ -399,9 +399,57 @@
       session. `ah agent monitor` had the same database problem: it shares the
       hook's session/database/organization resolution and gained `--database`.
       The spec records that the binding names the database to the agent
-      (widening nothing the hook's own access does not), and that the static
-      Linux sandbox posture denies the hook's drain write, so a statically
-      sandboxed session gets no hook delivery (spec § "Implementation gap")
+      (widening nothing the hook's own access does not). The static Linux
+      sandbox posture denies the hook's drain write; the next deliverable
+      closes that
+    - [X] A **session-scoped drain endpoint** for sandboxed hooks
+      (~crates/ah-cli/src/notification_drain.rs~). Follow-up fix: the hook
+      drained by writing its cursor into the daemon database from inside the
+      agent's sandbox, which the static Linux posture denies, so a statically
+      sandboxed Codex or Gemini CLI session got `{}` on every tool call.
+      Granting the agent database write access would let it drain or rewrite
+      other sessions' queues, so instead `ah agent start`'s Linux local-sandbox
+      arm binds a Unix socket outside the sandbox (modelled on the supervisor
+      channel's append-only endpoint), before installing the hook. Its session,
+      organization, database, reader and the eight-event bound are fixed at
+      bind time. A request is `{"protocol":1}` with `deny_unknown_fields`, so
+      it cannot choose a queue. The drain runs on the trusted side through the
+      same transactional cursor, with answers serialized; the request is bounded
+      in size and read deadline, and one request is served per connection. The
+      socket's directory is carried into the sandbox read-only, and the
+      endpoint is dropped with the launch. The binding names it as
+      `--endpoint=<socket>` (Codex, Cline) or
+      `GEMINI_CLI_AH_NOTIFICATION_ENDPOINT` (Gemini CLI, scrubbed from nested
+      launches), paired with its session like the database. The hook prefers
+      it, falls back to the database only when it is unreachable, and never
+      breaks the tool call (a 10 s client deadline). It is used in the dynamic
+      posture as well, so delivery does not depend on the posture. The
+      database-route drain is shared (~drain_session_queue~), so the two
+      routes cannot diverge. Second follow-up: `ah agent start` never builds a
+      static sandbox, and `ah codex`/`ah gemini` cannot start inside one (their
+      recorder cannot allocate its socket on the sealed filesystem), so the
+      production static posture is `ah sandbox --mode static -- ah agent start
+      --agent codex|gemini`, where an endpoint bound by the nested launcher
+      would be denied the same write. So `ah sandbox --session-id <ID>`
+      (`AH_SANDBOX_SESSION_ID`) hosts the endpoint outside the sandbox. It
+      carries the directory in read-only, exports the session as
+      `AH_SESSION_ID`, and hands the endpoint down
+      (`AH_NOTIFICATION_DRAIN_SOCKET`/`_SESSION_ID`, scrubbed from the agent),
+      and the nested `ah agent start` reuses it for a matching session. An
+      ambient `AH_SESSION_ID` (the enclosing agent's) never gets an endpoint, so
+      no sandboxed workload can drain its parent's queue. For a daemon sandbox
+      job, whose launcher environment is the REST caller's, the organization and
+      database come only from argv the server writes from the authenticated job
+      (`--notification-drain-org`/`--notification-drain-database`, refused
+      from a caller with `--via-daemon`). `ah agent start` scrubs
+      `AH_SANDBOX_SESSION_ID` and the hand-off names from its agent. The
+      capability-endpoint transport (private directory, size/deadline bounds,
+      serialized answers, one request per connection) is factored into
+      ~crates/ah-cli/src/line_endpoint.rs~ and shared by the supervisor
+      endpoint and the drain endpoint. Spec § "The drain endpoint" states the
+      hosting, the trust boundary and the logging (CLI/sandbox.md and
+      REST-Service/Direct-Sandbox-Launch.md updated); the "Implementation gap"
+      entry is removed
     - [X] Per-agent adapters for the three formats the survey identified, each
       pinned to the agent version it was verified against
       (~crates/ah-agents/src/notification_capability/hook.rs~, contracts cited
@@ -459,9 +507,45 @@
       falsifying_mutation: Dropping the range comparison in capability::qualifies records 0.162.0 as verified ("codex Some(\"0.162.0\") must be recorded as an unverified Codex contract"); separately, skipping the verified_hook check in codex_notification_hook_entries installs the hook for 0.162.0 ("Codex Some(\"0.162.0\") is outside the verified range, so no notification hook may be installed")
       file: crates/ah-agents/tests/notification_tier.rs
 
+    - test_name: test_statically_sandboxed_hook_delivers_through_the_drain_endpoint
+      description: The real `ah agent notification-hook`, run inside a real `ah sandbox --mode static --no-escape` against a daemon database the sandbox sees read-only, delivers the queued event through a drain endpoint bound outside the sandbox, and the event is not delivered again afterwards. A control run with the same binding and no endpoint, in the same static sandbox, answers `{}` (SQLite "attempt to write a readonly database"), so the posture really denies the database route
+      status: passing
+      falsifying_mutation: Making the hook ignore its bound endpoint (`environment.endpoint.as_deref().filter(|_| false)` in `notification_hook::drain`, the pre-fix behaviour) sends it down the database route, whose cursor write the static sandbox denies: "a statically sandboxed hook must deliver the queued event through its drain endpoint: {}"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_agent_start_in_a_static_sandbox_delivers_through_the_launchers_endpoint
+      description: End to end on the production path. The real `ah sandbox --mode static --no-escape --session-id <S> --mount-rw $AH_HOME/agents -- ah agent start --agent codex` launches a stand-in Codex 0.162.1. The stand-in runs the installed PostToolUse hook from its `-c hooks=` override, and the queued event reaches the agent's context through the endpoint `ah sandbox` hosts under the session runtime directory, and is not redelivered. Nothing points at the endpoint by hand. The control declares no session and sets only an ambient `AH_SESSION_ID` (as an enclosing agent's bootstrap does). No endpoint is hosted, and the hook answers `{}` (SQLite "attempt to write a readonly database"), which proves the opt-in and that the ledger is really read-only
+      status: passing
+      falsifying_mutation: Making `bind_sandbox_drain_endpoint` return `None` (the launcher hosts nothing, the pre-fix behaviour) fails with "the hook inside a statically sandboxed `ah agent start` must deliver the queued event: {}"; separately, making `ah agent start` ignore the handed-down endpoint (`hook_binding.as_ref().filter(|_| false)` when computing `inherited_drain_socket`) fails the same way; and honouring an ambient session (`sandbox_drain_scope` falling back to `AH_SESSION_ID`) fails the control: "control: an ambient AH_SESSION_ID must host no endpoint, …"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: a_sandbox_job_never_takes_its_drain_scope_from_the_request_environment
+      description: `sandbox_drain_scope` binds an endpoint only for a declared session; an ambient `AH_SESSION_ID` is never one, interactively or in a job. Interactively it uses the caller's own organization and database. For a daemon sandbox job it uses only the organization and database the server writes into argv, never the request's environment; without them, or with a relative database, there is no endpoint
+      status: passing
+      falsifying_mutation: Treating a job as interactive (`… .is_some() && false` for the job check) lets the request's environment choose the scope: "a sandbox job must not fall back to its request environment for the scope"
+      file: crates/ah-cli/src/notification_drain.rs
+
+    - test_name: test_drain_endpoint_cannot_reach_another_sessions_queue
+      description: Over the real socket, requests naming another session, organization, database, reader or batch size (and a wrong protocol or non-JSON) are refused and drain nothing. An honest request drains only the bound session's event, leaving a sibling session's and another organization's queues intact, and an endpoint bound for a session id that exists only in another organization drains nothing
+      status: passing
+      falsifying_mutation: Removing `#[serde(deny_unknown_fields)]` from `DrainRequest` serves the forged request: "a forged request must be refused, not served: {\"protocol\":1,\"session_id\":\"ses-b\"} -> Drained { session_id: \"ses-a\", ... }"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_concurrent_drains_never_duplicate_an_event
+      description: Twelve parallel hook requests against one endpoint over forty queued events each receive at most eight, no event reaches two requests, and together they cover all forty
+      status: passing
+      falsifying_mutation: Never advancing the reader cursor in drain_for_reader (`events.last().filter(|_| false)`) hands the same batch to several requests: "event 1 was delivered to two hook runs"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_drain_endpoint_is_torn_down_with_its_launch
+      description: Dropping the endpoint, which happens when `ah agent start` returns, removes its private socket directory, and the path becomes unreachable, which sends a hook to its fallback
+      status: passing
+      falsifying_mutation: Leaking the endpoint's scoped directory guard (`scoped: Box::leak(Box::new(scoped))` in `NotificationDrainEndpoint::bind`) leaves the socket directory behind after the endpoint is dropped: "the endpoint's private directory must be removed with it"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
 ** M5: Active-proxy delivery
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M3, M9
    :complexity: large
    :END:
@@ -473,30 +557,396 @@
     delivery point no worse than the hook-mediated natives.
 
 *** Deliverables
-    - [ ] Note injection at item boundaries only, never inside a partially
+    - [X] Note injection at item boundaries only, never inside a partially
       streamed structured item and never in place of a tool-use item the agent
-      is about to execute
-    - [ ] Suppressed while the agent is in a constrained output mode, where an
+      is about to execute (~crates/llm-api-proxy/src/notification_injection/~,
+      in ~llm-api-proxy~ beside M9's bootstrap: the Active-Proxy correction
+      crate ~ah-active-proxy~ is linked by no production proxy path, and a note
+      adds an item rather than correcting one). ~ResponseNoter~ passes every
+      provider byte through unchanged and in order, holding back only an SSE
+      event that is not yet complete (a JSON body until it is complete, at most
+      16 MiB), and reports at most one boundary, after everything the model
+      produced: Anthropic Messages before ~message_delta~ once every content
+      block has stopped (a trailing ~text~ block at the next index); OpenAI Chat
+      Completions before choice 0's ~finish_reason~ chunk when that chunk carries
+      no content or tool-call delta (appended to the message ~content~ after a
+      blank line); OpenAI Responses before ~response.completed~ once every
+      output item is done (a ~message~ item of its own,
+      ~msg_agentharbor_note_<hex>~); Gemini ~generateContent~, plain and in the
+      Code Assist envelope Gemini CLI uses under a Google login, after the
+      provider's last chunk once the stream ended with ~finishReason: STOP~ (a
+      final text part); each wire's JSON body at the end of its content / output
+      / parts array or message text, located by a byte-span scanner so the body
+      is never re-serialized. A response cut off by the output limit, refused,
+      errored, cut short, non-2xx, content-encoded or with several choices
+      carries none. The note is framed as substrate — begin and end markers
+      carrying the note id, an attribution line (not the model, the operator or
+      the provider), the batch rendered by the renderer M4's hook uses (moved to
+      ~ah_domain_types::notification_notice~ so the two cannot drift), external
+      events marked ~UNTRUSTED~ and quoted with ~| ~ prefixes. When the agent
+      replays its history the note is **folded** out of the model's turn into
+      the following turn (~wire::fold_injected_notes_where~), restoring the
+      provider's turn byte for byte (signed thinking stays valid) and never
+      showing the model Agent Harbor text as its own. Every path folds only the
+      notes the session's ledger records (id and exact text,
+      ~LedgerNotes::confirms~, read incrementally on a miss so a restart and an
+      earlier launch's notes are found): note-shaped text the model was led to
+      echo (a file, a tool output) stays the model's own rather than being
+      repeated under Agent Harbor's name (~strip_notes_where~). Follow-up: a
+      path with no note spec used to fold **every** well-formed note, promoting
+      a forgery to substrate authority; now the MITM without a spec folds by the
+      session's ledger in its capture directory, read-only
+      (~TlsMitmProxy::fold_notes_recorded_in~, the one way such a path sees
+      genuine notes being an earlier launch of the same session that had a
+      spec), and every other path without one (the managed proxy for a session
+      registered without a spec, the in-VM listener) folds nothing. A refusal (Chat ~refusal~, a
+      Responses ~refusal~ part) carries no note, and the JSON splice refuses a
+      body that names a key on its path twice. Wired into every
+      production path M9 wired: the MITM over HTTP/1.1 and HTTP/2
+      (~mitm.rs::apply_note_stage~ and ~AgentFacingTransform~, ahead of secret
+      rehydration, which is flushed at the boundary and never touches the note's
+      bytes; ~raw-tls-mitm-launch --proxy-note~) and the managed proxy
+      (~LlmApiProxy::proxy_request~, ~/prepare-session~ ~proxy_note~ with the
+      ledger path confined as for the bootstrap; follow-up: it checks that the
+      noted body still parses **before** claiming and recording, through
+      ~note_complete_body_checked~, where it used to record the note first and
+      re-parse after, so a parse failure consumed the events undelivered). The
+      in-VM listener notes nothing, as for M9. Follow-up: OpenAI Responses over the MITM's WebSocket transport
+      (Codex) is noted too (~apply_websocket_note_stage~, ~WebSocketNoter~): the
+      note's item goes out as messages of its own before ~response.completed~,
+      and because every generating request on that transport continues
+      ~previous_response_id~ (a prewarm, then incremental requests,
+      ~codex-rs/core/src/client.rs~) and so never replays the note, the proxy
+      **carries** it into the request that continues the noted response
+      (~NoteInjector::carry_into~, also for HTTP Responses; found in the ledger
+      after a restart) — the model sees it
+    - [X] Events drained **at most once and only when delivered**, never twice
+      through two tiers. ~ah agent start~ resolves the tier from the capability
+      record (~proxy_note_for_launch~; an unknown agent falls back to
+      ~proxy-inject~, ~--version~ is probed only for an agent with a verified
+      row) and hands the ~ProxyNoteSpec~ to a ~proxy-inject~ session, and —
+      follow-up — to a ~native-stream~ session as the **fallback** for when its
+      monitor cannot be bootstrapped (the provider withholds or defers Claude
+      Code's ~Monitor~); a ~native-hook~ session gets none. Two phases on every
+      route: the proxy reads its reader's next batch without consuming it
+      (~AgentEventQueue::peek_for_reader_above~) only once it holds a boundary,
+      renders the note, claims the batch by compare-and-set of the
+      ~proxy-inject~ cursor (~claim_unless_monitor_attached~), records it, and
+      gives the claim back if the record fails; unclaimed events stay queued; at
+      most eight per note. **The note and the session's own monitor never
+      deliver one event twice**: the claim is refused inside its write
+      transaction while the monitor's presence heartbeat is fresh; before every
+      write the monitor records how far it is about to write, in a
+      ~monitor-delivered~ row that outlives its exit, and reads the note's
+      position in the same write transaction
+      (~MonitorPresence::record_delivery~), writing only events past it; the
+      note's batch starts after ~monitor-delivered~, and its claim
+      (~BatchClaim~) is refused once ~monitor-delivered~ has moved past where
+      the peeked batch starts. So whichever of a claim and a monitor record
+      commits second sees the other, however long either stalls (review
+      follow-up: the claim used to trust the floor its peek saw, and the
+      monitor never looked at the note's position after it started, so a
+      monitor that attached, wrote and withdrew between a peek and its claim,
+      or one stalled past the heartbeat TTL, delivered events the note also
+      delivered). The session's own monitor started without ~--since~ starts
+      after the note's position (~own_monitor_start~). **A monitor in a sandbox
+      records through a monitor endpoint** (follow-up: an own monitor inside a
+      sandbox that denies it the database write — notably one the agent started
+      itself — recorded nothing, so the note delivered every event it streamed;
+      the earlier stop-gap, refusing every claim after this proxy's bootstrap
+      until some monitor recorded a delivery, covered only bootstrapped monitors
+      and silenced the note for good when the bootstrapped monitor never
+      started, and is removed): ~DrainReader::Monitor~ endpoints, reader fixed
+      to ~monitor~ and session fixed at bind, admit only ~heartbeat~ /
+      ~record_delivery~ (the position ~through~, bounded by the session's newest
+      event) / ~withdraw~, and run ~MonitorPresence~ on the trusted side —
+      ~record_delivery~ still writes first and reads the note's position in one
+      write transaction, answering ~monitor_recorded~ with it. The monitor
+      (~OwnReaderPresence::through_endpoint~, chosen by ~own_reader_presence~)
+      uses the endpoint handed to its agent for exactly its session
+      (~AH_NOTIFICATION_MONITOR_SOCKET~ + ~AH_NOTIFICATION_DRAIN_SESSION_ID~) and
+      falls back to the database only when it is unreachable. ~ah agent start~'s
+      Linux local-sandbox arm binds one for a session with a note or a bootstrap
+      (~bind_monitor_drain_endpoint~), carries its directory in and sets it on
+      the agent; ~ah sandbox --session-id~ hosts one beside the hook's and the
+      note's, which the nested ~ah agent start~ sets on the agent. A session
+      whose monitor would have neither that endpoint nor the database write
+      (~own_monitor_can_record~: never in its own Linux sandbox without the
+      endpoint; elsewhere a ~BEGIN IMMEDIATE~ probe of the database,
+      ~database_accepts_writes~) is handed no note. Sandboxed
+      sessions: the transparent-capture proxy runs inside the agent's sandbox,
+      where the daemon database is read-only, so it claims through a
+      ~proxy-inject~ drain endpoint bound outside (M4's endpoint, now scoped to a
+      ~DrainReader~; the wire protocol and client moved to
+      ~ah_notification_routing::drain_endpoint~). Follow-up: the note's endpoint
+      speaks the same two phases (~peek~; ~claim~ judged against the batch the
+      endpoint last showed — its position, one of its events, its start —
+      never a fresh read; ~release~ of exactly the last claim it granted,
+      once), so a ledger failure leaves the batch queued on this route
+      too; the hook's endpoint keeps its single-shot drain and refuses every
+      phase, and no request can choose a session, organization or reader. Bound
+      by ~ah agent start~'s Linux local-sandbox arm, or hosted by ~ah sandbox
+      --session-id~ beside the hook's and handed down as
+      ~AH_NOTIFICATION_PROXY_DRAIN_SOCKET~; an unreachable endpoint falls back to
+      the database route, as the hook does
+    - [X] Suppressed while the agent is in a constrained output mode, where an
       extra item changes the response's meaning rather than adding to it
-    - [ ] Audit record marking the note as Agent Harbor-injected with its
+      (~wire::suppression~): structured output (Anthropic ~output_config.format~
+      / ~output_format~, OpenAI ~response_format~ / ~text.format~ ~json_schema~ or
+      ~json_object~, Gemini JSON or enum ~responseMimeType~ or a response schema),
+      forced tool use (~tool_choice~ requiring a tool, Gemini
+      ~functionCallingConfig.mode: ANY~), an assistant prefill, several Chat
+      choices, a Responses request that continues a Conversations API
+      conversation (~conversation~, which no supported agent uses), and a
+      Responses prewarm (~generate: false~). Nothing is claimed, so the events
+      wait for a later response
+    - [X] Audit record marking the note as Agent Harbor-injected with its
       notification id, because Active-Proxy.md requires provider-original bytes
-      to stay available to trusted audit and names hiding them as a non-goal
+      to stay available to trusted audit and names hiding them as a non-goal: a
+      ~notification_note~ record in M9's ~synthesized-turns.jsonl~
+      (~agent-harbor.synthesized-turn.v1~, ~origin: agent_harbor_injected~),
+      written before delivery (a note it cannot record is not delivered and its
+      claim is undone), with the note id, ~notification_ids~, each event's kind
+      and trust, the wire, the claiming ~route~, the exact inserted bytes and
+      their SHA-256, and ~provider_original~ (the provider's response id,
+      ~modified: false~, the insertion offset in the provider's bytes — in
+      provider messages on a WebSocket (~offset_unit~) — and the bytes the note
+      replaced, only a Chat ~content: null~), and the note's text (for the
+      carry). The capture keeps
+      the provider's bytes as received; a ~notification_note_folded~ record marks
+      the first folded replay. The note is never reported as provider output:
+      the MITM reports from the provider's bytes, and the managed proxy keeps
+      ~ProxyResponse::provider_original~ for expected tool events and LLM API
+      call capture
+    - [X] Specs: ~specs/Agent-Notification-Channel.md~ § "Active Proxy delivery
+      (~proxy-inject~)" (and § "The drain endpoint" for the second reader; the
+      implementation-gap entry for M5 removed), ~specs/Active-Proxy.md~
+      § "Injected notes", ~specs/LLM-Request-Capture.md~ (the ~--proxy-note~
+      capture flow)
 
 *** Verification
     - test_name: test_injected_note_is_marked_injected_in_the_audit_path
-      description: After injection the audit record distinguishes provider-original content from the injected note and carries the notification id. A note indistinguishable from provider output is the defect this pins
-      status: pending
-      file: crates/ah-llm-proxy/tests/notification_injection.rs
+      description: After injection the audit record distinguishes provider-original content from the injected note and carries the notification id. A note indistinguishable from provider output is the defect this pins. Through the real MITM against a fake upstream, for every wire (Anthropic Messages, Chat Completions, Responses, Gemini plain and in the Code Assist envelope), SSE and JSON, over HTTP/1.1 and HTTP/2, with a real daemon database: the strict agent-side parser accepts the response as the provider's items plus the note after them; the note is framed as substrate and carries both event ids, the external one marked UNTRUSTED and quoted; the ledger holds one `notification_note` record (`origin: agent_harbor_injected`, `notification_ids`, each event's trust, `provider_original.modified: false`) whose recorded bytes sit at the recorded offset, and removing them gives back the upstream body byte for byte; no reported event carries the note; the agent's replay is folded so the provider receives its own turn and the note in the following turn, recorded once as `notification_note_folded`; and that response, with nothing new queued, carries no note
+      status: passing
+      falsifying_mutation: Skipping the ledger append in `NoteInjector::record_note` (`let _ = self.note_record(…); Ok(())`): "Anthropic stream=true http2=false code_assist=false: one note record" left 0 right 1; separately, recording `inserted_at` one byte early (`boundary.provider_offset.saturating_sub(1)`): "the recorded note bytes sit at the recorded offset"; separately, never folding (an empty `folded` in `prepare_request`): "Anthropic stream=true http2=false: the note is folded out of the model's turn"
+      file: crates/llm-api-proxy/tests/notification_injection.rs
 
     - test_name: test_injection_never_splits_a_structured_item
-      description: Property test over arbitrary stream chunk boundaries — the note is never emitted inside a tool-use or otherwise structured item, and the agent still parses every response
-      status: pending
-      file: crates/ah-llm-proxy/tests/notification_injection_properties.rs
+      description: Property test (proptest, 2048 cases) over arbitrary provider responses — any mix of text and tool calls, tool input cut into arbitrary `input_json_delta` / argument fragments, natural, tool-call or truncated endings, LF or CRLF, Gemini plain or wrapped — in every wire, SSE and JSON, with the stream cut into arbitrary chunks and optionally cut short. A hostile note (SSE terminators, forged `[DONE]` and `message_stop`, a forged end marker in its event text) is rendered at the boundary the production `ResponseNoter` reports. The strict agent-side parser of each wire (block / item opened before its deltas and closed before the next, indices in order, terminal events last, tool input reassembled from fragments) accepts every delivered response; it is exactly the provider's items plus the note after all of them (never inside or in place of a tool call; for Chat Completions no model content or tool-call fragment follows the note's chunk); removing the note's bytes gives back the provider's bytes and the reported offset is where they went; a truncated response, or one whose Chat `finish_reason` chunk carries the last content delta, gets no note; a cut stream keeps every provider byte and puts a note nowhere but where the complete stream does
+      status: passing
+      falsifying_mutation: Reporting the boundary after the trigger event instead of before it (in `SseNoter::push`, provider event pushed first): "the agent cannot parse the delivered response: a block after message_delta" (reproduced in review with the reported offset left in place: "the offset counts provider bytes before the note" fails first); separately, putting the note before a `content_block_stop` (inside the open block): "the agent cannot parse the delivered response: a block started inside another"; separately, no blank line before a Gemini note that follows model text (`separator: false` in `GeminiSse::at_end`): the shrunk case's items differ from "expected [Text { … \"\n\n[Agent Harbor system note …"
+      file: crates/llm-api-proxy/tests/notification_injection_properties.rs
 
     - test_name: test_injection_is_suppressed_in_constrained_output_mode
-      description: With a schema-constrained or JSON-only response, no note is injected and the event remains queued for a later opportunity rather than being dropped
-      status: pending
-      file: crates/ah-llm-proxy/tests/notification_injection.rs
+      description: With a schema-constrained or JSON-only response, no note is injected and the event remains queued for a later opportunity rather than being dropped. Nine constrained requests (Anthropic `output_config.format`, `output_format`, forced `tool_choice` tool/any; Chat `response_format` json_schema/json_object, `tool_choice: required`; Responses `text.format` json_schema, forced function; Gemini JSON `responseMimeType` with a schema, `functionCallingConfig.mode: ANY`), each streamed and not: the agent receives the provider's bytes untouched, no note is recorded, the `proxy-inject` reader still has the event at position 0, and the first unconstrained response carries it
+      status: passing
+      falsifying_mutation: Ignoring the suppression in `NoteInjector::arm` (`suppression(wire, payload).filter(|_| false)`): "Anthropic {\"output_config\":{\"format\":…}} stream=true: the provider's response, untouched" (reproduced in review)
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_note_is_delivered_at_most_once_across_responses
+      description: Ten queued events go out as a note of eight saying two more wait, then a note of the other two; a response with nothing new carries no note; a later event goes out alone; thirty events over twelve concurrent responses (HTTP/1.1 and HTTP/2) reach the agent each exactly once, and every delivered id is recorded once in the ledger
+      status: passing
+      falsifying_mutation: Claiming without advancing the cursor (`claim_unless_monitor_attached(…, cursor, cursor, …)` in `NoteInjector::claim_batch`): "the second note carries only the events the first did not" left [1, 2, 3, 4, 5, 6, 7, 8]
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_no_double_delivery_to_sessions_served_by_another_tier
+      description: The real capability record plans Codex 0.162.1 as native-hook, Claude Code 2.1.272 as native-stream and Goose as proxy-inject; a session handed no note spec (a native-hook session) gets the provider's response untouched and its hook reader still drains the event once; a proxy-inject session whose own `ah agent monitor` has a fresh presence heartbeat gets no note and keeps the event queued, and once the monitor withdraws, the next response carries it
+      status: passing
+      falsifying_mutation: Disabling the presence gate in `AgentEventQueue::claim_unless_monitor_attached` (`heartbeat_is_fresh(…) && false`): "the attached monitor delivers it; no note"
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: the_proxy_note_is_resolved_for_proxy_inject_and_native_stream_sessions_only
+      description: `proxy_note_for_launch` hands no spec to Codex 0.162.1 (native-hook), the fallback spec to Claude Code 2.1.272 (native-stream), a spec to Codex 0.162.0 (its hook unverified) and to Claude Code with a failed probe, and to Goose without probing; it reuses an already-probed version, and gives none unproxied or without a session binding; the spec names the session, its organization (from the session binding, never the proxy's environment), the daemon database and a ledger in the session's capture directory
+      status: passing
+      falsifying_mutation: Dropping the tier check (`if false` for the tier guard): "Codex 0.162.1 is served by its hook, so it gets no note"; separately, giving the note to proxy-inject sessions only (`matches!(tier, NotificationTier::ProxyInject)`): "a native-stream session gets the note as its fallback"
+      file: crates/ah-cli/src/agent/start_tests.rs
+
+    - test_name: test_events_without_a_boundary_stay_queued
+      description: Responses cut off by the output limit (every wire, SSE and JSON), an error status, and a body in a `Content-Encoding` the proxy does not decode carry no note and reach the agent untouched; nothing is recorded and the event stays queued until a clean response carries it
+      status: passing
+      falsifying_mutation: Admitting `max_tokens` as a noted Anthropic stop reason: "Anthropic stream=true: a truncated response is not noted"
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_managed_proxy_session_gets_the_note
+      description: The managed proxy (`LlmApiProxy::proxy_request` for a session registered with a note spec; a misdirected ledger path refused before anything is created) notes a JSON and an SSE response with the queued event, keeps the provider's response without the note in `ProxyResponse::provider_original`, records the note, and folds the replayed note out of the request it routes upstream
+      status: passing
+      falsifying_mutation: Returning the provider's response from `proxy_request` without the note stage (`let _ = (injector, wire); Ok(response)`): panics at "a note"
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_a_sandboxed_proxy_note_claims_through_its_drain_endpoint
+      description: A note spec whose database view the proxy cannot use (as inside a static sandbox) and which names a real `proxy-inject` drain endpoint delivers both events through the endpoint, recorded with `route: endpoint`; the endpoint advances the note's reader and not the hook's; the control without the endpoint delivers nothing; an endpoint that is gone falls back to the database route
+      status: passing
+      falsifying_mutation: Ignoring the spec's endpoint in `NoteInjector::note_at` (`self.spec.endpoint.clone().filter(|_| false)`): panics at "the note is delivered through the endpoint"; separately, mapping `DrainReader::ProxyInject` to the hook's reader name: "the hook's position is untouched" fails
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: a_sandboxed_proxy_note_is_bound_to_its_own_drain_endpoint
+      description: `bind_proxy_note_drain_endpoint` binds a live endpoint for the `proxy-inject` reader, scoped to the spec's session and database, puts its socket into the spec, hands it down under `AH_NOTIFICATION_PROXY_DRAIN_SOCKET`, and removes it when dropped
+      status: passing
+      falsifying_mutation: Binding the endpoint for the hook's reader (`reader: DrainReader::Hook` in `bind_proxy_note_drain_endpoint`): `assert_eq!(endpoint.reader(), DrainReader::ProxyInject)` fails
+      file: crates/ah-cli/src/agent/start_tests.rs
+
+    - test_name: a_declared_session_gets_a_drain_endpoint_for_each_reader
+      description: `ah sandbox` hosts, for a declared session, a hook endpoint, a proxy-note endpoint and (follow-up) the session's own monitor's endpoint at distinct sockets, each handed down under its own variable, and none without a declared session
+      status: passing
+      falsifying_mutation: Hosting only the hook's endpoint (`for reader in [DrainReader::Hook]` in `bind_sandbox_drain_endpoints`): the readers assertion fails; separately (follow-up), not hosting the monitor's (`DrainReader::Monitor` removed from that list): "left: [Hook, ProxyInject] right: [Hook, ProxyInject, Monitor]"
+      file: crates/ah-cli/src/sandbox.rs
+
+    - test_name: each_reader_is_handed_its_own_endpoint
+      description: An inherited proxy-note endpoint is read only from `AH_NOTIFICATION_PROXY_DRAIN_SOCKET` and never as the hook's, an inherited monitor endpoint only from `AH_NOTIFICATION_MONITOR_SOCKET` and never as the note's, and each `DrainReader` names its own reader and hand-off variable
+      status: passing
+      falsifying_mutation: Giving `DrainReader::ProxyInject` the hook's hand-off variable: the inherited-endpoint assertion fails; separately (follow-up), giving `DrainReader::Monitor` the note's (`Self::Monitor => ENV_NOTIFICATION_PROXY_DRAIN_SOCKET`): "each reader has its own hand-off variable" left 2 right 3
+      file: crates/ah-cli/src/notification_drain.rs
+
+    - test_name: a_peeked_batch_is_claimed_at_most_once
+      description: `peek_for_reader` consumes nothing; of two claims of one peeked position by `advance_reader_cursor` exactly one wins; a claim is undone only from the position its claimant left; positions stay per reader and per organization
+      status: passing
+      falsifying_mutation: Dropping the compare from the cursor update (`AND (last_id = ? OR 1)`): "a second claim of the same position must lose"
+      file: crates/ah-notification-routing/tests/agent_session_reader_cursor.rs
+
+    - test_name: test_a_note_the_ledger_cannot_record_leaves_its_batch_queued
+      description: With the audit ledger at `/dev/full`, a note on the database route and a note on the drain-endpoint route are both withheld, and on both the claim is given back — the `proxy-inject` position stays at 0 and the event stays queued
+      status: passing
+      falsifying_mutation: Not releasing a claim whose record failed (`let released = false` in `NoteInjector::note_with`): "database: the claim was given back" left 1 right 0 (reproduced in review); separately, a no-op release on the endpoint route only (`false && matches!(…)` in `NoteInjector::release`): "endpoint: the claim was given back"
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_a_proxy_note_endpoint_admits_only_its_own_two_phases
+      description: Over the real socket the proxy note's endpoint refuses a single-shot drain, forged keys (session, reader) and malformed phases; a peek consumes nothing; a claim past the shown batch is refused and a claim from a stale position loses; a release without a claim, of another claim, or a second time is refused; the right release puts the batch back; the hook's endpoint refuses every phase
+      status: passing
+      falsifying_mutation: Dropping the check that a claim takes only events of the shown batch (`false && !peek.events…` in `NotificationDrainScope::claim`): "a claim past the shown batch is refused" fails
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint
+      description: End to end in a real `ah sandbox --mode static --no-escape --session-id <S>`, the real `llm-api-proxy raw-tls-mitm-launch --proxy-note` runs with an agent stand-in that sends two requests through it, against a provider stand-in in the same sandbox, with a daemon database the sandbox sees read-only; the spec names the endpoint `ah sandbox` hands down (`AH_NOTIFICATION_PROXY_DRAIN_SOCKET`). The proxy is the prebuilt test helper (`LLM_API_PROXY_BIN` from `scripts/rust-test-binary-env.sh`, built by `just build-rust-test-binaries`); the test never runs `cargo build` itself. The first response carries the note with the event, the second carries none, and the event is consumed exactly once (the `proxy-inject` position equals its id). Fail-before control: with no declared session, no endpoint is hosted, the proxy's own claim is denied ("attempt to write a readonly database"), nothing is noted and the event stays queued
+      status: passing
+      falsifying_mutation: Hosting only the hook's endpoint in `bind_sandbox_drain_endpoints` (`for reader in [DrainReader::Hook]`): "the first response inside the static sandbox must carry the note" (reproduced in review)
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_the_own_monitor_and_the_proxy_note_never_deliver_one_event_twice
+      description: The note delivers events 1–2; the real `ah agent monitor`, the session's own, started without `--since`, streams first event 3 (not 1); while it is attached the note delivers nothing; it streams event 4; after it exits with the session, the note delivers only event 5, not what the monitor wrote out
+      status: passing
+      falsifying_mutation: Starting the own monitor at the beginning (`return NO_EVENT_SEEN` in `own_monitor_start`): "the monitor starts after the events the note already delivered"; separately, the note's batch not skipping the monitor's high-water mark (`&[]` instead of `&[MONITOR_DELIVERED_READER]` in `NoteInjector::peek`): "after the monitor withdrew, the note skips what it wrote out"
+      file: crates/ah-cli/tests/agent_monitor.rs
+
+    - test_name: a_claim_defers_to_the_sessions_own_monitor_and_skips_what_it_delivered
+      description: With the monitor's presence fresh at position 2, the note's peek starts after 2 and its claim is `MonitorAttached`; after the monitor withdraws, its high-water mark still bounds the batch and the claim succeeds
+      status: passing
+      falsifying_mutation: Disabling the presence gate in `claim_unless_monitor_attached` (`heartbeat_is_fresh(…) && false`): "an attached monitor delivers"
+      file: crates/ah-notification-routing/tests/agent_session_reader_cursor.rs
+
+    - test_name: test_a_native_stream_session_without_its_monitor_falls_back_to_the_note
+      description: Through the real MITM with both the monitor bootstrap (from the real capability record, Claude Code 2.1.272, with M9's Request #1 decision) and the note spec: a session whose Request #1 lacks the `Monitor` tool is not bootstrapped and gets the note; in a second session, a Request #1 offering the tool is answered by the bootstrap and claims nothing; follow-up (the bootstrap deferral is removed, a sandboxed monitor now records through its endpoint): until the bootstrapped monitor records itself the note still delivers the waiting event, and the starting monitor's `record_delivery` returns that note's position; with the monitor attached, no note for the next event; once it withdraws, the note resumes with that event. At `03244690d` the deferral answered no note at the first of these, which this test now refuses
+      status: passing
+      falsifying_mutation: Disabling the presence gate in `claim_unless_monitor_attached` (`heartbeat_is_fresh(…) && false`): the "no note" assertion with the monitor attached fails (left: Some("[Agent Harbor system note …") right: None; rerun after the follow-up); separately, reintroducing the removed bootstrap deferral (in `NoteInjector::note_with`, no note once this proxy's bootstrap has synthesized its turn while the session's `monitor-delivered` row is still 0): "the note delivers until the monitor records itself" (reproduced in review)
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_a_continued_responses_conversation_carries_the_note_to_the_model
+      description: A Responses response carries the note; the request continuing it by `previous_response_id` (only the tool output in its input) reaches the provider with the folded note appended as a user message, recorded as folded; a proxy restarted with the same ledger carries it again
+      status: passing
+      falsifying_mutation: Not carrying (the `carry_into` result dropped in `prepare_request`): "the note rides into the request that continues its response"; separately, never reading the ledger after a restart (`LedgerNotes::refresh` a no-op, so only what this process delivered is known; `NoteInjector::load_ledger` before the follow-up): "a restarted proxy carries the note from its ledger" (both reproduced in review; the ledger one rerun after the follow-up)
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_a_websocket_responses_session_is_noted_and_the_model_sees_the_note
+      description: Through the real MITM's WebSocket path against a WebSocket provider stand-in: a prewarm (`generate: false`) is not noted; the next turn carries the note's item as messages of its own before `response.completed`, the agent parses it, the record names `offset_unit: websocket_messages` and the response id; the following `response.create` continuing it by `previous_response_id` reaches the provider with the note carried into its input
+      status: passing
+      falsifying_mutation: Never arming the WebSocket note (`ws_note = None` in `proxy_http11_websocket`): panics at "a note"
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: the_note_and_the_own_monitor_never_deliver_one_event_twice_under_concurrency
+      description: Review follow-up. Real concurrency on one SQLite file — an appender, two note claimants and a stream of repeatedly started and stopped own monitors (the production `own_monitor_start` + `stream_events_with_presence`), each on its own connection pool as separate processes are — interleaved at random (seed logged). The claimants run the note's two phases as `NoteInjector` does, with a random delay between peek and claim, a third of their claims judged at a clock past the presence TTL (a stalled monitor). No event is claimed twice, and no event is both claimed and written out by a monitor; both readers deliver something. 15 consecutive runs passed. Follow-up: every other monitor run is a **sandboxed** one — its database view read-only — recording through the production monitor endpoint (`DrainReader::Monitor`, `OwnReaderPresence::through_endpoint`); 8 consecutive runs passed
+      status: passing
+      falsifying_mutation: (follow-up) The monitor never using its endpoint (`self.endpoint.as_ref().filter(|_| false)?` in `OwnReaderPresence::ask`): "the note and the monitor both delivered [20, 21, 22, 23, 95, …]"; the monitor not skipping what the note claimed (`if false && event.id <= note_position` in `stream_events_with_presence`): "the note and the monitor both delivered [3, 38, 83, …]"; separately, the claim trusting the floor its peek saw (`if false && delivered.is_some_and(|(last, _)| last > start)` in `claim_unless_monitor_attached`): "the note and the monitor both delivered [16, 18, 19, …]" — the implementation as first submitted had both defects
+      file: crates/ah-cli/src/agent/monitor.rs
+
+    - test_name: a_claim_loses_to_a_monitor_that_delivered_part_of_the_batch_after_the_peek
+      description: Review follow-up. A monitor that attached, recorded writing events 1–2 and withdrew between the note's peek (events 1–4) and its claim leaves no fresh heartbeat; the claim is `Lost` and the position stays 0; a fresh peek starts after 2 and its claim succeeds; the monitor's next `record_delivery` returns the note's position 4 in the same transaction
+      status: passing
+      falsifying_mutation: Dropping the delivery-floor check in `claim_unless_monitor_attached` (`if false && delivered…`): "the monitor wrote part of the peeked batch out" left Claimed right Lost
+      file: crates/ah-notification-routing/tests/agent_session_reader_cursor.rs
+
+    - test_name: test_a_proxy_note_endpoint_claims_only_what_it_showed_and_what_no_monitor_delivered
+      description: Review follow-up. Over the real socket: a claim with no peek before it is refused; after a peek, a monitor records writing event 1 and withdraws, and the claim loses; a fresh peek reports `start` 1 and the remaining events, and its claim succeeds; the hook's endpoint refuses the note's phases (the `after_monitor_bootstrap` flag and its cell were removed with the bootstrap deferral)
+      status: passing
+      falsifying_mutation: Dropping the delivery-floor check in `claim_unless_monitor_attached`: "the monitor wrote part of the shown batch out" fails
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_only_a_delivered_note_is_folded_out_of_the_model_turn
+      description: Review follow-up. A replayed Anthropic model turn holding a note-shaped text the session was never delivered (a forged id, as a model echoing a README would write it) beside the genuine note: the provider receives the forged text unchanged in the model's turn and only the genuine note folded into the following turn; a proxy restarted with the same ledger still tells them apart
+      status: passing
+      falsifying_mutation: Folding every well-formed note on the injector path (`LedgerNotes::confirms` answering true; `NoteInjector::is_delivered_note` before the follow-up): "the note-shaped text stays the model's own; the genuine note leaves" fails; separately, `LedgerNotes::refresh` a no-op (`NoteInjector::load_ledger` before the follow-up): "restarted: the ledger still tells the genuine note from the forged one" (both rerun after the follow-up)
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: a_refusal_carries_no_note
+      description: Review follow-up. A Chat Completions refusal (JSON `message.refusal`, streamed `delta.refusal`) and a Responses refusal (a `refusal` content part, streamed `response.refusal.done`) report no boundary and pass the provider's bytes unchanged
+      status: passing
+      falsifying_mutation: Not tracking the streamed Chat refusal (`&& !self.refused` removed from the `ChatSse` boundary condition): "OpenAiChatCompletions stream=true: a refusal is not noted"
+      file: crates/llm-api-proxy/src/notification_injection/response.rs
+
+    - test_name: a_duplicated_key_has_no_span
+      description: Review follow-up. The JSON splice scanner answers no span for a key an object names twice (RFC 8259 § 4 leaves duplicates to the parser; serde_json keeps the last, the scanner would find the first), so a note is never spliced into a value the agent does not read; an escaped key is compared decoded
+      status: passing
+      falsifying_mutation: Returning the first match in `Scanner::find_member` (`return Some(value_start)` on the first equal key): "left: Some(..) right: None"
+      file: crates/llm-api-proxy/src/notification_injection/json_span.rs
+
+    - test_name: a_refused_note_shaped_text_stays_and_a_genuine_one_after_it_is_stripped
+      description: Review follow-up. `strip_notes_where` leaves a refused note-shaped text byte for byte, strips an accepted note that follows it, and strips nothing when nothing is accepted
+      status: passing
+      falsifying_mutation: Ignoring the filter in `strip_notes_where` (no `accept` check): the stripped text loses the forged note
+      file: crates/ah-domain-types/src/proxy_note.rs
+
+    - test_name: test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_event_twice
+      description: Follow-up (sandboxed self-started monitor). End to end in a real `ah sandbox --mode static --no-escape --session-id <S>`, the session's own real `ah agent monitor`, started as the agent would start it itself (no bootstrap), sees the daemon database read-only; the session's note runs beside it on the database route. While the monitor streams events 1 and 2 the note delivers nothing, the monitor's `monitor-delivered` row reads 2 (written through the monitor endpoint `ah sandbox` hosts and hands down as `AH_NOTIFICATION_MONITOR_SOCKET`), and after the monitor exits with the session the note delivers only event 3; no event is delivered twice. 3 consecutive runs passed. Fail-before: before the monitor endpoint existed the monitor's records were denied and the note delivered event 1 beside it — reproduced by the mutations below, which restore exactly that state
+      status: passing
+      falsifying_mutation: `ah sandbox` not hosting the monitor endpoint (`DrainReader::Monitor` removed from `bind_sandbox_drain_endpoints`): "the note must see the sandboxed monitor and deliver nothing beside it" left Some([1]) right None; separately, the monitor never using its endpoint (`self.endpoint.as_ref().filter(|_| false)?` in `OwnReaderPresence::ask`): the same assertion, left Some([1])
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: a_sandboxed_own_monitor_records_its_deliveries_through_its_endpoint
+      description: Follow-up. The session's own monitor with a read-only database view (as in a static sandbox) and the note claiming beside it. Control, the defect itself: without an endpoint the monitor writes events 1–2 out recording nothing, and the note's next batch is those same two events. Through the production monitor endpoint the same monitor records: the note's batch starts after event 2, its claim of event 3 is `MonitorAttached` while the monitor is attached, and `Claimed` once it withdraws
+      status: passing
+      falsifying_mutation: The monitor never using its endpoint (`self.endpoint.as_ref().filter(|_| false)?` in `OwnReaderPresence::ask`): "the note's batch starts after what the sandboxed monitor delivered" fails
+      file: crates/ah-cli/src/agent/monitor.rs
+
+    - test_name: the_own_monitor_records_through_the_endpoint_handed_for_its_session
+      description: Follow-up. `own_reader_presence` routes the session's own monitor through the monitor endpoint handed for exactly its session (`AH_NOTIFICATION_MONITOR_SOCKET` with `AH_NOTIFICATION_DRAIN_SESSION_ID`), not through one scoped to another session, and gives a monitor watching another session no presence at all
+      status: passing
+      falsifying_mutation: Ignoring the handed endpoint (`inherited_endpoint_for(…).filter(|_| false)` in `own_reader_presence`): left None right Some("/run/ah/mon-x/drain.sock")
+      file: crates/ah-cli/src/agent/monitor.rs
+
+    - test_name: test_a_monitor_endpoint_records_only_its_own_sessions_monitor
+      description: Follow-up, protocol security. Over the real socket the monitor endpoint refuses a single-shot drain, every note phase, phases missing or carrying the wrong positions, forged session / organization / reader / database keys and another protocol version, writing nothing; `record_delivery` returns the note's position from the same transaction and writes only the bound session's `monitor` and `monitor-delivered` rows (a second session and the same id in another organization untouched); a position past the newest event is recorded as the newest, so the note still delivers the next queued event; `heartbeat` attaches and `withdraw` detaches, the delivery row outliving it; the hook's and the note's endpoints refuse every monitor phase
+      status: passing
+      falsifying_mutation: Recording the position unbounded (`through` instead of `through.min(newest)` in `NotificationDrainScope::monitor_presence`): "a monitor can only have written out events that exist" left [9223372036854775807, 9223372036854775807] right [2, 2]
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint
+      description: Follow-up. `bind_monitor_drain_endpoint` binds a live endpoint for the `monitor` reader scoped to the binding's session, organization and database, handed down under `AH_NOTIFICATION_MONITOR_SOCKET` with the session, removed when dropped; `own_monitor_can_record` is false inside this launch's own Linux sandbox (no endpoint) and true for a database this process can write
+      status: passing
+      falsifying_mutation: Binding it for the note's reader (`DrainReader::ProxyInject` in `bind_monitor_drain_endpoint`): left ProxyInject right Monitor
+      file: crates/ah-cli/src/agent/start_tests.rs
+
+    - test_name: the_write_probe_tells_a_read_only_database_from_a_writable_one
+      description: Follow-up. `database_accepts_writes` (`BEGIN IMMEDIATE` plus a rolled-back no-op page write, since `BEGIN IMMEDIATE` alone succeeds on a read-only connection — measured: the first version of this probe failed this test) is true for a missing and a writable database and false for one this process may only read, so `ah agent start` withholds the note from a session whose monitor could record nothing
+      status: passing
+      falsifying_mutation: The probe always answering yes (`if true { return true; }` at the top of `database_accepts_writes`): "a database this process may only read is not writable" fails; separately (review), `BEGIN IMMEDIATE` alone (the `user_version` write replaced by a `SELECT`): the same assertion fails
+      file: crates/ah-cli/src/notification_drain.rs
+
+    - test_name: the_write_probe_changes_nothing_and_holds_no_lock
+      description: Review follow-up. In rollback-journal (`DELETE`) and `WAL` mode, `database_accepts_writes` leaves the database file byte-for-byte unchanged (`user_version` 7 and the change counter included), leaves no `-journal` file, keeps the journal mode, and returns with SQLite's write lock free — a writer with a zero busy timeout takes `BEGIN IMMEDIATE` at once
+      status: passing
+      falsifying_mutation: Committing the probe's no-op write (`COMMIT` for `ROLLBACK`): "DELETE: the probe changed the database file"; separately, returning with the transaction open (`std::mem::forget(connection)` in place of the `ROLLBACK`): "DELETE: the probe left the lock held: … (code: 5) database is locked"
+      file: crates/ah-cli/src/notification_drain.rs
+
+    - test_name: test_a_path_without_a_note_spec_folds_only_what_the_sessions_ledger_records
+      description: Follow-up (forged-note fold). A replayed model turn holds a forged note-shaped text beside a genuine note an earlier launch of the session recorded. The MITM with no spec and no ledger forwards the history untouched; the MITM with no spec but the session's ledger (`TlsMitmProxy::fold_notes_recorded_in`, what `raw-tls-mitm-launch` uses from its capture directory) folds only the genuine note and leaves the forgery the model's own; the managed proxy for a session registered without a spec forwards the history untouched
+      status: passing
+      falsifying_mutation: A path without a ledger folding every well-formed note (`None => fold_injected_notes_where(…, &|_, _| true)` in `prepare_request`): "the managed proxy folds nothing for a session it holds no ledger for" fails; with that and the MITM's early return reverted to its old condition (`injector.is_none() && !may_carry_note`): "a path that knows no ledger folds nothing, so no forgery gains Agent Harbor's name" fails; separately, the MITM ignoring its recorded ledger (`None` for `context.recorded_notes` in `apply_note_stage`): "the forgery stays the model's own" fails (the genuine note stays in the turn)
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_a_noted_body_the_agent_could_not_read_consumes_no_event
+      description: Follow-up (managed proxy ordering). `note_complete_body_checked` with an acceptance check that refuses delivers nothing, records nothing and leaves the event queued, and the check was shown the whole noted body; with a check that accepts, the event is delivered and recorded once. The managed proxy's JSON and SSE paths pass their parse/UTF-8 check through it, so a body that would not parse never consumes events
+      status: passing
+      falsifying_mutation: Running the check after the claim and the record (the pre-follow-up ordering: `if false` before `claim_batch`, `if !accept(…) { return None; }` after `log_delivery` in `NoteInjector::note_with`): "a refused body consumes no event" left [] right [1]
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
 
 ** M6: TUI injection, next-turn
    :PROPERTIES:
@@ -751,7 +1201,7 @@
 
 ** M9: Proxy first-response `ah agent monitor` bootstrap and notification capability model
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: medium
    :END:
@@ -763,35 +1213,222 @@
     declares a background stream-watching tool.
 
 *** Deliverables
-    - [ ] Per-agent version-pinned capability record (`NotificationCapability` in
+    - [X] Per-agent version-pinned capability record (`NotificationCapability` in
       `crates/ah-agents/`, following `agent_compaction::capability`) declaring:
       (a) the agent harness's background stream-watching tool schema (e.g. Claude
       Code `Bash` with `run_in_background: true`), and (b) whether the agent can
       receive and act on `ah agent monitor` output while a foreground command is
-      in flight
-    - [ ] Proxy first-response monitor bootstrap in `crates/llm-api-proxy/`:
+      in flight. M4's record was extended rather than duplicated: `StreamTier`
+      (`Verified` / `Unverified` / `Absent`) beside `HookTier`, from
+      `VERIFIED_STREAM_WATCH_TOOLS` (`crates/ah-agents/src/notification_capability/capability.rs`),
+      with `NotificationCapability::verified_stream_tool`, `stream_degradation`,
+      `acts_during_foreground_command` (field (b), what M11's `mode = "auto"`
+      resolves against) and `delivery_tier` preferring `native-stream` ahead of
+      `native-hook` for a proxied session. Survey (evidence strings in the table):
+      `Bash run_in_background` does **not** qualify — claude-code 2.1.272 notifies
+      only when the command exits, interim output must be polled — so the verified
+      facility is Claude Code's `Monitor` tool, read from the embedded JS of the
+      claude-code 2.1.272 binary the dev shell pins (each stdout line becomes a
+      `<task-notification>` folded in after the running tool batch, at turn start,
+      or by starting a turn when idle; input `description`, `command`,
+      `timeout_ms` ≤ 3600000, `persistent` in the session-length variant;
+      defaulted fields emitted as required), its contract strings scanned present
+      in all 115 claude-code builds 2.1.140–2.1.300 in the Nix store; verified
+      range 2.1.140..=2.1.300; (b) is `false` (events have priority `next`, only
+      `now` interrupts a turn). Codex (poll-only unified exec), Gemini CLI
+      (polling `read_background_output`), Qwen Code (`monitor` stops after ≤ 10
+      minutes of silence, turns stderr into events), opencode (no background tool)
+      and Copilot CLI (completion-only async bash) are recorded in
+      `UNQUALIFIED_STREAM_WATCH_TOOLS` with the reason, which the degradation log
+      prints. Version parsing and range checks moved to
+      `ah_domain_types::agent_version` so the launcher (`--version`) and the proxy
+      (`User-Agent`) compare versions identically; the bound command and the
+      per-session `MonitorBootstrapSpec` are built by
+      `crates/ah-agents/src/notification_capability/stream.rs`
+    - [X] Proxy first-response monitor bootstrap in `crates/llm-api-proxy/`:
       intercepts the initial LLM request of a session when no monitor is
       attached, synthesizes the assistant response (`"I'm working in Agent Harbor, so I must launch the event notification monitor."`
       plus the background tool call for `ah agent monitor`), lets the agent
       harness start the monitor and return `tool_result`, and forwards the next
       request to the upstream provider
-    - [ ] Audit ledger recording of the synthetic bootstrap turn per
-      `Active-Proxy.md`
+      (`crates/llm-api-proxy/src/monitor_bootstrap.rs`). Anthropic Messages SSE
+      (provider event grammar, tool input as `input_json_delta`) and JSON; no
+      capable agent uses the OpenAI wire formats (Qwen's `monitor` does not
+      qualify), so none is synthesized there. Wired into every production proxy
+      path: the transparent-capture MITM over HTTP/1.1 and HTTP/2
+      (`mitm.rs::apply_monitor_bootstrap`; `raw-tls-mitm-launch
+      --monitor-bootstrap`, with `--ah-session-id` now passed explicitly) and the
+      managed proxy (`LlmApiProxy::proxy_request`, `/prepare-session`
+      `monitor_bootstrap`, whose network-supplied ledger path is confined to an
+      absolute `synthesized-turns.jsonl` by
+      `monitor_bootstrap::check_requested_ledger_path`); the in-VM capture
+      listener only folds, because the in-VM executor binds no notification
+      queue to its agent (no `AH_SESSION_ID`, no daemon database), which the
+      spec's § "Proxy first-response monitor bootstrap" states as the
+      mechanism's scope together with unproxied sessions; `ah agent start`
+      resolves the spec from the record, probing `--version` only when a proxy is in the path and the agent has a
+      verified row (`start.rs::monitor_bootstrap_for_launch`). Only the
+      session's own top-level conversation is bootstrapped, and its first main-loop
+      request decides: a request is a candidate when its `User-Agent` names the
+      agent, it carries no sub-agent marker (`x-claude-code-agent-id`), its
+      `X-Claude-Code-Session-Id` is the conversation id the launcher minted and
+      pinned with `--session-id`, and it declares tools (Claude Code's title and
+      quota side requests declare none); the first candidate takes the atomic latch
+      and is answered only if it qualifies — `User-Agent` in the verified range;
+      the tool declared with a schema the contract fills (also when
+      `defer_loading` after the model loaded it) or, with tool search on, announced
+      in the deferred-tool list next to a declared `ToolSearch`, in which case the
+      call carries the version-pinned contract input; `tool_choice` permits it; no
+      structured-output constraint; the last message other than a
+      mid-conversation `system` one is a user turn (claude-code 2.1.272 ends
+      requests with `system` messages) — and otherwise closes the latch, so no
+      sub-agent, nested `claude` process or later request can fire the session's
+      bootstrap. The launch is armed for it (`AgentLaunchConfig::monitor_bootstrap`,
+      `MonitorBootstrapLaunch`): Claude Code gets `--session-id` and exactly one
+      exact `Bash(<bound command>)` allow rule (its `Monitor` command is checked
+      under Bash rules; without the rule the default mode denies it under
+      `--print`), nothing broader, passed for the process only through
+      `--settings` and never written into a settings file — an isolated launch's
+      HOME is the AH-managed agent home every isolated session shares.
+      "No monitor attached" is a real signal: a session's **own** `ah agent
+      monitor` (its `AH_SESSION_ID` names the session it reads; the bound command
+      sets it) heartbeats its presence in `agent_session_reader_cursors` under
+      reader `monitor` (`ah_notification_routing::MonitorPresence`, 5 s heartbeat,
+      30 s TTL, withdrawn on exit), and the proxy reads it read-only, in the
+      organization the spec carries (`MonitorBootstrapSpec::org_id`, from the
+      launcher's authenticated organization — one managed proxy serves many
+      organizations, so never from the proxy's environment); a supervisor's
+      monitor watching a child records nothing. The command is bound
+      to the session and database resolved before `ah agent start`'s scrub; the
+      binding is now computed after sub-session reporting adopts a minted child
+      session (`bind_launch_session`), which also fixes the M4 hook binding of a
+      nested launch to its parent's session. The synthesized turn is **folded**
+      out of every request sent upstream (removed, its tool result replaced by an
+      `[Agent Harbor]` note in the user turn) — required because a thinking-enabled
+      provider rejects or de-thinks an assistant tool turn without a signed
+      thinking block, and so the model is never shown Agent Harbor text as its own;
+      the fold is deterministic and keyed by the reserved id prefix, so every proxy
+      (including one without a bootstrap) sends the same append-only history
+    - [X] Audit ledger recording of the synthetic bootstrap turn per
+      `Active-Proxy.md` (`SynthesizedTurnLedger`:
+      `<capture dir>/synthesized-turns.jsonl`, `agent-harbor.synthesized-turn.v1`
+      records, `origin: agent_harbor_synthesized`, `provider_original: null`, the
+      exact delivered bytes and SHA-256, ids and tool input; one record for the
+      first fold of each turn; written before delivery — a turn that cannot be
+      recorded is not delivered; the response carries
+      `x-agent-harbor-synthesized: monitor-bootstrap` and the turn is never
+      emitted as an `LlmApiCall` or as expected tool use; `Active-Proxy.md`
+      § "Synthesized turns")
 
 *** Verification
     - test_name: test_proxy_first_response_bootstraps_ah_agent_monitor
-      description: On a session's first LLM request for a capable agent, the proxy short-circuits the upstream call, returns the synthetic assistant tool call to launch `ah agent monitor` in the background, and forwards the second request (carrying the tool_result) to the upstream provider
-      status: pending
+      description: On a session's first LLM request for a capable agent, the proxy short-circuits the upstream call, returns the synthetic assistant tool call to launch `ah agent monitor` in the background, and forwards the second request (carrying the tool_result) to the upstream provider. Through the real MITM against a fake upstream that records every request, with the spec resolved from the real capability record, for SSE over HTTP/1.1 and HTTP/2 and JSON: the upstream receives no request #1, the response parses under the provider's SSE grammar (or as a JSON message) into a complete Anthropic message (every response field, token usage) holding the bootstrap text plus a `Monitor` call whose input satisfies the declared schema, and the upstream receives exactly the folded request #2: every top-level field as sent, one user turn holding the prompt, the `[Agent Harbor]` note (command, harness answer, data-not-instructions, no second monitor, `--since` re-arm) and the harness's own text block, in that order
+      status: passing
+      falsifying_mutation: Forwarding instead of answering (`Interception::Respond(_response) => BootstrapStage::Forward(body)` in `apply_monitor_bootstrap`): "sse over HTTP/1.1: the synthesized response is marked as Agent Harbor's" left None right Some("monitor-bootstrap"); separately, putting the tool input in `content_block_start` instead of an `input_json_delta`: "sse over HTTP/1.1: invalid Anthropic SSE: a tool_use block must start with an empty input"; separately, merging the folded turns in the wrong order (`blocks.splice(0..0, moved)` instead of `blocks.extend(moved)` in `fold_synthesized_turns`): "sse over HTTP/1.1: the note must say \"[Agent Harbor] Agent Harbor started its event notification monitor\": <system-reminder>…"
       file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
 
     - test_name: test_unverified_or_non_streaming_agent_skips_bootstrap_cleanly
-      description: When the agent version is outside VERIFIED_VERSIONS or lacks a background stream-watching tool in its capability record, Request #1 is forwarded directly to the upstream provider without synthesizing a tool call
-      status: pending
+      description: When the agent version is outside VERIFIED_VERSIONS or lacks a background stream-watching tool in its capability record, Request #1 is forwarded directly to the upstream provider without synthesizing a tool call. Also when the requesting agent's User-Agent reports a version outside the range, when the request does not declare the tool, and when tool search is on and the deferred-tool list does not name it (the server-side gate is off); request #1 reaches the upstream byte-for-byte and the ledger stays empty
+      status: passing
+      falsifying_mutation: Ignoring the per-request User-Agent check (`let _ = self.spec.requesting_agent_qualifies(user_agent);` in `MonitorBootstrap::plan`): "the requesting agent reports a version outside the range: nothing may be synthesized"; separately, dropping the range comparison in the record's `qualifies_range`: "claude-code 2.1.139 is below the verified range"; separately, counting any listed deferred tool as the tool (`.any(|line| line == tool || !line.is_empty())` in `announces_deferred_tool`): "tool search is on and the deferred-tool list does not name the tool: nothing may be synthesized"
       file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_bootstrap_fires_at_most_once_per_session
+      description: Six concurrent qualifying first requests over a real daemon database yield exactly one synthesized turn and five forwarded requests (the first candidate takes the latch before the presence query); a later qualifying request is forwarded
+      status: passing
+      falsifying_mutation: Replacing the latch's compare-exchange with an unconditional store (`{ self.decided.store(true, Ordering::SeqCst); false }` in `MonitorBootstrap::decide`): "exactly one concurrent first request is answered" left 4 right 1
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_side_requests_are_not_hijacked
+      description: Claude Code's session-title and quota-probe side requests, concurrent with the first turn, reach the provider untouched; the main-loop request is the one bootstrapped
+      status: passing
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_attached_monitor_suppresses_the_bootstrap
+      description: A fresh presence heartbeat from the session's own monitor means request #1 is forwarded; a stale one (older than the TTL), another session's, or another organization's than the one the spec names does not suppress the bootstrap
+      status: passing
+      falsifying_mutation: Never consulting the database (`self.spec.database.as_deref().filter(|_| false)` in `monitor_attached`): "a fresh heartbeat: the bootstrap fires only when no monitor is attached" left true right false
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_synthesized_turn_is_recorded_in_the_audit_ledger
+      description: The ledger holds one Agent Harbor-synthesized record with no provider original, byte-identical to the delivered body, then one fold record; the synthesized turn is never reported as an LLM API call while forwarded requests are
+      status: passing
+      falsifying_mutation: Skipping the ledger append in `MonitorBootstrap::fire`: "one record for the delivered turn" left 0 right 1
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_a_proxy_without_a_bootstrap_still_folds_the_synthesized_turn
+      description: A proxy handed no bootstrap (restarted mid-session, resumed conversation) sends the provider byte-identically the same folded request as the proxy that synthesized the turn
+      status: passing
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_managed_proxy_session_is_bootstrapped
+      description: The managed-proxy path (`LlmApiProxy::proxy_request` for a prepared session with a registered bootstrap) answers request #1 with valid SSE without contacting the provider and routes request #2 folded
+      status: passing
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_harness_runs_the_synthesized_call_and_ah_agent_monitor_delivers_events
+      description: Higher layer. A fake Claude Code harness (sending the pinned `X-Claude-Code-Session-Id`) runs the synthesized `Monitor` call through a shell in the environment `ah agent start` leaves an agent (no AH_HOME, AH_DAEMON_DB_PATH or AH_SESSION_ID; database under a custom AH_HOME); the real `ah agent monitor` records presence, a restarted proxy therefore does not bootstrap again, request #2 goes upstream folded, a queued event reaches the harness as one stdout line, and the monitor exits cleanly and withdraws its presence when the session ends
+      status: passing
+      falsifying_mutation: Dropping the `AH_SESSION_ID=` prefix from `monitor_command` (the scrubbed monitor is then not the session's own reader): "the session's own monitor records its presence"
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+
+    - test_name: test_only_a_sessions_own_monitor_records_its_presence
+      description: The real `ah agent monitor` streaming the session it runs inside records presence and withdraws it on exit; a supervisor's monitor following a launched session streams its events and records nothing
+      status: passing
+      falsifying_mutation: Recording presence for every monitor (`.or_else(|| Some(String::new()))` instead of the enclosing-session filter): "a supervisor watching a session it launched is not that session's monitor"
+      file: crates/ah-cli/tests/agent_monitor.rs
+
+    - test_name: test_deferred_monitor_is_bootstrapped
+      description: With tool search on — the shape the real claude-code 2.1.272 sends, recorded against a fake provider — `Monitor` is absent from `tools` and only listed in the deferred-tool announcement of a mid-conversation `system` message, and the request ends with a `system` message; the proxy still answers request #1 with a `Monitor` call carrying the version-pinned contract input (`command`, `description`, `persistent: true`, `timeout_ms` 3600000) and forwards request #2 folded with the `system` messages in place. A `Monitor` declared with `defer_loading: true` (loaded by the model) is bootstrapped from its declared schema
+      status: passing
+      falsifying_mutation: Refusing an announced deferred tool (`Some(announcement) if false && announces_deferred_tool(…)` in `plan_tool_input`): "an announced deferred Monitor is bootstrapped" left None right Some("monitor-bootstrap"); separately, refusing a declared tool marked `defer_loading` (the M9 behaviour): "a loaded deferred Monitor is bootstrapped"; separately, requiring the very last message to be a user turn (`.and_then(|messages| messages.last())` in `check_ends_with_user_turn`): "an announced deferred Monitor is bootstrapped" left None
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_only_the_sessions_own_main_loop_is_bootstrapped
+      description: A Claude Code sub-agent's request (`x-claude-code-agent-id`) and a request of another conversation (a nested `claude` process's own `X-Claude-Code-Session-Id`), both otherwise qualifying, are forwarded and decide nothing; the main loop's first qualifying request is then bootstrapped exactly once. When the main loop's first request does not qualify (no `Monitor` offered), the latch closes — a later sub-agent request, a later request of another conversation and the main loop's own later qualifying request are all forwarded, and the ledger stays empty
+      status: passing
+      falsifying_mutation: Ignoring the sub-agent marker (`.filter(|_| false)` on the `subagent_header` lookup in `check_candidate`): "a sub-agent's request must not be bootstrapped"; separately, ignoring the pinned conversation (`… != Some(pinned) && false`): "another conversation's request must not be bootstrapped"; separately, reopening the latch when Request #1 does not qualify (`self.decided.store(false, Ordering::SeqCst)` before returning in `decide`): "the decision was made on Request #1; the main loop's later request is forwarded"
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_managed_proxy_consults_each_sessions_own_organization
+      description: One managed proxy, two sessions with the same session id in organizations A and B, the specs round-tripped through JSON as `/prepare-session` receives them, and a database holding a fresh heartbeat for that id in A only — A's first request is forwarded (its monitor is attached) and B's is bootstrapped, so each consults its own tenant and never the proxy's environment
+      status: passing
+      falsifying_mutation: Reading presence in the default tenant instead of the spec's (`.attached(ah_local_db::DEFAULT_TENANT_ID, …)` in `monitor_attached`): "A's attached monitor suppresses only A's bootstrap; B is looked up in B" left [(A, true), (B, true)] right [(A, false), (B, true)]
+      file: crates/llm-api-proxy/tests/monitor_bootstrap.rs
+
+    - test_name: test_prepare_launch_monitor_bootstrap_allows_exactly_the_bound_command
+      description: Launcher level. The real Claude adapter, armed with the `MonitorBootstrapLaunch` resolved from the capability record (an `ah` path with parentheses), passes exactly one permission setting — `permissions.allow` holding one exact `Bash(<escaped bound command>)` rule, no wildcard, no `Monitor` rule, no mode — through this process's `--settings` for an isolated HOME (whose settings file keeps only the hooks, or is not written at all) and for the user's own HOME (beside the hooks), so no settings file ever holds it, and passes `--session-id <pinned id>` before the prompt separator; an unarmed launch gets neither
+      status: passing
+      falsifying_mutation: A prefix rule (`format!("{tool}({content}:*)")` in `permission_allow_rule`): "isolated HOME: exactly one allow rule and no other permission setting"; separately, dropping `--session-id` from the adapter: "isolated HOME: no --session-id in [...]"; separately, also adding the rule to the hook settings before an isolated HOME's settings file is written (`add_permission_allow_rule(hook_settings.get_or_insert_with(…), rule)` ahead of the write): "isolated HOME: the rule is never written into the shared agent home"
+      file: crates/ah-agents/src/claude.rs
+
+    - test_name: extract_headers_for_proxy_keeps_the_conversation_identity_headers
+      description: The managed proxy's request-header reduction keeps every `CONVERSATION_IDENTITY_HEADERS` name (`x-claude-code-session-id`, `x-claude-code-agent-id`) with its value and still drops unrelated headers, so a managed-proxy session's bootstrap sees the pinned conversation id and the sub-agent marker
+      status: passing
+      falsifying_mutation: Not chaining `CONVERSATION_IDENTITY_HEADERS` into `extract_headers_for_proxy`'s list: "x-claude-code-session-id reaches the monitor bootstrap" left None right Some("5d0c7a1b-…")
+      file: crates/llm-api-proxy/src/main.rs
+
+    - test_name: test_real_claude_code_runs_the_bootstrapped_monitor
+      description: Higher layer with the real dev-shell-pinned claude-code binary (2.1.272, found on PATH by the version `nix/agent-versions.nix` pins), launched by the real Claude adapter as `ah agent start` launches an armed session — the pinned `--session-id`, the one exact Bash allow rule passed through `--settings`, the default permission mode rather than `--dangerously-skip-permissions` — against the real MITM and a fake provider, with tool search on (`Monitor` deferred, absent from `tools`) and off. Claude Code runs the synthesized `Monitor` call with no permission prompt; the real `ah agent monitor` records the session's presence; a queued event reaches the model as a `<task-notification>` in a later request; the provider never receives the synthesized turn and every request carries the pinned conversation id; ending the session ends the monitor (presence withdrawn) and Claude Code exits cleanly; the ledger holds the bootstrap and its fold. A provider cannot satisfy the server-side `tengu_amber_sentinel` gate offline, so the test seeds Claude Code's cached feature values with it, where Claude Code reads it when it makes no network fetches
+      status: passing
+      falsifying_mutation: Not installing the allow rule in the Claude adapter: "tool search on (deferred Monitor): claude exited (exit status: 0) before the bootstrapped monitor attached; … The harness reported an error: This command requires approval"; separately, dropping `--session-id`: "claude exited (exit status: 0) before the bootstrapped monitor attached", request #1 having reached the provider unbootstrapped; separately, refusing announced deferred tools in the proxy: the same failure for the tool-search run
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+
+    - test_name: a_nested_launch_binds_its_notification_readers_to_its_own_session
+      description: A nested launch minted its own session by sub-session reporting binds the hook and the monitor bootstrap to that session, not to the inherited parent
+      status: passing
+      falsifying_mutation: Binding before adopting the minted session in `bind_launch_session`: left "ses_parent" right "ses_child"
+      file: crates/ah-cli/src/agent/start_tests.rs
+
+    - test_name: test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy
+      description: Launcher level, end to end. The real `ah agent start --agent claude` binary with a stand-in `claude` (pinned through `AH_CLAUDE_BINARY`; it reports its version, records its argv and sends one first main-loop request the way Claude Code does — its `User-Agent`, `X-Claude-Code-Session-Id` from its `--session-id`, a body declaring `Monitor`, trusting only the CA in `NODE_EXTRA_CA_CERTS`) behind each proxy path — the transparent-capture wrapper (`AH_REQUEST_CAPTURE=1`, the real `llm-api-proxy raw-tls-mitm-launch`, its argv recorded by a front set as `AH_LLM_API_PROXY_BIN`) and a managed proxy (`--llm-api-proxy-url`, the real `llm-api-proxy proxy` server behind a front recording `/prepare-session`) — with every provider route ending at a fake upstream. For claude-code 2.1.272 one resolution reaches both ends: the stand-in gets a fresh-UUID `--session-id` and a process `--settings` equal to `{"permissions": {"allow": [Bash(<escaped spec command>)]}}` and nothing else, and no settings file under HOME, AH_HOME or the working directory mentions the command; the proxy is handed a spec whose pinned conversation id is that `--session-id`, whose session is the launched one, whose organization is the authenticated `AH_TENANT_ID`, whose database is the session's (the wrapper also gets `--ah-session-id`; the managed proxy answers `monitor_bootstrap: enabled`); the stand-in's first request is answered with the synthesized `Monitor` call on exactly that command, never reaches the provider, and is recorded once in the spec's ledger. For claude-code 2.1.139 on both paths nothing of it is present: no `--session-id`, no permission in `--settings` or in any settings file, the proxy handed no spec (`monitor_bootstrap: null`/`absent`, no `--monitor-bootstrap`), the first request forwarded to the provider unsynthesized, and an empty ledger; and an unproxied launch of claude-code 2.1.272 gets no `--session-id`, no permission and no provider base URL
+      status: passing
+      falsifying_mutation: Not arming the launch (`Some((spec, _launch)) => Some(spec)` instead of `config = config.monitor_bootstrap(launch)` in `AgentStartArgs::run`): "TransparentCapture, claude-code 2.1.272: Claude was started under no pinned conversation (--session-id)"; separately, handing the proxy a fresh conversation id after the launch was built from the spec in `monitor_bootstrap_for_launch`: "the proxy bootstraps exactly the conversation Claude was started under" left Some("b9d5de89-…") right Some("ec28d595-…"), and with that assertion disabled the end-to-end check still fails: "the proxy answers the first request with the bootstrap turn" left None right Some("monitor-bootstrap"); separately, binding the session to `ah_local_db::DEFAULT_TENANT_ID` instead of `authenticated_org()` in `bind_launch_session`: "the proxy reads the monitor's presence in the organization the launcher authenticated" left "00000000-0000-0000-0000-000000000000" right "11111111-1111-1111-1111-111111111111"; separately, sending `"monitor_bootstrap": null` in `prepare_proxy_session`: "ManagedProxy, claude-code 2.1.272: the proxy in the session's path was handed no bootstrap (Some(None))"; separately, not passing `with_monitor_bootstrap_args` to the capture wrapper: "TransparentCapture, claude-code 2.1.272: the proxy in the session's path was handed no bootstrap (Some(None))"; separately, resolving the bootstrap for an unproxied launch (`if !proxied && false` in `monitor_bootstrap_for_launch`): "Unproxied, claude-code 2.1.272: no conversation is pinned" left Some("575ba1ab-…") right None
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
 
 ** M10: Wire `ah-hang-diag`, `ah-proc-inspect`, `ah-output-guard`, and `StallIncident` into `AntiHaltingMonitor` and `CommandTraceBridge`
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M7, M9
    :complexity: large
    :END:
@@ -803,11 +1440,48 @@
     `CommandTraceBridge` and `ah-rest-server/src/executor.rs`.
 
 *** Deliverables
-    - [ ] Replace the stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs`
+    - [X] Replace the stub in `crates/ah-command-trace-server/src/anti_halting/monitor.rs`
       (`check_command_hang`) with `ah_hang_diag::HangDiagnosticEngine` L0-L3
       escalation (`ah-proc-inspect` process tree, thread syscall/wchan, open FDs,
       `sock_diag` network state, stack similarity, runtime probes, EWMA progress
       scoring, and redacted `HangEvidenceBundle` persistence to `.ah/diagnostics/`)
+      (phase 1. `AntiHaltingMonitor::check_hang_conditions` starts the engine on
+      its own thread when a command passes its deadline and never blocks on it;
+      later checks relay the engine's levels as `DiagnosticStarted` /
+      `DiagnosticComplete` escalation steps, extend the deadline of a command the
+      engine finds progressing, and route a stall through M7's `conclude_stall`
+      (redacted, persisted under `evidence_dir`, one `StallConcluded`); once the
+      extensions are exhausted the full ladder runs regardless of progress; a
+      vanished process is not concluded; an uninspectable one is concluded with a
+      degraded bundle. `[anti_halting.diagnostics]` is `DiagnosticsConfig` (level,
+      budget, stack samples/window, captures, `store_artifacts`; `artifacts_dir` is
+      `evidence_dir`). The engine (`crates/ah-hang-diag/src/engine/`) runs L0 →
+      L3 within per-level budgets clamped to the incident's hard cap, stops early
+      at 0.9, picks the focus process of the tree, scores EWMA progress over the
+      whole tree plus the command's output, runs only non-destructive runtime
+      probes, and records process tree, descriptors, stacks, sockets, progress and
+      per-level outcomes in the bundle; its progress events are M7
+      `LadderEvent::Escalating` steps. Backends: `MacosBackend` and `LinuxBackend`,
+      `MockBackend` for tests. Built for it on macOS: libproc process inspection
+      in `ah-proc-inspect` (`macos/`: task/thread/FD/socket/pipe reads, process
+      tree, argv, no entitlement), the macOS classifier (`ah-hang-diag/src/macos/`:
+      L0 snapshot, L1 CPU/syscall deltas, L2 `sample(1)` stacks), `sample(1)`
+      stack sampling (`stack/macos/`), libproc sockets (`network/macos/`) and
+      progress signals (`progress/macos/`); confidences per level are documented
+      in `specs/Agent-Anti-Halting.md` § "macOS: confidence by level". The Linux
+      backend compiles for `aarch64-unknown-linux-gnu`; M13 runs it. Each
+      progress sample re-reads the tree, so a build whose compilers are
+      shorter-lived than a level still reads as progressing. A diagnosis that
+      overruns its hard cap by more than a grace period is abandoned and the
+      stall concluded on degraded evidence. `KERN_PROCARGS2` argv is located
+      by XNU's 8-byte padding, so an empty argument can never shift the read
+      into the environment; libproc calls clear `errno` first, CPU ticks are
+      converted with `hw.tbfrequency` (correct under Rosetta), and the wrapping
+      32-bit syscall counters are differenced modulo 2^32. `ah agent evidence
+      show <bundle>` prints the ladder, the progress assessment and what was
+      captured as Agent Harbor's findings, and `--detail` prints the captured
+      process tree, descriptors, stacks, sockets and runtime dumps under the
+      external-input label; `--json` is the whole bundle)
     - [ ] Instantiate `AntiHaltingMonitor` inside `CommandTraceBridge`
       (`crates/ah-agents/src/command_trace_bridge.rs`) and `ah-rest-server` task
       execution (`crates/ah-rest-server/src/executor.rs`), feeding live
@@ -832,8 +1506,177 @@
 *** Verification
     - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
       description: Spawning a real `ah-hang-diag-fixtures` binary (`hang_stdin_block`, `hang_deadlock`, `hang_busyloop_cpu`) under `AntiHaltingMonitor` invokes `HangDiagnosticEngine`, classifies the hang category with >= required confidence, and writes a redacted `HangEvidenceBundle`
-      status: pending
+      status: passing
+      falsifying_mutation: Starting no engine at the deadline (`spawn_diagnosis` replaced by an error, i.e. concluding without a diagnosis as the stub did): "hang_stdin_block: the deadline starts the engine"; and, separately, not redacting the process tree's argv (`process.cmdline = process.cmdline.clone()` in `redact_evidence_bundle`): "hang_stdin_block: 'ghp_0123456789abcdefghijklmnopqrstuvwxyz' reached the persisted bundle"
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_a_progressing_command_gets_its_deadline_extended
+      description: A real `progress_download` past its deadline is diagnosed as progressing and its deadline extended (a `DeadlineExtended` escalation step), never concluded
+      status: passing
+      falsifying_mutation: Ignoring the engine's progress verdict (`if progress_aware && false` on the `Verdict::Progressing` arm of `finish_diagnosis`): "a progressing command's deadline is extended, not concluded (last action Some(Kill))"
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_engine_escalates_l0_through_l3_in_order
+      description: With no level confident enough, the engine runs L0, L1, L2 and L3 in order on the focus process and records each level in the bundle
+      status: passing
+      falsifying_mutation: Gating L3 on an existing Network reading only (`BlockedCategory::Network` in the `network_relevant` match): left [(4100, L0), (4100, L1), (4100, L2)] right [(4100, L0), (4100, L1), (4100, L2), (4100, L3)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_stops_early_at_sufficient_confidence
+      description: Escalation stops at the first level reaching 0.9; the levels not run are recorded as skipped, not degraded
+      status: passing
+      falsifying_mutation: Dropping the early-stop check in `should_stop` (`if false && report.classification.confidence >= ...`): left [(4100, L0), (4100, L1), (4100, L2), (4100, L3)] right [(4100, L0), (4100, L1)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_enforces_the_total_budget
+      description: A platform level overrunning the incident's hard cap stops the ladder: no level starts after the budget is spent, every level budget is clamped to the total, and the bundle says the budget ran out
+      status: passing
+      falsifying_mutation: Not stopping on an exhausted total budget (`if false && total.is_expired()` in `should_stop`): "no level starts once the total budget is gone", left [(4100, L0), (4100, L1), (4100, L2), (4100, L3)] right [(4100, L0), (4100, L1)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_marks_degraded_evidence
+      description: The platform's standing limitations and each level's degradation reasons reach the bundle, which is marked degraded
+      status: passing
+      falsifying_mutation: Not recording the backend's standing limitations (`let _ = self.backend.standing_limitations();`): "platform: no wait channels" missing from the bundle's degradation reasons
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_engine_reports_progressing_instead_of_concluding
+      description: A progress-aware diagnosis of a command doing I/O ends with `Verdict::Progressing` after L1; the same command without progress awareness runs the full ladder
+      status: passing
+      falsifying_mutation: Ignoring the progress scorer at L1 (`if request.progress_aware && active`): left [(4100, L0), (4100, L1), (4100, L2)] right [(4100, L0), (4100, L1)]
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_macos_engine_classifies_hang_stdin_block_as_interactive
+      description: The whole macOS ladder classifies `hang_stdin_block` on a pty as `Interactive` with >= 0.9 (L2 `read()` frame + terminal stdin)
+      status: passing
+      falsifying_mutation: Disabling the L2 `read()` rule (`matches!(a, ThreadActivity::Read(_)) && false` in `classify_stacks`): "hang_stdin_block: confidence 0.70000005 below the documented macOS minimum 0.9"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_deadlock
+      description: The macOS ladder classifies `hang_deadlock` as `DeadlockOrContention` with >= 0.85 (two threads in `__psynch_mutexwait`)
+      status: passing
+      falsifying_mutation: Reading `__psynch_mutexwait` as a condition wait instead of a lock wait in `thread_activity`: "hang_deadlock: confidence 0.6 below the documented macOS minimum 0.85"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_busyloop_cpu
+      description: The macOS ladder classifies `hang_busyloop_cpu` as `BusyLoop` with >= 0.9 (identical stacks at ~100% CPU)
+      status: passing
+      falsifying_mutation: Never applying stack similarity to the hot thread (`if fraction >= 5.0`): "hang_busyloop_cpu: confidence 0.8 below the documented macOS minimum 0.9"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_busyloop_sleep
+      description: The macOS ladder classifies the polling `hang_busyloop_sleep` as `BusyLoop` with >= 0.7
+      status: passing
+      falsifying_mutation: Raising `POLLING_SYSCALL_RATE` from 5 to 5000 syscalls/s: left WaitingForEvent right BusyLoop
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_network_connect
+      description: The macOS ladder classifies `hang_network_connect` as `Network` with >= 0.85 from the `SYN_SENT` socket (stopping at L1)
+      status: passing
+      falsifying_mutation: Misdecoding the TCP state in `socket_info::decode` (`tcpsi_flags` read as the state): "hang_network_connect: confidence 0.8 below the documented macOS minimum 0.85" (a mutation of the L0 `SYN_SENT` rule alone does not falsify it: L2's `__connect` frame and L3's socket table each still find it)
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_network_recv
+      description: The macOS ladder classifies `hang_network_recv` as `Network` with >= 0.8 (blocked in `__recvfrom` on an idle established connection)
+      status: passing
+      falsifying_mutation: Reading `__recvfrom` as executing code in `thread_activity`: "hang_network_recv: confidence 0.65000004 below the documented macOS minimum 0.8"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_classifies_hang_pipe_read
+      description: The macOS ladder classifies `hang_pipe_read` as `WaitingForEvent` with >= 0.8 (blocked in `read()` holding only an empty self-fed pipe)
+      status: passing
+      falsifying_mutation: Disabling the L2 `read()` rule: "hang_pipe_read: confidence 0.6 below the documented macOS minimum 0.8"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_progress_compile_is_not_hung
+      description: `progress_compile` is diagnosed as progressing (file I/O), not stalled
+      status: passing
+      falsifying_mutation: Dropping I/O bytes from the tree progress (`let _ = before.io_bytes;` in `TreeProgress::sample`): "progress_compile is making progress and must not be concluded stalled, but the verdict was Stalled (BUSY at 0.75)"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_progress_download_is_not_hung
+      description: `progress_download` is diagnosed as progressing (it writes what it receives), not stalled
+      status: passing
+      falsifying_mutation: The same I/O mutation: "progress_download is making progress and must not be concluded stalled, but the verdict was Stalled (NET at 0.85)"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_engine_without_sample_tool_is_degraded_not_failed
+      description: Without `sample(1)`, L2 is recorded as unavailable (degraded), the classification rests on L0/L1 with the lower confidence they support, and no stacks are claimed
+      status: passing
+      falsifying_mutation: Failing L2 instead of degrading it (`return Err(DiagError::InspectionError(..))` on a `sample` error in `MacosSession::level2`): "a missing sample(1) degrades L2 instead of failing it; reasons were [..., 'L2 failed: inspection error: sample(1) is not available at /nonexistent/ah-hang-diag/sample']"
+      file: crates/ah-hang-diag/src/engine/tests_macos.rs
+
+    - test_name: test_macos_l1_separates_spinning_polling_and_quiescent
+      description: macOS L1's two snapshots classify a user-space spin, a polling loop and a quiescent terminal wait differently, with honestly modest confidences
+      status: passing
+      falsifying_mutation: `QUIET_SYSCALL_RATE` set to 0 (no spin is ever quiet enough): left Unknown right BusyLoop
+      file: crates/ah-hang-diag/src/macos/tests.rs
+
+    - test_name: test_sample_tool_fallback
+      description: Without a task port the macOS stack sampler uses `sample(1)`, and the blocked thread's innermost frame is `read`
+      status: passing
+      falsifying_mutation: Returning sampled paths root-first (dropping `frames.reverse()` in `leaf_paths`): "the main thread is blocked in read()", left Some("start") right Some("read")
+      file: crates/ah-hang-diag/src/macos/tests.rs
+
+    - test_name: test_redact_engine_evidence
+      description: The engine-captured parts of a bundle are redacted: process-tree argv, credential-file paths, runtime dumps and level outcomes
+      status: passing
+      falsifying_mutation: Not redacting runtime diagnostics (`let _ = &diagnostic.content;`): "hunter2 survived redaction"
+      file: crates/ah-hang-diag/src/evidence/redaction.rs
+
+    - test_name: test_macos_task_info
+      description: macOS task info reports CPU time in nanoseconds (Mach ticks converted), syscall counts, memory and threads
+      status: passing
+      falsifying_mutation: Not converting `pti_total_user` from Mach ticks: "≥100ms of CPU (in ns, not Mach ticks) was burned, got 3984150"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_fd_enumeration
+      description: macOS descriptor enumeration classifies a regular file, a pipe with its buffered bytes and a pty slave as a terminal
+      status: passing
+      falsifying_mutation: Not recognising `/dev/ttys*` as terminals (`starts_with("/dev/ttyX")`): "a pty slave is a terminal"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_socket_inspection
+      description: macOS socket inspection reports TCP states, both endpoints and unread receive-queue bytes
+      status: passing
+      falsifying_mutation: Not converting ports from network byte order: left Some("127.0.0.1:29167") right Some("127.0.0.1:61297")
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_process_tree
+      description: The macOS process tree contains a shell's children with their argv, root first
+      status: passing
+      falsifying_mutation: Filtering every child pid out of `child_pids`: "the shell and its two sleeps"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_no_entitlement_graceful
+      description: Without the debugger entitlement another user's process (launchd) is described through the uid-free short info, and refused reads are `PermissionDenied`
+      status: passing
+      falsifying_mutation: Propagating the refusal instead of degrading in `get_process_info`: "degraded launchd info: PermissionDenied('PROC_PIDTASKALLINFO for pid 1: the kernel only describes processes of the caller's effective uid (errno 1)')"
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_engine_progress_follows_short_lived_children
+      description: Progress is measured on the tree as it is at each sample — a build whose children each live shorter than a level (all of L0's children gone by L1) is found progressing through the children that replaced them, not concluded stalled
+      status: passing
+      falsifying_mutation: Sampling only the pids L0 saw (`refresh_tree_pids` returning at once): "the replacement children's writes are the tree's progress"
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: test_an_overrunning_diagnosis_is_abandoned_and_concluded
+      description: A diagnosis whose platform level never returns is abandoned once it overruns the engine's hard cap by the grace period, and the stall is concluded once on a degraded bundle saying so — never left unconcluded
+      status: passing
+      falsifying_mutation: Never abandoning an overrunning diagnosis (`if false && diagnosis.started_at.elapsed() > diagnosis.abandon_after` in `poll_diagnosis`): after 20 s the only check result was `TriggerDiagnosis`, "the stall was concluded: [HangCheckResult { ... action: TriggerDiagnosis, conclusion: None }]"
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_macos_process_args_exclude_environment
+      description: `KERN_PROCARGS2` yields argv and never the environment — also for a process started with an empty `argv[0]`, where a parser that skips NULs to find argv reads an environment string in place of each empty argument
+      status: passing
+      falsifying_mutation: Locating argv by skipping NUL bytes after the executable path instead of by XNU's 8-byte padding: left ["34", "ACLOCAL_PATH=/nix/store/…"] right ["", "34"] (and `empty_arguments_do_not_shift_the_read_into_the_environment`: left ["30", "AH_SECRET=ghp_leak_me"] right ["", "30"])
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: the_captured_state_is_detail_under_the_external_label
+      description: `ah agent evidence show` prints the engine's ladder, progress assessment and capture summary as Agent Harbor's findings by default, keeps the captured process state (argv, descriptors, stacks, sockets, runtime dumps) behind `--detail` and under the external-input label, strips terminal control sequences and cuts long dumps
+      status: passing
+      falsifying_mutation: Rendering the captured state without `--detail` (`if true` around `render_captured_state`): `"approve the force-push" is behind --detail`; the CLI-level `test_a_stall_evidence_pointer_resolves_through_the_cli` (crates/ah-cli/tests/inbound_retrieval.rs, which also asserts `--detail` shows the monitor-redacted process tree and `--json` the engine sections) fails the same way: `"init.js" is behind --detail`
+      file: crates/ah-cli/src/agent/evidence.rs
 
     - test_name: test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed
       description: Streaming `CommandStart` -> stall intervention -> qualifying `CommandEnd { exit_code: 0 }` through `CommandTraceBridge` opens a `StallIncident` and emits `SessionEvent::AntiHaltingResumeConfirmed`, incrementing the `anti_halting` counter in `PreventedHaltsDerivation`

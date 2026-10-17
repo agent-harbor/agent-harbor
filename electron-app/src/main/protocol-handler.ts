@@ -9,7 +9,10 @@
  * specification from Handling-AH-URL-Scheme.md.
  *
  * Supported URL forms:
- * - `agent-harbor://task/<id>` -> Navigate to task page `/tasks/<id>`
+ * - `agent-harbor://task/<id>` -> Navigate to task page `/tasks/<id>`. `<id>` is
+ *   either a coding-task id or a chat-history session id
+ *   (`<provider>:<profile>:<thread>`, e.g. `gemini:alice@example.com:e169e6ce`),
+ *   which the WebUI task page also serves. The id may be percent-encoded.
  * - `agent-harbor://task/<id>?tui=1` -> Navigate to task page (TUI launch is future work)
  * - `agent-harbor://task/<id>?feedback=<feedback_id>` -> Navigate to the task
  *   page with that feedback request open (`/tasks/<id>?feedback=<feedback_id>`),
@@ -44,6 +47,26 @@ export const PROTOCOL_SCHEME = 'agent-harbor';
  * From spec: `<id>` MUST be `^[A-Za-z0-9_-]{6,128}$`
  */
 export const TASK_ID_PATTERN = /^[A-Za-z0-9_-]{6,128}$/;
+
+/**
+ * Regular expression for chat-history session ids.
+ *
+ * The chat-history backfill stores browser-chat conversations under
+ * `<provider>:<profile>:<thread>` (see `ah chat-history backfill`), and the WebUI
+ * `/tasks/<id>` page serves them next to coding tasks:
+ * - `<provider>`: a lowercase service slug (`chatgpt`, `gemini`, ...);
+ * - `<profile>`: an agent browser profile name, which follows the
+ *   `agent-browser-profiles` rule `^[a-z0-9][a-z0-9-_@.]{0,62}$` (email-named
+ *   profiles such as `alice@example.com` are allowed);
+ * - `<thread>`: the service's own conversation id (UUID, hex, slug).
+ *
+ * Every character class is an explicit allow-list: no slash, backslash, `%`,
+ * `?`, `#`, whitespace or control characters can appear, and
+ * {@link isValidChatSessionId} additionally rejects `..` so a decoded id can
+ * never act as a path traversal.
+ */
+export const CHAT_SESSION_ID_PATTERN =
+  /^[a-z0-9][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9_@.-]{0,62}:[A-Za-z0-9_-]{1,128}$/;
 
 /** Feedback request ids carried by `?feedback=` (opaque, URL-safe). */
 export const FEEDBACK_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
@@ -125,6 +148,29 @@ export type ParseResult = { success: true; action: ParsedUrl } | { success: fals
  */
 export function isValidTaskId(taskId: string): boolean {
   return TASK_ID_PATTERN.test(taskId);
+}
+
+/**
+ * Validates whether a string is a chat-history session id
+ * (`<provider>:<profile>:<thread>`, see {@link CHAT_SESSION_ID_PATTERN}).
+ *
+ * @example
+ * isValidChatSessionId('gemini:alice@example.com:e169e6cebfe8b395'); // true
+ * isValidChatSessionId('chatgpt:default:6720c1a4-7b1e-8000-a9d5-0c2f6c8e1b2a'); // true
+ * isValidChatSessionId('gemini:..:abc'); // false (traversal)
+ * isValidChatSessionId('gemini:a/b:abc'); // false (slash)
+ */
+export function isValidChatSessionId(id: string): boolean {
+  return CHAT_SESSION_ID_PATTERN.test(id) && !id.includes('..');
+}
+
+/**
+ * Validates an id accepted by `agent-harbor://task/<id>`: a coding-task id
+ * ({@link isValidTaskId}) or a chat-history session id
+ * ({@link isValidChatSessionId}). The id must already be percent-decoded.
+ */
+export function isValidTaskRouteId(id: string): boolean {
+  return isValidTaskId(id) || isValidChatSessionId(id);
 }
 
 // ============================================================================
@@ -223,23 +269,37 @@ function parseTaskUrl(parsedUrl: URL): ParseResult {
   const pathname = parsedUrl.pathname;
 
   // Remove leading slash and any trailing slashes
-  const taskId = pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+  const rawTaskId = pathname.replace(/^\/+/, '').replace(/\/+$/, '');
 
   // Validate task ID is present
-  if (!taskId) {
+  if (!rawTaskId) {
     return { success: false, error: 'Task URL must include a task ID: agent-harbor://task/<id>' };
   }
 
-  // Check for extra path segments (reject 'task/abc123/extra')
-  if (taskId.includes('/')) {
+  // Check for extra path segments (reject 'task/abc123/extra'). This runs on
+  // the still-encoded path so a literal `/` is a segment separator; an encoded
+  // `%2F` is caught by the allow-list after decoding.
+  if (rawTaskId.includes('/')) {
     return { success: false, error: 'Task URL must not include extra path segments' };
   }
 
-  // Validate task ID format
-  if (!isValidTaskId(taskId)) {
+  // Chat-history ids contain `:` and `@`, which link producers usually
+  // percent-encode (`gemini%3Aalice%40example.com%3A...`). Decode exactly once;
+  // a malformed escape is rejected rather than passed through.
+  let taskId: string;
+  try {
+    taskId = decodeURIComponent(rawTaskId);
+  } catch {
+    return { success: false, error: `Invalid task ID "${rawTaskId}": malformed percent-encoding` };
+  }
+
+  // Validate the decoded id against the strict allow-lists.
+  if (!isValidTaskRouteId(taskId)) {
     return {
       success: false,
-      error: `Invalid task ID "${taskId}": must be 6-128 alphanumeric characters (including _ and -)`,
+      error:
+        `Invalid task ID "${taskId}": must be 6-128 alphanumeric characters (including _ and -) ` +
+        'or a chat session id <provider>:<profile>:<thread>',
     };
   }
 
@@ -337,10 +397,14 @@ function parseSharedSessionUrl(parsedUrl: URL): ParseResult {
  */
 export function getWebuiRoute(action: ParsedUrl): string {
   if (action.type === 'task') {
+    // Re-encode the (decoded, validated) id as one path segment: a no-op for
+    // coding-task ids, and `:`/`@` -> `%3A`/`%40` for chat-session ids, which
+    // matches how the WebUI itself links to `/tasks/<id>`.
+    const taskPath = `/tasks/${encodeURIComponent(action.taskId)}`;
     if (action.feedbackId) {
-      return `/tasks/${action.taskId}?feedback=${encodeURIComponent(action.feedbackId)}`;
+      return `${taskPath}?feedback=${encodeURIComponent(action.feedbackId)}`;
     }
-    return `/tasks/${action.taskId}`;
+    return taskPath;
   }
 
   if (action.type === 'shared') {

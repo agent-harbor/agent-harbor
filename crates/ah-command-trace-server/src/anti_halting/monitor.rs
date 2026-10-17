@@ -27,8 +27,9 @@
 //! │  │                                                          │ │
 //! │  │  - PID tracking                                          │ │
 //! │  │  - Timeout management                                    │ │
-//! │  │  - Progress sampling (via ah-hang-diag)                  │ │
-//! │  │  - Diagnostic escalation                                 │ │
+//! │  │  - HangDiagnosticEngine (ah-hang-diag): L0→L3 ladder,    │ │
+//! │  │    EWMA progress, evidence bundle — on its own thread    │ │
+//! │  │  - Conclusion: redacted bundle + StallConcluded          │ │
 //! │  └─────────────────────────────────────────────────────────┘ │
 //! │                                                               │
 //! │  ┌─────────────────────────────────────────────────────────┐ │
@@ -58,22 +59,31 @@
 //!     // Handle the feedback (inject into agent context, etc.)
 //! }
 //!
-//! // Check for hang conditions
-//! if let Some(diagnosis) = monitor.check_hang_conditions()? {
-//!     // Take appropriate action
+//! // Check for hang conditions periodically. Past the deadline this starts
+//! // the HangDiagnosticEngine on its own thread and returns at once; a later
+//! // check extends the deadline (progress) or concludes the stall.
+//! if let Some(check) = monitor.check_hang_conditions()? {
+//!     if let Some(conclusion) = check.conclusion {
+//!         // The stall was concluded: the redacted bundle is persisted and
+//!         // `StallConcluded` was emitted.
+//!     }
 //! }
 //!
 //! // Command completed
 //! monitor.stop_command(exit_code)?;
 //! ```
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
 use ah_hang_diag::{
-    ArtifactStore, BlockedCategory, Classification, DiagnosticLevel, HangEvidenceBundle,
-    StallConclusion, StallDelivery, StallSubject, redact_evidence_bundle,
+    ArtifactStore, BlockedCategory, Classification, DiagError, DiagnosisOutcome, DiagnosisProgress,
+    DiagnosisRequest, DiagnosticLevel, HangDiagnosticEngine, HangEvidenceBundle, OutputSample,
+    StallConclusion, StallDelivery, StallSubject, Verdict, redact_evidence_bundle,
 };
 use ah_loop_detector::{AgentAction, LoopDetector};
 use ah_output_guard::{OutputGuard, OutputSummary};
@@ -82,7 +92,60 @@ use thiserror::Error;
 
 use super::config::AntiHaltingConfig;
 use super::events::{AntiHaltingEvent, EventEmitter, NoOpEventEmitter, uuid_v4_like};
-use super::feedback::{AgentFeedback, feedback_from_loop_pattern, feedback_from_stall};
+use super::feedback::{
+    AgentFeedback, feedback_from_classification, feedback_from_loop_pattern, feedback_from_stall,
+};
+
+/// The most output kept per command for the evidence bundle's sample and
+/// prompt detection.
+const OUTPUT_TAIL_BYTES: usize = 16 * 1024;
+
+/// Diagnostic progress events buffered between the engine thread and the
+/// monitor. Progress is diagnostic detail: when the buffer is full, further
+/// events are dropped rather than ever blocking the diagnosis.
+const PROGRESS_BUFFER: usize = 32;
+
+/// How long past the engine's own hard cap (`[anti_halting.diagnostics]
+/// budget`) the monitor waits for a diagnosis before abandoning it. The
+/// engine bounds every level it runs, so this only fires on a defect (a
+/// platform read or helper that never returns); without it such a defect
+/// would leave the stall unconcluded forever (`specs/Agent-Anti-Halting.md`
+/// § "Safety Invariants" 3).
+const DIAGNOSIS_GRACE: Duration = Duration::from_secs(3);
+
+/// A diagnosis running on its own thread for the monitored command.
+///
+/// The engine shares nothing mutable with the monitor
+/// (`specs/Agent-Anti-Halting.md` § "Isolation Between Diagnostic and Control
+/// Paths"): it reports through two bounded channels and reads the command's
+/// output counter. Dropping this (the command stopped, the monitor went
+/// away) cancels the diagnosis; the thread finishes its current step and
+/// exits on its own — nothing waits for it.
+struct InFlightDiagnosis {
+    progress: Receiver<DiagnosisProgress>,
+    result: Receiver<Result<DiagnosisOutcome, DiagError>>,
+    cancel: Arc<AtomicBool>,
+    progress_aware: bool,
+    started_at: Instant,
+    /// When the monitor stops waiting: the engine's hard cap plus
+    /// [`DIAGNOSIS_GRACE`].
+    abandon_after: Duration,
+}
+
+impl Drop for InFlightDiagnosis {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// What polling an in-flight diagnosis found.
+enum DiagnosisPoll {
+    /// Still running.
+    Pending,
+    /// Finished (or its thread died without a result). Boxed: the outcome
+    /// carries a whole evidence bundle.
+    Done(Box<Result<DiagnosisOutcome, DiagError>>),
+}
 
 /// Errors that can occur during monitor operations.
 #[derive(Debug, Error)]
@@ -150,6 +213,16 @@ struct MonitoredProcess {
 
     /// Total output bytes processed.
     output_bytes: usize,
+
+    /// The same total, shared read-only with the diagnostic engine as a
+    /// progress signal.
+    output_counter: Arc<AtomicU64>,
+
+    /// The last [`OUTPUT_TAIL_BYTES`] of output, for the evidence bundle.
+    output_tail: VecDeque<u8>,
+
+    /// The diagnosis running for this command, if any.
+    diagnosis: Option<InFlightDiagnosis>,
 }
 
 impl MonitoredProcess {
@@ -168,7 +241,60 @@ impl MonitoredProcess {
             output_guard,
             output_truncated: false,
             output_bytes: 0,
+            output_counter: Arc::new(AtomicU64::new(0)),
+            output_tail: VecDeque::with_capacity(OUTPUT_TAIL_BYTES),
+            diagnosis: None,
         }
+    }
+
+    fn record_output(&mut self, chunk: &[u8]) {
+        self.output_counter.fetch_add(
+            u64::try_from(chunk.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        let keep = chunk.len().min(OUTPUT_TAIL_BYTES);
+        let excess = (self.output_tail.len() + keep).saturating_sub(OUTPUT_TAIL_BYTES);
+        self.output_tail.drain(..excess.min(self.output_tail.len()));
+        self.output_tail.extend(&chunk[chunk.len() - keep..]);
+    }
+
+    fn recent_output(&self) -> Option<String> {
+        if self.output_tail.is_empty() {
+            return None;
+        }
+        let (front, back) = self.output_tail.as_slices();
+        let mut bytes = Vec::with_capacity(self.output_tail.len());
+        bytes.extend_from_slice(front);
+        bytes.extend_from_slice(back);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn poll_diagnosis(&mut self) -> Option<DiagnosisPoll> {
+        let diagnosis = self.diagnosis.as_ref()?;
+        Some(match diagnosis.result.try_recv() {
+            Ok(result) => DiagnosisPoll::Done(Box::new(result)),
+            Err(TryRecvError::Empty)
+                if diagnosis.started_at.elapsed() > diagnosis.abandon_after =>
+            {
+                DiagnosisPoll::Done(Box::new(Err(DiagError::InspectionError(format!(
+                    "the diagnostic engine did not finish within {} ms (its {} ms budget plus \
+                     grace) and was abandoned",
+                    diagnosis.abandon_after.as_millis(),
+                    diagnosis.abandon_after.saturating_sub(DIAGNOSIS_GRACE).as_millis()
+                )))))
+            }
+            Err(TryRecvError::Empty) => DiagnosisPoll::Pending,
+            Err(TryRecvError::Disconnected) => {
+                DiagnosisPoll::Done(Box::new(Err(DiagError::InspectionError(
+                    "the diagnostic engine thread ended without a result".to_string(),
+                ))))
+            }
+        })
+    }
+
+    /// Re-arm the deadline without counting an extension.
+    fn rearm(&mut self, after: Duration) {
+        self.deadline = Instant::now() + after;
     }
 
     fn elapsed(&self) -> Duration {
@@ -214,12 +340,28 @@ pub struct AntiHaltingMonitor {
 
     /// Accumulated feedback to be returned.
     pending_feedback: Vec<AgentFeedback>,
+
+    /// The diagnostic escalation ladder run when a command passes its
+    /// deadline.
+    engine: Arc<HangDiagnosticEngine>,
 }
 
 impl AntiHaltingMonitor {
-    /// Creates a new anti-halting monitor with the given configuration.
+    /// Creates a new anti-halting monitor with the given configuration and
+    /// the diagnostic engine for this platform, configured from
+    /// [`AntiHaltingConfig::diagnostics`].
     #[must_use]
     pub fn new(config: AntiHaltingConfig) -> Self {
+        let engine = Arc::new(HangDiagnosticEngine::for_current_platform(
+            config.diagnostics.to_engine_config(),
+        ));
+        Self::with_engine(config, engine)
+    }
+
+    /// Creates a monitor that runs `engine` — one engine can serve every
+    /// monitor of a process; tests substitute a scripted backend.
+    #[must_use]
+    pub fn with_engine(config: AntiHaltingConfig, engine: Arc<HangDiagnosticEngine>) -> Self {
         let loop_detector = LoopDetector::new(config.to_loop_detector_config());
         let stall_detector = StallDetector::new(config.to_stall_detector_config());
 
@@ -230,7 +372,20 @@ impl AntiHaltingMonitor {
             stall_detector,
             event_emitter: Arc::new(NoOpEventEmitter),
             pending_feedback: Vec::new(),
+            engine,
         }
+    }
+
+    /// The diagnostic engine.
+    #[must_use]
+    pub fn engine(&self) -> &Arc<HangDiagnosticEngine> {
+        &self.engine
+    }
+
+    /// Whether a diagnosis is running for the monitored command.
+    #[must_use]
+    pub fn diagnosis_in_flight(&self) -> bool {
+        self.active_process.as_ref().is_some_and(|process| process.diagnosis.is_some())
     }
 
     /// Creates a new anti-halting monitor with default configuration.
@@ -390,6 +545,7 @@ impl AntiHaltingMonitor {
         let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
 
         process.output_bytes = process.output_bytes.saturating_add(chunk.len());
+        process.record_output(chunk);
 
         // Process through output guard
         let result = process.output_guard.process(chunk)?;
@@ -428,13 +584,36 @@ impl AntiHaltingMonitor {
 
     /// Checks for hang conditions and returns appropriate feedback.
     ///
-    /// This should be called periodically (e.g., every second) to check
-    /// if the monitored process appears to be stuck.
+    /// Call this periodically (e.g. every second) while a command runs. It
+    /// never blocks on diagnosis: when the command is past its deadline it
+    /// starts the [`HangDiagnosticEngine`] on a thread of its own and returns
+    /// at once ([`HangAction::TriggerDiagnosis`]); later calls relay the
+    /// engine's per-level progress as escalation events
+    /// ([`AntiHaltingEvent::DiagnosticStarted`] /
+    /// [`AntiHaltingEvent::DiagnosticComplete`] — diagnostic detail the agent
+    /// notification channel publishes nothing for) and, once it finishes, act
+    /// on its verdict:
+    ///
+    /// - **progressing** — the command is doing useful work: the deadline is
+    ///   extended ([`HangAction::ExtendDeadline`]) while extensions remain;
+    /// - **stalled** — the evidence bundle goes through
+    ///   [`Self::conclude_stall`] (redacted, persisted, one
+    ///   [`AntiHaltingEvent::StallConcluded`]) and the check returns the
+    ///   conclusion with [`HangAction::Kill`].
+    ///
+    /// Once the configured extensions are exhausted the engine is asked for a
+    /// full classification regardless of progress, so a command that keeps
+    /// "progressing" forever is still concluded. A command whose process is
+    /// gone is not concluded (there is no stall, its end will arrive); a
+    /// process the engine cannot inspect at all is concluded with a degraded
+    /// bundle that says so (`specs/Agent-Anti-Halting.md` § "Safety
+    /// Invariants" 3: diagnostics failing must not suppress the conclusion).
     ///
     /// # Returns
     ///
-    /// Returns `Some(feedback)` if a hang condition is detected, along with
-    /// the recommended action (extend, diagnose, or kill).
+    /// `Some(result)` when the check did something the caller may act on,
+    /// `None` while the command is within its deadline or a diagnosis is
+    /// still running.
     ///
     /// # Errors
     ///
@@ -442,103 +621,237 @@ impl AntiHaltingMonitor {
     pub fn check_hang_conditions(&mut self) -> MonitorResult<Option<HangCheckResult>> {
         let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
 
-        // Not past deadline yet
-        if !process.is_past_deadline() {
-            return Ok(None);
+        // A diagnosis in flight: relay what it did, act on what it decided.
+        if let Some(poll) = process.poll_diagnosis() {
+            self.relay_diagnosis_progress();
+            return match poll {
+                DiagnosisPoll::Pending => Ok(None),
+                DiagnosisPoll::Done(result) => self.finish_diagnosis(*result),
+            };
         }
 
-        // Check if we've exceeded max extensions
-        if process.extension_count >= self.config.max_timeout_extensions {
-            let feedback =
-                AgentFeedback::stuck_process("Maximum timeout extensions exceeded".to_string())
-                    .with_pid(process.pid)
-                    .with_command(&process.command)
-                    .with_suggestion("The process has not completed within the allowed time".into())
-                    .with_suggestion("Consider terminating the process".into());
-
-            // The ladder is exhausted: every extension it may grant has been
-            // granted and the command still has not completed. That is the
-            // monitor's conclusion, so it is reported — once — with a bundle
-            // that says honestly how little the conclusion rests on. No
-            // diagnostic engine ran on this path, which is what `degraded`
-            // and the L0 level state; a richer bundle replaces it when the
-            // L0-L3 engine concludes first.
-            let conclusion = if process.concluded.is_none() {
-                let extensions = process.extension_count;
-                let bundle = HangEvidenceBundle::new(
-                    process.pid,
-                    Classification::new(BlockedCategory::Unknown, 0.0).with_evidence(format!(
-                        "deadline extended {extensions} time(s), the configured maximum, \
-                         without the command completing"
-                    )),
-                )
-                .with_command(process.command.clone())
-                .with_diagnostic_level(DiagnosticLevel::L0)
-                .with_degradation(
-                    "no diagnostic engine ran: the ladder was exhausted by timeout extensions",
-                );
-                Some(self.conclude_stall(bundle)?)
-            } else {
-                None
-            };
-
+        // A concluded stall stands until the command stops.
+        if let Some(conclusion) = &process.concluded {
+            let feedback = AgentFeedback::stuck_process(format!(
+                "The command is still running after its stall was concluded ({})",
+                conclusion.category.description()
+            ))
+            .with_pid(process.pid)
+            .with_command(&process.command);
             return Ok(Some(HangCheckResult {
                 feedback,
                 action: HangAction::Kill,
-                conclusion,
-            }));
-        }
-
-        // In a real implementation, we would use ah-hang-diag to sample progress
-        // and determine if the process is making forward progress.
-        // For now, we provide a simplified check based on output activity.
-
-        let has_recent_output = process.output_guard.elapsed() < Duration::from_secs(5);
-
-        if has_recent_output && self.config.progress_aware {
-            // Extend deadline due to output activity
-            let extension = self.config.initial_timeout / 2;
-            process.extend_deadline(extension);
-
-            let new_deadline = current_timestamp() + extension.as_secs();
-
-            self.event_emitter.emit(AntiHaltingEvent::timeout_extended(
-                process.pid,
-                "Output activity detected",
-                new_deadline,
-                process.extension_count,
-            ));
-
-            let feedback = AgentFeedback::extending_timeout(format!(
-                "Timeout extended due to output activity (extension #{})",
-                process.extension_count
-            ))
-            .with_pid(process.pid);
-
-            return Ok(Some(HangCheckResult {
-                feedback,
-                action: HangAction::ExtendDeadline(extension),
                 conclusion: None,
             }));
         }
 
-        // No progress detected - trigger diagnosis
-        self.event_emitter.emit(AntiHaltingEvent::diagnostic_started(process.pid, 0));
+        if !process.is_past_deadline() {
+            return Ok(None);
+        }
 
-        let feedback = AgentFeedback::stuck_process(format!(
-            "Process has not produced output for {:?}",
-            process.output_guard.elapsed()
-        ))
-        .with_pid(process.pid)
-        .with_command(&process.command)
-        .with_suggestion("The process may be waiting for input".into())
-        .with_suggestion("Consider checking if the command requires interaction".into())
-        .with_suggestion("Press Ctrl-C to cancel if the command is stuck".into());
+        // Past the deadline: diagnose. While extensions remain, progress ends
+        // the diagnosis early with an extension; after that, the full ladder
+        // runs and its classification is the conclusion.
+        let progress_aware = self.config.progress_aware
+            && process.extension_count < self.config.max_timeout_extensions;
+        let request = DiagnosisRequest::new(process.pid)
+            .with_command(process.command.clone())
+            .with_running_for(process.elapsed())
+            .with_output_bytes(Arc::clone(&process.output_counter))
+            .with_progress_aware(progress_aware);
+        let request = match process.recent_output() {
+            Some(output) => request.with_recent_output(output),
+            None => request,
+        };
+        let pid = process.pid;
+        let command = process.command.clone();
+        let started = Self::spawn_diagnosis(Arc::clone(&self.engine), request, progress_aware);
+        match started {
+            Ok(diagnosis) => {
+                tracing::info!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_diagnose",
+                    pid,
+                    progress_aware,
+                    "command passed its deadline; diagnosing"
+                );
+                process.diagnosis = Some(diagnosis);
+                let feedback = AgentFeedback::stuck_process(format!(
+                    "Command has not completed within {:?}; diagnosing why",
+                    process.elapsed()
+                ))
+                .with_pid(pid)
+                .with_command(&command);
+                Ok(Some(HangCheckResult {
+                    feedback,
+                    action: HangAction::TriggerDiagnosis,
+                    conclusion: None,
+                }))
+            }
+            // No thread for the diagnosis: conclude on what is known rather
+            // than not at all.
+            Err(error) => self.finish_diagnosis(Err(DiagError::InspectionError(format!(
+                "could not start the diagnostic engine thread: {error}"
+            )))),
+        }
+    }
 
+    /// Start `engine` on a thread of its own.
+    fn spawn_diagnosis(
+        engine: Arc<HangDiagnosticEngine>,
+        request: DiagnosisRequest,
+        progress_aware: bool,
+    ) -> std::io::Result<InFlightDiagnosis> {
+        let (progress_tx, progress_rx) = sync_channel::<DiagnosisProgress>(PROGRESS_BUFFER);
+        let (result_tx, result_rx) = sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        let abandon_after = engine.config().total_budget.saturating_add(DIAGNOSIS_GRACE);
+        std::thread::Builder::new()
+            .name(format!("ah-hang-diag-{}", request.pid))
+            .spawn(move || {
+                let observer = move |event: DiagnosisProgress| relay_progress(&progress_tx, event);
+                let outcome = engine.diagnose(&request, &observer, &thread_cancel);
+                // The monitor may be gone (command stopped): nothing to tell.
+                let _ = result_tx.send(outcome);
+            })?;
+        Ok(InFlightDiagnosis {
+            progress: progress_rx,
+            result: result_rx,
+            cancel,
+            progress_aware,
+            started_at: Instant::now(),
+            abandon_after,
+        })
+    }
+
+    /// Emit the escalation events the engine reported since the last check.
+    fn relay_diagnosis_progress(&self) {
+        let Some(diagnosis) = self.active_process.as_ref().and_then(|p| p.diagnosis.as_ref())
+        else {
+            return;
+        };
+        while let Ok(event) = diagnosis.progress.try_recv() {
+            // The process is active (checked by the caller): these cannot fail.
+            let _ = match &event {
+                DiagnosisProgress::LevelStarted { level, .. } => {
+                    self.record_diagnostic_level_started(*level)
+                }
+                DiagnosisProgress::LevelCompleted { classification, .. } => {
+                    self.record_diagnostic_level_completed(classification)
+                }
+            };
+        }
+    }
+
+    /// Act on a finished diagnosis.
+    fn finish_diagnosis(
+        &mut self,
+        result: Result<DiagnosisOutcome, DiagError>,
+    ) -> MonitorResult<Option<HangCheckResult>> {
+        let extension = self.config.extension_duration();
+        let initial_timeout = self.config.initial_timeout;
+        let max_extensions = self.config.max_timeout_extensions;
+        let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
+        let (progress_aware, took) =
+            process.diagnosis.take().map_or((false, Duration::ZERO), |d| {
+                (d.progress_aware, d.started_at.elapsed())
+            });
+        let pid = process.pid;
+
+        let bundle = match result {
+            Ok(DiagnosisOutcome {
+                verdict: Verdict::Progressing { reason },
+                ..
+            }) if progress_aware => {
+                process.extend_deadline(extension);
+                let count = process.extension_count;
+                tracing::info!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_diagnose",
+                    pid,
+                    extension_count = count,
+                    elapsed_ms = took.as_millis() as u64,
+                    "command is making progress; deadline extended: {reason}"
+                );
+                self.event_emitter.emit(AntiHaltingEvent::timeout_extended(
+                    pid,
+                    reason.clone(),
+                    current_timestamp() + extension.as_secs(),
+                    count,
+                ));
+                let feedback = AgentFeedback::extending_timeout(format!(
+                    "Timeout extended (extension #{count}): {reason}"
+                ))
+                .with_pid(pid);
+                return Ok(Some(HangCheckResult {
+                    feedback,
+                    action: HangAction::ExtendDeadline(extension),
+                    conclusion: None,
+                }));
+            }
+            Ok(outcome) => {
+                let mut bundle = outcome.bundle;
+                if !progress_aware
+                    && process.extension_count >= max_extensions
+                    && max_extensions > 0
+                {
+                    bundle.classification.evidence.push(format!(
+                        "deadline extended {} time(s), the configured maximum, without the command \
+                         completing",
+                        process.extension_count
+                    ));
+                }
+                bundle
+            }
+            Err(DiagError::ProcessNotFound(_)) => {
+                // The command's process is gone: there is no stall to
+                // conclude, and its end is on its way. Look again after a
+                // full timeout if it is not.
+                tracing::debug!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_diagnose",
+                    pid,
+                    "the command's process exited before the diagnosis concluded"
+                );
+                process.rearm(initial_timeout);
+                return Ok(None);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_diagnose",
+                    pid,
+                    "the diagnostic engine could not inspect the command; concluding on degraded \
+                     evidence: {error}"
+                );
+                let mut bundle = HangEvidenceBundle::new(
+                    pid,
+                    Classification::new(BlockedCategory::Unknown, 0.0).with_evidence(format!(
+                        "the command ran past its deadline and the diagnostic engine could not \
+                         inspect it: {error}"
+                    )),
+                )
+                .with_command(process.command.clone())
+                .with_diagnostic_level(DiagnosticLevel::L0)
+                .with_degradation(format!("no diagnosis: {error}"));
+                if let Some(output) = process.recent_output() {
+                    bundle = bundle.with_output(OutputSample::from_output(&output, 10, 20));
+                }
+                bundle
+            }
+        };
+
+        let classification = bundle.classification.clone();
+        // A stall concluded meanwhile through `conclude_stall` stands; this
+        // diagnosis does not conclude it a second time.
+        let already_concluded = process.concluded.is_some();
+        let conclusion = self.conclude_stall(bundle)?;
+        let feedback = feedback_from_classification(&classification, pid);
         Ok(Some(HangCheckResult {
             feedback,
-            action: HangAction::TriggerDiagnosis,
-            conclusion: None,
+            action: HangAction::Kill,
+            conclusion: (!already_concluded).then_some(conclusion),
         }))
     }
 
@@ -592,7 +905,8 @@ impl AntiHaltingMonitor {
     ///   1. the bundle is redacted (`ah_hang_diag::redact_evidence_bundle`), so
     ///      nothing persisted or referenced carries a credential the command
     ///      printed;
-    ///   2. it is persisted under [`AntiHaltingConfig::evidence_dir`], and its
+    ///   2. it is persisted under [`AntiHaltingConfig::evidence_dir`] (unless
+    ///      `[anti_halting.diagnostics] store_artifacts` is off), and its
     ///      absolute path becomes the conclusion's reference;
     ///   3. [`AntiHaltingEvent::StallConcluded`] is emitted with a
     ///      [`StallConclusion`] — the reference plus the bundle's
@@ -617,6 +931,7 @@ impl AntiHaltingMonitor {
         mut bundle: HangEvidenceBundle,
     ) -> MonitorResult<StallConclusion> {
         let evidence_dir = self.config.evidence_dir.clone();
+        let store_artifacts = self.config.diagnostics.store_artifacts;
         let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
         let subject = StallSubject::new(process.command_id.clone(), process.pid);
         let stalled_for = process.elapsed();
@@ -634,7 +949,14 @@ impl AntiHaltingMonitor {
         }
 
         redact_evidence_bundle(&mut bundle);
-        let bundle_path = match persist_bundle(&evidence_dir, &bundle) {
+        let persisted = if store_artifacts {
+            persist_bundle(&evidence_dir, &bundle)
+        } else {
+            Err(std::io::Error::other(
+                "[anti_halting.diagnostics] store_artifacts is disabled",
+            ))
+        };
+        let bundle_path = match persisted {
             Ok(path) => Some(path),
             Err(error) => {
                 tracing::warn!(
@@ -805,6 +1127,14 @@ impl AntiHaltingMonitor {
         self.stall_detector.reset_baseline();
     }
 
+    /// Pauses the stall watchdog for a planned rate/usage-limit wait-out
+    /// ending at `until` (`RAR5`): the agent is waiting on purpose for its
+    /// account's limit to reset, which is not an unannounced hang, and the
+    /// wait does not count toward the stall timeout afterwards.
+    pub fn pause_for_rate_limit_wait(&mut self, until: Instant) {
+        self.stall_detector.pause_until(until);
+    }
+
     /// Returns the elapsed time for the current process, if any.
     #[must_use]
     pub fn elapsed(&self) -> Option<Duration> {
@@ -856,6 +1186,21 @@ pub struct HangCheckResult {
     /// exhausted its extensions. `None` while the ladder is still working,
     /// and on a command whose stall was already concluded.
     pub conclusion: Option<StallConclusion>,
+}
+
+/// Hand one engine progress event to the monitor without ever blocking the
+/// diagnosis: a full buffer drops the event (it is diagnostic detail) and a
+/// gone monitor is ignored.
+fn relay_progress(sender: &SyncSender<DiagnosisProgress>, event: DiagnosisProgress) {
+    match sender.try_send(event) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(event)) => tracing::debug!(
+            component = "ah-command-trace-server",
+            operation = "anti_halting_diagnose",
+            level = %event.level(),
+            "diagnostic progress buffer full; dropping an escalation event"
+        ),
+    }
 }
 
 /// Persist `bundle` under `evidence_dir` and return its absolute path.

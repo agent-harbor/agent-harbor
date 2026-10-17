@@ -186,6 +186,16 @@ impl ServerError {
     /// Convert error to Problem+JSON response
     pub fn to_problem(&self) -> ProblemDetails {
         match self {
+            // A write the row's current state refused (decided by the write's
+            // own predicate, `ah_local_db::Error::Conflict`) is the caller's
+            // conflict, not a server failure.
+            ServerError::Database(ah_local_db::Error::Conflict(detail)) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/conflict".to_string(),
+                title: "Conflict".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: detail.clone(),
+                errors: Default::default(),
+            },
             ServerError::Database(err) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/database".to_string(),
                 title: "Database Error".to_string(),

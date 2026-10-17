@@ -79,6 +79,39 @@
 //! make private repositories reachable; until then nothing releases one to
 //! the sweep.
 //!
+//! ## Whose network
+//!
+//! A single-tenant server fetches its operator's repositories from wherever
+//! they are, with Git's own redirect handling.
+//!
+//! A multi-tenant server must not lend its tenants its network position
+//! either (`specs/Hosted-Tenant-Isolation.md` § "The server's network
+//! position"): a tenant URL naming a loopback service, an internal anonymous
+//! Git server or the cloud metadata address would otherwise be fetched from
+//! inside the server's network (SSRF). Before the network commands of a
+//! repository's sweep run, its host is resolved **once**, through the
+//! producer's [`HostResolver`] (the system resolver unless
+//! [`CommitProducer::with_resolver`] says otherwise), and every address is
+//! vetted by the server's outbound address policy
+//! ([`crate::outbound_address::vet_host`]): a non-global address that the
+//! operator's allow-list ([`FETCH_ALLOW_KEY`],
+//! [`CommitProducer::with_fetch_allow_list`]) does not admit makes the
+//! repository unreachable, with the host, the address and its class in the
+//! reason the sweep logs and reports; no request is sent and nothing is
+//! recorded. Both network commands (`ls-remote`, `fetch`) are then pinned to
+//! the vetted addresses, so a DNS answer that changes after the check (DNS
+//! rebinding) cannot reach a refused address: `http.curloptResolve` for
+//! `http`/`https` (Git 2.34 or later, [`MIN_PINNING_GIT`], checked once per
+//! producer: an older Git would ignore the option silently, so it fetches
+//! nothing), the vetted address in place of the host name for `git://`. And
+//! they follow no redirect (`http.followRedirects=false`, which also refuses
+//! `http-alternates`), because a redirect's destination is chosen by the
+//! remote after the check and would be connected to unpinned; a remote that
+//! redirects (a renamed repository, say) is reported unreachable. Through an
+//! operator's egress proxy the proxy connects and resolves, so the pin binds
+//! direct connections only and the proxy's own policy must refuse
+//! non-global destinations.
+//!
 //! # What declares the branches
 //!
 //! The producer takes its tracked repositories from a
@@ -88,7 +121,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use ah_local_db::workspace_feed::kinds;
@@ -101,6 +134,7 @@ use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use crate::milestone_parser::plan_facts;
+use crate::outbound_address::{HostResolver, OutboundAllowList, SystemResolver, vet_host};
 
 /// One repository of a workspace, with the branches the workspace declares
 /// for it.
@@ -187,7 +221,9 @@ pub enum RepositoryUrlPolicy {
     #[default]
     AnyUrl,
     /// Anonymous network URLs only: `https://`, `http://` and `git://`,
-    /// fetched with no credential the server's account holds.
+    /// fetched with no credential the server's account holds, from globally
+    /// routable addresses only unless the operator allow-lists a host or
+    /// network ("Whose network" in the module documentation).
     ///
     /// SSH (`ssh://` and the scp-like `[user@]host:path`) is refused: SSH
     /// always authenticates, so with no credential to offer it reaches no
@@ -277,6 +313,7 @@ pub struct CommitProducer {
     cache_root: PathBuf,
     url_policy: RepositoryUrlPolicy,
     git_program: PathBuf,
+    egress: Egress,
 }
 
 impl CommitProducer {
@@ -288,6 +325,11 @@ impl CommitProducer {
             cache_root: cache_root.into(),
             url_policy: RepositoryUrlPolicy::default(),
             git_program: PathBuf::from("git"),
+            egress: Egress {
+                allow: OutboundAllowList::none(),
+                resolver: Arc::new(SystemResolver),
+                pinning: Arc::new(OnceLock::new()),
+            },
         }
     }
 
@@ -304,6 +346,25 @@ impl CommitProducer {
     /// prescribes.
     pub fn with_git_program(mut self, program: impl Into<PathBuf>) -> Self {
         self.git_program = program.into();
+        self.egress.pinning = Arc::new(OnceLock::new());
+        self
+    }
+
+    /// The same producer, letting a [`RepositoryUrlPolicy::NetworkOnly`]
+    /// sweep reach the non-global hosts and networks `allow` names (the
+    /// server's `workspace-feed.fetch-allow`; see "Whose network" in the
+    /// module documentation). Empty by default.
+    pub fn with_fetch_allow_list(mut self, allow: OutboundAllowList) -> Self {
+        self.egress.allow = allow;
+        self
+    }
+
+    /// The same producer, resolving repository hosts through `resolver`
+    /// rather than the system resolver. Only a
+    /// [`RepositoryUrlPolicy::NetworkOnly`] sweep resolves hosts itself; its
+    /// Git connects to the addresses this resolver answered and to no other.
+    pub fn with_resolver(mut self, resolver: Arc<dyn HostResolver>) -> Self {
+        self.egress.resolver = resolver;
         self
     }
 
@@ -356,6 +417,7 @@ impl CommitProducer {
         let policy = self.url_policy;
         let program = self.git_program.clone();
         let cache_root = self.cache_root.clone();
+        let egress = self.egress.clone();
         // Validation runs `git check-ref-format`, so it belongs off the runtime
         // threads with the fetch. `_anonymous_home` keeps the isolated home of
         // an anonymous sweep alive (and empty) until every Git process of this
@@ -363,7 +425,7 @@ impl CommitProducer {
         let (git, _anonymous_home, current) = blocking(move || {
             let (git, home) = GitRunner::for_policy(program, policy, &cache_root)?;
             validate_declaration(&git, &fetch_target)?;
-            let current = fetch_tracked_branches(&git, &fetch_cache, &fetch_target)?;
+            let current = fetch_tracked_branches(&git, &fetch_cache, &fetch_target, &egress)?;
             Ok((git, home, current))
         })
         .await?;
@@ -788,21 +850,36 @@ impl GitRunner {
     /// variable override `protocol.allow`, so it is set here rather than left
     /// to the environment
     /// (<https://git-scm.com/docs/git#Documentation/git.txt-GITALLOWPROTOCOL>).
-    fn remote(&self, cache: &Path, args: &[&str]) -> anyhow::Result<String> {
-        let (command, full) = self.remote_command(cache, args);
+    ///
+    /// `remote` is the vetted remote ([`RemoteTarget`]): its configuration —
+    /// the connection pin and the redirect refusal of a `NetworkOnly` sweep —
+    /// is passed as `-c` options before `args`, which name its URL.
+    fn remote(&self, cache: &Path, remote: &RemoteTarget, args: &[&str]) -> anyhow::Result<String> {
+        let (command, full) = self.remote_command(cache, &remote.config, args);
         let stdout = run_git(command, &full)?;
         Ok(String::from_utf8_lossy(&stdout).trim().to_string())
     }
 
     /// The command [`Self::remote`] runs, with its full arguments.
-    fn remote_command<'a>(&self, cache: &Path, args: &[&'a str]) -> (Command, Vec<&'a str>) {
+    fn remote_command(
+        &self,
+        cache: &Path,
+        config: &[String],
+        args: &[&str],
+    ) -> (Command, Vec<String>) {
         let network_only = self.policy() == RepositoryUrlPolicy::NetworkOnly;
-        let mut full: Vec<&'a str> = Vec::new();
+        let mut full: Vec<String> = Vec::new();
         if network_only {
-            full.extend(NETWORK_PROTOCOL_ALLOW_LIST.iter().flat_map(|option| ["-c", *option]));
+            full.extend(
+                NETWORK_PROTOCOL_ALLOW_LIST
+                    .iter()
+                    .flat_map(|option| ["-c".to_string(), (*option).to_string()]),
+            );
         }
-        full.extend(args);
-        let mut command = self.command(Some(cache), &full);
+        full.extend(config.iter().flat_map(|option| ["-c".to_string(), option.clone()]));
+        full.extend(args.iter().map(|arg| (*arg).to_string()));
+        let full_refs: Vec<&str> = full.iter().map(String::as_str).collect();
+        let mut command = self.command(Some(cache), &full_refs);
         if network_only {
             command.env("GIT_ALLOW_PROTOCOL", NETWORK_GIT_ALLOW_PROTOCOL);
         }
@@ -845,16 +922,186 @@ fn anonymous_environment(command: &mut Command, home: &Path) {
 
 /// Run a prepared Git command (`args` names it in the error): its stdout, or
 /// its stderr as the error.
-fn run_git(mut command: Command, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+fn run_git<S: AsRef<str>>(mut command: Command, args: &[S]) -> anyhow::Result<Vec<u8>> {
     let output = command.output().map_err(|error| anyhow::anyhow!("cannot run git: {error}"))?;
     if !output.status.success() {
         anyhow::bail!(
             "git {} failed: {}",
-            args.join(" "),
+            args.iter().map(AsRef::as_ref).collect::<Vec<&str>>().join(" "),
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
     Ok(output.stdout)
+}
+
+// ---------------------------------------------------------------------------
+// Whose network: vetting and pinning the remote's addresses
+// ---------------------------------------------------------------------------
+
+/// The server configuration key that allow-lists non-global hosts and
+/// networks for a multi-tenant sweep (`specs/Configuration.md`).
+pub const FETCH_ALLOW_KEY: &str = "workspace-feed.fetch-allow";
+
+/// The oldest Git with `http.curloptResolve` (Git 2.34,
+/// <https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpcurloptResolve>),
+/// which pins a multi-tenant sweep's connections to the vetted addresses.
+/// An older Git ignores the option silently, so it must not run such a sweep.
+pub const MIN_PINNING_GIT: (u32, u32) = (2, 34);
+
+/// What a multi-tenant sweep may reach on the network, and how it resolves
+/// host names (see "Whose network" in the module documentation).
+#[derive(Clone)]
+struct Egress {
+    /// The operator's non-global exceptions.
+    allow: OutboundAllowList,
+    /// How repository hosts are resolved for vetting.
+    resolver: Arc<dyn HostResolver>,
+    /// Whether the producer's Git can pin connections ([`MIN_PINNING_GIT`]),
+    /// asked once per producer and Git program.
+    pinning: Arc<OnceLock<Result<(), String>>>,
+}
+
+/// The remote a sweep's network commands name: the URL to pass Git, and the
+/// configuration that binds the connection to the vetted addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RemoteTarget {
+    /// The URL Git fetches.
+    url: String,
+    /// `-c` options for the network commands.
+    config: Vec<String>,
+}
+
+impl RemoteTarget {
+    /// The declared URL as is (a single-tenant sweep: no vetting, Git's own
+    /// configuration in force).
+    fn unvetted(url: &str) -> Self {
+        Self {
+            url: url.to_string(),
+            config: Vec::new(),
+        }
+    }
+}
+
+/// Never follow an HTTP redirect, nor `http-alternates` (which Git treats as
+/// redirects): the destination of a redirect is chosen by the remote, after
+/// the vetting, and libcurl would resolve and connect to it unpinned
+/// (<https://git-scm.com/docs/git-config#Documentation/git-config.txt-httpfollowRedirects>).
+const NO_REDIRECTS: &str = "http.followRedirects=false";
+
+/// Vet `url`'s host for a multi-tenant sweep and pin the connection to the
+/// vetted addresses.
+///
+/// The host is resolved once, here, through the producer's resolver; the
+/// fetch is refused when any address is non-global and not allow-listed
+/// ([`crate::outbound_address::vet_host`]). Git then connects to exactly the
+/// vetted addresses, so a DNS answer that changes before the connection (DNS
+/// rebinding) cannot redirect it:
+///
+/// * `http`/`https`: the URL keeps its host name (TLS verification and
+///   virtual hosting need it), and `http.curloptResolve=<host>:<port>:<addrs>`
+///   seeds libcurl's resolver cache with the vetted addresses, which libcurl
+///   uses instead of resolving the name
+///   (<https://curl.se/libcurl/c/CURLOPT_RESOLVE.html>). The URL passed is
+///   the one parsed here (normalized: lower-case, IDNA), so libcurl's host
+///   is the pinned one;
+/// * `git`: Git's own daemon transport resolves the name itself and has no
+///   such option, so the URL's host is replaced by the first vetted address.
+///   The daemon then receives the address, not the name, in its `host=`
+///   request field (<https://git-scm.com/docs/gitprotocol-pack>), so a
+///   daemon that serves virtual hosts by that name (`git daemon
+///   --interpolated-path` with `%H`) answers for the address instead: such a
+///   forge is reached over HTTP(S), which keeps the name.
+///
+/// Redirects are refused ([`NO_REDIRECTS`]). An IP literal is vetted as its
+/// own address and needs no pin.
+fn vet_remote(url: &str, egress: &Egress) -> Result<RemoteTarget, String> {
+    let mut parsed =
+        url::Url::parse(url).map_err(|error| format!("its URL cannot be parsed: {error}"))?;
+    let host = parsed.host().map(|host| host.to_owned()).ok_or("its URL names no host")?;
+    let git_daemon = parsed.scheme() == "git";
+    // Git's daemon port (https://git-scm.com/docs/git-daemon); `url` knows
+    // the HTTP defaults.
+    let port = parsed
+        .port_or_known_default()
+        .or(git_daemon.then_some(9418))
+        .ok_or("its URL names no port and its scheme has no default port")?;
+    let addresses = vet_host(&host, port, &egress.allow, egress.resolver.as_ref())
+        .map_err(|why| format!("{why} (`{FETCH_ALLOW_KEY}` in the server configuration)"))?;
+    let mut config = vec![NO_REDIRECTS.to_string()];
+    if let url::Host::Domain(name) = &host {
+        if git_daemon {
+            parsed
+                .set_ip_host(addresses[0])
+                .map_err(|()| "its URL cannot carry the vetted address".to_string())?;
+        } else {
+            let pinned: Vec<String> = addresses
+                .iter()
+                .map(|address| match address {
+                    std::net::IpAddr::V4(v4) => v4.to_string(),
+                    std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                })
+                .collect();
+            let pinned = pinned.join(",");
+            config.push(format!("http.curloptResolve={name}:{port}:{pinned}"));
+            // libcurl matches a resolve entry by the exact name, trailing dot
+            // included, but some libcurl versions strip a URL host's trailing
+            // dot before the lookup. Pinning both spellings to the same
+            // vetted addresses leaves neither lookup unpinned, whichever the
+            // linked libcurl does.
+            if let Some(bare) = name.strip_suffix('.') {
+                config.push(format!("http.curloptResolve={bare}:{port}:{pinned}"));
+            }
+        }
+    }
+    Ok(RemoteTarget {
+        url: parsed.to_string(),
+        config,
+    })
+}
+
+/// Whether `git` is at least [`MIN_PINNING_GIT`], from `git version`
+/// ("git version 2.54.0", "git version 2.39.3 (Apple Git-145)",
+/// "git version 2.45.1.windows.1").
+fn check_pinning_git(git: &GitRunner) -> Result<(), String> {
+    let version = git
+        .text(None, &["version"])
+        .map_err(|error| format!("cannot ask Git its version: {error:#}"))?;
+    let numbers = version.strip_prefix("git version ").unwrap_or_default();
+    let mut parts = numbers.split(['.', ' ']).map(|part| part.parse::<u32>());
+    match (parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor))) if (major, minor) >= MIN_PINNING_GIT => Ok(()),
+        (Some(Ok(_)), Some(Ok(_))) => Err(format!(
+            "{version} cannot pin connections to vetted addresses (http.curloptResolve needs \
+             Git {}.{} or later)",
+            MIN_PINNING_GIT.0, MIN_PINNING_GIT.1
+        )),
+        _ => Err(format!("cannot read Git's version from {version:?}")),
+    }
+}
+
+/// The remote `repository`'s network commands name: vetted and pinned under
+/// [`RepositoryUrlPolicy::NetworkOnly`], the declared URL otherwise.
+fn remote_target(
+    git: &GitRunner,
+    repository: &TrackedRepository,
+    egress: &Egress,
+) -> anyhow::Result<RemoteTarget> {
+    if git.policy() != RepositoryUrlPolicy::NetworkOnly {
+        return Ok(RemoteTarget::unvetted(&repository.url));
+    }
+    let refuse = |why: &str| {
+        anyhow::anyhow!(
+            "repository {} is unreachable: this multi-tenant server fetches only from globally \
+             routable addresses: {why}",
+            repository.repository
+        )
+    };
+    egress
+        .pinning
+        .get_or_init(|| check_pinning_git(git))
+        .as_ref()
+        .map_err(|why| refuse(why))?;
+    vet_remote(&repository.url, egress).map_err(|why| refuse(&why))
 }
 
 /// Fetch the declared branches into the cache and answer their tips.
@@ -862,7 +1109,11 @@ fn fetch_tracked_branches(
     git: &GitRunner,
     cache: &Path,
     repository: &TrackedRepository,
+    egress: &Egress,
 ) -> anyhow::Result<BTreeMap<String, String>> {
+    // Vetted before the cache is touched: a refused repository leaves
+    // nothing behind.
+    let remote = remote_target(git, repository, egress)?;
     if !cache.join("HEAD").is_file() {
         let parent = cache.parent().ok_or_else(|| anyhow::anyhow!("cache has no parent"))?;
         std::fs::create_dir_all(parent)?;
@@ -893,7 +1144,8 @@ fn fetch_tracked_branches(
     let advertised = git
         .remote(
             cache,
-            &["ls-remote", "--heads", "--", repository.url.as_str()],
+            &remote,
+            &["ls-remote", "--heads", "--", remote.url.as_str()],
         )
         .map_err(unreachable)?;
     let mut matched = Vec::new();
@@ -920,10 +1172,10 @@ fn fetch_tracked_branches(
         "--no-tags",
         "--no-write-fetch-head",
         "--",
-        repository.url.as_str(),
+        remote.url.as_str(),
     ];
     args.extend(refspecs.iter().map(String::as_str));
-    git.remote(cache, &args).map_err(unreachable)?;
+    git.remote(cache, &remote, &args).map_err(unreachable)?;
     // The tips are what was fetched, not what `ls-remote` advertised a moment
     // earlier: the objects of a fetched tip are certainly in the cache.
     for branch in matched {
@@ -1410,6 +1662,131 @@ mod tests {
         assert!(error.to_string().contains("is a local path"), "{error}");
     }
 
+    struct FixedResolver(Vec<std::net::IpAddr>);
+
+    impl HostResolver for FixedResolver {
+        fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<std::net::IpAddr>> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn egress(answer: &[&str], allow: &[&str]) -> Egress {
+        Egress {
+            allow: OutboundAllowList::parse(allow).expect("allow-list"),
+            resolver: Arc::new(FixedResolver(
+                answer.iter().map(|a| a.parse().expect("address")).collect(),
+            )),
+            pinning: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// A vetted remote pins every resolved address for the URL's host and
+    /// port (IPv6 bracketed, as libcurl's resolve entries take it), keeps
+    /// the host name for HTTP, replaces it with the vetted address for
+    /// `git://`, needs no pin for an IP literal, normalizes the host it pins
+    /// and refuses redirects in every case; a non-global answer is refused.
+    #[test]
+    fn vetted_remotes_pin_their_addresses_and_refuse_redirects() {
+        let public = egress(&["140.82.112.3", "2606:50c0:8000::153"], &[]);
+        let remote = vet_remote("https://GitHub.com/org/app.git", &public).expect("vetted");
+        assert_eq!(remote.url, "https://github.com/org/app.git");
+        assert_eq!(
+            remote.config,
+            [
+                NO_REDIRECTS.to_string(),
+                "http.curloptResolve=github.com:443:140.82.112.3,[2606:50c0:8000::153]".to_string()
+            ]
+        );
+        let remote = vet_remote("http://example.org:8080/app.git", &public).expect("vetted");
+        assert_eq!(
+            remote.config[1],
+            "http.curloptResolve=example.org:8080:140.82.112.3,[2606:50c0:8000::153]"
+        );
+        // A trailing-dot host is pinned under both spellings.
+        let remote = vet_remote("https://example.org./app.git", &public).expect("vetted");
+        assert_eq!(remote.url, "https://example.org./app.git");
+        assert_eq!(
+            remote.config[1..],
+            [
+                "http.curloptResolve=example.org.:443:140.82.112.3,[2606:50c0:8000::153]"
+                    .to_string(),
+                "http.curloptResolve=example.org:443:140.82.112.3,[2606:50c0:8000::153]"
+                    .to_string()
+            ]
+        );
+
+        let remote = vet_remote("git://example.org/app.git", &public).expect("vetted");
+        assert_eq!(remote.url, "git://140.82.112.3/app.git");
+        assert_eq!(remote.config, [NO_REDIRECTS.to_string()]);
+
+        let remote = vet_remote("https://140.82.112.3/app.git", &public).expect("vetted");
+        assert_eq!(remote.url, "https://140.82.112.3/app.git");
+        assert_eq!(remote.config, [NO_REDIRECTS.to_string()]);
+
+        let internal = egress(&["140.82.112.3", "10.0.0.5"], &[]);
+        let error = vet_remote("https://mixed.example/app.git", &internal).unwrap_err();
+        assert!(
+            error.contains("10.0.0.5 (private") && error.contains(FETCH_ALLOW_KEY),
+            "{error}"
+        );
+        for literal in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::ffff:127.0.0.1]/app.git",
+            "http://[fd00::1]/app.git",
+            "http://0x7f.1/app.git",
+            "http://2130706433/app.git",
+            "http://127.1/app.git",
+            "http://0177.0.0.1/app.git",
+            "http://127.0.0.1./app.git",
+            "http://forge.example@127.0.0.1/app.git",
+            "http://forge.example%40x@127.0.0.1/app.git",
+            "git://[::1]/app.git",
+            "http://[64:ff9b::7f00:1]/app.git",
+        ] {
+            assert!(
+                vet_remote(literal, &public).is_err(),
+                "{literal} was admitted"
+            );
+        }
+    }
+
+    /// The pinning check reads Git's version, Apple's and Windows' spellings
+    /// included, and refuses a Git older than 2.34.
+    #[test]
+    fn pinning_needs_git_2_34() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = |version: &str| {
+            let path = dir.path().join(format!("git-{}", version.replace(' ', "_")));
+            std::fs::write(&path, format!("#!/bin/sh\necho 'git version {version}'\n"))
+                .expect("fake git");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+            GitRunner::inherited(path)
+        };
+        if cfg!(unix) {
+            for ok in [
+                "2.34.0",
+                "2.54.0",
+                "2.39.3 (Apple Git-145)",
+                "2.45.1.windows.1",
+                "3.0.0",
+            ] {
+                assert!(check_pinning_git(&fake(ok)).is_ok(), "{ok}");
+            }
+            let error = check_pinning_git(&fake("2.33.8")).unwrap_err();
+            assert!(error.contains("2.34"), "{error}");
+            assert!(check_pinning_git(&fake("unknown")).is_err());
+        }
+        assert!(
+            check_pinning_git(&GitRunner::inherited("git")).is_ok(),
+            "the host's Git"
+        );
+    }
+
     /// The commands that talk to the remote carry the transport allow-list
     /// under `NetworkOnly`, both as `-c` options and as `GIT_ALLOW_PROTOCOL`
     /// (which would otherwise override `protocol.allow`); under `AnyUrl` they
@@ -1418,9 +1795,12 @@ mod tests {
     fn remote_commands_pin_the_transport_allow_list() {
         let cache = Path::new("/nonexistent-cache");
         let anonymous = GitRunner::anonymous("git", "/nonexistent-home");
-        let (command, full) = anonymous.remote_command(cache, &["ls-remote", "--", "u"]);
-        assert!(full.contains(&"protocol.allow=never"), "{full:?}");
-        assert!(!full.contains(&"protocol.ssh.allow=always"), "{full:?}");
+        let (command, full) = anonymous.remote_command(cache, &[], &["ls-remote", "--", "u"]);
+        assert!(full.iter().any(|a| a == "protocol.allow=never"), "{full:?}");
+        assert!(
+            !full.iter().any(|a| a == "protocol.ssh.allow=always"),
+            "{full:?}"
+        );
         assert_eq!(full[full.len() - 3..], ["ls-remote", "--", "u"]);
         let allowed: Vec<_> = command
             .get_envs()
@@ -1430,7 +1810,7 @@ mod tests {
         assert_eq!(allowed, vec![Some(NETWORK_GIT_ALLOW_PROTOCOL.into())]);
 
         let (command, full) =
-            GitRunner::inherited("git").remote_command(cache, &["ls-remote", "--", "u"]);
+            GitRunner::inherited("git").remote_command(cache, &[], &["ls-remote", "--", "u"]);
         assert_eq!(full, ["ls-remote", "--", "u"]);
         assert!(command.get_envs().all(|(key, _)| key != "GIT_ALLOW_PROTOCOL"));
     }
@@ -1458,15 +1838,18 @@ mod tests {
             ("ssh://git@127.0.0.1:9/app.git", "ssh"),
         ] {
             let refused =
-                anonymous.remote_command(dir.path(), &["ls-remote", "--heads", "--", url]);
+                anonymous.remote_command(dir.path(), &[], &["ls-remote", "--heads", "--", url]);
             let error = run_git(refused.0, &refused.1).expect_err("transport refused");
             assert!(
                 error.to_string().contains(&format!("transport '{transport}' not allowed")),
                 "{url}: {error}"
             );
         }
-        let allowed = GitRunner::inherited("git")
-            .remote_command(dir.path(), &["ls-remote", "--heads", "--", &file_url]);
+        let allowed = GitRunner::inherited("git").remote_command(
+            dir.path(),
+            &[],
+            &["ls-remote", "--heads", "--", &file_url],
+        );
         run_git(allowed.0, &allowed.1).expect("negative control: AnyUrl lists the remote");
     }
 

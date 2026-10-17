@@ -10475,6 +10475,7 @@ __metadata:
     "@xterm/xterm": "npm:^5.5.0"
     cheerio: "npm:^1.1.2"
     diff: "npm:^8.0.0"
+    dompurify: "npm:^3.4.17"
     effect: "npm:^3.21.0"
     eslint: "npm:9.37.0"
     eslint-config-prettier: "npm:^10.1.8"
@@ -10487,6 +10488,8 @@ __metadata:
     js-yaml: "npm:^4.1.1"
     jsdom: "npm:^27.0.0"
     knip: "npm:^5.64.1"
+    marked: "npm:^18.1.1"
+    marked-footnote: "npm:^1.4.0"
     playwright: "npm:1.59.1"
     prettier: "npm:3.6.2"
     react: "npm:^19.0.0"
@@ -14809,6 +14812,18 @@ __metadata:
     "@types/trusted-types":
       optional: true
   checksum: 10c0/fa0a8c55a436ba0d54389195e3d2337e311f56de709a2fc9efc98dbbc7746fa53bb4b74b6ac043b77a279a8f2ebd8685f0ebaa6e58c9e32e92051d529bc0baf8
+  languageName: node
+  linkType: hard
+
+"dompurify@npm:^3.4.17":
+  version: 3.4.17
+  resolution: "dompurify@npm:3.4.17"
+  dependencies:
+    "@types/trusted-types": "npm:^2.0.7"
+  dependenciesMeta:
+    "@types/trusted-types":
+      optional: true
+  checksum: 10c0/6a12251ef5e700fc91b6d96d33e9f8b5fd590c55276f632cf42d182c5808e9f48d5bef435ab26eac235dfcc05ed8fe95e1c8308dcc502bf1050e561f14d0361a
   languageName: node
   linkType: hard
 
@@ -21662,12 +21677,30 @@ __metadata:
   languageName: node
   linkType: hard
 
+"marked-footnote@npm:^1.4.0":
+  version: 1.4.0
+  resolution: "marked-footnote@npm:1.4.0"
+  peerDependencies:
+    marked: ">=7.0.0"
+  checksum: 10c0/9feb37756ce923d247d23db09b49b284bd5d7bfb5a2af09f359a6fe3cbe26d836c12b2fce4a48bd3766b0ea71383d3d1e51ebd61931c17c892f0277c2a478eb1
+  languageName: node
+  linkType: hard
+
 "marked@npm:^16.2.1":
   version: 16.4.2
   resolution: "marked@npm:16.4.2"
   bin:
     marked: bin/marked.js
   checksum: 10c0/fc6051142172454f2023f3d6b31cca92879ec8e1b96457086a54c70354c74b00e1b6543a76a1fad6d399366f52b90a848f6ffb8e1d65a5baff87f3ba9b8f1847
+  languageName: node
+  linkType: hard
+
+"marked@npm:^18.1.1":
+  version: 18.1.1
+  resolution: "marked@npm:18.1.1"
+  bin:
+    marked: bin/marked.js
+  checksum: 10c0/650d37ef22d39cc28e9afb194517dc7a23baa7c93971ccd518583907ac9b61ce90affb654e0f37b1505f7809988b6c35e45fbb8023bc03a33104bcdfe26324b1
   languageName: node
   linkType: hard
 

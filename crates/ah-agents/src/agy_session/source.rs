@@ -1,0 +1,1191 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Resolve an AntiGravity (`agy`) source reference to the transcript to parse.
+//!
+//! This implements R1 of `specs/Native-Session-Migration.md`. Every reference
+//! an operator is likely to reach for resolves to the same transcript:
+//!
+//! - a bare conversation ID (UUID), searched for under every data root;
+//! - `…/conversations/<id>.db`, the authoritative SQLite store;
+//! - `…/brain/<id>/` (a directory, or a symlink to one);
+//! - `…/brain/<id>/.system_generated/logs/transcript.jsonl` or
+//!   `transcript_full.jsonl`.
+//!
+//! Resolution prefers `transcript_full.jsonl`, which carries the complete
+//! content. `transcript.jsonl` elides long fields (it lists them in
+//! `truncated_fields`), so falling back to it is reported as lossy, and
+//! [`AgyResolveOptions::require_full`] refuses it.
+//!
+//! # Data roots
+//!
+//! `agy` keeps one data root per `--app_data_dir` value under the Gemini home
+//! (`$GEMINI_DIR`, default `~/.gemini`). Without the flag it writes
+//! `~/.gemini/antigravity-cli/{brain,conversations}/…` as real directories.
+//! With `--app_data_dir=antigravity` it writes `~/.gemini/antigravity/…`, and
+//! `~/.gemini/antigravity-cli/brain/<id>` becomes a symlink into it. Both
+//! layouts are real; see `docs/research/AntiGravity-Session-File-Format.md`.
+//! [`AgyDataRoots`] collects the roots to search: the two defaults, any root
+//! the operator names (`--agy-data-dir`), and the `--app_data_dir` of every
+//! running `agy` process that shares the caller's Gemini home.
+//!
+//! The functions here are library code shared by `ah session-file
+//! convert|inspect|list` and `ah session migrate`; they return typed errors
+//! and never print.
+
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+/// The complete transcript `agy` writes next to the lossy one.
+pub const TRANSCRIPT_FULL_FILE_NAME: &str = "transcript_full.jsonl";
+
+/// The transcript that elides long fields (`truncated_fields`).
+pub const TRANSCRIPT_FILE_NAME: &str = "transcript.jsonl";
+
+/// Data-root directory names under the Gemini home that are always searched:
+/// `antigravity` (`--app_data_dir=antigravity`) and `antigravity-cli` (the
+/// CLI's default).
+pub const DEFAULT_DATA_ROOT_NAMES: [&str; 2] = ["antigravity", "antigravity-cli"];
+
+/// What AntiGravity discovery accepts, phrased for error messages.
+pub const ACCEPTED_TRANSCRIPTS_HINT: &str =
+    "expected transcript_full.jsonl or transcript.jsonl under brain/<id>/.system_generated/logs/";
+
+/// The `agy` flag that selects a data root under the Gemini home.
+const APP_DATA_DIR_FLAG: &str = "app_data_dir";
+
+/// The logs directory of a `brain/<id>` directory.
+pub fn logs_dir_of_brain_dir(brain_dir: &Path) -> PathBuf {
+    brain_dir.join(".system_generated").join("logs")
+}
+
+/// Is `name` one of the two transcript file names?
+pub fn is_transcript_file_name(name: &str) -> bool {
+    name == TRANSCRIPT_FULL_FILE_NAME || name == TRANSCRIPT_FILE_NAME
+}
+
+/// Does `path` have the transcript layout
+/// `brain/<id>/.system_generated/logs/transcript{,_full}.jsonl`?
+///
+/// Purely structural: it does not touch the filesystem, so it also classifies
+/// paths under any data root name (`--app_data_dir` is free-form).
+pub fn is_agy_transcript_path(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    if !name.is_some_and(is_transcript_file_name) {
+        return false;
+    }
+    brain_dir_of_logs_dir(path.parent().unwrap_or(Path::new(""))).is_some()
+}
+
+/// The `brain/<id>` directory a logs directory belongs to, when `logs_dir` is
+/// `brain/<id>/.system_generated/logs`.
+fn brain_dir_of_logs_dir(logs_dir: &Path) -> Option<&Path> {
+    if logs_dir.file_name()? != "logs" {
+        return None;
+    }
+    let generated = logs_dir.parent()?;
+    if generated.file_name()? != ".system_generated" {
+        return None;
+    }
+    let brain_dir = generated.parent()?;
+    brain_dir.file_name()?;
+    if brain_dir.parent()?.file_name()? != "brain" {
+        return None;
+    }
+    Some(brain_dir)
+}
+
+/// The `brain/<id>` directory of a reference in the documented layout: the
+/// directory itself, its logs directory, or a transcript in it. Structural.
+fn brain_dir_of_layout_path(path: &Path) -> Option<&Path> {
+    if is_agy_transcript_path(path) {
+        return brain_dir_of_logs_dir(path.parent()?);
+    }
+    if let Some(brain_dir) = brain_dir_of_logs_dir(path) {
+        return Some(brain_dir);
+    }
+    path.parent()?.file_name().is_some_and(|name| name == "brain").then_some(path)
+}
+
+/// The conversation a path names by the AntiGravity path rule (R3): the
+/// `<id>` of `brain/<id>/` (the directory, its logs directory or a transcript
+/// in it), or of `conversations/<id>.db`. Purely structural: it never reads
+/// the filesystem.
+pub fn conversation_id_from_path(path: &Path) -> Option<String> {
+    if let Some(brain_dir) = brain_dir_of_layout_path(path) {
+        return brain_dir.file_name()?.to_str().map(str::to_string);
+    }
+    let db = database_reference(path)?;
+    db.data_root.is_some().then_some(db.id)
+}
+
+/// The conversation database next to a transcript (or a `brain/<id>/`
+/// directory): `<root>/conversations/<id>.db` for `<root>/brain/<id>/`,
+/// after resolving symlinks, when that file exists.
+pub fn database_of_transcript(transcript: &Path) -> Option<PathBuf> {
+    let transcript = canonical_or_self(transcript);
+    let brain_dir = brain_dir_of_layout_path(&transcript)?;
+    let id = brain_dir.file_name()?;
+    let root = brain_dir.parent()?.parent()?;
+    let mut file_name = id.to_os_string();
+    file_name.push(".db");
+    let db = root.join("conversations").join(file_name);
+    db.is_file().then_some(db)
+}
+
+/// Is `value` a conversation ID (`agy` uses hyphenated v4 UUIDs)?
+pub fn is_conversation_id(value: &str) -> bool {
+    uuid::Uuid::parse_str(value.trim()).is_ok()
+}
+
+/// Does `path` look like an AntiGravity source reference without the operator
+/// having said so (no `--from anti-gravity`)?
+///
+/// Only unambiguous shapes qualify: a bare UUID that is not an existing path,
+/// a `brain/<id>` directory (or symlink), a logs directory, a transcript in
+/// the documented layout, or a `<uuid>.db` under a `conversations/` directory
+/// whose data root also has a `brain/` directory.
+pub fn looks_like_agy_reference(path: &Path) -> bool {
+    if !path.exists() {
+        return path.to_str().is_some_and(is_conversation_id);
+    }
+    if path.is_dir() {
+        return is_brain_dir(path) || brain_dir_of_logs_dir(path).is_some();
+    }
+    if is_agy_transcript_path(path) {
+        return true;
+    }
+    database_reference(path)
+        .is_some_and(|db| db.data_root.as_deref().is_some_and(|root| root.join("brain").is_dir()))
+}
+
+/// A `brain/<id>` directory: its parent is named `brain`, or it already has
+/// the `.system_generated` subdirectory `agy` creates.
+fn is_brain_dir(path: &Path) -> bool {
+    path.join(".system_generated").is_dir()
+        || path.parent().and_then(Path::file_name).is_some_and(|name| name == "brain")
+}
+
+// ---------------------------------------------------------------------------
+// Data roots
+// ---------------------------------------------------------------------------
+
+/// Why a directory is searched as an AntiGravity data root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AgyDataRootOrigin {
+    /// One of [`DEFAULT_DATA_ROOT_NAMES`] under the Gemini home.
+    Default,
+    /// Named by the operator (`--agy-data-dir`).
+    Flag,
+    /// The `--app_data_dir` of a running `agy` process.
+    RunningProcess { pid: u32 },
+}
+
+impl fmt::Display for AgyDataRootOrigin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AgyDataRootOrigin::Default => f.write_str("default"),
+            AgyDataRootOrigin::Flag => f.write_str("--agy-data-dir"),
+            AgyDataRootOrigin::RunningProcess { pid } => {
+                write!(f, "--app_data_dir of running agy pid {pid}")
+            }
+        }
+    }
+}
+
+/// One directory searched for `brain/<id>` and `conversations/<id>.db`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AgyDataRoot {
+    pub path: PathBuf,
+    pub origin: AgyDataRootOrigin,
+}
+
+/// The ordered, de-duplicated set of AntiGravity data roots to search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgyDataRoots {
+    roots: Vec<AgyDataRoot>,
+}
+
+impl AgyDataRoots {
+    /// Assemble the roots from their parts: the defaults under `gemini_dir`
+    /// (when known), then `flag_roots`, then `process_roots`. A root that
+    /// names the same directory as an earlier one is dropped.
+    pub fn from_parts(
+        gemini_dir: Option<&Path>,
+        flag_roots: &[PathBuf],
+        process_roots: Vec<AgyDataRoot>,
+    ) -> Self {
+        let mut roots = Self::default();
+        if let Some(gemini_dir) = gemini_dir {
+            for name in DEFAULT_DATA_ROOT_NAMES {
+                roots.push(AgyDataRoot {
+                    path: gemini_dir.join(name),
+                    origin: AgyDataRootOrigin::Default,
+                });
+            }
+        }
+        for path in flag_roots {
+            roots.push(AgyDataRoot {
+                path: absolute(path),
+                origin: AgyDataRootOrigin::Flag,
+            });
+        }
+        for root in process_roots {
+            roots.push(root);
+        }
+        roots
+    }
+
+    /// The roots for the invoking user: the defaults under
+    /// [`gemini_dir_for_current_user`], `flag_roots`, and the roots named by
+    /// running `agy` processes ([`running_agy_data_roots`]).
+    pub fn for_current_user(flag_roots: &[PathBuf]) -> Self {
+        let gemini_dir = gemini_dir_for_current_user();
+        let process_roots = gemini_dir.as_deref().map(running_agy_data_roots).unwrap_or_default();
+        Self::from_parts(gemini_dir.as_deref(), flag_roots, process_roots)
+    }
+
+    fn push(&mut self, root: AgyDataRoot) {
+        let key = canonical_or_self(&root.path);
+        if self.roots.iter().any(|existing| canonical_or_self(&existing.path) == key) {
+            return;
+        }
+        self.roots.push(root);
+    }
+
+    pub fn roots(&self) -> &[AgyDataRoot] {
+        &self.roots
+    }
+
+    /// Is `path` (after resolving symlinks) inside one of the roots?
+    pub fn contains(&self, path: &Path) -> bool {
+        let Ok(path) = dunce::canonicalize(path) else {
+            return false;
+        };
+        self.roots.iter().any(|root| {
+            dunce::canonicalize(&root.path).is_ok_and(|root_path| path.starts_with(root_path))
+        })
+    }
+
+    /// `path (origin), …` for error messages.
+    pub fn describe(&self) -> String {
+        if self.roots.is_empty() {
+            return "no data roots (the Gemini home is unknown; pass --agy-data-dir)".to_string();
+        }
+        self.roots
+            .iter()
+            .map(|root| format!("{} ({})", root.path.display(), root.origin))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// The caller's Gemini home: `$GEMINI_DIR` when set (the only override `agy`
+/// honors), else `$HOME/.gemini`.
+pub fn gemini_dir_for_current_user() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("GEMINI_DIR").filter(|dir| !dir.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    dirs::home_dir().map(|home| home.join(".gemini"))
+}
+
+/// The `--app_data_dir` value in an `agy` argument vector, in any of the
+/// forms Go's `flag` package accepts: `--app_data_dir=X`, `-app_data_dir=X`,
+/// `--app_data_dir X` and `-app_data_dir X`.
+pub fn app_data_dir_from_args(args: &[OsString]) -> Option<String> {
+    let mut iter = args.iter().map(|arg| arg.to_string_lossy());
+    while let Some(arg) = iter.next() {
+        let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            continue;
+        };
+        if let Some(value) = flag.strip_prefix(APP_DATA_DIR_FLAG) {
+            if let Some(value) = value.strip_prefix('=') {
+                return Some(value.to_string()).filter(|value| !value.is_empty());
+            }
+            if value.is_empty() {
+                return iter.next().map(|value| value.into_owned()).filter(|v| !v.is_empty());
+            }
+        }
+    }
+    None
+}
+
+/// The data root an `--app_data_dir` value names: relative values live under
+/// the Gemini home, absolute ones are used as given.
+pub fn data_root_for_app_data_dir(gemini_dir: &Path, value: &str) -> PathBuf {
+    let value = Path::new(value);
+    if value.is_absolute() {
+        value.to_path_buf()
+    } else {
+        gemini_dir.join(value)
+    }
+}
+
+/// Is this process an `agy` CLI? Matches the executable name or the basename
+/// of `argv[0]` (a process may be started through a launcher that keeps
+/// `argv[0]` but not the executable name).
+fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
+    let is_agy = |value: &std::ffi::OsStr| {
+        Path::new(value)
+            .file_name()
+            .is_some_and(|name| name == "agy" || name == "agy.exe")
+    };
+    is_agy(name) || cmd.first().is_some_and(|arg0| is_agy(arg0))
+}
+
+/// Does a process with real user ID `uid` belong to the caller? A process
+/// whose owner is unknown is not the caller's.
+#[cfg(unix)]
+fn is_caller_process(uid: Option<&sysinfo::Uid>) -> bool {
+    // SAFETY: getuid() takes no arguments, cannot fail and has no side effects.
+    let caller = unsafe { libc::getuid() };
+    uid.is_some_and(|uid| **uid == caller)
+}
+
+/// Off Unix the scan does not filter by owner (sysinfo reports a SID there,
+/// not a comparable user ID); the Gemini-home check still applies.
+#[cfg(not(unix))]
+fn is_caller_process(_uid: Option<&sysinfo::Uid>) -> bool {
+    true
+}
+
+/// The Gemini home a process uses, read from its environment when readable.
+fn process_gemini_dir(environ: &[OsString]) -> Option<PathBuf> {
+    let lookup = |key: &str| {
+        environ.iter().find_map(|entry| {
+            let entry = entry.to_string_lossy();
+            let (name, value) = entry.split_once('=')?;
+            (name == key && !value.is_empty()).then(|| PathBuf::from(value))
+        })
+    };
+    lookup("GEMINI_DIR").or_else(|| lookup("HOME").map(|home| home.join(".gemini")))
+}
+
+/// Data roots named by the `--app_data_dir` of running `agy` processes that
+/// share `gemini_dir`.
+///
+/// Only the caller's own processes are considered (on Unix, the same real
+/// user ID): another user's `agy` writes to that user's store, and its
+/// environment is not readable anyway. A process whose environment names a
+/// different Gemini home (for example an `agy` that Agent Harbor launched in
+/// an isolated home) writes to a different store too; its conversations are
+/// addressed with `--agy-data-dir` instead. A process of the caller's whose
+/// environment cannot be read is assumed to share the caller's home.
+///
+/// The scan is best effort and never fails: a process that exits or cannot be
+/// inspected mid-scan is skipped. It reads argument vectors for the whole
+/// table and environments only for the `agy` processes found.
+pub fn running_agy_data_roots(gemini_dir: &Path) -> Vec<AgyDataRoot> {
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .with_cmd(UpdateKind::Always)
+            .with_user(UpdateKind::Always),
+    );
+    let candidates: Vec<(Pid, String)> = system
+        .processes()
+        .iter()
+        .filter(|(_, process)| is_caller_process(process.user_id()))
+        .filter(|(_, process)| is_agy_process(process.name(), process.cmd()))
+        .filter_map(|(pid, process)| Some((*pid, app_data_dir_from_args(process.cmd())?)))
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let pids: Vec<Pid> = candidates.iter().map(|(pid, _)| *pid).collect();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&pids),
+        true,
+        ProcessRefreshKind::new().with_environ(UpdateKind::Always),
+    );
+
+    let ours = canonical_or_self(gemini_dir);
+    let mut roots = candidates
+        .into_iter()
+        .filter_map(|(pid, value)| {
+            let process = system.process(pid)?;
+            if let Some(theirs) = process_gemini_dir(process.environ()) {
+                if canonical_or_self(&theirs) != ours {
+                    return None;
+                }
+            }
+            Some(AgyDataRoot {
+                path: data_root_for_app_data_dir(gemini_dir, &value),
+                origin: AgyDataRootOrigin::RunningProcess { pid: pid.as_u32() },
+            })
+        })
+        .collect::<Vec<_>>();
+    roots.sort_by(|a, b| a.path.cmp(&b.path));
+    roots
+}
+
+// ---------------------------------------------------------------------------
+// Resolution
+// ---------------------------------------------------------------------------
+
+/// Options for [`resolve_agy_source`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AgyResolveOptions {
+    /// Refuse to fall back to the lossy `transcript.jsonl`.
+    pub require_full: bool,
+}
+
+/// The input fell back to the lossy transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LossyFallback {
+    /// The `transcript_full.jsonl` that does not exist.
+    pub missing_full: PathBuf,
+}
+
+/// The transcript an AntiGravity reference resolves to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedAgyTranscript {
+    /// The transcript to parse, with symlinks resolved.
+    pub transcript: PathBuf,
+    /// Set when only `transcript.jsonl` exists.
+    pub lossy: Option<LossyFallback>,
+    /// The `<id>` of `brain/<id>/` or `conversations/<id>.db`, when the
+    /// reference has that layout.
+    pub conversation_id: Option<String>,
+    /// The `brain/<id>` directory, with symlinks resolved.
+    pub brain_dir: Option<PathBuf>,
+    /// The conversation database next to the brain directory, when it exists.
+    pub database: Option<PathBuf>,
+}
+
+impl ResolvedAgyTranscript {
+    pub fn is_lossy(&self) -> bool {
+        self.lossy.is_some()
+    }
+
+    /// The one-line lossy-input warning, when the input fell back.
+    pub fn lossy_warning(&self) -> Option<String> {
+        self.lossy
+            .as_ref()
+            .map(|lossy| lossy_warning(&lossy.missing_full, &self.transcript))
+    }
+}
+
+/// The lossy-input warning for a fallback from `missing_full` to `used`.
+pub fn lossy_warning(missing_full: &Path, used: &Path) -> String {
+    format!(
+        "lossy input: {} does not exist, so {} is used; it elides long fields (listed in \
+         truncated_fields). Pass --require-full to refuse lossy input.",
+        missing_full.display(),
+        used.display()
+    )
+}
+
+/// Why a reference did not resolve.
+#[derive(Debug, thiserror::Error)]
+pub enum AgySourceError {
+    /// A bare ID matched nothing.
+    #[error(
+        "AntiGravity conversation {id} was not found in any data root; searched {searched}. \
+         Pass --agy-data-dir <root> to search another root"
+    )]
+    NotFound { id: String, searched: String },
+
+    /// A bare ID matched distinct transcripts in more than one root.
+    #[error(
+        "AntiGravity conversation {id} matches more than one transcript: {}. Pass one of these \
+         paths instead of the bare ID",
+        display_paths(.matches)
+    )]
+    Ambiguous { id: String, matches: Vec<PathBuf> },
+
+    /// The reference names a conversation, but no transcript exists for it.
+    #[error(
+        "no AntiGravity transcript for {}: expected transcript_full.jsonl or transcript.jsonl \
+         under {}",
+        .reference.display(),
+        display_paths(.expected_logs_dirs)
+    )]
+    NoTranscript {
+        reference: PathBuf,
+        expected_logs_dirs: Vec<PathBuf>,
+    },
+
+    /// `--require-full` and only the lossy transcript exists.
+    #[error(
+        "{} does not exist and --require-full refuses the lossy {} (it elides long fields \
+         listed in truncated_fields)",
+        .missing_full.display(),
+        .fallback.display()
+    )]
+    FullTranscriptRequired {
+        missing_full: PathBuf,
+        fallback: PathBuf,
+    },
+
+    /// The path exists but has no AntiGravity reference shape, or does not
+    /// exist and is not a conversation ID.
+    #[error(
+        "{} is not an AntiGravity source reference: pass a conversation ID, \
+         conversations/<id>.db, brain/<id>/, or a transcript ({})",
+        .0.display(),
+        ACCEPTED_TRANSCRIPTS_HINT
+    )]
+    NotAReference(PathBuf),
+}
+
+fn display_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolve an AntiGravity source reference (see the module docs) to the
+/// transcript to parse.
+///
+/// Paths are interpreted against the filesystem first; a reference that is
+/// not an existing path and parses as a UUID is a bare conversation ID and is
+/// searched for under `roots`. An existing directory that is neither a
+/// `brain/<id>` nor a logs directory is [`AgySourceError::NotAReference`], so
+/// a caller can fall back to directory discovery.
+pub fn resolve_agy_source(
+    reference: &Path,
+    roots: &AgyDataRoots,
+    options: AgyResolveOptions,
+) -> Result<ResolvedAgyTranscript, AgySourceError> {
+    if !reference.exists() {
+        return match reference.to_str().map(str::trim) {
+            Some(id) if is_conversation_id(id) => search_conversation_id(id, roots, options),
+            _ => Err(AgySourceError::NotAReference(reference.to_path_buf())),
+        };
+    }
+
+    if reference.is_dir() {
+        let (logs_dir, brain_dir) = if let Some(brain_dir) = brain_dir_of_logs_dir(reference) {
+            (reference.to_path_buf(), Some(brain_dir.to_path_buf()))
+        } else if is_brain_dir(reference) {
+            (
+                logs_dir_of_brain_dir(reference),
+                Some(reference.to_path_buf()),
+            )
+        } else {
+            return Err(AgySourceError::NotAReference(reference.to_path_buf()));
+        };
+        return match transcript_in_logs_dir(&logs_dir, options)? {
+            Some(found) => Ok(found.into_resolved(brain_dir.as_deref())),
+            None => Err(AgySourceError::NoTranscript {
+                reference: reference.to_path_buf(),
+                expected_logs_dirs: vec![logs_dir],
+            }),
+        };
+    }
+
+    let file_name = reference.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    if is_transcript_file_name(file_name) {
+        // The other transcript sits in the same directory, so a reference to
+        // `transcript.jsonl` still resolves to `transcript_full.jsonl`.
+        let logs_dir = reference.parent().unwrap_or(Path::new("."));
+        let brain_dir = brain_dir_of_logs_dir(logs_dir).map(Path::to_path_buf);
+        return match transcript_in_logs_dir(logs_dir, options)? {
+            Some(found) => Ok(found.into_resolved(brain_dir.as_deref())),
+            None => Err(AgySourceError::NoTranscript {
+                reference: reference.to_path_buf(),
+                expected_logs_dirs: vec![logs_dir.to_path_buf()],
+            }),
+        };
+    }
+
+    if let Some(db) = database_reference(reference) {
+        return resolve_database(reference, &db, roots, options);
+    }
+
+    Err(AgySourceError::NotAReference(reference.to_path_buf()))
+}
+
+/// Resolve the transcript in a logs directory: `transcript_full.jsonl`, else
+/// the lossy `transcript.jsonl`, else `None`. Shared with directory discovery
+/// so that both report the same file for a conversation.
+pub fn transcript_in_logs_dir(
+    logs_dir: &Path,
+    options: AgyResolveOptions,
+) -> Result<Option<FoundTranscript>, AgySourceError> {
+    let full = logs_dir.join(TRANSCRIPT_FULL_FILE_NAME);
+    if full.is_file() {
+        return Ok(Some(FoundTranscript {
+            transcript: canonical_or_self(&full),
+            lossy: None,
+        }));
+    }
+    let lossy = logs_dir.join(TRANSCRIPT_FILE_NAME);
+    if lossy.is_file() {
+        let missing_full = canonical_or_self(logs_dir).join(TRANSCRIPT_FULL_FILE_NAME);
+        let transcript = canonical_or_self(&lossy);
+        if options.require_full {
+            return Err(AgySourceError::FullTranscriptRequired {
+                missing_full,
+                fallback: transcript,
+            });
+        }
+        return Ok(Some(FoundTranscript {
+            transcript,
+            lossy: Some(LossyFallback { missing_full }),
+        }));
+    }
+    Ok(None)
+}
+
+/// A transcript found in a logs directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundTranscript {
+    /// The transcript, with symlinks resolved.
+    pub transcript: PathBuf,
+    pub lossy: Option<LossyFallback>,
+}
+
+impl FoundTranscript {
+    fn into_resolved(self, brain_dir: Option<&Path>) -> ResolvedAgyTranscript {
+        let brain_dir = brain_dir.map(canonical_or_self);
+        let conversation_id = brain_dir
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(str::to_string);
+        let database =
+            brain_dir
+                .as_deref()
+                .zip(conversation_id.as_deref())
+                .and_then(|(brain_dir, id)| {
+                    let root = brain_dir.parent()?.parent()?;
+                    let db = root.join("conversations").join(format!("{id}.db"));
+                    db.is_file().then_some(db)
+                });
+        ResolvedAgyTranscript {
+            transcript: self.transcript,
+            lossy: self.lossy,
+            conversation_id,
+            brain_dir,
+            database,
+        }
+    }
+}
+
+/// A `<id>.db` reference: the ID, and the data root when the file sits in a
+/// `conversations/` directory.
+struct DatabaseReference {
+    id: String,
+    data_root: Option<PathBuf>,
+}
+
+fn database_reference(path: &Path) -> Option<DatabaseReference> {
+    if path.extension()? != "db" {
+        return None;
+    }
+    let id = path.file_stem()?.to_str()?.to_string();
+    let parent = path.parent()?;
+    let data_root = (parent.file_name()? == "conversations")
+        .then(|| parent.parent().map(Path::to_path_buf))
+        .flatten();
+    Some(DatabaseReference { id, data_root })
+}
+
+fn resolve_database(
+    reference: &Path,
+    db: &DatabaseReference,
+    roots: &AgyDataRoots,
+    options: AgyResolveOptions,
+) -> Result<ResolvedAgyTranscript, AgySourceError> {
+    // The brain directory next to the database comes first: it belongs to the
+    // same data root, whether or not that root is a known one.
+    let sibling_brain = db.data_root.as_ref().map(|root| root.join("brain").join(&db.id));
+    if let Some(brain_dir) = sibling_brain.as_ref().filter(|dir| dir.is_dir()) {
+        if let Some(found) = transcript_in_logs_dir(&logs_dir_of_brain_dir(brain_dir), options)? {
+            return Ok(with_database(
+                found.into_resolved(Some(brain_dir)),
+                reference,
+            ));
+        }
+    }
+    // Otherwise the same conversation may be mirrored under another root.
+    if is_conversation_id(&db.id) {
+        match search_conversation_id(&db.id, roots, options) {
+            Ok(resolved) => return Ok(with_database(resolved, reference)),
+            Err(AgySourceError::NotFound { .. } | AgySourceError::NoTranscript { .. }) => {}
+            Err(other) => return Err(other),
+        }
+    }
+    let expected_logs_dirs = match sibling_brain {
+        Some(brain_dir) => vec![logs_dir_of_brain_dir(&brain_dir)],
+        None => roots
+            .roots()
+            .iter()
+            .map(|root| logs_dir_of_brain_dir(&root.path.join("brain").join(&db.id)))
+            .collect(),
+    };
+    Err(AgySourceError::NoTranscript {
+        reference: reference.to_path_buf(),
+        expected_logs_dirs,
+    })
+}
+
+/// Keep the database the operator named when the resolution did not find one.
+fn with_database(mut resolved: ResolvedAgyTranscript, db: &Path) -> ResolvedAgyTranscript {
+    if resolved.database.is_none() {
+        resolved.database = Some(canonical_or_self(db));
+    }
+    if resolved.conversation_id.is_none() {
+        resolved.conversation_id =
+            db.file_stem().and_then(|stem| stem.to_str()).map(str::to_string);
+    }
+    resolved
+}
+
+/// Search every root for `brain/<id>` (and `conversations/<id>.db`).
+fn search_conversation_id(
+    id: &str,
+    roots: &AgyDataRoots,
+    options: AgyResolveOptions,
+) -> Result<ResolvedAgyTranscript, AgySourceError> {
+    let lookup = AgyResolveOptions {
+        require_full: false,
+    };
+    let mut found: Vec<ResolvedAgyTranscript> = Vec::new();
+    let mut transcript_less: Vec<PathBuf> = Vec::new();
+    for root in roots.roots() {
+        let brain_dir = root.path.join("brain").join(id);
+        if brain_dir.is_dir() {
+            match transcript_in_logs_dir(&logs_dir_of_brain_dir(&brain_dir), lookup)? {
+                Some(hit) => {
+                    let resolved = hit.into_resolved(Some(&brain_dir));
+                    // A symlinked brain dir (antigravity-cli -> antigravity)
+                    // is the same conversation, not a second match.
+                    if !found.iter().any(|other| other.transcript == resolved.transcript) {
+                        found.push(resolved);
+                    }
+                }
+                None => transcript_less.push(logs_dir_of_brain_dir(&brain_dir)),
+            }
+        } else if root.path.join("conversations").join(format!("{id}.db")).is_file() {
+            transcript_less.push(logs_dir_of_brain_dir(&brain_dir));
+        }
+    }
+    match found.len() {
+        0 if !transcript_less.is_empty() => Err(AgySourceError::NoTranscript {
+            reference: PathBuf::from(id),
+            expected_logs_dirs: transcript_less,
+        }),
+        0 => Err(AgySourceError::NotFound {
+            id: id.to_string(),
+            searched: roots.describe(),
+        }),
+        1 => {
+            let resolved = found.remove(0);
+            if options.require_full {
+                if let Some(lossy) = &resolved.lossy {
+                    return Err(AgySourceError::FullTranscriptRequired {
+                        missing_full: lossy.missing_full.clone(),
+                        fallback: resolved.transcript.clone(),
+                    });
+                }
+            }
+            Ok(resolved)
+        }
+        _ => Err(AgySourceError::Ambiguous {
+            id: id.to_string(),
+            matches: found.into_iter().map(|resolved| resolved.transcript).collect(),
+        }),
+    }
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A data root with one conversation's logs directory, written by hand.
+    fn write_conversation(root: &Path, id: &str, full: bool, lossy: bool) -> PathBuf {
+        let logs = logs_dir_of_brain_dir(&root.join("brain").join(id));
+        std::fs::create_dir_all(&logs).unwrap();
+        std::fs::create_dir_all(root.join("conversations")).unwrap();
+        std::fs::write(root.join("conversations").join(format!("{id}.db")), b"").unwrap();
+        if full {
+            std::fs::write(logs.join(TRANSCRIPT_FULL_FILE_NAME), "{}\n").unwrap();
+        }
+        if lossy {
+            std::fs::write(logs.join(TRANSCRIPT_FILE_NAME), "{}\n").unwrap();
+        }
+        logs
+    }
+
+    fn roots_under(gemini: &Path, flags: &[PathBuf]) -> AgyDataRoots {
+        AgyDataRoots::from_parts(Some(gemini), flags, Vec::new())
+    }
+
+    fn temp_gemini() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let gemini = dunce::canonicalize(temp.path()).unwrap().join(".gemini");
+        std::fs::create_dir_all(&gemini).unwrap();
+        (temp, gemini)
+    }
+
+    #[test]
+    fn app_data_dir_is_read_in_every_go_flag_form() {
+        let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        for form in [
+            args(&["agy", "--app_data_dir=antigravity"]),
+            args(&["agy", "-app_data_dir=antigravity"]),
+            args(&["agy", "--hub", "--app_data_dir", "antigravity"]),
+            args(&["agy", "-app_data_dir", "antigravity", "--hub"]),
+        ] {
+            assert_eq!(
+                app_data_dir_from_args(&form).as_deref(),
+                Some("antigravity"),
+                "{form:?}"
+            );
+        }
+        assert_eq!(app_data_dir_from_args(&args(&["agy", "--hub"])), None);
+        assert_eq!(
+            app_data_dir_from_args(&args(&["agy", "--app_data_dir_other=x"])),
+            None
+        );
+        assert_eq!(
+            app_data_dir_from_args(&args(&["agy", "--app_data_dir="])),
+            None
+        );
+    }
+
+    #[test]
+    fn app_data_dir_values_resolve_under_the_gemini_home() {
+        let gemini = Path::new("/home/u/.gemini");
+        assert_eq!(
+            data_root_for_app_data_dir(gemini, "antigravity"),
+            PathBuf::from("/home/u/.gemini/antigravity")
+        );
+        assert_eq!(
+            data_root_for_app_data_dir(gemini, "/srv/agy-root"),
+            PathBuf::from("/srv/agy-root")
+        );
+    }
+
+    #[test]
+    fn agy_process_is_recognized_by_executable_or_argv0() {
+        let cmd = |arg0: &str| vec![OsString::from(arg0)];
+        assert!(is_agy_process("agy".as_ref(), &cmd("/opt/bin/agy")));
+        assert!(is_agy_process("sh".as_ref(), &cmd("agy")));
+        assert!(!is_agy_process("sh".as_ref(), &cmd("/bin/sh")));
+        assert!(!is_agy_process("agyx".as_ref(), &cmd("agyx")));
+    }
+
+    #[test]
+    fn process_gemini_home_prefers_gemini_dir_over_home() {
+        let env = |entries: &[&str]| entries.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            process_gemini_dir(&env(&["HOME=/home/u", "GEMINI_DIR=/g"])),
+            Some(PathBuf::from("/g"))
+        );
+        assert_eq!(
+            process_gemini_dir(&env(&["PATH=/bin", "HOME=/home/u"])),
+            Some(PathBuf::from("/home/u/.gemini"))
+        );
+        assert_eq!(process_gemini_dir(&[]), None);
+    }
+
+    #[test]
+    fn roots_are_deduplicated_and_keep_their_origin() {
+        let (_temp, gemini) = temp_gemini();
+        let extra = gemini.join("custom");
+        let roots = AgyDataRoots::from_parts(
+            Some(&gemini),
+            &[gemini.join("antigravity"), extra.clone()],
+            vec![AgyDataRoot {
+                path: extra.clone(),
+                origin: AgyDataRootOrigin::RunningProcess { pid: 7 },
+            }],
+        );
+        let listed = roots
+            .roots()
+            .iter()
+            .map(|root| (root.path.clone(), root.origin.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            listed,
+            vec![
+                (gemini.join("antigravity"), AgyDataRootOrigin::Default),
+                (gemini.join("antigravity-cli"), AgyDataRootOrigin::Default),
+                (extra, AgyDataRootOrigin::Flag),
+            ]
+        );
+    }
+
+    #[test]
+    fn transcript_layout_is_recognized_structurally() {
+        for path in [
+            "/h/.gemini/antigravity/brain/x/.system_generated/logs/transcript_full.jsonl",
+            "/h/.gemini/antigravity-cli/brain/x/.system_generated/logs/transcript.jsonl",
+            "/any/root/brain/x/.system_generated/logs/transcript.jsonl",
+        ] {
+            assert!(is_agy_transcript_path(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/h/.gemini/antigravity/brain/x/.system_generated/logs/other.jsonl",
+            "/h/brain/x/logs/transcript.jsonl",
+            "/h/x/.system_generated/logs/transcript.jsonl",
+            "transcript.jsonl",
+        ] {
+            assert!(!is_agy_transcript_path(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn every_reference_form_resolves_to_the_full_transcript() {
+        let (_temp, gemini) = temp_gemini();
+        let root = gemini.join("antigravity-cli");
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&root, &id, true, true);
+        let roots = roots_under(&gemini, &[]);
+        let full = logs.join(TRANSCRIPT_FULL_FILE_NAME);
+        let brain = root.join("brain").join(&id);
+        let db = root.join("conversations").join(format!("{id}.db"));
+        for reference in [
+            PathBuf::from(&id),
+            db.clone(),
+            brain.clone(),
+            logs.clone(),
+            logs.join(TRANSCRIPT_FILE_NAME),
+            full.clone(),
+        ] {
+            let resolved = resolve_agy_source(&reference, &roots, AgyResolveOptions::default())
+                .unwrap_or_else(|err| panic!("{}: {err}", reference.display()));
+            assert_eq!(resolved.transcript, full, "{}", reference.display());
+            assert!(!resolved.is_lossy());
+            assert_eq!(resolved.conversation_id.as_deref(), Some(id.as_str()));
+            assert_eq!(resolved.brain_dir.as_deref(), Some(brain.as_path()));
+            assert_eq!(resolved.database.as_deref(), Some(db.as_path()));
+        }
+    }
+
+    #[test]
+    fn lossy_fallback_is_reported_and_refused_with_require_full() {
+        let (_temp, gemini) = temp_gemini();
+        let root = gemini.join("antigravity-cli");
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&root, &id, false, true);
+        let roots = roots_under(&gemini, &[]);
+        let resolved =
+            resolve_agy_source(Path::new(&id), &roots, AgyResolveOptions::default()).unwrap();
+        assert_eq!(resolved.transcript, logs.join(TRANSCRIPT_FILE_NAME));
+        assert_eq!(
+            resolved.lossy,
+            Some(LossyFallback {
+                missing_full: logs.join(TRANSCRIPT_FULL_FILE_NAME)
+            })
+        );
+        let warning = resolved.lossy_warning().unwrap();
+        assert!(warning.contains("lossy") && warning.contains(TRANSCRIPT_FULL_FILE_NAME));
+
+        let strict = AgyResolveOptions { require_full: true };
+        for reference in [PathBuf::from(&id), logs.join(TRANSCRIPT_FILE_NAME)] {
+            let err = resolve_agy_source(&reference, &roots, strict).unwrap_err();
+            assert!(
+                matches!(err, AgySourceError::FullTranscriptRequired { .. }),
+                "{err}"
+            );
+            assert!(err.to_string().contains(TRANSCRIPT_FULL_FILE_NAME), "{err}");
+        }
+    }
+
+    #[test]
+    fn unknown_id_lists_every_root_searched() {
+        let (_temp, gemini) = temp_gemini();
+        let extra = gemini.parent().unwrap().join("elsewhere");
+        let roots = roots_under(&gemini, std::slice::from_ref(&extra));
+        let id = uuid::Uuid::new_v4().to_string();
+        let err =
+            resolve_agy_source(Path::new(&id), &roots, AgyResolveOptions::default()).unwrap_err();
+        let message = err.to_string();
+        assert!(matches!(err, AgySourceError::NotFound { .. }), "{message}");
+        for root in [
+            gemini.join("antigravity"),
+            gemini.join("antigravity-cli"),
+            extra,
+        ] {
+            assert!(
+                message.contains(&root.display().to_string()),
+                "{message} lacks {}",
+                root.display()
+            );
+        }
+        assert!(message.contains("--agy-data-dir"), "{message}");
+    }
+
+    #[test]
+    fn id_in_two_distinct_roots_is_ambiguous_and_lists_both() {
+        let (_temp, gemini) = temp_gemini();
+        let id = uuid::Uuid::new_v4().to_string();
+        let a = write_conversation(&gemini.join("antigravity"), &id, true, false);
+        let b = write_conversation(&gemini.join("antigravity-cli"), &id, true, false);
+        let err = resolve_agy_source(
+            Path::new(&id),
+            &roots_under(&gemini, &[]),
+            AgyResolveOptions::default(),
+        )
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(matches!(err, AgySourceError::Ambiguous { .. }), "{message}");
+        for logs in [a, b] {
+            let path = logs.join(TRANSCRIPT_FULL_FILE_NAME);
+            assert!(message.contains(&path.display().to_string()), "{message}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_brain_dir_is_one_match_not_an_ambiguity() {
+        let (_temp, gemini) = temp_gemini();
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&gemini.join("antigravity"), &id, true, true);
+        let cli_brain = gemini.join("antigravity-cli").join("brain");
+        std::fs::create_dir_all(&cli_brain).unwrap();
+        std::os::unix::fs::symlink(
+            gemini.join("antigravity").join("brain").join(&id),
+            cli_brain.join(&id),
+        )
+        .unwrap();
+        let roots = roots_under(&gemini, &[]);
+        for reference in [PathBuf::from(&id), cli_brain.join(&id)] {
+            let resolved =
+                resolve_agy_source(&reference, &roots, AgyResolveOptions::default()).unwrap();
+            assert_eq!(resolved.transcript, logs.join(TRANSCRIPT_FULL_FILE_NAME));
+            assert_eq!(
+                resolved.database,
+                Some(gemini.join("antigravity").join("conversations").join(format!("{id}.db")))
+            );
+        }
+        assert!(roots.contains(&cli_brain.join(&id)));
+    }
+
+    #[test]
+    fn flag_root_is_searched_for_a_bare_id() {
+        let (_temp, gemini) = temp_gemini();
+        let extra = gemini.parent().unwrap().join("isolated-root");
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&extra, &id, true, false);
+        let without = resolve_agy_source(
+            Path::new(&id),
+            &roots_under(&gemini, &[]),
+            AgyResolveOptions::default(),
+        );
+        assert!(matches!(without, Err(AgySourceError::NotFound { .. })));
+        let with = resolve_agy_source(
+            Path::new(&id),
+            &roots_under(&gemini, &[extra]),
+            AgyResolveOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(with.transcript, logs.join(TRANSCRIPT_FULL_FILE_NAME));
+    }
+
+    #[test]
+    fn conversation_without_transcript_names_the_expected_files() {
+        let (_temp, gemini) = temp_gemini();
+        let root = gemini.join("antigravity-cli");
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&root, &id, false, false);
+        let roots = roots_under(&gemini, &[]);
+        for reference in [
+            PathBuf::from(&id),
+            root.join("brain").join(&id),
+            root.join("conversations").join(format!("{id}.db")),
+        ] {
+            let err =
+                resolve_agy_source(&reference, &roots, AgyResolveOptions::default()).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(err, AgySourceError::NoTranscript { .. }),
+                "{message}"
+            );
+            assert!(
+                message.contains(TRANSCRIPT_FULL_FILE_NAME)
+                    && message.contains(TRANSCRIPT_FILE_NAME)
+                    && message.contains(&logs.display().to_string()),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn path_rule_names_the_conversation_and_never_a_file_stem() {
+        let id = "0f3c2a4e-1111-4b22-8c33-444455556666";
+        for path in [
+            format!("/h/.gemini/antigravity/brain/{id}"),
+            format!("/h/.gemini/antigravity/brain/{id}/.system_generated/logs"),
+            format!("/h/.gemini/antigravity/brain/{id}/.system_generated/logs/transcript.jsonl"),
+            format!("/r/brain/{id}/.system_generated/logs/transcript_full.jsonl"),
+            format!("/h/.gemini/antigravity/conversations/{id}.db"),
+        ] {
+            assert_eq!(
+                conversation_id_from_path(Path::new(&path)).as_deref(),
+                Some(id),
+                "{path}"
+            );
+        }
+        for path in [
+            "/tmp/copied/transcript_full.jsonl",
+            "/tmp/copied/transcript.jsonl",
+            "/tmp/loose.db",
+            "/home/brain/x/project/notes.jsonl",
+        ] {
+            assert_eq!(conversation_id_from_path(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn database_of_transcript_finds_the_sibling_store() {
+        let (_temp, gemini) = temp_gemini();
+        let root = gemini.join("antigravity");
+        let id = uuid::Uuid::new_v4().to_string();
+        let logs = write_conversation(&root, &id, true, false);
+        let db = root.join("conversations").join(format!("{id}.db"));
+        assert_eq!(
+            database_of_transcript(&logs.join(TRANSCRIPT_FULL_FILE_NAME)),
+            Some(db.clone())
+        );
+        assert_eq!(
+            database_of_transcript(&root.join("brain").join(&id)),
+            Some(db.clone())
+        );
+        std::fs::remove_file(&db).unwrap();
+        assert_eq!(
+            database_of_transcript(&logs.join(TRANSCRIPT_FULL_FILE_NAME)),
+            None
+        );
+    }
+
+    #[test]
+    fn plain_directory_is_not_a_reference() {
+        let (_temp, gemini) = temp_gemini();
+        let err = resolve_agy_source(
+            &gemini,
+            &roots_under(&gemini, &[]),
+            AgyResolveOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, AgySourceError::NotAReference(_)), "{err}");
+        assert!(!looks_like_agy_reference(&gemini));
+        assert!(looks_like_agy_reference(Path::new(
+            &uuid::Uuid::new_v4().to_string()
+        )));
+        assert!(!looks_like_agy_reference(Path::new("not-a-uuid")));
+    }
+}

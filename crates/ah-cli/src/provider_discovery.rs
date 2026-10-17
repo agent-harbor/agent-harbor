@@ -164,20 +164,39 @@ fn discover_from_all_profiles() -> Vec<(ChatService, DiscoveredProfile)> {
     best.into_iter().collect()
 }
 
-/// Check which services have login expectations in a profile and append to results.
+/// Check which services have login expectations or verified cookies in a profile and append to results.
 fn collect_services_from_profile(
     profile: &DiscoveredProfile,
     results: &mut Vec<(ChatService, DiscoveredProfile)>,
 ) {
+    let service_names = ["ChatGPT", "Claude", "Gemini", "Grok"];
+    let cookie_statuses =
+        crate::health::cookie_check::verify_profile_cookies(&profile.path, &service_names);
+
     for service in &ALL_SERVICES {
         let expected_origin = service.expected_origin();
         let has_login = profile
             .metadata
             .login_expectations
             .iter()
-            .any(|exp| exp.origins.iter().any(|o| o.contains(expected_origin)));
+            .any(|exp| exp.origins.iter().any(|o| o.contains(expected_origin)))
+            || profile
+                .metadata
+                .authenticated_origins
+                .keys()
+                .any(|o| o.contains(expected_origin));
 
-        if has_login {
+        let display_name = match service {
+            ChatService::ChatGpt => "ChatGPT",
+            ChatService::Claude => "Claude",
+            ChatService::Gemini => "Gemini",
+            ChatService::Grok => "Grok",
+        };
+        let has_cookies = cookie_statuses.iter().any(|(name, status)| {
+            name.eq_ignore_ascii_case(display_name) && status.is_authenticated()
+        });
+
+        if has_login || has_cookies {
             debug!(service = %service, profile = %profile.name, "Found authenticated browser profile");
             results.push((*service, profile.clone()));
         }

@@ -114,6 +114,44 @@ so enrollments survive restarts and upgrades. The NixOS fleet-hub module
 exposes them as options together with `byo-executors`, the executor gateway URL
 and listener binding, and an API key read from a file.
 
+- `ah server start --server-ca-cert <P> --server-ca-key <P>` (any identity
+  mode) loads the CA, generating it on first start (`0600`); an existing
+  operator-provisioned pair from the earlier `files` setup is used unchanged, so
+  such a deployment keeps its enrollments across the upgrade. A certificate
+  without its key is refused rather than replaced.
+- `--server-token-key <P>` holds the token-signing key. Bootstrap tokens are
+  signed with a key derived from it; on an API-key server without
+  `AH_JWT_SECRET`, so are the sessions of the §3.1 exchange.
+- An executor learns that its hub went away in one of two ways, and then
+  reconnects with its existing SVID:
+  - On SIGTERM or SIGINT the hub closes every fleet connection with a QUIC
+    application close (RFC 9000 §10.2) before it exits, whether or not it has
+    a token key.
+  - After a crash, with `--server-token-key`, the fleet listener's QUIC
+    stateless-reset key (RFC 9000 §10.3) is derived from the token key and its
+    connection IDs are not bound to a per-process key, so the restarted hub
+    resets executors' stale connections within one keep-alive interval. A hub
+    that crashed without the key cannot be reset by its successor; its
+    executors reconnect after the QUIC idle timeout or when their enrollment
+    daemon restarts.
+- When the fleet listener binds a wildcard address, the fleet certificate also
+  names the host of `AH_EXECUTOR_GATEWAY_URL`, so executors can enroll by IP.
+- Clients get their own keys (Credential-Threat-Model.md T7): `AH_API_KEYS_DIR`
+  holds one key file per client name, next to the shared `AH_API_KEY` (or
+  `AH_API_KEY_FILE`). A session exchanged for a named key carries the key's name
+  and a binding to its value; removing the key or replacing its value revokes
+  that client's key, sessions and refresh grant only. The server reads its keys
+  when it starts, so adding, removing or replacing a key takes effect at the
+  next hub start; there is no live reload. The NixOS fleet-hub module restarts
+  the hub whenever `apiKeyFile` or `apiKeyFiles` changes. Replacing the content
+  of a key file at an unchanged path is invisible to NixOS and needs
+  `systemctl restart ah-fleet-hub`.
+- NixOS: `services.agent-harbor.fleet-hub` (`identity.*`, `byoExecutors`,
+  `gatewayUrl`, `rest.*`, `fleet.listen`, `apiKeyFile`, `apiKeyFiles`) and
+  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
+  which runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
+  before the daemon starts (§3.2).
+
 ### 3.4 Placement on a SingleUser server
 
 Daemon-enrolled executors advertise the executor-feature catalog

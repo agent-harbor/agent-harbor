@@ -1,0 +1,245 @@
+#+TITLE: Sensitive Data Sources and Encrypted History Milestones
+
+* Document
+:PROPERTIES:
+:status: planned
+:last_updated: 2026-10-16
+:current_milestone: SDS1
+:executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
+:next_steps: Execute SDS1 (key-handling defects and sandbox hiding of Agent Harbor state). SDS2 (SQLCipher compatibility spike) can run in parallel with SDS1.
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Model sensitive resources as communication-history sources or directories (SDS-AREQ9, SDS-AREQ10), or authenticated endpoints (SDS-AREQ11). Defend the history store against same-user malware with balanced friction (SDS-AREQ1); make each data source a resource a session either has or not (SDS-AREQ2), restricted to providers, accounts or self-hosted models (SDS-AREQ3), enforced jointly by grants, LLM routing and the sandbox (SDS-AREQ4); daemon-issued scoped credentials, read budgets with step-up, masking on every surface, and an optional password on every human path (SDS-AREQ5..8).
+:related_specs: specs/Sensitive-Data-Sources.md, specs/Encrypted-Chat-History-Database.md, specs/Credentials-Management.md, specs/Execution-Profiles.md, specs/Sandbox-Profiles.md, specs/Sandboxing/Local-Sandboxing-on-macOS.md, specs/Sandboxing/Local-Sandboxing-on-Linux.md, specs/Credential-Threat-Model.md, specs/Outbound-Secret-Shielding.md
+:END:
+
+The chat-history store shipped on 2026-10-16 encrypts rows but keeps its key in a
+file any same-user process can read. Its REST API serves decrypted transcripts to
+any local caller, and agents in sandboxes can read its files. This campaign
+fixes those defects first, then moves history into a page-encrypted database
+with an on-disk FTS5 index. It then puts every read behind daemon
+authentication, grants, budgets, step-up, masking and audit, and composes data
+sources with the repository LLM routing model.
+
+* Milestones
+
+** SDS1: Key-handling defects and sandbox hiding of Agent Harbor state
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] =load_or_provision_keychain_master_key= consults the OS store first. On macOS and Windows the =0600= mirror is never written, and an existing mirror is deleted once the key is confirmed in the Keychain. On Linux the file is used only when =[history] key-storage = "file"= is configured or no Secret Service exists, with a warning.
+- [ ] Remove the hard-coded fallback key in =crates/ah-rest-server/src/handlers/chat_history.rs=. When no key is available, history endpoints return =503 history-unavailable= with the reason.
+- [ ] Create key files atomically with mode =0600= (=OpenOptions::mode=). Fail if permissions cannot be set.
+- [ ] The secret filter in tokenization and masking recognizes =sk-…=, =sk-ant-…=, =xai-…=, JWTs and PEM blocks.
+- [ ] Add Agent Harbor's state and data directories (daemon database, key files, =vault/=, =recordings/=, =sandbox-capability.key=) to the default sensitive-path set for every sandbox profile on Linux, macOS and Windows.
+
+*** Verification
+
+- test_name: test_master_key_prefers_os_store_and_never_writes_mirror_on_macos
+  description: With a mock keyring holding key A and a mirror file holding key B, loading returns A, and on macOS deletes the mirror. With an empty store and no mirror, a new key is created in the store only.
+  status: pending
+  falsifying_mutation: Restoring the file-first read returns B.
+- test_name: test_chat_history_handler_refuses_without_key
+  description: The REST handler returns 503 when the key loader fails, and never seals with a constant key.
+  status: pending
+- test_name: test_default_sensitive_paths_hide_agent_harbor_state
+  description: The resolved policy of every built-in sandbox profile hides the daemon database, key files and vault paths.
+  status: pending
+
+** SDS2: SQLCipher compatibility spike
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: medium
+:requires: os.macos os.linux os.windows
+:END:
+
+*** Deliverables
+
+- [ ] Enable =libsqlite3-sys= =bundled-sqlcipher= on macOS (CommonCrypto) and =bundled-sqlcipher-vendored-openssl= on Linux and Windows. Run the full Rust test suites on all three platforms.
+- [ ] Prove: FTS5 with =unicode61= and =trigram= tokenizers works under SQLCipher; =PRAGMA key= as the first statement works in sqlx's migration pool and in the runtime =AnyPool= =after_connect=; WAL works and the =-wal= file contains no plaintext; unkeyed connections (cookie import, agent adapter databases) are unaffected.
+- [ ] Benchmark insert, FTS query and open latency against the current engine on a 10k-conversation corpus.
+- [ ] Record the decision (SQLCipher or the SQLite3 Multiple Ciphers fallback) in =specs/Encrypted-Chat-History-Database.md=.
+
+*** Verification
+
+- test_name: test_sqlcipher_fts5_trigram_roundtrip_and_no_plaintext_on_disk
+  description: Creates a keyed database with an FTS5 trigram table, indexes a known sentinel phrase, finds it by substring, and asserts the sentinel bytes appear nowhere in the database, WAL or SHM files.
+  status: pending
+  negative_control: The same test against an unkeyed database finds the sentinel bytes on disk.
+
+** SDS3: Page-encrypted history.sqlite with FTS5, encrypted daemon.sqlite
+:PROPERTIES:
+:status: planned
+:depends_on: SDS1 SDS2
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] =history.sqlite= with SQLCipher. Tables for sessions, turns and zstd payloads; FTS5 =unicode61= and =trigram= indexes; =bm25()= ranking with a title weight. Replaces =chat_blind_index=, =chat_fts_snapshots= and the per-row AEAD.
+- [ ] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable.
+- [ ] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=.
+- [ ] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5.
+
+*** Verification
+
+- test_name: test_history_store_fts5_search_matches_previous_blind_index_results
+  description: For a fixed corpus, FTS5 search returns the same top results as the blind-index implementation for word, prefix and substring queries.
+  status: pending
+- test_name: test_migration_from_row_encrypted_store_is_idempotent
+  description: Running the migration twice over a populated legacy store yields one copy of each session, with byte-identical decrypted turns.
+  status: pending
+
+** SDS4: Lockable history key, sealed ingest spool, recorder sealing
+:PROPERTIES:
+:status: planned
+:depends_on: SDS3
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] History passphrase (Argon2id) wraps the history key for =human-access = "locked"=. Unlock and lock commands in the CLI and UIs, and auto-lock on idle.
+- [ ] X25519 recipient key per history database. While locked, writes (backfill, =ah ask= capture) are sealed to it and spooled in =daemon.sqlite=, then applied on unlock.
+- [ ] The recorder seals =.ahr= recordings to the recipient key (the =AHRE= envelope with a recipient), with transparent reading of legacy =AHRC= files.
+
+*** Verification
+
+- test_name: test_locked_history_spools_writes_and_applies_on_unlock
+  description: With history locked, a backfill write is spooled, is unreadable without the passphrase, and appears in search after unlock.
+  status: pending
+
+** SDS5: Daemon authentication for data endpoints and session capability tokens
+:PROPERTIES:
+:status: planned
+:depends_on: SDS1
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] Data endpoints (=/api/v1/chat-history/*= and future source endpoints) never take the unauthenticated tenant-zero path.
+- [ ] Session capability token for every spawned session (generalizing =AH_SDK_TOKEN=), listing the session's granted sources.
+- [ ] Electron GUI token over IPC. WebUI one-time login URL from =ah webui --open=, exchanged for an =HttpOnly=, =SameSite=Strict= cookie.
+- [ ] macOS: the daemon's Unix socket checks the peer's code signature (audit token → designated requirement, same team as the daemon) for CLI and TUI clients.
+- [ ] Sandboxes reach the daemon port only with a token: Linux per-port exception; macOS Seatbelt loopback-port carve-out.
+
+*** Verification
+
+- test_name: e2e_unauthenticated_loopback_transcript_request_is_refused
+  description: A plain HTTP client on loopback gets 401 for a transcript. The same request with a GUI token returns it.
+  status: pending
+
+** SDS6: Step-up, read budgets, masking and audit
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] Step-up grants: macOS LocalAuthentication, Windows Hello, passkey (vault PRF backend), history passphrase. Configured by =step-up-methods=; default lifetime 15 minutes.
+- [ ] Per-principal content budgets (transcripts, snippets, bytes per window). Over budget returns =step-up-required=, which the UIs turn into a prompt.
+- [ ] Server-side masking of secrets in all content responses, lifted for a principal with a live step-up grant. Masked by default in every UI.
+- [ ] Every content read recorded in the hash-chained policy decision log. =ah audit data-sources= and a WebUI view. Notification on bursts.
+- [ ] =human-access = "step-up"= requires a live grant for every read (SDS-AREQ8).
+
+*** Verification
+
+- test_name: e2e_read_budget_exhaustion_requires_step_up_then_unmasks
+  description: With a budget of two transcripts, the third returns step-up-required. After a step-up it succeeds with secrets unmasked, and all three reads appear in the audit log.
+  status: pending
+
+** SDS7: Data-source policy, grants and composition with repository LLM routing
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5
+:external_prereqs: specs/Credentials-Management.md
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] =[data-sources.<kind>[:<partition>]]= configuration schema (=agent-access=, =allowed-providers=, =allowed-accounts=, =human-access=, =masking=, =read-budget=), registered as security-critical keys that repository and workspace layers may only narrow.
+- [ ] =data-sources= grant field in execution profiles, intersected and narrowed for children.
+- [ ] =directory:<name>= sources: hidden from every session by default, and exposed at their path (read-only unless granted write) only to sessions that hold the grant. The launch fails on sandbox kinds that cannot hide paths. A granted directory joins the session's governing set at launch.
+- [ ] Custom providers (=[llm-providers.<id>]=, referenced as =custom:<id>=) in the routing vocabulary, coordinated with RAR4–RAR6.
+- [ ] Reading a source adds it to the session's governing set. Credential switching, forks and sub-sessions stay within the intersection; an empty intersection fails closed with =disjoint-data-source-policy=.
+
+*** Verification
+
+- test_name: test_reading_restricted_source_pins_session_accounts
+  description: After a session restricted to accounts {A,B} reads a source allowed only for {A}, switching to B is refused and a fork inherits {A}.
+  status: pending
+  falsifying_mutation: Not adding the source to the governing set allows the switch.
+
+** SDS8: History conversation model and agent delivery (CLI, MCP)
+:PROPERTIES:
+:status: planned
+:depends_on: SDS6 SDS7
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] =Conversation= / =HistoryMessage= model and sync cursors, extending =InboundMessage= / =BoundedThread= from =External-Conversation-Routing.md=, stored in the encrypted history store with FTS5 search across sources.
+- [ ] The =llm-chat-history= and =session-history= sources migrated onto the model. =ah chat-history= becomes a view of =ah history=.
+- [ ] =ah history sources|search|show|thread= with Markdown and JSON output, using the session token inside sessions: masked, budgeted, audited.
+- [ ] =ah mcp history= MCP server exposing =history_list_sources=, =history_search=, =history_get_conversation= and =history_get_thread= under the session's token.
+- [ ] =chat_search_messages= / =chat_recent_history= also search history when the session holds the corresponding grant.
+
+*** Verification
+
+- test_name: e2e_sandboxed_agent_reaches_granted_source_only_through_daemon
+  description: A sandboxed agent with a grant for llm-chat-history finds a sentinel conversation through ah history search and through the MCP history_search tool. It cannot open the database or key file directly, and an agent without the grant gets 403 on both surfaces.
+  status: pending
+
+** SDS9: History adapters for communication tools
+:PROPERTIES:
+:status: planned
+:depends_on: SDS8
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] Adapter crates with deterministic test doubles, run by the daemon outside sandboxes, one source per family and one partition per account: Slack and Discord (user-token API or export), Telegram (user-account API or export), e-mail (Gmail/Outlook API, IMAP), GitHub/GitLab issues, discussions and reviews (=fetch_thread= backfill). Then WhatsApp/Signal exports and the Apple Messages local store.
+- [ ] Extraction quality: rich text to Markdown, reply threading, user-id to name resolution, attachment text.
+- [ ] The local stores of the mail and chat clients used are added to the sensitive-path set.
+- [ ] Documentation in =docs/= for connecting accounts, configuring sources, grants and step-up.
+
+*** Verification
+
+- test_name: e2e_one_search_spans_slack_email_and_llm_chat_sources
+  description: With Slack, e-mail and LLM-chat sources ingested from test doubles, one ah history search returns hits from all three with normalized transcripts, and narrowing the session's grant removes the excluded source from results.
+  status: pending
+
+** SDS10: Authenticated endpoints
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5 SDS7
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] =endpoint:<name>= sources (=protocol=, =upstream=, =credential= reference, =read-only=, =allowed-operations=, =allow-dynamic=, =read-budget=) in the configuration schema, as security-critical keys.
+- [ ] Protocol-aware broker, run by the daemon outside the sandbox and listening on a session-local port or socket: Postgres first (password/SCRAM upstream, =default_transaction_read_only=, statement classification against the allowlist), then HTTP/gRPC (header injection, method allowlists), and =tls= (client certificate only, no policy keys allowed).
+- [ ] The sandbox allows exactly the broker's port. The session gets a secret-free connection URL. Dynamic operation requests go through the Approval Bus and fail closed on timeout.
+- [ ] Row/byte budgets and per-statement audit records. First use adds the endpoint to the session's governing set.
+
+*** Verification
+
+- test_name: e2e_endpoint_broker_hides_credential_and_enforces_read_only
+  description: A granted session runs SELECT through the brokered Postgres port and gets rows; an UPDATE is refused; the credential string is absent from the session's environment, files and captured traffic; an ungranted session cannot connect.
+  status: pending
+  falsifying_mutation: Passing the password through in the connection URL makes the absence assertion fail.

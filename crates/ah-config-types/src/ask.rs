@@ -85,11 +85,36 @@ pub struct AskConfig {
     /// Allow using services without an authenticated browser profile.
     /// Defaults to false if not specified.
     pub allow_login: Option<bool>,
+
+    /// Enable email-client-style background downloading and indexing of existing
+    /// web chat conversations from authenticated browser profiles (`chatgpt`,
+    /// `claude`, `gemini`, `grok`) into the local encrypted chat history database.
+    ///
+    /// Strictly disabled (`false`) by default so browser chat history is never
+    /// scraped unless explicitly opted into by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_history: Option<bool>,
+
+    /// Interval in seconds between background chat history sync sweeps when
+    /// `backfill-history = true`. Defaults to 900 seconds (15 minutes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_interval_secs: Option<u64>,
+
+    /// Maximum number of conversations to download per `(provider, profile)`
+    /// during a single background backfill sweep. Defaults to 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_batch_limit: Option<usize>,
 }
 
 impl AskConfig {
     /// Default timeout in seconds (2 minutes).
     pub const DEFAULT_TIMEOUT: u64 = 120;
+
+    /// Default interval in seconds between background chat history sync sweeps (15 minutes).
+    pub const DEFAULT_BACKFILL_INTERVAL_SECS: u64 = 900;
+
+    /// Default maximum number of conversations fetched per background backfill batch.
+    pub const DEFAULT_BACKFILL_BATCH_LIMIT: usize = 50;
 
     /// Default service preference order.
     pub const DEFAULT_SERVICE_PREFERENCE: &'static [ResearchService] = &[
@@ -123,6 +148,23 @@ impl AskConfig {
         self.allow_login.unwrap_or(false)
     }
 
+    /// Get whether background chat history backfill is enabled (defaults to `false`).
+    pub fn backfill_history_enabled(&self) -> bool {
+        self.backfill_history.unwrap_or(false)
+    }
+
+    /// Get the background backfill sweep interval in seconds (defaults to 900).
+    pub fn backfill_interval_secs_or_default(&self) -> u64 {
+        self.backfill_interval_secs
+            .unwrap_or(Self::DEFAULT_BACKFILL_INTERVAL_SECS)
+            .max(1)
+    }
+
+    /// Get the maximum number of conversations fetched per backfill sweep (defaults to 50).
+    pub fn backfill_batch_limit_or_default(&self) -> usize {
+        self.backfill_batch_limit.unwrap_or(Self::DEFAULT_BACKFILL_BATCH_LIMIT).max(1)
+    }
+
     /// Get the service preference list or the default order.
     pub fn service_preference_or_default(&self) -> Vec<ResearchService> {
         self.service_preference
@@ -149,6 +191,9 @@ mod tests {
         assert_eq!(config.thinking_level_or_default(), ThinkingLevel::Instant);
         assert!(config.stream_enabled());
         assert!(!config.allow_login_enabled());
+        assert!(!config.backfill_history_enabled());
+        assert_eq!(config.backfill_interval_secs_or_default(), 900);
+        assert_eq!(config.backfill_batch_limit_or_default(), 50);
     }
 
     #[test]
@@ -162,11 +207,17 @@ mod tests {
             browser_executable: None,
             thinking_level: Some(ThinkingLevel::Think),
             allow_login: Some(true),
+            backfill_history: Some(true),
+            backfill_interval_secs: Some(300),
+            backfill_batch_limit: Some(25),
         };
         assert_eq!(config.timeout_or_default(), 60);
         assert_eq!(config.thinking_level_or_default(), ThinkingLevel::Think);
         assert!(!config.stream_enabled());
         assert!(config.allow_login_enabled());
+        assert!(config.backfill_history_enabled());
+        assert_eq!(config.backfill_interval_secs_or_default(), 300);
+        assert_eq!(config.backfill_batch_limit_or_default(), 25);
     }
 
     #[test]
@@ -188,6 +239,9 @@ mod tests {
             browser_executable: None,
             thinking_level: Some(ThinkingLevel::DeepThink),
             allow_login: Some(false),
+            backfill_history: Some(false),
+            backfill_interval_secs: None,
+            backfill_batch_limit: None,
         };
 
         let json = serde_json::to_value(&config).unwrap();
@@ -195,6 +249,7 @@ mod tests {
         assert_eq!(json["stream"], true);
         assert_eq!(json["thinking-level"], "deep-think");
         assert_eq!(json["allow-login"], false);
+        assert_eq!(json["backfill-history"], false);
     }
 
     #[test]
@@ -204,7 +259,10 @@ mod tests {
             "timeout": 90,
             "stream": false,
             "thinking-level": "xthink",
-            "allow-login": true
+            "allow-login": true,
+            "backfill-history": true,
+            "backfill-interval-secs": 600,
+            "backfill-batch-limit": 100
         });
 
         let config: AskConfig = serde_json::from_value(json).unwrap();
@@ -216,6 +274,9 @@ mod tests {
         assert_eq!(config.stream, Some(false));
         assert_eq!(config.thinking_level, Some(ThinkingLevel::Xthink));
         assert_eq!(config.allow_login, Some(true));
+        assert!(config.backfill_history_enabled());
+        assert_eq!(config.backfill_interval_secs_or_default(), 600);
+        assert_eq!(config.backfill_batch_limit_or_default(), 100);
     }
 
     #[test]

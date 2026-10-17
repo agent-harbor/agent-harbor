@@ -1422,3 +1422,51 @@ async fn test_an_executive_summary_reaches_the_channel_as_one_coalesced_line() {
     );
     assert_eq!(stored[0].id, event.id, "a refresh keeps the entry's id");
 }
+
+/// A gate reporting the subject session waiting for its account's
+/// rate-limit reset (`RAR5`).
+struct WaitingUntil(Option<u64>);
+
+#[async_trait::async_trait]
+impl ah_notification_routing::RateLimitWaitGate for WaitingUntil {
+    async fn waiting_until(&self, _org_id: &str, _session_id: &str) -> Option<u64> {
+        self.0
+    }
+}
+
+/// RAR5: the `session.slow` timer is paused while the subject session waits
+/// out a rate/usage limit its credential switcher announced, and fires again
+/// once the wait is over.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_session_slow_is_paused_during_a_rate_limit_wait_out() {
+    let mut log = TestLog::new("session-slow-paused-during-rate-limit-wait");
+    let (harness, progress) = armed().await;
+    let threshold = Duration::from_secs(15 * 60);
+    let waiting = progress
+        .clone()
+        .with_rate_limit_wait_gate(std::sync::Arc::new(WaitingUntil(Some(1_760_000_600_000))));
+    let suppressed = waiting
+        .note_slow(ORG, PARENT, "review", RUN, threshold * 2, threshold)
+        .await
+        .expect("note_slow");
+    log.record(format!("while waiting: {suppressed:?}"));
+    assert!(
+        suppressed.is_none(),
+        "no session.slow during a planned wait-out"
+    );
+    assert!(drain(&harness).await.is_empty());
+
+    let after = progress
+        .with_rate_limit_wait_gate(std::sync::Arc::new(WaitingUntil(None)))
+        .note_slow(ORG, PARENT, "review", RUN, threshold * 2, threshold)
+        .await
+        .expect("note_slow");
+    log.record(format!("after the wait: {after:?}"));
+    assert!(
+        after.is_some(),
+        "the timer fires again once the wait is over"
+    );
+    assert_eq!(drain(&harness).await.len(), 1);
+}

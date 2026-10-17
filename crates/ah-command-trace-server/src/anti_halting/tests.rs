@@ -7,15 +7,99 @@
 //! including event emission, feedback generation, and detector integration.
 
 use super::*;
+use std::fs::File;
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+
+/// Per-test log file, named (with its size) in assertion messages.
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-command-trace-server-test-logs");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
+        let file = File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn line(&mut self, message: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", message.as_ref());
+    }
+}
+
+impl std::fmt::Display for TestLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        write!(f, "log={} ({size} bytes)", self.path.display())
+    }
+}
+
+/// A real process that sleeps (and so makes no progress), killed and
+/// reaped on drop. The monitor's diagnostic engine inspects real pids, so
+/// tests that pass a deadline monitor one of these rather than a made-up pid.
+struct Sleeper(Child);
+
+impl Sleeper {
+    fn spawn() -> Self {
+        Self(
+            Command::new("sleep")
+                .arg("600")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn sleep"),
+        )
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Poll `check_hang_conditions` until a check returns something the
+/// caller acts on (anything but a diagnosis still running), at most
+/// `within`.
+fn check_until_decided(monitor: &mut AntiHaltingMonitor, within: Duration) -> Vec<HangCheckResult> {
+    let deadline = Instant::now() + within;
+    let mut results = Vec::new();
+    while Instant::now() < deadline {
+        if let Some(result) = monitor.check_hang_conditions().expect("check") {
+            let decided = !matches!(result.action, HangAction::TriggerDiagnosis);
+            results.push(result);
+            if decided {
+                return results;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    results
+}
 
 /// Test that anti-halt triggers diagnosis on timeout.
 #[test]
 fn test_anti_halt_triggers() {
-    // An exhausted ladder concludes the stall and persists its evidence
-    // bundle; keep that out of the source tree.
+    // A conclusion persists its evidence bundle; keep that out of the source
+    // tree.
     let evidence = tempfile::tempdir().expect("evidence dir");
     // Create a monitor with a very short timeout for testing
     let config = AntiHaltingConfig::default()
@@ -26,8 +110,9 @@ fn test_anti_halt_triggers() {
 
     let mut monitor = AntiHaltingMonitor::new(config);
 
-    // Start monitoring
-    monitor.start_command(12345, "sleep 1000").ok();
+    // Start monitoring a real, sleeping process.
+    let sleeper = Sleeper::spawn();
+    monitor.start_command(sleeper.pid(), "sleep 1000").ok();
 
     // Wait for timeout
     std::thread::sleep(Duration::from_millis(50));
@@ -41,6 +126,12 @@ fn test_anti_halt_triggers() {
 
     let hang_result = check_result.as_ref();
     assert!(hang_result.map(|r| &r.feedback.kind) == Some(&FeedbackKind::StuckProcess));
+    assert_eq!(
+        hang_result.map(|r| &r.action),
+        Some(&HangAction::TriggerDiagnosis),
+        "the deadline starts the diagnostic engine"
+    );
+    assert!(monitor.diagnosis_in_flight());
 }
 
 /// Test that SSE events are properly emitted.
@@ -453,7 +544,8 @@ fn test_an_unpersistable_bundle_still_concludes_without_a_reference() {
 }
 
 /// The ladder exhausting its extensions is the monitor's conclusion: the
-/// `Kill` check concludes — once — while every earlier check only escalates.
+/// diagnosis started at the deadline concludes — once — and every earlier
+/// check only escalates.
 #[test]
 fn test_an_exhausted_ladder_concludes_once() {
     use ah_hang_diag::LadderEvent;
@@ -466,15 +558,20 @@ fn test_an_exhausted_ladder_concludes_once() {
             .with_max_timeout_extensions(0)
             .with_evidence_dir(evidence.path()),
     );
-    monitor.start_command(99, "sleep 1000").expect("start");
+    let sleeper = Sleeper::spawn();
+    monitor.start_command(sleeper.pid(), "sleep 1000").expect("start");
     drain_ladder(&mut ladder);
     std::thread::sleep(Duration::from_millis(20));
 
-    let first = monitor.check_hang_conditions().expect("check").expect("past deadline");
-    assert_eq!(first.action, HangAction::Kill);
-    let conclusion = first.conclusion.expect("the exhausted ladder concluded");
-    assert!(conclusion.degraded, "no engine ran, and the bundle says so");
+    let results = check_until_decided(&mut monitor, Duration::from_secs(30));
+    let last = results.last().expect("the deadline was acted on");
+    assert_eq!(last.action, HangAction::Kill, "{results:?}");
+    let conclusion = last.conclusion.clone().expect("the exhausted ladder concluded");
     assert!(conclusion.bundle_path.as_ref().is_some_and(|path| path.exists()));
+    assert!(
+        results[..results.len() - 1].iter().all(|r| r.conclusion.is_none()),
+        "only the last check concludes: {results:?}"
+    );
 
     let second = monitor.check_hang_conditions().expect("check").expect("still stuck");
     assert_eq!(second.action, HangAction::Kill);
@@ -487,6 +584,16 @@ fn test_an_exhausted_ladder_concludes_once() {
         "{events:?}"
     );
     assert!(matches!(events.last(), Some(LadderEvent::Concluded(_))));
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            LadderEvent::Escalating {
+                step: ah_hang_diag::EscalationStep::DiagnosisStarted { .. },
+                ..
+            }
+        )),
+        "the engine's levels were relayed as escalation steps: {events:?}"
+    );
 }
 
 /// Every monitor event is classified for the ladder, and only the
@@ -585,4 +692,414 @@ fn test_every_monitor_event_is_classified_for_the_ladder() {
     let json = serde_json::to_string(&concluded).expect("serialize");
     let back: AntiHaltingEvent = serde_json::from_str(&json).expect("deserialize");
     assert_eq!(back.ladder_event(), concluded.ladder_event());
+}
+
+// ---------------------------------------------------------------------------
+// The real diagnostic engine behind the deadline (Agent Notification Channel
+// M10, phase 1)
+// ---------------------------------------------------------------------------
+
+/// Secret-shaped strings seeded into a stuck command's argv, environment and
+/// output. None may survive into a persisted evidence bundle.
+const ARGV_TOKEN: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyz";
+const ARGV_PASSWORD: &str = "hunter2-from-argv";
+const ENV_SECRET: &str = "sk-ant-api03-environment-secret-value";
+const OUTPUT_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
+
+/// The minimum confidence `specs/Agent-Anti-Halting.md` § "macOS: confidence
+/// by level" (and the fixture table for Linux) documents for each fixture's
+/// category.
+const STUCK_FIXTURES: &[(&str, FixtureStdinKind, ah_hang_diag::BlockedCategory, f32)] = &[
+    (
+        "hang_stdin_block",
+        FixtureStdinKind::Pty,
+        ah_hang_diag::BlockedCategory::Interactive,
+        0.9,
+    ),
+    (
+        "hang_deadlock",
+        FixtureStdinKind::Null,
+        ah_hang_diag::BlockedCategory::DeadlockOrContention,
+        0.85,
+    ),
+    (
+        "hang_busyloop_cpu",
+        FixtureStdinKind::Null,
+        ah_hang_diag::BlockedCategory::BusyLoop,
+        0.9,
+    ),
+];
+
+/// `FixtureStdin` is not `const`-constructible from a table in another
+/// crate's terms; this mirrors it.
+#[derive(Debug, Clone, Copy)]
+enum FixtureStdinKind {
+    Pty,
+    Null,
+}
+
+impl From<FixtureStdinKind> for ah_hang_diag_fixtures::FixtureStdin {
+    fn from(kind: FixtureStdinKind) -> Self {
+        match kind {
+            FixtureStdinKind::Pty => Self::Pty,
+            FixtureStdinKind::Null => Self::Null,
+        }
+    }
+}
+
+/// A real `ah-hang-diag-fixtures` binary stuck under the `AntiHaltingMonitor`
+/// is diagnosed by the real `HangDiagnosticEngine` once its deadline passes:
+/// the engine's levels reach the ladder only as escalation steps, the
+/// category is classified with at least the platform's documented
+/// confidence, and the stall is concluded once with a persisted evidence
+/// bundle from which every seeded secret has been redacted.
+///
+/// @tag anti-halting
+/// @tag agent-notification-channel
+/// @spec specs/Agent-Anti-Halting.md
+#[test]
+fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
+    use ah_hang_diag::{DiagnosticLevel, EscalationStep, HangEvidenceBundle, LadderEvent};
+    use ah_hang_diag_fixtures::FixtureCommand;
+
+    let mut log = TestLog::new("test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process");
+    for &(name, stdin, category, min_confidence) in STUCK_FIXTURES {
+        log.line(format!("=== {name}"));
+        let fixture = FixtureCommand::new(name)
+            .arg(format!("--token={ARGV_TOKEN}"))
+            .arg("--password")
+            .arg(ARGV_PASSWORD)
+            .env("AH_FIXTURE_API_KEY", ENV_SECRET)
+            .stdin(stdin.into())
+            .spawn_ready(Duration::from_secs(15))
+            .unwrap_or_else(|error| panic!("fixture {name}: {error} ({log})"));
+
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let (mut monitor, mut ladder) = monitor_with_ladder(
+            AntiHaltingConfig::default()
+                .with_initial_timeout(Duration::from_millis(200))
+                .with_progress_aware(true)
+                .with_max_timeout_extensions(2)
+                .with_evidence_dir(evidence.path()),
+        );
+        monitor
+            .start_command(fixture.pid(), format!("{name} --token={ARGV_TOKEN}"))
+            .expect("start monitoring");
+        monitor
+            .process_output(format!("export AWS_ACCESS_KEY_ID={OUTPUT_KEY}\nPassword: ").as_bytes())
+            .expect("output");
+        drain_ladder(&mut ladder);
+        std::thread::sleep(Duration::from_millis(250));
+
+        let results = check_until_decided(&mut monitor, Duration::from_secs(30));
+        let events = drain_ladder(&mut ladder);
+        log.line(format!("results: {results:#?}\nladder: {events:#?}"));
+
+        assert!(
+            matches!(
+                results.first().map(|r| &r.action),
+                Some(HangAction::TriggerDiagnosis)
+            ),
+            "{name}: the deadline starts the engine: {log}"
+        );
+        let decided = results.last().unwrap_or_else(|| panic!("{name}: nothing decided: {log}"));
+        assert_eq!(decided.action, HangAction::Kill, "{name}: {log}");
+        let conclusion = decided
+            .conclusion
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: the engine's verdict was concluded: {log}"));
+        assert_eq!(conclusion.category, category, "{name}: {log}");
+
+        // The engine ran level by level, and only the conclusion is one.
+        let (conclusions, escalations): (Vec<_>, Vec<_>) =
+            events.iter().partition(|event| event.is_conclusion());
+        assert_eq!(
+            conclusions.len(),
+            1,
+            "{name}: exactly one conclusion: {log}"
+        );
+        assert!(
+            matches!(events.last(), Some(LadderEvent::Concluded(_))),
+            "{name}: {log}"
+        );
+        assert!(
+            escalations.iter().any(|event| matches!(
+                event,
+                LadderEvent::Escalating {
+                    step: EscalationStep::DiagnosisStarted {
+                        level: DiagnosticLevel::L0
+                    },
+                    ..
+                }
+            )),
+            "{name}: L0 was relayed as an escalation step: {log}"
+        );
+        assert!(
+            escalations.iter().all(|event| matches!(event, LadderEvent::Escalating { .. })),
+            "{name}: {log}"
+        );
+
+        // The persisted bundle is the engine's, and is redacted.
+        let path = conclusion
+            .bundle_path
+            .clone()
+            .unwrap_or_else(|| panic!("{name}: the bundle was persisted: {log}"));
+        let raw = std::fs::read_to_string(&path).expect("read the bundle");
+        log.line(format!("bundle {}:\n{raw}", path.display()));
+        let bundle: HangEvidenceBundle = serde_json::from_str(&raw).expect("parse the bundle");
+        assert_eq!(bundle.classification.category, category, "{name}: {log}");
+        assert!(
+            bundle.classification.confidence >= min_confidence,
+            "{name}: confidence {} is below the documented {min_confidence}: {log}",
+            bundle.classification.confidence
+        );
+        assert_eq!(bundle.pid, fixture.pid(), "{name}: {log}");
+        assert_eq!(
+            bundle.platform.as_deref(),
+            Some(std::env::consts::OS),
+            "{name}: {log}"
+        );
+        assert!(
+            bundle
+                .levels
+                .iter()
+                .any(|level| level.level == DiagnosticLevel::L0 && level.outcome == "completed"),
+            "{name}: {log}"
+        );
+        assert!(
+            bundle.process_tree.iter().any(|process| process.pid == fixture.pid()),
+            "{name}: the process tree was captured: {log}"
+        );
+        assert!(
+            bundle.output_sample.is_some(),
+            "{name}: the command's output was sampled: {log}"
+        );
+        for secret in [ARGV_TOKEN, ARGV_PASSWORD, ENV_SECRET, OUTPUT_KEY] {
+            assert!(
+                !raw.contains(secret),
+                "{name}: {secret:?} reached the persisted bundle: {log}"
+            );
+        }
+        assert!(raw.contains("REDACTED"), "{name}: {log}");
+
+        // Stopping the command resolves the conclusion.
+        monitor.stop_command(None).expect("stop");
+        assert_eq!(
+            drain_ladder(&mut ladder),
+            vec![LadderEvent::Resolved {
+                subject: conclusion.subject.clone()
+            }],
+            "{name}: {log}"
+        );
+    }
+}
+
+/// A command doing work past its deadline is given more time, not
+/// concluded: the engine's progress verdict becomes a deadline extension.
+#[test]
+fn test_a_progressing_command_gets_its_deadline_extended() {
+    use ah_hang_diag::{EscalationStep, LadderEvent};
+    use ah_hang_diag_fixtures::{FixtureCommand, FixtureStdin};
+
+    let mut log = TestLog::new("test_a_progressing_command_gets_its_deadline_extended");
+    let fixture = FixtureCommand::new("progress_download")
+        .stdin(FixtureStdin::Null)
+        .spawn_ready(Duration::from_secs(15))
+        .unwrap_or_else(|error| panic!("fixture: {error}"));
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) = monitor_with_ladder(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(100))
+            .with_max_timeout_extensions(3)
+            .with_evidence_dir(evidence.path()),
+    );
+    monitor.start_command(fixture.pid(), "curl -O big.bin").expect("start");
+    drain_ladder(&mut ladder);
+    std::thread::sleep(Duration::from_millis(150));
+
+    let results = check_until_decided(&mut monitor, Duration::from_secs(20));
+    let events = drain_ladder(&mut ladder);
+    log.line(format!("{results:#?}\n{events:#?}"));
+    assert!(
+        matches!(
+            results.last().map(|r| &r.action),
+            Some(HangAction::ExtendDeadline(_))
+        ),
+        "a progressing command's deadline is extended, not concluded (last action {:?}): {log}",
+        results.last().map(|r| &r.action)
+    );
+    assert!(results.iter().all(|r| r.conclusion.is_none()), "{log}");
+    assert!(events.iter().all(|event| !event.is_conclusion()), "{log}");
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            LadderEvent::Escalating {
+                step: EscalationStep::DeadlineExtended { extension_count: 1 },
+                ..
+            }
+        )),
+        "{log}"
+    );
+    assert!(
+        monitor.time_until_deadline().is_some(),
+        "the deadline moved: {log}"
+    );
+}
+
+/// A command whose process is gone when the deadline passes is not
+/// concluded: there is no stall, and its end is on the way.
+#[test]
+fn test_a_vanished_process_is_not_concluded() {
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (mut monitor, mut ladder) = monitor_with_ladder(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(300))
+            .with_evidence_dir(evidence.path()),
+    );
+    let mut child = Command::new("true").spawn().expect("spawn true");
+    let pid = child.id();
+    let _ = child.wait();
+    monitor.start_command(pid, "true").expect("start");
+    std::thread::sleep(Duration::from_millis(350));
+
+    let first = monitor.check_hang_conditions().expect("check").expect("past the deadline");
+    assert_eq!(first.action, HangAction::TriggerDiagnosis);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut after = Vec::new();
+    while monitor.diagnosis_in_flight() && Instant::now() < deadline {
+        after.push(monitor.check_hang_conditions().expect("check"));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The diagnosis found no process, concluded nothing, and re-armed the
+    // deadline for a full timeout.
+    assert!(!monitor.diagnosis_in_flight(), "{after:?}");
+    assert!(after.iter().all(Option::is_none), "{after:?}");
+    assert!(
+        monitor
+            .time_until_deadline()
+            .is_some_and(|left| left > Duration::from_millis(100)),
+        "the deadline was re-armed"
+    );
+    assert!(drain_ladder(&mut ladder).iter().all(|event| !event.is_conclusion()));
+}
+
+/// A process the engine cannot inspect at all is still concluded — with a
+/// degraded bundle that says so — rather than silently never reported.
+#[test]
+fn test_an_uninspectable_process_concludes_with_a_degraded_bundle() {
+    use ah_hang_diag::{BlockedCategory, EngineConfig, HangDiagnosticEngine, MockBackend};
+
+    const PID: u32 = 4_000_123;
+    let backend = MockBackend::new().with_process(PID, 1, "secretive").with_process_error(
+        PID,
+        ah_proc_inspect::InspectError::PermissionDenied("not ours".to_string()),
+    );
+    let engine = Arc::new(HangDiagnosticEngine::new(
+        Arc::new(backend),
+        EngineConfig::default(),
+    ));
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (forwarder, mut ladder) = LadderEventForwarder::channel();
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_evidence_dir(evidence.path()),
+        engine,
+    );
+    monitor.set_event_emitter(Arc::new(forwarder));
+    monitor.start_command(PID, "secretive --flag").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+
+    let results = check_until_decided(&mut monitor, Duration::from_secs(10));
+    let conclusion = results
+        .last()
+        .and_then(|r| r.conclusion.clone())
+        .unwrap_or_else(|| panic!("{results:?}"));
+    assert_eq!(conclusion.category, BlockedCategory::Unknown);
+    assert!(conclusion.degraded);
+    let raw = std::fs::read_to_string(conclusion.bundle_path.expect("persisted")).expect("read");
+    assert!(raw.contains("could not inspect"), "{raw}");
+    assert_eq!(
+        drain_ladder(&mut ladder).iter().filter(|e| e.is_conclusion()).count(),
+        1
+    );
+}
+
+/// A diagnosis that overruns its hard cap (a platform read that never
+/// returns) is abandoned after a grace period, and the stall is concluded on
+/// degraded evidence rather than never.
+#[test]
+fn test_an_overrunning_diagnosis_is_abandoned_and_concluded() {
+    use ah_hang_diag::{
+        BlockedCategory, DiagnosticLevel, EngineConfig, HangDiagnosticEngine, MockBackend,
+        engine::LevelFindings,
+    };
+
+    const PID: u32 = 4_000_321;
+    let backend = MockBackend::new().with_process(PID, 1, "wedged").with_overrunning_level(
+        PID,
+        DiagnosticLevel::L0,
+        LevelFindings::default(),
+        Duration::from_secs(60),
+    );
+    let engine = Arc::new(HangDiagnosticEngine::new(
+        Arc::new(backend),
+        EngineConfig::default().with_total_budget(Duration::from_millis(100)),
+    ));
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let (forwarder, mut ladder) = LadderEventForwarder::channel();
+    let mut monitor = AntiHaltingMonitor::with_engine(
+        AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_evidence_dir(evidence.path()),
+        engine,
+    );
+    monitor.set_event_emitter(Arc::new(forwarder));
+    monitor.start_command(PID, "wedged").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+
+    let started = Instant::now();
+    let results = check_until_decided(&mut monitor, Duration::from_secs(20));
+    let conclusion = results
+        .last()
+        .and_then(|r| r.conclusion.clone())
+        .unwrap_or_else(|| panic!("the stall was concluded: {results:?}"));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "abandoned after budget + grace, not after the wedged level: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(conclusion.category, BlockedCategory::Unknown);
+    assert!(conclusion.degraded);
+    assert!(!monitor.diagnosis_in_flight());
+    let raw = std::fs::read_to_string(conclusion.bundle_path.expect("persisted")).expect("read");
+    assert!(raw.contains("did not finish"), "{raw}");
+    assert_eq!(
+        drain_ladder(&mut ladder).iter().filter(|e| e.is_conclusion()).count(),
+        1
+    );
+}
+
+/// `[anti_halting.diagnostics] store_artifacts = false` concludes the stall
+/// without persisting a bundle.
+#[test]
+fn test_store_artifacts_disabled_concludes_without_a_bundle() {
+    use ah_hang_diag::{Classification, HangEvidenceBundle};
+
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let diagnostics = DiagnosticsConfig {
+        store_artifacts: false,
+        ..DiagnosticsConfig::default()
+    };
+    let mut monitor = AntiHaltingMonitor::new(
+        AntiHaltingConfig::default()
+            .with_evidence_dir(evidence.path())
+            .with_diagnostics(diagnostics),
+    );
+    monitor.start_command(7, "sleep 1000").expect("start");
+    let conclusion = monitor
+        .conclude_stall(HangEvidenceBundle::new(7, Classification::unknown()))
+        .expect("conclude");
+    assert!(conclusion.bundle_path.is_none());
+    assert!(walk_files(evidence.path()).is_empty());
 }

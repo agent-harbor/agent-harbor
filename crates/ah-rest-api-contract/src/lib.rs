@@ -44,7 +44,9 @@ pub use recording::*;
 pub use speculation::*;
 pub use sudo::*;
 pub use switch_os::{
+    AccountPortability, SwitchOsAccountHandoff, SwitchOsAccountPlan, SwitchOsAccountPlanError,
     SwitchOsFence, SwitchOsFencedFile, SwitchOsMaterialization, SwitchOsRequest, SwitchOsResponse,
+    SwitchOsTargetAccount, TargetAccountCandidate, plan_switch_os_account,
 };
 pub use types::*;
 
@@ -155,6 +157,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionDispatcherRestartedEvent,
             SessionAntiHaltingResumeConfirmedEvent,
             SessionLeadershipMigratedEvent,
+            SessionWaitingForRateLimitResetEvent,
+            SessionRateLimitWaitCompletedEvent,
+            SessionAccountSwitchedEvent,
             SessionAgentQuestionKind,
             SessionAgentQuestionOption,
             SessionAgentQuestionEvent,
@@ -544,7 +549,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             switch_os::SwitchOsFence,
             switch_os::SwitchOsFencedFile,
             switch_os::SwitchOsResponse,
-            switch_os::SwitchOsMaterialization
+            switch_os::SwitchOsMaterialization,
+            switch_os::SwitchOsAccountHandoff,
+            switch_os::SwitchOsTargetAccount,
+            switch_os::AccountPortability
         ))
     )]
     struct ApiDoc;

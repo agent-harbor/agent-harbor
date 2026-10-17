@@ -65,6 +65,7 @@ fn operation(task_id: &str, operation_id: &str, key: &str) -> TaskOperationRow {
         document: format!("{{\"operation\":\"{operation_id}\"}}"),
         created_at: "2026-10-09T00:00:00Z".to_string(),
         updated_at: "2026-10-09T00:00:00Z".to_string(),
+        wait: None,
     }
 }
 
@@ -414,6 +415,7 @@ fn operation_row(
             result: None,
             error: None,
             receipts: Vec::new(),
+            pinned: None,
             created_by: OperationCaller {
                 role: "manager".to_string(),
                 subject: format!("manager:{task_id}"),
@@ -426,6 +428,8 @@ fn operation_row(
         dispatch_claim: None,
         next_event_seq: 0,
         stored_revision: None,
+        execution_report: None,
+        effect_nonce: None,
     };
     stored.push_event(OperationEventKind::IntentRecorded, at, None, None, None);
     stored.record.status = status;
@@ -488,6 +492,12 @@ async fn seed_session(
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         })
         .await
         .context("persist the session")?;

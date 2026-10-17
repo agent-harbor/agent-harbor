@@ -418,7 +418,15 @@ impl ResolvedExecutionContract {
 
     /// Resolve the session's repository LLM policy over its governed
     /// repositories and record it (or the refusal) on the contract.
-    fn apply_repo_llm_policy(&mut self, inputs: &RepoLlmPolicyInputs) {
+    ///
+    /// Public because the server applies it *later* than a client does. A
+    /// client knows the inputs before it resolves the contract and passes them
+    /// as [`LaunchSettings::repo_llm_policy`]; the server derives them from the
+    /// dependency closure, and the closure is planned from the contract body's
+    /// `projects`, so at resolution time they cannot exist yet. It calls this
+    /// once the closure is planned and before `seal`, which is where a
+    /// disjoint policy becomes a refusal either way.
+    pub fn apply_repo_llm_policy(&mut self, inputs: &RepoLlmPolicyInputs) {
         let body = self.body();
         let agent = single_agent(&body);
         self.llm_policy_inputs = Some(inputs.clone());

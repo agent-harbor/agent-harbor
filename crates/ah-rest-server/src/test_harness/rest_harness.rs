@@ -144,7 +144,34 @@ impl RestHarness {
         Self::start_inner(controller, config, None, None, Some(switch_os)).await
     }
 
+    /// Every `start_*` constructor funnels through here.
+    ///
+    /// The server-construction future (the full [`AppState`] plus
+    /// [`Server::with_state`]) is tens of KiB, and an unoptimized build copies
+    /// a future several times on the stack of each `async fn` that holds it
+    /// inline. A `#[tokio::test]` thread has a 2 MiB stack and polls the test
+    /// body on it, so a test that starts several servers (one per restart, as
+    /// `oss_named_api_keys` does) overflowed it once `AppState` grew. Boxing
+    /// the construction keeps every caller's future, and the frames that hold
+    /// it, a pointer wide.
     async fn start_inner(
+        controller: Arc<dyn TaskController>,
+        config: ServerConfig,
+        onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
+        credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
+        switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
+    ) -> Self {
+        Box::pin(Self::start_inner_unboxed(
+            controller,
+            config,
+            onboarding,
+            credentials,
+            switch_os,
+        ))
+        .await
+    }
+
+    async fn start_inner_unboxed(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
         onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,

@@ -253,6 +253,11 @@ mod tests {
                                 | "claude-acp"
                                 | "grok-session.tar.gz"
                                 | "claude-stop-hook"
+                                // Claude Code's `User-Agent` product token
+                                // (`claude-cli/<version>`), which the monitor
+                                // bootstrap reads the requesting agent's
+                                // version from.
+                                | "claude-cli"
                         );
                         if !fixture && !non_model && !protocol_identifier {
                             violations.push(format!("{}: {}", path.display(), &found[1]));

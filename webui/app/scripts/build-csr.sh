@@ -137,10 +137,13 @@ const viteManifest = JSON.parse(fs.readFileSync('dist/client/.vite/manifest.json
 
 // Find the client entry point and CSS file
 const clientEntry = Object.entries(viteManifest).find(([key]) => key === 'virtual:$vinxi/handler/client');
-const cssFile = Object.values(viteManifest).find(entry => entry.css && entry.css.length > 0);
-
+// The global stylesheet is the client entry's own CSS. Route chunks that
+// import CSS also carry a `css` list in the manifest (and their key can sort
+// first), so taking the first manifest entry with CSS would link a route's
+// stylesheet instead of the app's and leave the whole UI unstyled.
+const clientCssList = clientEntry && Array.isArray(clientEntry[1].css) ? clientEntry[1].css : [];
 const clientJs = clientEntry ? clientEntry[1].file : 'assets/client.js';
-const clientCss = cssFile && cssFile.css ? cssFile.css[0] : 'assets/client.css';
+const clientCss = clientCssList.length > 0 ? clientCssList[0] : 'assets/client.css';
 
 const html = `<!DOCTYPE html>
 <html lang="en">

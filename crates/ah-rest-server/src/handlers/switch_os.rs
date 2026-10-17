@@ -165,7 +165,7 @@ pub async fn switch_os_session(
     );
 
     // --- (1) M1/M3 handoff -------------------------------------------------
-    let orchestrator = SwitchOsOrchestrator::new(
+    let mut orchestrator = SwitchOsOrchestrator::new(
         state.db.pool().clone(),
         state.session_store.clone(),
         tenant_ctx.clone(),
@@ -174,6 +174,9 @@ pub async fn switch_os_session(
     )
     .with_team(team_ctx.team().cloned())
     .with_fleet_optimization(wiring.placement.clone(), wiring.publisher.clone());
+    if let Some(portability) = wiring.account_portability.clone() {
+        orchestrator = orchestrator.with_account_portability(portability);
+    }
 
     let outcome = orchestrator
         .handle_switch_os(HandoffRequest {
@@ -183,6 +186,8 @@ pub async fn switch_os_session(
             pinned_executor: payload.executor.clone(),
             flushed_seq: payload.flushed_seq,
             fenced_snapshot_id,
+            allow_account_switch: payload.allow_account_switch,
+            account_handoff: payload.account_handoff.clone(),
         })
         .await?;
 
@@ -218,6 +223,7 @@ pub async fn switch_os_session(
         published_blobs: outcome.published_blobs,
         materialization,
         continued,
+        target_account: outcome.target_account,
     }))
 }
 

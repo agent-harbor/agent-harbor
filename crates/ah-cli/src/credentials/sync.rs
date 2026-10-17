@@ -158,6 +158,13 @@ pub async fn run_sync_command(
             )
             .await
             .context("seal registry credentials into the vault before pushing")?;
+            if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
+                if let Ok(bp_report) =
+                    vault_bridge::reconcile_browser_profiles_into_vault(&mut vault, &profiles_dir)
+                {
+                    bridge.merge(bp_report);
+                }
+            }
         } else {
             bridge.warnings.push(
                 "vault is locked, so credentials added or refreshed since they were last sealed \
@@ -179,10 +186,22 @@ pub async fn run_sync_command(
     let report = client.sync_once(&mut vault, direction).await?;
 
     if pulls && vault.is_unlocked() {
+        let mut to_materialize = report.pulled.clone();
+        if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
+            for id in &report.unchanged {
+                if let Some(rest) = id.strip_prefix("acct_") {
+                    if let Some(profile_name) = rest.strip_suffix("_browser-profile") {
+                        if !profiles_dir.join(profile_name).join("metadata.json").exists() {
+                            to_materialize.push(id.clone());
+                        }
+                    }
+                }
+            }
+        }
         let materialized = vault_bridge::materialize_into_registry(
             &mut vault,
             credentials_config,
-            &report.pulled,
+            &to_materialize,
             &previous,
             passphrase.as_deref(),
         )
@@ -211,8 +230,8 @@ fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {
+    let catalog = crate::server_catalog::load_user_catalog(&config.paths.user).unwrap_or_default();
     if let Some(name) = server_arg {
-        let catalog = crate::server_catalog::load_catalog(&config.paths.user).unwrap_or_default();
         if let Some(entry) = catalog.get(name) {
             // `api_key_file` (preferred) then inline `api_key`; other modes
             // resolve to no key without touching any file.
@@ -221,8 +240,26 @@ fn resolve_sync_target(
                 .map_err(|err| anyhow::anyhow!("server '{name}': {err}"))?;
             return Ok((entry.url.clone(), api_key));
         }
+        if let Some((catalog_name, entry)) = catalog
+            .iter()
+            .find(|(_, entry)| entry.url.trim_end_matches('/') == name.trim_end_matches('/'))
+        {
+            let api_key = entry
+                .resolve_api_key()
+                .map_err(|err| anyhow::anyhow!("server '{catalog_name}': {err}"))?;
+            return Ok((entry.url.clone(), api_key));
+        }
     }
     let url = crate::login::resolve_server(server_arg, config)?;
+    if let Some((catalog_name, entry)) = catalog
+        .iter()
+        .find(|(_, entry)| entry.url.trim_end_matches('/') == url.trim_end_matches('/'))
+    {
+        let api_key = entry
+            .resolve_api_key()
+            .map_err(|err| anyhow::anyhow!("server '{catalog_name}': {err}"))?;
+        return Ok((entry.url.clone(), api_key));
+    }
     Ok((url, None))
 }
 

@@ -26,6 +26,7 @@ FLAKE_LOCK = ROOT / "flake.lock"
 JUSTFILE = ROOT / "Justfile"
 BENCHMARK_RUNNER = ROOT / "scripts" / "run-ci-benchmarks.sh"
 CONTRACT_RUNNER = ROOT / "tests" / "devops-modules-ci-contract-test"
+RECLAIM_SCRIPT = ROOT / "scripts" / "ci-reclaim-nix-store.sh"
 PLATFORM_IDENTITY_ORACLES = (
     ROOT / "tests" / "ah_migrate_reproducibility_contract.py",
     ROOT / "tests" / "nix_flake_output_contract.py",
@@ -37,9 +38,12 @@ OLD_ACTION_PREFIX = "metacraft-labs/nixos-modules/.github/"
 # owns the reviewed per-workflow breakdown of these calls.
 EXPECTED_SETUP_CALLS = 58
 
-# The runner housekeeping steps call `nix-collect-garbage`, and every such call
-# is deliberately suffixed with `|| true` so that a failed reclamation never
-# fails the build. That resilience has a cost: a MISSPELLED FLAG is swallowed
+# The runner housekeeping steps reclaim the store through
+# scripts/ci-reclaim-nix-store.sh, which calls `nix-collect-garbage` only when
+# the disk is low and never lets a failed reclamation fail the build. No
+# workflow calls it directly: the runners share their host's store, so an
+# unconditional per-job GC walked the whole host store on every job (see the
+# script's header). The script tolerates a failed collection by design. That resilience has a cost: a MISSPELLED FLAG is swallowed
 # too, so the garbage collection silently never happens and the runners slowly
 # fill up while CI still reports the step green. That is exactly what happened
 # with `--older-than`, which no Nix release has ever accepted -- the runners
@@ -54,10 +58,10 @@ GC_COMMAND = "nix-collect-garbage"
 GC_ALLOWED_FLAGS = frozenset(
     {"--delete-old", "-d", "--delete-older-than", "--max-freed", "--dry-run"}
 )
-EXPECTED_PLATFORM_REV = "4b120aa7935980f634d738b5a64d1023a3c07767"
+EXPECTED_PLATFORM_REV = "00a2fb30e202c9c27e102c17993329b58cbccfef"
 EXPECTED_PLATFORM_LOCKED_IDENTITY = {
-    "lastModified": 1792152694,
-    "narHash": "sha256-yGNApxAsKOQh0b/1osvdeHXi5nGuNdspY3bBraCRlN4=",
+    "lastModified": 1792229978,
+    "narHash": "sha256-zO/6M8jodM1fJbWCPWwgMtE/osjtI0jX2jX2EJTdelI=",
     "owner": "agent-harbor",
     "repo": "platform",
     "rev": EXPECTED_PLATFORM_REV,
@@ -259,28 +263,52 @@ def validate_sources(overrides: dict[Path, str] | None = None) -> None:
         f"expected {EXPECTED_SETUP_CALLS} exact setup-nix calls, found {setup_calls}",
     )
 
-    # Every `nix-collect-garbage` invocation is `|| true`-guarded, so a bogus
+    # Workflows reclaim through the script, never by calling the GC
+    # themselves: on a shared host store a direct call is a full walk of the
+    # host's store on every job.
+    for path, text in sorted(workflow_sources.items(), key=lambda item: item[0].name):
+        for number, line in enumerate(text.splitlines(), start=1):
+            require(
+                not re.search(rf"(?<![\w-]){GC_COMMAND}(?![\w-])", line),
+                f"{path.name}:{number}: calls {GC_COMMAND} directly; reclaim "
+                f"through {RECLAIM_SCRIPT.relative_to(ROOT)}, which collects "
+                f"only when the shared store is short of space",
+            )
+
+    # The reclaim script tolerates a failed `nix-collect-garbage`, so a bogus
     # flag cannot fail the step -- it just silently turns reclamation into a
     # no-op. Validate the flags statically instead, naming the offender and the
     # accepted set so the fix is obvious from the message alone.
-    for path, text in sorted(workflow_sources.items(), key=lambda item: item[0].name):
-        for number, line in enumerate(text.splitlines(), start=1):
-            stripped = line.strip()
-            if not stripped.startswith(GC_COMMAND):
+    reclaim_script = source_for(RECLAIM_SCRIPT, overrides)
+    gc_calls = 0
+    for number, line in enumerate(reclaim_script.splitlines(), start=1):
+        if line.lstrip().startswith("#"):
+            continue
+        # Only the command itself: at the start of a command, not a mention
+        # inside a message such as the script's own warning.
+        match = re.search(
+            rf"(?:^|[;&|!]|\bif|\bthen)\s*{GC_COMMAND}\s(?P<args>[^;|&]*)", line
+        )
+        if match is None:
+            continue
+        gc_calls += 1
+        for token in match.group("args").split():
+            if not token.startswith("-"):
                 continue
-            for token in stripped.split():
-                if not token.startswith("-"):
-                    continue
-                flag = token.split("=", 1)[0]
-                require(
-                    flag in GC_ALLOWED_FLAGS,
-                    f"{path.name}:{number}: {GC_COMMAND} got unsupported flag "
-                    f"{flag!r}; Nix accepts only "
-                    f"{', '.join(sorted(GC_ALLOWED_FLAGS))}. Note the `|| true` "
-                    f"on this line means Nix's own 'unrecognised flag' error "
-                    f"CANNOT fail the step -- reclamation would silently "
-                    f"become a no-op. Did you mean '--delete-older-than'?",
-                )
+            flag = token.split("=", 1)[0]
+            require(
+                flag in GC_ALLOWED_FLAGS,
+                f"{RECLAIM_SCRIPT.name}:{number}: {GC_COMMAND} got unsupported "
+                f"flag {flag!r}; Nix accepts only "
+                f"{', '.join(sorted(GC_ALLOWED_FLAGS))}. The script tolerates "
+                f"a failed collection, so Nix's own 'unrecognised flag' "
+                f"error CANNOT fail the step -- reclamation would silently "
+                f"become a no-op. Did you mean '--delete-older-than'?",
+            )
+    require(
+        gc_calls >= 1,
+        f"{RECLAIM_SCRIPT.name} must call {GC_COMMAND}, or nothing reclaims a full store",
+    )
 
     require(
         flake.count('nixos-modules.url = "github:metacraft-labs/devops-modules";') == 1,
@@ -598,11 +626,11 @@ def source_mutation_tests() -> int:
     # typo: it is `|| true`-guarded, so it produced a green step while Nix
     # rejected the flag and reclaimed nothing. Each mutation must be caught
     # STATICALLY, because no runtime signal exists to catch it.
-    gc_workflow = WORKFLOW_DIR / "nix-ci.yml"
+    gc_workflow = RECLAIM_SCRIPT
     gc_text = read(gc_workflow)
     require(
-        gc_text.count(f"{GC_COMMAND} --delete-older-than") >= 2,
-        "nix-ci.yml must retain its reclamation calls for this mutation to bite",
+        gc_text.count(f"if ! {GC_COMMAND} --delete-older-than") == 1,
+        f"{RECLAIM_SCRIPT.name} must retain its reclamation call for this mutation to bite",
     )
     for bogus, label in (
         ("--older-than", "the historical unrecognised-flag typo"),
@@ -612,7 +640,9 @@ def source_mutation_tests() -> int:
         expect_rejected(
             {
                 gc_workflow: gc_text.replace(
-                    f"{GC_COMMAND} --delete-older-than", f"{GC_COMMAND} {bogus}", 1
+                    f"if ! {GC_COMMAND} --delete-older-than",
+                    f"if ! {GC_COMMAND} {bogus}",
+                    1,
                 )
             },
             f"nix-collect-garbage {bogus} ({label})",
@@ -625,12 +655,44 @@ def source_mutation_tests() -> int:
     validate_sources(
         {
             gc_workflow: gc_text.replace(
-                f"{GC_COMMAND} --delete-older-than 2d",
-                f"{GC_COMMAND} --delete-older-than 2d --max-freed 1000000 --dry-run",
+                f'{GC_COMMAND} --delete-older-than "$generations_older_than"',
+                f'{GC_COMMAND} --delete-older-than "$generations_older_than" '
+                "--max-freed 1000000 --dry-run",
                 1,
             )
         }
     )
+
+    # A workflow that goes back to collecting unconditionally, the way every
+    # job did before the shared-store walks were found, is refused; so is a
+    # script that no longer collects at all.
+    nix_ci = WORKFLOW_DIR / "nix-ci.yml"
+    nix_ci_text = read(nix_ci)
+    reclaim_call = "scripts/ci-reclaim-nix-store.sh --min-free-gib 15"
+    require(
+        reclaim_call in nix_ci_text,
+        "nix-ci.yml must reclaim through the script for this mutation to bite",
+    )
+    expect_rejected(
+        {
+            nix_ci: nix_ci_text.replace(
+                reclaim_call,
+                f"{GC_COMMAND} --delete-older-than 2d || true\n          {reclaim_call}",
+                1,
+            )
+        },
+        "a workflow calling nix-collect-garbage directly",
+    )
+    mutations += 1
+    expect_rejected(
+        {
+            gc_workflow: gc_text.replace(
+                f"if ! {GC_COMMAND} --delete-older-than", "if ! true --delete-older-than", 1
+            )
+        },
+        "a reclaim script that never collects",
+    )
+    mutations += 1
 
     bench_job = job_block(benchmark, "bench", "benchmarks.yml")
     token = step_block(

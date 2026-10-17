@@ -823,6 +823,8 @@ impl LocalTaskHarness {
             // not surfaced as a TestEvent (the harness asserts on the scenario
             // TimelineEvent stream, not this bridged event).
             SessionEvent::AgentQuestion { .. } => None,
+            // Account-affinity lifecycle events carry no scenario-visible output.
+            SessionEvent::SessionAccount { .. } => None,
         }
     }
 

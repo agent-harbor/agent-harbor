@@ -136,6 +136,43 @@ pub struct ProgressChannel {
     feed: Option<Arc<ah_local_db::Database>>,
 }
 
+/// The [`ah_notification_routing::RateLimitWaitGate`] over the daemon
+/// database: a session is waiting when its durable event log (or that of a
+/// session it spawned) ends in an active `SessionWaitingForRateLimitReset`.
+struct DurableRateLimitWaitGate {
+    database: Arc<ah_local_db::Database>,
+}
+
+#[async_trait::async_trait]
+impl ah_notification_routing::RateLimitWaitGate for DurableRateLimitWaitGate {
+    async fn waiting_until(&self, org_id: &str, session_id: &str) -> Option<u64> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        match ah_local_db::active_rate_limit_wait_in_tree(
+            &self.database,
+            org_id,
+            ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
+            session_id,
+            now_ms,
+        )
+        .await
+        {
+            Ok(wait) => wait.map(|wait| wait.reset_at_ms),
+            Err(error) => {
+                debug!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    session_id,
+                    "could not read the session's rate-limit wait-out state: {error}"
+                );
+                None
+            }
+        }
+    }
+}
+
 impl ProgressChannel {
     /// Publish into `queue` on behalf of `recipient_session` inside `org_id`.
     ///
@@ -160,6 +197,13 @@ impl ProgressChannel {
     /// feed of `database` (normally the same file the queue lives in).
     #[must_use]
     pub fn with_feed(mut self, database: Arc<ah_local_db::Database>) -> Self {
+        // RAR5: the same database holds the sessions' durable event logs, so
+        // the channel's watchdogs pause while a subject session (or a worker
+        // it spawned) waits out its account's rate/usage limit.
+        self.progress =
+            self.progress.with_rate_limit_wait_gate(Arc::new(DurableRateLimitWaitGate {
+                database: database.clone(),
+            }));
         self.feed = Some(database);
         self
     }

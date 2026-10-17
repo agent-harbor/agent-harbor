@@ -162,7 +162,9 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
 
 ## URL shapes (required)
 
-- `agent-harbor://task/<id>` → Open task result page for ID
+- `agent-harbor://task/<id>` → Open task result page for ID (a coding-task id,
+  or a chat-history session id `<provider>:<profile>:<thread>`, which the same
+  WebUI page serves; see "URL Forms and Validation")
 - `agent-harbor://task/<id>?tui=1` → Also launch the TUI follow view
 - `agent-harbor://task/<id>?feedback=<feedback_id>` → Open the task page with that
   feedback request open (`/tasks/<id>?feedback=<feedback_id>`, the route a
@@ -339,6 +341,15 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
   - `agent-harbor://create?spec=<payload>` → optional fast path to create and queue a task from a payload
 - Validation:
   - `<id>` / `<session_id>` MUST be `^[A-Za-z0-9_-]{6,128}$` (ULID/UUID/slug subset). Reject otherwise.
+  - Exception for `task/<id>`: because the WebUI `/tasks/<id>` page also serves
+    chat-history sessions, `<id>` MAY instead be a chat-history session id
+    `<provider>:<profile>:<thread>` matching
+    `^[a-z0-9][a-z0-9_-]{0,31}:[a-z0-9][a-z0-9_@.-]{0,62}:[A-Za-z0-9_-]{1,128}$`
+    and not containing `..` (`<profile>` follows the agent-browser-profile name
+    rule, so email-named profiles are allowed). The path segment is
+    percent-decoded exactly once before validation (malformed escapes are
+    rejected), and the id is re-encoded as a single path segment when building
+    the WebUI route (`/tasks/<provider>%3A<profile>%3A<thread>`).
   - Reject unknown hosts and extra path segments.
   - The `st` token is opaque and passed through unchanged (it is **not** validated
     as an id); missing `st` is tolerated (the viewer resolves it or shows a

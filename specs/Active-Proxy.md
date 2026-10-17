@@ -1149,6 +1149,82 @@ Audit retention, encryption, export, and redaction follow
 [LLM Request Capture](LLM-Request-Capture.md) and
 [AHR Event Fusion](AHR-Event-Fusion.md).
 
+### Synthesized turns
+
+A turn the proxy answers itself has no provider-original item, and its audit
+record says so rather than leaving the field absent. The one such turn today is
+the first-response `ah agent monitor` bootstrap
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
+It is recorded **before** delivery, in an append-only JSONL ledger, as an
+`agent-harbor.synthesized-turn.v1` record carrying:
+
+- `origin: agent_harbor_synthesized` and `provider_original: null`;
+- the session, agent, agent version, requesting `User-Agent`, wire format and
+  streaming flag;
+- the synthetic message id and tool-use id, the tool and its input;
+- the exact delivered bytes and their SHA-256.
+
+A separate record marks the first time the agent's next request carried the
+turn's result, and the proxy folded it into the request sent upstream. That
+record is the next-request convergence outcome. A turn the ledger cannot record
+is not delivered. The response carries `x-agent-harbor-synthesized`, and no
+synthesized turn is reported as provider output, as an LLM API call, or as model
+tool use. The ledger holds only what Agent Harbor wrote, never request content,
+so it is kept under every session trust class.
+
+### Injected notes
+
+The Active Proxy also **adds** to provider output: the `proxy-inject` delivery
+tier appends an Agent Harbor system note carrying a session's queued
+notification events to an upstream response
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md#active-proxy-delivery-proxy-inject)).
+That is not a correction — no provider item is changed, and the note is never
+presented as the model's — but it puts Agent Harbor bytes into a provider
+response, so the provider-original response must stay recoverable and the note
+must stay distinguishable from it. Hiding either from trusted audit is a
+non-goal.
+
+- **Insertion only.** The note goes at a structured-item boundary, after
+  everything the model produced, in the response's own wire format. Every
+  provider byte reaches the agent unchanged and in order. The one exception is
+  a Chat Completions JSON `content: null`, which the note's text replaces, and
+  the record names it. Provider identifiers, tool calls, ordering and the stop
+  reason are untouched (§ "Identifier preservation").
+- **Recorded before delivery** in the synthesized-turn ledger as an
+  `agent-harbor.synthesized-turn.v1` record of kind `notification_note`, with
+  `origin: agent_harbor_injected`. It holds the note id, the notification ids
+  and each event's kind and trust, the wire and streaming flag, the claiming
+  route, and the exact inserted bytes with their SHA-256. A `provider_original`
+  object gives the provider's response id, `modified: false`, the offset in the
+  provider's (shielded) bytes where the note was inserted, and the provider
+  bytes it replaced, if any. On a WebSocket the offset counts provider messages
+  (`offset_unit: websocket_messages`), and the note is its own messages. Taking
+  the recorded bytes out at that offset gives
+  back exactly what the provider sent, and the trusted capture stores those
+  bytes as received. The record holds the note as delivered, including the
+  event text it quotes from the session's own queue; like the rest of the ledger it
+  holds no request or response content. A note the ledger cannot record is not
+  delivered. A proxy path that holds the whole response (the managed proxy)
+  checks that the noted body is still one its agent can read **before** it
+  claims the note's events and records the note, so a body that would fail
+  that check consumes nothing and the provider's body is delivered instead.
+- **Next-request convergence.** When the agent replays the note, the proxy folds
+  it out of the model's turn into the following turn before the request goes
+  upstream. So the provider is sent its own turn back, and the model is shown
+  the note as Agent Harbor's text, not its own. When the client continues
+  the noted response by `previous_response_id` (OpenAI Responses, including
+  over a WebSocket) and so never replays it, the proxy carries the note into
+  that request as a user message instead. The record keeps the note's text, so
+  a restarted proxy can still carry and fold it. Every proxy path folds only
+  notes whose id and text match a record in the session's ledger: note-shaped
+  text the model wrote stays its own. A path handed no note spec folds by the
+  session's ledger when it knows where it is (the transparent-capture proxy's
+  capture directory), and otherwise folds nothing. A
+  `notification_note_folded` record marks the first such request.
+- **Never reported as provider output.** Expected tool events and LLM API call
+  records are taken from the provider's response. The managed proxy keeps the
+  provider's response beside the noted one for exactly those consumers.
+
 ## Modes and failure behavior
 
 | Mode      | Behavior                                                                            |

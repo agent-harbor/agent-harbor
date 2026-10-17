@@ -2899,6 +2899,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2957,6 +2958,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -4593,6 +4595,7 @@ exit 17
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

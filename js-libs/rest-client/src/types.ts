@@ -1336,6 +1336,55 @@ export interface SessionResumedEvent {
   type: 'session_resumed';
   deliverer: 'human' | 'manager' | 'system';
   participant_id?: string;
+  /**
+   * The account the resumed process is re-bound to: the session's persisted
+   * `associated_account` (RAR4). Absent for a session on ambient credentials.
+   */
+  associatedAccount?: string;
+  timestamp: number;
+}
+
+/**
+ * The automated credential switcher is waiting out a rate/usage limit on the
+ * session's associated account instead of switching away from it (RAR5), so
+ * the account's warm prompt cache survives. Matches the Rust
+ * `SessionWaitingForRateLimitResetEvent`.
+ */
+export interface SessionWaitingForRateLimitResetEvent {
+  type: 'session_waiting_for_rate_limit_reset';
+  /** The limited (and preserved) account label. */
+  account: string;
+  /** Its upstream provider (`anthropic`, `openai`, ...), when known. */
+  provider?: string;
+  /** The exhausted limit window (`5h`, `7d`, ...), when known. */
+  limitWindow?: string;
+  /** The limit's reset time, Unix milliseconds. */
+  resetAtMs: number;
+  /** The planned wait, seconds. */
+  waitSeconds: number;
+  mode: 'hold_in_flight' | 'park_dormant';
+  timestamp: number;
+}
+
+/** A rate/usage-limit wait-out finished (RAR5). */
+export interface SessionRateLimitWaitCompletedEvent {
+  type: 'session_rate_limit_wait_completed';
+  account: string;
+  outcome: 'resumed_same_account' | 'cancelled' | 'switched_after_retry_failure';
+  timestamp: number;
+}
+
+/**
+ * The session was re-bound to another account, updating its durable
+ * `associated_account` (RAR4 resume / `switch-os` fallbacks, RAR5 runtime
+ * switching). Account labels only, never credential material.
+ */
+export interface SessionAccountSwitchedEvent {
+  type: 'session_account_switched';
+  fromAccount?: string;
+  toAccount: string;
+  provider?: string;
+  reason: 'rate_limit' | 'auth_failure' | 'resume_account_unavailable' | 'executor_migration';
   timestamp: number;
 }
 
@@ -1360,6 +1409,9 @@ export type SessionEvent =
   | SessionAgentQuestionEvent
   | SessionAwaitingInputEvent
   | SessionResumedEvent
+  | SessionWaitingForRateLimitResetEvent
+  | SessionRateLimitWaitCompletedEvent
+  | SessionAccountSwitchedEvent
   | LinkSpansEvent;
 
 /**

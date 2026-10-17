@@ -367,6 +367,12 @@ fn test_session_record(
         starting_point_selection_kind: None,
         starting_point_artifact_identity: None,
         starting_point_fallback_reason: None,
+        associated_account: None,
+        associated_provider: None,
+        account_lineage: Vec::new(),
+        effective_allowed_providers: None,
+        effective_allowed_accounts: None,
+        history_exposed_repositories: Vec::new(),
     }
 }
 
@@ -813,6 +819,12 @@ async fn rest_show_and_list_reconcile_stale_sql_session_with_running_recording()
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         })
         .await
         .expect("insert stale SQL session row");
@@ -967,6 +979,12 @@ async fn rest_task_detail_and_sessions_reconcile_stale_sql_session_with_running_
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         })
         .await
         .expect("insert stale SQL session row");

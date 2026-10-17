@@ -1487,6 +1487,33 @@ pub enum ProviderHostScope {
     HermeticTestOnly,
 }
 
+/// The provider hosts a remote LLM proxy intercepts: the single source for
+/// both its route table and the name constraints of its CA.
+///
+/// This is the union, over every [`AgentSoftware`] variant, of the
+/// [`ProviderModel::production_redirect_hosts`] that are **not**
+/// [`ProviderHost::forward_only`]. Forward-only hosts (OAuth and bootstrap
+/// endpoints such as `auth.x.ai`) carry no credential the proxy injects, so a
+/// remote proxy does not terminate TLS for them and its CA must not be able to
+/// impersonate them. `HermeticTestOnly` hosts are excluded because production
+/// does not route them at all.
+///
+/// The result is deduplicated and sorted, so it does not depend on the order
+/// of [`AgentSoftware::all`] or of the per-agent host tables. Deriving the
+/// route table and the CA's permitted DNS subtrees from this one function is
+/// what keeps them from drifting apart
+/// (`specs/Remote-LLM-Proxy.md` § The proxy service; RFC 5280 §4.2.1.10,
+/// <https://www.rfc-editor.org/rfc/rfc5280#section-4.2.1.10>).
+pub fn remote_proxy_intercept_hosts() -> Vec<&'static str> {
+    let hosts: std::collections::BTreeSet<&'static str> = AgentSoftware::all()
+        .iter()
+        .flat_map(|agent| agent.provider_model().production_redirect_hosts())
+        .filter(|provider_host| !provider_host.forward_only)
+        .map(|provider_host| provider_host.host)
+        .collect();
+    hosts.into_iter().collect()
+}
+
 /// Software and version combination for an agent
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -2579,6 +2606,60 @@ mod tests {
                 .find(|h| h.host == host)
                 .expect("inference host present");
             assert!(!h.forward_only, "{host} must be backend-serviced");
+        }
+    }
+
+    #[test]
+    fn remote_proxy_intercept_hosts_is_sorted_union_of_backend_serviced_production_hosts() {
+        let hosts = super::remote_proxy_intercept_hosts();
+        // Pinned so a change to any per-agent host table shows up here as an
+        // explicit decision about what the remote proxy's CA may impersonate.
+        assert_eq!(
+            hosts,
+            vec![
+                "api.anthropic.com",
+                "api.openai.com",
+                "api.x.ai",
+                "api2.cursor.sh",
+                "businessaicode.googleapis.com",
+                "chatgpt.com",
+                "cli-chat-proxy.grok.com",
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                "generativelanguage.googleapis.com",
+                "opencode.ai",
+            ]
+        );
+        let mut sorted = hosts.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(hosts, sorted, "result must be sorted and deduplicated");
+
+        // A host is intercepted iff some agent routes it in production as a
+        // backend-serviced (not forward-only) host.
+        let backend_serviced_in_production = |host: &str| {
+            AgentSoftware::all().iter().any(|agent| {
+                agent
+                    .provider_model()
+                    .production_redirect_hosts()
+                    .any(|h| h.host == host && !h.forward_only)
+            })
+        };
+        for agent in AgentSoftware::all() {
+            for provider_host in agent.provider_model().connect_redirect_hosts() {
+                assert_eq!(
+                    hosts.contains(&provider_host.host),
+                    backend_serviced_in_production(provider_host.host),
+                    "{agent:?} host {}",
+                    provider_host.host
+                );
+            }
+        }
+        for excluded in ["auth.x.ai", "oauth2.googleapis.com", "ampcode.com"] {
+            assert!(
+                !hosts.contains(&excluded),
+                "{excluded} must not be intercepted"
+            );
         }
     }
 

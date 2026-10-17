@@ -85,9 +85,19 @@ pub struct AskArgs {
     #[arg(value_name = "QUESTION")]
     pub question: Option<String>,
 
-    /// Read question from a file.
-    #[arg(long, value_name = "FILE", conflicts_with = "question")]
+    /// Read question (or attached document) from a file. When combined with a
+    /// positional `QUESTION`, the file content is prepended before `QUESTION`.
+    #[arg(long, value_name = "FILE")]
     pub prompt_file: Option<std::path::PathBuf>,
+
+    /// Attach one or more files as context prepended before the question.
+    #[arg(
+        short = 'f',
+        long = "file",
+        visible_alias = "attach-file",
+        value_name = "FILE"
+    )]
+    pub files: Vec<std::path::PathBuf>,
 
     /// Use a specific chat service, skipping auto-selection.
     #[arg(long, value_name = "SERVICE")]
@@ -141,13 +151,25 @@ pub struct AskArgs {
     /// neither reads nor writes cross-conversation memory (e.g. ChatGPT's
     /// Memory) and the chat is not saved to history.
     ///
-    /// This isolates each query — crucial for batched review sweeps where
-    /// cross-conversation memory would otherwise bleed topic context across
-    /// calls. Absence keeps the normal memory-backed chat. Providers without a
-    /// temporary mode fall back to a normal chat (with a diagnostic). The
-    /// `--temporary` alias is equivalent.
-    #[arg(long, alias = "temporary")]
-    pub incognito: bool,
+    /// Defaults to `true` when invoked by an agent inside `IN_AGENT_SHELL`, and
+    /// `false` for interactive human invocations. Pass `--incognito` (or
+    /// `--incognito=yes`) to force temporary mode, or `--incognito=no` (or
+    /// `--no-incognito`) to keep the conversation in history even inside
+    /// `IN_AGENT_SHELL`. The `--temporary` alias is equivalent.
+    #[arg(
+        long,
+        alias = "temporary",
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        value_parser = parse_boolish_flag,
+    )]
+    pub incognito: Option<bool>,
+
+    /// Explicitly disable incognito / temporary mode (equivalent to `--incognito=no`).
+    #[arg(long, conflicts_with = "incognito", hide = true)]
+    pub no_incognito: bool,
 
     /// Continue the MOST RECENT conversation for the chosen service/profile,
     /// instead of starting a fresh chat, so the model keeps its prior context.
@@ -211,7 +233,7 @@ pub struct AskArgs {
     /// (slowest, most capable; requires an eligible subscription). This selects the
     /// reasoning *level* only; it is NOT the same as `--deep-research` (which turns on
     /// the service's separate multi-step Deep Research feature).
-    #[arg(long, group = "thinking")]
+    #[arg(long, visible_alias = "pro", group = "thinking")]
     pub deep_think: bool,
 
     // Deep research mode
@@ -401,11 +423,28 @@ impl AskArgs {
             continue_session: self.continue_session,
         };
 
-        // Resolve the browser engine (`--browser`). Absence keeps the default
-        // Electron-hosted automated browser; a name/path selects a real system
-        // Chromium driven via Playwright (opt-in Cloudflare-robust path).
-        let browser_engine =
-            crate::browser_engine::BrowserEngine::resolve(self.browser.as_deref())?;
+        let browser_arg = self
+            .browser
+            .clone()
+            .or_else(|| std::env::var("AH_BROWSER").ok().filter(|v| !v.trim().is_empty()));
+        let browser_engine = match browser_arg.as_deref() {
+            Some(arg) => crate::browser_engine::BrowserEngine::resolve(Some(arg))?,
+            None if cfg!(target_os = "linux")
+                && providers.iter().any(|p| {
+                    matches!(
+                        p,
+                        crate::provider_discovery::Provider::ChatService {
+                            service: ChatService::ChatGpt,
+                            ..
+                        }
+                    )
+                }) =>
+            {
+                crate::browser_engine::BrowserEngine::resolve(Some("chromium"))
+                    .unwrap_or(crate::browser_engine::BrowserEngine::Electron)
+            }
+            None => crate::browser_engine::BrowserEngine::Electron,
+        };
 
         // Query providers
         let query_config = QueryConfig {
@@ -415,7 +454,7 @@ impl AskArgs {
             thinking_level,
             continuation,
             browser_engine,
-            incognito: self.incognito,
+            incognito: self.resolve_incognito(),
             non_interactive: self.non_interactive,
             // The interactive CLI path: the developer's own agent credentials
             // are the credentials. A deployment that pins agents at its LLM
@@ -464,24 +503,68 @@ impl AskArgs {
         Ok(())
     }
 
-    /// Resolve the question from positional arg, file, or stdin.
+    /// Resolve whether this query should run in incognito / temporary mode.
+    ///
+    /// Precedence:
+    /// 1. Explicit `--no-incognito` -> `false`
+    /// 2. Explicit `--incognito` / `--incognito=<bool>` -> that boolean
+    /// 3. `IN_AGENT_SHELL` environment variable set (non-empty and not `0`/`false`/`no`) -> `true`
+    /// 4. Default -> `false`
+    pub fn resolve_incognito(&self) -> bool {
+        self.resolve_incognito_with_env(std::env::var("IN_AGENT_SHELL").ok().as_deref())
+    }
+
+    pub fn resolve_incognito_with_env(&self, in_agent_shell: Option<&str>) -> bool {
+        if self.no_incognito {
+            return false;
+        }
+        if let Some(explicit) = self.incognito {
+            return explicit;
+        }
+        in_agent_shell.map(str::trim).is_some_and(|v| {
+            !v.is_empty()
+                && !matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+        })
+    }
+
+    /// Resolve the question from attached files (`-f`/`--file`), `--prompt-file`,
+    /// positional `QUESTION`, or stdin.
+    #[allow(clippy::disallowed_methods)]
     fn resolve_question(&self) -> Result<String> {
-        // 1. Positional argument
-        if let Some(ref q) = self.question {
-            return Ok(q.clone());
+        let mut sections: Vec<String> = Vec::new();
+
+        for path in &self.files {
+            let content = std::fs::read_to_string(path)
+                .with_context(|| format!("Failed to read attached file: {}", path.display()))?;
+            if content.trim().is_empty() {
+                anyhow::bail!("Attached file is empty: {}", path.display());
+            }
+            sections.push(content);
         }
 
-        // 2. --prompt-file
         if let Some(ref path) = self.prompt_file {
             let content = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read prompt file: {}", path.display()))?;
             if content.trim().is_empty() {
                 anyhow::bail!("Prompt file is empty: {}", path.display());
             }
-            return Ok(content);
+            sections.push(content);
         }
 
-        // 3. Stdin (when piped, not a TTY)
+        if let Some(ref q) = self.question {
+            if !q.trim().is_empty() {
+                sections.push(q.clone());
+            }
+        }
+
+        if !sections.is_empty() {
+            return Ok(sections.join("\n\n---\n\n"));
+        }
+
+        // Stdin (when piped, not a TTY)
         if !atty::is(atty::Stream::Stdin) {
             let mut input = String::new();
             io::stdin().read_to_string(&mut input).context("Failed to read from stdin")?;
@@ -491,7 +574,7 @@ impl AskArgs {
             return Ok(input);
         }
 
-        // 4. No input provided
+        // No input provided
         anyhow::bail!(
             "No question provided.\n\n\
              Usage:\n  \
@@ -657,6 +740,16 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+fn parse_boolish_flag(raw: &str) -> std::result::Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "y" | "1" | "on" => Ok(true),
+        "false" | "no" | "n" | "0" | "off" => Ok(false),
+        other => Err(format!(
+            "invalid boolean value '{other}' (expected yes/no/true/false/1/0)"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,6 +792,31 @@ mod tests {
         let think = parse(&["--deep-think", "q"]);
         assert!(think.deep_think);
         assert!(!think.deep_research);
+
+        let pro = parse(&["--pro", "q"]);
+        assert!(pro.deep_think, "--pro is a visible alias for --deep-think");
+    }
+
+    #[test]
+    fn incognito_defaults_to_true_inside_agent_shell_unless_explicitly_overridden() {
+        let default_args = parse(&["What is 2+2?"]);
+        assert!(!default_args.resolve_incognito_with_env(None));
+        assert!(!default_args.resolve_incognito_with_env(Some("")));
+        assert!(!default_args.resolve_incognito_with_env(Some("0")));
+        assert!(default_args.resolve_incognito_with_env(Some("1")));
+        assert!(default_args.resolve_incognito_with_env(Some("true")));
+
+        let explicit_yes = parse(&["--incognito", "What is 2+2?"]);
+        assert!(explicit_yes.resolve_incognito_with_env(None));
+        assert!(explicit_yes.resolve_incognito_with_env(Some("1")));
+
+        let explicit_no = parse(&["--incognito=no", "What is 2+2?"]);
+        assert!(!explicit_no.resolve_incognito_with_env(None));
+        assert!(
+            !explicit_no.resolve_incognito_with_env(Some("1")),
+            "--incognito=no must override IN_AGENT_SHELL=1"
+        );
+        assert_eq!(explicit_no.question.as_deref(), Some("What is 2+2?"));
     }
 
     #[test]

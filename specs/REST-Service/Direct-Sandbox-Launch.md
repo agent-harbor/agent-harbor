@@ -172,6 +172,16 @@ The launcher records the status in a file the server names with the hidden
 path writes the same record when given the flag, so CLI-path ≡ REST-path holds
 for the command's status too.
 
+A job whose request environment declares an Agent Harbor session
+(`AH_SANDBOX_SESSION_ID`, the environment form of `ah sandbox --session-id`) gets
+that session's notification drain endpoint, hosted by the launcher outside the
+sandbox ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)
+§ "The drain endpoint"). The request environment is the caller's, so the
+endpoint's organization and database are never taken from it. The server writes
+the job's authenticated tenant and its own database into the launcher's argv,
+with the hidden `--notification-drain-org` and `--notification-drain-database`
+flags, and the endpoint resolves the declared session within that tenant only.
+
 ### TTL and idle timeout (R3)
 
 - `ttlSeconds` is **mandatory in effect**: when omitted the server applies

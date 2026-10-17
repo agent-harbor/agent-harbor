@@ -124,6 +124,11 @@ budget).
 - `--cpu-max "<QUOTA> <PERIOD>"`:
   CPU quota and period in microseconds (e.g., `"400000 100000"` for four CPUs' worth). No quota by default.
 
+### Agent Harbor Sessions
+
+- `--session-id <ID>`:
+  Run the workload as Agent Harbor session `<ID>`. It is exported to the workload as `AH_SESSION_ID`, so a nested `ah agent start` takes it as its own session. The session's **notification drain endpoint** is hosted by this process, outside the sandbox. Its directory is carried in read-only, and it is handed to a nested `ah agent start`. A notification hook inside can then drain the session's queue even where the sandbox denies writes to the daemon database, as the static mode does ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) § "The drain endpoint"). The session is never taken from an ambient `AH_SESSION_ID`, which names the enclosing session. Environment: `AH_SANDBOX_SESSION_ID`. With `--via-daemon` it is forwarded to the job as that variable. The job's endpoint is scoped to the job's authenticated tenant and the daemon's own database, never to values from the forwarded environment. The hidden `--notification-drain-org` and `--notification-drain-database` flags carry that scope; the daemon writes them, and they are refused with `--via-daemon`. The flag takes effect in the Linux launcher only; on other platforms `ah sandbox` accepts and ignores it.
+
 ### Daemon Sandbox Jobs
 
 With `--via-daemon`, the local daemon is started if it is not already running.

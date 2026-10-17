@@ -243,17 +243,49 @@ async fn test_stall_event_references_the_evidence_bundle() {
     }
 }
 
+/// A real process that sleeps — makes no progress — killed and reaped on
+/// drop. The monitor's deadline runs the real diagnostic engine on the
+/// command's pid, so the ladder tests monitor one of these.
+struct Sleeper(std::process::Child);
+
+impl Sleeper {
+    fn spawn() -> Self {
+        Self(
+            std::process::Command::new("sleep")
+                .arg("600")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn sleep"),
+        )
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Intermediate escalation levels publish **nothing**; only the conclusion
 /// does. Pins that diagnostic detail is not delivered as decisions.
 ///
-/// The monitor walks its real ladder: the deadline is extended three times
-/// while the command still looks alive, the diagnostic engine reports L0
-/// through L3 starting and an interim classification after each, and only
-/// when the ladder is exhausted does the monitor conclude. After every
-/// intermediate step the queue is read and must be empty — a producer that
-/// reported escalation would fail on the first extension, long before the
-/// conclusion. Then the conclusion is one line, and further checks of the
-/// same stuck command add none.
+/// The monitor walks its real ladder over a real process with the real
+/// `HangDiagnosticEngine` behind its deadline: three times the deadline
+/// passes while the command keeps printing, and three times the engine runs
+/// L0/L1, finds it progressing and the deadline is extended; then L0 through
+/// L3 are recorded with confident interim classifications; finally, with the
+/// extensions exhausted, the engine runs the full ladder and the monitor
+/// concludes. After every intermediate step the queue is read and must be
+/// empty — a producer that reported escalation would fail on the first
+/// engine level, long before the conclusion. Then the conclusion is one line,
+/// and further checks of the same stuck command add none.
 ///
 /// @tag agent-notification-channel
 /// @spec specs/Agent-Notification-Channel.md
@@ -264,30 +296,58 @@ async fn test_no_event_while_the_ladder_is_escalating() {
     let evidence = tempfile::tempdir().expect("evidence dir");
     let (mut monitor, mut ladder) = monitor(
         AntiHaltingConfig::default()
-            .with_initial_timeout(Duration::from_millis(5))
+            .with_initial_timeout(Duration::from_millis(200))
             .with_progress_aware(true)
             .with_max_timeout_extensions(3),
         evidence.path(),
     );
-    monitor.start_command(777, "cargo build").expect("start");
+    let command = Sleeper::spawn();
+    monitor.start_command(command.pid(), "cargo build").expect("start");
     assert!(
         observe_pending(&channel, &mut ladder).await.is_empty(),
         "starting to monitor is not a ladder step"
     );
 
-    // Three deadline extensions: the command still looks alive.
+    // Three deadline extensions: the command keeps printing, so each
+    // diagnosis finds it progressing.
     for extension in 1..=3 {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        let check = monitor.check_hang_conditions().expect("check").expect("past the deadline");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut seen = Vec::new();
+        let check = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "extension {extension}: the deadline was never acted on"
+            );
+            monitor.process_output(&[b'.'; 8 * 1024]).expect("output");
+            let check = monitor.check_hang_conditions().expect("check");
+            let outcomes = observe_pending(&channel, &mut ladder).await;
+            assert!(
+                outcomes.iter().all(|outcome| *outcome == LadderOutcome::Escalation),
+                "extension {extension}: {outcomes:?}"
+            );
+            seen.extend(outcomes);
+            assert!(
+                drain(&harness).await.is_empty(),
+                "an engine level is diagnostic detail, not a decision"
+            );
+            match check {
+                Some(check) if !matches!(check.action, HangAction::TriggerDiagnosis) => {
+                    break check;
+                }
+                _ => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        log.record(format!("extension {extension}: {:?}", check.action));
         assert!(
             matches!(check.action, HangAction::ExtendDeadline(_)),
             "extension {extension}: {:?}",
             check.action
         );
         assert!(check.conclusion.is_none());
-        let outcomes = observe_pending(&channel, &mut ladder).await;
-        log.record(format!("extension {extension}: {outcomes:?}"));
-        assert_eq!(outcomes, vec![LadderOutcome::Escalation]);
+        // The engine's levels (started and completed, at least L0 and L1)
+        // and the extension itself were all escalation steps.
+        log.record(format!("extension {extension} ladder: {seen:?}"));
+        assert!(seen.len() >= 5, "extension {extension}: {seen:?}");
         assert!(
             drain(&harness).await.is_empty(),
             "a deadline extension is diagnostic detail, not a decision"
@@ -321,16 +381,43 @@ async fn test_no_event_while_the_ladder_is_escalating() {
         );
     }
 
-    // The ladder is exhausted: the monitor concludes, and that is the one
-    // event.
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let check = monitor.check_hang_conditions().expect("check").expect("stuck");
+    // The extensions are exhausted: the next deadline runs the full ladder,
+    // the monitor concludes, and that is the one event.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let check = loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the stall was never concluded"
+        );
+        let check = monitor.check_hang_conditions().expect("check");
+        if check.as_ref().is_some_and(|check| check.conclusion.is_some()) {
+            break check.expect("checked");
+        }
+        let outcomes = observe_pending(&channel, &mut ladder).await;
+        assert!(
+            outcomes.iter().all(|outcome| *outcome == LadderOutcome::Escalation),
+            "{outcomes:?}"
+        );
+        assert!(
+            drain(&harness).await.is_empty(),
+            "nothing before the conclusion"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     assert_eq!(check.action, HangAction::Kill);
     let conclusion = check.conclusion.expect("the exhausted ladder concluded");
     let outcomes = observe_pending(&channel, &mut ladder).await;
     log.record(format!("conclusion: {outcomes:?}"));
     assert!(
-        matches!(outcomes.as_slice(), [LadderOutcome::Published(_)]),
+        matches!(outcomes.last(), Some(LadderOutcome::Published(_))),
+        "{outcomes:?}"
+    );
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|outcome| matches!(outcome, LadderOutcome::Published(_)))
+            .count(),
+        1,
         "{outcomes:?}"
     );
     let events = drain(&harness).await;
@@ -469,4 +556,58 @@ async fn test_a_conclusion_is_admitted_only_where_class_one_is_armed() {
         LadderOutcome::DeliveredInBand
     );
     assert!(drain(&armed_harness).await.is_empty());
+}
+
+/// A gate that reports the subject session waiting for its account's
+/// rate-limit reset (`RAR5`).
+struct WaitingUntil(Option<u64>);
+
+#[async_trait::async_trait]
+impl ah_notification_routing::RateLimitWaitGate for WaitingUntil {
+    async fn waiting_until(&self, _org_id: &str, _session_id: &str) -> Option<u64> {
+        self.0
+    }
+}
+
+/// RAR5: while the subject session is in a planned rate-limit wait-out, the
+/// anti-halting watchdog is paused — a concluded stall publishes nothing —
+/// and it publishes again once the wait ends.
+///
+/// @tag agent-notification-channel
+#[tokio::test]
+async fn test_stall_is_not_published_during_a_rate_limit_wait_out() {
+    let mut log = TestLog::new("stall-paused-during-rate-limit-wait");
+    let mut allowlist = AdmissionAllowlist::new();
+    register_anti_halting_producer(&mut allowlist);
+    let harness = QueueHarness::with_allowlist(allowlist).await;
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    for (gate, published) in [(Some(1_760_000_600_000), false), (None, true)] {
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(harness.queue.clone(), SOURCE)
+                .with_rate_limit_wait_gate(Arc::new(WaitingUntil(gate))),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let (mut monitor, mut ladder) = monitor(AntiHaltingConfig::default(), evidence.path());
+        monitor.start_command(4243, "sleep 900").expect("start monitoring");
+        monitor.conclude_stall(hostile_bundle(4243)).expect("conclude the stall");
+        let outcomes = observe_pending(&channel, &mut ladder).await;
+        log.record(format!("gate={gate:?} outcomes={outcomes:?}"));
+        assert_eq!(
+            outcomes.iter().any(|outcome| matches!(outcome, LadderOutcome::Published(_))),
+            published,
+            "gate {gate:?}: {outcomes:?}"
+        );
+        if !published {
+            assert!(
+                outcomes
+                    .iter()
+                    .any(|outcome| matches!(outcome, LadderOutcome::SuppressedDuringRateLimitWait)),
+                "{outcomes:?}"
+            );
+            assert!(drain(&harness).await.is_empty());
+        }
+    }
+    assert_eq!(drain(&harness).await.len(), 1);
 }

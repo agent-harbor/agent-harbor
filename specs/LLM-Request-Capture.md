@@ -169,6 +169,24 @@ The production-grade path is transparent capture:
    provider host by default.
 7. Provider parsers emit semantic request, token, tool-use, and tool-result
    notifications over the recorder notification socket.
+8. For a session whose agent has a verified background stream-watching tool,
+   the launcher passes `--monitor-bootstrap <spec>` (and `--ah-session-id`
+   explicitly), and the MITM answers the session's first main-loop Anthropic
+   Messages request — of the agent's own top-level conversation, when it
+   qualifies — with the Agent Harbor-synthesized `ah agent monitor` launch turn
+   instead of forwarding it. The turn is recorded in
+   `<out-dir>/synthesized-turns.jsonl`, is not emitted as an LLM API call, and
+   is folded out of every later request before it is forwarded
+   ([Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
+9. For a session whose capability-record tier is `proxy-inject`, the launcher
+   passes `--proxy-note <spec>`, and the MITM appends the session's queued
+   notification events to inference responses as an Agent Harbor note at a
+   structured-item boundary. The capture records the provider's bytes as
+   received. The note is recorded separately in
+   `<out-dir>/synthesized-turns.jsonl` with its insertion offset, is never part
+   of an emitted LLM API call or expected tool event, and is folded out of the
+   model's turn in every later request before it is forwarded
+   ([Agent-Notification-Channel.md § Active Proxy delivery](Agent-Notification-Channel.md#active-proxy-delivery-proxy-inject)).
 
 #### Egress capture guard
 
@@ -600,7 +618,9 @@ The first production integration is in place:
   listener. CONNECT targets without a configured provider route are relayed as
   opaque tunnels: AH neither terminates their TLS nor reports them as captured
   LLM requests. Sandbox egress policy remains responsible for restricting such
-  destinations when the task's trust policy requires it.
+  destinations when the task's trust policy requires it. This is the local
+  listener's `CONNECT` policy only; the remote proxy service below refuses
+  such targets.
 - `ah agent record` creates and advertises a notification socket for supported
   `ah agent start --agent <agent> ...` recordings when the local proxy and
   redirect shims are available, allowing `ah agent start` to wrap the final
@@ -638,6 +658,154 @@ Useful developer overrides:
 The implementation still keeps live-provider verification outside CI. The
 `just test-mitm-*` commands remain the developer-operated smoke tests for
 current real client versions, credentials, and provider behavior.
+
+### Remote proxy service (`llm-api-proxy serve-remote`)
+
+`llm-api-proxy serve-remote` runs the MITM as a long-lived service that the
+agents of several devices route through (`specs/Remote-LLM-Proxy.md`). It
+shares the request path of the local listener above; it differs in how a
+connection reaches that path.
+
+```text
+llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
+    --device-tokens FILE [--listen ADDR] [--route HOST=URL]... \
+    [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
+    [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
+    [--capture-sessions-per-device COUNT]
+llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
+```
+
+- `--listen` defaults to `127.0.0.1:18443`. The listener is **TLS-first**: it
+  terminates TLS on a leaf for the `--public-name` values (DNS names or IP
+  addresses) before it reads any request, so device-to-proxy traffic and the
+  device token are encrypted in transit. It speaks HTTP/1.1.
+- `--state-dir` holds the proxy's persistent CA: `ca.pem` (mode `0644`),
+  `ca-key.pem` (`0600`) and `ca.json`
+  (`{sha256, not_after, rotated_at, name_constraints}`). They are generated on
+  the first start and reused afterwards. The CA is name-constrained to the
+  intercepted provider hosts plus the public names. A start refuses a state
+  directory that is incomplete, that is writable by group or others or owned
+  by another user, whose key is a symlink, owned by another user or
+  accessible to group or others, whose key does not belong to `ca.pem`, whose
+  `ca.pem` holds anything besides the one certificate (it is served
+  verbatim), whose `ca.json` does not describe `ca.pem`, or whose CA does not
+  permit every public name.
+- `serve-remote rotate-ca` replaces the key, certificate and metadata, each
+  written to a temporary file at its final mode and renamed into place
+  (`ca.json` last). `rotated_at` strictly increases. A running `serve-remote`
+  on that directory notices the changed `ca.json` on its next connection,
+  re-checks the directory, and serves the new CA from then on.
+- `GET /.well-known/agent-harbor/proxy-ca.pem` returns the CA certificate and
+  `GET /.well-known/agent-harbor/proxy-ca.json` returns the `ca.json` metadata.
+  Both are served without a token. The CA key is never served or logged.
+- Every other request must carry a device token in `Proxy-Authorization`, as
+  `Bearer <token>` or `Basic base64(<capture-session-id>:<token>)` (the
+  user-name part names a capture session, see below). The token is checked
+  on the request head, before the body is read and before any route lookup or
+  upstream connection: a missing header is answered
+  `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
+  that cannot decide `503`. `--device-tokens` names a file of
+  `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
+  digests are stored. The verifier is a trait, so other token sources can
+  replace the file.
+- `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
+  never forwarded) opens a **capture session**. Its JSON body is
+  `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
+  `account` optional. The proxy checks at once that the selection resolves to
+  a credential it can inject (below), so a launch fails before its agent
+  starts, and answers `201` with
+  `{"capture_session_id", "ah_session_id", "agent", "account", "created_at"}`.
+  The id is a UUIDv7. The session is bound to the device and to the token it
+  was opened with.
+- Every `CONNECT` tunnel and base-URL request must name a capture session in
+  the `Basic` user-name part. No session is answered `403`
+  `remote_proxy_capture_session_required`. An unknown session, or one bound to
+  another device or token, is answered `403`
+  `remote_proxy_capture_session_rejected` (one code for both, so a device
+  cannot probe for other devices' ids). Both happen before any upstream
+  connection.
+- **Capture-session bounds.**
+  - A session expires after `--capture-session-idle-ttl` seconds without use
+    (default one day) or `--capture-session-max-age` seconds after it was
+    issued (default seven days). Use means naming the session on a `CONNECT`
+    or base-URL request, or carrying a request inside a tunnel: every
+    HTTP/1.1 request, HTTP/2 stream and WebSocket upgrade.
+  - A device holds at most `--capture-sessions-per-device` sessions (default
+    64). Issuing one more first drops every expired session. It then evicts
+    the device's least recently used sessions until the new one fits; ties
+    go to the older session. Another device's sessions are never evicted.
+  - When a session is expired or evicted, `session.json` is renamed
+    `session.closed.json` (the log is kept).
+  - A request under a closed session from its own device and token gets
+    `403` `remote_proxy_capture_session_expired` (`502` with that code when
+    it arrives inside an already open tunnel). Nothing is sent upstream. The
+    device opens a new session. Any other device still gets
+    `remote_proxy_capture_session_rejected`.
+  - After a restart, a reloaded session's last use is the later of its
+    creation and the last write to its `requests.jsonl`.
+- **Credential injection.** The session's account selection is resolved
+  against the proxy host's own `ah-credentials` registry (see
+  [Credentials-Management.md](Credentials-Management.md) § Remote proxy
+  accounts) before the `CONNECT` is answered `200` or a base-URL request is
+  dialed, and the credential must belong to the requested host (an Anthropic
+  key is never presented to an OpenAI host). A failure is answered `502` with
+  a JSON body `{"error": "<code>", "message": "..."}` and nothing is dialed:
+  `remote_proxy_no_account`, `remote_proxy_account_not_found`,
+  `remote_proxy_account_inactive`, `remote_proxy_account_locked` (encrypted),
+  `remote_proxy_rotating_credential_unsupported`,
+  `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
+  `remote_proxy_host_not_served_by_account`,
+  `remote_proxy_credential_store_unavailable` or
+  `remote_proxy_no_injection_rule`. The last code is for an intercepted host
+  that no storable account's credential belongs to. Today those are
+  `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
+  no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
+  stored in future it goes to `opencode.ai` only, never to `api.openai.com`.
+  The proxy never forwards the agent's own credential to such a host. On every forwarded request
+  (HTTP/1.1, HTTP/2 and WebSocket upgrades alike) the proxy drops every
+  credential the agent sent (`authorization`, `x-api-key`,
+  `chatgpt-account-id`, `openai-organization`, `x-goog-api-key` and `key=`
+  query parameters) and adds the account's headers, computed by the same
+  mapping a local launch uses. A Claude subscription token also gets the
+  `oauth-2025-04-20` entry in `anthropic-beta`. Credential values are never
+  logged; `RUST_LOG=trace` cannot enable the one third-party trace line that
+  would print a forwarded WebSocket upgrade.
+- `--credentials-config FILE` names an Agent Harbor configuration file whose
+  `[credentials]` table (`storage-path`, `default-accounts`) locates the
+  registry and names each agent's default account; `--credentials-dir DIR`
+  overrides the registry directory. Both are re-read for every new
+  connection, so a changed default or a re-added account applies without a
+  restart. Without them the host's standard credentials directory is used and
+  no account is a default.
+- **Capture logs.** Each session has a directory
+  `STATE_DIR/capture-sessions/<id>/` (`0700`) holding `session.json` (the
+  device id, the token's SHA-256, the AHR session id, the agent, the account
+  selection and the creation time) and `requests.jsonl`, one line per served
+  request: time, method, host, path without its query, status, request and
+  response byte counts, latency and the account presented. No body and no
+  header value is written; both files are `0600`. A restarted proxy reloads
+  `session.json`, so a session outlives the proxy process, within the bounds
+  above.
+- `CONNECT host:port` to an intercepted provider host is answered `200`, and
+  the TLS inside the tunnel is intercepted with a leaf signed by the CA. The
+  tunnel serves `host` only: an inner TLS SNI naming another host closes it,
+  and an inner request (HTTP/1.1 `Host`, HTTP/2 `:authority`) naming another
+  host is answered `421 Misdirected Request` and not forwarded. Any other
+  target is answered `403` and is never dialed.
+- Base-URL clients send `/p/<provider-host>/<path>`; the request is forwarded
+  to `<provider-host>` as `/<path>`, with the query kept. A host outside the
+  route table is answered `403`, a path without the prefix `404`, and a path that would
+  resolve to another origin (`//...`, a backslash) is refused. Requests whose
+  upstream URL leaves the route's origin are not forwarded on either path.
+- The route table is exactly the intercepted provider host set, the same set
+  the CA's name constraints come from. `--route HOST=URL` changes the upstream
+  of a host already in that set (for simulated providers in tests) and is
+  refused for any other host. `--upstream-ca-cert` adds a CA trusted only by
+  the upstream client.
+
+On start the service prints
+`[llm-api-proxy] serve-remote listening on ADDR ca_sha256=HEX`; `rotate-ca`
+prints the new fingerprint and `rotated_at`.
 
 ## Automated Test Strategy
 

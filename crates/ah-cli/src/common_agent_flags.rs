@@ -337,6 +337,15 @@ pub struct CommonAgentFlags {
     #[arg(long, value_name = "URL")]
     pub llm_api_proxy_url: Option<String>,
 
+    /// Wait out a rate/usage limit (5-hour session or weekly) on the session's
+    /// account when its reset is at most this far away, instead of switching
+    /// accounts: integer minutes or a duration (`15m`, `1h30m`, `90s`); `0`
+    /// always switches when a permitted alternate exists. Overrides
+    /// `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` and
+    /// `[credentials.switching] wait-out-session-limit-up-to` (default 15m).
+    #[arg(long, value_name = "DURATION")]
+    pub wait_out_session_limit_up_to: Option<String>,
+
     /// VM orchestrator backend (auto, tart, lima, qemu, hyperv, virtualbox)
     #[arg(long, default_value = "auto")]
     pub vm_orchestrator: String,
@@ -712,6 +721,7 @@ impl CommonAgentFlags {
             llm_api: self.llm_api,
             llm_api_key: self.llm_api_key,
             llm_api_proxy_url: self.llm_api_proxy_url,
+            wait_out_session_limit_up_to: self.wait_out_session_limit_up_to,
             working_copy: self.working_copy,
             fs_snapshots: self.fs_snapshots,
             home_isolation: self.home_isolation,
@@ -765,6 +775,9 @@ impl CommonAgentFlags {
             role_without_extras: self.role_without_extras,
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
+            monitor_bootstrap: None,
+            launch_affinity: Default::default(),
+            proxy_note: None,
             no_record: self.no_record,
             no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,
@@ -2036,6 +2049,7 @@ mod tests {
             output_format: OutputFormat::Text,
             agent_ui_style: AgentUiStyle::Native,
             llm_api_proxy_url: None,
+            wait_out_session_limit_up_to: None,
             vm_orchestrator: "auto".to_string(),
             vm_guest_os: "auto".to_string(),
             vm_name: None,

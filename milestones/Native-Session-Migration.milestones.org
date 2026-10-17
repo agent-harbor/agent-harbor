@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M0 — synthetic AntiGravity fixtures and failing tests for traps T1–T10
-:last_updated: 2026-10-16
-:current_milestone: M0
-:executive_summary: Planned. Make agent-to-agent session migration (agy → Claude Code first) impossible to get wrong silently.
+:next_steps: M3 — ah session migrate (R5): install under $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl reusing ah_agents::session_identity (resolve_identity, FidelityReport) and SessionIdentityArgs; stamp claude --version; turn test_t6 and test_t10 green
+:last_updated: 2026-10-17
+:current_milestone: M3
+:executive_summary: M0–M2 done: agy refs resolve to transcript_full.jsonl; ID/cwd come from the source (DB protobuf), R8 fidelity reported; T6/T10 red until M3.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -37,94 +37,502 @@ documented layout.
 
 ** M0: Synthetic AntiGravity fixtures and failing trap tests
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] A fixture builder (test helper, not committed binaries) that creates an
+- [x] A fixture builder (test helper, not committed binaries) that creates an
   AntiGravity data root in a temp dir: =antigravity/brain/<uuid>/.system_generated/logs/{transcript.jsonl,transcript_full.jsonl}=
   (the first with =truncated_fields= elisions), =antigravity/conversations/<uuid>.db=
   (a real SQLite file with =trajectory_metadata_blob= encoding a workspace
   =file://= URI in the same protobuf field the real CLI uses, and a =steps= table
   with statuses), and the =antigravity-cli/brain/<uuid>= symlink.
-- [ ] Transcript content covering user, planner and tool steps, plus schedules
+- [x] Transcript content covering user, planner and tool steps, plus schedules
   in each liveness state: running cron, killed cron (=manage_task kill=), a
   finished one-shot, a running one-shot =TimerCondition= wait, and a running
   background =run_command=.
-- [ ] One CLI integration test per trap T1–T7 and T10, each failing against
+- [x] One CLI integration test per trap T1–T7 and T10, each failing against
   the current code for the documented reason. T8 and T9 tests land with M4.
 
 *** Verification
-- test_name: cargo test -p ah-cli --test session_migration_cli
-  description: The trap tests compile and fail on the current behavior, each with the trap ID in its name
-  status: pending
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: The trap tests compile and fail on the current behavior, each with the trap ID in its name. The dev shell refuses plain `cargo test`; this is the nextest equivalent of `cargo test -p ah-cli --test session_migration_cli`
+  status: passing 2026-10-16; 9 run: the fixture self-check passes and all 8 trap tests fail, each on its trap's documented symptom (the command exits non-zero by design until M3)
+  vacuity_guard: test_agy_fixture_matches_documented_layout passes, so the trap tests fail on the code under test, not on a broken fixture
+- test_name: test_agy_fixture_matches_documented_layout
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The fixture has both transcripts (only transcript.jsonl carries truncated_fields), a real SQLite store whose trajectory_metadata_blob decodes to the workspace file:// URI, RUNNING and DONE steps, the antigravity-cli symlink, and every liveness-state schedule
+  status: passing 2026-10-16
+
+*** Implementation Details
+The fixture builder is =AgyHome::create(dir)= plus =AgyHome::add_conversation(AgyConversationSpec)=
+in =crates/ah-cli/tests/common/agy_fixture.rs=. Tests include it with
+=#[path = "common/agy_fixture.rs"] mod agy_fixture;=. Spec knobs:
+=without_workspace=, =with_workspaces(n)=, =with_workspace_paths= (recorded,
+not created), =without_transcript_full=, =without_truncated_transcript=,
+=without_database=, =without_cli_symlink=, =first_user_marker=,
+=conversation_id=, and =with_stale_transcript_statuses= (the transcript says
+=RUNNING= where =steps.status= says =DONE=, for R7's "prefer the database"
+rule). =AgyConversation= exposes every path, the workspaces,
+=first_user_marker=, =full_only_marker= (text only =transcript_full.jsonl=
+carries) and =live_state= (task ID, cron or duration, =TimerCondition=,
+prompt/command, call step for each of the five liveness states), so M4 and M5
+assert against it instead of hard-coding.
+
+Confirmed against a local =agy= 1.3.6 install, structure only (no content
+copied): the SQLite DDL is the one =agy= creates, verbatim.
+=trajectory_metadata_blob.data= (row =main=) is
+=exa.cortex_pb.CortexTrajectoryMetadata=. Field numbers come from the
+descriptor embedded in the binary: 1 = =repeated CortexWorkspaceMetadata
+workspaces= (its field 1 = =workspace_folder_absolute_uri=, a =file://= URI),
+7 = =repeated string workspace_uris= (same URI), 6 = =root_conversation_id=
+(the conversation ID), 18 = =project_id=. =steps.status= is
+=CortexStepStatus= (2 = RUNNING, 3 = DONE, 6 = CANCELED). =steps.step_type= is
+=CortexStepType= (14 = USER_INPUT, 15 = PLANNER_RESPONSE, 21 = RUN_COMMAND,
+132 = GENERIC). The fixture writes the protobuf with =prost= derive structs
+that mirror those field numbers.
+
+Intentionally failing tests: no pre-commit or pre-push hook runs Rust tests,
+and CI runs only on pull requests to =dev= (=.github/workflows/ci.yml=), not on
+pushes to =agents=. So the red target blocks nothing locally. It does not hide
+either: the tests carry no =#[ignore]= or =should_panic=. The complete suite at the next
+=agents= → =dev= promotion will report these 8 failures unless M1–M3 land
+first. Each trap test's later-milestone verification entry is =failing= until
+then.
+
+*** Key Source Files
+- crates/ah-cli/tests/common/agy_fixture.rs - Synthetic AntiGravity data-root builder (SQLite + protobuf + both transcripts + CLI symlink + liveness-state schedules)
+- crates/ah-cli/tests/session_migration_cli.rs - Fixture self-check and the T1–T7, T10 trap tests
 
 ** M1: Source resolution and input sniffing (R1, R2)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M0
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] AntiGravity source references (bare ID, =.db=, =brain/<id>= directory or
+- [x] AntiGravity source references (bare ID, =.db=, =brain/<id>= directory or
   symlink, either transcript) all resolve to =transcript_full.jsonl=, falling
   back to =transcript.jsonl= with a lossy warning; add =--require-full=.
-- [ ] Bare-ID search across =~/.gemini/antigravity=, =~/.gemini/antigravity-cli=
+- [x] Bare-ID search across =~/.gemini/antigravity=, =~/.gemini/antigravity-cli=
   and repeatable =--agy-data-dir=; errors that list the roots searched, or the
   ambiguous matches.
-- [ ] Discovery that follows in-root symlinks and reports each conversation
+- [x] Discovery that follows in-root symlinks and reports each conversation
   once; =--from= errors that name the accepted file names.
-- [ ] Sniffing that rejects SQLite or non-JSON input for JSONL parsers before
+- [x] Sniffing that rejects SQLite or non-JSON input for JSONL parsers before
   parsing (OpenCode exempt); a hard error on zero parsed events or more than
   50% bad lines; per-line warnings collapsed into one counted summary.
-- [ ] Watcher and research docs corrected: the =antigravity= vs
+- [x] Watcher and research docs corrected: the =antigravity= vs
   =antigravity-cli= roots, and which transcript is lossy.
 
 *** Verification
 - test_name: test_t1_agy_db_input_is_rejected_with_transcript_named
-  description: Passing conversations/<id>.db is resolved (convert) or rejected before parsing (inspect --agent with raw parser) with the transcript path in the message
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Passing conversations/<id>.db is resolved (convert) or rejected before parsing (inspect --agent with raw parser) with the transcript path in the message; a .db given to another JSONL parser is refused as SQLite; a transcript with more than half of its lines unparseable is a hard error reported once, not per line
+  status: passing 2026-10-16; inspect of the .db resolves to transcript_full.jsonl and parses events
 - test_name: test_t2_full_transcript_preferred_over_truncated
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: All source reference forms resolve to transcript_full.jsonl; removing it falls back with a lossy warning, and --require-full errors
-  status: pending
+  status: passing 2026-10-16
 - test_name: test_t3_symlinked_cli_brain_dir_discovered_once
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: A directory scan over both roots finds each conversation exactly once
-  status: pending
+  status: passing 2026-10-16
 - test_name: test_t7_from_dir_error_names_expected_files
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: An empty --from anti-gravity directory errors naming transcript_full.jsonl / transcript.jsonl
-  status: pending
+  status: passing 2026-10-16
+- test_name: test_r1_cli_root_only_layout_resolves_and_is_listed_once
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The layout agy writes without --app_data_dir (real brain/ and conversations/ under antigravity-cli, no symlink) resolves from every reference form, and a scan with both layouts present lists each conversation once
+  status: passing 2026-10-16
+- test_name: test_r1_bare_id_errors_list_roots_or_matches
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: An unknown bare ID errors listing antigravity, antigravity-cli and the --agy-data-dir root; an ID with distinct transcripts in two roots errors listing both
+  status: passing 2026-10-16
+- test_name: test_r1_agy_data_dir_flag_names_a_root
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A conversation under a non-default root is found by bare ID only with --agy-data-dir, and a symlink into that root is followed by discovery only when the root is known
+  status: passing 2026-10-16
+  negative_control: Without the flag the same ID is not found and the same symlink is not followed
+- test_name: test_r1_running_agy_app_data_dir_names_a_root
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: While an agy process with --app_data_dir=<name> and the caller's HOME runs, a bare ID under ~/.gemini/<name> resolves
+  status: passing 2026-10-16
+  negative_control: Before the process starts, the same ID is not found
+  allowed_mocks: A /bin/sh process with argv[0] agy and agy-shaped arguments; the real agy needs a signed-in account, and R1 reads only the argument vector and environment
+- test_name: test_r1_require_full_applies_to_inspect_and_list
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: inspect and list of a conversation without transcript_full.jsonl warn (lossy, naming the file) and report lossy_fallback in JSON; with --require-full both fail naming it
+  status: passing 2026-10-16
+- test_name: test_r2_per_line_failures_are_counted_once
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Three bad lines in a valid transcript are skipped, counted (skipped_line_count = 3) and reported once; no per-line parse warning reaches the output
+  status: passing 2026-10-16
+- test_name: test_r2_non_json_input_and_empty_parses_are_refused
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A file whose first non-empty line is not a JSON object is refused before parsing, naming the line; a transcript that yields zero events is a hard error
+  status: passing 2026-10-16
+- test_name: test_r2_opencode_sqlite_store_is_not_refused_as_sqlite
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The OpenCode parser does not get the SQLite refusal; the Codex parser does, on the same file
+  status: passing 2026-10-16
+  negative_control: The Codex arm on the same SQLite file must be refused
+- test_name: jsonl_sniff_refuses_sqlite_non_json_and_mostly_bad_input
+  file: crates/ah-cli/src/session_file_cmd.rs
+  description: Unit test of the sniff: SQLite header, non-JSON first line, a JSON array line, 3 of 5 bad lines refused; exactly half bad is accepted and counted
+  status: passing 2026-10-16
+- test_name: agy_discovery_reports_each_conversation_once_preferring_the_full_transcript
+  file: crates/ah-cli/src/session_file_cmd.rs
+  description: A logs dir with both transcripts is listed once under transcript_full.jsonl, one with only transcript.jsonl as a lossy fallback; --require-full refuses it
+  status: passing 2026-10-16
+- test_name: tool_results_complete_their_calls_in_the_timeline
+  file: crates/ah-cli/src/session_file_cmd.rs
+  description: Tool results fill the ToolExecution of their call (so conversions keep tool output, which T2's full-only marker sits in); agy's positional IDs pair the second call of a multi-call step, and an earlier step's unanswered call never takes a later result; real-ID formats never pair across calls
+  status: passing 2026-10-16
+- test_name: every_reference_form_resolves_to_the_full_transcript
+  file: crates/ah-agents/src/agy_session/source.rs
+  description: Library-level R1: bare ID, .db, brain dir, logs dir and both transcripts resolve to transcript_full.jsonl with conversation_id, brain_dir and database filled in
+  status: passing 2026-10-16
+- test_name: symlinked_brain_dir_is_one_match_not_an_ambiguity
+  file: crates/ah-agents/src/agy_session/source.rs
+  description: The antigravity-cli -> antigravity symlink is one match for a bare ID, and the database is found next to the resolved brain dir
+  status: passing 2026-10-16
+- test_name: test_infer_agent_type_antigravity_roots_and_transcripts
+  file: crates/ah-agents/src/session_watchers/mod.rs
+  description: Path inference classifies both transcripts under antigravity-cli, antigravity and a custom root as AntiGravity, and not the .db or other logs files
+  status: passing 2026-10-16
+*** Implementation Details
+Resolution is library code in =crates/ah-agents/src/agy_session/source.rs=
+(=ah_agents::agy_session::source=), so =ah session migrate= (M3) reuses it:
+
+- =AgyDataRoots= is the ordered, de-duplicated root set:
+  =AgyDataRoots::from_parts(gemini_dir, flag_roots, process_roots)= for tests,
+  =AgyDataRoots::for_current_user(flag_roots)= for the CLI. The Gemini home is
+  =$GEMINI_DIR= or =$HOME/.gemini= (=dirs::home_dir=, which honors =HOME=, unlike
+  =resolve_real_user_home=). Each root carries its =AgyDataRootOrigin= (=default=,
+  =--agy-data-dir=, running agy pid) for error messages.
+- =running_agy_data_roots= scans the process table (=sysinfo=) for processes
+  whose executable or =argv[0]= basename is =agy=, reads =--app_data_dir= in all
+  four Go flag spellings, and resolves a relative value under the Gemini home.
+  A process whose environment names a /different/ Gemini home is skipped:
+  it writes to another store (e.g. an AH-isolated launch), and this keeps tests
+  that redirect =HOME= from ever seeing the operator's running =agy=. Only
+  the caller's own processes (same real UID on Unix) are considered, so
+  another user's =agy= (whose environment is unreadable) never adds a root;
+  environments are read only for the =agy= candidates. The scan is best
+  effort and takes about 0.1 s on a 1,000-process macOS host.
+- =resolve_agy_source(reference, roots, AgyResolveOptions { require_full })=
+  returns =ResolvedAgyTranscript { transcript, lossy, conversation_id,
+  brain_dir, database }= (paths with symlinks resolved) or a typed
+  =AgySourceError=: =NotFound= (lists roots), =Ambiguous= (lists matches),
+  =NoTranscript= (names the expected logs dir and both file names),
+  =FullTranscriptRequired=, =NotAReference= (callers fall back to discovery).
+  A bare ID matching the same canonical transcript in two roots (the symlink
+  layout) is one match. =conversation_id= and =database= are filled in now so
+  M2's ID and cwd rules need no second lookup.
+- =transcript_in_logs_dir= is the one place that prefers the full transcript;
+  discovery and resolution both use it, so they always report the same file.
+
+The CLI side (=crates/ah-cli/src/session_file_cmd.rs=):
+=SessionSourceArgs= (=--agy-data-dir=, =--require-full=) is flattened into
+=list=, =inspect= and =convert=, and M3's =migrate= should flatten it too.
+=resolve_session_inputs(input, agent, &source, InputScope)= is the public entry
+point: an AntiGravity reference (explicit =--from/--agent anti-gravity=, or a
+recognizable shape via =looks_like_agy_reference=) resolves through the
+library; files are used as given; directories are discovered.
+=no_session_files_error= names each agent's accepted file names
+(=SessionFileAgent::accepted_session_files=). Discovery follows a symlinked
+directory only when its target is inside a known data root (roots computed
+lazily, only on the first symlink), walks each canonical directory once, and
+keys results by resolved path. =--agent= now restricts discovery to that
+agent's files (before, other agents' files were listed and then parsed with the
+wrong parser); Codex discovery also accepts codex 0.128 =rollout-*.jsonl= names.
+
+Sniffing (R2) runs in =read_native_session= for every JSONL format
+(=reads_jsonl=: OpenCode and Goose =sessions.db= exempt): =scan_jsonl_input=
+refuses the SQLite header, a first non-empty line that is not a JSON object,
+and more than half bad lines, before the watcher starts; for AntiGravity the
+message names the transcript R1 resolves the file's ID to, or the accepted
+forms. Watchers that parse line by line (agy, Claude Code, Codex, Goose, Grok,
+Copilot) now count failures in an =EntryParseFailures= counter exposed through
+=SessionFileWatcher::entry_parse_failures=; a live watcher still warns per line,
+while the one-shot reader sets it quiet and prints one
+=warning: skipped N line(s) of <path>= and =skipped_line_count= in JSON.
+Zero timeline events, or more than half failed lines after parsing, is an
+error.
+
+Found while making T2 pass: =events_to_timeline= dropped every tool result
+(=SessionEntryType::ToolResult= maps to no event and nothing completed the
+call), so conversions lost all tool output, including T2's full-only marker.
+=ToolCallPairing= now fills each =ToolExecution= result by tool ID, with a
+positional fallback for AntiGravity's synthetic IDs only: an unmatched result
+pairs with the oldest pending call of the latest step that made calls, so a
+call left without a result by an earlier step (a still-running command) never
+takes a later step's result.
+
+Fixture: =AgyConversationSpec::with_layout(AgyLayout)= adds
+=AgyLayout::CliRootOnly= (what =agy= 1.3.6 writes without =--app_data_dir=, as
+on the M0 review machine) and =AgyLayout::Root(path)= next to the default
+=AppDataDirWithCliSymlink=; =AgyConversation::data_root= says where it went. The
+test harness also clears =GEMINI_DIR=.
+
+Docs: the research doc gains "Data roots" and "Which transcript is lossy"
+sections and a =<root>=-parameterized layout table; the agy watcher module docs
+and the =session_watchers= location table describe both roots and both
+transcripts; =infer_agent_type_from_path= recognizes the structural
+=brain/<id>/.system_generated/logs/transcript{,_full}.jsonl= tail under any
+root. The live recorder still tails the lossy =transcript.jsonl=; recorded as
+[[file:../issues/2026-10-16-the-agy-recorder-tails-the-lossy-transcript.org][the-agy-recorder-tails-the-lossy-transcript]]
+rather than changed here (its ownership chain is keyed on that path).
+
+Suite state on 2026-10-16 (=just test-rust-package-focused ah-cli --test
+session_migration_cli=): 17 run, 13 passed; T4, T5, T6 and T10 still fail on
+their documented M2/M3 symptoms (stem-named output, process cwd, no =migrate=
+command, the =1.0.0= stamp), with resolution and sniffing succeeding first.
+
+Spec interpretation: R1 says the =--app_data_dir= of "a running =agy=" names a
+root; processes with another Gemini home are excluded (see above). A
+=--require-full= on =list= errors on the first lossy conversation, as on
+=convert=. A =<uuid>.db= outside a =conversations/= directory is still accepted
+for AntiGravity and resolved by its ID.
+
+*** Key Source Files
+- crates/ah-agents/src/agy_session/source.rs - AntiGravity reference resolution, data roots, running-agy root detection
+- crates/ah-cli/src/session_file_cmd.rs - resolve_session_inputs, discovery, JSONL sniffing, parse-failure summary, tool-result pairing
+- crates/ah-agents/src/session_watchers/mod.rs - EntryParseFailures, entry_parse_failures trait method, AntiGravity path inference
+- crates/ah-agents/src/session_watchers/agy.rs - Watcher docs for both roots and both transcripts
+- crates/ah-cli/tests/common/agy_fixture.rs - AgyLayout (CLI-root-only and custom-root layouts)
+- crates/ah-cli/tests/session_migration_cli.rs - R1/R2 integration tests
+- docs/research/AntiGravity-Session-File-Format.md - Data roots and lossy-transcript corrections
 
 ** M2: Session identity and working directory from the source (R3, R4, R8)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M1
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] Session-ID precedence: =--session-id=, then native metadata, then the
+- [x] Session-ID precedence: =--session-id=, then native metadata, then the
   per-agent path rule (AntiGravity: =brain/<id>= or =conversations/<id>.db=).
   Generic stems are never used. UUID-requiring targets get the source UUID or
   a reported fresh v4. Directory outputs are named =<session-id>.<ext>=; a
   stem mismatch for stem-keyed targets is an error.
-- [ ] Working-directory precedence: =--cwd=, then native metadata (AntiGravity:
+- [x] Working-directory precedence: =--cwd=, then native metadata (AntiGravity:
   the decoded =trajectory_metadata_blob= workspace URI), else an error for
   cwd-keyed targets. The process cwd is never used. Multiple workspaces are an
   error that lists them. A missing directory is an error unless
   =--allow-missing-cwd=.
-- [ ] The R8 fidelity fields in text and JSON output (event counts, lossy
+- [x] The R8 fidelity fields in text and JSON output (event counts, lossy
   flag, ID/cwd sources, a note that tool names are kept).
+- [x] M1-review leftover: the AntiGravity hint of an input refused by R2
+  sniffing searches =--agy-data-dir= roots too.
 
 *** Verification
 - test_name: test_t4_session_id_from_conversation_not_file_stem
-  description: Converting transcript_full.jsonl yields sessionId == the conversation UUID, in content and file name
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Converting transcript_full.jsonl yields sessionId == the conversation UUID, in content and file name; an explicit Claude Code output file whose stem differs from the session ID is refused
+  status: passing 2026-10-17; assertions unchanged since M0
 - test_name: test_t5_cwd_from_agy_workspace_not_process_cwd
-  description: Running the conversion from an unrelated directory still stamps the fixture's workspace; a fixture without a workspace errors naming --cwd
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Running the conversion from an unrelated directory still stamps the fixture's workspace; a fixture without a workspace errors naming --cwd, one with two errors listing both; a recorded workspace that no longer exists errors unless --allow-missing-cwd
+  status: passing 2026-10-17; assertions unchanged since M0
+- test_name: test_r3_session_id_flag_overrides_metadata
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: --session-id beats the conversation metadata and names the directory output; without it the source is metadata, and without a database the brain/<id> path rule gives the same ID; a non-UUID --session-id is refused for Claude Code; an explicit <session-id>.jsonl output file is accepted
+  status: passing 2026-10-17
+- test_name: test_r3_non_uuid_source_gets_reported_fresh_uuid
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A brain/conv-0001 transcript (no database) converted to Claude Code gets a fresh v4 UUID, used for sessionId and the file name, and reported as generated with the replaced ID and its source in JSON and in text
+  status: passing 2026-10-17
+- test_name: test_r4_cwd_flag_overrides_workspace_and_must_exist
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: --cwd beats the recorded workspace (cwd_source flag) and chooses between two recorded workspaces; a --cwd that does not exist is refused naming it and --allow-missing-cwd, and accepted with the flag (cwd_exists false)
+  status: passing 2026-10-17
+- test_name: test_r4_percent_encoded_workspace_uri_is_decoded
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A workspace whose file:// URI percent-encodes a space, %, # and é decodes to the real directory in the result and every record
+  status: passing 2026-10-17
+  vacuity_guard: Asserts the fixture's recorded URI really contains %20, %25, %23 and %C3%A9
+- test_name: test_r8_fidelity_fields_in_text_and_json
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A lossy (transcript.jsonl-only) conversion reports parsed entry/event counts, skipped lines, lossy_input, session_id_source and cwd_source, tool_names "source" with the note and the source names (run_command, schedule), and live_state null (not checked); the text output carries the same facts
+  status: passing 2026-10-17
+- test_name: test_r2_refusal_hint_honors_agy_data_dir
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A conversation database copied as <id>.jsonl is refused as SQLite; with --agy-data-dir naming the conversation's root the hint names its transcript
+  status: passing 2026-10-17
+  negative_control: Without --agy-data-dir the same refusal does not name the transcript
+- test_name: workspace_uris_come_from_fields_1_and_7_only
+  file: crates/ah-agents/src/agy_session/metadata.rs
+  description: Unit test of the protobuf decode against a message that also carries git_root (1.2), created_at (2), root_conversation_id (6) and project_id (18): only fields 1.1 and 7 are workspaces
+  status: passing 2026-10-17
+- test_name: file_uris_are_percent_decoded_to_paths
+  file: crates/ah-agents/src/agy_session/metadata.rs
+  description: file:// URIs percent-decode (space, UTF-8, %25, %2B), drop a trailing slash and accept localhost; a remote host, another scheme or a bare path is not a local directory
+  status: passing 2026-10-17
+- test_name: session_id_precedence_is_flag_then_metadata_then_path
+  file: crates/ah-agents/src/session_identity.rs
+  description: Library-level R3 precedence
+  status: passing 2026-10-17
+- test_name: cwd_precedence_and_errors
+  file: crates/ah-agents/src/session_identity.rs
+  description: Library-level R4: --cwd then metadata; none is an error naming --cwd for a keyed target and an empty cwd with a warning for Codex; several workspaces are an error listing them; a missing directory (from flag or metadata) is an error unless allow_missing_cwd
+  status: passing 2026-10-17
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: The migration suite after M2 passes apart from test_t6 and test_t10, which stay red by design until M3 (this entry is passing when exactly those two fail, on their documented reasons)
+  status: passing 2026-10-17; 23 run, 21 passed; only test_t6 (no migrate command) and test_t10 (1.0.0 stamp) fail, on their documented M3 reasons
+
+*** Implementation Details
+Identity is library code in =crates/ah-agents/src/session_identity.rs=
+(=ah_agents::session_identity=), so =ah session migrate= (M3) calls the
+same functions:
+
+- =SourceIdentity= is what the source says about itself:
+  =metadata_session_id=, =path_session_id=, =metadata_cwds=,
+  =unusable_workspaces= (non-=file= URIs, kept for messages) and =warnings=.
+  =SourceIdentity::from_session_events(agent, path, events)= reads
+  =SessionHeader= entries (Codex, Copilot, Gemini, Goose) and the
+  =sessionId=/=cwd= keys of each raw line (Claude Code, Qwen; the first
+  recorded cwd wins, i.e. where the session started).
+  =.with_agy_database(db)= adds the AntiGravity database's conversation ID
+  and every workspace; an unreadable or undecodable database becomes a
+  warning, and resolution falls through to the next source.
+- =path_session_id(agent, path)= is the per-agent path rule. AntiGravity:
+  =agy_source::conversation_id_from_path= (=brain/<id>/=, its logs dir or a
+  transcript in it, or =conversations/<id>.db=), else a UUID stem. Codex: the
+  UUID that ends =rollout-<ts>-<uuid>=, or =<id>.rollout=. Copilot and AHR
+  (=<id>/events.ahr=): the parent directory. Gemini and Grok: none. Others:
+  the stem. =GENERIC_SESSION_FILE_STEMS= (=transcript=, =transcript_full=,
+  =chat_history=, =events=, =session=, ...) are never IDs.
+- =TargetIdentityRules::for_agent(&AgentType)= records each writer's needs,
+  from reading each writer: UUID IDs for Claude Code, Qwen, Gemini, Codex and
+  AntiGravity; stem-keyed stores for Claude Code and Qwen
+  (=<sessionId>.jsonl=); cwd =Keyed= (required) for Claude Code, Qwen, Gemini
+  (=projectHash=), Grok (=sessions/<encoded cwd>=) and OpenCode (project by
+  directory), =Recorded= for Codex and Goose (written empty with a warning
+  when unknown), =Ignored= for AntiGravity (its transcript writer records
+  none).
+- =resolve_identity(source, IdentityOverrides, rules, target)= returns
+  =ResolvedIdentity { session_id, session_id_source (flag|metadata|path|generated),
+  replaced_session_id, cwd, cwd_source (flag|metadata), cwd_exists, warnings }=
+  or a typed =IdentityError=: a non-UUID =--session-id= for a UUID target, no
+  cwd for a keyed target (names =--cwd= and says the process cwd is never
+  used), several workspaces (lists them and asks for =--cwd=), a missing
+  directory (names it and =--allow-missing-cwd=), and =StemMismatch= from
+  =check_output_file_name=. A fresh v4 replaces a non-UUID source ID, or
+  stands in when the source names none; it is =generated= and the replaced
+  ID and its source are kept. A relative =--cwd= is made absolute (an
+  explicit operator choice, not an implicit default).
+- =FidelityReport= (R8): =parsed_entry_count=, =parsed_event_count=,
+  =skipped_line_count=, =lossy_input=, both sources, =tool_names: "source"=
+  with =TOOL_NAMES_NOTE= and up to eight distinct =source_tool_names=, and
+  =live_state: Option<Vec<LiveStateItem>>=. =LiveStateItem= has the fields R7
+  names. =None= means not checked: M4 fills the list, and an empty list
+  will mean "checked, nothing live". Nothing pretends to have checked.
+  =format_identity_report= renders the text lines.
+
+AntiGravity metadata (=crates/ah-agents/src/agy_session/metadata.rs=):
+=read_conversation_metadata(db)= opens the store read-only (retrying as
+=immutable=1= when a WAL store cannot be opened read-only). It takes the ID
+from =trajectory_meta.cascade_id= (only when the table names one ID) and
+decodes =trajectory_metadata_blob.data= with =prost= structs that declare only
+field 1 (=workspaces[].workspace_folder_absolute_uri=) and field 7
+(=workspace_uris=); other fields are skipped as unknown. URIs are decoded with
+=url::Url::to_file_path= (percent-decoding, =localhost=), a trailing
+separator is dropped, and workspaces are de-duplicated by path (a real store
+records the same URI in both fields). A structure-only probe of the two local
+=agy= 1.3.6 stores confirmed it: =cascade_id= and =root_conversation_id=
+equal the file stem, with one URI each in fields 1 and 7. =cascade_id= is used
+rather than =root_conversation_id= (field 6) because, by its name, a
+sub-agent conversation's root would be its parent. =prost 0.14= is a new
+=ah-agents= dependency, already in the lockfile.
+
+CLI (=crates/ah-cli/src/session_file_cmd.rs=): =SessionIdentityArgs=
+(=--session-id=, =--cwd=, =--allow-missing-cwd=) is flattened into
+=session-file convert= and =ah session export=; M3's =migrate= should flatten
+it too. =ResolvedSessionInput.agy_database= carries the database from
+resolution, or from =agy_source::database_of_transcript= for discovered
+transcripts. =read_native_session= builds the =SourceIdentity=, and
+=convert_native_session_file= resolves the identity, the output path
+(=ConvertOutput::Directory= gives =<dir>/<session-id>.<ext>=; =File= is
+checked by =check_output_file_name=) and the writer before writing anything.
+=--session-id= with several inputs is refused. The JSON result gains
+=session_id=, =cwd=, =identity= and =fidelity=, and the text result gains the
+report lines. =inspect= reports the source's own =session_id=/=cwd= with
+their sources (=null= instead of the process cwd). =events_to_timeline= and
+=ahr_events_to_timeline= no longer call =std::env::current_dir()=, and
+=default_session_id=/=default_output_filename= (the file-stem IDs) are gone.
+=ah session export= without =--output= now writes =<session-id>.<ext>= next
+to the recording (it used to write =events.jsonl=, which Claude Code would
+never find). The audit found no other process-cwd use on the session-file
+paths. Grok's =url_encode_absolute_path= falls back to it only for a relative
+path, which no resolved cwd is.
+
+Hint fix (M1 review): =wrong_input_hint= now takes the =--agy-data-dir= roots
+(threaded through =NativeReadOptions= and =scan_jsonl_input=).
+
+Existing tests updated, each because R3/R4 now demands it (no assertion
+weakened):
+- =converts_claude_session_file_to_codex_with_existing_infrastructure=,
+  =convert_command_accepts_explicit_source_format_for_one_file= and the AHR
+  round trip in =imports_native_codex_session_file_to_binary_ahr=: the Claude
+  Code fixture records the fictional cwd =/tmp/session-file-cli-test=, which
+  R4 now refuses as missing. They pass =allow_missing_cwd=, and the first one
+  now also asserts the metadata cwd and the reported fresh UUID (Codex IDs
+  are UUIDs).
+- =converts_antigravity_session_file_to_claude_with_existing_infrastructure=:
+  a hand-written =brain/conv-0001= transcript with no database has no cwd
+  and no UUID, and its output was named =session.jsonl=. It now passes
+  =--session-id=/=--cwd= and writes =<uuid>.jsonl=, as an operator must, and
+  asserts both sources are =flag=.
+- =exports_binary_ahr_session_events_to_codex_session_file= now asserts the
+  replaced =session-abc= ID and that no cwd is invented.
+No existing integration test in =session_local_conversion_cli= or the other
+=ah-cli= binaries relied on the process cwd.
+
+Spec interpretation:
+- R8 lists the sources as =flag=, =metadata= and =path=. A fresh v4 is
+  reported as a fourth value, =generated=, with the replaced ID and its
+  source.
+- R3's "check each writer": Gemini, Qwen and Codex also get UUID IDs, and
+  Qwen is stem-keyed like Claude Code. OpenCode's =ses_= prefix is not
+  enforced; that is recorded as
+  [[file:../issues/2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix.org][the-opencode-writer-accepts-a-session-id-without-the-ses-prefix]].
+- R4's "error for any target keyed by working directory" covers the =Keyed=
+  targets. =Recorded= targets write an empty cwd with a warning, so the
+  process cwd is never substituted. The existence check applies to every
+  target that uses the cwd. For targets that ignore it (AntiGravity), several
+  workspaces are not an error.
+- A metadata ID that disagrees with the path ID wins (metadata comes first
+  in R3) and adds a warning. An empty or generic metadata ID falls through
+  to the path rule.
+- A relative recorded cwd is never used: resolving it (or checking that it
+  exists) would consult the process cwd. It counts as unusable, so a
+  =Keyed= target gets the =--cwd= error naming it.
+
+Suite state on 2026-10-17: =session_migration_cli= 23 run, 21 passed (T6, T10
+red for M3); =ah-agents= package 1343 passed; =ah-cli= =session_file_cmd=
+units 21 passed; =session_local_conversion_cli= 4 passed. Clippy
+=-D warnings= is clean on =ah-agents= (all targets) and on the =ah-cli=
+lib, bins and the two session test binaries. =--all-targets= on =ah-cli=
+fails only on the dead code already recorded in
+[[file:../issues/2026-10-16-ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code.org][ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code]].
+
+*** Key Source Files
+- crates/ah-agents/src/session_identity.rs - R3/R4 resolution, per-target rules, path rules, FidelityReport and its text form
+- crates/ah-agents/src/agy_session/metadata.rs - AntiGravity database reader: cascade_id, protobuf workspace URIs, file:// decoding
+- crates/ah-agents/src/agy_session/source.rs - conversation_id_from_path, database_of_transcript
+- crates/ah-cli/src/session_file_cmd.rs - SessionIdentityArgs, identity-aware convert/export/inspect, hint fix
+- crates/ah-cli/src/session_cmd.rs - ah session export takes SessionIdentityArgs and prints the fidelity report
+- crates/ah-cli/tests/session_migration_cli.rs - R3/R4/R8 integration tests and the hint test
+- docs/research/AntiGravity-Session-File-Format.md - What AH reads from the conversation database
 
 ** M3: =ah session migrate= installs a resumable session (R5)
 :PROPERTIES:
@@ -147,8 +555,14 @@ documented layout.
 
 *** Verification
 - test_name: test_t6_migrate_installs_under_claude_config_dir_slug
+  file: crates/ah-cli/tests/session_migration_cli.rs
   description: The migrated file lands at projects/<slug>/<uuid>.jsonl under a temp CLAUDE_CONFIG_DIR; a second migrate of the same ID refuses
-  status: pending
+  status: failing 2026-10-16; red by design since M0, turns green with M3
+- test_name: test_t10_claude_version_from_installed_claude_not_fixed_default
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Without --target-version the Claude Code writer stamps the installed claude --version (a stand-in claude on PATH), never 1.0.0; --target-version overrides it
+  status: failing 2026-10-16; red by design since M0 (stamps 1.0.0), turns green with M3
+  allowed_mocks: A stand-in `claude` script that prints a fixed version, so the stamped version is deterministic and the real claude is never run
 - test_name: test_migrate_dry_run_writes_nothing
   description: --dry-run prints the path and resume command and leaves the store untouched
   status: pending

@@ -328,9 +328,10 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
 - **Rate limits.** A request whose `X-AH-Signature` names a configured,
   unrevoked key with a timestamp inside the window (the checks of step 2
   below, made before the body is read) is counted per adapter key against
-  `inbound-email.adapter-requests-per-minute` (default 3000): an Email Worker
-  sends one request per recipient from egress addresses shared with every
-  other Worker, so a per-IP limit would refuse legitimate bursts. Every other
+  `inbound-email.adapter-requests-per-minute` (default 3000): an adapter such
+  as an Email Worker or a Lambda function sends its requests from egress
+  addresses shared with other tenants of its platform, so a per-IP limit would
+  refuse legitimate bursts. Every other
   request to the route, and every relay webhook request, is counted per client
   IP (`X-Forwarded-For`) against the server's general limit (default 60 a
   minute) — not under the synthetic default tenant the tenant middleware gives
@@ -668,12 +669,42 @@ Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared through
 `InboundEmailApi::ingest`; setup for self-hosted deployments:
 [docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)):
 
-| Adapter / source                             | How mail reaches Agent Harbor                                                                                                                                      | Fit                                                                                     |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
-| Cloudflare Email Worker                      | Email Routing catch-all on the mail domain → a Worker translates the Cloudflare message (`message.raw`, `message.to`, `message.from`) into the inbound message API | hosted platform (first adapter); self-hosted deployments on a Cloudflare-managed domain |
-| Other thin adapters                          | e.g. an SES receipt-rule Lambda or an MTA delivery hook calling the same API                                                                                       | added when a deployment needs them                                                      |
-| Relay webhooks (Mailgun, SendGrid, Postmark) | deployment-level endpoints `POST /api/v1/inbound-email/relay/{mailgun/mime,sendgrid,postmark}`, each provider's own webhook authentication; raw message required   | self-hosted deployments already on those providers                                      |
-| IMAP                                         | a dedicated catch-all mailbox polled over IMAPS by the server (`[inbound-email.imap]`)                                                                             | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                |
+| Adapter / source                             | How mail reaches Agent Harbor                                                                                                                                                                                               | Fit                                                                                              |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Amazon SES receipt rule + Lambda adapter     | an SES receipt rule whose recipient condition is the mail domain (it matches every address on it) stores the raw message in S3 and invokes a Lambda that posts it, with the envelope recipients, to the inbound message API | hosted platform; self-hosted deployments on AWS                                                  |
+| Cloudflare Email Worker                      | an Email Routing catch-all rule → a Worker translates the Cloudflare message (`message.raw`, `message.to`, `message.from`) into the inbound message API; the catch-all exists only on a zone apex                           | self-hosted deployments whose mail domain is a Cloudflare zone apex (or a plus-address template) |
+| Other thin adapters                          | e.g. an MTA delivery hook calling the same API                                                                                                                                                                              | added when a deployment needs them                                                               |
+| Relay webhooks (Mailgun, SendGrid, Postmark) | deployment-level endpoints `POST /api/v1/inbound-email/relay/{mailgun/mime,sendgrid,postmark}`, each provider's own webhook authentication; raw message required                                                            | self-hosted deployments already on those providers                                               |
+| IMAP                                         | a dedicated catch-all mailbox polled over IMAPS by the server (`[inbound-email.imap]`)                                                                                                                                      | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                         |
+
+**The hosted receiver is Amazon SES.** The hosted address model,
+`{slug}.{purpose}@mail.agent-harbor.com`, needs a receiver that accepts every
+address on a subdomain of a zone whose apex mail stays with Google Workspace.
+An SES receipt rule does: a recipient condition naming a domain matches every
+address on that domain
+([Amazon SES: receipt rules](https://docs.aws.amazon.com/ses/latest/dg/receiving-email-receipt-rules-console-walkthrough.html)).
+The hosted rule names exactly `mail.agent-harbor.com`, requires TLS and runs
+the spam scan; it writes the raw message to a private, KMS-encrypted S3 bucket
+with a one-day expiry and invokes a Lambda adapter asynchronously. The adapter
+signs the message under its own adapter key, with a nonce derived from the
+message so that a retry or a replay deduplicates, and posts it to the inbound
+message API. It deletes the stored copy on `202` and keeps it on `401`, `403`,
+`404` or exhausted retries, which go to a failure queue for replay. The
+implementation lives in the `agent-harbor/infra` repository.
+
+Cloudflare Email Routing does not fit the hosted shape: its rules match either
+one literal address or, with the catch-all, every address of the zone, and the
+catch-all exists only for the zone apex
+([Cloudflare: Email Routing addresses](https://developers.cloudflare.com/email-routing/setup/email-routing-addresses/),
+[Cloudflare API: create routing rule](https://developers.cloudflare.com/api/resources/email_routing/subresources/rules/methods/create/));
+a separate zone for the subdomain needs an Enterprise plan
+([Cloudflare: subdomain setup](https://developers.cloudflare.com/dns/zone-setups/subdomain-setup/)).
+On a subdomain it can still serve a plus-address template — one literal rule
+`in@<domain>` and addresses `in+{slug}.{purpose}@<domain>` — which changes the
+address model, so the hosted platform does not use it. The Cloudflare Email
+Worker (`services/cloudflare/inbound-email-worker` in `agent-harbor/infra`)
+remains the reference adapter for self-hosted deployments whose mail domain is
+a Cloudflare apex.
 
 **Relay webhooks.** A deployment whose mail domain's MX points at Mailgun,
 SendGrid or Postmark routes all of the domain's mail to one endpoint per

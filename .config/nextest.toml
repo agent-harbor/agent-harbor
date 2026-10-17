@@ -284,6 +284,13 @@ devcontainer-image-launch-live = { max-threads = 1 }
 # evidence: daemon start-up is still each case's fixed cost, so the return
 # flattens well before core count.
 loop-modes-e2e = { max-threads = 6 }
+# Anti-halting diagnosis tests spawn the stuck `ah-hang-diag-fixtures`
+# binaries (one spins a core at 100%) and classify them from CPU and
+# system-call deltas measured over a few hundred milliseconds and from
+# `sample(1)` stacks. Concurrent runs skew each other's measurements, so they
+# run one at a time (`specs/Agent-Anti-Halting.md` § "Deterministic Test
+# Harness Requirements": anti-halting integration tests MUST run serially).
+hang-diagnosis-fixtures = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # The production WebUI CSR test executes a real Nix build and validates the
@@ -296,6 +303,12 @@ loop-modes-e2e = { max-threads = 6 }
 # broader override can preempt its full-worker reservation.
 filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
 threads-required = "num-test-threads"
+
+[[profile.default.overrides]]
+# See the `hang-diagnosis-fixtures` group: every test that classifies a real
+# stuck fixture process. `profile.single` falls through to this entry.
+filter = '(package(=ah-hang-diag) & test(/^(macos::tests|engine::tests_macos)::/)) | (package(=ah-command-trace-server) & test(/^anti_halting::tests::test_(monitor_runs_real_hang_diagnostic_engine|a_progressing_command|an_exhausted_ladder|anti_halt_triggers|a_vanished_process)/)) | (package(=ah-notification-routing) & binary(=agent_session_anti_halting))'
+test-group = 'hang-diagnosis-fixtures'
 
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
@@ -612,6 +625,21 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # inside its own budget.
 filter = 'package(=ah-plugin-host)'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# Graph-Workflows GW2's verification is one sequential scenario over three
+# read-only REST replicas and three executor replicas sharing a database. It
+# runs real scripts, the TypeScript and Python SDKs as separate processes
+# (`yarn tsx`, `python3`), and waits out dispatch and execution leases by
+# design: abandoned dispatches and a crashed executor are only taken over once
+# their leases lapse. Its companion, the no-polling scenario, runs the same
+# kinds of replicas, effects, questions and executor crash with the progress
+# driver doing the recovery, and waits out the same leases; the race scenario
+# repeats four of those recoveries with every replica driving every 100 ms
+# while clients read and wait on the recovering operations. Every wait inside
+# each carries its own bounded deadline, so a genuine hang still fails.
+filter = 'package(=ah-rest-server) & binary(=gw_script_action_wait) & (test(=e2e_gw_script_action_and_wait_recovery) | test(=e2e_gw_operation_progress_without_polling) | test(=e2e_gw_progress_driver_races_reads_during_recovery))'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real

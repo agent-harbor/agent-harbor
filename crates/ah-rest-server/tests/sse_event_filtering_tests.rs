@@ -569,6 +569,9 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextInjection(_) => "ContextInjection",
         SessionEvent::LoginRequired(_) => "LoginRequired",
         SessionEvent::LinkSpans(_) => "LinkSpans",
+        SessionEvent::SessionWaitingForRateLimitReset(_) => "SessionWaitingForRateLimitReset",
+        SessionEvent::SessionRateLimitWaitCompleted(_) => "SessionRateLimitWaitCompleted",
+        SessionEvent::SessionAccountSwitched(_) => "SessionAccountSwitched",
     }
 }
 

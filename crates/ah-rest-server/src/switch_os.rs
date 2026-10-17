@@ -87,15 +87,34 @@
 //! machinery M2 already implements: placement only influences *which* host M2 runs
 //! on (and therefore how much `has_blob` already covers), and the publish only
 //! *populates* the CAS the presence-skip reads. There is no parallel fast path.
+//!
+//! # Account affinity (`RAR4`, `RAR-AREQ6`)
+//!
+//! Before confirmation the orchestrator reads the session's durable account
+//! affinity (`SessionRecord.associated_account`, its policy and
+//! `history_exposed_repositories`), asks the [`TargetAccountPortability`] seam
+//! how each account's credential can reach the target executor, and runs
+//! [`ah_rest_api_contract::plan_switch_os_account`]. A `HostBound` associated
+//! account refuses the migration **before step 3** (the session stays on its
+//! executor, nothing is provisioned) unless `--allow-account-switch` was
+//! passed, in which case a policy-permitted alternate is bound, persisted on
+//! the session row and recorded as
+//! `SessionAccountSwitched(reason = "executor_migration")`. The target lease
+//! records the bound account, and the continuation launches on it because the
+//! resumed launch re-binds the session's persisted account.
 
 use std::sync::Arc;
 
 use agentharborfs_cas::SnapshotId;
-use ah_domain_types::OperatingSystem;
+use ah_domain_types::{AccountLineageReason, OperatingSystem};
 use ah_local_db::{
     AnyPool, IntendParams, LeaseKind, LeaseState, LeaseStore, TeamId, TenantContext,
 };
-use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use ah_rest_api_contract::{
+    AccountPortability, SessionEvent, SessionStatus, SwitchOsAccountHandoff, SwitchOsAccountPlan,
+    SwitchOsAccountPlanError, SwitchOsTargetAccount, TargetAccountCandidate,
+    plan_switch_os_account,
+};
 use ah_running_agent::Session;
 use async_trait::async_trait;
 
@@ -281,6 +300,147 @@ impl SnapshotPublisher for NoSnapshotPublisher {
     }
 }
 
+/// How each account's credential can reach the migration target executor
+/// (`specs/Credential-Automation.md` portability model) — consulted before
+/// confirmation, only for a session with an `associated_account`.
+#[async_trait]
+pub trait TargetAccountPortability: Send + Sync {
+    /// Classify the accounts the target could run the session on, in
+    /// preference order. `pinned_executor` is the `--executor` target when the
+    /// request pinned one (a rotating token can be continued only through that
+    /// executor's own enrolled lineage).
+    async fn target_candidates(
+        &self,
+        session_id: &str,
+        handoff: &SwitchOsAccountHandoff,
+        target_os: OperatingSystem,
+        pinned_executor: Option<&str>,
+    ) -> Result<Vec<TargetAccountCandidate>, String>;
+}
+
+/// The production [`TargetAccountPortability`]: classifies the accounts of an
+/// Agent Harbor credential registry by their credential kind.
+///
+/// - `StaticKey` / `LongLivedIssuedToken`: shared vault objects synced
+///   fleet-wide, materializable on any executor.
+/// - `RotatingToken`: per-executor lineage; materializable only through the
+///   pinned target executor's own enrolled lineage (its executor-scoped
+///   credential file exists), otherwise `HostBound` (copying a live rotating
+///   token would race the source's refresh-token rotation).
+/// - `BrowserSession`: `HostBound` — a session bundle is migratable only after
+///   its DBSC gate verified it `Migratable`, which the registry does not
+///   record, so it is treated conservatively.
+///
+/// An account that is not `Active` or whose credential has expired is
+/// unhealthy. Candidates are ordered by the session's
+/// `effective_allowed_accounts` (its `preferred-accounts` order) first.
+pub struct RegistryAccountPortability {
+    config: ah_credentials::CredentialsConfig,
+}
+
+impl RegistryAccountPortability {
+    /// Classify the accounts of the registry `config` describes.
+    pub fn new(config: ah_credentials::CredentialsConfig) -> Self {
+        Self { config }
+    }
+
+    /// The registry of this host's Agent Harbor configuration directory
+    /// (`$AH_HOME`, else `<config dir>/agent-harbor`).
+    pub fn from_environment() -> Result<Self, String> {
+        let base = ah_core::ah_base_config_dir()
+            .ok_or_else(|| "cannot locate the Agent Harbor configuration directory".to_string())?;
+        Ok(Self::new(
+            ah_credentials::CredentialsConfig::default().with_base_config_dir(base),
+        ))
+    }
+
+    fn portability_of(
+        &self,
+        account: &ah_credentials::Account,
+        pinned_executor: Option<&str>,
+    ) -> AccountPortability {
+        use ah_credentials::kind::CredentialKind;
+        let kind = account.credential_kind.unwrap_or(CredentialKind::RotatingToken);
+        match kind {
+            CredentialKind::StaticKey => AccountPortability::StaticKey,
+            CredentialKind::LongLivedIssuedToken => AccountPortability::LongLivedIssuedToken,
+            CredentialKind::BrowserSession => AccountPortability::HostBound,
+            CredentialKind::RotatingToken => {
+                let lineage = pinned_executor
+                    .and_then(|executor| ah_credentials::kind::ExecutorId::new(executor).ok())
+                    .and_then(|executor| {
+                        ah_credentials::storage::scoped_credential_file_path(
+                            &self.config,
+                            &account.name,
+                            &account.agent,
+                            kind,
+                            Some(&executor),
+                            account.encrypted,
+                        )
+                        .ok()
+                    })
+                    .is_some_and(|path| path.is_file());
+                if lineage {
+                    AccountPortability::TargetExecutorLineage
+                } else {
+                    AccountPortability::HostBound
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl TargetAccountPortability for RegistryAccountPortability {
+    async fn target_candidates(
+        &self,
+        _session_id: &str,
+        handoff: &SwitchOsAccountHandoff,
+        _target_os: OperatingSystem,
+        pinned_executor: Option<&str>,
+    ) -> Result<Vec<TargetAccountCandidate>, String> {
+        let registry = ah_credentials::AccountRegistry::new(self.config.clone());
+        registry.load().await.map_err(|_| {
+            // Never echo the registry source: a TOML diagnostic can quote a
+            // secret-bearing line (see `ah_credentials::references`).
+            "the credential account registry could not be loaded".to_string()
+        })?;
+        let now = chrono::Utc::now();
+        let mut candidates: Vec<(usize, TargetAccountCandidate)> = registry
+            .all_accounts()
+            .await
+            .into_iter()
+            .map(|account| {
+                let provider = ah_credentials::routing::ConfiguredAccount::from_account(&account)
+                    .provider
+                    .map(|p| p.id().to_string());
+                let healthy = account.status == ah_credentials::AccountStatus::Active
+                    && account.telemetry.expires_at.is_none_or(|expiry| expiry > now);
+                let rank = handoff
+                    .effective_allowed_accounts
+                    .as_ref()
+                    .and_then(|allowed| {
+                        allowed
+                            .iter()
+                            .position(|token| ah_domain_types::account_label(token) == account.name)
+                    })
+                    .unwrap_or(usize::MAX);
+                (
+                    rank,
+                    TargetAccountCandidate {
+                        portability: self.portability_of(&account, pinned_executor),
+                        account: account.name,
+                        provider,
+                        healthy,
+                    },
+                )
+            })
+            .collect();
+        candidates.sort_by_key(|(rank, _)| *rank);
+        Ok(candidates.into_iter().map(|(_, candidate)| candidate).collect())
+    }
+}
+
 /// A validated switch-os request the server received at the M1 handoff seam.
 #[derive(Debug, Clone)]
 pub struct SwitchOsRequest {
@@ -303,6 +463,12 @@ pub struct SwitchOsRequest {
     /// `None` when the fence identity is not known at request time; M3's
     /// optimizations are then skipped and the migration behaves exactly as in M1/M2.
     pub fenced_snapshot_id: Option<SnapshotId>,
+    /// `--allow-account-switch`: bind a policy-permitted alternate when the
+    /// session's associated account cannot be materialized on the target.
+    pub allow_account_switch: bool,
+    /// The caller's view of the session's account affinity; it must agree
+    /// with the durable record (which is authoritative).
+    pub account_handoff: Option<SwitchOsAccountHandoff>,
 }
 
 /// The outcome of a completed switch-os handoff (M1).
@@ -332,6 +498,9 @@ pub struct SwitchOsOutcome {
     /// snapshot published into the content-addressed store during teardown, so
     /// other hosts recognize the content via `has_blob`.
     pub published_blobs: usize,
+    /// The account the session continues on at the target (`RAR4`), `None`
+    /// for a session without a bound account.
+    pub target_account: Option<SwitchOsTargetAccount>,
 }
 
 /// Failures from carrying out a switch-os handoff.
@@ -378,6 +547,14 @@ pub enum SwitchOsError {
     /// content-addressed store during teardown failed (M3, post-confirmation).
     #[error("failed to publish fenced snapshot on teardown: {0}")]
     Publish(String),
+    /// The session's associated account cannot follow it to the target
+    /// executor (pre-confirmation, `RAR4`): the session stays where it is.
+    #[error(transparent)]
+    AccountAffinity(#[from] SwitchOsAccountPlanError),
+    /// The target account portability could not be established
+    /// (pre-confirmation): the migration fails closed.
+    #[error("cannot establish the target executor's account portability: {0}")]
+    AccountPortability(String),
 }
 
 impl From<SwitchOsError> for ServerError {
@@ -386,6 +563,10 @@ impl From<SwitchOsError> for ServerError {
             SwitchOsError::Unauthorized(msg) => ServerError::Forbidden(msg),
             SwitchOsError::FlushedHistoryNotHeld { .. } => ServerError::BadRequest(err.to_string()),
             SwitchOsError::SessionNotFound(id) => ServerError::SessionNotFound(id),
+            SwitchOsError::AccountAffinity(_) => ServerError::Conflict(err.to_string()),
+            SwitchOsError::AccountPortability(_) => {
+                ServerError::ServiceUnavailable(err.to_string())
+            }
             other => ServerError::Internal(other.to_string()),
         }
     }
@@ -411,6 +592,11 @@ pub struct SwitchOsOrchestrator {
     placement: Arc<dyn FleetPlacement>,
     /// M3 teardown snapshot-publish seam. Defaults to [`NoSnapshotPublisher`].
     publisher: Arc<dyn SnapshotPublisher>,
+    /// `RAR4` account portability seam, consulted pre-confirmation for a
+    /// session with an associated account. `None` until wired; a session with
+    /// an account then uses this host's credential registry
+    /// ([`RegistryAccountPortability::from_environment`]).
+    portability: Option<Arc<dyn TargetAccountPortability>>,
 }
 
 impl SwitchOsOrchestrator {
@@ -437,7 +623,17 @@ impl SwitchOsOrchestrator {
             provisioner,
             placement: Arc::new(NoFleetPlacement),
             publisher: Arc::new(NoSnapshotPublisher),
+            portability: None,
         }
+    }
+
+    /// Wire the account portability seam (`RAR4`).
+    pub fn with_account_portability(
+        mut self,
+        portability: Arc<dyn TargetAccountPortability>,
+    ) -> Self {
+        self.portability = Some(portability);
+        self
     }
 
     /// Set the active team the handoff runs under (OT5). The team is recorded on
@@ -506,6 +702,12 @@ impl SwitchOsOrchestrator {
             });
         }
 
+        // --- (2) Account affinity (pre-confirmation, RAR4) --------------------
+        // Decide which account the target continues on BEFORE step 3: a
+        // HostBound associated account without --allow-account-switch fails
+        // the migration here, leaving the session on its current executor.
+        let account_plan = self.plan_account(&request).await?;
+
         // ==== CONFIRMATION POINT ==============================================
         // From here on the switch is accepted; recovery is the server's
         // responsibility via the standard lease/continuation paths.
@@ -537,7 +739,8 @@ impl SwitchOsOrchestrator {
         // standard I1 (intend) → mark_running path, linking the enrolled
         // executor id, exactly like the VM-session launch lease lifecycle.
         let target_lease_id = format!("switch-os-{}-{}", request.session_id, target.executor_id);
-        self.intend_target_lease(&target_lease_id, &request, &target).await?;
+        self.intend_target_lease(&target_lease_id, &request, &target, &account_plan)
+            .await?;
 
         // --- (3 / M3) Retire the OLD lease + publish its final fenced snapshot -
         // Retirement drives the standard teardown; the M3 publish flushes the
@@ -546,8 +749,13 @@ impl SwitchOsOrchestrator {
         let retired_source_lease_id = self.retire_source_lease(&request).await?;
         let published_blobs = self.publish_fenced_snapshot_on_teardown(&request).await?;
 
+        // --- (3/RAR4) Rebind the session when an alternate was authorized ----
+        if account_plan.switches_account() {
+            self.record_account_switch(&request, &account_plan).await?;
+        }
+
         // --- (4) Emit the session-leadership-migration event ------------------
-        self.emit_migration_event(&request, &target).await?;
+        self.emit_migration_event(&request, &target, &account_plan).await?;
 
         Ok(SwitchOsOutcome {
             session_id: request.session_id.clone(),
@@ -559,7 +767,87 @@ impl SwitchOsOrchestrator {
             retired_source_lease_id,
             preferred_host,
             published_blobs,
+            target_account: account_plan.target,
         })
+    }
+
+    /// The session's durable account affinity as a handoff (`RAR4`). A
+    /// session without a durable row (a locally launched one) has none.
+    async fn recorded_handoff(
+        &self,
+        session_id: &str,
+    ) -> Result<SwitchOsAccountHandoff, SwitchOsError> {
+        let store = ah_local_db::SessionStore::new(&self.pool, &self.tenant);
+        let affinity = store
+            .account_affinity(session_id)
+            .await
+            .map_err(|e| SwitchOsError::Record(e.to_string()))?
+            .unwrap_or_default();
+        Ok(SwitchOsAccountHandoff::from_affinity(&affinity))
+    }
+
+    /// Plan the target's account before confirmation (`RAR4`).
+    async fn plan_account(
+        &self,
+        request: &SwitchOsRequest,
+    ) -> Result<SwitchOsAccountPlan, SwitchOsError> {
+        let recorded = self.recorded_handoff(&request.session_id).await?;
+        let candidates = if recorded.associated_account.is_some() {
+            let portability: Arc<dyn TargetAccountPortability> = match &self.portability {
+                Some(portability) => portability.clone(),
+                None => Arc::new(
+                    RegistryAccountPortability::from_environment()
+                        .map_err(SwitchOsError::AccountPortability)?,
+                ),
+            };
+            portability
+                .target_candidates(
+                    &request.session_id,
+                    &recorded,
+                    request.target_os,
+                    request.pinned_executor.as_deref(),
+                )
+                .await
+                .map_err(SwitchOsError::AccountPortability)?
+        } else {
+            Vec::new()
+        };
+        Ok(plan_switch_os_account(
+            &recorded,
+            request.account_handoff.as_ref(),
+            &candidates,
+            request.allow_account_switch,
+        )?)
+    }
+
+    /// Persist an `--allow-account-switch` rebinding on the session row and
+    /// record `SessionAccountSwitched(reason = "executor_migration")`.
+    async fn record_account_switch(
+        &self,
+        request: &SwitchOsRequest,
+        plan: &SwitchOsAccountPlan,
+    ) -> Result<(), SwitchOsError> {
+        let Some(target) = plan.target.as_ref() else {
+            return Ok(());
+        };
+        let at = now_millis();
+        ah_local_db::SessionStore::new(&self.pool, &self.tenant)
+            .record_account_switch(
+                &request.session_id,
+                &target.account,
+                target.provider.as_deref(),
+                AccountLineageReason::ExecutorMigration,
+                at,
+            )
+            .await
+            .map_err(|e| SwitchOsError::Record(e.to_string()))?;
+        if let Some(event) = plan.account_switched_event(at) {
+            self.session_store
+                .add_session_event(&request.session_id, event)
+                .await
+                .map_err(|e| SwitchOsError::Record(e.to_string()))?;
+        }
+        Ok(())
     }
 
     /// M3 placement: resolve the preferred target host. An explicit `--executor`
@@ -656,6 +944,7 @@ impl SwitchOsOrchestrator {
         lease_id: &str,
         request: &SwitchOsRequest,
         target: &ProvisionedTarget,
+        account_plan: &SwitchOsAccountPlan,
     ) -> Result<(), SwitchOsError> {
         let store = LeaseStore::new(&self.pool);
         store
@@ -673,10 +962,12 @@ impl SwitchOsOrchestrator {
                 session_group_id: None,
                 shard_id: None,
                 region: None,
-                attributes: Some(format!(
-                    r#"{{"switch_os_target_os":"{}"}}"#,
-                    os_str(request.target_os)
-                )),
+                // The target OS and the account the new leader is bound to
+                // (with its portability), so the lease records which account
+                // the target was provisioned for.
+                attributes: Some(
+                    account_plan.target_lease_attributes(request.target_os).to_string(),
+                ),
             })
             .await
             .map_err(|e| SwitchOsError::Lease(e.to_string()))?;
@@ -770,14 +1061,19 @@ impl SwitchOsOrchestrator {
         &self,
         request: &SwitchOsRequest,
         target: &ProvisionedTarget,
+        account_plan: &SwitchOsAccountPlan,
     ) -> Result<(), SwitchOsError> {
-        let event = SessionEvent::session_leadership_migrated(
+        let mut event = SessionEvent::session_leadership_migrated(
             request.source_executor.clone().unwrap_or_default(),
             target.executor_id.clone(),
             os_str(request.target_os),
             request.flushed_seq,
             now_millis(),
         );
+        if let SessionEvent::SessionLeadershipMigrated(migrated) = &mut event {
+            migrated.associated_account =
+                account_plan.handoff.associated_account.as_ref().map(|a| a.as_bytes().to_vec());
+        }
         self.session_store
             .add_session_event(&request.session_id, event)
             .await
@@ -788,11 +1084,7 @@ impl SwitchOsOrchestrator {
 /// Wire form of an [`OperatingSystem`] used in the migration event and lease
 /// attributes.
 fn os_str(os: OperatingSystem) -> &'static str {
-    match os {
-        OperatingSystem::Linux => "linux",
-        OperatingSystem::Macos => "macos",
-        OperatingSystem::Windows => "windows",
-    }
+    ah_rest_api_contract::switch_os::os_wire_name(os)
 }
 
 /// Current wall-clock time in Unix milliseconds — the timestamp encoding used by

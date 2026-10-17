@@ -151,18 +151,7 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 1d || true
-          TARGET_DIR="/nix"
-          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
-          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
-            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
-            nix-collect-garbage --delete-older-than 6h || true
-          fi
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
-            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
-            nix-collect-garbage || true
-          fi
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
@@ -542,7 +531,7 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 1d || true
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 1d
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
@@ -713,18 +702,7 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 1d || true
-          TARGET_DIR="/nix"
-          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
-          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
-            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
-            nix-collect-garbage --delete-older-than 6h || true
-          fi
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
-            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
-            nix-collect-garbage || true
-          fi
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
@@ -934,18 +912,7 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 2d || true
-          TARGET_DIR="/nix"
-          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
-          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 15728640 ]]; then
-            echo "Disk space on $TARGET_DIR is low (<15GiB), collecting garbage older than 12h..."
-            nix-collect-garbage --delete-older-than 12h || true
-          fi
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 10485760 ]]; then
-            echo "Disk space on $TARGET_DIR is critically low (<10GiB), collecting all unreferenced store paths..."
-            nix-collect-garbage || true
-          fi
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 15 --generations-older-than 12h
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
 
@@ -1827,7 +1794,7 @@ jobs:
 
       - name: Reclaim runner disk space
         run: |
-          nix-collect-garbage --delete-older-than 2d || true
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 15 --generations-older-than 2d
           just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Download Linux artifacts
@@ -1934,7 +1901,7 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 1d || true
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 15 --generations-older-than 1d
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
@@ -2150,18 +2117,7 @@ jobs:
         run: |
           echo "=== Disk space before reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
-          nix-collect-garbage --delete-older-than 1d || true
-          TARGET_DIR="/nix"
-          [[ -d "$TARGET_DIR" ]] || TARGET_DIR="/"
-          FREE_KB=$(df -k "$TARGET_DIR" | awk 'NR==2 {print $4}')
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 62914560 ]]; then
-            echo "Disk space on $TARGET_DIR is low (<60GiB), collecting garbage older than 6h..."
-            nix-collect-garbage --delete-older-than 6h || true
-          fi
-          if [[ -n "$FREE_KB" && "$FREE_KB" -lt 52428800 ]]; then
-            echo "Disk space on $TARGET_DIR is critically low (<50GiB), collecting all unreferenced store paths..."
-            nix-collect-garbage || true
-          fi
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 60 --generations-older-than 6h
           just sweep-cargo-target --max-age-hours=0 --orphans 2>/dev/null || true
           echo "=== Disk space after reclamation ==="
           df -h / /nix 2>/dev/null || df -h . || true
@@ -2486,7 +2442,7 @@ jobs:
 
       - name: Reclaim runner disk space
         run: |
-          nix-collect-garbage --delete-older-than 2d || true
+          scripts/ci-reclaim-nix-store.sh --min-free-gib 15 --generations-older-than 2d
           just sweep-cargo-target --max-age-hours=0 --orphans || true
 
       - name: Download all artifacts

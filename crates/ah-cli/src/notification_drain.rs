@@ -1,0 +1,1396 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The **drain endpoint** a sandboxed agent's notification hook drains its
+//! session's queue through (`specs/Agent-Notification-Channel.md` § "The drain
+//! endpoint"; milestone M4).
+//!
+//! ## Why it exists
+//!
+//! `ah agent notification-hook` hands the agent the events its session has
+//! not yet been given, at most [`MAX_EVENTS_PER_DELIVERY`] per run, through the
+//! queue's persisted per-reader cursor
+//! ([`AgentEventQueue::drain_for_reader`]). Advancing that cursor is a
+//! **write** to the daemon database, and the hook runs inside the agent's
+//! sandbox with the agent's privileges. In the static Linux posture every write
+//! outside the workspace and `mount_rw` is denied
+//! (`specs/Sandboxing/Local-Sandboxing-on-Linux.md` § 5.4.1), so the drain
+//! failed and every hook run answered `{}`: no hook delivery at all.
+//!
+//! Granting the agent write access to the database is not the fix. A database
+//! path is a read-write handle to every session's ledger, so a sandboxed agent
+//! holding one could drain, advance or rewrite another session's queue. This
+//! endpoint is the narrow alternative, shaped like the supervisor channel's
+//! append-only endpoint ([`crate::supervisor_notify`]): a Unix socket bound
+//! **outside** the sandbox by the process that builds it, whose whole capability
+//! is "drain *this* session's queue once".
+//!
+//! ## The capability, stated exactly
+//!
+//! Everything the endpoint acts on is fixed when it is bound
+//! ([`NotificationDrainScope`]) and cannot be named in a request:
+//!
+//!   * the **session** is the one the launch was given;
+//!   * the **organization** is the launch's, and the session is resolved within
+//!     it, so a session id belonging to another organization drains nothing;
+//!   * the **database** is the one the launcher resolved before it scrubbed
+//!     `AH_HOME`/`AH_DAEMON_DB_PATH` from the agent;
+//!   * the **reader** is the one the endpoint was bound for ([`DrainReader`]):
+//!     the hook's ([`HOOK_READER`], at most [`MAX_EVENTS_PER_DELIVERY`] per
+//!     drain), the `proxy-inject` reader of the Active Proxy note (M5), whose
+//!     transparent-capture proxy runs in the sandbox with the agent and is denied
+//!     the same write, or the session's own `ah agent monitor`
+//!     ([`DrainReader::Monitor`]), which records its presence and its deliveries
+//!     through it so the note never delivers what the monitor streams. `ah
+//!     sandbox` hosts one endpoint of each for a declared session; `ah agent
+//!     start` binds the ones its session needs.
+//!
+//! A request ([`DrainRequest`]) carries only the protocol version, the phase and
+//! the positions that phase moves, and `deny_unknown_fields` refuses any key
+//! that would try to name a session, an organization, a database, a reader or a
+//! limit. What a holder can do: take the next batch of its own session's
+//! events, or — on a monitor endpoint — record its own session's monitor
+//! presence and deliveries. What it cannot do: read another session's queue,
+//! see an event twice, append, retract, rewind its cursor, mark events delivered
+//! that do not exist yet, or reach any other table or reader.
+//!
+//! **At most once.** The drain runs on the trusted side through the same
+//! transactional cursor the direct path uses, so a batch is marked delivered
+//! when it is handed out. Answers are additionally serialized per endpoint, so
+//! two tool calls running the hook in parallel split the queue between them
+//! rather than contending on the database. The hook and this endpoint advance
+//! the **same** cursor, so mixing the two routes cannot duplicate an event.
+//!
+//! **Bounded against its peer.** The peer is the untrusted agent, so a request
+//! is limited to [`MAX_REQUEST_BYTES`], a connection that says nothing is
+//! dropped after [`REQUEST_READ_DEADLINE`] (on its own task, so it never holds
+//! the endpoint), at most
+//! [`MAX_CONCURRENT_CONNECTIONS`](crate::line_endpoint::MAX_CONCURRENT_CONNECTIONS)
+//! connections are held at once (further peers wait to be accepted, in
+//! arrival order), and exactly one request is answered per connection. Those
+//! bounds, the private directory and the serialized answers live in the
+//! serving half shared with the supervisor endpoint ([`crate::line_endpoint`]).
+//!
+//! ## Hosted by the launcher that builds the sandbox
+//!
+//! The endpoint only helps if its host is **outside** the sandbox whose policy
+//! denies the write, so it is bound by whichever process builds that sandbox
+//! and outlives the agent in it:
+//!
+//!   * **`ah sandbox`** (the only launcher of the static posture: `ah sandbox
+//!     --mode static -- ah agent start|codex|gemini …`, and the daemon's
+//!     sandbox jobs, which re-enter it). When the workload runs as a known
+//!     session it binds an endpoint for it ([`sandbox_drain_scope`]), carries
+//!     the socket's directory in read-only, and hands it to the workload as
+//!     [`ENV_NOTIFICATION_DRAIN_SOCKET`] / [`ENV_NOTIFICATION_DRAIN_SESSION_ID`].
+//!     The nested `ah agent start` — itself inside the sandbox, where an
+//!     endpoint of its own would be denied the same write — reuses it
+//!     ([`inherited_endpoint`]) when it is scoped to its own session.
+//!   * **`ah agent start`'s Linux local-sandbox arm**, when no enclosing
+//!     launcher handed it one: it binds its own before installing the hook.
+//!
+//! Either way the socket path goes into the hook's install-time binding, the
+//! directory is carried into the sandbox read-only, and the endpoint is
+//! dropped — closing the socket and removing its directory — when its host's
+//! launch returns. It is used in both the dynamic and the static posture: one
+//! route keeps the hook's behaviour independent of the posture, and the hook
+//! never writes the ledger from inside any sandbox.
+
+use std::path::{Path, PathBuf};
+
+use ah_agents::notification_capability::{HOOK_READER, HookNotice, MAX_EVENTS_PER_DELIVERY};
+use ah_domain_types::proxy_note::{MAX_EVENTS_PER_NOTE, PROXY_INJECT_READER};
+use ah_notification_routing::drain_endpoint::notice_of;
+use ah_notification_routing::{
+    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, MONITOR_DELIVERED_READER,
+    MONITOR_READER, MonitorPresence, NotificationStore, SqliteAgentSessionRecords,
+};
+use anyhow::{Context, Result};
+use std::sync::{Arc, Mutex};
+
+/// The wire protocol and its client, shared with every reader that drains
+/// through an endpoint — the hook here, and the transparent-capture proxy's
+/// response note in `llm-api-proxy` (`ah_notification_routing::drain_endpoint`).
+pub use ah_notification_routing::drain_endpoint::{
+    CLIENT_DEADLINE, ClaimAnswer, DrainClientError, DrainOp, DrainRequest, DrainResponse,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, REQUEST_READ_DEADLINE, exchange,
+    request_drain,
+};
+
+/// Which reader of the session's queue an endpoint drains for: fixed when the
+/// endpoint is bound, like the session, so a request can never choose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainReader {
+    /// The `native-hook` reader (`ah agent notification-hook`, M4).
+    Hook,
+    /// The `proxy-inject` reader: the response note of a transparent-capture
+    /// proxy that runs inside the sandbox with its agent (M5).
+    ProxyInject,
+    /// The session's own `ah agent monitor`, inside the sandbox with its
+    /// agent: it drains nothing, and records through the endpoint its
+    /// presence and, before every write, how far it is about to deliver
+    /// ([`MonitorPresence`]), so the Active Proxy note sees it (M5).
+    Monitor,
+}
+
+impl DrainReader {
+    /// The reader name its cursor (or, for the monitor, its presence row) is
+    /// kept under.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hook => HOOK_READER,
+            Self::ProxyInject => PROXY_INJECT_READER,
+            Self::Monitor => MONITOR_READER,
+        }
+    }
+
+    /// The most events one drain hands this reader; the monitor's endpoint
+    /// hands out none.
+    #[must_use]
+    pub fn batch(self) -> usize {
+        match self {
+            Self::Hook => MAX_EVENTS_PER_DELIVERY,
+            Self::ProxyInject => MAX_EVENTS_PER_NOTE,
+            Self::Monitor => 0,
+        }
+    }
+
+    /// The variable that hands an endpoint of this reader to a nested launch
+    /// (and, for the monitor, to the agent whose monitor uses it).
+    #[must_use]
+    pub fn socket_env(self) -> &'static str {
+        match self {
+            Self::Hook => ENV_NOTIFICATION_DRAIN_SOCKET,
+            Self::ProxyInject => ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+            Self::Monitor => ENV_NOTIFICATION_MONITOR_SOCKET,
+        }
+    }
+}
+
+/// What one drain of a session's queue found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueueDrain {
+    /// The database file does not exist, so there is no queue to drain.
+    NoDatabase,
+    /// No session of that id exists in the organization.
+    NoSuchSession,
+    /// The batch handed over (possibly empty), already marked delivered.
+    Drained {
+        /// The session's id, as its record spells it.
+        session_id: String,
+        /// The events, oldest first.
+        notices: Vec<HookNotice>,
+        /// How many further events wait for the next drain.
+        remaining: usize,
+    },
+}
+
+/// Drain the next batch of `session_id`'s queue for the hook reader: resolve
+/// the session within `org_id`, then take at most [`MAX_EVENTS_PER_DELIVERY`]
+/// events through the persisted cursor, which is read and advanced in one write
+/// transaction.
+///
+/// The one implementation of the drain, shared by the hook's direct route and
+/// by the endpoint, so the two routes cannot disagree about scoping, the
+/// cursor or the bound.
+///
+/// # Errors
+///
+/// Returns an error when the store cannot be opened, the session record
+/// cannot be read, or the drain transaction fails (for example because the
+/// database is read-only to the caller).
+pub async fn drain_session_queue(
+    database: &Path,
+    org_id: &str,
+    session_id: &str,
+) -> Result<QueueDrain> {
+    drain_session_queue_for(database, org_id, session_id, DrainReader::Hook).await
+}
+
+/// [`drain_session_queue`] for any [`DrainReader`]: the same resolution, the
+/// same transactional cursor, under that reader's name and batch bound.
+///
+/// # Errors
+///
+/// As [`drain_session_queue`].
+pub async fn drain_session_queue_for(
+    database: &Path,
+    org_id: &str,
+    session_id: &str,
+    reader: DrainReader,
+) -> Result<QueueDrain> {
+    let (queue, target) = match open_session_queue(database, org_id, session_id).await? {
+        SessionQueue::Found { queue, target, .. } => (queue, target),
+        SessionQueue::NoDatabase => return Ok(QueueDrain::NoDatabase),
+        SessionQueue::NoSuchSession => return Ok(QueueDrain::NoSuchSession),
+    };
+    let drained = queue
+        .drain_for_reader(
+            &target.org_id,
+            &target.session_id,
+            reader.name(),
+            reader.batch(),
+        )
+        .await
+        .context("could not drain the session's notification queue")?;
+    Ok(QueueDrain::Drained {
+        session_id: target.session_id,
+        notices: drained.events.iter().map(notice_of).collect(),
+        remaining: drained.remaining,
+    })
+}
+
+/// Whether this process can write the daemon database at `database`: a
+/// `BEGIN IMMEDIATE` (SQLite's write lock) and a page write that changes
+/// nothing — the header's `user_version` set to its own value, refused with
+/// `SQLITE_READONLY` on a read-only file or mount — rolled back at once.
+///
+/// `ah agent start` asks it for the privileges the agent it launches inherits,
+/// before it hands the session an Active Proxy note that relies on the
+/// session's own monitor recording its deliveries
+/// (`specs/Agent-Notification-Channel.md` § "Active Proxy delivery"). A
+/// missing database denies nothing yet (the queue does not exist, so neither
+/// reader delivers), and a busy or locked one is writable — another writer
+/// holds the lock this process could take. Every other failure counts as not
+/// writable, because the cost of a wrong "yes" is a duplicated delivery.
+///
+/// See <https://www.sqlite.org/lang_transaction.html> (`BEGIN IMMEDIATE`) and
+/// <https://www.sqlite.org/rescode.html> (result codes).
+pub async fn database_accepts_writes(database: &Path) -> bool {
+    use sqlx::Connection as _;
+    if !database.exists() {
+        return true;
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(database)
+        .create_if_missing(false)
+        .busy_timeout(std::time::Duration::from_millis(500));
+    let outcome = async {
+        let mut connection = sqlx::SqliteConnection::connect_with(&options).await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut connection).await?;
+        // `BEGIN IMMEDIATE` alone succeeds on a connection SQLite opened
+        // read-only; rewriting the header's `user_version` to its own value
+        // is a page write, refused there with `SQLITE_READONLY`, and is rolled
+        // back either way.
+        let written = async {
+            let version: i64 =
+                sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut connection).await?;
+            sqlx::query(&format!("PRAGMA user_version = {version}"))
+                .execute(&mut connection)
+                .await?;
+            Ok::<(), sqlx::Error>(())
+        }
+        .await;
+        sqlx::query("ROLLBACK").execute(&mut connection).await?;
+        written?;
+        connection.close().await
+    }
+    .await;
+    match outcome {
+        Ok(()) => true,
+        Err(sqlx::Error::Database(error)) => {
+            // The primary result code is the low byte of an extended one.
+            let primary =
+                error.code().and_then(|code| code.parse::<i32>().ok()).map(|code| code & 0xff);
+            const SQLITE_BUSY: i32 = 5;
+            const SQLITE_LOCKED: i32 = 6;
+            let writable = matches!(primary, Some(SQLITE_BUSY | SQLITE_LOCKED));
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                database = %database.display(),
+                writable,
+                "probed whether the daemon database is writable here: {error}"
+            );
+            writable
+        }
+        Err(error) => {
+            tracing::debug!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                database = %database.display(),
+                "the daemon database cannot be opened for writing here: {error}"
+            );
+            false
+        }
+    }
+}
+
+/// A session's queue, resolved within its organization.
+enum SessionQueue {
+    NoDatabase,
+    NoSuchSession,
+    Found {
+        queue: AgentEventQueue,
+        target: ah_notification_routing::ResolvedAgentSession,
+        /// The store's pool, for the monitor's presence rows.
+        pool: sqlx::SqlitePool,
+    },
+}
+
+/// Open the store at `database` and resolve `session_id` within `org_id`:
+/// the one resolution every drain and every phase of a two-phase claim uses.
+async fn open_session_queue(
+    database: &Path,
+    org_id: &str,
+    session_id: &str,
+) -> Result<SessionQueue> {
+    if !database.exists() {
+        return Ok(SessionQueue::NoDatabase);
+    }
+    // `open_at_url` migrates idempotently, as the producers' path does
+    // (`session_progress`): the drain writes its cursor, so it may be the first
+    // writer on a database a pre-0004 binary created. The file exists (checked
+    // above), so nothing is conjured.
+    let store = NotificationStore::open_at_url(&format!("sqlite:{}", database.display()))
+        .await
+        .with_context(|| {
+            format!(
+                "could not open the notification store at {}",
+                database.display()
+            )
+        })?;
+    let records = SqliteAgentSessionRecords::new(store.pool().clone());
+    let Some(target) = records
+        .resolve_within_org(org_id, session_id)
+        .await
+        .context("could not resolve the session record")?
+    else {
+        return Ok(SessionQueue::NoSuchSession);
+    };
+    // A reader appends nothing; an empty allowlist makes that structural.
+    Ok(SessionQueue::Found {
+        queue: AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new()),
+        target,
+        pool: store.pool().clone(),
+    })
+}
+
+/// Everything one endpoint is scoped to, fixed when it is bound.
+#[derive(Debug, Clone)]
+pub struct NotificationDrainScope {
+    /// The only session whose queue this endpoint drains.
+    pub session_id: String,
+    /// The organization the session is resolved within.
+    pub org_id: String,
+    /// The daemon database holding the session record and its queue.
+    pub database: PathBuf,
+    /// The reader whose cursor the endpoint advances.
+    pub reader: DrainReader,
+    /// The last claim this endpoint granted (`from`, `to`), the only one a
+    /// release may undo, once.
+    last_claim: Arc<Mutex<Option<(u64, u64)>>>,
+    /// The last batch this endpoint showed: the only one a claim may take.
+    last_peek: Arc<Mutex<Option<ShownBatch>>>,
+}
+
+/// A batch a peek showed: the reader's position it was read from, where it
+/// starts, and its events' ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShownBatch {
+    cursor: u64,
+    start: u64,
+    events: Vec<u64>,
+}
+
+impl NotificationDrainScope {
+    /// The scope of an endpoint for `reader` of `session_id`'s queue, resolved
+    /// within `org_id`, in `database`.
+    #[must_use]
+    pub fn new(
+        session_id: impl Into<String>,
+        org_id: impl Into<String>,
+        database: impl Into<PathBuf>,
+        reader: DrainReader,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            org_id: org_id.into(),
+            database: database.into(),
+            reader,
+            last_claim: Arc::default(),
+            last_peek: Arc::default(),
+        }
+    }
+
+    /// The same scope for another reader, with no claim of its own yet.
+    #[must_use]
+    pub fn with_reader(&self, reader: DrainReader) -> Self {
+        Self::new(
+            self.session_id.clone(),
+            self.org_id.clone(),
+            self.database.clone(),
+            reader,
+        )
+    }
+
+    /// Answer one request line.
+    ///
+    /// Infallible by design: every failure is a [`DrainResponse::Refused`],
+    /// logged here on the trusted side, so the hook can log why it delivered
+    /// nothing and still answer its agent with the no-op output.
+    pub async fn answer(&self, line: &str) -> DrainResponse {
+        let refuse = |reason: String| {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_drain",
+                session_id = %self.session_id,
+                "refused a notification drain request: {reason}"
+            );
+            DrainResponse::Refused { reason }
+        };
+        let request: DrainRequest = match serde_json::from_str(line.trim()) {
+            Ok(request) => request,
+            Err(error) => {
+                return refuse(format!(
+                    "the notification drain endpoint admits one JSON object per line, in the \
+                     shape it documents, and this was not one: {error}"
+                ));
+            }
+        };
+        if request.protocol != PROTOCOL_VERSION {
+            return refuse(format!(
+                "this endpoint speaks protocol {PROTOCOL_VERSION} and the request announced {}",
+                request.protocol
+            ));
+        }
+        // Each reader admits exactly its own phases, each with exactly the
+        // positions that phase moves: a field another phase uses is refused,
+        // not ignored.
+        match (
+            self.reader,
+            request.op,
+            request.from,
+            request.to,
+            request.through,
+        ) {
+            (DrainReader::Hook, None, None, None, None) => {}
+            (DrainReader::Hook, ..) => {
+                return refuse(
+                    "the hook's endpoint drains in one shot; it admits `{\"protocol\":1}` only"
+                        .to_string(),
+                );
+            }
+            (DrainReader::ProxyInject, Some(DrainOp::Peek), None, None, None) => {
+                return self.peek().await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::ProxyInject, Some(DrainOp::Claim), Some(from), Some(to), None) => {
+                return self.claim(from, to).await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::ProxyInject, Some(DrainOp::Release), Some(from), Some(to), None) => {
+                return self.release(from, to).await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::ProxyInject, ..) => {
+                return refuse(
+                    "the proxy note's endpoint admits a peek, or a claim or release naming both \
+                     positions"
+                        .to_string(),
+                );
+            }
+            (DrainReader::Monitor, Some(DrainOp::Heartbeat), None, None, Some(through)) => {
+                return self.monitor_heartbeat(through).await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::Monitor, Some(DrainOp::RecordDelivery), None, None, Some(through)) => {
+                return self.monitor_record_delivery(through).await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::Monitor, Some(DrainOp::Withdraw), None, None, None) => {
+                return self.monitor_withdraw().await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::Monitor, ..) => {
+                return refuse(
+                    "the monitor's endpoint admits a heartbeat or a delivery record naming the \
+                     position it is through, or a withdrawal"
+                        .to_string(),
+                );
+            }
+        }
+        match drain_session_queue_for(&self.database, &self.org_id, &self.session_id, self.reader)
+            .await
+        {
+            Ok(QueueDrain::Drained {
+                session_id,
+                notices,
+                remaining,
+            }) => {
+                if !notices.is_empty() {
+                    tracing::debug!(
+                        component = "ah-cli",
+                        operation = "notification_drain",
+                        session_id = %session_id,
+                        delivered = ?notices.iter().map(|notice| notice.id).collect::<Vec<_>>(),
+                        remaining,
+                        reader = self.reader.name(),
+                        "drained a notification batch for the session's reader"
+                    );
+                }
+                DrainResponse::Drained {
+                    session_id,
+                    notices,
+                    remaining,
+                }
+            }
+            Ok(QueueDrain::NoDatabase) => refuse(format!(
+                "the session database at {} does not exist",
+                self.database.display()
+            )),
+            Ok(QueueDrain::NoSuchSession) => refuse(format!(
+                "the session this endpoint is bound to is not recorded in organization {}",
+                self.org_id
+            )),
+            Err(error) => refuse(format!("the drain failed: {error:#}")),
+        }
+    }
+}
+
+impl NotificationDrainScope {
+    /// The session's queue, or why the endpoint cannot reach it.
+    async fn queue(
+        &self,
+    ) -> Result<
+        (
+            AgentEventQueue,
+            ah_notification_routing::ResolvedAgentSession,
+            sqlx::SqlitePool,
+        ),
+        String,
+    > {
+        match open_session_queue(&self.database, &self.org_id, &self.session_id).await {
+            Ok(SessionQueue::Found {
+                queue,
+                target,
+                pool,
+            }) => Ok((queue, target, pool)),
+            Ok(SessionQueue::NoDatabase) => Err(format!(
+                "the session database at {} does not exist",
+                self.database.display()
+            )),
+            Ok(SessionQueue::NoSuchSession) => Err(format!(
+                "the session this endpoint is bound to is not recorded in organization {}",
+                self.org_id
+            )),
+            Err(error) => Err(format!("the session queue cannot be read: {error:#}")),
+        }
+    }
+
+    /// The next batch for this endpoint's reader, after what it and the
+    /// session's own monitor have delivered, not consumed.
+    async fn peek_batch(
+        &self,
+        queue: &AgentEventQueue,
+        target: &ah_notification_routing::ResolvedAgentSession,
+    ) -> Result<ah_notification_routing::ReaderPeek, String> {
+        queue
+            .peek_for_reader_above(
+                &target.org_id,
+                &target.session_id,
+                self.reader.name(),
+                &[MONITOR_DELIVERED_READER],
+                self.reader.batch(),
+            )
+            .await
+            .map_err(|error| format!("the session queue cannot be read: {error}"))
+    }
+
+    async fn peek(&self) -> Result<DrainResponse, String> {
+        let (queue, target, _) = self.queue().await?;
+        let peek = self.peek_batch(&queue, &target).await?;
+        if let Ok(mut last) = self.last_peek.lock() {
+            *last = Some(ShownBatch {
+                cursor: peek.cursor,
+                start: peek.start,
+                events: peek.events.iter().map(|event| event.id).collect(),
+            });
+        }
+        Ok(DrainResponse::Peeked {
+            session_id: target.session_id,
+            cursor: peek.cursor,
+            start: peek.start,
+            notices: peek.events.iter().map(notice_of).collect(),
+            remaining: peek.remaining,
+        })
+    }
+
+    /// Take the batch the last peek showed (read from `from`), up to the
+    /// event `to` in it.
+    ///
+    /// The claim is checked against what this endpoint actually showed, not
+    /// a fresh read: the batch's start goes into the claim's transaction,
+    /// which refuses it if the session's own monitor has delivered past that
+    /// start since (`AgentEventQueue::claim_unless_monitor_attached`).
+    async fn claim(&self, from: u64, to: u64) -> Result<DrainResponse, String> {
+        let shown = self.last_peek.lock().ok().and_then(|last| last.clone());
+        let Some(shown) = shown.filter(|shown| shown.events.contains(&to)) else {
+            return Err(format!(
+                "a claim may only take events of the batch a peek shows; event {to} is not in it"
+            ));
+        };
+        if shown.cursor != from {
+            return Ok(DrainResponse::Claimed {
+                outcome: ClaimAnswer::Lost,
+            });
+        }
+        let (queue, target, _) = self.queue().await?;
+        let outcome = queue
+            .claim_unless_monitor_attached(
+                &target.org_id,
+                &target.session_id,
+                self.reader.name(),
+                ah_notification_routing::BatchClaim {
+                    expected: from,
+                    start: shown.start,
+                    to,
+                },
+                chrono::Utc::now(),
+            )
+            .await
+            .map_err(|error| format!("the claim failed: {error}"))?;
+        let outcome = match outcome {
+            ah_notification_routing::ClaimOutcome::Claimed => {
+                if let Ok(mut last) = self.last_claim.lock() {
+                    *last = Some((from, to));
+                }
+                ClaimAnswer::Claimed
+            }
+            ah_notification_routing::ClaimOutcome::Lost => ClaimAnswer::Lost,
+            ah_notification_routing::ClaimOutcome::MonitorAttached => ClaimAnswer::MonitorAttached,
+        };
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "notification_drain",
+            session_id = %target.session_id,
+            reader = self.reader.name(),
+            from,
+            to,
+            ?outcome,
+            "answered a claim"
+        );
+        Ok(DrainResponse::Claimed { outcome })
+    }
+
+    /// Give back the last claim this endpoint granted: move the position from
+    /// `from` (where that claim left it) back to `to` (where it found it).
+    async fn release(&self, from: u64, to: u64) -> Result<DrainResponse, String> {
+        let granted = self.last_claim.lock().ok().and_then(|mut last| {
+            if *last == Some((to, from)) {
+                last.take()
+            } else {
+                None
+            }
+        });
+        if granted.is_none() {
+            return Err(format!(
+                "a release may only undo the last claim this endpoint granted, once; \
+                 {from} -> {to} is not it"
+            ));
+        }
+        let (queue, target, _) = self.queue().await?;
+        let released = queue
+            .advance_reader_cursor(
+                &target.org_id,
+                &target.session_id,
+                self.reader.name(),
+                from,
+                to,
+            )
+            .await
+            .map_err(|error| format!("the release failed: {error}"))?;
+        tracing::info!(
+            component = "ah-cli",
+            operation = "notification_drain",
+            session_id = %target.session_id,
+            reader = self.reader.name(),
+            released,
+            "gave back a claim its holder could not deliver"
+        );
+        Ok(DrainResponse::Released { released })
+    }
+
+    /// The session's queue and its monitor presence, with `through` bounded by
+    /// the session's newest event: a monitor can only have written out events
+    /// that exist, so a position past the newest (a monitor started with a
+    /// `--since` ahead of the queue) is recorded as the newest. Recording it
+    /// as given would make the note skip events that are not queued yet.
+    async fn monitor_presence(
+        &self,
+        through: u64,
+    ) -> Result<
+        (
+            ah_notification_routing::ResolvedAgentSession,
+            MonitorPresence,
+            u64,
+        ),
+        String,
+    > {
+        let (queue, target, pool) = self.queue().await?;
+        let newest = queue
+            .latest_id(&target.org_id, &target.session_id)
+            .await
+            .map_err(|error| format!("the session queue cannot be read: {error}"))?;
+        Ok((target, MonitorPresence::new(pool), through.min(newest)))
+    }
+
+    /// Record that the session's own monitor is alive, having written out
+    /// events `through`.
+    async fn monitor_heartbeat(&self, through: u64) -> Result<DrainResponse, String> {
+        let (target, presence, through) = self.monitor_presence(through).await?;
+        presence
+            .heartbeat(
+                &target.org_id,
+                &target.session_id,
+                through,
+                chrono::Utc::now(),
+            )
+            .await
+            .map_err(|error| format!("the heartbeat could not be recorded: {error}"))?;
+        Ok(DrainResponse::Acknowledged)
+    }
+
+    /// Record, before the session's own monitor writes out events `through`,
+    /// that it is about to, and answer with how far the Active Proxy note had
+    /// delivered — read in the same write transaction
+    /// (`MonitorPresence::record_delivery`), which is what keeps the two from
+    /// delivering one event twice.
+    async fn monitor_record_delivery(&self, through: u64) -> Result<DrainResponse, String> {
+        let (target, presence, through) = self.monitor_presence(through).await?;
+        let note_position = presence
+            .record_delivery(
+                &target.org_id,
+                &target.session_id,
+                PROXY_INJECT_READER,
+                through,
+                chrono::Utc::now(),
+            )
+            .await
+            .map_err(|error| format!("the delivery could not be recorded: {error}"))?;
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "notification_drain",
+            session_id = %target.session_id,
+            reader = self.reader.name(),
+            through,
+            note_position,
+            "recorded the session's own monitor's delivery"
+        );
+        Ok(DrainResponse::MonitorRecorded { note_position })
+    }
+
+    /// Withdraw the session's own monitor's presence, when it exits.
+    async fn monitor_withdraw(&self) -> Result<DrainResponse, String> {
+        let (target, presence, _) = self.monitor_presence(0).await?;
+        presence
+            .withdraw(&target.org_id, &target.session_id)
+            .await
+            .map_err(|error| format!("the withdrawal could not be recorded: {error}"))?;
+        Ok(DrainResponse::Acknowledged)
+    }
+}
+
+/// The drain endpoint's behaviour on the shared capability-endpoint server
+/// ([`crate::line_endpoint`]), which owns the private directory, the size and
+/// time bounds, the serialized answers and the one-request-per-connection
+/// rule.
+impl crate::line_endpoint::LineAnswerer for NotificationDrainScope {
+    type Response = DrainResponse;
+
+    fn answer<'a>(
+        &'a self,
+        line: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Self::Response> + Send + 'a>> {
+        Box::pin(NotificationDrainScope::answer(self, line))
+    }
+}
+
+/// A bound, serving drain endpoint. Dropping it stops serving and removes the
+/// socket together with its private directory.
+#[cfg(unix)]
+#[must_use = "dropping the endpoint closes the drain channel it was bound for"]
+pub struct NotificationDrainEndpoint {
+    inner: crate::line_endpoint::LineEndpoint,
+    session_id: String,
+    reader: DrainReader,
+}
+
+#[cfg(unix)]
+impl NotificationDrainEndpoint {
+    /// Bind an endpoint for `scope` and start serving it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the private directory cannot be allocated or the
+    /// socket cannot be bound. A caller treats that as "no endpoint", not as a
+    /// failed launch: the hook falls back to the database.
+    pub fn bind(scope: NotificationDrainScope) -> Result<Self> {
+        let session_id = scope.session_id.clone();
+        let org_id = scope.org_id.clone();
+        let database = scope.database.clone();
+        let reader = scope.reader;
+        let inner = crate::line_endpoint::LineEndpoint::bind(
+            crate::line_endpoint::LineEndpointNames {
+                operation: "notification_drain",
+                directory_prefix: "drn-",
+                socket_file: "drain.sock",
+            },
+            crate::line_endpoint::LineLimits {
+                max_request_bytes: MAX_REQUEST_BYTES,
+                read_deadline: REQUEST_READ_DEADLINE,
+                max_connections: crate::line_endpoint::MAX_CONCURRENT_CONNECTIONS,
+            },
+            scope,
+        )?;
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "notification_drain",
+            socket = %inner.socket_path().display(),
+            session_id = %session_id,
+            org_id = %org_id,
+            database = %database.display(),
+            reader = reader.name(),
+            "bound the session-scoped notification drain endpoint"
+        );
+        Ok(Self {
+            inner,
+            session_id,
+            reader,
+        })
+    }
+
+    /// The path a holder connects to.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        self.inner.socket_path()
+    }
+
+    /// The private directory the sandbox has to carry for the socket to be
+    /// reachable inside it.
+    #[must_use]
+    pub fn socket_dir(&self) -> &Path {
+        self.inner.socket_dir()
+    }
+
+    /// The reader the endpoint drains for.
+    #[must_use]
+    pub fn reader(&self) -> DrainReader {
+        self.reader
+    }
+
+    /// The variables that hand this endpoint to a nested Agent Harbor launch
+    /// (its reader's [`DrainReader::socket_env`] and
+    /// [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]).
+    #[must_use]
+    pub fn handoff_environment(&self) -> [(&'static str, String); 2] {
+        [
+            (
+                self.reader.socket_env(),
+                self.socket_path().to_string_lossy().into_owned(),
+            ),
+            (ENV_NOTIFICATION_DRAIN_SESSION_ID, self.session_id.clone()),
+        ]
+    }
+}
+
+/// The socket of a drain endpoint an **enclosing launcher** bound outside the
+/// sandbox this process runs in (`ah sandbox`; module docs, "Hosted by the
+/// launcher that builds the sandbox"). Set together with
+/// [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]; `ah agent start` reuses the endpoint
+/// for a session of that id instead of binding one it could not serve, and
+/// scrubs both names from the agent.
+pub const ENV_NOTIFICATION_DRAIN_SOCKET: &str = "AH_NOTIFICATION_DRAIN_SOCKET";
+
+/// The socket of a `proxy-inject` drain endpoint an enclosing launcher bound
+/// outside the sandbox (M5): the transparent-capture proxy of a nested
+/// `ah agent start` claims its response notes' events through it. Scoped by
+/// [`ENV_NOTIFICATION_DRAIN_SESSION_ID`] like the hook's, and scrubbed from the
+/// agent the same way.
+pub const ENV_NOTIFICATION_PROXY_DRAIN_SOCKET: &str = "AH_NOTIFICATION_PROXY_DRAIN_SOCKET";
+
+/// The socket of a monitor endpoint bound outside the sandbox (M5): the
+/// session's own `ah agent monitor`, which runs in the sandbox with its agent
+/// and is denied the database write, records its presence and its deliveries
+/// through it. Scoped by [`ENV_NOTIFICATION_DRAIN_SESSION_ID`] like the others.
+/// `ah sandbox` hands it down to a nested `ah agent start`, which scrubs it
+/// and sets its own on the agent (the monitor reads it from the agent's
+/// environment); `ah agent start`'s Linux local-sandbox arm sets the one it
+/// binds.
+pub const ENV_NOTIFICATION_MONITOR_SOCKET: &str = "AH_NOTIFICATION_MONITOR_SOCKET";
+
+/// The environment form of `ah sandbox --session-id`: the session a sandbox's
+/// workload is declared to run as. A name nothing exports ambiently, so its
+/// presence is always a declaration — a sandbox job's request sets it, and
+/// `ah sandbox --via-daemon --session-id` maps the flag into it. `ah sandbox`
+/// removes it from the workload and exports the session as `AH_SESSION_ID`
+/// instead.
+pub const ENV_SANDBOX_SESSION_ID: &str = "AH_SANDBOX_SESSION_ID";
+
+/// The session the endpoint in [`ENV_NOTIFICATION_DRAIN_SOCKET`] is scoped to.
+/// A launch reuses the endpoint only for a session of exactly this id; for any
+/// other the endpoint would drain the wrong queue, so it is ignored.
+pub const ENV_NOTIFICATION_DRAIN_SESSION_ID: &str = "AH_NOTIFICATION_DRAIN_SESSION_ID";
+
+/// The drain endpoint an enclosing launcher handed this process for
+/// `session_id`, if any: its socket, when [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]
+/// names exactly `session_id` and the socket path is absolute. Reading
+/// through `variable` keeps it testable without mutating the environment.
+///
+/// The pair is a hint, not an authority: the endpoint's scope is fixed on the
+/// trusted side, so a forged pair can at most point a hook at an endpoint
+/// that drains the session it was bound for.
+pub fn inherited_endpoint(
+    session_id: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    inherited_endpoint_for(DrainReader::Hook, session_id, variable)
+}
+
+/// [`inherited_endpoint`] for any [`DrainReader`]'s hand-off variable.
+pub fn inherited_endpoint_for(
+    reader: DrainReader,
+    session_id: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let non_empty = |name: &str| {
+        variable(name)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    let scoped_to = non_empty(ENV_NOTIFICATION_DRAIN_SESSION_ID)?;
+    let socket = PathBuf::from(non_empty(reader.socket_env())?);
+    (scoped_to == session_id && socket.is_absolute()).then_some(socket)
+}
+
+/// The scope `ah sandbox` binds a drain endpoint for, if any (module docs,
+/// "Hosted by the launcher that builds the sandbox").
+///
+/// The session is the one the sandboxed workload is **declared** to run as —
+/// `ah sandbox --session-id` ([`ENV_SANDBOX_SESSION_ID`] for a sandbox job's
+/// request) — and never an ambient `AH_SESSION_ID`. An agent session's
+/// bootstrap exports `AH_SESSION_ID` into everything it runs, so an ambient
+/// value names the *enclosing* agent: hosting an endpoint for it would hand
+/// any sandboxed workload a capability to drain that agent's queue. Without a
+/// declared session there is no endpoint. Where the organization and the
+/// database come from depends on who could have written the launcher's
+/// environment:
+///
+///   * **An interactive launch**: the caller's own environment, the same
+///     authority it holds outside the sandbox anyway — `org_flag`, else
+///     `default_org` (`AH_TENANT_ID` or the default tenant); `database_flag`,
+///     else `default_database` (the daemon database).
+///   * **A daemon sandbox job** (the job id variable is set, which the server
+///     inserts after the request's own variables): the environment is the
+///     REST caller's, so neither is ever read from it. Both come only from the
+///     flags the server writes into the launcher's argv from the
+///     authenticated job — the tenant and the daemon's own database — and
+///     without them there is no endpoint. The session the request names is
+///     then resolved within the authenticated tenant only.
+pub fn sandbox_drain_scope(
+    variable: impl Fn(&str) -> Option<String>,
+    session_flag: Option<&str>,
+    org_flag: Option<&str>,
+    database_flag: Option<&Path>,
+    default_org: impl FnOnce() -> String,
+    default_database: impl FnOnce() -> Option<PathBuf>,
+) -> Option<NotificationDrainScope> {
+    let non_empty = |value: Option<String>| {
+        value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+    };
+    let session_id = non_empty(session_flag.map(str::to_string))?;
+    let org_flag = non_empty(org_flag.map(str::to_string));
+    let database_flag = database_flag.filter(|path| path.is_absolute()).map(Path::to_path_buf);
+    let job = non_empty(variable(ah_rest_server::sandbox_jobs::JOB_ID_ENV)).is_some();
+    let (org_id, database) = if job {
+        (org_flag?, database_flag?)
+    } else {
+        (
+            org_flag.unwrap_or_else(default_org),
+            database_flag.or_else(default_database)?,
+        )
+    };
+    Some(NotificationDrainScope::new(
+        session_id,
+        org_id,
+        database,
+        DrainReader::Hook,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A request names a protocol version and nothing else — and every key
+    /// that could choose a queue is refused rather than ignored.
+    ///
+    /// Fails if the wire shape grows a field a holder of the endpoint could
+    /// use to pick its own session, organization, database, reader or batch
+    /// size, which is the one thing a session-scoped capability must not allow.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag security
+    /// @tag unit
+    #[test]
+    fn the_wire_request_admits_no_field_that_chooses_a_queue() {
+        let admitted: DrainRequest =
+            serde_json::from_str(r#"{"protocol":1}"#).expect("the documented shape must parse");
+        assert_eq!(admitted, DrainRequest::current());
+        for forbidden in [
+            r#"{"protocol":1,"session_id":"ses_other"}"#,
+            r#"{"protocol":1,"session":"ses_other"}"#,
+            r#"{"protocol":1,"org_id":"other"}"#,
+            r#"{"protocol":1,"database":"/tmp/other.sqlite"}"#,
+            r#"{"protocol":1,"reader":"monitor"}"#,
+            r#"{"protocol":1,"max_events":1000}"#,
+            r#"{"protocol":1,"op":"record_delivery","through":1,"session_id":"ses_other"}"#,
+            r#"{"protocol":1,"op":"heartbeat","through":1,"reader":"proxy-inject"}"#,
+            r#"{"protocol":1,"op":"withdraw","org_id":"other"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<DrainRequest>(forbidden).is_err(),
+                "a request must not be able to choose the queue it drains: {forbidden} parsed"
+            );
+        }
+    }
+
+    /// `database_accepts_writes` leaves no trace, in either journal mode: the
+    /// database file is byte-for-byte what it was (its `user_version` and
+    /// change counter included), no rollback journal is left behind, a WAL
+    /// database's mode is kept, and the write lock is free the moment the
+    /// probe returns — a writer with no busy timeout takes it at once.
+    ///
+    /// Fails if the probe commits its no-op write (the header's change
+    /// counter moves, so the file differs), switches the journal mode, or
+    /// returns while still holding SQLite's write lock (the daemon's next
+    /// write would wait on `ah agent start`).
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[tokio::test]
+    async fn the_write_probe_changes_nothing_and_holds_no_lock() {
+        use sqlx::Connection as _;
+        for journal in ["DELETE", "WAL"] {
+            let scratch = tempfile::tempdir().expect("tempdir");
+            let database = scratch.path().join("daemon.sqlite");
+            let options = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&database)
+                .create_if_missing(true);
+            let mut setup =
+                sqlx::SqliteConnection::connect_with(&options).await.expect("create a database");
+            for statement in [
+                format!("PRAGMA journal_mode = {journal}"),
+                "CREATE TABLE t (x INTEGER)".to_string(),
+                "INSERT INTO t VALUES (1)".to_string(),
+                "PRAGMA user_version = 7".to_string(),
+            ] {
+                sqlx::query(&statement).execute(&mut setup).await.expect("set up");
+            }
+            if journal == "WAL" {
+                // Fold the WAL into the main file so its bytes are final.
+                sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+                    .execute(&mut setup)
+                    .await
+                    .expect("checkpoint");
+            }
+            setup.close().await.expect("close");
+            let before = std::fs::read(&database).expect("read the database");
+
+            assert!(
+                database_accepts_writes(&database).await,
+                "{journal}: writable"
+            );
+
+            let mut writer = sqlx::SqliteConnection::connect_with(
+                &sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&database)
+                    .busy_timeout(std::time::Duration::ZERO),
+            )
+            .await
+            .expect("open a writer");
+            sqlx::query("BEGIN IMMEDIATE")
+                .execute(&mut writer)
+                .await
+                .unwrap_or_else(|error| panic!("{journal}: the probe left the lock held: {error}"));
+            sqlx::query("ROLLBACK").execute(&mut writer).await.expect("rollback");
+            let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+                .fetch_one(&mut writer)
+                .await
+                .expect("journal mode");
+            assert_eq!(
+                mode.to_ascii_uppercase(),
+                journal,
+                "the journal mode is kept"
+            );
+            let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+                .fetch_one(&mut writer)
+                .await
+                .expect("user_version");
+            assert_eq!(version, 7, "{journal}: user_version unchanged");
+            writer.close().await.expect("close");
+            // Compared as a whole, not printed: a page dump is no diagnostic.
+            assert!(
+                std::fs::read(&database).expect("read the database") == before,
+                "{journal}: the probe changed the database file"
+            );
+            assert!(
+                !scratch.path().join("daemon.sqlite-journal").exists(),
+                "{journal}: no rollback journal is left behind"
+            );
+        }
+    }
+
+    /// `database_accepts_writes` answers "no" for a database this process may
+    /// only read — as a nested launch inside a static sandbox that declared no
+    /// session sees the daemon database — and "yes" for one it may write, or
+    /// one that does not exist yet.
+    ///
+    /// Fails if the probe answers "yes" for a read-only database: `ah agent
+    /// start` would then hand a note to a session whose monitor can record
+    /// nothing, and the note would deliver every event that monitor streams.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_write_probe_tells_a_read_only_database_from_a_writable_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let database = scratch.path().join("daemon.sqlite");
+        assert!(
+            database_accepts_writes(&database).await,
+            "a missing database denies nothing yet"
+        );
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&database)
+                    .create_if_missing(true),
+            )
+            .await
+            .expect("create a database");
+        sqlx::query("CREATE TABLE t (x INTEGER)").execute(&pool).await.expect("a table");
+        pool.close().await;
+        assert!(database_accepts_writes(&database).await, "writable");
+        std::fs::set_permissions(&database, std::fs::Permissions::from_mode(0o444))
+            .expect("make the database read-only");
+        if std::fs::OpenOptions::new().write(true).open(&database).is_ok() {
+            // A process that ignores file modes (root) cannot see the denial
+            // this test is about; there is nothing to assert.
+            return;
+        }
+        assert!(
+            !database_accepts_writes(&database).await,
+            "a database this process may only read is not writable"
+        );
+    }
+
+    fn lookup<'a>(variables: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            variables
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_string())
+        }
+    }
+
+    /// `ah sandbox`'s scope: the workload's session, and an organization and
+    /// database from the caller's own environment interactively — but for a
+    /// daemon sandbox job, whose environment is the REST caller's request,
+    /// only from the flags the server writes into the launcher's argv.
+    ///
+    /// Fails if a sandbox job's request variables (`AH_TENANT_ID`,
+    /// `AH_DAEMON_DB_PATH`, read here through the defaults) can choose the
+    /// organization or the database an endpoint drains, which would let a REST
+    /// caller drain another tenant's session or point the endpoint at an
+    /// arbitrary file; or if an ambient `AH_SESSION_ID` — the enclosing
+    /// agent's — becomes the drained session without a declaration.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag security
+    /// @tag unit
+    #[test]
+    fn a_sandbox_job_never_takes_its_drain_scope_from_the_request_environment() {
+        let job = ah_rest_server::sandbox_jobs::JOB_ID_ENV;
+        let request_org = || "org-from-request".to_string();
+        let request_db = || Some(PathBuf::from("/request/chosen.sqlite"));
+
+        // Interactive, with a declared session: the caller's own environment
+        // is its own authority for the organization and the database.
+        let interactive = sandbox_drain_scope(
+            lookup(&[]),
+            Some("ses-1"),
+            None,
+            None,
+            request_org,
+            request_db,
+        )
+        .expect("an interactive launch with a declared session binds an endpoint");
+        assert_eq!(interactive.session_id, "ses-1");
+        assert_eq!(interactive.org_id, "org-from-request");
+        assert_eq!(
+            interactive.database,
+            PathBuf::from("/request/chosen.sqlite")
+        );
+
+        // An ambient `AH_SESSION_ID` (the enclosing agent's) is never a
+        // declaration, interactively or in a job.
+        for variables in [
+            &[("AH_SESSION_ID", "ses-enclosing")][..],
+            &[("AH_SESSION_ID", "ses-enclosing"), (job, "sbj_1")][..],
+        ] {
+            assert!(
+                sandbox_drain_scope(
+                    lookup(variables),
+                    None,
+                    Some("tenant-authenticated"),
+                    Some(Path::new("/srv/ah/daemon.sqlite")),
+                    request_org,
+                    request_db,
+                )
+                .is_none(),
+                "an ambient AH_SESSION_ID must not be handed into a sandbox as a drain \
+                 capability: {variables:?}"
+            );
+        }
+
+        // A job without the server's flags: no endpoint, never the env.
+        assert!(
+            sandbox_drain_scope(
+                lookup(&[(job, "sbj_1")]),
+                Some("ses-1"),
+                None,
+                None,
+                request_org,
+                request_db,
+            )
+            .is_none(),
+            "a sandbox job must not fall back to its request environment for the scope"
+        );
+
+        // A job with the server's flags: exactly those.
+        let scoped = sandbox_drain_scope(
+            lookup(&[(job, "sbj_1")]),
+            Some("ses-1"),
+            Some("tenant-authenticated"),
+            Some(Path::new("/srv/ah/daemon.sqlite")),
+            request_org,
+            request_db,
+        )
+        .expect("a job with the server's scope binds an endpoint");
+        assert_eq!(scoped.org_id, "tenant-authenticated");
+        assert_eq!(scoped.database, PathBuf::from("/srv/ah/daemon.sqlite"));
+        assert!(
+            sandbox_drain_scope(
+                lookup(&[(job, "sbj_1")]),
+                Some("ses-1"),
+                Some("tenant-authenticated"),
+                Some(Path::new("relative.sqlite")),
+                request_org,
+                request_db,
+            )
+            .is_none(),
+            "a relative database is not a scope"
+        );
+    }
+
+    /// A nested launch reuses a handed-down endpoint only for exactly the
+    /// session it is scoped to, and only at an absolute path.
+    ///
+    /// Fails if `ah agent start` would bind its hook to an endpoint scoped to
+    /// a different session — which would deliver that session's events into
+    /// this agent.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn an_inherited_endpoint_is_reused_only_for_its_own_session() {
+        let handed = [
+            (
+                ENV_NOTIFICATION_DRAIN_SOCKET,
+                "/run/user/1/ah/drn-x/drain.sock",
+            ),
+            (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+        ];
+        assert_eq!(
+            inherited_endpoint("ses-1", lookup(&handed)),
+            Some(PathBuf::from("/run/user/1/ah/drn-x/drain.sock"))
+        );
+        assert_eq!(inherited_endpoint("ses-2", lookup(&handed)), None);
+        assert_eq!(
+            inherited_endpoint(
+                "ses-1",
+                lookup(&[
+                    (ENV_NOTIFICATION_DRAIN_SOCKET, "drain.sock"),
+                    (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+                ])
+            ),
+            None,
+            "a relative socket path is not reused"
+        );
+        assert_eq!(
+            inherited_endpoint(
+                "ses-1",
+                lookup(&[(ENV_NOTIFICATION_DRAIN_SOCKET, "/run/x/drain.sock")])
+            ),
+            None,
+            "an endpoint that names no session is not reused"
+        );
+    }
+
+    /// Each reader's endpoint is handed down under its own variable: the
+    /// proxy note's (M5) is never mistaken for the hook's, or the reverse.
+    ///
+    /// Fails if the two readers share a hand-off variable, which would point a
+    /// nested hook at the note's reader or the note at the hook's.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn each_reader_is_handed_its_own_endpoint() {
+        let handed = [
+            (ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, "/run/x/proxy.sock"),
+            (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+        ];
+        assert_eq!(
+            inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&handed)),
+            Some(PathBuf::from("/run/x/proxy.sock"))
+        );
+        assert_eq!(
+            inherited_endpoint("ses-1", lookup(&handed)),
+            None,
+            "the note's endpoint is not the hook's"
+        );
+        assert_eq!(DrainReader::Hook.name(), HOOK_READER);
+        assert_eq!(DrainReader::ProxyInject.name(), PROXY_INJECT_READER);
+        assert_eq!(DrainReader::Monitor.name(), MONITOR_READER);
+        let variables: std::collections::BTreeSet<_> = [
+            DrainReader::Hook,
+            DrainReader::ProxyInject,
+            DrainReader::Monitor,
+        ]
+        .map(DrainReader::socket_env)
+        .into_iter()
+        .collect();
+        assert_eq!(
+            variables.len(),
+            3,
+            "each reader has its own hand-off variable"
+        );
+        let monitor = [
+            (ENV_NOTIFICATION_MONITOR_SOCKET, "/run/x/monitor.sock"),
+            (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+        ];
+        assert_eq!(
+            inherited_endpoint_for(DrainReader::Monitor, "ses-1", lookup(&monitor)),
+            Some(PathBuf::from("/run/x/monitor.sock"))
+        );
+        assert_eq!(
+            inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&monitor)),
+            None,
+            "the monitor's endpoint is not the note's"
+        );
+    }
+}

@@ -160,6 +160,9 @@ jobs:
       - name: Verify Windows installer collection needs only pwsh
         run: just test-collect-windows-artifacts
 
+      - name: Verify CI collects Nix garbage only when short of space
+        run: just test-ci-reclaim-nix-store
+
       - name: Verify Windows builds compile ggml for a portable CPU
         run: just test-windows-ggml-portable
 

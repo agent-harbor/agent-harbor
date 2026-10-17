@@ -57,8 +57,8 @@ use tracing::{debug, trace, warn};
 use uuid::Uuid;
 
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
 
 // Re-export Goose session entry types for parsing
@@ -86,6 +86,8 @@ pub struct GooseSessionWatcher {
     offset: Arc<AtomicU64>,
     /// Whether the latest complete SQLite scan found no new events.
     caught_up: Arc<AtomicBool>,
+    /// Entries that failed to parse; see [`EntryParseFailures`].
+    parse_failures: Arc<EntryParseFailures>,
     /// Shutdown signal sender
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -180,6 +182,7 @@ impl GooseSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             caught_up: Arc::new(AtomicBool::new(false)),
+            parse_failures: EntryParseFailures::new(),
             shutdown_tx: None,
         }
     }
@@ -685,6 +688,7 @@ impl GooseSessionWatcher {
         session_path: PathBuf,
         running: Arc<AtomicBool>,
         offset: Arc<AtomicU64>,
+        parse_failures: Arc<EntryParseFailures>,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
@@ -695,6 +699,7 @@ impl GooseSessionWatcher {
             running: running.clone(),
             offset: offset.clone(),
             caught_up: Arc::new(AtomicBool::new(false)),
+            parse_failures: Arc::clone(&parse_failures),
             shutdown_tx: None,
         };
 
@@ -795,10 +800,7 @@ impl GooseSessionWatcher {
                                 }
                             }
                             Err(e) => {
-                                warn!(
-                                    "GooseSessionWatcher: Error parsing entry at offset {}: {}",
-                                    line_offset, e
-                                );
+                                parse_failures.record("GooseSessionWatcher", Some(line_offset), &e);
                             }
                         }
                     }
@@ -859,6 +861,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
         let session_id = self.session_id.clone();
         let running = self.running.clone();
         let offset = self.offset.clone();
+        let parse_failures = self.parse_failures.clone();
         let caught_up = self.caught_up.clone();
 
         // Current Goose persists a SQLite `sessions.db`; older releases used
@@ -887,6 +890,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
                     session_path,
                     running,
                     offset,
+                    parse_failures,
                     event_tx,
                     shutdown_rx,
                     start_from_end,
@@ -926,6 +930,10 @@ impl SessionFileWatcher for GooseSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 
     fn is_caught_up(&self) -> bool {

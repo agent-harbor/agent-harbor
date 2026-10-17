@@ -1,0 +1,887 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! [`HangDiagnosticEngine`]: the diagnostic escalation ladder
+//! (`specs/Agent-Anti-Halting.md` § "Diagnostic Escalation Ladder").
+//!
+//! Given a command that ran past its deadline, the engine looks at it in
+//! increasingly expensive ways and stops as soon as it knows enough:
+//!
+//! | Level | Budget | What it does |
+//! | --- | --- | --- |
+//! | L0 | ≤ 200 ms | process tree, a quick classification of each process, focus selection, first progress sample |
+//! | L1 | ≤ 1 s | per-thread wait analysis of the focus process; second progress sample — a progressing command ends here |
+//! | L2 | ≤ 3 s | stack sampling (stack similarity), runtime probes |
+//! | L3 | ≤ 10 s | socket inspection |
+//!
+//! Every level's budget is clamped to what remains of the incident's hard
+//! cap ([`EngineConfig::total_budget`], 5 s by default), and escalation stops
+//! once a level reaches [`EngineConfig::early_stop_confidence`] (0.9). What a
+//! level looks at is the platform [`DiagnosticBackend`]'s business — Linux
+//! `/proc` or macOS libproc and `sample(1)` — while the ladder, the focus
+//! selection over the process tree, the EWMA progress scoring
+//! (`progress`), the runtime probes and the evidence bundle are the same
+//! everywhere.
+//!
+//! # Progress, not just classification
+//!
+//! A command still doing useful work must not be concluded stalled. The
+//! engine samples the tree's CPU, system calls, file I/O and the caller's
+//! output counter across the ladder and feeds them to the shared EWMA scorer;
+//! when the request is progress-aware and the scorer (or L2's varying stacks)
+//! says the command is progressing, the diagnosis ends with
+//! [`Verdict::Progressing`] and the caller extends the deadline instead of
+//! concluding.
+//!
+//! # Never on the control path
+//!
+//! [`HangDiagnosticEngine::diagnose`] is synchronous and can take seconds; it
+//! must run on a thread of its own (`specs/Agent-Anti-Halting.md` § "Evidence
+//! Collection Must Not Block Recovery", § "Isolation Between Diagnostic and
+//! Control Paths"). It shares no mutable state with its caller: it reports
+//! progress through the `observer` callback (diagnostic detail —
+//! [`DiagnosisProgress::ladder_event`] is always an escalation step, never a
+//! conclusion), reads the caller's output counter, and returns the outcome.
+//! A `cancel` flag stops it between levels and kills an external sampler.
+//!
+//! # Platforms
+//!
+//! [`HangDiagnosticEngine::for_current_platform`] selects the macOS or
+//! Linux backend; on other platforms it uses one that answers
+//! [`DiagError::UnsupportedPlatform`]. [`MockBackend`] scripts the ladder
+//! for tests.
+
+mod backend;
+mod config;
+mod focus;
+pub mod mock;
+mod progress;
+mod request;
+
+#[cfg(target_os = "linux")]
+mod linux_backend;
+#[cfg(target_os = "macos")]
+mod macos_backend;
+
+#[cfg(test)]
+mod tests;
+#[cfg(all(test, target_os = "macos"))]
+mod tests_macos;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+use ah_proc_inspect::ProcessInspector;
+use ah_proc_inspect::{InspectError, ProcessInfo};
+
+pub use backend::{DiagnosticBackend, LevelFindings, LevelSession, StackPlan, classify_network};
+pub use config::{
+    DEFAULT_EARLY_STOP_CONFIDENCE, DEFAULT_MAX_TREE_PROCESSES, DEFAULT_STACK_SAMPLE_WINDOW,
+    DEFAULT_STACK_SAMPLES, DEFAULT_TOTAL_BUDGET, EngineConfig,
+};
+#[cfg(target_os = "linux")]
+pub use linux_backend::LinuxBackend;
+#[cfg(target_os = "macos")]
+pub use macos_backend::MacosBackend;
+pub use mock::MockBackend;
+pub use request::{DiagnosisOutcome, DiagnosisProgress, DiagnosisRequest, Verdict};
+
+use crate::budget::DiagnosticBudget;
+use crate::category::BlockedCategory;
+use crate::classification::Classification;
+use crate::error::DiagError;
+use crate::evidence::{DiagnosticLevel, HangEvidenceBundle, LevelRecord, OutputSample};
+use crate::interactive::InteractivePatternMatcher;
+use crate::remediation::get_remediation_actions;
+use crate::runtime::RuntimeProbeRegistry;
+use focus::{Candidate, select, shape};
+use progress::TreeProgress;
+
+/// The most processes of a tree recorded in a bundle.
+const MAX_BUNDLE_PROCESSES: usize = 64;
+
+/// The most descriptors of the focus process recorded in a bundle.
+const MAX_BUNDLE_DESCRIPTORS: usize = 64;
+
+/// The longest a runtime probe may take.
+const MAX_PROBE_TIME: Duration = Duration::from_secs(2);
+
+/// Lines of output kept at the head and tail of the bundle's sample.
+const OUTPUT_HEAD_LINES: usize = 10;
+const OUTPUT_TAIL_LINES: usize = 20;
+
+/// The diagnostic escalation ladder. See the module documentation.
+pub struct HangDiagnosticEngine {
+    backend: Arc<dyn DiagnosticBackend>,
+    probes: Arc<RuntimeProbeRegistry>,
+    config: EngineConfig,
+    prompts: InteractivePatternMatcher,
+}
+
+impl std::fmt::Debug for HangDiagnosticEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HangDiagnosticEngine")
+            .field("platform", &self.backend.platform())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+/// A backend for platforms without a diagnostic implementation: every
+/// read answers `UnsupportedPlatform`, so a diagnosis fails with
+/// [`DiagError::UnsupportedPlatform`] instead of pretending the process is
+/// gone.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct UnsupportedBackend {
+    inspector: UnsupportedInspector,
+    sampler: crate::progress::RealSampler,
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct UnsupportedInspector;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl ProcessInspector for UnsupportedInspector {
+    fn get_process_info(&self, _pid: u32) -> Result<ProcessInfo, InspectError> {
+        Err(InspectError::UnsupportedPlatform)
+    }
+    fn enumerate_threads(
+        &self,
+        _pid: u32,
+    ) -> Result<Vec<ah_proc_inspect::ThreadInfo>, InspectError> {
+        Err(InspectError::UnsupportedPlatform)
+    }
+    fn enumerate_fds(&self, _pid: u32) -> Result<Vec<ah_proc_inspect::FdInfo>, InspectError> {
+        Err(InspectError::UnsupportedPlatform)
+    }
+    fn get_process_tree(&self, _pid: u32) -> Result<Vec<ProcessInfo>, InspectError> {
+        Err(InspectError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+struct UnsupportedSession;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl LevelSession for UnsupportedSession {
+    fn level0(
+        &mut self,
+        _pid: u32,
+        _budget: &DiagnosticBudget,
+    ) -> Result<LevelFindings, DiagError> {
+        Err(DiagError::UnsupportedPlatform)
+    }
+    fn level1(
+        &mut self,
+        _pid: u32,
+        _budget: &DiagnosticBudget,
+    ) -> Result<LevelFindings, DiagError> {
+        Err(DiagError::UnsupportedPlatform)
+    }
+    fn level2(
+        &mut self,
+        _pid: u32,
+        _plan: &StackPlan,
+        _budget: &DiagnosticBudget,
+        _cancel: &AtomicBool,
+    ) -> Result<LevelFindings, DiagError> {
+        Err(DiagError::UnsupportedPlatform)
+    }
+    fn level3(
+        &mut self,
+        _pid: u32,
+        _budget: &DiagnosticBudget,
+    ) -> Result<LevelFindings, DiagError> {
+        Err(DiagError::UnsupportedPlatform)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+impl DiagnosticBackend for UnsupportedBackend {
+    fn platform(&self) -> &'static str {
+        std::env::consts::OS
+    }
+    fn inspector(&self) -> &dyn ProcessInspector {
+        &self.inspector
+    }
+    fn progress_sampler(&self) -> &dyn crate::progress::ProgressSampler {
+        &self.sampler
+    }
+    fn session(&self) -> Box<dyn LevelSession> {
+        Box::new(UnsupportedSession)
+    }
+}
+
+/// Combine what an earlier level concluded with what a later one found.
+///
+/// Agreement keeps the higher confidence and both levels' evidence; a
+/// disagreement is settled by confidence, and the loser's reading is kept in
+/// the evidence rather than silently dropped.
+pub fn merge_classifications(
+    prior: Classification,
+    later: Classification,
+    level: DiagnosticLevel,
+) -> Classification {
+    let tag = |category: BlockedCategory, confidence: f32| {
+        format!(
+            "{level} read it as {} ({:.0}%)",
+            category.code(),
+            confidence * 100.0
+        )
+    };
+    if later.category == prior.category {
+        let mut merged = if later.confidence >= prior.confidence {
+            later.clone()
+        } else {
+            prior.clone()
+        };
+        merged.confidence = prior.confidence.max(later.confidence);
+        let mut evidence = prior.evidence;
+        for line in later.evidence {
+            if !evidence.contains(&line) {
+                evidence.push(line);
+            }
+        }
+        merged.evidence = evidence;
+        if merged.threads.is_empty() {
+            merged.threads = if later.threads.is_empty() {
+                prior.threads
+            } else {
+                later.threads
+            };
+        }
+        merged
+    } else if later.confidence >= prior.confidence {
+        let note = format!(
+            "superseded the earlier reading {} ({:.0}%)",
+            prior.category.code(),
+            prior.confidence * 100.0
+        );
+        let mut merged = later;
+        let mut evidence = prior.evidence;
+        evidence.push(note);
+        evidence.extend(merged.evidence);
+        merged.evidence = evidence;
+        merged
+    } else {
+        let mut merged = prior;
+        merged.evidence.push(format!(
+            "{} — not enough to change the reading",
+            tag(later.category, later.confidence)
+        ));
+        merged
+    }
+}
+
+/// Bundle pieces accumulated across the ladder.
+struct Report {
+    classification: Classification,
+    level_reached: DiagnosticLevel,
+    levels: Vec<LevelRecord>,
+    degraded: Vec<String>,
+    stacks: Option<crate::evidence::StackEvidence>,
+    network: Option<crate::network::NetworkDiagnostics>,
+    runtime: Vec<crate::runtime::RuntimeDiagnostic>,
+}
+
+impl Report {
+    fn degrade(&mut self, reasons: impl IntoIterator<Item = String>) {
+        for reason in reasons {
+            if !self.degraded.contains(&reason) {
+                self.degraded.push(reason);
+            }
+        }
+    }
+
+    fn record(
+        &mut self,
+        level: DiagnosticLevel,
+        outcome: impl Into<String>,
+        started: Instant,
+        budget: Duration,
+        ran: bool,
+    ) {
+        self.levels.push(LevelRecord {
+            level,
+            outcome: outcome.into(),
+            category: ran.then_some(self.classification.category),
+            confidence: ran.then_some(self.classification.confidence),
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            budget_ms: u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+        });
+    }
+
+    fn absorb(&mut self, findings: LevelFindings, level: DiagnosticLevel) -> bool {
+        self.degrade(findings.degraded);
+        if findings.stacks.is_some() {
+            self.stacks = findings.stacks;
+        }
+        if findings.network.is_some() {
+            self.network = findings.network;
+        }
+        if let Some(classification) = findings.classification {
+            let prior = std::mem::replace(&mut self.classification, Classification::unknown());
+            self.classification = merge_classifications(prior, classification, level);
+        }
+        self.level_reached = level;
+        findings.active
+    }
+}
+
+impl HangDiagnosticEngine {
+    /// An engine over `backend`, with the default runtime probes.
+    pub fn new(backend: Arc<dyn DiagnosticBackend>, config: EngineConfig) -> Self {
+        Self {
+            backend,
+            probes: Arc::new(RuntimeProbeRegistry::with_defaults()),
+            config,
+            prompts: InteractivePatternMatcher::new(),
+        }
+    }
+
+    /// The engine for the platform this process runs on.
+    pub fn for_current_platform(config: EngineConfig) -> Self {
+        #[cfg(target_os = "macos")]
+        let backend: Arc<dyn DiagnosticBackend> = Arc::new(MacosBackend::new());
+        #[cfg(target_os = "linux")]
+        let backend: Arc<dyn DiagnosticBackend> = Arc::new(LinuxBackend::new());
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let backend: Arc<dyn DiagnosticBackend> = Arc::new(UnsupportedBackend {
+            inspector: UnsupportedInspector,
+            sampler: crate::progress::RealSampler::new(),
+        });
+        Self::new(backend, config)
+    }
+
+    /// Replace the runtime probes.
+    #[must_use]
+    pub fn with_probes(mut self, probes: RuntimeProbeRegistry) -> Self {
+        self.probes = Arc::new(probes);
+        self
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    /// The platform label of the backend.
+    pub fn platform(&self) -> &'static str {
+        self.backend.platform()
+    }
+
+    fn should_stop(
+        &self,
+        report: &Report,
+        level: DiagnosticLevel,
+        total: &DiagnosticBudget,
+        cancel: &AtomicBool,
+    ) -> Option<String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Some("cancelled".to_string());
+        }
+        if level.as_u8() >= self.config.max_level.as_u8() {
+            return Some(format!(
+                "configured maximum level is {}",
+                self.config.max_level
+            ));
+        }
+        if report.classification.confidence >= self.config.early_stop_confidence {
+            return Some(format!(
+                "{:.0}% confident at {level}",
+                report.classification.confidence * 100.0
+            ));
+        }
+        if total.is_expired() {
+            return Some("the diagnosis budget is exhausted".to_string());
+        }
+        None
+    }
+
+    /// Run the ladder on `request.pid`. See the module documentation; call it
+    /// from a thread that is not on the control path.
+    ///
+    /// # Errors
+    ///
+    /// [`DiagError::ProcessNotFound`] when the command's process does not
+    /// exist (or exits during the diagnosis) — there is no stall to
+    /// conclude. Other inspection failures degrade the evidence instead of
+    /// failing the diagnosis.
+    pub fn diagnose(
+        &self,
+        request: &DiagnosisRequest,
+        observer: &dyn Fn(DiagnosisProgress),
+        cancel: &AtomicBool,
+    ) -> Result<DiagnosisOutcome, DiagError> {
+        let started = Instant::now();
+        let total = DiagnosticBudget::new(self.config.total_budget);
+        let inspector = self.backend.inspector();
+        let root_pid = request.pid;
+        let root = inspector.get_process_info(root_pid).map_err(|error| match error {
+            InspectError::ProcessExited(pid) => DiagError::ProcessNotFound(pid),
+            other => DiagError::from(other),
+        })?;
+
+        let mut report = Report {
+            classification: Classification::unknown(),
+            level_reached: DiagnosticLevel::L0,
+            levels: Vec::new(),
+            degraded: Vec::new(),
+            stacks: None,
+            network: None,
+            runtime: Vec::new(),
+        };
+        report.degrade(self.backend.standing_limitations());
+        let mut session = self.backend.session();
+        let mut progress =
+            TreeProgress::new(self.config.scoring.clone(), request.output_bytes.clone());
+        let notify_start = |level| {
+            observer(DiagnosisProgress::LevelStarted {
+                pid: root_pid,
+                level,
+            })
+        };
+        let notify_done = |level, classification: &Classification| {
+            observer(DiagnosisProgress::LevelCompleted {
+                pid: root_pid,
+                level,
+                classification: classification.clone(),
+            });
+        };
+
+        // ── L0: the tree, a quick look at each process, the focus ────────
+        let level = DiagnosticLevel::L0;
+        notify_start(level);
+        let level_started = Instant::now();
+        let budget = total.child(self.config.level_budget(level));
+        let tree = match inspector.get_process_tree(root_pid) {
+            Ok(tree) if !tree.is_empty() => tree,
+            Ok(_) => vec![root.clone()],
+            Err(error) => {
+                report.degrade([format!("process tree unavailable: {error}")]);
+                vec![root.clone()]
+            }
+        };
+        let mut tree_pids: Vec<u32> = tree.iter().map(|process| process.pid).collect();
+        progress.sample(self.backend.progress_sampler(), &tree_pids);
+
+        let shapes = shape(&tree);
+        let considered = shapes.len().min(self.config.max_tree_processes.max(1));
+        let mut candidates = Vec::new();
+        for (index, &(pid, depth, is_leaf)) in shapes.iter().take(considered).enumerate() {
+            if index > 0 && budget.is_expired() {
+                report.degrade([format!(
+                    "L0 budget exhausted after {index} of {} processes of the tree",
+                    shapes.len()
+                )]);
+                break;
+            }
+            match session.level0(pid, &budget) {
+                Ok(findings) => {
+                    report.degrade(findings.degraded);
+                    if let Some(classification) = findings.classification {
+                        candidates.push(Candidate {
+                            pid,
+                            depth,
+                            is_leaf,
+                            classification,
+                        });
+                    }
+                }
+                Err(DiagError::ProcessNotFound(_)) if pid != root_pid => {}
+                Err(DiagError::ProcessNotFound(pid)) => {
+                    return Err(DiagError::ProcessNotFound(pid));
+                }
+                Err(error) => report.degrade([format!("L0 could not inspect pid {pid}: {error}")]),
+            }
+        }
+        if shapes.len() > considered {
+            report.degrade([format!(
+                "L0 considered {considered} of the tree's {} processes",
+                shapes.len()
+            )]);
+        }
+        let focus = select(&candidates).map_or(root_pid, |candidate| candidate.pid);
+        if let Some(candidate) = candidates.iter().find(|candidate| candidate.pid == focus) {
+            let mut classification = candidate.classification.clone();
+            if focus != root_pid {
+                classification.evidence.insert(
+                    0,
+                    format!("pid {focus} is where the command's tree is stuck (the command is pid {root_pid})"),
+                );
+            }
+            report.classification = classification;
+        }
+        self.apply_output_patterns(&mut report, request);
+        report.record(
+            level,
+            "completed",
+            level_started,
+            self.config.level_budget(level),
+            true,
+        );
+        notify_done(level, &report.classification);
+
+        let mut verdict = Verdict::Stalled;
+        let mut stopped_by: Option<String> = self.should_stop(&report, level, &total, cancel);
+
+        // ── L1 ────────────────────────────────────────────────────────────
+        let level = DiagnosticLevel::L1;
+        if stopped_by.is_none() {
+            notify_start(level);
+            let level_started = Instant::now();
+            let budget = total.child(self.config.level_budget(level));
+            let mut focus_exited = false;
+            let active = match session.level1(focus, &budget) {
+                Ok(findings) => report.absorb(findings, level),
+                Err(DiagError::ProcessNotFound(pid)) => {
+                    self.focus_gone(&mut report, pid, root_pid, level)?;
+                    focus_exited = true;
+                    false
+                }
+                Err(error) => {
+                    report.degrade([format!("L1 failed: {error}")]);
+                    false
+                }
+            };
+            self.refresh_tree_pids(root_pid, &mut tree_pids);
+            progress.sample(self.backend.progress_sampler(), &tree_pids);
+            self.apply_output_patterns(&mut report, request);
+            report.record(
+                level,
+                "completed",
+                level_started,
+                self.config.level_budget(level),
+                true,
+            );
+            notify_done(level, &report.classification);
+            if request.progress_aware && (progress.is_progressing() || active) {
+                verdict = Verdict::Progressing {
+                    reason: if active {
+                        "the process is executing with system calls (L1)".to_string()
+                    } else {
+                        progress.describe()
+                    },
+                };
+                stopped_by = Some("the command is making progress".to_string());
+            } else if focus_exited {
+                stopped_by = Some(format!("pid {focus} exited"));
+            } else {
+                stopped_by = self.should_stop(&report, level, &total, cancel);
+            }
+        }
+        self.record_skip(&mut report, level, &stopped_by);
+
+        // ── L2 ────────────────────────────────────────────────────────────
+        let level = DiagnosticLevel::L2;
+        if stopped_by.is_none() {
+            notify_start(level);
+            let level_started = Instant::now();
+            let budget = total.child(self.config.level_budget(level));
+            let plan = StackPlan {
+                samples: self.config.stack_samples,
+                interval: self.config.stack_sample_interval(),
+            };
+            let mut focus_exited = false;
+            let active = match session.level2(focus, &plan, &budget, cancel) {
+                Ok(findings) => report.absorb(findings, level),
+                Err(DiagError::ProcessNotFound(pid)) => {
+                    self.focus_gone(&mut report, pid, root_pid, level)?;
+                    focus_exited = true;
+                    false
+                }
+                Err(error) => {
+                    report.degrade([format!("L2 failed: {error}")]);
+                    false
+                }
+            };
+            if self.config.capture_runtime_dumps {
+                self.run_probes(&mut report, &tree, &budget);
+            }
+            self.refresh_tree_pids(root_pid, &mut tree_pids);
+            progress.sample(self.backend.progress_sampler(), &tree_pids);
+            self.apply_output_patterns(&mut report, request);
+            report.record(
+                level,
+                "completed",
+                level_started,
+                self.config.level_budget(level),
+                true,
+            );
+            notify_done(level, &report.classification);
+            if request.progress_aware && (active || progress.is_progressing()) {
+                verdict = Verdict::Progressing {
+                    reason: if active {
+                        "the process is executing varying code (L2 stacks)".to_string()
+                    } else {
+                        progress.describe()
+                    },
+                };
+                stopped_by = Some("the command is making progress".to_string());
+            } else if focus_exited {
+                stopped_by = Some(format!("pid {focus} exited"));
+            } else {
+                stopped_by = self.should_stop(&report, level, &total, cancel);
+            }
+        }
+        self.record_skip(&mut report, level, &stopped_by);
+
+        // ── L3 ────────────────────────────────────────────────────────────
+        let level = DiagnosticLevel::L3;
+        let network_relevant = matches!(
+            report.classification.category,
+            BlockedCategory::Network | BlockedCategory::Unknown | BlockedCategory::WaitingForEvent
+        );
+        if stopped_by.is_none() && !self.config.capture_network {
+            stopped_by = Some("network capture is disabled".to_string());
+        } else if stopped_by.is_none() && !network_relevant {
+            stopped_by = Some(format!(
+                "not a network question ({})",
+                report.classification.category.code()
+            ));
+        }
+        if stopped_by.is_none() {
+            notify_start(level);
+            let level_started = Instant::now();
+            let budget = total.child(self.config.level_budget(level));
+            match session.level3(focus, &budget) {
+                Ok(findings) => {
+                    report.absorb(findings, level);
+                }
+                Err(DiagError::ProcessNotFound(pid)) => {
+                    self.focus_gone(&mut report, pid, root_pid, level)?
+                }
+                Err(error) => report.degrade([format!("L3 failed: {error}")]),
+            }
+            report.record(
+                level,
+                "completed",
+                level_started,
+                self.config.level_budget(level),
+                true,
+            );
+            notify_done(level, &report.classification);
+        }
+        self.record_skip(&mut report, level, &stopped_by);
+
+        if total.is_expired()
+            && report.level_reached.as_u8() < self.config.max_level.as_u8()
+            && verdict == Verdict::Stalled
+            && report.classification.confidence < self.config.early_stop_confidence
+        {
+            report.degrade([format!(
+                "the {} ms diagnosis budget ran out at {}",
+                self.config.total_budget.as_millis(),
+                report.level_reached
+            )]);
+        }
+
+        let bundle = self.assemble(request, &root, &tree, focus, &progress, report);
+        Ok(DiagnosisOutcome {
+            verdict,
+            bundle,
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// The focus process exited mid-diagnosis: fatal only when it was the
+    /// command itself.
+    fn focus_gone(
+        &self,
+        report: &mut Report,
+        pid: u32,
+        root_pid: u32,
+        level: DiagnosticLevel,
+    ) -> Result<(), DiagError> {
+        if pid == root_pid || !self.backend_has(root_pid) {
+            return Err(DiagError::ProcessNotFound(root_pid));
+        }
+        report.degrade([format!(
+            "pid {pid} exited during {level}; the diagnosis stops at the evidence gathered so far"
+        )]);
+        Ok(())
+    }
+
+    /// Re-read the command's process tree before a progress sample.
+    ///
+    /// Progress is what the whole tree does, and the tree changes during a
+    /// diagnosis: a build runs one short-lived compiler per file, so the
+    /// children L0 saw may all be gone by L1 while their successors do the
+    /// work. Sampling only L0's pids would see none of it and conclude a
+    /// working build stalled. A tree that cannot be read keeps the previous
+    /// list (`TreeProgress` skips pids that are gone).
+    fn refresh_tree_pids(&self, root_pid: u32, pids: &mut Vec<u32>) {
+        if let Ok(tree) = self.backend.inspector().get_process_tree(root_pid) {
+            if !tree.is_empty() {
+                *pids = tree.iter().map(|process| process.pid).collect();
+            }
+        }
+    }
+
+    fn backend_has(&self, pid: u32) -> bool {
+        self.backend.inspector().get_process_info(pid).is_ok()
+    }
+
+    /// Record a level that did not run.
+    fn record_skip(
+        &self,
+        report: &mut Report,
+        level: DiagnosticLevel,
+        stopped_by: &Option<String>,
+    ) {
+        let ran = report.levels.iter().any(|record| record.level == level);
+        if ran {
+            return;
+        }
+        if let Some(reason) = stopped_by {
+            report.levels.push(LevelRecord {
+                level,
+                outcome: format!("skipped: {reason}"),
+                category: None,
+                confidence: None,
+                elapsed_ms: 0,
+                budget_ms: u64::try_from(self.config.level_budget(level).as_millis())
+                    .unwrap_or(u64::MAX),
+            });
+        }
+    }
+
+    /// A prompt in the command's last output corroborates an interactive
+    /// reading.
+    fn apply_output_patterns(&self, report: &mut Report, request: &DiagnosisRequest) {
+        if report.classification.category != BlockedCategory::Interactive {
+            return;
+        }
+        let Some(output) = request.recent_output.as_deref() else {
+            return;
+        };
+        let tail: Vec<&str> = output.lines().rev().take(5).collect();
+        let Some(line) = tail.iter().find(|line| self.prompts.matches(line)) else {
+            return;
+        };
+        let note = format!("the last output looks like a prompt: {:?}", line.trim());
+        if report.classification.evidence.contains(&note) {
+            return;
+        }
+        report.classification.evidence.push(note);
+        report.classification.confidence = (report.classification.confidence + 0.05).min(0.99);
+    }
+
+    /// Run every applicable, non-destructive runtime probe within the rest of
+    /// the L2 budget.
+    fn run_probes(&self, report: &mut Report, tree: &[ProcessInfo], budget: &DiagnosticBudget) {
+        for process in tree {
+            for probe in self.probes.safe_probes_for(process) {
+                let remaining = budget.remaining_or_zero().min(MAX_PROBE_TIME);
+                if remaining.is_zero() {
+                    report.degrade([format!(
+                        "runtime probe {} for pid {} skipped: L2 budget exhausted",
+                        probe.name(),
+                        process.pid
+                    )]);
+                    continue;
+                }
+                match probe.capture(process.pid, remaining) {
+                    Ok(diagnostic) => report.runtime.push(diagnostic),
+                    Err(error) => report.degrade([format!(
+                        "runtime probe {} for pid {} failed: {error}",
+                        probe.name(),
+                        process.pid
+                    )]),
+                }
+            }
+        }
+    }
+
+    fn assemble(
+        &self,
+        request: &DiagnosisRequest,
+        root: &ProcessInfo,
+        tree: &[ProcessInfo],
+        focus: u32,
+        progress: &TreeProgress,
+        report: Report,
+    ) -> HangEvidenceBundle {
+        let category = report.classification.category;
+        let mut bundle = HangEvidenceBundle::new(root.pid, report.classification)
+            .with_diagnostic_level(report.level_reached)
+            .with_actions(get_remediation_actions(category));
+        if let Some(command) = &request.command {
+            bundle = bundle.with_command(command.clone());
+        }
+        if let Some(output) = request.recent_output.as_deref().filter(|output| !output.is_empty()) {
+            bundle = bundle.with_output(OutputSample::from_output(
+                output,
+                OUTPUT_HEAD_LINES,
+                OUTPUT_TAIL_LINES,
+            ));
+        }
+        bundle.platform = Some(self.backend.platform().to_string());
+        bundle.focus_pid = (focus != root.pid).then_some(focus);
+        bundle.process_tree = tree.iter().take(MAX_BUNDLE_PROCESSES).cloned().collect();
+        if self.config.capture_open_fds {
+            match self.backend.inspector().enumerate_fds(focus) {
+                Ok(fds) => {
+                    bundle.descriptors = fds.into_iter().take(MAX_BUNDLE_DESCRIPTORS).collect()
+                }
+                Err(error) => {
+                    bundle =
+                        bundle.with_degradation(format!("descriptor list unavailable: {error}"));
+                }
+            }
+        }
+        bundle.network = report.network;
+        bundle.stacks = report.stacks;
+        bundle.runtime_diagnostics = report.runtime;
+        bundle.progress = progress.evidence();
+        bundle.levels = report.levels;
+        for reason in report.degraded {
+            bundle = bundle.with_degradation(reason);
+        }
+        bundle
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    #[test]
+    fn agreement_keeps_the_higher_confidence_and_all_evidence() {
+        let merged = merge_classifications(
+            Classification::new(BlockedCategory::Interactive, 0.6).with_evidence("tty stdin"),
+            Classification::new(BlockedCategory::Interactive, 0.9).with_evidence("read() frame"),
+            DiagnosticLevel::L2,
+        );
+        assert_eq!(merged.category, BlockedCategory::Interactive);
+        assert!((merged.confidence - 0.9).abs() < f32::EPSILON);
+        assert_eq!(
+            merged.evidence,
+            vec!["tty stdin".to_string(), "read() frame".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_weaker_disagreement_does_not_change_the_reading() {
+        let merged = merge_classifications(
+            Classification::new(BlockedCategory::Network, 0.9),
+            Classification::new(BlockedCategory::WaitingForEvent, 0.5),
+            DiagnosticLevel::L3,
+        );
+        assert_eq!(merged.category, BlockedCategory::Network);
+        assert!(merged.evidence.iter().any(|line| line.contains("POLL")));
+    }
+
+    #[test]
+    fn a_stronger_disagreement_supersedes_and_says_so() {
+        let merged = merge_classifications(
+            Classification::new(BlockedCategory::Unknown, 0.3),
+            Classification::new(BlockedCategory::BusyLoop, 0.95),
+            DiagnosticLevel::L2,
+        );
+        assert_eq!(merged.category, BlockedCategory::BusyLoop);
+        assert!(merged.evidence.iter().any(|line| line.contains("superseded")));
+    }
+}

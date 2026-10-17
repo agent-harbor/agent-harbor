@@ -109,6 +109,7 @@ impl SwitchOsHandoff for SeenHandoff {
             published_blobs: 0,
             materialization: None,
             continued: true,
+            target_account: None,
         })
     }
 }
@@ -126,6 +127,7 @@ async fn test_switch_os_resolves_active_session_context() {
     let args = SwitchOsArgs {
         os: OperatingSystem::Macos,
         executor: Some("mac-mini-2".to_string()),
+        allow_account_switch: false,
     };
     let flusher = SeenFlusher {
         seen: Mutex::new(Vec::new()),

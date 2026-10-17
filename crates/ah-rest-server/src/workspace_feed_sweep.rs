@@ -57,6 +57,12 @@
 //! askpass program or SSH agent (`crate::workspace_feed`, "Whose
 //! credentials"). It reaches public repositories only; a private one is logged
 //! and reported unreachable with Git's reason, and nothing is recorded for it.
+//! Nor does it fetch from a non-global address (loopback, private,
+//! link-local and the cloud metadata address, …): each repository's host is
+//! resolved and vetted before the fetch, which is pinned to the vetted
+//! addresses and follows no redirect, unless the server's
+//! `workspace-feed.fetch-allow` ([`crate::config::ServerConfig::workspace_feed_fetch_allow`])
+//! admits the host or network (`crate::workspace_feed`, "Whose network").
 //! Scoped repository credentials, released for one tenant's repository
 //! (Workspace-and-Execution-Profiles WA5), will make private repositories
 //! reachable. A single-tenant server sweeps as its operator, with the
@@ -257,8 +263,9 @@ pub fn start_commit_sweep(state: &AppState) -> Option<tokio::task::JoinHandle<()
         }
     };
     let cache: PathBuf = base.join(FEED_CACHE_DIR);
-    let producer =
-        CommitProducer::new(db, cache).with_url_policy(url_policy(&state.config.deployment_mode));
+    let producer = CommitProducer::new(db, cache)
+        .with_url_policy(url_policy(&state.config.deployment_mode))
+        .with_fetch_allow_list(state.config.workspace_feed_fetch_allow.clone());
     Some(spawn_commit_sweep(
         Arc::new(producer),
         Arc::new(source),

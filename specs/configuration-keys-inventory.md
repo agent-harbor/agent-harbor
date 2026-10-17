@@ -277,6 +277,23 @@ Additional configuration structures for multi-environment setups:
 
 - `[[server]]` entries with name and url for remote server aliases
 
+### REST Server TOML (ah-rest-server crate)
+
+**Primary Crate**: `ah-rest-server` (read from `ah-rest-server --config`, not the
+layered `ah` configuration)
+
+Configuration keys:
+
+- `workspace-feed.fetch-allow` (array of strings: host names, IP addresses, CIDR
+  networks) - Non-global destinations a multi-tenant workspace feed sweep may fetch
+  tenant repositories from; empty by default, so only globally routable addresses are
+  reached. A malformed entry stops the server.
+  - **Sources**: Configuration.md §"`[workspace-feed]` Section (server)",
+    Hosted-Tenant-Isolation.md §"The server's network position", Coordinator-Agent.md
+    §"What it is fed"
+
+**Subsystem Config Type**: `TomlWorkspaceFeedConfig` → `ServerConfig::workspace_feed_fetch_allow`
+
 ## Implementation Notes
 
 1. **Configuration Loading**: The `ah-cli` crate is responsible for loading configuration from all layers (system, user, repo, repo-user, environment, CLI flags) and creating the unified `Config` struct.

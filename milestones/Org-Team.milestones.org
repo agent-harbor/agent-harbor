@@ -562,8 +562,22 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =4b120aa7935980f634d738b5a64d1023a3c07767=.
-      (2026-10-16: the gitlink moves to =4b120aa=, which releases the
+      reviewed platform commit =00a2fb30e202c9c27e102c17993329b58cbccfef=.
+      (2026-10-17: the gitlink moves to =00a2fb3=, which merges =a589f13=
+      (the binding-budget and conversation-dispatch tables forced into
+      tenant isolation in the hosted posture tests, WA5) with platform
+      agents at =0a4d27f=, the lock refresh for ah-local-db's vault, keyring
+      and zstd dependencies; the lock, the three contract oracles and this
+      record move with it. The lock and the oracles had already followed the
+      gitlink on to =0a4d27f= while this record still named =d892377=.)
+      (2026-10-17: the gitlink had been =d892377=, the converged posture
+      test of the GW2 operation relations on top of =e63cac0= (M26 unit
+      8), which sits on =e3f2e30= (M26 unit 7) and =4b120aa=; it contains
+      =fe204ea=.
+      The lock and the three contract oracles had followed the gitlink
+      through =e3f2e30= and =e63cac0= to =d892377= while this record still
+      named =4b120aa=; it now moves with them.)
+      (2026-10-16: the gitlink had moved to =4b120aa=, which releases the
       =execution_contracts= posture test (WA5) on top of platform agents at
       =b6346c1=; the lock, the three contract oracles and this record move
       with it.)
@@ -727,7 +741,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-yGNApxAsKOQh0b/1osvdeHXi5nGuNdspY3bBraCRlN4== with lastModified =1792152694=.
+      reviewed platform lock NAR =sha256-zO/6M8jodM1fJbWCPWwgMtE/osjtI0jX2jX2EJTdelI== with lastModified =1792229978=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

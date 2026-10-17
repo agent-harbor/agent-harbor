@@ -73,6 +73,10 @@ pub fn is_server_owned_label(key: &str) -> bool {
             | crate::task_operations::OPERATION_LABEL
             | crate::task_operations::OPERATION_KEY_LABEL
             | crate::task_operations::OPERATION_ATTEMPT_LABEL
+            // GW2: an execution session's marker. The executor runs the
+            // program of the operation such a session names; a spawner that
+            // could write it could have an executor run a planted program.
+            | crate::task_operations::EXECUTION_LABEL
     )
 }
 

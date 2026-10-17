@@ -55,12 +55,13 @@ not survive a restart).
 
 Then choose **one** backend (several may run side by side).
 
-| Backend                                     | Needs                                             | Section |
-| ------------------------------------------- | ------------------------------------------------- | ------- |
-| IMAP catch-all mailbox                      | a mailbox provider with catch-all routing         | 2       |
-| Relay webhook (Mailgun, SendGrid, Postmark) | the domain's MX at the provider; public HTTPS URL | 3       |
-| Cloudflare Email Worker                     | the domain on Cloudflare; public HTTPS URL        | 4       |
-| Your own adapter (MTA hook, SES Lambda, …)  | a signed `POST` to the inbound message API        | 4       |
+| Backend                                     | Needs                                              | Section |
+| ------------------------------------------- | -------------------------------------------------- | ------- |
+| IMAP catch-all mailbox                      | a mailbox provider with catch-all routing          | 2       |
+| Relay webhook (Mailgun, SendGrid, Postmark) | the domain's MX at the provider; public HTTPS URL  | 3       |
+| Cloudflare Email Worker                     | the domain on Cloudflare; public HTTPS URL         | 4.1     |
+| Amazon SES receipt rule + Lambda adapter    | SES receiving in your AWS region; public HTTPS URL | 4.2     |
+| Your own adapter (MTA hook, …)              | a signed `POST` to the inbound message API         | 4       |
 
 ## 2. IMAP catch-all mailbox
 
@@ -192,7 +193,7 @@ which needs the exact bytes. A payload with only parsed fields is refused
   a minute; `requests_per_second` in the server TOML's `[rate_limit]` table
   raises it). A busy domain behind one provider may need a higher limit.
 
-## 4. Cloudflare Email Worker, or your own adapter
+## 4. Cloudflare Email Worker, Amazon SES, or your own adapter
 
 Any program that can make an HTTPS request can deliver mail through the
 provider-neutral inbound message API, `POST /api/v1/inbound-email/messages`:
@@ -210,22 +211,28 @@ AH_INBOUND_EMAIL_REVOKED_KEY_IDS=<keyid>[,...]                 # optional
 
 ### 4.1 Cloudflare Email Routing on your own domain
 
-The reference adapter is the hosted platform's Worker,
-`services/cloudflare/inbound-email-worker` in the `agent-harbor/infra`
-repository: an `email()` handler that posts `message.raw`, `message.to` and
-`message.from` to the inbound message API, signed with its key (a wrangler
-secret), retrying `5xx` and `429` with backoff. Deploy a copy on your zone
-with your server's URL and its own `<keyid>`.
+The reference adapter is `services/cloudflare/inbound-email-worker` in the
+`agent-harbor/infra` repository: an `email()` handler that posts
+`message.raw`, `message.to` and `message.from` to the inbound message API,
+signed with its key (a wrangler secret), retrying `5xx` and `429` with
+backoff. Deploy a copy on your zone with your server's URL and its own
+`<keyid>`.
 
-Routing rules ([Cloudflare: Email Routing addresses](https://developers.cloudflare.com/email-routing/setup/email-routing-addresses/)):
+Routing rules match either one literal address or, with the catch-all, every
+address of the zone; there is no pattern matcher
+([Cloudflare: Email Routing addresses](https://developers.cloudflare.com/email-routing/setup/email-routing-addresses/),
+[Cloudflare API: create routing rule](https://developers.cloudflare.com/api/resources/email_routing/subresources/rules/methods/create/)):
 
 - **Catch-all rules exist only for the zone apex.** If the agent-mailbox
   domain is the apex (`example.com`, dedicated to Agent Harbor), route the
   catch-all to the Worker and use `"{slug}.{purpose}@example.com"`.
 - **On a subdomain** (`ah.example.com`) Email Routing has no catch-all;
-  every literal address needs its own rule. Use **subaddressing** instead:
-  enable subaddressing for the zone, create one rule `in@ah.example.com` →
-  Worker, and use the plus-addressing template:
+  every literal address needs its own rule, and a separate zone for the
+  subdomain needs an Enterprise plan
+  ([Cloudflare: subdomain setup](https://developers.cloudflare.com/dns/zone-setups/subdomain-setup/)).
+  Use **subaddressing** instead: enable subaddressing for the zone, create
+  one rule `in@ah.example.com` → Worker, and use the plus-addressing
+  template:
 
   ```toml
   [inbound-email]
@@ -234,12 +241,43 @@ Routing rules ([Cloudflare: Email Routing addresses](https://developers.cloudfla
 
   `in+alice.manager@ah.example.com` matches the `in@` rule, and the Worker
   sees the full address in `message.to`, which it passes on as the envelope
-  recipient.
+  recipient. To keep `{slug}.{purpose}@` addresses on a subdomain, use
+  Amazon SES (4.2) instead.
 
-### 4.2 Rate limits
+### 4.2 Amazon SES receiving
+
+An SES receipt rule whose recipient condition is a domain name matches every
+address at exactly that name: `mail.example.com` matches every address at
+`mail.example.com` and none at `example.com` or other subdomains
+([Amazon SES: receipt rules](https://docs.aws.amazon.com/ses/latest/dg/receiving-email-receipt-rules-console-walkthrough.html)).
+So it serves the plain `"{slug}.{purpose}@<mail-domain>"` template on a
+subdomain too. This is what the hosted platform runs. The reference
+implementation is the `inbound_email` block of the AWS root in the
+`agent-harbor/infra` repository, its Lambda adapter
+(`inbound_email_adapter.py`) and the "Agent Harbor Inbound Email" runbook:
+
+1. Verify the mail domain in SES in a region that supports receiving, and
+   point its MX at that region's inbound endpoint only after the adapter key
+   is in place. SES accepts the mail either way; without a key the adapter
+   sends nothing, and the message waits in the failure queue until its stored
+   copy expires.
+2. Create a receipt rule with the mail domain as its only recipient, TLS
+   required and spam scanning on, whose actions store the raw message in a
+   private S3 bucket (encrypted, with a short expiry) and invoke a Lambda
+   function asynchronously.
+3. The Lambda reads the stored message and posts it to the inbound message API
+   with the envelope recipients from the SES event, signed under its own
+   `<keyid>` (keep the secret in a secrets manager, not in the function's
+   environment). Derive the nonce from the message, so a retry or a replay is
+   deduplicated. Delete the stored copy on `202`; keep it on `401`, `403`,
+   `404` or exhausted retries and send the event to a failure queue for
+   replay.
+
+### 4.3 Rate limits
 
 Signed adapter traffic is rate-limited **per adapter key**, not per client
-IP: Worker subrequests share egress addresses with every other Worker. A
+IP: Worker subrequests and Lambda functions share egress addresses with
+other tenants of their platform. A
 request whose `X-AH-Signature` names a configured, unrevoked key with a fresh
 timestamp counts against `inbound-email.adapter-requests-per-minute` (default 3000) for that key; anything else on the route (unsigned, unknown or revoked
 key, stale timestamp) counts per client IP against the general limit. Key ids
@@ -276,7 +314,7 @@ to the server without copying them into the Nix store. Each
         # pollIntervalSeconds = 30;
       };
 
-      # adapterRequestsPerMinute = 3000;   # section 4.2
+      # adapterRequestsPerMinute = 3000;   # section 4.3
     };
 
     inboundEmailSecrets = {

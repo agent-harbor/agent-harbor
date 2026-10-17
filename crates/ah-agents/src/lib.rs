@@ -198,6 +198,10 @@ pub mod message_detector_integration;
 // Session file watchers for monitoring agent native session files
 pub mod session_watchers;
 
+// Session identity and working directory of converted sessions
+// (specs/Native-Session-Migration.md R3, R4, R8)
+pub mod session_identity;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;
@@ -617,6 +621,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 

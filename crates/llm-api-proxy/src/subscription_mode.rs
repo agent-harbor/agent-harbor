@@ -43,12 +43,18 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+/// The Anthropic beta feature that admits an OAuth (subscription) bearer token
+/// on the Messages API. The remote proxy adds it when it injects a Claude
+/// subscription token for an agent that was configured with a placeholder API
+/// key (and so did not send it).
+pub const ANTHROPIC_OAUTH_BETA_FEATURE: &str = "oauth-2025-04-20";
+
 /// Required Anthropic beta features for Claude Code OAuth mode.
 ///
 /// These features must be enabled via the `anthropic-beta` header when using
 /// OAuth subscription tokens with the Claude Code protocol.
 pub const ANTHROPIC_BETA_FEATURES: &[&str] = &[
-    "oauth-2025-04-20",
+    ANTHROPIC_OAUTH_BETA_FEATURE,
     "claude-code-20250219",
     "interleaved-thinking-2025-05-14",
     "fine-grained-tool-streaming-2025-05-14",
@@ -296,7 +302,9 @@ pub fn get_subscription_endpoint(
 ///
 /// `true` if the token appears to be an Anthropic OAuth token.
 pub fn is_anthropic_oauth_token(token: &str) -> bool {
-    token.starts_with("sk-ant-oat01-")
+    // One rule with the stored-credential classification
+    // (`ah_credentials::provider_headers`), which `ah` and the remote proxy use.
+    ah_credentials::provider_headers::is_anthropic_oauth_token(token)
 }
 
 /// Check if a token is a standard Anthropic API key based on its prefix.

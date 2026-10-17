@@ -230,6 +230,116 @@ pub fn redact_evidence_bundle(bundle: &mut HangEvidenceBundle) {
     for reason in &mut bundle.degradation_reasons {
         *reason = redact_string(reason);
     }
+
+    // The process tree: arguments are where secrets are passed on a command
+    // line, and executable paths can name credential files.
+    for process in &mut bundle.process_tree {
+        process.cmdline = redact_args(&process.cmdline);
+        let exe = process.exe.to_string_lossy().into_owned();
+        if looks_like_secret_path(&exe) {
+            process.exe = SENSITIVE_PATH_REDACTED.into();
+        }
+    }
+
+    // Descriptor paths: a credential file the command has open is named but
+    // not revealed.
+    for fd in &mut bundle.descriptors {
+        if let Some(path) = &fd.path {
+            fd.path = Some(if looks_like_secret_path(path) {
+                SENSITIVE_PATH_REDACTED.to_string()
+            } else {
+                redact_string(path)
+            });
+        }
+    }
+
+    // Runtime dumps quote program state, which can include credentials.
+    for diagnostic in &mut bundle.runtime_diagnostics {
+        diagnostic.content = redact_string(&diagnostic.content);
+    }
+
+    // Level outcomes carry error text, which can quote paths and arguments.
+    for level in &mut bundle.levels {
+        level.outcome = redact_string(&level.outcome);
+    }
+
+    // Stack frames are symbol names; a symbol never carries a credential,
+    // but the thread labels next to them are free text.
+    if let Some(stacks) = &mut bundle.stacks {
+        for thread in &mut stacks.threads {
+            for frame in &mut thread.top_frames {
+                *frame = redact_string(frame);
+            }
+        }
+    }
+}
+
+/// Replacement for a path that looks like a credential file.
+pub const SENSITIVE_PATH_REDACTED: &str = "[SENSITIVE_PATH_REDACTED]";
+
+/// Whether `path` looks like it names a credential file
+/// (`specs/Agent-Anti-Halting.md` § "Evidence Redaction Policy").
+pub fn looks_like_secret_path(path: &str) -> bool {
+    const SECRET_PATTERNS: &[&str] = &[
+        ".env",
+        "credentials",
+        "secrets",
+        ".pem",
+        ".key",
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        ".netrc",
+        ".aws/credentials",
+        ".npmrc",
+        ".pypirc",
+    ];
+    let lower = path.to_ascii_lowercase();
+    SECRET_PATTERNS.iter().any(|pattern| lower.contains(pattern))
+}
+
+/// Option names whose **next** argument is a secret value
+/// (`--password hunter2`, `--token ghp_...`), compared without leading
+/// dashes and case-insensitively.
+const SECRET_FLAG_NAMES: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "token",
+    "secret",
+    "api-key",
+    "api_key",
+    "apikey",
+    "auth",
+    "auth-token",
+    "access-token",
+    "access-key",
+    "secret-key",
+    "private-key",
+    "credential",
+    "credentials",
+    "client-secret",
+];
+
+/// Redact a command's argument vector: every argument through
+/// [`redact_string`], and the value following a secret-carrying option
+/// (`--password <value>`) replaced outright, since a bare value matches no
+/// pattern.
+pub fn redact_args(args: &[String]) -> Vec<String> {
+    let mut redacted = Vec::with_capacity(args.len());
+    let mut hide_next = false;
+    for arg in args {
+        if hide_next {
+            redacted.push("[REDACTED]".to_string());
+            hide_next = false;
+            continue;
+        }
+        let name = arg.trim_start_matches('-').to_ascii_lowercase();
+        hide_next = arg.starts_with('-') && SECRET_FLAG_NAMES.contains(&name.as_str());
+        redacted.push(redact_string(arg));
+    }
+    redacted
 }
 
 /// Redacts sensitive information from an output sample in place.
@@ -522,6 +632,83 @@ mod tests {
             result.contains("[BASIC_AUTH_REDACTED]"),
             "Failed to redact Basic auth: {}",
             result
+        );
+    }
+
+    /// A secret passed as the value of a separate argument is hidden, a
+    /// `key=value` one is redacted in place, and ordinary arguments survive.
+    #[test]
+    fn test_redact_args_hides_secret_option_values() {
+        let args: Vec<String> = [
+            "deploy",
+            "--password",
+            "hunter2",
+            "--region",
+            "eu-west-1",
+            "--token=ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let redacted = redact_args(&args);
+        assert_eq!(redacted[0], "deploy");
+        assert_eq!(redacted[1], "--password");
+        assert_eq!(redacted[2], "[REDACTED]");
+        assert_eq!(redacted[4], "eu-west-1");
+        assert!(!redacted.iter().any(|arg| arg.contains("hunter2") || arg.contains("ghp_")));
+    }
+
+    /// The engine-captured parts of a bundle are redacted too: argv in the
+    /// process tree, credential-file paths, runtime dumps and level outcomes.
+    #[test]
+    fn test_redact_engine_evidence() {
+        use crate::evidence::{DiagnosticLevel, LevelRecord};
+        use crate::runtime::{DiagnosticType, RuntimeDiagnostic};
+        use ah_proc_inspect::{FdInfo, ProcessInfo};
+
+        let mut bundle =
+            HangEvidenceBundle::new(42, Classification::new(BlockedCategory::Interactive, 0.9));
+        let mut process = ProcessInfo::new(42);
+        process.cmdline = vec![
+            "tool".to_string(),
+            "GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_string(),
+        ];
+        process.exe = "/home/u/.aws/credentials-helper".into();
+        bundle.process_tree.push(process);
+        bundle.descriptors.push(FdInfo::file(3, "/home/u/project/.env"));
+        bundle.descriptors.push(FdInfo::file(4, "/home/u/project/src/main.rs"));
+        bundle.runtime_diagnostics.push(RuntimeDiagnostic::new(
+            "jvm",
+            42,
+            DiagnosticType::ThreadDump,
+            "at Login.authenticate(password=hunter2)",
+        ));
+        bundle.levels.push(LevelRecord {
+            level: DiagnosticLevel::L2,
+            outcome: "failed: sample(1) saw api_key=abc123".to_string(),
+            category: None,
+            confidence: None,
+            elapsed_ms: 1,
+            budget_ms: 1,
+        });
+
+        redact_evidence_bundle(&mut bundle);
+        let json = serde_json::to_string(&bundle).expect("serialize");
+        for secret in [
+            "ghp_abcdef",
+            "hunter2",
+            "abc123",
+            "credentials-helper",
+            "project/.env",
+        ] {
+            assert!(
+                !json.contains(secret),
+                "{secret} survived redaction: {json}"
+            );
+        }
+        assert!(
+            json.contains("src/main.rs"),
+            "ordinary paths are kept: {json}"
         );
     }
 

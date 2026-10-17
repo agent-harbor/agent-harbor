@@ -41,8 +41,8 @@ use ah_fs_snapshots_traits::{
 };
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, FsSnapshotRecord,
-    FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
-    TaskStore, TenantContext,
+    FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskStore,
+    TenantContext,
 };
 use ah_rest_api_contract::redaction::{RedactionPolicy, redact_value};
 use ah_rest_api_contract::*;
@@ -800,6 +800,9 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextInjection(_) => "context_injection",
         SessionEvent::LoginRequired(_) => "login_required",
         SessionEvent::LinkSpans(_) => "link_spans",
+        SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
+        SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
+        SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
     }
 }
 
@@ -937,6 +940,23 @@ fn event_label(event: &SessionEvent) -> String {
         }
         SessionEvent::LinkSpans(event) => {
             format!("Link spans: {} span(s)", event.spans.len())
+        }
+        SessionEvent::SessionWaitingForRateLimitReset(event) => {
+            let account = String::from_utf8_lossy(&event.account);
+            format!(
+                "Waiting out a rate limit on {account} ({} s)",
+                event.wait_seconds
+            )
+        }
+        SessionEvent::SessionRateLimitWaitCompleted(event) => {
+            let account = String::from_utf8_lossy(&event.account);
+            let outcome = String::from_utf8_lossy(&event.outcome);
+            format!("Rate-limit wait on {account} completed ({outcome})")
+        }
+        SessionEvent::SessionAccountSwitched(event) => {
+            let to = String::from_utf8_lossy(&event.to_account);
+            let reason = String::from_utf8_lossy(&event.reason);
+            format!("Account switched to {to} ({reason})")
         }
     }
 }
@@ -3235,18 +3255,16 @@ pub async fn create_session(
         starting_point_selection_kind: None,
         starting_point_artifact_identity: None,
         starting_point_fallback_reason: None,
+        associated_account: None,
+        associated_provider: None,
+        account_lineage: Vec::new(),
+        effective_allowed_providers: None,
+        effective_allowed_accounts: None,
+        history_exposed_repositories: Vec::new(),
     };
-
-    if !hosted {
-        session_store.insert(&session_record).await.map_err(|e| {
-            tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
-            ServerError::Internal(format!("Failed to create session: {}", e))
-        })?;
-    }
 
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
     // This record is required by the TaskExecutor to get the prompt and other launch params.
-    let task_store = TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_launch_params = TaskLaunchParamsRecord {
         id: 0, // Will be set by database
         session_id: session_id.clone(),
@@ -3267,11 +3285,18 @@ pub async fn create_session(
         codex_workspace: None,
     };
 
+    // One transaction: a queued row is runnable by every executor polling the
+    // shared database, so it must never be visible without the prompt and
+    // labels it is launched with. A hosted session is written by its
+    // placement instead, in the transaction that also assigns its executor.
     if !hosted {
-        task_store.insert(&task_launch_params).await.map_err(|e| {
-            tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
-            ServerError::Internal(format!("Failed to create task launch params: {}", e))
-        })?;
+        session_store
+            .insert_with_launch_params(&session_record, &task_launch_params)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
+                ServerError::Internal(format!("Failed to create session: {}", e))
+            })?;
     }
 
     let now = chrono::Utc::now();
@@ -4463,6 +4488,34 @@ async fn create_session_branch_from_request(
         .map_err(|err| {
             ServerError::Internal(format!("failed to register session DAG parent: {err}"))
         })?;
+
+    // RAR-AREQ6: the branch carries the parent's transcript over the parent's
+    // repositories, so it inherits the parent's account (its first turn hits
+    // the parent's warm prompt cache), its repository LLM policy and its
+    // cumulative history exposure. A row-less local parent has no recorded
+    // affinity to inherit; the child's launch then binds as a fresh session.
+    if let Some(parent_record) = parent_record.as_ref() {
+        let parent_affinity = parent_record.account_affinity();
+        if !parent_affinity.is_empty() {
+            let inherited =
+                ah_core::resolve_fork_account_affinity(&ah_core::ForkAccountAffinityRequest {
+                    parent: parent_affinity,
+                    at_ms: u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+                    ..ah_core::ForkAccountAffinityRequest::default()
+                })
+                .map_err(|err| {
+                    ServerError::Internal(format!("failed to resolve the branch's account: {err}"))
+                })?;
+            db_session_store
+                .record_account_affinity(&child_session_id, &inherited)
+                .await
+                .map_err(|err| {
+                    ServerError::Internal(format!(
+                        "failed to persist the branch's inherited account: {err}"
+                    ))
+                })?;
+        }
+    }
 
     if let Some(envelope) = envelope.as_ref() {
         // The admission is released when `envelope` drops at the end of this

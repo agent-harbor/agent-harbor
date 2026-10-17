@@ -177,8 +177,19 @@ visibly: the sweep logs it and reports it unreachable with Git's reason, and
 records nothing for it. Scoped repository credentials, released for one
 tenant's repository by the admission path planned with
 Workspace-and-Execution-Profiles WA5, will make private repositories,
-SSH ones included, reachable. A single-tenant server's repositories are its
-operator's, and it fetches them with the operator's credentials. Every
+SSH ones included, reachable. Nor does a multi-tenant server lend a tenant its
+network position (Hosted-Tenant-Isolation, "The server's network position"):
+it resolves each repository's host once and refuses the repository, reported
+unreachable with the address and its class and logged, when any address is
+not globally routable (loopback, private, link-local and the cloud metadata
+address, unique-local, carrier-grade NAT, multicast, documentation ranges and
+the IPv6 forms embedding them) unless the operator allow-lists the host or
+network with `workspace-feed.fetch-allow`. Git is pinned to the vetted
+addresses (`http.curloptResolve`, or the address itself for `git://`), so DNS
+rebinding cannot redirect the fetch, and follows no HTTP redirect
+(`http.followRedirects=false`). A single-tenant server's repositories are its
+operator's, and it fetches them with the operator's credentials, from
+anywhere. Every
 key of the feed's tables leads with the organization, so rows that another
 organization writes under the same workspace identity neither collide with nor
 reveal this workspace's positions, dedup keys, checkpoints or branch tips.

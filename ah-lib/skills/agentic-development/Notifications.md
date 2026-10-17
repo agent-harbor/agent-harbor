@@ -69,16 +69,34 @@ launched session's own queue.
   `ah agent monitor --session <launched-id>`. Its stream ending is itself the
   signal that the session ended.
 
-## Nothing starts it for you
+## Who starts it
 
-Start it yourself, once. The design assigns the job to a session-bootstrap hook,
-and that hook is still listed under the spec's § "Implementation gap": no
-launcher, recorder or loop script runs the command. The line a spawning command
-prints — `if ah agent monitor is running, you will be notified when this
-finishes` — is conditional for this reason; for you the condition is false until
-you make it true.
+When Agent Harbor launched you as Claude Code and your LLM traffic passes its
+proxy (a request-capture or managed-proxy launch), the proxy starts the monitor
+for you before your first turn: it has your harness run `ah agent monitor`, bound
+to your session, under the `Monitor` tool. A note marked `[Agent Harbor]` in your
+first user turn names the command and the harness's answer. The transcript shows
+the launch as a turn beginning "I'm working in Agent Harbor, so I must launch the
+event notification monitor." Agent Harbor wrote that turn; the model did not. Do
+not start a second monitor: two readers show you every event twice. If the harness
+reports that monitor stopped while your session is still running (a bounded watch
+expires after at most 30 minutes), start it again with the same command plus
+`--since <the last event id you received>`.
 
-One exception arrives without your doing anything: when Agent Harbor launched you
+Only the session's main conversation is bootstrapped. If you are a sub-agent your
+harness started (Claude Code's `Agent`/`Task` tool), the session's monitor belongs
+to the conversation that started you: do not start one.
+
+If your first user turn carries no such note, nothing started it: start it
+yourself, once. The line a spawning command prints — `if ah agent monitor is running,
+you will be notified when this finishes` — is conditional for this reason, and for
+you the condition is false until you make it true. This applies when your traffic
+does not pass the proxy, when your harness has no `Monitor` tool or has it
+switched off, or when you are an agent other than Claude Code. A `Monitor` your
+harness lists only as a deferred tool still counts as having one: the proxy starts
+the monitor there too.
+
+Another delivery arrives without your doing anything: when Agent Harbor launched you
 as Codex or Gemini CLI at a verified version, it installed a hook that adds the
 session's new notifications to your context at each tool call (a developer message
 in Codex, a `<hook_context>` block appended to the tool result in Gemini CLI). Those

@@ -828,6 +828,8 @@ mod probe {
             request_record_tee: None,
             capture_attribution: Default::default(),
             account_cache: Default::default(),
+            monitor_bootstrap: None,
+            notification_injector: None,
             task_tracker: None,
         })
         .await

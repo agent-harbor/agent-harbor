@@ -12,6 +12,7 @@
 # - checks.ah-access-point-inbound-email-eval-test: evaluation test of the
 #   access point `[inbound-email]` options
 # - checks.ah-observability-test: NixOS VM test for observability services
+# - checks.ah-fleet-hub-test: NixOS VM test for the OSS fleet hub + declarative enrollment
 
 { inputs, ... }:
 {
@@ -36,6 +37,7 @@
       ah-observability = import ./nixos-modules/ah-observability.nix;
       ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix;
       ah-enrollment-daemon = import ./nixos-modules/ah-enrollment-daemon.nix;
+      ah-fleet-hub = import ./nixos-modules/ah-fleet-hub.nix;
     };
 
     darwinModules = {
@@ -59,90 +61,102 @@
     }:
     {
       # NixOS VM tests
-      checks = pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") {
-        # Test the Admin API service module and runtime EnvironmentFile boundary.
-        ah-admin-api-test = import ./nixos-modules/tests/ah-admin-api-test.nix {
-          inherit pkgs system;
-        };
+      checks = pkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-linux") (
+        # Self-Hosted-Fleet M3: the OSS fleet hub module plus declarative
+        # executor enrollment on a second machine, against the packaged `ah`
+        # (nixos_test_fleet_hub_declarative_enrollment). `just
+        # test-nixos-fleet-hub` runs the same test against a local build.
+        pkgs.lib.optionalAttrs (self'.packages ? ah) {
+          ah-fleet-hub-test = import ./nixos-modules/tests/ah-fleet-hub-test.nix {
+            inherit pkgs system;
+            ahPackage = self'.packages.ah;
+          };
+        }
+        // {
+          # Test the Admin API service module and runtime EnvironmentFile boundary.
+          ah-admin-api-test = import ./nixos-modules/tests/ah-admin-api-test.nix {
+            inherit pkgs system;
+          };
 
-        # Test the access point service module
-        ah-access-point-test = import ./nixos-modules/tests/ah-access-point-test.nix {
-          inherit pkgs system;
-          ah-rest-server = self'.packages.ah-rest-server or null;
-          ah-migrate = self'.packages.ah-migrate or null;
-        };
+          # Test the access point service module
+          ah-access-point-test = import ./nixos-modules/tests/ah-access-point-test.nix {
+            inherit pkgs system;
+            ah-rest-server = self'.packages.ah-rest-server or null;
+            ah-migrate = self'.packages.ah-migrate or null;
+          };
 
-        # Evaluation test (no VM) of the access point's `[inbound-email]`
-        # options: rendering, evaluation-time refusals and secret handling.
-        ah-access-point-inbound-email-eval-test =
-          import ./nixos-modules/tests/ah-access-point-inbound-email-eval-test.nix
-            {
-              inherit pkgs system;
-            };
+          # Evaluation test (no VM) of the access point's `[inbound-email]`
+          # options: rendering, evaluation-time refusals and secret handling.
+          ah-access-point-inbound-email-eval-test =
+            import ./nixos-modules/tests/ah-access-point-inbound-email-eval-test.nix
+              {
+                inherit pkgs system;
+              };
 
-        # Test the PostgreSQL service module
-        ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
-          inherit pkgs;
-          inherit system;
-        };
+          # Test the PostgreSQL service module
+          ah-postgresql-test = import ./nixos-modules/tests/ah-postgresql-test.nix {
+            inherit pkgs;
+            inherit system;
+          };
 
-        # Test the load balancer service module
-        ah-load-balancer-test = import ./nixos-modules/tests/ah-load-balancer-test.nix {
-          inherit pkgs;
-          inherit system;
-        };
+          # Test the load balancer service module
+          ah-load-balancer-test = import ./nixos-modules/tests/ah-load-balancer-test.nix {
+            inherit pkgs;
+            inherit system;
+          };
 
-        # Durable-Execution-State-and-HA M5: two AH replicas + shared Postgres
-        # behind a balancer; owner-kill mid-session → peer reclaims the shard,
-        # the executor reconnects, no leak, no double-action
-        # (nixos_test_sharded_two_replicas_failover).
-        ah-sharded-failover-test = import ./nixos-modules/tests/ah-sharded-failover-test.nix {
-          inherit pkgs system;
-          ah-m5-failover-check = self'.packages.ah-m5-failover-check or null;
-        };
+          # Durable-Execution-State-and-HA M5: two AH replicas + shared Postgres
+          # behind a balancer; owner-kill mid-session → peer reclaims the shard,
+          # the executor reconnects, no leak, no double-action
+          # (nixos_test_sharded_two_replicas_failover).
+          ah-sharded-failover-test = import ./nixos-modules/tests/ah-sharded-failover-test.nix {
+            inherit pkgs system;
+            ah-m5-failover-check = self'.packages.ah-m5-failover-check or null;
+          };
 
-        # Test the observability stack module
-        ah-observability-test = import ./nixos-modules/tests/ah-observability-test.nix {
-          inherit pkgs system;
-        };
+          # Test the observability stack module
+          ah-observability-test = import ./nixos-modules/tests/ah-observability-test.nix {
+            inherit pkgs system;
+          };
 
-        # Durable-Execution-State-and-HA M8: the multi-node cell fault-injection
-        # harness — HA Postgres pair (primary + streaming standby) behind a
-        # balancer, two cell replicas running the REAL durable-HA stores/
-        # workers/reconciler via `ah-m8-faults-check`, with deterministic fault
-        # injectors (kill -9, nftables partition, standby promotion/failover)
-        # covering the full M8 gate matrix
-        # (nixos_test_m8_fault_injection_cell).
-        ah-m8-faults-test = import ./nixos-modules/tests/ah-m8-faults-test.nix {
-          inherit pkgs system;
-          ah-m8-faults-check = self'.packages.ah-m8-faults-check or null;
-        };
+          # Durable-Execution-State-and-HA M8: the multi-node cell fault-injection
+          # harness — HA Postgres pair (primary + streaming standby) behind a
+          # balancer, two cell replicas running the REAL durable-HA stores/
+          # workers/reconciler via `ah-m8-faults-check`, with deterministic fault
+          # injectors (kill -9, nftables partition, standby promotion/failover)
+          # covering the full M8 gate matrix
+          # (nixos_test_m8_fault_injection_cell).
+          ah-m8-faults-test = import ./nixos-modules/tests/ah-m8-faults-test.nix {
+            inherit pkgs system;
+            ah-m8-faults-check = self'.packages.ah-m8-faults-check or null;
+          };
 
-        # Platform M0: the minimal hosted-cell multi-node Incus/NixOS harness —
-        # forced-RLS Postgres (HA pair behind a balancer, M8-style) + one API
-        # replica booted through the production hosted-cell path + one executor
-        # gateway on the SEPARATE L4 (UDP/QUIC, TCP-fallback) exec ingress + one
-        # genuine per-session microVM, plus a Postgres failover smoke. Proves
-        # the L4 exec ingress + per-session microVM isolation compose at the M0
-        # foundation stage (minimal_hosted_cell_incus_harness).
-        ah-m0-hosted-cell-test = import ./nixos-modules/tests/ah-m0-hosted-cell-test.nix {
-          inherit pkgs system;
-          ah-m0-hosted-cell-check = self'.packages.ah-m0-hosted-cell-check or null;
-        };
+          # Platform M0: the minimal hosted-cell multi-node Incus/NixOS harness —
+          # forced-RLS Postgres (HA pair behind a balancer, M8-style) + one API
+          # replica booted through the production hosted-cell path + one executor
+          # gateway on the SEPARATE L4 (UDP/QUIC, TCP-fallback) exec ingress + one
+          # genuine per-session microVM, plus a Postgres failover smoke. Proves
+          # the L4 exec ingress + per-session microVM isolation compose at the M0
+          # foundation stage (minimal_hosted_cell_incus_harness).
+          ah-m0-hosted-cell-test = import ./nixos-modules/tests/ah-m0-hosted-cell-test.nix {
+            inherit pkgs system;
+            ah-m0-hosted-cell-check = self'.packages.ah-m0-hosted-cell-check or null;
+          };
 
-        # Platform M16: the local hosted-cell adversarial-pen-test harness — the
-        # forced-RLS HA Postgres pair behind a balancer (M0/M8-style) + a
-        # hosted-mode cell node that boots the full hosted cell through the
-        # production path (forced RLS + admin plane on its own audience + billing
-        # + per-session isolation, health-green) and runs the red-team campaign
-        # (runner + independent verifier) over the attack-brief catalog, asserting
-        # the release gate passes. Reuses the M0 hosted-cell composition and
-        # extends it into the full adversarial lane
-        # (nixos_test_hosted_cell_boots_in_hosted_mode).
-        ah-m16-hosted-cell-test = import ./nixos-modules/tests/ah-m16-hosted-cell-test.nix {
-          inherit pkgs system;
-          ah-m16-redteam-check = self'.packages.ah-m16-redteam-check or null;
-        };
-      };
+          # Platform M16: the local hosted-cell adversarial-pen-test harness — the
+          # forced-RLS HA Postgres pair behind a balancer (M0/M8-style) + a
+          # hosted-mode cell node that boots the full hosted cell through the
+          # production path (forced RLS + admin plane on its own audience + billing
+          # + per-session isolation, health-green) and runs the red-team campaign
+          # (runner + independent verifier) over the attack-brief catalog, asserting
+          # the release gate passes. Reuses the M0 hosted-cell composition and
+          # extends it into the full adversarial lane
+          # (nixos_test_hosted_cell_boots_in_hosted_mode).
+          ah-m16-hosted-cell-test = import ./nixos-modules/tests/ah-m16-hosted-cell-test.nix {
+            inherit pkgs system;
+            ah-m16-redteam-check = self'.packages.ah-m16-redteam-check or null;
+          };
+        }
+      );
     };
 }

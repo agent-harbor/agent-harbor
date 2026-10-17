@@ -39,6 +39,7 @@ pub mod repo_llm_policy;
 #[cfg(unix)]
 pub mod request_domain;
 pub mod request_sudo;
+pub mod session_affinity;
 pub mod session_isolation;
 pub mod session_restart;
 pub mod start;
@@ -54,4 +55,6 @@ pub mod status;
 pub mod sudo;
 pub mod vm_provisioning;
 pub mod vm_session_launcher;
+/// RAR5: the launch's `wait-out-session-limit-up-to` (flag, env, config).
+pub mod wait_out;
 pub mod workspace;

@@ -297,6 +297,22 @@ impl Server {
             dependency_tasks.push(sweep.abort_handle());
         }
 
+        // Graph-Workflows GW2: the operation progress driver. Every replica
+        // runs it — a startup pass, then one per `operation_progress_interval`
+        // — so deadlines and timeouts fire, buffered events reach the wait
+        // registered first, abandoned dispatches are taken over and
+        // interrupted executions and ambiguous effects are recovered with no
+        // client reading the operation. Its writes are the requests' own
+        // compare-and-swaps and leased claims, so passes on several replicas
+        // never act twice. A PORTED global supervisor: on real-hosted its
+        // cross-organization scan is a read on the background login, through
+        // the named SELECT-only progress policy ah-migrate converges on
+        // `task_operations` and the real-hosted boot verifies; every write it
+        // then makes runs on the request login, signed for the operation's
+        // own organization, exactly as that organization's request would.
+        let driver = crate::handlers::operations::spawn_progress_driver(state.clone());
+        dependency_tasks.push(driver.abort_handle());
+
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
         // `auto_after_delay` proposal whose delay window has elapsed, through the
@@ -523,6 +539,17 @@ impl Server {
             dependency_tasks.push(runner_task.abort_handle());
             (handle.wakeup_tx, handle.shutdown_tx)
         };
+        // RAR5: sessions the LLM API proxy parked `Dormant` until their
+        // account's rate/usage limit resets are resumed on the same account
+        // when the reset arrives.
+        {
+            let worker = crate::rate_limit_wake::RateLimitWakeWorker::new(
+                state.background_db.clone(),
+                state.session_store.clone(),
+                state.task_controller.clone(),
+            );
+            dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
+        }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
@@ -623,13 +650,7 @@ impl Server {
     ) -> Router {
         let hosted_request_pool = hosted_cell.as_ref().map(|cell| cell.state.pool.clone());
         // Build auth config for tenant middleware
-        let auth_config = AuthConfig {
-            api_key: config.api_key.clone(),
-            api_keys: config.api_keys.clone(),
-            jwt_secret: config.jwt_secret.clone(),
-            jwt_issuers: config.jwt_issuers.clone(),
-            jwt_audiences: config.jwt_audiences.clone(),
-        };
+        let auth_config = AuthConfig::from_server_config(config);
         // SC20 §2.1: emit a startup log line documenting whether
         // authentication is enabled or whether the server will
         // silently accept unauthenticated requests.
@@ -981,6 +1002,17 @@ impl Server {
             .route(
                 "/tasks/:id/operations/:operation_id/resume",
                 post(handlers::operations::resume_operation),
+            )
+            // GW2: resolving an operation blocked on an ambiguous external
+            // effect, and the wait-event buffer `wait` operations consume.
+            .route(
+                "/tasks/:id/operations/:operation_id/reconcile",
+                post(handlers::operations::reconcile_operation),
+            )
+            .route(
+                "/tasks/:id/wait-events",
+                get(handlers::operations::list_wait_events)
+                    .post(handlers::operations::deliver_wait_event),
             )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
@@ -1977,6 +2009,19 @@ impl Server {
             .route(
                 "/semantic-search/status",
                 get(handlers::semantic_search::status),
+            )
+            // Unified encrypted session & chat history index
+            .route(
+                "/chat-history/status",
+                get(handlers::chat_history::get_status),
+            )
+            .route(
+                "/chat-history/sessions",
+                get(handlers::chat_history::list_or_search_sessions),
+            )
+            .route(
+                "/chat-history/sessions/:id",
+                get(handlers::chat_history::get_session_detail),
             )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
@@ -3366,6 +3411,29 @@ async fn ensure_hosted_db_foundation(config: &ServerConfig, state: &AppState) ->
 ///   * the enterprise-SSO `sso_secrets_kek` MUST decode to exactly 32 bytes (the
 ///     M15-G2 fail-closed analogue: the dev/test KEK must never serve production).
 fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
+    // `[operations.integration-actions]` are the operator's actions, sent with
+    // credentials from the server's environment. A multi-tenant server would
+    // let every organization invoke them with those credentials, so it
+    // neither offers the `integration` kind nor accepts a registry of them
+    // (`handlers::operations::executable_kinds`; specs/Graph-Workflows.md
+    // §"Shared operation API").
+    if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
+        && !config.operations.integration_actions.is_empty()
+    {
+        return Err(ServerError::Internal(format!(
+            "multi-tenant deployments do not perform integration operations: the configured \
+             [operations.integration-actions] ({}) are operator-global, and per-organization \
+             actions need organization-scoped credentials the credential system does not \
+             release yet; remove them from this deployment's configuration",
+            config
+                .operations
+                .integration_actions
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && config.platform.enabled
         && !config.platform.local_identity_fixtures_enabled
@@ -3549,9 +3617,7 @@ fn validate_share_origin_at_boot(config: &ServerConfig) -> ServerResult<()> {
 /// `local_identity_fixtures_enabled`). This function selects topology only;
 /// fail-closed security validation separately rejects a non-PostgreSQL backend.
 fn is_real_hosted(config: &ServerConfig) -> bool {
-    config.platform.enabled
-        && config.deployment_mode == crate::config::DeploymentMode::MultiTenant
-        && !config.platform.local_identity_fixtures_enabled
+    config.is_real_hosted()
 }
 
 /// Start the `[inbound-email.imap]` source of `config`, if any. A function of
@@ -4235,8 +4301,8 @@ mod tests {
         let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            10 + sweep,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the inbound email dispatcher, the scheduled runner, and the workspace feed's commit sweep"
+            12 + sweep,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the inbound email dispatcher, the scheduled runner, the rate-limit wake worker, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4380,8 +4446,8 @@ mod tests {
         let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            8 + sweep,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, branch maintenance, and the workspace feed's commit sweep"
+            10 + sweep,
+            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the scheduled runner, the rate-limit wake worker, branch maintenance, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();
@@ -4444,6 +4510,50 @@ mod tests {
             is_real_hosted(&valid_real_hosted_config()),
             "the complete config must select the real-hosted surface"
         );
+    }
+
+    /// `[operations.integration-actions]` are operator-global: a multi-tenant
+    /// deployment (real-hosted or not) refuses to start with any, while a
+    /// single-tenant server keeps them.
+    #[test]
+    fn multi_tenant_configs_refuse_an_integration_registry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("operations.toml");
+        std::fs::write(
+            &path,
+            "[operations.integration-actions.notify]\nurl = \"https://hooks.example.test/n\"\n",
+        )
+        .expect("write registry");
+        let registry = ServerConfig::default()
+            .load_toml_file(&path.to_string_lossy())
+            .expect("load registry")
+            .operations;
+        assert_eq!(registry.integration_actions.len(), 1);
+
+        let mut hosted = valid_real_hosted_config();
+        hosted.operations = registry.clone();
+        let error = validate_security_config(&hosted)
+            .expect_err("a real-hosted config with integration actions must be refused")
+            .to_string();
+        assert!(
+            error.contains("do not perform integration operations") && error.contains("notify"),
+            "{error}"
+        );
+
+        let mut fixtures = valid_real_hosted_config();
+        fixtures.platform.local_identity_fixtures_enabled = true;
+        fixtures.operations = registry.clone();
+        assert!(
+            validate_security_config(&fixtures).is_err(),
+            "any multi-tenant deployment refuses the operator's registry"
+        );
+
+        let single = ServerConfig {
+            operations: registry,
+            ..ServerConfig::default()
+        };
+        validate_security_config(&single)
+            .expect("a single-tenant server keeps its integration registry");
     }
 
     #[test]

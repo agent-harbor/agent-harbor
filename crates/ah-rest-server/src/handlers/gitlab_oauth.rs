@@ -952,9 +952,12 @@ fn html_escape(s: &str) -> String {
 ///
 /// - the scheme is `https`;
 /// - a host is present and is not an obvious internal name; and
-/// - every IP literal / resolved address is globally routable (not
-///   loopback, private, link-local, unspecified, or the cloud-metadata
-///   address `169.254.169.254`).
+/// - every IP literal / resolved address is globally routable, as the
+///   server's shared outbound address policy classifies it
+///   ([`crate::outbound_address::non_global_reason`]: not loopback,
+///   private, link-local, the cloud-metadata address `169.254.169.254`,
+///   unique-local, CGNAT, multicast, documentation, or an IPv6 form
+///   embedding any of those).
 ///
 /// Hostnames are resolved via the system resolver and EVERY resolved
 /// address must pass (a host that resolves to a public AND a private
@@ -977,6 +980,12 @@ fn validate_platform_base_url(raw: &str, allow_insecure: bool) -> Result<(), Ser
     let host = parsed.host_str().ok_or_else(|| {
         ServerError::BadRequest("platform_base_url must include a host".to_string())
     })?;
+    // The parsed host, not `host_str`: a bracketed IPv6 literal (`[::1]`) is
+    // an address here, and a numeric IPv4 spelling (`2130706433`, `0x7f.1`)
+    // is the address the WHATWG parser normalized it to.
+    let parsed_host = parsed.host().ok_or_else(|| {
+        ServerError::BadRequest("platform_base_url must include a host".to_string())
+    })?;
 
     // Reject obvious internal hostnames outright (before any resolution).
     let host_lower = host.to_ascii_lowercase();
@@ -992,64 +1001,55 @@ fn validate_platform_base_url(raw: &str, allow_insecure: bool) -> Result<(), Ser
         ));
     }
 
-    // Collect the candidate IPs: a literal in the URL, or every address
-    // the host resolves to.
+    // A literal is its own address; a name is resolved and EVERY address
+    // must be global. No operator exceptions on this path.
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<std::net::IpAddr> = match host.parse::<std::net::IpAddr>() {
-        Ok(ip) => vec![ip],
-        Err(_) => {
-            use std::net::ToSocketAddrs;
-            let resolved = (host, port).to_socket_addrs().map_err(|e| {
-                ServerError::BadRequest(format!("platform_base_url host does not resolve: {e}"))
-            })?;
-            let ips: Vec<std::net::IpAddr> = resolved.map(|sa| sa.ip()).collect();
-            if ips.is_empty() {
-                return Err(ServerError::BadRequest(
-                    "platform_base_url host resolved to no addresses".to_string(),
-                ));
-            }
-            ips
-        }
-    };
-    for ip in addrs {
-        if is_disallowed_ip(ip) {
-            return Err(ServerError::BadRequest(
-                "platform_base_url resolves to a private, loopback, link-local, or metadata address"
-                    .to_string(),
-            ));
-        }
-    }
+    crate::outbound_address::vet_host(
+        &parsed_host,
+        port,
+        &crate::outbound_address::OutboundAllowList::none(),
+        &crate::outbound_address::SystemResolver,
+    )
+    .map_err(|why| ServerError::BadRequest(format!("platform_base_url is refused: {why}")))?;
     Ok(())
 }
 
-/// Return `true` when `ip` is an address the install flow must never
-/// fetch from: loopback, unspecified, private (RFC1918 / ULA),
-/// link-local (including the cloud-metadata `169.254.169.254`), or
-/// other non-globally-routable ranges.
-fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_broadcast()
-                || v4.is_documentation()
-                // Carrier-grade NAT 100.64.0.0/10.
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 0x40)
-                // Benchmarking 198.18.0.0/15.
-                || (v4.octets()[0] == 198 && (v4.octets()[1] & 0xfe) == 18)
+#[cfg(test)]
+mod platform_base_url_tests {
+    use super::validate_platform_base_url;
+
+    /// The guard refuses every non-global literal, however the URL spells
+    /// it (bracketed IPv6, IPv4-mapped, decimal and hex IPv4), and the
+    /// internal names; a public literal passes. Literals only, so the test
+    /// does not depend on the host's resolver.
+    #[test]
+    fn platform_base_url_refuses_non_global_literals() {
+        for refused in [
+            "https://127.0.0.1/",
+            "https://169.254.169.254/latest/meta-data",
+            "https://10.0.0.1/",
+            "https://100.64.0.1/",
+            "https://[::1]/",
+            "https://[::ffff:127.0.0.1]/",
+            "https://[fd00::1]/",
+            "https://[2001::1]/",
+            "https://[64:ff9b::a9fe:a9fe]/",
+            "https://2130706433/",
+            "https://0x7f.1/",
+            "https://127.1/",
+            "https://localhost/",
+            "https://metadata.google.internal/",
+            "http://140.82.112.3/",
+        ] {
+            assert!(
+                validate_platform_base_url(refused, false).is_err(),
+                "{refused} was admitted"
+            );
         }
-        std::net::IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                // Unique-local fc00::/7.
-                || (v6.segments()[0] & 0xfe00) == 0xfc00
-                // Link-local fe80::/10.
-                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                // IPv4-mapped — re-check the embedded v4.
-                || v6.to_ipv4_mapped().is_some_and(|m| is_disallowed_ip(std::net::IpAddr::V4(m)))
-        }
+        validate_platform_base_url("https://140.82.112.3/", false).expect("a public literal");
+        validate_platform_base_url("https://[2606:4700:4700::1111]/", false)
+            .expect("a public IPv6 literal");
+        validate_platform_base_url("http://127.0.0.1/", true).expect("the test-only relaxation");
     }
 }
 

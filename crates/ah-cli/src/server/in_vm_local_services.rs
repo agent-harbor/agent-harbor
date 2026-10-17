@@ -4114,7 +4114,10 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::AgentQuestion(_)
         | RestSessionEvent::Participant(_)
         | RestSessionEvent::ContextInjection(_)
-        | RestSessionEvent::LoginRequired(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::LoginRequired(_)
+        | RestSessionEvent::SessionWaitingForRateLimitReset(_)
+        | RestSessionEvent::SessionRateLimitWaitCompleted(_)
+        | RestSessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::Log(_)
@@ -6237,6 +6240,45 @@ impl Drop for MitmProxyHandle {
     }
 }
 
+/// Provider hosts the in-VM capture MITM serves with only an
+/// operator-configured base URL (`MISTRAL_API_BASE`, `COHERE_API_BASE`,
+/// `GROQ_API_BASE` in `default_mitm_proxy_env`). No `AgentSoftware` bundles
+/// them, so they are not in the shared provider host table.
+const IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS: &[&str] =
+    &["api.mistral.ai", "api.cohere.com", "api.groq.com"];
+
+/// The hosts the in-VM capture MITM (`spawn_session_mitm_proxy`)
+/// terminates TLS for.
+///
+/// Derived from `ah_domain_types::remote_proxy_intercept_hosts`, the shared
+/// table the launcher and the remote proxy also use, so this service can no
+/// longer drift from it. It used to hard-code its own list, which had
+/// drifted both ways:
+///
+/// - It **lacked** most of the table (`chatgpt.com`, `api2.cursor.sh`, the
+///   Cloud Code hosts, the Grok hosts, `opencode.ai`, ...). A CONNECT to those
+///   was tunnelled uncaptured, although the agent is given this CA through
+///   `NODE_EXTRA_CA_CERTS` / `SSL_CERT_FILE` / `CODEX_CA_CERTIFICATE` exactly
+///   as for the hosts that were captured. Capturing them is the purpose of
+///   this service, so they are added.
+/// - It **had** three hosts the table does not
+///   ([`IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS`]). Dropping them would silently
+///   stop capturing those providers, so they are kept as an explicit
+///   extension rather than a second, independent list.
+///
+/// Forward-only hosts (OAuth and bootstrap endpoints such as `auth.x.ai`)
+/// are not in the shared set and stay tunnelled, as they always were here:
+/// this service never captured login exchanges.
+pub(crate) fn in_vm_capture_route_hosts() -> Vec<&'static str> {
+    let mut hosts = ah_domain_types::remote_proxy_intercept_hosts();
+    for host in IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS {
+        if !hosts.contains(host) {
+            hosts.push(host);
+        }
+    }
+    hosts
+}
+
 /// SC21 A1 (closed by SC22): spawn a per-session `TlsMitmProxy` bound
 /// to `listen_addr` and return the env vars the recorder should
 /// inject into the agent's spawn environment + a handle that tears
@@ -6283,32 +6325,24 @@ pub(crate) async fn spawn_session_mitm_proxy(
     let (ca_cert_path, ca_key_path) =
         write_ca_to_dir(&ca, &ca_dir).context("SC21 A1: write CA materials to dir")?;
 
-    // 2. Default route table: the major LLM providers any modern
-    // agent might dial. The MITM forwards every request to the
-    // matching upstream by default; custom_backend_base_url stays
-    // unset because the in-VM path is about CAPTURING traffic, not
-    // synthesising responses (that's the host-side
-    // `llm-api-proxy --route ... --backend ...` mode).
-    let mut routes: HashMap<String, MitmRoute> = HashMap::new();
-    for (host, upstream) in [
-        ("api.openai.com", "https://api.openai.com"),
-        ("api.anthropic.com", "https://api.anthropic.com"),
-        (
-            "generativelanguage.googleapis.com",
-            "https://generativelanguage.googleapis.com",
-        ),
-        ("api.mistral.ai", "https://api.mistral.ai"),
-        ("api.cohere.com", "https://api.cohere.com"),
-        ("api.groq.com", "https://api.groq.com"),
-    ] {
-        routes.insert(
-            host.to_string(),
-            MitmRoute {
-                upstream_base_url: upstream.to_string(),
-                custom_backend_base_url: None,
-            },
-        );
-    }
+    // 2. Route table: every host in `in_vm_capture_route_hosts`, each
+    // forwarded to its own `https://` origin. custom_backend_base_url
+    // stays unset because the in-VM path is about CAPTURING traffic,
+    // not synthesising responses (that's the host-side
+    // `llm-api-proxy --route ... --backend ...` mode). A CONNECT to a
+    // host outside the table is tunnelled untouched, as before.
+    let routes: HashMap<String, MitmRoute> = in_vm_capture_route_hosts()
+        .into_iter()
+        .map(|host| {
+            (
+                host.to_string(),
+                MitmRoute {
+                    upstream_base_url: format!("https://{host}"),
+                    custom_backend_base_url: None,
+                },
+            )
+        })
+        .collect();
 
     // 3. Per-connection tracker so `shutdown` can drain in-flight
     // exchanges before returning — matches the local llm-api-proxy
@@ -6366,6 +6400,8 @@ pub(crate) async fn spawn_session_mitm_proxy(
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
+        notification_injector: None,
         task_tracker: Some(tracker.clone()),
     };
 
@@ -11883,6 +11919,53 @@ diff --git a/y b/y
             socket.display(),
             log_path.display()
         );
+    }
+
+    /// The in-VM capture route table is the shared provider host table plus
+    /// the base-URL-only providers it always captured; nothing the old
+    /// hard-coded list routed is lost, and no forward-only host is added.
+    #[test]
+    fn in_vm_capture_route_hosts_follow_shared_provider_table() {
+        let hosts = super::in_vm_capture_route_hosts();
+        let shared = ah_domain_types::remote_proxy_intercept_hosts();
+        assert!(!shared.is_empty());
+        for host in &shared {
+            assert!(hosts.contains(host), "shared host {host} must be routed");
+        }
+        // The pre-fix hard-coded list, every entry of which stays routed.
+        for host in [
+            "api.openai.com",
+            "api.anthropic.com",
+            "generativelanguage.googleapis.com",
+            "api.mistral.ai",
+            "api.cohere.com",
+            "api.groq.com",
+        ] {
+            assert!(
+                hosts.contains(&host),
+                "previously routed host {host} must stay routed"
+            );
+        }
+        assert_eq!(
+            hosts.len(),
+            shared.len() + super::IN_VM_CAPTURE_BASE_URL_ONLY_HOSTS.len(),
+            "only the shared table and the base-URL-only providers: {hosts:?}"
+        );
+        let mut unique = hosts.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), hosts.len(), "no duplicates: {hosts:?}");
+        for agent in ah_domain_types::AgentSoftware::all() {
+            for provider_host in agent.provider_model().connect_redirect_hosts() {
+                if provider_host.forward_only {
+                    assert!(
+                        !hosts.contains(&provider_host.host),
+                        "forward-only host {} must stay tunnelled",
+                        provider_host.host
+                    );
+                }
+            }
+        }
     }
 
     /// SC21 A1 (closed by SC22): `spawn_session_mitm_proxy` binds the

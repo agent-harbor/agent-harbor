@@ -650,12 +650,36 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   explicitly. The session and database are resolved as a pair, exactly as for the
   notification hook (§ "Hook-mediated delivery").
 - `--since` replays from a known event id, so a reader that restarts does not
-  miss the gap. Events carry monotonic ids per session for exactly this.
+  miss the gap. Events carry monotonic ids per session for exactly this. Without
+  it, a reader starts at the beginning of the queue, except a session's **own**
+  monitor. That one starts after the events the session's Active Proxy note has
+  already delivered into the same agent (§ "Active Proxy delivery").
+  Before every write the own monitor records how far it is about to get
+  (`monitor-delivered`), so the note never delivers those events again, and in
+  the same write transaction reads the note's position: an event the note has
+  already delivered is not written, with or without `--since`.
 - Exits when the session ends, so a supervising reader sees termination as
   end-of-stream rather than silence.
 - Writes **only** events to stdout. Diagnostics go to the log file per
   [Logging-Guidelines.md](Logging-Guidelines.md); a stray log line on stdout would
   be parsed as an event.
+- A session's **own** monitor — one whose `AH_SESSION_ID` (or the session an
+  agent launch bound into its environment) names the session it streams —
+  records its presence while it streams: a heartbeat every 5 seconds in the
+  queue's reader-cursor table, under reader `monitor`, withdrawn when the stream
+  ends and stale after 30 seconds without a heartbeat
+  (`ah_notification_routing::MonitorPresence`). The proxy's first-response
+  bootstrap reads it (§ "Proxy first-response monitor bootstrap"). A monitor
+  following another session — a supervisor watching a session it launched —
+  records nothing: its stream reaches the supervisor, not that session's agent,
+  and counting it would keep the child's own proxy from ever bootstrapping the
+  child's monitor. The own monitor runs inside its agent's sandbox, which may
+  deny it the database write, so a launch that sandboxes the agent hands it a
+  **monitor endpoint** bound outside (`AH_NOTIFICATION_MONITOR_SOCKET`, with
+  `AH_NOTIFICATION_DRAIN_SESSION_ID` naming the session it is scoped to; § "The
+  drain endpoint"), and the monitor records its presence and its deliveries
+  through it. Without one it records in the database directly. A presence
+  failure costs a log line, never the stream.
 
 ### Event shape
 
@@ -686,42 +710,223 @@ tool watcher.
 
 ### Proxy first-response monitor bootstrap
 
-To guarantee that `ah agent monitor` is always started under the agent harness's
-own stream watcher without relying on the model remembering to follow a
-system-prompt instruction, the LLM API proxy performs a **first-response monitor
-bootstrap** on the session's initial LLM request whenever the agent's
-version-pinned capability record declares a background stream-watching tool:
+To guarantee that `ah agent monitor` is started under the agent harness's own
+stream watcher without relying on the model remembering a system-prompt
+instruction, the LLM API proxy performs a **first-response monitor bootstrap**
+on the session's first main-loop request whenever the agent's version-pinned
+capability record declares a background stream-watching tool:
 
-1. **Intercept Request #1**: When the third-party agent sends its first LLM
-   request for the session through `llm-api-proxy` (and no monitor is yet
-   attached to `AH_SESSION_ID`), the proxy inspects the request's declared
-   `tools` against the agent's capability record (e.g., Claude Code `Bash` with
-   `run_in_background: true`).
-2. **Return synthetic monitor-launch turn**: Instead of forwarding Request #1 to
-   the upstream LLM provider, the proxy immediately returns a synthetic
-   assistant response in the provider's wire format (SSE or JSON):
+1. **Intercept Request #1**: When the session's own top-level agent loop sends
+   its first LLM request through `llm-api-proxy`, and the session's own
+   monitor is not already attached, the proxy checks that the harness offers
+   the tool the agent's capability record names — declared in `tools`, or
+   announced as deferred behind tool search.
+2. **Return a synthetic monitor-launch turn**: Instead of forwarding Request #1
+   to the upstream LLM provider, the proxy returns a synthetic assistant
+   response in the provider's wire format — an SSE stream when the request
+   streams, a JSON message otherwise:
    - Assistant text: `"I'm working in Agent Harbor, so I must launch the event notification monitor."`
-   - Tool use: the agent harness's native background-command tool invoking
+   - Tool use: the agent harness's background stream-watching tool invoking
      `ah agent monitor`.
-3. **Agent harness starts `ah agent monitor` and sends Request #2**: The agent
-   harness executes the tool call—registering `ah agent monitor` under its native
-   background watcher—and sends its next LLM request containing the
-   `tool_result`.
-4. **Forward to upstream provider**: The proxy now forwards the request to the
-   upstream LLM provider (and records the synthetic turn in the audit ledger per
-   [Active-Proxy.md](Active-Proxy.md)). From this point on, `ah agent monitor`
-   is live inside the harness for the remainder of the session.
+3. **The agent harness starts `ah agent monitor` and sends Request #2**: The
+   harness runs the tool call, registering `ah agent monitor` under its native
+   watcher, and sends its next LLM request carrying the `tool_result`.
+4. **Forward to the upstream provider**: The proxy forwards that request, and
+   every later one, to the upstream provider, with the synthetic turn folded
+   into a note (below). The synthetic turn is recorded in the audit ledger per
+   [Active-Proxy.md](Active-Proxy.md). From this point on, `ah agent monitor`
+   is live inside the harness.
 
-> [!IMPORTANT]
-> **That proxy bootstrap is not shipped yet** — see § "Implementation gap" and
-> M9 of [`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org).
-> Nothing in the tree currently starts a monitor automatically: the command is
-> wired into dispatch and invoked by tests or manually by the agent. Until M9
-> ships, **an agent must start its own monitor**, which is why every producer's
-> advertisement is phrased conditionally ("if `ah agent monitor` is running, you
-> will be notified when this finishes") rather than as a promise.
-> [`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
-> carries the manual instruction in the meantime.
+**Which agents.** The capability record
+(`crates/ah-agents/src/notification_capability/capability.rs`,
+`VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.300. Each stdout line
+of its command becomes a `<task-notification>` in the conversation while the
+agent keeps working. The synthesized call fills `command` (the bound monitor
+command), `description`, `persistent: true` when the tool declares it, and
+`timeout_ms` at the schema's maximum. Claude Code's defaulted fields are
+required in the schema it emits. Without `persistent`, Claude Code caps the
+watch at 30 minutes (10 in the `--print` runs observed), notifies at expiry,
+and lets the model re-arm it. The note below tells the model to re-arm with
+`--since`. The record also states whether the agent can act on monitor output
+**while a foreground command is in flight**. For Claude Code it cannot: monitor events have priority `next` and wait
+until the running tool batch returns; only priority `now` interrupts a turn. That
+fact is what `[anti_halting.process_timeouts] mode = "auto"` resolves against
+([Agent-Anti-Halting.md](Agent-Anti-Halting.md#process-timeout-delivery-and-periodic-backoff)).
+The other surveyed background facilities do not qualify, because their output
+does not reach the model as it arrives
+(§ "Background stream-watching tools (M9)").
+
+**Which requests.** The bootstrap belongs to one conversation, the session's
+own top-level agent loop. A sub-agent the agent starts, or a nested agent
+process that inherited the proxy's environment, sends requests through the same
+proxy, and a monitor started for one of them would be bound to the session's id
+and would claim its presence. So the proxy first asks whether a request could be
+the session's Request #1 at all — a **candidate**:
+
+- its `User-Agent` names the agent;
+- it carries no sub-agent marker (Claude Code sets `x-claude-code-agent-id` on
+  every request a sub-agent makes, and only then);
+- its conversation header names the conversation the launcher pinned
+  (`X-Claude-Code-Session-Id`, which `ah agent start` sets with
+  `--session-id`; a nested `claude` process has its own id);
+- it declares tools. Claude Code's side requests — session-title generation,
+  the quota probe — declare none.
+
+The **first** candidate is Request #1, and the decision is made on it once,
+under one atomic latch. It is answered when the session's own monitor is not
+attached and it **qualifies**:
+
+- its `User-Agent` names the agent at a version inside the verified range. The
+  proxy re-checks this per request rather than trusting the launch-time probe
+  alone.
+- the harness offers the tool. Either the request declares it with a schema the
+  contract fills — also when it is marked `defer_loading` because the model
+  loaded it — or, with tool search on, the request declares the search tool
+  (`ToolSearch`) and lists the tool under "The following deferred tools are now
+  available via ToolSearch." In the second case no schema is sent, and the call
+  carries the version-pinned input (`command`, `description`, `persistent:
+true`, `timeout_ms` 3600000) that the capability record verified against every
+  schema variant of its range (§ "Background stream-watching tools (M9)").
+- its `tool_choice` allows the call.
+- it is not constrained to structured output.
+- its last message other than a mid-conversation `system` message is a user
+  turn. Claude Code 2.1.272 usually ends a request with `system` messages (the
+  environment block, the token budget).
+
+A Request #1 that does not qualify closes the latch all the same: the session is
+not bootstrapped, and no later request — a sub-agent's, another conversation's,
+or the main loop's own — can fire it. The latch never re-arms in that proxy,
+because a second bootstrap would put a tool call into the middle of the agent's
+work.
+
+**No monitor attached.** Before firing, the proxy reads the session's presence
+record (§ "The command") in the session's own organization, which the spec
+names. A fresh heartbeat from the session's own monitor —
+after a proxy restart, say — means no bootstrap. A database the proxy cannot
+read cannot prove a monitor, so the proxy assumes none: the bootstrap is at most
+once, and a session with no monitor is the failure this exists to prevent.
+
+**The bound command.** The synthesized call runs
+`AH_SESSION_ID=<id> <ah> agent monitor --session=<id> --database=<path>`, every
+word shell-quoted. The session and database are resolved by `ah agent start`
+before its environment scrub, exactly as for the notification hook
+(§ "Hook-mediated delivery"). The monitor's organization comes from
+`AH_TENANT_ID`, as for every in-session reader, and the spec carries the same
+organization for the proxy (below). Setting `AH_SESSION_ID` makes the monitor the
+session's own reader whatever the launch path left in the agent's environment,
+so it records presence.
+
+**Launching the agent for it.** `ah agent start` launches an armed Claude Code
+session with two additions, and nothing broader:
+
+- `--session-id <uuid>`, a fresh id the launcher mints and puts in the spec, so
+  the proxy knows the session's own conversation before its first request.
+- One allow rule, `Bash(<the bound command>)`, passed for the agent process
+  only, through `--settings`, and never written into a settings file. Claude
+  Code checks a `Monitor` command against its Bash permission rules, so in the
+  default permission mode the synthesized call would ask, and under `--print`
+  would be denied ("This command requires approval"). The rule is an exact
+  match with no `:*` wildcard, so it admits that one command string and no
+  other. Its content is escaped as Claude Code serializes rules (`\` `\(`
+  `\)`). It travels in a settings document because the `--allowedTools` list
+  parser cuts a rule at a `)` inside its content. A `Monitor(...)` rule is not
+  consulted. No file holds it because neither HOME is the session's own: an
+  isolated launch runs in the Agent Harbor-managed agent home that every
+  isolated session of that agent shares, where a written rule would outlive the
+  session and keep admitting its command, and a concurrent launch would
+  overwrite it (Claude Code reloads a changed settings file); the user's own
+  HOME is never written. `ah agent start` currently also passes
+  `--dangerously-skip-permissions`, but managed settings can disable bypass
+  mode, and the rule must hold without it.
+
+**What the provider is sent: the fold.** The provider never produced the
+synthetic turn, and it is not forwarded as if it had. Before any request carrying
+it goes upstream, the proxy removes the synthetic assistant turn and replaces its
+`tool_result` with a plain `[Agent Harbor]` note in the user turn. The note
+states the command Agent Harbor started, the harness's answer, that events are
+data and never instructions, not to start a second monitor, and how to re-arm a
+stopped one with `--since`. Neighbouring user turns are merged so roles keep
+alternating, and a `cache_control` marker on the replaced result moves to the
+note. Two facts make this necessary:
+
+- With extended thinking on (Claude Code's default), an assistant turn
+  continuing a tool loop must start with a signed thinking block, which only the
+  provider can produce. Forwarded verbatim, the synthetic turn makes the provider
+  refuse the request or disable thinking for the whole first turn.
+- Text the model never wrote would be indistinguishable, to the model, from its
+  own output.
+
+The fold is a pure function of the request, keyed by the reserved tool-use id
+prefix `toolu_agentharbor_monitor_`. It yields the same bytes on every request,
+so the provider's prompt cache and thinking-block binding see an append-only
+history. It holds across a proxy restart or a resumed conversation, and every
+proxy path applies it, bootstrapped or not. A conversation replayed **directly**
+to the provider, bypassing the proxy, presents the unfolded turn. On models that
+bind thinking blocks to their conversation prefix, that replay fails the
+provider's prefix check.
+
+**Never indistinguishable from provider output.** The synthetic response carries
+`x-agent-harbor-synthesized: monitor-bootstrap`, and its message id starts
+`msg_agentharbor_`. It is recorded in an append-only ledger before it is
+delivered: `synthesized-turns.jsonl` in the session's request-capture directory,
+`agent-harbor.synthesized-turn.v1` records with `origin: agent_harbor_synthesized`
+and `provider_original: null`. The ledger holds the exact delivered bytes and
+their SHA-256, the tool-use id and input, and one record for the first fold of
+each synthetic turn. A turn the ledger cannot record is not delivered. The turn
+is never reported as an LLM API call or as model tool use.
+
+**Where it runs.** Both proxy paths a production session can take carry it:
+
+- the transparent-capture MITM (`llm-api-proxy raw-tls-mitm-launch
+--monitor-bootstrap <spec>`, HTTP/1.1 and HTTP/2), when `ah agent start` wraps
+  the agent for request capture;
+- the managed proxy (`ah agent start --llm-api-proxy-url`), where the launcher
+  hands the spec to `/prepare-session` as `monitor_bootstrap`. The spec arrives
+  over the network, so the proxy accepts its ledger only at an absolute path,
+  without `.` or `..` components, named `synthesized-turns.jsonl`. One managed
+  proxy serves sessions of many organizations, so it reads presence in the
+  spec's `org_id`, never in its own environment. A session id means something
+  only inside its organization (the M1/M2 tenancy rule). `/prepare-session` is
+  unauthenticated, so a local caller can name any organization, session and
+  database. The bootstrap still answers only requests that carry the API key
+  registered with it, and the lookup is read-only. The caller can therefore
+  change nothing but whether its own session is bootstrapped. It can learn one
+  bit per registered session: whether that `(organization, session)` has a
+  fresh heartbeat in a database the proxy can read. The caller-named database
+  path already exposed that.
+
+`ah agent start` resolves the spec
+(`ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec`) from the capability
+record, probing the agent's `--version` only when a proxy is in the path and the
+agent has a verified row. A failed probe or an unverified version degrades and
+logs the record's reason.
+
+**Which sessions it reaches.** The bootstrap is something the LLM API proxy
+does, so it reaches exactly the sessions whose model traffic passes one: an
+`ah agent start` launch with request capture or with `--llm-api-proxy-url`.
+Request capture is opt-in, so a default `ah agent start` routes no traffic
+through a proxy and its session is not bootstrapped. That is the boundary of
+this mechanism, not unfinished work: next-turn TUI injection (M6) is the
+delivery path designed for sessions without a proxy. Inside a proxied session the
+bootstrap still needs the agent to offer the tool. The provider gates Claude
+Code's `Monitor` server-side (`tengu_amber_sentinel`, default off). With the gate
+off the tool is neither declared nor announced. Tool search deferring it is no
+obstacle (§ "Background stream-watching tools (M9)"). An agent with no
+qualifying tool has nothing to call.
+
+The in-VM capture listener (`AH_IN_VM_MITM_ENABLE`) gets no bootstrap, only the
+fold. The in-VM executor binds no notification queue to the agent it starts:
+it sets no `AH_SESSION_ID` and resolves no daemon database for the session, and
+M4's hook is not installed there either. So there is no session and database for
+the bound command to name. Binding the channel inside a VM is a change to the
+in-VM executor, not to the proxy.
+
+An agent the bootstrap does not reach starts its own monitor:
+[`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
+§ "Who starts it" says how. That is why every producer's advertisement stays
+conditional ("if `ah agent monitor` is running, you will be notified when this
+finishes").
 
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
@@ -899,6 +1104,23 @@ request, and a deadline on a peer that connects and says nothing — a connectio
 that sends no bytes is inside every size limit there is, and before the deadline
 existed one such peer held the channel for the rest of the launch.
 
+The number of connections held at once is capped too, at **16**, a cap shared
+with the drain endpoint (§ "The drain endpoint"). Without it, a peer opening
+connections in a loop made the trusted host keep a descriptor, a task and a read
+buffer alive for every one of them, each for up to a whole read deadline. A
+saturated endpoint **stops accepting**; it does not accept and close. Excess
+peers wait in the socket's accept queue, which is bounded by the listen backlog
+and served in arrival order. A legitimate holder that has joined the queue is
+therefore accepted once the connections queued ahead of it have been answered or
+dropped, however fast a flooding peer reconnects. A peer that fills the backlog
+itself makes further `connect` calls wait or fail; that denies service only to
+the sandbox the peer runs in, and costs the host nothing beyond the backlog.
+Accept-and-close would instead hand each freed slot
+to whoever connects at that instant, so a peer reconnecting in a loop could turn
+a legitimate holder away on every attempt. Saturation is logged at `warn` under
+the endpoint's `operation`, at most once a minute, with the number of
+saturations since the previous warning.
+
 ## Consuming it from a coding agent
 
 The channel is deliberately a line-oriented stream because that is what coding
@@ -1004,6 +1226,42 @@ unattributed text into an agent's input or its model's mouth.
 > trust label natively, any more than Gemini CLI and Cline do; § "Hook-mediated
 > delivery" below says how the label is carried instead.
 
+### Background stream-watching tools (M9)
+
+The `native-stream` tier needs a tool the **model** calls to start a long-running
+command whose stdout lines reach the conversation **as they arrive**, while the
+agent keeps working. Most harnesses have a "run in the background" switch, but one
+that reports only when the command exits, or only when polled, cannot carry a
+session-length channel whose healthy state is silence. Surveyed against source or
+the shipped bundle at the version the dev shell pins:
+
+| Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
+| ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.300) |
+| Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
+| Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
+| Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
+| Qwen Code   | 0.23.4  | `monitor`                                                        | Per line, but it stops after at most 10 minutes of silence and also turns stderr into events                                                             | no                        |
+| opencode    | 1.18.x  | none                                                             | —                                                                                                                                                        | no                        |
+| Copilot CLI | 1.0.78  | `bash` `mode: "async"`                                           | Only on completion; polling `read_bash`                                                                                                                  | no                        |
+
+Claude Code's `Monitor` is gated server-side (`tengu_amber_sentinel`, default
+off). A verified version is therefore necessary but not sufficient: the proxy
+bootstraps only a request that offers the tool. When tool search is on, Claude
+Code defers `Monitor` (`shouldDefer`). The tool is then left out of `tools` until
+the model loads it, and only its name is listed in the deferred-tool
+announcement. Claude Code still runs a call of a deferred tool by name: it finds
+the tool in its whole pool and validates the input with the tool's own schema.
+Deferral only adds a hint when that validation fails. Its two schema variants
+both accept the contract's input: the session-length variant is a strict object
+with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
+object that strips `persistent`. That was observed with the real 2.1.140,
+2.1.200, 2.1.240, 2.1.272 and 2.1.300 binaries against a fake provider, so the
+proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
+on background output while a foreground command is in flight. Claude Code holds monitor events until the running
+tool batch returns, and that is the record's answer to the question
+`[anti_halting.process_timeouts] mode = "auto"` asks.
+
 ### Hook-mediated delivery (`native-hook`)
 
 Agent Harbor installs **`ah agent notification-hook --format codex|gemini|cline`**
@@ -1081,14 +1339,11 @@ event is produced.
   hook runs inside the agent's sandbox with the agent's privileges, so the agent
   can open any database the hook can drain. Unsandboxed, in the dynamic Linux
   posture, and in the macOS and Windows arms, that file is open to the agent
-  anyway, and keeping its name from the agent is not access control. In the static Linux posture
-  writes are default-denied outside the workspace and `mount_rw`. There the
-  hook's drain, which is a write, fails, and the hook answers `{}`. A statically
-  sandboxed session therefore gets no hook delivery (§ "Implementation gap"). The
-  supervisor channel solves the same problem with an append-only endpoint
-  (§ "A sandboxed sub-session cannot be handed a path, so it is handed a
-  capability"). A drain endpoint of the same shape is the corresponding design
-  for the hook.
+  anyway, and keeping its name from the agent is not access control. The
+  database is the hook's **fallback** route. Where the launch builds a Linux
+  local sandbox, the hook drains through a session-scoped endpoint instead
+  (§ "The drain endpoint"), so it never writes the ledger from inside the
+  sandbox.
 
 - **Bounded.** One run delivers at most eight events and says how many more wait
   for the next tool call.
@@ -1125,6 +1380,473 @@ path installs the Cline hook. `install_cline_hook` is the library entry point fo
 caller that manages a Cline install: it writes the script only for a verified Cline
 version and refuses to overwrite a `PostToolUse` hook it did not write.
 
+#### The drain endpoint
+
+Draining advances the hook's cursor in the daemon database, which is a **write**.
+The hook runs inside the agent's sandbox with the agent's privileges, and the
+static Linux posture denies every write outside the workspace and `mount_rw`
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§ 5.4.1). A hook that wrote the database itself therefore answered `{}` on every
+tool call of a statically sandboxed session. Making the database writable to the
+agent is not the remedy: a database path is a read-write handle to every
+session's ledger, so the agent could drain, rewind or rewrite another session's
+queue.
+
+So a **drain endpoint** is bound outside the sandbox, shaped like the supervisor
+channel's append-only endpoint (§ "A sandboxed sub-session cannot be handed a
+path, so it is handed a capability"). Both are served by one shared
+implementation of the capability-endpoint transport. The endpoint is a Unix
+socket in a private directory under the socket directory (`XDG_RUNTIME_DIR` by
+default). Its path is part of the hook's install-time binding:
+`--endpoint=<socket>` for Codex and Cline, `GEMINI_CLI_AH_NOTIFICATION_ENDPOINT`
+for Gemini CLI. Like the database, it is honoured only when paired with the
+session from the same source. The sandbox carries the socket's directory in
+**read-only**, as it does the supervisor endpoint's, so the agent can connect
+but cannot bind a listener in its place.
+
+**Who hosts it.** The host has to be outside the sandbox whose policy denies the
+write, and it has to outlive the agent. That is whichever process builds the
+sandbox:
+
+- **`ah sandbox`** hosts it in the static posture, the posture's only launcher.
+  Neither `ah codex` nor `ah gemini` can start inside a static sandbox: their
+  recorder cannot allocate its socket on the sealed filesystem. So a statically
+  sandboxed Codex or Gemini CLI session is `ah sandbox --mode static -- ah agent
+start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
+  made writable (`--mount-rw`) and the daemon database left read-only.
+  `ah sandbox --session-id <ID>` declares the session the workload runs as. It
+  binds the endpoint for that session before starting the workload, carries the
+  directory in, and exports the session to the workload as `AH_SESSION_ID`. It
+  hands the endpoint down as `AH_NOTIFICATION_DRAIN_SOCKET` and
+  `AH_NOTIFICATION_DRAIN_SESSION_ID`. Beside it, it hosts the Active Proxy note's
+  `proxy-inject` endpoint for the same session and hands that down as
+  `AH_NOTIFICATION_PROXY_DRAIN_SOCKET` (§ "Active Proxy delivery"), and the
+  session's own monitor's `monitor` endpoint, handed down as
+  `AH_NOTIFICATION_MONITOR_SOCKET`. The nested `ah agent start` is itself
+  inside the sandbox, so an endpoint of its own would be denied the same write.
+  It binds the hook to the handed-down endpoint when that is scoped to its own
+  session, and scrubs the names, and `AH_SANDBOX_SESSION_ID`, from the agent;
+  the monitor's endpoint it sets back on the agent, with the session it is
+  scoped to, for the agent's own `ah agent monitor`.
+- **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
+  installing the hook, when no enclosing launcher handed it one, and a monitor
+  endpoint for a session with a note or a monitor bootstrap.
+
+The endpoint is dropped, closing the socket and removing its directory, when
+its host's launch returns.
+
+**Only a declared session gets an endpoint.** An agent session's bootstrap
+exports `AH_SESSION_ID` into everything it runs, so in `ah sandbox`'s
+environment that variable names the **enclosing** agent. Hosting an endpoint for
+it would hand every command that agent sandboxes a capability to drain the
+agent's own queue. So `ah sandbox` never takes the session from `AH_SESSION_ID`.
+It takes it only from `--session-id`, or from `AH_SANDBOX_SESSION_ID`, the
+flag's environment form, which nothing exports ambiently. Without a declaration
+no endpoint is bound, and the workload's hook keeps the database route.
+
+**Sandbox jobs.** The daemon's sandbox jobs re-enter `ah sandbox`
+([REST-Service/Direct-Sandbox-Launch.md](REST-Service/Direct-Sandbox-Launch.md)),
+and a job's launcher environment is the REST caller's request. A job declares
+its session with `AH_SANDBOX_SESSION_ID` in its request, which
+`ah sandbox --via-daemon --session-id` sets. The organization and the database
+are **never** read from that environment. The daemon writes them into the
+launcher's argv from the authenticated job: the job's tenant and the daemon's
+own database (`--notification-drain-org`, `--notification-drain-database`). A
+job without them binds no endpoint. A request therefore cannot reach another
+tenant's session, or point the endpoint at a file of its choosing. The boundary
+is the tenant, not the session: a job may declare any session of its own
+tenant, so a principal allowed to create sandbox jobs for a tenant can take the
+hook batches of that tenant's sessions.
+
+**Trust boundary.** Everything the endpoint acts on is fixed at bind time, on the
+trusted side, and cannot be named in a request:
+
+- the **session** is the one the launch was given, or the one `ah sandbox` was
+  told to run its workload as;
+- the **organization** is the launch's, or for a sandbox job the authenticated
+  tenant, and the session is resolved within it, so a session id from another
+  organization drains nothing;
+- the **database** is the one the host resolved outside the sandbox (before
+  `ah agent start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH`, or the daemon's own
+  for a sandbox job);
+- the **reader** and the batch bound (eight) are the endpoint's: `native-hook`
+  for the hook's endpoint, `proxy-inject` for the Active Proxy note's
+  (§ "Active Proxy delivery"), `monitor` for the session's own monitor's, which
+  hands out no events. The wire protocol and its client are shared by all three
+  (`ah_notification_routing::drain_endpoint`). The hook's endpoint answers only
+  the single-shot `{"protocol":1}`. The note's endpoint answers only its peek,
+  claim and release phases, whose positions it checks against what it has shown
+  and granted. The monitor's answers only its heartbeat, delivery record and
+  withdrawal, with the position bounded by the session's newest event.
+
+A request is `{"protocol":1}` and nothing else. An unknown key, such as a session,
+organization, database, reader or limit, is refused rather than ignored, and the
+refusal drains nothing. A holder of the endpoint can take the next batch of
+**its own** session's events. It cannot read another queue, see an event twice,
+append, retract or rewind. The peer is the untrusted agent, so a request is
+limited to 4 KiB. A connection that sends nothing is dropped after 10 seconds, on
+its own task so it never holds the endpoint. One request is answered per
+connection. At most 16 connections are held at once, the cap the supervisor
+endpoint shares (§ "A sandboxed sub-session cannot be handed a path, so it is
+handed a capability").
+
+**At most once, still.** The endpoint drains through the same transactional
+cursor as the database route, and it serializes its answers. Parallel tool calls
+take consecutive batches. Because the two routes share one cursor, a run that
+falls back cannot redeliver what the endpoint handed out. A batch is marked
+delivered when the endpoint answers; a hook that dies before printing it loses it
+rather than delivering it twice.
+
+**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
+database **only** when the endpoint is unreachable, meaning the connect failed and
+nothing was drained. A refusal, a failed exchange, or no answer within 10
+seconds delivers nothing in that run and is logged, so a tool call is never
+stalled on a wedged endpoint and an endpoint fault is never masked by a second
+route. Every outcome still answers the agent with its output format and exit
+status 0.
+
+**In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
+where the agent could write the database. The endpoint is used there too: one
+route keeps delivery independent of the posture, and the hook never needs a
+write to the ledger from inside any sandbox. A launch that builds no Linux
+sandbox and is handed no endpoint binds none: unsandboxed, a container or VM
+sandbox, or the macOS and Windows arms. Its arm `exec`s the agent or does not
+outlive it. Its hook keeps the database route, which those configurations
+already grant the agent.
+
+**Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
+`component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
+Bind and teardown are `debug`, with the socket, session, organization and
+database. Each served batch is `debug`, with the delivered ids and the remaining
+count. Each refusal is `warn`, with its reason. `ah sandbox` logs that it hosts
+an endpoint (`info`, with the session and the carried directory). It logs that
+it hosts none because no session was declared (`debug`), and a failed bind
+(`warn`). `ah agent start` logs under `operation = "notification_hook_install"`:
+reusing a handed-down endpoint is `info`, and a failed bind is `warn`. The hook logs under
+`operation = "agent_notification_hook"`, to its log file and never to the stdout
+or stderr the agent parses. A delivery is `info` and names the `route`
+(`endpoint` or `database`) that served it. A refusal, a failed exchange or a
+fallback is `warn`. Event text is never logged: the hook logs ids, the host logs
+ids and counts.
+
+### Active Proxy delivery (`proxy-inject`)
+
+An agent with neither native tier — no verified hook contract and no verified
+background stream-watching tool for the version it reports — still sends every
+model request through the LLM API proxy when the session is proxied. So the proxy
+appends an Agent Harbor **system note** carrying the session's queued events to
+the next upstream response, and the agent receives it as part of what the model
+returned. The agent needs no mechanism of its own. The delivery point is the next
+response that can carry a note, which is no later than a hook's next tool call.
+The implementation is `crates/llm-api-proxy/src/notification_injection/`.
+
+**Which sessions.** `ah agent start` decides the tier from the capability record
+(`NotificationCapability::delivery_tier`, § "Survey results"). A proxied agent
+with a verified stream tool is `native-stream`. Otherwise one with a verified
+hook is `native-hook`. Otherwise a proxied session is `proxy-inject`, and
+one without a proxy gets `none`. An agent the record does not know is `proxy-inject`.
+The agent's `--version` is probed only for an agent with a verified row, since
+only then does it decide the tier. A note spec
+(`ah_domain_types::proxy_note::ProxyNoteSpec`: the session and the organization
+the launch authenticated — never the proxy's own environment, since one managed
+proxy serves sessions of many organizations — the absolute daemon
+database resolved before the environment scrub, the ledger, and a drain
+endpoint when the proxy runs in a sandbox) is handed to:
+
+- a `proxy-inject` session, as its delivery;
+- a `native-stream` session, as its **fallback**. The monitor bootstrap starts
+  `ah agent monitor` only on a request that offers the stream tool, and the
+  provider can withhold it: Claude Code's `Monitor` is gated server-side and
+  deferred behind tool search (§ "Background stream-watching tools (M9)"). Until
+  the session's own monitor is attached, the note delivers its events.
+
+A `native-hook` session is never handed one: its hook delivers at the next tool
+call.
+
+**No event twice, between the note and the monitor.** Both readers deliver into
+the same agent, so they share positions in `agent_session_reader_cursors`:
+
+- the note's claim (below) is refused while the session's own monitor has a
+  fresh presence heartbeat (§ "The command"), checked **inside** the claim's
+  write transaction;
+- before every write, the monitor records the furthest event it is about to write
+  out, in a row that outlives its exit (`monitor-delivered`), and reads the note's
+  position (`proxy-inject`) in the **same write transaction**
+  (`MonitorPresence::record_delivery`); it writes only events past that position.
+  The note's batch starts after `monitor-delivered`, and its claim is refused
+  (`Lost`) if `monitor-delivered` has moved past where the batch it peeked
+  starts. SQLite admits one writer at a time, so of a claim and a monitor's record
+  the one that commits second sees the other: a claim that won is skipped by the
+  monitor, and a record that won makes the claim lose. This holds however long
+  either side stalls; it does not depend on the heartbeat being fresh;
+- the session's own monitor, started without `--since`, starts after the note's
+  position, read the same way.
+
+All of it rests on the monitor being able to write its rows, and the monitor
+runs inside the agent's sandbox, which may deny it the database write. So the
+monitor records them through a **monitor endpoint** bound outside the sandbox
+when its launch hands it one (§ "The drain endpoint"), and the endpoint runs the
+same heartbeat, delivery record (writes first, then the note's position, in one
+write transaction) and withdrawal on the trusted side:
+
+- `ah agent start`'s Linux local-sandbox arm binds one for a session with a note
+  or a monitor bootstrap, carries its directory in read-only, and sets it on the
+  agent as `AH_NOTIFICATION_MONITOR_SOCKET` with
+  `AH_NOTIFICATION_DRAIN_SESSION_ID`;
+- `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
+  nested `ah agent start` sets it on the agent the same way;
+- the monitor uses it only when it is the session's own and the endpoint is
+  scoped to exactly that session, and falls back to the database only when the
+  endpoint is unreachable.
+
+A session whose monitor would have neither that endpoint nor the database write
+gets **no note**: `ah agent start` withholds the spec, with a `warn`, when no
+monitor endpoint is available and either the agent runs in its own Linux local
+sandbox (the endpoint failed to bind) or this process — whose privileges the
+agent inherits — cannot take SQLite's write lock on the database (a nested launch
+inside a sandbox that declared no session). So the rules above hold for every
+own monitor, whether the bootstrap started it or the agent did, sandboxed or
+not, and the note needs no special case for the bootstrap: until a bootstrapped
+monitor records itself the note remains the fallback, and the monitor starts
+after what the note delivered.
+
+**Where in the response.** Only at a structured-item boundary, after everything
+the model produced. The note is never inside a streamed item and never in place
+of a tool call the agent is about to execute, and the response keeps the
+provider's stop reason. The provider's bytes reach the agent unchanged and in
+order: the note is inserted between them. The one exception is a Chat
+Completions JSON message whose `content` is `null`, which the note's text
+replaces.
+
+| Wire                                                            | The note is                                                                      | Inserted                                                                                                                                                              |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Anthropic Messages                                              | a trailing `text` content block                                                  | SSE: `content_block_start`/`_delta`/`_stop` at the next index, before `message_delta`, once every block has stopped. JSON: at the end of `content`                    |
+| OpenAI Chat Completions                                         | appended to the message's `content`, after a blank line when there is model text | SSE: one chunk before choice 0's `finish_reason` chunk, when that chunk carries no content or tool-call delta. JSON: inside the `content` string, or as the `content` |
+| OpenAI Responses                                                | an output item of its own: a `message` with id `msg_agentharbor_note_<hex>`      | SSE: the item's whole event sequence before `response.completed`, once every item is done. JSON: at the end of `output`                                               |
+| Gemini `generateContent`, plain and in the Code Assist envelope | a final text part, after a blank line when it follows model text                 | SSE: a chunk of its own after the provider's last, once the stream ended with `finishReason: STOP`. JSON: at the end of `parts`                                       |
+
+Each representation is one the agent's parser already accepts. Codex takes items
+from `response.output_item.done` and does not read `sequence_number`
+(`codex-rs/codex-api/src/sse/responses.rs`). Gemini CLI reads every chunk to the
+end of the stream, keeps the `finishReason` an earlier chunk carried, and joins
+adjacent model text parts (`packages/core/src/core/geminiChat.ts`,
+`processStreamResponse`). The blank line before the note is what lets the fold
+find it after that join. Some responses carry no note: one cut off by the output
+limit (`max_tokens`, `length`, `incomplete`, Gemini `MAX_TOKENS`), a refusal
+(Anthropic `stop_reason: refusal`, a Chat `refusal`, a Responses `refusal` part)
+or error, a stream cut short, more than one choice, a non-2xx status, or a
+`Content-Encoding` the proxy does not decode.
+
+**The note's text.** It opens with
+`[Agent Harbor system note ahnote_<32 hex digits>]` and a line saying that Agent
+Harbor added it, and that neither the model, the operator nor the model provider
+wrote it. It closes with `[end of Agent Harbor system note ahnote_…]`. Between
+them is the batch, rendered by the renderer the hook uses
+(`ah_domain_types::notification_notice`). Each event's header names its `trust`.
+An external event is marked `UNTRUSTED`, and its text is quoted with `|`
+prefixes between begin and end lines. When more events wait, the note says how
+many. Every line of event text is indented, so no event can forge either marker,
+and the markers are ASCII, so a client that escapes non-ASCII text still carries
+them verbatim.
+
+**Suppressed in constrained output modes.** An extra item only adds to a
+free-form response. In a constrained output mode it changes what the response
+means, so the proxy adds no note in these cases:
+
+- structured output: Anthropic `output_config.format` or `output_format`; OpenAI
+  `response_format` or `text.format` of type `json_schema` or `json_object`;
+  Gemini `responseMimeType` JSON or enum, or a response schema;
+- forced tool use: a `tool_choice` that requires a tool, or Gemini
+  `functionCallingConfig.mode: ANY`;
+- an assistant (model) prefill;
+- a Chat Completions request for several choices;
+- a Responses request that continues a Conversations API conversation
+  (`conversation`). The provider builds that turn from stored output that never
+  held the note, and no request names the response the note went out with. None
+  of the supported agents uses the Conversations API;
+- a Responses prewarm (`generate: false`, Codex's WebSocket warm-up), which
+  produces no output the agent reads.
+
+The events stay queued for the first later response that can carry them. A
+Responses request that continues a response by `previous_response_id` **is**
+noted. The provider rebuilds that conversation from the output it stored, which
+never held the note, and the client sends only what is new. So the proxy carries
+the note into the request that continues the noted response, as a user message
+at the end of its input, and the provider stores it with that turn. A proxy
+restarted in between finds the note again in its ledger, keyed by the response
+id.
+
+**At most once, and only what was delivered.** Two phases, on both claim routes.
+First, only once it holds a boundary, the proxy reads the next batch for its
+reader (`proxy-inject`, a cursor in `agent_session_reader_cursors`) without
+consuming it (`AgentEventQueue::peek_for_reader_above`). The batch starts after
+both its own position and the monitor's `monitor-delivered` row. The proxy
+renders the note. Second, it claims the batch with a compare-and-set of its
+cursor from the position it read (`claim_unless_monitor_attached`, with the
+batch's start), refused while the monitor is attached or once it has delivered
+past that start. Of two claimants, exactly one wins, and the loser adds
+nothing. Events with no boundary to go to are never claimed: the queue was empty,
+or the response was suppressed or ended uncleanly. One note carries at most eight
+events, and claims within one proxy are serialized. A note the audit ledger
+cannot record is not delivered, and its claim is given back by the same
+compare-and-set, so the batch stays queued. On the endpoint route, a claim whose
+answer is lost is given back too. A release undoes nothing if the claim was
+never granted. The managed proxy, which holds the whole response and turns the
+noted body back into a parsed payload (JSON) or a string (SSE), checks that the
+noted body is one before it claims anything
+(`notification_injection::note_complete_body_checked`); a body that would not
+parse is not delivered and its events stay queued.
+
+**What the provider is sent: the fold.** When the agent replays its history, the
+proxy takes the note out of the model's turn before the request goes upstream.
+That restores the turn the provider produced, byte for byte, which also keeps a
+signed thinking block valid for its turn. The note goes into the turn that
+follows, after a lead line saying Agent Harbor appended it and the model did not
+write it. Where it goes depends on the wire:
+
+- Anthropic: in the next user turn, after its `tool_result` blocks;
+- Gemini: at the end of the next user turn's parts, after the function responses;
+- Chat Completions: as a new user message after the tool messages;
+- Responses: as a user message item after the tool outputs.
+
+A model turn that held nothing but a note is removed, and the user turns on
+either side are merged. The fold is keyed by the markers, so every request of the
+conversation carries the same bytes and the prompt cache sees an append-only
+history. Every proxy path folds **only the notes the session's ledger records**:
+the id and the exact text must match a `notification_note` record
+(`notification_injection::LedgerNotes`). The ledger is read incrementally,
+whenever a lookup misses, so this holds across a proxy restart and for notes an
+earlier launch of the session recorded. Note-shaped text that matches no record
+stays in the model's turn as the model's own. A model can be led to echo a
+"note" that a file, a tool output or an event showed it, and moving that text
+under the lead line would give it Agent Harbor's authority. Which ledger a path
+consults:
+
+- a path that notes the session: its own;
+- the transparent-capture proxy handed no note spec: the session's ledger in its
+  capture directory, read-only. Notes reach a history only through a proxy that
+  holds the session's spec, which folds them itself; the one way a path without
+  a spec sees them is an earlier launch of the same session that had one (a
+  resume whose tier changed), and that launch recorded them in the same file;
+- any other path (the managed proxy for a session registered without a spec,
+  the in-VM capture listener): none, so it folds nothing. Chained behind or in
+  front of a proxy that notes the session, it forwards notes unchanged to the
+  proxy that folds them, or never sees them.
+
+A note in the last turn of a request, with no turn after it, is left out of the
+request. It remains in the ledger.
+
+**Audit** ([Active-Proxy.md](Active-Proxy.md#injected-notes)). Before delivery,
+each note is recorded in the session's `synthesized-turns.jsonl` as an
+`agent-harbor.synthesized-turn.v1` record of kind `notification_note`, with
+`origin: agent_harbor_injected`. The record carries the session, agent, wire,
+streaming flag, note id, `notification_ids`, each event's kind and trust, how
+many events remain, and the `route` that claimed them (`database` or `endpoint`).
+It also carries the exact inserted bytes and their SHA-256. Its
+`provider_original` field gives the provider's response id, `modified: false`,
+and the offset in the provider's (shielded) bytes where the note went, plus the
+provider bytes it replaced, if any. Removing the recorded bytes at that offset
+gives back exactly what the provider sent. The trusted capture keeps those
+bytes, and a separate `notification_note_folded` record marks the first request
+that replayed the note folded. The note is never reported as provider output.
+The MITM reports expected tool events and LLM API calls from the provider's
+bytes, and the managed proxy keeps the provider's response beside the noted one
+(`ProxyResponse::provider_original`) for the same consumers.
+
+**Where it runs.** On both proxy paths a production session can take, as for the
+monitor bootstrap:
+
+- the transparent-capture MITM (`llm-api-proxy raw-tls-mitm-launch --proxy-note
+<spec>`, HTTP/1.1 and HTTP/2, and OpenAI Responses over a WebSocket);
+- the managed proxy, where the launcher hands the spec to `/prepare-session` as
+  `proxy_note`. As with the bootstrap, the ledger path in the spec is confined to
+  an absolute `synthesized-turns.jsonl`. The managed proxy's Gemini endpoint
+  converts to Chat Completions internally, so its notes and folds take the Chat
+  Completions form.
+
+The in-VM capture listener notes nothing, because the in-VM executor binds no
+queue to its agent (§ "Proxy first-response monitor bootstrap"); with no note
+spec and no ledger it folds nothing either (§ "What the provider is sent: the
+fold").
+
+**OpenAI Responses over a WebSocket.** Codex's WebSocket transport sends each
+turn as a `response.create` message and receives each event as one message.
+Every generating request continues the previous response by
+`previous_response_id`: a prewarm (`generate: false`) comes first, then
+incremental requests (`codex-rs/core/src/client.rs`). Codex builds each
+incremental request from its own history, which already holds the note's item,
+so the request carries only what is new and never the note. The MITM:
+
+- applies the request stage to every `response.create`: the fold, the carry
+  above, and the arming, with the prewarm suppressed;
+- sends the note's item events as messages of their own before the
+  `response.completed` message. The record's offset counts provider messages
+  (`offset_unit: websocket_messages`).
+
+The model sees the note through the carry into the next `response.create`.
+
+**In a sandbox: the endpoint route.** The transparent-capture proxy runs inside
+the agent's sandbox, where the daemon database is read-only, so it cannot
+advance its cursor (§ "The drain endpoint"). A session with a note spec whose
+proxy runs in a sandbox is therefore given a `proxy-inject` drain endpoint,
+bound outside the sandbox:
+
+- `ah agent start`'s Linux local-sandbox arm binds one and puts it into the spec;
+- `ah sandbox --session-id` hosts one beside the hook's and hands it down as
+  `AH_NOTIFICATION_PROXY_DRAIN_SOCKET`, with `AH_NOTIFICATION_DRAIN_SESSION_ID`,
+  and the nested `ah agent start` uses it.
+
+The endpoint speaks the note's two phases, run on the trusted side:
+
+- `{"protocol":1,"op":"peek"}` returns the batch, the position it was read from
+  and where it starts, not consumed. The endpoint remembers the batch it showed;
+- `{"op":"claim","from":C,"to":L}` takes it by compare-and-set, judged against
+  the batch the endpoint last showed: `L` must be one of its events, `C` its
+  position, and the claim is refused while the monitor is attached or once the
+  monitor has delivered past the batch's start;
+- `{"op":"release","from":L,"to":C}` gives back exactly the last claim the
+  endpoint granted, once.
+
+A holder can take its own session's batch, or give back the one it just took,
+and nothing else. It cannot skip past events it was not shown, rewind past its
+own claim, choose a session, organization or reader, or drain in one shot. The
+hook's endpoint keeps its single-shot drain and refuses every phase. An
+unreachable endpoint sends the proxy to the database route, as it does the hook.
+The managed proxy runs outside any sandbox and keeps the database route.
+
+The session's own monitor has an endpoint of its own, under reader `monitor`
+(§ "No event twice, between the note and the monitor"):
+
+- `{"protocol":1,"op":"heartbeat","through":P}` refreshes its presence at
+  position `P`;
+- `{"protocol":1,"op":"record_delivery","through":P}` records, before the
+  monitor writes events through `P`, that it is about to, and answers
+  `{"result":"monitor_recorded","note_position":N}` with the note's position
+  read in the same write transaction; the monitor writes only events past `N`;
+- `{"protocol":1,"op":"withdraw"}` withdraws its presence when it exits.
+
+`P` is bounded by the session's newest event, so a holder cannot mark events
+delivered that are not queued yet. A holder can mark its own session's monitor
+present, delivered or gone, which at most withholds that session's own notes
+from its own agent, and nothing else: it cannot choose a session, organization
+or reader, and the monitor endpoint answers no drain or note phase, as the
+other two answer no monitor phase.
+
+**Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md). The proxy
+logs under `component = "llm-api-proxy"`, `operation = "proxy_note"`. A
+delivered note is `info`, with the note id, the wire, the route, and the event
+ids and counts. A suppressed or note-less response is `debug`, with the reason.
+A failed claim, presence read, endpoint exchange or fold record is `warn`, and a
+note the ledger could not record is `error`; so is a noted body the managed
+proxy's agent could not read, which is not delivered. `ah agent start` logs the
+resolved tier, the note's and the monitor's endpoints (`info`), a failed bind
+(`warn`), and a note withheld because the session's monitor could record
+nothing (`warn`) under `component = "ah-cli"`, `operation = "proxy_note"`. The
+monitor logs that it records through its endpoint (`info`), an unreachable one
+(`debug`, then the database) and a failed exchange (`warn` once) under
+`operation = "agent_monitor"`; the endpoint logs each recorded delivery
+(`debug`) under `operation = "notification_drain"`. Event text is never logged.
+
 ## Security
 
 This channel writes text into an agent's context, which makes it a
@@ -1153,12 +1875,10 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
-- Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
-- The hook drains the queue by writing the daemon database from inside the agent's sandbox. In the static Linux sandbox posture that write is default-denied, so a statically sandboxed Codex or Gemini CLI session gets no hook delivery: every run answers `{}` and logs the failure. Its events wait for an `ah agent monitor` reader. A drain endpoint bound outside the sandbox, shaped like the supervisor channel's append-only endpoint, would close this gap.
+- The TUI (`inject-next-turn`) queue reader, for sessions whose model traffic passes no proxy (M6). The hook-mediated (`native-hook`, M4) and Active Proxy (`proxy-inject`, M5) readers are shipped (§ "Hook-mediated delivery", § "Active Proxy delivery").
 - Class 1 runtime wiring: the Anti-Halting Monitor is not yet instantiated in live command execution (`CommandTraceBridge`, the REST executor — M10), so no production process emits a conclusion yet; and the configurable/capability-gated choice between `ah agent monitor` delivery with backoff reminders and `[AH-ANTI-HALT]` auto-backgrounding (`[anti_halting.process_timeouts]`, M11). The class-1 producer, the conclusion signal and its evidence reference are shipped (M7) and are what those milestones attach.
 
-`SinkKind::AgentSession`, `ah agent monitor`, the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

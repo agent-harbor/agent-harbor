@@ -13,9 +13,17 @@
  *
  * Uses Shiki's dual-theme support to generate HTML with CSS variables,
  * so theme switching works without re-highlighting.
+ *
+ * Uses Shiki's JavaScript regex engine rather than the default Oniguruma WASM
+ * engine: the daemon serves the WebUI with a Content-Security-Policy whose
+ * `script-src` has no `'wasm-unsafe-eval'`, so compiling the WASM engine fails
+ * and every block silently falls back to plain text. `forgiving` skips the
+ * rare grammar patterns the JS engine cannot translate instead of failing the
+ * whole language. See https://shiki.style/guide/regex-engines.
  */
 
 import { createHighlighter, type Highlighter, type BundledLanguage } from 'shiki';
+import { createJavaScriptRegexEngine } from 'shiki/engine/javascript';
 
 let highlighterPromise: Promise<Highlighter> | null = null;
 
@@ -23,6 +31,7 @@ let highlighterPromise: Promise<Highlighter> | null = null;
 export async function getHighlighter(): Promise<Highlighter> {
   if (!highlighterPromise) {
     highlighterPromise = createHighlighter({
+      engine: createJavaScriptRegexEngine({ forgiving: true }),
       themes: ['github-dark', 'github-light'],
       // Load common languages. Others will be loaded on demand.
       langs: [

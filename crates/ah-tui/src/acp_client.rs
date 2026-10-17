@@ -499,6 +499,11 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
         CoreSessionEvent::AgentQuestion { kind, prompt, .. } => {
             Some(format!("[agent_question:{:?}] {}", kind, prompt))
         }
+        CoreSessionEvent::SessionAccount { event, .. } => Some(format!(
+            "[{}] {}",
+            event.kind(),
+            serde_json::to_string(event).unwrap_or_default()
+        )),
     }
 }
 
@@ -1217,10 +1222,13 @@ pub(crate) fn task_event_to_activity_row(
                 answer: None,
             },
         )),
-        // Plan, turn complete, and LLM request events don't map to activity rows currently
+        // Plan, turn complete, and LLM request events don't map to activity rows
+        // currently; the account badge and wait-out countdown of account
+        // events are session-header state, not activity rows (RAR6).
         CoreSessionEvent::Plan { .. }
         | CoreSessionEvent::TurnComplete { .. }
-        | CoreSessionEvent::LlmRequest { .. } => None,
+        | CoreSessionEvent::LlmRequest { .. }
+        | CoreSessionEvent::SessionAccount { .. } => None,
     }
 }
 
@@ -1460,6 +1468,10 @@ fn task_event_to_session_event(session_id: &str, event: &CoreSessionEvent) -> Op
             *kind,
             prompt.clone(),
             options,
+            ts.timestamp_millis() as u64,
+        )),
+        CoreSessionEvent::SessionAccount { event, ts } => Some(SessionEvent::from_account_event(
+            event,
             ts.timestamp_millis() as u64,
         )),
     }

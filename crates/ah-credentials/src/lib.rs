@@ -20,10 +20,12 @@ pub mod error;
 pub mod health;
 pub mod inbound_address;
 pub mod kind;
+pub mod limit_reset;
 pub mod lineage;
 pub mod login_driver;
 pub mod login_mailboxes;
 pub mod profile_safe;
+pub mod provider_headers;
 pub mod references;
 pub mod refresh;
 pub mod registry;
@@ -71,6 +73,9 @@ pub use inbound_address::{
     AddressTemplate, InboundAddressError, LoginToken, ParsedInboundAddress, Purpose, UserSlug,
 };
 pub use kind::{CredentialKind, CredentialScope, ExecutorId};
+pub use limit_reset::{
+    ExhaustedWindow, LimitReset, LimitWindow, ResetSource, UpstreamFault, classify_upstream_fault,
+};
 pub use lineage::{HomeStrategy, LineageKey, managed_agent_home, resolve_agent_home};
 pub use login_driver::{
     CapturedCredential, ChallengeHook, ClaudeSetupTokenAdapter, DeferredChallengeHook,
@@ -94,10 +99,11 @@ pub use reset::{HttpResetAdapter, ResetAction, ResetOutcome};
 pub use rotation::{RotationState, advance_and_save, load_rotation_state, save_rotation_state};
 pub use selection::{
     AccountAssignment, AccountCandidate, ConcentrateDecision, ConcentrateInputs, DemandForecast,
-    NoPermittedAccountError, PolicyFilteredCandidates, PolicyWeights, ResetSpendPlan,
-    filter_candidates_by_repo_policy, plan_concentrate_to_unlock, plan_reset_spend,
-    reset_spend_priority, score_account, select_assignments, select_assignments_with_plan,
-    select_assignments_with_repo_policy,
+    LiveSessionCounts, NoPermittedAccountError, PolicyFilteredCandidates, PolicyWeights,
+    ResetSpendPlan, candidates_with_live_counts, filter_candidates_by_repo_policy,
+    plan_concentrate_to_unlock, plan_reset_spend, reset_spend_priority, score_account,
+    select_assignments, select_assignments_with_plan, select_assignments_with_repo_policy,
+    select_permitted_fallback,
 };
 pub use two_factor::{
     AuthenticatorChallengeHook, AutonomyLevel, AutonomyPolicy, FactorMetadata, LoginRequest,

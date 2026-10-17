@@ -648,6 +648,49 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
       });
     }
 
+    if (messages.length > 0) {
+      return messages;
+    }
+
+    // Fallback for current Claude UI where turns use [data-testid="user-message"] /
+    // .font-user-message and .font-claude-message / .font-claude-response.
+    const fallbackTurns = await frame
+      .evaluate(() => {
+        const nodes = Array.from(
+          document.querySelectorAll(
+            '[data-testid="user-message"], .font-user-message, .font-claude-message, .font-claude-response, [data-testid="chat-message-content"]',
+          ),
+        ) as HTMLElement[];
+        // Filter out nested duplicates
+        const topNodes = nodes.filter(
+          el => !nodes.some(other => other !== el && other.contains(el)),
+        );
+        const out: { role: 'user' | 'assistant'; content: string }[] = [];
+        for (const el of topNodes) {
+          const testId = el.getAttribute('data-testid') || '';
+          const cls = el.className || '';
+          const isUser =
+            testId.includes('user') ||
+            cls.includes('font-user-message') ||
+            !!el.closest('[data-testid="user-message"], .font-user-message');
+          const content = (el.textContent || '').trim();
+          if (!content) continue;
+          out.push({
+            role: isUser ? 'user' : 'assistant',
+            content,
+          });
+        }
+        return out;
+      })
+      .catch(() => [] as { role: 'user' | 'assistant'; content: string }[]);
+
+    for (const turn of fallbackTurns) {
+      messages.push({
+        role: turn.role === 'user' ? MessageRole.User : MessageRole.Assistant,
+        content: turn.content,
+      });
+    }
+
     return messages;
   }
 
@@ -666,6 +709,59 @@ export class ClaudeAdapter extends ChatServiceAdapter implements ClaudeService {
     // Scrape the sidebar's `/chat/{id}` anchors via the shared base helper (which
     // extracts ids through `conversationIdFromUrl` and applies dedup + limit).
     return this.listChatsFromSidebar(frame, options);
+  }
+
+  /**
+   * Enumerate all Claude conversation threads via in-page `/api/organizations/{orgId}/chat_conversations`
+   * combined with sidebar anchor scraping.
+   */
+  override async listThreads(frame: Frame, options?: ListChatsOptions): Promise<ChatSummary[]> {
+    const apiItems = await frame
+      .evaluate(async () => {
+        const out: { id: string; title?: string; url?: string }[] = [];
+        const seen = new Set<string>();
+        try {
+          const orgResp = await fetch('/api/organizations', {
+            credentials: 'include',
+            headers: { Accept: 'application/json' },
+          });
+          if (orgResp.ok) {
+            const orgs = (await orgResp.json()) as Array<{ uuid?: string }>;
+            if (Array.isArray(orgs)) {
+              for (const org of orgs) {
+                if (!org?.uuid) continue;
+                const convResp = await fetch(`/api/organizations/${org.uuid}/chat_conversations`, {
+                  credentials: 'include',
+                  headers: { Accept: 'application/json' },
+                });
+                if (!convResp.ok) continue;
+                const convs = (await convResp.json()) as Array<{
+                  uuid?: string;
+                  name?: string;
+                  summary?: string;
+                }>;
+                if (!Array.isArray(convs)) continue;
+                for (const c of convs) {
+                  if (!c?.uuid || seen.has(c.uuid)) continue;
+                  seen.add(c.uuid);
+                  out.push({
+                    id: c.uuid,
+                    title: (c.name || c.summary || '').trim() || undefined,
+                    url: `https://claude.ai/chat/${c.uuid}`,
+                  });
+                }
+              }
+            }
+          }
+        } catch {
+          /* fall through to DOM */
+        }
+        return out;
+      })
+      .catch(() => [] as { id: string; title?: string; url?: string }[]);
+
+    const domItems = await super.listThreads(frame, undefined).catch(() => [] as ChatSummary[]);
+    return this.finalizeThreadSummaries([...apiItems, ...domItems], options);
   }
 
   /**

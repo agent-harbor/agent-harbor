@@ -132,6 +132,8 @@ The system leverages [Command Execution Tracing](Command-Execution-Tracing.md) t
 3. **Progress Stall Detection**: Identify processes producing no output over extended periods.
 4. **Resource Exhaustion**: Monitor for processes hitting memory or CPU limits.
 
+These mechanisms watch the commands an agent runs. A different halt comes from the agent itself: Claude Code's safety prompts, which survive `--dangerously-skip-permissions`. [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) covers that halt: Agent Harbor accepts the prompt only when its exec-time veto and filesystem sandbox are live.
+
 ### Process Grouping Requirements
 
 Reliable hang detection and termination requires **race-free process grouping** to avoid incomplete process trees, PID reuse races, and cross-session interference.
@@ -456,6 +458,12 @@ fn diagnose_macos_degraded(pid: u32) -> HangEvidenceBundle {
 }
 ```
 
+On macOS the engine implements exactly this: L0/L1 from libproc, L2 from `sample <pid> 1
+<interval-ms>` (killed when the L2 budget runs out; skipped, with the reason recorded, when the
+tool is missing, refuses the process, or less than 1.5 s of budget remains), L3 from
+`proc_pidfdinfo` socket records, and no L4. Every macOS bundle is `degraded: true` with the
+reasons listed; § "macOS: confidence by level" gives the confidence each level supports.
+
 **Container/Restricted Environment Handling:**
 
 In containers or hardened CI environments, some diagnostics may be blocked:
@@ -525,6 +533,76 @@ fn diagnose_hang(cmd: &Command, timeout: Duration) -> HangEvidenceBundle {
     bundle
 }
 ```
+
+#### Implementation: `HangDiagnosticEngine`
+
+The ladder is `ah_hang_diag::HangDiagnosticEngine` (`crates/ah-hang-diag/src/engine/`). It is
+the same on every platform; what each level _looks at_ comes from a platform
+`DiagnosticBackend` — `MacosBackend` (libproc + `sample(1)`), `LinuxBackend` (`/proc`, kernel
+stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatform`
+(`HangDiagnosticEngine::for_current_platform`). `MockBackend` scripts the levels for tests.
+
+| Level | Engine step                                                                                                                                                                                                                                                                             |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| L0    | process tree (`ProcessInspector::get_process_tree`), a quick classification of up to 16 processes of it, **focus selection** (the most confident categorized reading; ties go to the deepest leaf — a shell blocked in `wait4` is not where its child's hang is), first progress sample |
+| L1    | per-thread wait analysis of the focus process; second progress sample — a progress-aware diagnosis of a progressing command **ends here**                                                                                                                                               |
+| L2    | stack sampling (stack similarity through `stack::classify_from_window`), runtime probes, third progress sample                                                                                                                                                                          |
+| L3    | socket inspection (only when the reading is `Network`, `WaitingForEvent` or `Unknown` and `capture_network` is on)                                                                                                                                                                      |
+
+- **Budgets**: each level gets its own budget (≤200 ms, ≤1 s, ≤3 s, ≤10 s) clamped to what
+  remains of the incident's hard cap (`[anti_halting.diagnostics] budget`, default 5 s); no
+  level starts once the cap is spent, and the bundle records it as degraded.
+- **Early stop**: escalation stops at the first level whose merged classification reaches 0.9
+  (`EngineConfig::early_stop_confidence`) or at the configured `level`. Levels merge: an
+  agreeing level keeps the higher confidence and both levels' evidence; a disagreeing one wins
+  only with higher confidence, and the losing reading stays in the evidence.
+- **Progress**: the engine samples the **whole tree's** CPU time, system calls and file I/O
+  (accumulated per pid, so an exiting child is not negative progress) plus the command's
+  output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). When
+  the request is progress-aware and the scorer says the command is progressing — or L1/L2 see
+  it executing (CPU with system calls; varying stacks at high CPU) — the verdict is
+  `Verdict::Progressing` and the monitor extends the deadline instead of concluding.
+- **Prompts**: an interactive reading is corroborated (+0.05) when the command's last output
+  matches an interactive prompt pattern.
+- **Runtime probes** run at L2 only when they apply to a process of the tree **and** are
+  non-destructive for it (`RuntimeProbe::capture_is_safe`): `jcmd` thread dumps always;
+  Node.js reports only with `--report-on-signal` on the command line; the Python
+  `faulthandler` probe never unattended, since `SIGUSR1` kills a process that registered no
+  handler.
+- **Never on the control path**: `diagnose` is synchronous and runs on a thread of its own; it
+  reports progress through a callback the monitor forwards over a bounded channel (always
+  `LadderEvent::Escalating` steps, never a conclusion), reads the command's output counter,
+  and shares no other state with the control path. A cancel flag (set when the command stops)
+  ends it between levels and kills a running `sample(1)`.
+- **Bundle**: besides the classification, the engine records `platform`, `focus_pid`,
+  `process_tree`, the focus process's `descriptors`, `stacks` (L2), `network` (L3),
+  `runtime_diagnostics`, `progress` and one `levels` record per level (outcome, category,
+  confidence, elapsed and budget). The monitor redacts all of it before persisting it
+  (§ "Evidence Redaction Policy").
+
+#### macOS: confidence by level
+
+macOS runs the ladder in degraded mode (no `task_for_pid`): every macOS bundle is marked
+degraded and names its limitations, and the confidences below are what each level can honestly
+support. They are the calibrated minimums the fixture tests assert
+(`crates/ah-hang-diag/src/engine/tests_macos.rs`,
+`crates/ah-command-trace-server/src/anti_halting/tests.rs`); "final" is the ladder's result
+with `sample(1)` available, "no L2" without it.
+
+| Fixture                                 | Category               | L0 (snapshot)                                                                                             | L1 (two snapshots)                      | L2 (`sample(1)` stacks)                                          | Final                | No L2         |
+| --------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------- | -------------------- | ------------- |
+| `hang_stdin_block` (pty)                | `Interactive`          | 0.6 — tty stdin, all threads blocked                                                                      | 0.7 — no CPU, no syscalls               | 0.9 — blocked in `read()` under `Stdin::read`/`fgets`, tty stdin | ≥ 0.9                | 0.7           |
+| `hang_deadlock`                         | `DeadlockOrContention` | 0.45 — several threads blocked, nothing to wait on                                                        | 0.55                                    | 0.9 — ≥ 2 threads in `__psynch_mutexwait`/lock waits, quiescent  | ≥ 0.85               | 0.55          |
+| `hang_busyloop_cpu`                     | `BusyLoop`             | 0.5 — a running thread at ≥ 50% CPU (0.3 `Unknown` while the scheduler's decayed usage is still climbing) | 0.8 — ≥ 80% CPU, < 20 syscalls/s        | ≥ 0.9 — the same stack in every sample at high CPU               | ≥ 0.9                | 0.8           |
+| `hang_busyloop_sleep`                   | `BusyLoop`             | 0.3 (`Unknown`)                                                                                           | 0.6 — idle but ≥ 5 syscalls/s (polling) | 0.75 — the same `nanosleep` stack, polling                       | ≥ 0.7                | 0.6           |
+| `hang_network_connect`                  | `Network`              | 0.85 — TCP socket in `SYN_SENT`                                                                           | 0.9                                     | 0.95 (`__connect`)                                               | ≥ 0.85 (stops at L1) | 0.9           |
+| `hang_network_recv`                     | `Network`              | 0.55 — established socket, nothing queued                                                                 | 0.65                                    | 0.85 — blocked in `__recvfrom` on it                             | ≥ 0.8                | 0.65          |
+| `hang_pipe_read`                        | `WaitingForEvent`      | 0.5 — holds empty pipes                                                                                   | 0.6                                     | 0.8 — blocked in `read()`, only pipes to read                    | ≥ 0.8                | 0.6           |
+| `progress_compile`, `progress_download` | —                      | —                                                                                                         | progressing (file I/O)                  | —                                                                | not concluded        | not concluded |
+
+What macOS cannot distinguish without stacks, it does not guess: a blocked process with a
+terminal on stdin may be waiting on a timer, and two blocked threads may be joining rather than
+deadlocked — so those readings stay below 0.7 until L2 shows the blocking call.
 
 ### "Blocked-On-What" Detection (L0/L1)
 
@@ -658,6 +736,25 @@ CloseThreadWaitChainSession(session);
 | `thread_get_state` | Get register state     | [Apple Developer](https://developer.apple.com/documentation/kernel/1418576-thread_get_state) |
 
 **Note:** `task_for_pid` requires the [debugger entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.security.cs.debugger) in app contexts.
+
+**What Agent Harbor uses instead** (`crates/ah-proc-inspect/src/macos/`,
+`crates/ah-hang-diag/src/macos/`): Agent Harbor ships no entitled binaries, so thread
+inspection goes through libproc, which XNU serves to any process of the caller's effective uid
+without an entitlement:
+
+| Read                                                             | Gives                                                                                                                                                                               |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `proc_pidinfo(PROC_PIDTASKALLINFO)`                              | ppid, pgid, status, controlling tty (`e_tdev`) and its foreground group, start time, RSS, total CPU (Mach ticks → ns), BSD and Mach syscall counts, context switches, thread counts |
+| `proc_pidinfo(PROC_PIDLISTTHREADIDS)` + `PROC_PIDTHREADID64INFO` | per thread: 64-bit thread id (the `Thread_<id>` of `sample(1)`), Mach run state (running, waiting, uninterruptible, stopped), decayed CPU usage, user/system CPU ns, name           |
+| `proc_pidinfo(PROC_PIDLISTFDS)` + `proc_pidfdinfo`               | descriptor inventory: vnode paths (terminals recognised), sockets with TCP state, endpoints and queue sizes, pipes with buffered bytes and peer handles                             |
+| `proc_listchildpids`, `proc_pidpath`, `sysctl(KERN_PROCARGS2)`   | process tree, executable, argv (never the environment)                                                                                                                              |
+| `proc_pid_rusage(RUSAGE_INFO_V4)`                                | disk and logical (buffer-cache) I/O bytes for progress scoring                                                                                                                      |
+| `PROC_PIDT_SHORTBSDINFO`                                         | the uid-free fallback for another user's process (pid, ppid, status, name)                                                                                                          |
+
+L0 classifies one such snapshot, L1 the CPU and system-call deltas between two of them
+(a spin, a polling loop, a working process and a quiescent one look different there), and
+L2 adds `sample(1)` stacks (§ "macOS Degraded Mode"). `task_for_pid` is only probed — to record
+whether entitled stack reading would have been possible — never relied on.
 
 ### Multi-Sample Stack Classification (L2)
 
@@ -872,6 +969,13 @@ fn capture_socket_states_macos_bounded(pid: u32) -> Result<Vec<SocketInfo>, Diag
     Ok(sockets)
 }
 ```
+
+On macOS this is `MacosNetworkClassifier` (`crates/ah-hang-diag/src/network/macos/`): sockets
+are bounded by descriptor count (`MAX_FDS_TO_INSPECT`, 500) and by `NetworkDiagConfig`'s entry
+limit, with truncation reported; each carries its TCP state, both endpoints and the bytes
+queued in each direction. macOS exposes no retransmission or RTT counters without private
+frameworks, so those stay unknown — unacknowledged bytes in a send queue stand in for "the
+peer is not acknowledging".
 
 ### Runtime-Aware Hang Probes
 
@@ -1267,7 +1371,9 @@ show_alternatives = true
 
 ### Process Timeout Delivery and Periodic Backoff
 
-Agent Harbor always bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the third-party agent's capability record supports a background stream-watching tool. Because `ah agent monitor` is the general-purpose session notification bus, it is always present.
+Agent Harbor bootstraps `ah agent monitor` at session start via the proxy's first-response synthetic tool call (see [Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)) whenever the session's traffic passes the LLM API proxy and the third-party agent's capability record verifies a background stream-watching tool (Claude Code's `Monitor`, claude-code 2.1.140–2.1.300). Because `ah agent monitor` is the general-purpose session notification bus, it is started in every such session whose agent actually offers that tool — declared, or announced as deferred behind tool search — on its first main-loop request (the provider can withhold Claude Code's `Monitor`); elsewhere the agent starts it itself.
+
+The same capability record (`NotificationCapability::acts_during_foreground_command`, `crates/ah-agents/src/notification_capability/capability.rs`) states whether the agent can receive and act on `ah agent monitor` output **while a foreground command is in flight**. For Claude Code it cannot: monitor events wait until the running tool batch returns. So `mode = "auto"` resolves a hung foreground command in a Claude Code session to `auto_background`. An agent with no verified stream tool is treated the same way.
 
 What is configurable under `[anti_halting.process_timeouts]`—and gated by the third-party agent's version-pinned capability model—is **how a non-terminating or stalled process timeout notification is delivered** to the agent:
 
@@ -1305,10 +1411,10 @@ max_notification_interval = "30m"
 
 #### The conclusion, and what reaches the agent's queue
 
-The ladder's end is a **conclusion**: `AntiHaltingMonitor::conclude_stall(bundle)` (called by
-the diagnostic engine when it has classified the hang, and by the monitor itself when its
-deadline extensions are exhausted) redacts the `HangEvidenceBundle`, persists it under the
-monitor's `evidence_dir` (default `.ah/diagnostics`, recorded as an absolute path), and emits
+The ladder's end is a **conclusion**: `AntiHaltingMonitor::conclude_stall(bundle)` redacts the
+`HangEvidenceBundle`, persists it under the monitor's `evidence_dir` (default
+`.ah/diagnostics`, recorded as an absolute path; skipped when `[anti_halting.diagnostics]
+store_artifacts = false`), and emits
 `StallConcluded` carrying a `StallConclusion` — a reference to the bundle plus its
 substrate-classified fields, never its prose. A command is concluded at most once; a bundle
 that cannot be persisted does not suppress the conclusion (Safety Invariant 3), it is reported
@@ -1321,6 +1427,26 @@ monitor's `ProgressMonitoringStopped` for the command retracts it
 Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`) so the
 `[anti_halting.process_timeouts]` mode selection below decides, per command, whether the
 conclusion goes to the queue or rode the `[AH-ANTI-HALT]` tool result instead.
+
+What calls it is `AntiHaltingMonitor::check_hang_conditions`
+(`crates/ah-command-trace-server/src/anti_halting/monitor.rs`), which the owner of the monitor
+calls periodically. When the command passes its deadline the check starts the
+`HangDiagnosticEngine` (§ "Diagnostic Escalation Ladder" → "Implementation") on a thread of its
+own and returns at once (`HangAction::TriggerDiagnosis`); later checks relay the engine's
+per-level progress as `DiagnosticStarted` / `DiagnosticComplete` escalation steps and act on
+its verdict:
+
+- **progressing** — the deadline is extended (`TimeoutExtended`, `HangAction::ExtendDeadline`)
+  while `max_timeout_extensions` remain;
+- **stalled** — the engine's bundle goes through `conclude_stall` and the check returns the
+  conclusion (`HangAction::Kill`). Once the extensions are exhausted the engine is asked for
+  the full ladder regardless of progress, so a command that "progresses" forever is still
+  concluded, and its bundle says how many extensions it was granted;
+- **process gone** — nothing is concluded (there is no stall; the command's end is on its
+  way) and the deadline is re-armed for a full timeout;
+- **uninspectable** (another user's process, an unsupported platform, the engine thread
+  failing) — the stall is concluded with a degraded `Unknown` bundle that says why, because a
+  diagnosis failing must not suppress the conclusion (Safety Invariant 3).
 
 ### Mitigation Actions
 
@@ -1980,6 +2106,13 @@ Static `long_running_patterns` matching is brittle (wrappers like `make test` or
 | Network activity | `sock_diag`, `GetTcpTable2`                     | Downloading/uploading | Yes            |
 | Syscall rate     | `/proc/<pid>/syscall` sampling, ETW             | Kernel interaction    | Yes            |
 
+On macOS the per-process signals are `PROC_PIDTASKALLINFO` CPU time and system-call counts
+(real counts, not sampled) and `proc_pid_rusage` disk-read plus logical-write bytes
+(`MacosProgressSampler`); there is no public per-process network byte counter, so network
+progress shows only when the data is written somewhere, and file changes are measured through
+the writes themselves rather than a directory watcher. The engine sums the signals over the
+command's whole process tree.
+
 **Negative Progress Signals (Stuck Indicators):**
 
 | Signal                     | Detection                      | Indicates               |
@@ -2438,6 +2571,14 @@ windows_use_job_objects = true
 windows_kill_on_job_close = true
 ```
 
+`[anti_halting.diagnostics]` is `AntiHaltingConfig::diagnostics` /
+`DiagnosticsConfig::to_engine_config`: `level` (L4 is not implemented by the engine, so
+`auto` and `L4` mean L3), `budget`, `stack_samples`, `stack_sample_window`, `capture_network`,
+`capture_open_fds`, `capture_runtime_dumps` and `store_artifacts` are honoured, and
+`artifacts_dir` is the monitor's `evidence_dir`. Durations need a unit (`"250ms"`, `"5s"`):
+a bare number is refused, since `initial_timeout` beside them reads one as seconds. `freeze_before_capture` belongs to the cgroup
+containment layer, not to the engine.
+
 ### Required Platform APIs Summary
 
 The following APIs are **mandatory** for compliant anti-halting implementations:
@@ -2550,6 +2691,9 @@ When a signal is unavailable, anti-halting MUST:
 | `proc_pidinfo` FDs       | ❌             | ✅ Always      | ❌             | macOS-specific                                      |
 | `proc_pidfdinfo` sockets | ❌             | ✅ Always      | ❌             | macOS-specific                                      |
 | `task_for_pid` threads   | ❌             | ⚠️ Entitlement | ❌             | Requires debugger entitlement                       |
+| libproc thread states    | ❌             | ✅ Same user   | ❌             | `PROC_PIDLISTTHREADIDS` / `PROC_PIDTHREADID64INFO`  |
+| `sample(1)` user stacks  | ❌             | ⚠️ Same user   | ❌             | Non-hardened targets; L2 degraded fallback          |
+| `proc_pid_rusage` I/O    | ❌             | ✅ Same user   | ❌             | Progress signal (disk + logical writes)             |
 | Wait Chain Traversal     | ❌             | ❌             | ✅ Always      | Windows-specific                                    |
 | `StackWalk64`            | ❌             | ❌             | ✅ Always      | Windows-specific                                    |
 | Job Objects              | ❌             | ❌             | ⚠️ Conditional | May be nested in CI                                 |

@@ -5,7 +5,7 @@
 
 use clap::Args;
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::future::Future;
@@ -42,6 +42,7 @@ use ah_agents::{
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
 use ah_core::starting_point_selector::encode_starting_point_mode_selector;
+use ah_credentials::provider_headers::ProviderKind as ProxyProviderKind;
 use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::starting_point::{
     StartingPointArtifactKind, StartingPointExecutionEnvironmentKind, StartingPointMode,
@@ -249,6 +250,194 @@ pub(crate) fn notification_hook_binding(
     }
 }
 
+/// Bind the hook to the drain endpoint an enclosing launcher hosts for its
+/// session (`socket`, from [`crate::notification_drain::inherited_endpoint`],
+/// which already checked the session matches). A socket the binding cannot
+/// carry is logged and leaves the binding as it was.
+pub(crate) fn reuse_inherited_drain_endpoint(
+    binding: Option<ah_agents::notification_capability::HookBinding>,
+    socket: &Path,
+) -> Option<ah_agents::notification_capability::HookBinding> {
+    let binding = binding?;
+    match binding.clone().with_endpoint(socket) {
+        Ok(bound) => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                socket = %socket.display(),
+                "binding the notification hook to the drain endpoint its enclosing launcher hosts"
+            );
+            Some(bound)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "not reusing the inherited drain endpoint; the hook keeps the database route: \
+                 {error}"
+            );
+            Some(binding)
+        }
+    }
+}
+
+/// Bind the session-scoped notification drain endpoint for `binding`'s
+/// session (`crate::notification_drain`) and add its socket to the binding.
+///
+/// The endpoint's scope is taken from the binding itself — its session, its
+/// organization (else [`super::monitor::authenticated_org`]) and its database —
+/// so the hook and its endpoint cannot disagree about which queue they drain.
+/// A failure to bind is logged and leaves the binding as it was: the hook then
+/// keeps the direct database route, and the launch proceeds, because the
+/// agent's work is not the notification.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_notification_drain_endpoint(
+    binding: Option<ah_agents::notification_capability::HookBinding>,
+) -> (
+    Option<ah_agents::notification_capability::HookBinding>,
+    Option<crate::notification_drain::NotificationDrainEndpoint>,
+) {
+    use crate::notification_drain::{
+        DrainReader, NotificationDrainEndpoint, NotificationDrainScope,
+    };
+
+    let Some(binding) = binding else {
+        return (None, None);
+    };
+    let scope = NotificationDrainScope::new(
+        binding.session_id(),
+        binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        binding.database(),
+        DrainReader::Hook,
+    );
+    let endpoint = match NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "could not bind the notification drain endpoint; the hook keeps the database \
+                 route, which a static sandbox denies: {error:#}"
+            );
+            return (Some(binding), None);
+        }
+    };
+    match binding.clone().with_endpoint(endpoint.socket_path()) {
+        Ok(bound) => (Some(bound), Some(endpoint)),
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "not binding the hook to its drain endpoint; it keeps the database route: {error}"
+            );
+            (Some(binding), None)
+        }
+    }
+}
+
+/// Bind a `proxy-inject` drain endpoint for the session's Active Proxy note
+/// (Agent Notification Channel M5) and point the note's spec at it.
+///
+/// The transparent-capture proxy runs inside the agent's sandbox, where the
+/// daemon database is read-only, so it cannot advance its reader cursor; the
+/// endpoint, bound here outside the sandbox and scoped to the spec's session
+/// and the `proxy-inject` reader, claims each note's events for it
+/// (`crate::notification_drain`). The scope — session, organization,
+/// database — is taken from the spec, so the note and its endpoint cannot
+/// disagree about which queue they drain. A failure to bind is logged and leaves the spec on the
+/// database route: the launch proceeds, because the agent's work is not the
+/// notification.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_proxy_note_drain_endpoint(
+    spec: &mut ah_domain_types::proxy_note::ProxyNoteSpec,
+) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
+    use crate::notification_drain::{
+        DrainReader, NotificationDrainEndpoint, NotificationDrainScope,
+    };
+    let scope = NotificationDrainScope::new(
+        spec.session_id.clone(),
+        spec.org_id.clone(),
+        spec.database.clone(),
+        DrainReader::ProxyInject,
+    );
+    match NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => {
+            spec.endpoint = Some(endpoint.socket_path().to_path_buf());
+            Some(endpoint)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                session_id = %spec.session_id,
+                "could not bind the proxy note's drain endpoint; the proxy keeps the database \
+                 route, which the sandbox denies: {error:#}"
+            );
+            None
+        }
+    }
+}
+
+/// Bind a monitor drain endpoint (Agent Notification Channel M5) for
+/// `binding`'s session: the session's own `ah agent monitor`, inside the
+/// agent's sandbox, records its presence and its deliveries through it, so
+/// the Active Proxy note and the monitor bootstrap see it
+/// (`crate::notification_drain`, `DrainReader::Monitor`). The scope —
+/// session, organization, database — is taken from the binding, as the note's
+/// spec takes it, so the note and the monitor's record cannot disagree about
+/// the queue. A failure to bind is logged and answered with `None`.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_monitor_drain_endpoint(
+    binding: &ah_agents::notification_capability::HookBinding,
+) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
+    use crate::notification_drain::{
+        DrainReader, NotificationDrainEndpoint, NotificationDrainScope,
+    };
+    let scope = NotificationDrainScope::new(
+        binding.session_id(),
+        binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        binding.database(),
+        DrainReader::Monitor,
+    );
+    match NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                session_id = binding.session_id(),
+                socket = %endpoint.socket_path().display(),
+                "bound the session's monitor endpoint; its own ah agent monitor records its \
+                 presence and deliveries through it"
+            );
+            Some(endpoint)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                session_id = binding.session_id(),
+                "could not bind the session's monitor endpoint: {error:#}"
+            );
+            None
+        }
+    }
+}
+
+/// Whether the session's own `ah agent monitor` can record its presence and
+/// deliveries in `database` without a monitor endpoint: never inside this
+/// launch's own Linux local sandbox (`agent_in_local_sandbox`), which may deny
+/// the write, and otherwise only when this process — whose privileges the agent
+/// and its monitor inherit — can write the database
+/// ([`crate::notification_drain::database_accepts_writes`]): inside an
+/// enclosing sandbox that declared no session it cannot.
+pub(crate) async fn own_monitor_can_record(agent_in_local_sandbox: bool, database: &Path) -> bool {
+    !agent_in_local_sandbox && crate::notification_drain::database_accepts_writes(database).await
+}
+
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
 /// native binary answers in milliseconds and a Node-based one (Gemini CLI) in
 /// one or two seconds on a cold cache; past this bound the binary is treated
@@ -294,6 +483,222 @@ pub(crate) async fn probe_agent_version(
             None
         }
     }
+}
+
+/// The capability-record agent type of `agent`, for the agents that have one.
+fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
+    use ah_core::AgentType;
+    Some(match agent {
+        AgentSoftware::Claude => AgentType::ClaudeCode,
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => AgentType::Codex,
+        AgentSoftware::Gemini => AgentType::Gemini,
+        AgentSoftware::Qwen => AgentType::Qwen,
+        AgentSoftware::Opencode => AgentType::OpenCode,
+        AgentSoftware::Goose => AgentType::Goose,
+        AgentSoftware::Grok => AgentType::Grok,
+        AgentSoftware::Copilot => AgentType::Copilot,
+        AgentSoftware::AntiGravity => AgentType::AntiGravity,
+        _ => return None,
+    })
+}
+
+/// The first-response `ah agent monitor` bootstrap for this launch (Agent
+/// Notification Channel M9, `native-stream`;
+/// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+/// bootstrap"): the spec the LLM API proxy is handed, and what the agent must
+/// be launched with for it to work
+/// ([`ah_agents::notification_capability::MonitorBootstrapLaunch`]) — or
+/// `None` when the session will not get one.
+///
+/// It needs all of: an LLM API proxy in the session's path (`proxied` — the
+/// bootstrap is the proxy's), an agent whose capability record verifies a
+/// background stream-watching tool for the version it reports, the session
+/// binding (`binding`, from [`notification_hook_binding`]: the session id, the
+/// absolute daemon database the environment scrub would otherwise hide from
+/// the monitor, and the organization the session belongs to, which the proxy
+/// reads the session's monitor presence in), and this `ah` (`ah_binary`) for
+/// the command.
+///
+/// For an agent whose requests name their conversation (Claude Code's
+/// `X-Claude-Code-Session-Id`), a fresh conversation id is minted here: the
+/// adapter starts the agent under it (`--session-id`) and the proxy bootstraps
+/// only that conversation — never a sub-agent's, nor a nested agent process's
+/// that inherited the proxy's environment.
+///
+/// The agent's `--version` is probed only for an agent that has a verified
+/// row at all and only when proxied, so a launch the bootstrap cannot apply to
+/// pays nothing. A failed or timed-out probe reports no version, and an
+/// unreported version degrades — logged with the record's reason — rather than
+/// assuming the contract holds. `probed_version` lets a caller that already
+/// probed (the notification hook) skip the second run.
+pub(crate) async fn monitor_bootstrap_for_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    ah_binary: Option<PathBuf>,
+    binding: Option<&ah_agents::notification_capability::HookBinding>,
+    proxied: bool,
+    probed_version: Option<Option<String>>,
+) -> Option<(
+    ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+    ah_agents::notification_capability::MonitorBootstrapLaunch,
+)> {
+    use ah_agents::notification_capability::{
+        MonitorBootstrapLaunch, StreamTier, VERIFIED_STREAM_WATCH_TOOLS, monitor_bootstrap_spec,
+        notification_capability,
+    };
+    if !proxied {
+        return None;
+    }
+    let agent_type = notification_agent_type(agent)?;
+    let key = ah_agents::agent_compaction::capability::agent_key(&agent_type);
+    if !VERIFIED_STREAM_WATCH_TOOLS.iter().any(|row| row.agent == key) {
+        return None;
+    }
+    let (Some(binding), Some(ah_binary)) = (binding, ah_binary) else {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            "no session binding or ah binary for the ah agent monitor bootstrap; the session \
+             is not bootstrapped"
+        );
+        return None;
+    };
+    let version = match probed_version {
+        Some(version) => version,
+        None => probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await,
+    };
+    let capability = notification_capability(&agent_type, version.as_deref());
+    let ledger = crate::agent_launchers::request_capture_out_dir(agent, binding.session_id())
+        .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
+    let conversation_id = matches!(
+        &capability.stream,
+        StreamTier::Verified {
+            conversation: Some(_),
+            ..
+        }
+    )
+    .then(|| uuid::Uuid::new_v4().to_string());
+    let Some(spec) = monitor_bootstrap_spec(
+        &capability,
+        &ah_binary,
+        binding,
+        Some(ledger),
+        conversation_id,
+    ) else {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            reason = capability
+                .stream_degradation()
+                .unwrap_or_else(|| "the session binding names no organization".to_string()),
+            "the agent's background stream-watching tool is not verified for this version, or \
+             the session cannot be bound to it; the session is not bootstrapped"
+        );
+        return None;
+    };
+    let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
+    Some((spec, launch))
+}
+
+/// The Active Proxy response note for this launch (Agent Notification Channel
+/// M5, `proxy-inject`; `specs/Agent-Notification-Channel.md` § "Active Proxy
+/// delivery (`proxy-inject`)"), or `None` when the session is delivered to
+/// some other way, or not at all.
+///
+/// The tier is the agent capability record's answer
+/// (`NotificationCapability::delivery_tier`):
+///
+/// - `proxy-inject` — no verified stream tool and no verified hook — gets the
+///   note as its delivery. An agent the record does not know falls back here,
+///   as the spec requires.
+/// - `native-stream` gets the note as its **fallback**: the monitor bootstrap
+///   only starts `ah agent monitor` on a request that offers the stream tool,
+///   which the provider can withhold (Claude Code's `Monitor` is gated
+///   server-side and deferred behind tool search). Until the session's own
+///   monitor is attached, the note delivers; once it is, the note's claims
+///   are refused, and the monitor starts after what the note delivered — the
+///   two readers share positions, so no event reaches the agent twice.
+/// - `native-hook` gets none: its hook reader delivers at the next tool call.
+///
+/// It needs an LLM API proxy in the session's path (`proxied`) and It needs an LLM API proxy in the session's path (`proxied`) and
+/// the session binding (`binding`: the session id and the absolute daemon
+/// database, resolved before the environment scrub).
+///
+/// The agent's `--version` decides the tier only for an agent with a
+/// verified row, so it is probed only for one, and only when no caller
+/// already probed it (`probed_version`). A failed probe reports no version,
+/// which degrades a verified row — and so selects `proxy-inject`, the
+/// fallback the record names for an unverified agent.
+pub(crate) async fn proxy_note_for_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    binding: Option<&ah_agents::notification_capability::HookBinding>,
+    proxied: bool,
+    probed_version: Option<Option<String>>,
+) -> Option<ah_domain_types::proxy_note::ProxyNoteSpec> {
+    use ah_agents::notification_capability::{
+        NotificationTier, VERIFIED_STREAM_WATCH_TOOLS, VERIFIED_VERSIONS,
+        notification_capability_for_key,
+    };
+    if !proxied {
+        return None;
+    }
+    let key = match notification_agent_type(agent) {
+        Some(agent_type) => ah_agents::agent_compaction::capability::agent_key(&agent_type),
+        None => agent.to_string(),
+    };
+    let has_verified_row = VERIFIED_VERSIONS.iter().any(|row| row.agent == key)
+        || VERIFIED_STREAM_WATCH_TOOLS.iter().any(|row| row.agent == key);
+    let version = match probed_version {
+        Some(version) => version,
+        None if has_verified_row => {
+            probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await
+        }
+        None => None,
+    };
+    let capability = notification_capability_for_key(&key, version.as_deref());
+    let tier = capability.delivery_tier(true);
+    if !matches!(
+        tier,
+        NotificationTier::ProxyInject | NotificationTier::NativeStream
+    ) {
+        return None;
+    }
+    let Some(binding) = binding else {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "proxy_note",
+            agent = executor.name(),
+            "no session binding for the Active Proxy note; queued events stay queued"
+        );
+        return None;
+    };
+    let ledger = crate::agent_launchers::request_capture_out_dir(agent, binding.session_id())
+        .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
+    tracing::info!(
+        component = "ah-cli",
+        operation = "proxy_note",
+        agent = executor.name(),
+        reported_version = version.as_deref().unwrap_or_default(),
+        hook = capability.hook_degradation().unwrap_or_default(),
+        stream = capability.stream_degradation().unwrap_or_default(),
+        tier = tier.as_str(),
+        "the session gets the Active Proxy note (as its delivery for proxy-inject, as the \
+         fallback until its own monitor attaches for native-stream)"
+    );
+    Some(ah_domain_types::proxy_note::ProxyNoteSpec {
+        agent: key,
+        agent_version: version,
+        session_id: binding.session_id().to_string(),
+        // The organization the launch authenticated, as for the hook's
+        // binding and the monitor bootstrap, never the proxy's environment.
+        org_id: binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        database: binding.database().to_path_buf(),
+        ledger: Some(ledger),
+        endpoint: None,
+    })
 }
 
 /// Every agent `ah agent start` can run locally — for the questions that are
@@ -1386,16 +1791,6 @@ struct VmSessionDaemonContext {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProxyProviderKind {
-    OpenAi,
-    Anthropic,
-    Google,
-    GitHub,
-    Cursor,
-    OpenRouter,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RemoteApiKeyMaterial {
     None,
     PlaceholderOnly,
@@ -1406,62 +1801,6 @@ enum RemoteApiKeyMaterial {
 enum ClaudeCredentialPreflightContext {
     DirectRemoteLaunch,
     ManagedProxyProviderCapture,
-}
-
-impl ProxyProviderKind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::OpenAi => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Google => "google",
-            Self::GitHub => "github",
-            Self::Cursor => "cursor",
-            Self::OpenRouter => "openrouter",
-        }
-    }
-
-    /// The upstream provider repository policy names this proxy provider by
-    /// (`allowed-providers`). OpenRouter is an aggregator whose upstream is a
-    /// per-model fact, so it is `Openrouter`, permitted only where the policy
-    /// names it.
-    fn upstream_provider(self) -> Option<ah_credentials::config::UpstreamLlmProvider> {
-        use ah_credentials::config::UpstreamLlmProvider as P;
-        Some(match self {
-            Self::OpenAi => P::Openai,
-            Self::Anthropic => P::Anthropic,
-            Self::Google => P::Google,
-            Self::GitHub => P::Github,
-            Self::Cursor => P::Cursor,
-            Self::OpenRouter => P::Openrouter,
-        })
-    }
-
-    fn base_url(self) -> &'static str {
-        match self {
-            Self::OpenAi => "https://api.openai.com/v1",
-            Self::Anthropic => "https://api.anthropic.com",
-            Self::Google => "https://generativelanguage.googleapis.com/v1beta",
-            Self::GitHub => "https://api.github.com",
-            Self::Cursor => "https://api2.cursor.sh",
-            Self::OpenRouter => "https://openrouter.ai/api/v1",
-        }
-    }
-
-    fn default_for_agent(agent_software: AgentSoftware) -> Self {
-        match agent_software {
-            AgentSoftware::Codex
-            | AgentSoftware::Opencode
-            | AgentSoftware::Qwen
-            | AgentSoftware::Goose
-            | AgentSoftware::Grok
-            | AgentSoftware::AntiGravity => Self::OpenAi,
-            AgentSoftware::Claude => Self::Anthropic,
-            AgentSoftware::Gemini => Self::Google,
-            AgentSoftware::Copilot => Self::GitHub,
-            AgentSoftware::CursorCli | AgentSoftware::Cursor => Self::Cursor,
-            _ => Self::OpenRouter,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1854,6 +2193,34 @@ impl HomeIsolationMode {
     }
 }
 
+/// What a launch knows about its session's durable account affinity
+/// (`RAR4`; see [`crate::agent::session_affinity`]).
+#[derive(Clone, Debug, Default)]
+pub struct LaunchAffinityState {
+    /// Live AH-managed sessions per account, for scored selection.
+    pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// A continuation's persisted affinity: its cumulative repository LLM
+    /// policy narrows the account resolution, the proxy's permitted accounts
+    /// and its switching alternates.
+    pub persisted: Option<ah_domain_types::SessionAccountAffinity>,
+    /// The account a continuation re-bound (its persisted account, or the
+    /// permitted fallback), resolved as if passed with `--account`.
+    pub rebound_account: Option<String>,
+    /// The daemon session registry row this launch runs (`RAR5`): the LLM API
+    /// proxy re-binds its `associated_account` on a runtime switch, records
+    /// the wait-out events and parks it until a rate-limit reset.
+    pub registry: Option<SessionRegistryRef>,
+}
+
+/// Where a launched session's durable row lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRegistryRef {
+    /// The daemon database.
+    pub database: PathBuf,
+    /// The session's id.
+    pub session_id: String,
+}
+
 /// Agent start command arguments
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
@@ -1948,6 +2315,15 @@ pub struct AgentStartArgs {
     /// LLM API proxy URL to use for routing requests
     #[arg(long, value_name = "URL")]
     pub llm_api_proxy_url: Option<String>,
+
+    /// Wait out a rate/usage limit (5-hour session or weekly) on the session's
+    /// account when its reset is at most this far away, instead of switching
+    /// accounts: integer minutes or a duration (`15m`, `1h30m`, `90s`); `0`
+    /// always switches when a permitted alternate exists. Overrides
+    /// `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` and
+    /// `[credentials.switching] wait-out-session-limit-up-to` (default 15m).
+    #[arg(long, value_name = "DURATION")]
+    pub wait_out_session_limit_up_to: Option<String>,
 
     /// Working copy mode
     #[arg(long, value_enum, default_value = "isolated")]
@@ -2257,6 +2633,30 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub extra_mcp_servers: Vec<ah_domain_types::mcp::McpServerConfig>,
 
+    /// The first-response `ah agent monitor` bootstrap resolved for this
+    /// launch (Agent Notification Channel M9; [`monitor_bootstrap_for_launch`]),
+    /// handed to the LLM API proxy the session's traffic passes: the
+    /// transparent-capture wrapper's `--monitor-bootstrap`, or a managed proxy
+    /// session's `monitor_bootstrap`. Resolved by `run` before the environment
+    /// scrub, not a flag.
+    #[arg(skip)]
+    pub monitor_bootstrap: Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec>,
+
+    /// The launch's durable account affinity (`RAR4`), filled by `run` from the
+    /// daemon session registry before credentials are resolved (not a CLI
+    /// flag).
+    #[arg(skip)]
+    pub launch_affinity: LaunchAffinityState,
+
+    /// The Active Proxy response note resolved for this launch (Agent
+    /// Notification Channel M5, `proxy-inject`; [`proxy_note_for_launch`]),
+    /// handed to the LLM API proxy the session's traffic passes: the
+    /// transparent-capture wrapper's `--proxy-note`, or a managed proxy
+    /// session's `proxy_note`. Resolved by `run` before the environment
+    /// scrub, not a flag.
+    #[arg(skip)]
+    pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
     /// When set, the agent runs directly without being wrapped in an `ah agent record`
@@ -2382,6 +2782,24 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     ah_agents::notification_capability::BOUND_SESSION_ENV,
     ah_agents::notification_capability::BOUND_DATABASE_ENV,
     ah_agents::notification_capability::BOUND_TENANT_ENV,
+    // An inherited drain endpoint is scoped to the enclosing session; the
+    // hook honours it only with the bound session above, which is scrubbed
+    // too, but a stale name must not reach a nested agent at all.
+    ah_agents::notification_capability::BOUND_ENDPOINT_ENV,
+    // The drain endpoint an enclosing `ah sandbox` hands this launch. It is
+    // read (and reused for a matching session) before the scrub; the agent
+    // reaches it only through its hook binding.
+    crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+    crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+    // The monitor's: read before the scrub too; the launch sets its own on the
+    // agent (`AgentLaunchConfig::env`), together with the session it is scoped
+    // to, so an inherited one never reaches a nested agent's monitor.
+    crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+    crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+    // A session declaration for `ah sandbox`: inherited by the agent, it would
+    // make every `ah sandbox` the agent runs host a drain endpoint for that
+    // session without the agent having declared one.
+    crate::notification_drain::ENV_SANDBOX_SESSION_ID,
 ];
 
 /// Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
@@ -3039,8 +3457,13 @@ impl AgentStartArgs {
         // The version `notification_hook_launch` already probed for this
         // launch, if it did; request capture reuses it below rather than
         // running the agent's `--version` a second time.
-        let probed_version =
-            config.notification_hook.as_ref().map(|hook| hook.agent_version.clone());
+        let probed_version = config
+            .notification_hook
+            .as_ref()
+            .map(|hook| hook.agent_version.clone())
+            .or_else(|| {
+                self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
+            });
         let mut prepared = agent.prepare_launch(config).await?;
         if !capture_requested {
             return Ok((prepared, false));
@@ -3115,6 +3538,18 @@ impl AgentStartArgs {
                 "Request capture was requested but no transparent capture wrapper was available"
             );
             return Ok((prepared, false));
+        };
+        // Agent Notification Channel M9: the wrapper's MITM is the proxy this
+        // session's traffic passes, so it carries the monitor bootstrap.
+        let proxy_args = match &self.monitor_bootstrap {
+            Some(spec) => crate::agent_launchers::with_monitor_bootstrap_args(proxy_args, spec),
+            None => proxy_args,
+        };
+        // Agent Notification Channel M5: and the Active Proxy note, for a
+        // session whose tier is `proxy-inject`.
+        let proxy_args = match &self.proxy_note {
+            Some(spec) => crate::agent_launchers::with_proxy_note_args(proxy_args, spec),
+            None => proxy_args,
         };
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
@@ -4249,18 +4684,32 @@ impl AgentStartArgs {
     }
 
     fn codex_remote_credentials_are_usable(credentials: &serde_json::Value, path: &Path) -> bool {
-        let api_key = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]));
+        let api_key =
+            ah_credentials::provider_headers::json_string_at(credentials, &["OPENAI_API_KEY"])
+                .or_else(|| {
+                    ah_credentials::provider_headers::json_string_at(credentials, &["api_key"])
+                })
+                .or_else(|| {
+                    ah_credentials::provider_headers::json_string_at(credentials, &["apiKey"])
+                });
 
         if api_key.as_deref().is_some_and(|key| !Self::api_key_is_known_placeholder(key)) {
             return true;
         }
 
-        if Self::json_string_at(credentials, &["oauth", "access_token"])
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
+        if ah_credentials::provider_headers::json_string_at(credentials, &["oauth", "access_token"])
+            .or_else(|| {
+                ah_credentials::provider_headers::json_string_at(
+                    credentials,
+                    &["tokens", "access_token"],
+                )
+            })
+            .or_else(|| {
+                ah_credentials::provider_headers::json_string_at(credentials, &["access_token"])
+            })
+            .or_else(|| {
+                ah_credentials::provider_headers::json_string_at(credentials, &["accessToken"])
+            })
             .is_some()
         {
             return true;
@@ -5568,6 +6017,10 @@ impl AgentStartArgs {
         // Capture once: the workload environment deliberately loses AH_HOME and
         // AH_DAEMON_DB_PATH before sandbox construction and lifecycle callbacks.
         let report_store = crate::session_report::launch_reports_dir();
+        // RAR4: the daemon session registry this launch reads its account
+        // affinity and the live per-account load from.
+        let daemon_db_path =
+            crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path();
         let mut launch_preparation = crate::session_settle::LaunchPreparation::new(
             report_store.clone(),
             self.session_id.clone(),
@@ -5660,8 +6113,40 @@ impl AgentStartArgs {
         // proxy's provider and its switching alternates — stays inside it.
         let repo_llm_policy = self.resolve_repo_llm_policy().await?;
 
+        // RAR4: durable session-to-account affinity. A continuation (a resume
+        // after `Session::deliver` or a daemon/host crash, a `switch-os`
+        // target) re-binds its persisted account instead of re-running
+        // selection; every launch scores accounts by their live load.
+        let launch_affinity = crate::agent::session_affinity::LaunchAccountAffinity::open(
+            daemon_db_path.as_deref(),
+            self.session_id.as_deref(),
+        )
+        .await;
+        let session_record = launch_affinity.record().await;
+        self.prepare_launch_affinity(&launch_affinity, session_record.as_ref()).await?;
+        // RAR5: the proxy session records runtime account switches and
+        // wait-outs on this row.
+        if let (Some(database), Some(record)) = (daemon_db_path.as_ref(), session_record.as_ref()) {
+            self.launch_affinity.registry = Some(SessionRegistryRef {
+                database: database.clone(),
+                session_id: record.id.clone(),
+            });
+        }
+
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = self.resolve_credentials(repo_llm_policy.as_ref()).await?;
+        if let (Some(record), ResolvedCredentials::Account(account)) =
+            (session_record.as_ref(), &resolved_credentials)
+        {
+            if let Err(error) =
+                launch_affinity.record_launch(record, account, repo_llm_policy.as_ref()).await
+            {
+                tracing::warn!(
+                    session_id = %record.id,
+                    "Could not record the session's account binding: {error:#}"
+                );
+            }
+        }
 
         // Determine effective agent: account's agent type takes precedence if specified
         let agent_software = effective_agent_for_account(self.agent, &resolved_credentials);
@@ -5859,32 +6344,230 @@ impl AgentStartArgs {
         // credentials. This is required for local and remote proxy launches.
         let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
 
+        // The session's notification readers are bound to it here, while
+        // `AH_HOME` and `AH_DAEMON_DB_PATH` still name its database: the scrub
+        // below removes them from the agent, so a reader that looked for them
+        // would find nothing on most launch paths.
+        let session_binding = self.bind_launch_session(
+            &config,
+            super::monitor::session_database_path(),
+            &super::monitor::authenticated_org(),
+        );
+
         // Agent notification channel M4 (`native-hook`): for an agent with a
         // hook contract, ask its adapter to install the notification hook.
         // The adapter installs it only for an agent version the contract was
         // verified against, so the version is detected here and handed over.
         //
-        // The hook is bound to this session here, while `AH_HOME` and
-        // `AH_DAEMON_DB_PATH` still name its database: the scrub below removes
-        // them from the agent, so a hook that looked for them would find
-        // nothing on most launch paths.
-        let hook_binding = notification_hook_binding(
-            self.session_id.as_deref(),
-            super::monitor::session_database_path(),
-            &super::monitor::authenticated_org(),
-        );
+        // The hook's drain advances a cursor in the daemon database, a write a
+        // sandbox may deny the agent (the static Linux posture always does).
+        // So a launch that builds a Linux local sandbox — and spawns and
+        // waits on the agent, which keeps this process alive for the whole
+        // session — serves a drain endpoint scoped to exactly this session
+        // from outside the sandbox and binds the hook to it
+        // (`crate::notification_drain`). It is bound here, before the hook is
+        // installed, because its path is part of the install-time binding; the
+        // sandbox arm below carries its directory in, and it is dropped — the
+        // socket and its directory removed — when `run` returns. Every other
+        // arm `exec`s or does not sandbox, so its hook keeps the database
+        // route the agent's own privileges allow.
+        //
+        // An enclosing launcher may already host one: `ah sandbox` binds a
+        // drain endpoint outside the sandbox it builds (the static posture's
+        // only launcher), and this process — inside that sandbox — could not
+        // serve the drain itself, because its own write is denied too. So an
+        // endpoint handed down for exactly this session is reused, and wins
+        // over binding one here (`crate::notification_drain`, "Hosted by the
+        // launcher that builds the sandbox"). Read before the scrub below
+        // removes the hand-off names from the agent.
+        let inherited_drain_socket = session_binding.as_ref().and_then(|binding| {
+            crate::notification_drain::inherited_endpoint(binding.session_id(), |name| {
+                std::env::var(name).ok()
+            })
+        });
+        // The same for the Active Proxy note's `proxy-inject` endpoint (M5):
+        // an enclosing `ah sandbox` hosts one beside the hook's, for the
+        // transparent-capture proxy that runs in the sandbox with the agent.
+        let inherited_proxy_drain_socket = session_binding.as_ref().and_then(|binding| {
+            crate::notification_drain::inherited_endpoint_for(
+                crate::notification_drain::DrainReader::ProxyInject,
+                binding.session_id(),
+                |name| std::env::var(name).ok(),
+            )
+        });
+        // And the session's own monitor's endpoint (M5), which an enclosing
+        // `ah sandbox` hosts beside them for a monitor in its sandbox.
+        let inherited_monitor_socket = session_binding.as_ref().and_then(|binding| {
+            crate::notification_drain::inherited_endpoint_for(
+                crate::notification_drain::DrainReader::Monitor,
+                binding.session_id(),
+                |name| std::env::var(name).ok(),
+            )
+        });
+        let session_binding = match inherited_drain_socket.as_deref() {
+            Some(socket) => reuse_inherited_drain_endpoint(session_binding, socket),
+            None => session_binding,
+        };
+        #[cfg(target_os = "linux")]
+        let (session_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
+            && self.sandbox
+            && self.sandbox_type == "local"
+            && matches!(agent_software, AgentSoftware::Codex | AgentSoftware::Gemini)
+        {
+            bind_notification_drain_endpoint(session_binding)
+        } else {
+            (session_binding, None)
+        };
         if let Some(hook) = notification_hook_launch(
             agent_software,
             agent.as_ref(),
             std::env::current_exe().ok(),
-            hook_binding,
+            session_binding.clone(),
         )
         .await
         {
             config = config.notification_hook(hook);
         }
 
-        self.apply_reporting_launch_config(&config);
+        // Agent notification channel M9 (`native-stream`): for an agent whose
+        // background stream-watching tool is verified, the LLM API proxy the
+        // session passes starts `ah agent monitor` under that tool on the
+        // first request. Resolved here, while the binding is at hand; handed
+        // to the proxy below (managed proxy) or by the capture wrapper.
+        //
+        // The agent is launched for it too: the adapter starts the conversation
+        // under the id the spec pinned and allows exactly the bootstrapped
+        // command (`AgentLaunchConfig::monitor_bootstrap`).
+        let proxied = self.llm_api_proxy_url.is_some()
+            || self.request_capture_should_wrap_agent(agent_software);
+        self.monitor_bootstrap = match monitor_bootstrap_for_launch(
+            agent_software,
+            agent.as_ref(),
+            std::env::current_exe().ok(),
+            session_binding.as_ref(),
+            proxied,
+            config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
+        )
+        .await
+        {
+            Some((spec, launch)) => {
+                config = config.monitor_bootstrap(launch);
+                Some(spec)
+            }
+            None => None,
+        };
+        // Agent notification channel M5 (`proxy-inject`): for an agent with
+        // neither of the native tiers, the proxy appends the session's queued
+        // events to its responses as an Agent Harbor note.
+        self.proxy_note = proxy_note_for_launch(
+            agent_software,
+            agent.as_ref(),
+            session_binding.as_ref(),
+            proxied,
+            config
+                .notification_hook
+                .as_ref()
+                .map(|hook| hook.agent_version.clone())
+                .or_else(|| {
+                    self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
+                }),
+        )
+        .await;
+        // A transparent-capture proxy inside the local sandbox cannot write
+        // the daemon database, so its note claims events through a drain
+        // endpoint outside: the one an enclosing `ah sandbox` handed down,
+        // else one bound here.
+        #[cfg(target_os = "linux")]
+        let mut proxy_note_drain_endpoint = None;
+        #[cfg(target_os = "linux")]
+        let proxy_runs_in_local_sandbox = self.sandbox
+            && self.sandbox_type == "local"
+            && self.request_capture_should_wrap_agent(agent_software);
+        if let Some(spec) = self.proxy_note.as_mut() {
+            if let Some(socket) = inherited_proxy_drain_socket.as_ref() {
+                tracing::info!(
+                    component = "ah-cli",
+                    operation = "proxy_note",
+                    session_id = %spec.session_id,
+                    socket = %socket.display(),
+                    "the proxy note claims through the drain endpoint its enclosing launcher hosts"
+                );
+                spec.endpoint = Some(socket.clone());
+            } else {
+                #[cfg(target_os = "linux")]
+                if proxy_runs_in_local_sandbox {
+                    proxy_note_drain_endpoint = bind_proxy_note_drain_endpoint(spec);
+                }
+            }
+        }
+
+        // The session's own `ah agent monitor` runs inside the agent's
+        // sandbox, which may deny it the database write, and the note and the
+        // monitor bootstrap rely on the rows it writes (presence, and before
+        // every write how far it is about to deliver) to never deliver one
+        // event twice or start a second monitor. So it records them through a
+        // monitor drain endpoint bound outside the sandbox: the one an
+        // enclosing `ah sandbox` hands down, else, for this arm's own Linux
+        // local sandbox, one bound here. It reaches the monitor through the
+        // agent's environment. A session whose monitor would have neither
+        // that route nor the database write gets no note: delivering it would
+        // duplicate every event the monitor streams.
+        #[cfg(target_os = "linux")]
+        let mut monitor_drain_endpoint = None;
+        let monitor_socket = if self.proxy_note.is_some() || self.monitor_bootstrap.is_some() {
+            match inherited_monitor_socket.clone() {
+                Some(socket) => Some(socket),
+                #[cfg(target_os = "linux")]
+                None if self.sandbox && self.sandbox_type == "local" => {
+                    monitor_drain_endpoint =
+                        session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
+                    monitor_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        match (monitor_socket.as_ref(), session_binding.as_ref()) {
+            (Some(socket), Some(binding)) => {
+                config = config
+                    .env(
+                        crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+                        socket.to_string_lossy().into_owned(),
+                    )
+                    .env(
+                        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                        binding.session_id(),
+                    );
+            }
+            _ => {
+                // Only Linux's local sandbox is one this arm builds around
+                // the agent with the write denied; the other arms leave the
+                // agent this process's own access (`own_monitor_can_record`).
+                let agent_in_local_sandbox =
+                    cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+                if let Some(spec) = self.proxy_note.as_ref() {
+                    if !own_monitor_can_record(agent_in_local_sandbox, &spec.database).await {
+                        tracing::warn!(
+                            component = "ah-cli",
+                            operation = "proxy_note",
+                            session_id = %spec.session_id,
+                            "the session's own ah agent monitor could record neither its \
+                             presence nor its deliveries (no monitor endpoint, and the daemon \
+                             database is not writable here), so the Active Proxy note is \
+                             withheld: it would deliver every event the monitor streams"
+                        );
+                        self.proxy_note = None;
+                        #[cfg(target_os = "linux")]
+                        {
+                            proxy_note_drain_endpoint = None;
+                        }
+                    }
+                }
+            }
+        }
 
         // Handle LLM API proxy configuration.
         if let Some(proxy_url) = &self.llm_api_proxy_url {
@@ -5907,6 +6590,14 @@ impl AgentStartArgs {
             .await?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
+        }
+
+        // RAR4: a resumed session's credentials (and its proxy, seeded with
+        // the persisted policy) are in place — Resuming -> Live.
+        if self.launch_affinity.rebound_account.is_some() {
+            if let Some(record) = session_record.as_ref() {
+                launch_affinity.mark_live(&record.id).await;
+            }
         }
 
         // Request broker (M3 sudo + EG0/EG2a domain): the ONE guest↔host request
@@ -6531,6 +7222,64 @@ impl AgentStartArgs {
                          directory read-only"
                     );
                     ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
+                }
+                // The notification hook's drain endpoint, bound before the
+                // hook was installed (see where `session_binding` is computed).
+                // Without its directory the hook inside cannot connect, falls
+                // back to the database, and in a static posture that write is
+                // denied.
+                let drain_dir = notification_drain_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_dir().to_path_buf())
+                    .or_else(|| {
+                        inherited_drain_socket
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                    });
+                if let Some(drain_dir) = drain_dir {
+                    tracing::info!(
+                        socket_dir = %drain_dir.display(),
+                        "Linux sandbox: carrying the notification drain endpoint's directory \
+                         read-only"
+                    );
+                    ipc_endpoint_dirs.push(drain_dir);
+                }
+                // The Active Proxy note's endpoint (M5), for the
+                // transparent-capture proxy running in here with the agent.
+                let proxy_drain_dir = proxy_note_drain_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_dir().to_path_buf())
+                    .or_else(|| {
+                        inherited_proxy_drain_socket
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                    });
+                if let Some(proxy_drain_dir) = proxy_drain_dir {
+                    tracing::info!(
+                        socket_dir = %proxy_drain_dir.display(),
+                        "Linux sandbox: carrying the proxy note's drain endpoint directory \
+                         read-only"
+                    );
+                    ipc_endpoint_dirs.push(proxy_drain_dir);
+                }
+                // The session's own monitor's endpoint (M5): without its
+                // directory the monitor inside cannot record, and the note
+                // would deliver what it streams.
+                let monitor_dir = monitor_drain_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_dir().to_path_buf())
+                    .or_else(|| {
+                        monitor_socket.as_deref().and_then(Path::parent).map(Path::to_path_buf)
+                    });
+                if let Some(monitor_dir) = monitor_dir {
+                    tracing::info!(
+                        socket_dir = %monitor_dir.display(),
+                        "Linux sandbox: carrying the session monitor endpoint's directory \
+                         read-only"
+                    );
+                    ipc_endpoint_dirs.push(monitor_dir);
                 }
                 if let Some(socket) = session_fork_socket.as_ref() {
                     if let Some(dir) = socket.parent() {
@@ -7241,7 +7990,7 @@ impl AgentStartArgs {
 
         let auth_mode_str =
             Self::proxy_auth_mode_str(credential_materials.credential_info.auth_mode);
-        let provider_headers = Self::proxy_headers_for_credential(
+        let provider_headers = ah_credentials::provider_headers::provider_headers(
             provider_name,
             &credential_materials.credential_info,
         );
@@ -7252,7 +8001,7 @@ impl AgentStartArgs {
             .map(|(index, credential)| {
                 json!({
                     "account_name": credential.account_name,
-                    "headers": Self::proxy_headers_for_credential(
+                    "headers": ah_credentials::provider_headers::provider_headers(
                         credential.provider_kind.name(),
                         &credential.credential_info,
                     ),
@@ -7265,6 +8014,20 @@ impl AgentStartArgs {
             credential_materials.dynamic_credential_source.is_some();
         let auto_switch_enabled =
             alternate_credential_count > 0 || dynamic_credential_source_enabled;
+
+        // RAR5: the wait-out threshold and the session the proxy session
+        // serves, so a rate/usage limit is waited out or switched within the
+        // session's policy, and the switch re-binds its durable account.
+        let wait_out = self.resolved_wait_out()?;
+        let rate_limit_wait_out = llm_api_proxy::rate_limit_wait::RateLimitWaitSettings {
+            wait_out_session_limit_up_to_secs: Some(wait_out.threshold.as_secs()),
+            agent: Some(agent_software),
+        };
+        let session_account_binding = self.proxy_session_account_binding(
+            &credential_materials,
+            resolved_credentials,
+            repo_llm_policy,
+        );
 
         // Prepare session with proxy using new API format
         let client = Client::new();
@@ -7284,7 +8047,15 @@ impl AgentStartArgs {
             ],
             "model_mappings": model_mappings,
             "default_provider": provider_name,
-            "auto_switch_enabled": auto_switch_enabled
+            "auto_switch_enabled": auto_switch_enabled,
+            "rate_limit_wait_out": rate_limit_wait_out,
+            "session_account_binding": session_account_binding,
+            // Agent Notification Channel M9: the proxy bootstraps `ah agent
+            // monitor` on this session's first request (`null`: it does not).
+            "monitor_bootstrap": self.monitor_bootstrap,
+            // Agent Notification Channel M5: the proxy appends the session's
+            // queued events to its responses (`null`: it does not).
+            "proxy_note": self.proxy_note
         });
 
         let response = client
@@ -7319,6 +8090,75 @@ impl AgentStartArgs {
         }
 
         Ok(session_api_key)
+    }
+
+    /// The launch's `wait-out-session-limit-up-to` (flag, then
+    /// `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`, then the merged
+    /// configuration, then 15m).
+    fn resolved_wait_out(&self) -> anyhow::Result<crate::agent::wait_out::ResolvedWaitOut> {
+        use crate::agent::wait_out::{
+            WAIT_OUT_ENV, configured_wait_out, resolve_wait_out_threshold,
+        };
+        let env = std::env::var(WAIT_OUT_ENV).ok();
+        // The configuration is only consulted when neither override is set.
+        let config = if self.wait_out_session_limit_up_to.is_none()
+            && env.as_deref().is_none_or(|value| value.trim().is_empty())
+        {
+            let start = match &self.cwd {
+                Some(cwd) => cwd.clone(),
+                None => std::env::current_dir().context("reading the working directory")?,
+            };
+            let root = config_core::paths::discover_repo_root(&start).unwrap_or(start);
+            crate::config::load_config(Some(&root.to_string_lossy()), None, None)
+                .context("loading credentials.switching.wait-out-session-limit-up-to")?
+                .resolved_json
+        } else {
+            serde_json::Value::Null
+        };
+        let resolved = resolve_wait_out_threshold(
+            self.wait_out_session_limit_up_to.as_deref(),
+            env.as_deref(),
+            configured_wait_out(&config),
+        )?;
+        tracing::info!(
+            threshold_secs = resolved.threshold.as_secs(),
+            source = ?resolved.source,
+            "Resolved wait-out-session-limit-up-to for the session's credential switcher"
+        );
+        Ok(resolved)
+    }
+
+    /// The `/prepare-session` `session_account_binding`: the session row the
+    /// proxy session updates and the policy it switches within. `None` for an
+    /// environment-credential launch (no stored account to bind).
+    fn proxy_session_account_binding(
+        &self,
+        credential_materials: &ProxyCredentialSessionMaterials,
+        resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> Option<llm_api_proxy::rate_limit_wait::SessionAccountBinding> {
+        let ResolvedCredentials::Account(account) = resolved_credentials else {
+            return None;
+        };
+        let registry = self.launch_affinity.registry.clone();
+        Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
+            session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
+            database: registry.map(|registry| registry.database),
+            org_id: None,
+            associated_account: Some(credential_materials.primary_account_name.clone()),
+            provider: credential_materials
+                .provider_kind
+                .upstream_provider()
+                .map(|provider| provider.id().to_string()),
+            permitted_accounts: Self::proxy_permitted_accounts(
+                account.as_ref(),
+                repo_llm_policy,
+                self.launch_affinity.persisted.as_ref(),
+            ),
+            preferred_accounts: repo_llm_policy
+                .map(|policy| policy.preferred_accounts.clone())
+                .unwrap_or_default(),
+        })
     }
 
     async fn proxy_credential_materials(
@@ -7413,23 +8253,52 @@ impl AgentStartArgs {
             "auth_mode": Self::proxy_auth_mode_str(auth_mode),
             "credentials_storage_path": credentials_storage_path,
             "primary_credential_path": primary_credential_path,
-            "permitted_accounts": Self::proxy_permitted_accounts(primary_account, repo_llm_policy),
+            "permitted_accounts": Self::proxy_permitted_accounts(
+                primary_account,
+                repo_llm_policy,
+                self.launch_affinity.persisted.as_ref(),
+            ),
+            "preferred_accounts": repo_llm_policy
+                .map(|policy| policy.preferred_accounts.clone())
+                .unwrap_or_default(),
         }))
     }
 
     /// The account labels of `primary_account`'s agent that the repository
     /// policy permits, for the proxy's dynamic credential reload; `None`
-    /// (unrestricted) without a policy.
+    /// (unrestricted) without a policy. A continuation's persisted
+    /// (cumulative) policy narrows it further (`RAR4`): the resumed proxy is
+    /// seeded with the session's persisted `EffectiveRepoLlmPolicy`.
     fn proxy_permitted_accounts(
         primary_account: &ah_credentials::Account,
         repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+        persisted: Option<&ah_domain_types::SessionAccountAffinity>,
     ) -> Option<Vec<String>> {
-        repo_llm_policy.map(|policy| {
+        let from_policy: Option<Vec<String>> = repo_llm_policy.map(|policy| {
             policy
                 .permitted_for_agent(primary_account.agent.cli_arg())
                 .map(|account| account.name.clone())
                 .collect()
-        })
+        });
+        let persisted_accounts = persisted.and_then(|affinity| {
+            affinity.effective_allowed_accounts.as_ref().map(|allowed| {
+                let mut labels: Vec<String> = Vec::new();
+                for token in allowed {
+                    let label = ah_domain_types::account_label(token).to_string();
+                    if !labels.contains(&label) {
+                        labels.push(label);
+                    }
+                }
+                labels
+            })
+        });
+        match (from_policy, persisted_accounts) {
+            (Some(policy), Some(persisted)) => {
+                Some(policy.into_iter().filter(|name| persisted.contains(name)).collect())
+            }
+            (Some(policy), None) => Some(policy),
+            (None, persisted) => persisted,
+        }
     }
 
     async fn proxy_alternate_credentials(
@@ -7453,7 +8322,12 @@ impl AgentStartArgs {
             }
             // A switching alternate receives the same repository content as the
             // primary, so it must be permitted by the governed repositories.
-            if repo_llm_policy.is_some_and(|policy| !policy.permits_account(&account)) {
+            if repo_llm_policy.is_some_and(|policy| !policy.permits_account(&account))
+                || !crate::agent::session_affinity::persisted_permits(
+                    self.launch_affinity.persisted.as_ref(),
+                    &account,
+                )
+            {
                 tracing::info!(
                     account = %account.name,
                     agent = ?account.agent,
@@ -7533,385 +8407,11 @@ impl AgentStartArgs {
                 )
             })?;
 
-        Ok(Self::proxy_credential_from_stored_credentials(
-            account.agent,
-            &material.credentials,
-        ))
-    }
-
-    fn proxy_credential_from_stored_credentials(
-        agent_software: AgentSoftware,
-        credentials: &serde_json::Value,
-    ) -> Option<(ProxyProviderKind, AgentCredentialInfo)> {
-        match agent_software {
-            AgentSoftware::Claude => Self::claude_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::Anthropic, credential)),
-            AgentSoftware::Codex => Self::codex_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
-            AgentSoftware::Gemini => Self::gemini_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::Google, credential)),
-            AgentSoftware::Opencode => Self::opencode_proxy_credential_info(credentials),
-            AgentSoftware::Qwen => Self::qwen_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
-            AgentSoftware::Goose => Self::goose_proxy_credential_info(credentials),
-            AgentSoftware::Grok => Self::grok_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::OpenAi, credential)),
-            AgentSoftware::AntiGravity => None,
-            AgentSoftware::CursorCli | AgentSoftware::Cursor => {
-                Self::cursor_proxy_credential_info(credentials)
-                    .map(|credential| (ProxyProviderKind::Cursor, credential))
-            }
-            AgentSoftware::Copilot => Self::copilot_proxy_credential_info(credentials)
-                .map(|credential| (ProxyProviderKind::GitHub, credential)),
-            _ => None,
-        }
-    }
-
-    fn claude_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        if let Some(token) = Self::json_string_at(credentials, &["claudeAiOauth", "accessToken"]) {
-            return Some(AgentCredentialInfo::oauth_subscription(token));
-        }
-        // An `ah credentials mint` setup-token account (CM1): the token is a
-        // subscription OAuth token carried under its environment-variable name.
-        if let Some(token) = Self::claude_setup_token(credentials) {
-            return Some(AgentCredentialInfo::oauth_subscription(token));
-        }
-
-        let token = Self::json_string_at(credentials, &["api_key"])
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["primaryApiKey"]))?;
-
-        if token.starts_with("sk-ant-oat01-") {
-            Some(AgentCredentialInfo::oauth_subscription(token))
-        } else {
-            Some(AgentCredentialInfo::api_key(token))
-        }
-    }
-
-    fn codex_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
-        if let Some(api_key) = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-        {
-            return Some(AgentCredentialInfo::api_key(api_key));
-        }
-
-        let auth_mode = Self::json_string_at(credentials, &["auth_mode"]);
-        let access_token = Self::json_string_at(credentials, &["oauth", "access_token"])
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["accessToken"]));
-
-        let access_token = access_token?;
-
-        if !auth_mode.as_deref().is_some_and(Self::codex_auth_mode_is_chatgpt_subscription) {
-            tracing::warn!(
-                "Stored Codex OAuth credentials without a known ChatGPT auth_mode cannot be exchanged in the proxy; using subscription token directly"
-            );
-        }
-
-        let mut credential = AgentCredentialInfo::oauth_subscription(access_token);
-        if let Some(account_id) = Self::json_string_at(credentials, &["chatgpt_account_id"])
-            .or_else(|| Self::json_string_at(credentials, &["oauth", "chatgpt_account_id"]))
-            .or_else(|| Self::json_string_at(credentials, &["oauth", "account_id"]))
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "chatgpt_account_id"]))
-            .or_else(|| Self::json_string_at(credentials, &["tokens", "account_id"]))
-        {
-            credential = credential.with_chatgpt_account_id(account_id);
-        }
-        Some(credential)
-    }
-
-    fn codex_auth_mode_is_chatgpt_subscription(auth_mode: &str) -> bool {
-        matches!(
-            auth_mode,
-            "oauth_subscription" | "chatgpt" | "chatgptAuthTokens"
-        )
-    }
-
-    fn gemini_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        Self::json_string_at(credentials, &["GEMINI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOGLE_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .map(AgentCredentialInfo::api_key)
-    }
-
-    fn opencode_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<(ProxyProviderKind, AgentCredentialInfo)> {
-        if let Some(key) = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["openai", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "openai", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "openai", "key"]))
-        {
-            return Some((ProxyProviderKind::OpenAi, AgentCredentialInfo::api_key(key)));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "anthropic", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "anthropic", "key"]))
-        {
-            return Some((
-                ProxyProviderKind::Anthropic,
-                AgentCredentialInfo::api_key(key),
-            ));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["GOOGLE_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GEMINI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "google", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["providers", "google", "key"]))
-        {
-            return Some((ProxyProviderKind::Google, AgentCredentialInfo::api_key(key)));
-        }
-
-        Self::json_string_at(credentials, &["OPENCODE_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .map(|key| (ProxyProviderKind::OpenAi, AgentCredentialInfo::api_key(key)))
-    }
-
-    fn qwen_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
-        Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["QWEN_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["security", "auth", "apiKey"]))
-            .map(AgentCredentialInfo::api_key)
-    }
-
-    fn goose_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<(ProxyProviderKind, AgentCredentialInfo)> {
-        if let Some(key) = Self::json_string_at(credentials, &["OPENAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_OPENAI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["openai", "key"]))
-        {
-            return Some((ProxyProviderKind::OpenAi, AgentCredentialInfo::api_key(key)));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["ANTHROPIC_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_ANTHROPIC_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["anthropic", "key"]))
-        {
-            return Some((
-                ProxyProviderKind::Anthropic,
-                AgentCredentialInfo::api_key(key),
-            ));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["GOOGLE_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GEMINI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_GOOGLE_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_GEMINI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["google", "key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["gemini", "key"]))
-        {
-            return Some((ProxyProviderKind::Google, AgentCredentialInfo::api_key(key)));
-        }
-
-        if let Some(key) = Self::json_string_at(credentials, &["OPENROUTER_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GOOSE_OPENROUTER_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["openrouter", "api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["openrouter", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["openrouter", "key"]))
-        {
-            return Some((
-                ProxyProviderKind::OpenRouter,
-                AgentCredentialInfo::api_key(key),
-            ));
-        }
-
-        let provider_kind =
-            Self::goose_provider_hint(credentials).unwrap_or(ProxyProviderKind::OpenAi);
-        Self::json_string_at(credentials, &["GOOSE_PROVIDER__API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-            .map(|key| (provider_kind, AgentCredentialInfo::api_key(key)))
-    }
-
-    fn grok_proxy_credential_info(credentials: &serde_json::Value) -> Option<AgentCredentialInfo> {
-        if let Some(key) = Self::json_string_at(credentials, &["XAI_API_KEY"])
-            .or_else(|| Self::json_string_at(credentials, &["GROK_CODE_XAI_API_KEY"]))
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["apiKey"]))
-        {
-            return Some(AgentCredentialInfo::api_key(key));
-        }
-
-        if let Some(token) = Self::json_string_at(credentials, &["access_token"])
-            .or_else(|| Self::json_string_at(credentials, &["accessToken"]))
-            .or_else(|| Self::json_string_at(credentials, &["key"]))
-        {
-            return Some(AgentCredentialInfo::oauth_subscription(token));
-        }
-
-        if let Some(entries) = credentials.as_object() {
-            for entry in entries.values() {
-                for field in ["XAI_API_KEY", "GROK_CODE_XAI_API_KEY", "api_key", "apiKey"] {
-                    if let Some(key) = entry.get(field).and_then(|value| value.as_str()) {
-                        if !key.trim().is_empty() {
-                            return Some(AgentCredentialInfo::api_key(key.to_string()));
-                        }
-                    }
-                }
-
-                for field in ["key", "access_token", "accessToken"] {
-                    if let Some(token) = entry.get(field).and_then(|value| value.as_str()) {
-                        if !token.trim().is_empty() {
-                            return Some(AgentCredentialInfo::oauth_subscription(
-                                token.to_string(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        None
-    }
-
-    fn cursor_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        if let Some(token) = Self::json_string_at(credentials, &["accessToken"])
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth", "accessToken"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth/accessToken"]))
-            .or_else(|| Self::json_string_at(credentials, &["CURSOR_ACCESS_TOKEN"]))
-        {
-            return Some(AgentCredentialInfo::bearer_token(token));
-        }
-
-        Self::json_string_at(credentials, &["apiKey"])
-            .or_else(|| Self::json_string_at(credentials, &["api_key"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth", "apiKey"]))
-            .or_else(|| Self::json_string_at(credentials, &["cursorAuth/apiKey"]))
-            .map(AgentCredentialInfo::api_key)
-    }
-
-    fn copilot_proxy_credential_info(
-        credentials: &serde_json::Value,
-    ) -> Option<AgentCredentialInfo> {
-        Self::json_string_at(credentials, &["oauth_token"])
-            .or_else(|| Self::json_string_at(credentials, &["access_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["github_token"]))
-            .or_else(|| Self::json_string_at(credentials, &["GITHUB_TOKEN"]))
-            .or_else(|| Self::copilot_token_from_config(credentials))
-            .map(AgentCredentialInfo::bearer_token)
-    }
-
-    fn copilot_token_from_config(credentials: &serde_json::Value) -> Option<String> {
-        let tokens = credentials.get("copilot_tokens")?.as_object()?;
-
-        if let Some(login) = credentials.get("last_logged_in_user").and_then(|value| value.as_str())
-        {
-            let key = format!("https://github.com:{login}");
-            if let Some(token) = tokens
-                .get(&key)
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-            {
-                return Some(token.to_string());
-            }
-        }
-
-        if let Some(user) =
-            credentials.get("last_logged_in_user").and_then(|value| value.as_object())
-        {
-            if let Some(login) = user.get("login").and_then(|value| value.as_str()) {
-                let host = user
-                    .get("host")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("https://github.com");
-                let key = format!("{host}:{login}");
-                if let Some(token) = tokens
-                    .get(&key)
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|token| !token.is_empty())
-                {
-                    return Some(token.to_string());
-                }
-            }
-        }
-
-        if let Some(token) = credentials
-            .get("logged_in_users")
-            .and_then(|value| value.as_array())
-            .into_iter()
-            .flatten()
-            .filter_map(|user| user.as_object())
-            .find_map(|user| {
-                let login = user.get("login").and_then(|value| value.as_str())?;
-                let host = user
-                    .get("host")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("https://github.com");
-                let key = format!("{host}:{login}");
-                tokens
-                    .get(&key)
-                    .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .filter(|token| !token.is_empty())
-                    .map(str::to_string)
-            })
-        {
-            return Some(token);
-        }
-
-        tokens
-            .values()
-            .filter_map(|value| value.as_str())
-            .map(str::trim)
-            .find(|token| !token.is_empty())
-            .map(str::to_string)
-    }
-
-    fn goose_provider_hint(credentials: &serde_json::Value) -> Option<ProxyProviderKind> {
-        let provider = Self::json_string_at(credentials, &["GOOSE_PROVIDER"])
-            .or_else(|| Self::json_string_at(credentials, &["provider"]))
-            .or_else(|| Self::json_string_at(credentials, &["PROVIDER"]))?;
-
-        match provider.to_ascii_lowercase().as_str() {
-            "openai" => Some(ProxyProviderKind::OpenAi),
-            "anthropic" | "claude" => Some(ProxyProviderKind::Anthropic),
-            "google" | "gemini" => Some(ProxyProviderKind::Google),
-            "openrouter" => Some(ProxyProviderKind::OpenRouter),
-            _ => None,
-        }
-    }
-
-    /// The `CLAUDE_CODE_OAUTH_TOKEN` of a setup-token account payload
-    /// (`ah_credentials::setup_token_credential_json`), if this is one.
-    fn claude_setup_token(credentials: &serde_json::Value) -> Option<String> {
-        Self::json_string_at(
-            credentials,
-            &[ah_credentials::login_driver::CLAUDE_SETUP_TOKEN_ENV],
+        Ok(
+            ah_credentials::provider_headers::credential_info_from_stored(
+                account.agent,
+                &material.credentials,
+            ),
         )
     }
 
@@ -7956,19 +8456,6 @@ impl AgentStartArgs {
         Ok(true)
     }
 
-    fn json_string_at(credentials: &serde_json::Value, path: &[&str]) -> Option<String> {
-        let mut value = credentials;
-        for segment in path {
-            value = value.get(*segment)?;
-        }
-
-        value
-            .as_str()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    }
-
     fn proxy_auth_mode_str(auth_mode: AgentAuthMode) -> &'static str {
         match auth_mode {
             AgentAuthMode::ApiKey => "api_key",
@@ -8009,37 +8496,6 @@ impl AgentStartArgs {
             .iter()
             .map(|pattern| json!({ "source_pattern": pattern, "provider": provider }))
             .collect()
-    }
-
-    fn proxy_headers_for_credential(
-        provider_name: &str,
-        credential_info: &AgentCredentialInfo,
-    ) -> HashMap<String, String> {
-        let mut headers = HashMap::new();
-
-        match (provider_name, credential_info.auth_mode) {
-            ("anthropic", AgentAuthMode::ApiKey) => {
-                headers.insert("x-api-key".to_string(), credential_info.token.clone());
-            }
-            ("google", AgentAuthMode::ApiKey) => {
-                headers.insert("x-goog-api-key".to_string(), credential_info.token.clone());
-                headers.insert("x-api-key".to_string(), credential_info.token.clone());
-            }
-            _ => {
-                headers.insert(
-                    "authorization".to_string(),
-                    format!("Bearer {}", credential_info.token),
-                );
-            }
-        }
-
-        if credential_info.is_oauth() {
-            if let Some(account_id) = &credential_info.chatgpt_account_id {
-                headers.insert("chatgpt-account-id".to_string(), account_id.clone());
-            }
-        }
-
-        headers
     }
 
     /// Validate command-line arguments
@@ -8879,6 +9335,25 @@ impl AgentStartArgs {
         crate::extras::extras_store_roots()
     }
 
+    /// Adopt the session this launch runs as, then bind the session's
+    /// notification readers (the M4 hook, the M9 monitor bootstrap) to it
+    /// ([`notification_hook_binding`]).
+    ///
+    /// The order is the point. Sub-session reporting may have minted this
+    /// launch a session of its own — a nested launch that inherited its
+    /// parent's `AH_SESSION_ID` gets a new id in `config` — and a binding made
+    /// before adopting it would name the parent: the child agent's hook would
+    /// drain, and its monitor would stream, the parent's queue.
+    fn bind_launch_session(
+        &mut self,
+        config: &AgentLaunchConfig,
+        database: anyhow::Result<PathBuf>,
+        tenant: &str,
+    ) -> Option<ah_agents::notification_capability::HookBinding> {
+        self.apply_reporting_launch_config(config);
+        notification_hook_binding(self.session_id.as_deref(), database, tenant)
+    }
+
     /// Bind the durable artifact subtree on every sandbox path before entry.
     fn apply_reporting_launch_config(&mut self, config: &AgentLaunchConfig) {
         if let Some((_, id)) = config.env_vars.iter().find(|(key, _)| key == "AH_SESSION_ID") {
@@ -9015,7 +9490,11 @@ impl AgentStartArgs {
                             // Disable default credential copying since we've already set them up
                             config = config.copy_credentials(false);
                             let claude_setup_token = (account.agent == AgentSoftware::Claude)
-                                .then(|| Self::claude_setup_token(&projection.credentials))
+                                .then(|| {
+                                    ah_credentials::provider_headers::claude_setup_token(
+                                        &projection.credentials,
+                                    )
+                                })
                                 .flatten();
                             if let Some(token) = claude_setup_token {
                                 // A minted setup-token account authenticates through
@@ -9042,10 +9521,12 @@ impl AgentStartArgs {
                                 )
                             {
                                 if let Some(credential) =
-                                    Self::codex_proxy_credential_info(&projection.credentials)
-                                        .filter(|credential| {
-                                            credential.auth_mode == AgentAuthMode::ApiKey
-                                        })
+                                    ah_credentials::provider_headers::codex_credential_info(
+                                        &projection.credentials,
+                                    )
+                                    .filter(|credential| {
+                                        credential.auth_mode == AgentAuthMode::ApiKey
+                                    })
                                 {
                                     // Codex strips native auth.json when a custom
                                     // endpoint is selected, to exclude OAuth's
@@ -9059,10 +9540,12 @@ impl AgentStartArgs {
                             }
                             if account.agent == AgentSoftware::Grok {
                                 if let Some(credential) =
-                                    Self::grok_proxy_credential_info(&projection.credentials)
-                                        .filter(|credential| {
-                                            credential.auth_mode == AgentAuthMode::ApiKey
-                                        })
+                                    ah_credentials::provider_headers::grok_credential_info(
+                                        &projection.credentials,
+                                    )
+                                    .filter(|credential| {
+                                        credential.auth_mode == AgentAuthMode::ApiKey
+                                    })
                                 {
                                     config = config.env("XAI_API_KEY", credential.token);
                                 }
@@ -9427,10 +9910,54 @@ impl AgentStartArgs {
         })
     }
 
+    /// Fill [`Self::launch_affinity`] from the daemon session registry
+    /// (`RAR4`): the live per-account load, and for a continuation its
+    /// persisted policy and the account
+    /// [`crate::agent::session_affinity::LaunchAccountAffinity::rebind_continuation`]
+    /// re-binds (moving a `Dormant` session to `Resuming`). An explicit
+    /// `--account`, or a custom `--llm-api` endpoint, is the caller's choice
+    /// and is not overridden; the persisted policy still constrains it.
+    async fn prepare_launch_affinity(
+        &mut self,
+        launch_affinity: &crate::agent::session_affinity::LaunchAccountAffinity,
+        session_record: Option<&ah_local_db::SessionRecord>,
+    ) -> anyhow::Result<()> {
+        self.launch_affinity.live_session_counts =
+            launch_affinity.live_session_counts(session_record).await;
+        let Some(record) = session_record else {
+            return Ok(());
+        };
+        let persisted = record.account_affinity();
+        if persisted.associated_account.is_some()
+            || persisted.effective_allowed_accounts.is_some()
+            || persisted.effective_allowed_providers.is_some()
+        {
+            self.launch_affinity.persisted = Some(persisted);
+        }
+        if self.account.is_some() || self.should_skip_stored_credentials_for_custom_llm_api() {
+            return Ok(());
+        }
+        let credentials_config = self.load_credentials_config()?;
+        if let Some(binding) = launch_affinity
+            .rebind_continuation(
+                record,
+                &credentials_config,
+                &self.agent,
+                &self.launch_affinity.live_session_counts,
+            )
+            .await?
+        {
+            self.launch_affinity.persisted = Some(binding.affinity.clone());
+            self.launch_affinity.rebound_account = Some(binding.account);
+        }
+        Ok(())
+    }
+
     /// Resolve credentials using the M5 priority chain.
     ///
     /// This method implements the account resolution priority:
-    /// 1. Explicit CLI flag (`--account <name>`)
+    /// 1. Explicit CLI flag (`--account <name>`), else the account a
+    ///    continuation re-bound ([`Self::prepare_launch_affinity`])
     /// 2. Config defaults (`credentials.defaults.<agent>`)
     /// 3. Most-recent active account for agent type
     /// 4. Interactive prompt (if multiple accounts, no default)
@@ -9476,12 +10003,19 @@ impl AgentStartArgs {
         }
 
         let resolution_config = AccountResolutionConfig {
-            explicit_account: self.account.clone(),
+            // An explicit `--account` wins; a continuation otherwise resolves
+            // the account its persisted affinity re-bound.
+            explicit_account: self
+                .account
+                .clone()
+                .or_else(|| self.launch_affinity.rebound_account.clone()),
             agent: self.agent,
             // Allow interactive prompts in interactive (non-batch) mode
             allow_interactive: !self.non_interactive,
             task_account_hint: None, // Task metadata would be passed here if available
             repo_policy: repo_llm_policy.cloned(),
+            live_session_counts: self.launch_affinity.live_session_counts.clone(),
+            persisted_affinity: self.launch_affinity.persisted.clone(),
         };
 
         resolve_account(&credentials_config, &resolution_config)
@@ -9943,8 +10477,14 @@ impl AgentStartArgs {
         agent_home_credentials: &serde_json::Value,
     ) -> bool {
         match (
-            Self::proxy_credential_from_stored_credentials(agent, registry_credentials),
-            Self::proxy_credential_from_stored_credentials(agent, agent_home_credentials),
+            ah_credentials::provider_headers::credential_info_from_stored(
+                agent,
+                registry_credentials,
+            ),
+            ah_credentials::provider_headers::credential_info_from_stored(
+                agent,
+                agent_home_credentials,
+            ),
         ) {
             (
                 Some((registry_provider, registry_credential)),
@@ -9968,7 +10508,7 @@ impl AgentStartArgs {
         credentials: &serde_json::Value,
         path: &[&str],
     ) {
-        if let Some(value) = Self::json_string_at(credentials, path) {
+        if let Some(value) = ah_credentials::provider_headers::json_string_at(credentials, path) {
             let value = value.trim().to_ascii_lowercase();
             if !value.is_empty() {
                 identities.insert(value);
@@ -10490,14 +11030,14 @@ impl AgentStartArgs {
         }
 
         let credentials_for_agent_home = if account.agent == AgentSoftware::Grok {
-            match Self::grok_proxy_credential_info(&material.credentials) {
+            match ah_credentials::provider_headers::grok_credential_info(&material.credentials) {
                 Some(credential) if credential.auth_mode == AgentAuthMode::ApiKey => {
                     serde_json::json!({})
                 }
                 _ => material.credentials.clone(),
             }
         } else if account.agent == AgentSoftware::Claude
-            && Self::claude_setup_token(&material.credentials).is_some()
+            && ah_credentials::provider_headers::claude_setup_token(&material.credentials).is_some()
         {
             // A setup-token is delivered as `CLAUDE_CODE_OAUTH_TOKEN` in the
             // launch environment, not as `.claude/.credentials.json` (whose
@@ -13907,6 +14447,9 @@ fn task_event_to_session_event(
             options,
             ts.timestamp_millis() as u64,
         )),
+        CoreSessionEvent::SessionAccount { event, ts } => Some(
+            ApiSessionEvent::from_account_event(event, ts.timestamp_millis() as u64),
+        ),
     }
 }
 

@@ -19,7 +19,6 @@
 //! environment fallback is refused rather than launching on ambient
 //! credentials nobody can attribute to a permitted account.
 
-use crate::agent::credential_selection::select_credential_with_repo_policy;
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::{
     Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
@@ -55,18 +54,33 @@ pub struct AccountResolutionConfig {
     /// (`GovernedRepos(S)`), when the launch has any. `None` leaves selection
     /// unconstrained (no repository content, or no policy configured).
     pub repo_policy: Option<EffectiveRepoLlmPolicy>,
+    /// Live AH-managed sessions per account (`RAR4`), from the daemon session
+    /// registry: the scored policy weighs each candidate by its real load.
+    /// Empty when no registry is reachable.
+    pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// The session's persisted account affinity, for a continuation of a
+    /// session that already ran (`RAR4`): its cumulative repository LLM policy
+    /// narrows every choice here exactly like [`Self::repo_policy`] does.
+    pub persisted_affinity: Option<ah_domain_types::SessionAccountAffinity>,
 }
 
 impl AccountResolutionConfig {
-    /// Whether the repository policy permits `account`.
+    /// Whether the repository policy (and the session's persisted policy)
+    /// permits `account`.
     fn permits(&self, account: &Account) -> bool {
         self.repo_policy.as_ref().is_none_or(|policy| policy.permits_account(account))
+            && crate::agent::session_affinity::persisted_permits(
+                self.persisted_affinity.as_ref(),
+                account,
+            )
     }
 
-    /// Whether the repository policy restricts anything, so that ambient
-    /// (unregistered) credentials cannot stand in for a permitted account.
+    /// Whether the repository policy (or the session's persisted policy)
+    /// restricts anything, so that ambient (unregistered) credentials cannot
+    /// stand in for a permitted account.
     fn policy_restricts(&self) -> bool {
         self.repo_policy.as_ref().is_some_and(EffectiveRepoLlmPolicy::restricts)
+            || crate::agent::session_affinity::persisted_restricts(self.persisted_affinity.as_ref())
     }
 }
 
@@ -87,7 +101,21 @@ fn no_permitted_account(
              code, and no permitted account is available; add a permitted account with \
              'ah credentials add', or narrow the session's repositories",
         ),
-        None => anyhow::anyhow!("no permitted account"),
+        None => anyhow::anyhow!(
+            "{}: no account permitted by the session's persisted repository LLM policy \
+             (permitted: {}; history-exposed repositories: {}) is available",
+            ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+            resolution_config
+                .persisted_affinity
+                .as_ref()
+                .and_then(|a| a.effective_allowed_accounts.as_ref())
+                .map_or_else(|| "any".to_string(), |accounts| accounts.join(", ")),
+            resolution_config
+                .persisted_affinity
+                .as_ref()
+                .map(|a| a.history_exposed_repositories.join(", "))
+                .unwrap_or_default()
+        ),
     }
 }
 
@@ -355,10 +383,12 @@ pub async fn resolve_account(
 
     // Repository policy filters the candidates BEFORE the single-account
     // shortcut and any strategy, so neither can reach an excluded account.
-    if let Some(policy) = &resolution_config.repo_policy {
+    if resolution_config.repo_policy.is_some() || resolution_config.persisted_affinity.is_some() {
         let candidates: Vec<String> = active_accounts.iter().map(|a| a.name.clone()).collect();
-        active_accounts.retain(|account| policy.permits_account(account));
-        if active_accounts.is_empty() && (!candidates.is_empty() || policy.restricts()) {
+        active_accounts.retain(|account| resolution_config.permits(account));
+        if active_accounts.is_empty()
+            && (!candidates.is_empty() || resolution_config.policy_restricts())
+        {
             // Either every launchable account is excluded, or there is none
             // and the restricted governed repositories cannot fall back to
             // ambient credentials.
@@ -396,11 +426,12 @@ pub async fn resolve_account(
             }
 
             // Non-interactive or non-default strategy: use configured selection strategy
-            let selected = select_credential_with_repo_policy(
+            let selected = crate::agent::credential_selection::select_credential_with_load(
                 credentials_config,
                 agent,
                 &sorted,
                 resolution_config.repo_policy.as_ref(),
+                &resolution_config.live_session_counts,
             )
             .await
             .context("Failed to select credential")?;
@@ -634,6 +665,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -705,6 +738,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
         assert!(
             matches!(
@@ -838,6 +873,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -856,6 +893,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -879,6 +918,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await;
@@ -905,6 +946,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -936,6 +979,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -974,6 +1019,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -1009,6 +1056,8 @@ mod tests {
             allow_interactive: false,
             task_account_hint: None,
             repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();

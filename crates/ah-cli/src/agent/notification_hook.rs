@@ -6,7 +6,7 @@
 //! § "Tiers", `native-hook`; milestone M4).
 //!
 //! ```text
-//! ah agent notification-hook --format codex|gemini|cline [--session=<id>] [--database=<path>]
+//! ah agent notification-hook --format codex|gemini|cline [--session=<id>] [--database=<path>] [--endpoint=<socket>]
 //! ```
 //!
 //! Agent Harbor installs this command into the coding agent's own hook
@@ -64,6 +64,20 @@
 //! A bound database or organization is never paired with a session from
 //! another source, so a stray one cannot redirect an `AH_SESSION_ID` lookup.
 //!
+//! ## Which route
+//!
+//! Draining advances a cursor in the daemon database — a write the static
+//! Linux sandbox posture denies to the agent. So when the launch bound a
+//! **drain endpoint** ([`crate::notification_drain`]) the hook asks it for the
+//! batch instead: `--endpoint` paired with `--session` (Codex, Cline), or
+//! `GEMINI_CLI_AH_NOTIFICATION_ENDPOINT` paired with the Gemini session
+//! variable, under the same pairing rule as the database. The endpoint is
+//! scoped on the trusted side to the bound session and organization and
+//! drains through the same cursor. Only when it **cannot be reached** (nothing
+//! listening, so nothing was drained) does the hook fall back to the direct
+//! database route; a refusal or a failed exchange delivers nothing in this run
+//! rather than risking a second route.
+//!
 //! ## Tenancy
 //!
 //! As for `ah agent monitor`: the session is resolved within the organization
@@ -78,15 +92,12 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 
 use ah_agents::notification_capability::hook::{render_context, render_output};
-use ah_agents::notification_capability::{
-    HOOK_READER, HookFormat, HookInvocation, HookNotice, MAX_EVENTS_PER_DELIVERY, NOOP_OUTPUT,
-    NoticeTrust,
+use ah_agents::notification_capability::{HookFormat, HookInvocation, HookNotice, NOOP_OUTPUT};
+use anyhow::Result;
+
+use crate::notification_drain::{
+    DrainClientError, DrainResponse, QueueDrain, drain_session_queue, request_drain,
 };
-use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, NotificationEvent, NotificationStore,
-    SqliteAgentSessionRecords, Trust,
-};
-use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
 use tracing::{debug, info, warn};
 
@@ -141,6 +152,14 @@ pub struct AgentNotificationHookArgs {
     /// default.
     #[arg(long, value_name = "PATH")]
     pub database: Option<PathBuf>,
+
+    /// The session-scoped drain endpoint the launch bound outside the agent's
+    /// sandbox. Agent Harbor writes it into the installed hook next to
+    /// `--session`, and it is honoured only with `--session`. Without it: the
+    /// endpoint bound in the agent's environment when that is where the
+    /// session came from, else none (the direct database route).
+    #[arg(long, value_name = "SOCKET")]
+    pub endpoint: Option<PathBuf>,
 }
 
 /// Where the hook finds its session, its organization and its queue —
@@ -154,6 +173,9 @@ pub struct HookEnvironment {
     pub org_id: String,
     /// The daemon database holding the session records and the queue.
     pub database: Option<PathBuf>,
+    /// The drain endpoint bound for the session, preferred over `database`
+    /// (module docs, "Which route").
+    pub endpoint: Option<PathBuf>,
 }
 
 impl HookEnvironment {
@@ -173,10 +195,20 @@ impl HookEnvironment {
             args.database.as_deref(),
             variable,
         );
+        // `--endpoint` travels only with `--session`, the environment endpoint
+        // only with the environment session (`locate_session`), so an endpoint
+        // is never paired with a session from another source.
+        let flag_named_session = args.session.as_deref().is_some_and(|s| !s.trim().is_empty());
+        let endpoint = if flag_named_session {
+            args.endpoint.clone()
+        } else {
+            location.endpoint
+        };
         Self {
             session_id: location.session_id,
             org_id: location.tenant.unwrap_or(org_id),
             database: location.database.or(default_database),
+            endpoint,
         }
     }
 }
@@ -281,7 +313,79 @@ async fn drain(
         );
         return Ok(HookOutcome::noop());
     };
-    let Some(database) = environment.database.as_deref().filter(|path| path.exists()) else {
+    if let Some(socket) = environment.endpoint.as_deref() {
+        match request_drain(socket).await {
+            Ok(DrainResponse::Drained {
+                session_id,
+                notices,
+                remaining,
+            }) => {
+                return Ok(delivered(
+                    format,
+                    event,
+                    &session_id,
+                    &notices,
+                    remaining,
+                    "endpoint",
+                ));
+            }
+            Ok(DrainResponse::Refused { reason }) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "agent_notification_hook",
+                    session_id,
+                    socket = %socket.display(),
+                    "the notification drain endpoint refused the request; delivering nothing: \
+                     {reason}"
+                );
+                return Ok(HookOutcome::noop());
+            }
+            Ok(
+                other @ (DrainResponse::Peeked { .. }
+                | DrainResponse::Claimed { .. }
+                | DrainResponse::Released { .. }
+                | DrainResponse::MonitorRecorded { .. }
+                | DrainResponse::Acknowledged),
+            ) => {
+                // A single-shot drain is never answered with a phase of the
+                // two-phase or the monitor protocol; an endpoint that does is
+                // not the hook's.
+                warn!(
+                    component = "ah-cli",
+                    operation = "agent_notification_hook",
+                    session_id,
+                    socket = %socket.display(),
+                    "the notification drain endpoint answered with another reader's reply; \
+                     delivering nothing: {other:?}"
+                );
+                return Ok(HookOutcome::noop());
+            }
+            Err(error @ DrainClientError::Exchange { .. }) => {
+                // The endpoint may already have drained a batch; taking the
+                // database route now could not duplicate it (one cursor), but
+                // it would mask an endpoint fault, so this run delivers nothing.
+                warn!(
+                    component = "ah-cli",
+                    operation = "agent_notification_hook",
+                    session_id,
+                    "delivering nothing: {error}"
+                );
+                return Ok(HookOutcome::noop());
+            }
+            Err(error @ DrainClientError::Unreachable { .. }) => {
+                // Nothing was drained. The database route is what the agent's
+                // own privileges allow; where the sandbox denies its write it
+                // fails and is logged like any other drain failure.
+                warn!(
+                    component = "ah-cli",
+                    operation = "agent_notification_hook",
+                    session_id,
+                    "falling back to the session database: {error}"
+                );
+            }
+        }
+    }
+    let Some(database) = environment.database.as_deref() else {
         debug!(
             component = "ah-cli",
             operation = "agent_notification_hook",
@@ -290,78 +394,68 @@ async fn drain(
         );
         return Ok(HookOutcome::noop());
     };
-    // `open_at_url` migrates idempotently, as the producers' path does
-    // (`session_progress`): the hook writes its cursor, so it may be the
-    // first writer on a database a pre-0004 binary created. The file exists
-    // (checked above), so nothing is conjured.
-    let store = NotificationStore::open_at_url(&format!("sqlite:{}", database.display()))
-        .await
-        .with_context(|| {
-            format!(
-                "could not open the notification store at {}",
-                database.display()
-            )
-        })?;
-    let records = SqliteAgentSessionRecords::new(store.pool().clone());
-    let Some(target) = records
-        .resolve_within_org(&environment.org_id, session_id)
-        .await
-        .context("could not resolve the session record")?
-    else {
-        debug!(
-            component = "ah-cli",
-            operation = "agent_notification_hook",
+    match drain_session_queue(database, &environment.org_id, session_id).await? {
+        QueueDrain::Drained {
             session_id,
-            "no such session in this organization; nothing to deliver"
-        );
-        return Ok(HookOutcome::noop());
-    };
-    // A reader appends nothing; an empty allowlist makes that structural.
-    let queue = AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new());
-    let drained = queue
-        .drain_for_reader(
-            &target.org_id,
-            &target.session_id,
-            HOOK_READER,
-            MAX_EVENTS_PER_DELIVERY,
-        )
-        .await
-        .context("could not drain the session's notification queue")?;
-    let notices: Vec<HookNotice> = drained.events.iter().map(notice_of).collect();
-    let delivered: Vec<u64> = drained.events.iter().map(|event| event.id).collect();
-    let context = render_context(format, &notices, drained.remaining);
+            notices,
+            remaining,
+        } => Ok(delivered(
+            format,
+            event,
+            &session_id,
+            &notices,
+            remaining,
+            "database",
+        )),
+        QueueDrain::NoDatabase => {
+            debug!(
+                component = "ah-cli",
+                operation = "agent_notification_hook",
+                session_id,
+                "no session database; nothing to deliver"
+            );
+            Ok(HookOutcome::noop())
+        }
+        QueueDrain::NoSuchSession => {
+            debug!(
+                component = "ah-cli",
+                operation = "agent_notification_hook",
+                session_id,
+                "no such session in this organization; nothing to deliver"
+            );
+            Ok(HookOutcome::noop())
+        }
+    }
+}
+
+/// Render a drained batch as the agent's hook output; `route` names which
+/// route served it, for the log.
+fn delivered(
+    format: HookFormat,
+    event: &str,
+    session_id: &str,
+    notices: &[HookNotice],
+    remaining: usize,
+    route: &str,
+) -> HookOutcome {
+    let delivered: Vec<u64> = notices.iter().map(|notice| notice.id).collect();
+    let context = render_context(format, notices, remaining);
     if !delivered.is_empty() {
         info!(
             component = "ah-cli",
             operation = "agent_notification_hook",
             format = format.as_str(),
-            session_id = %target.session_id,
+            session_id,
             event,
+            route,
             delivered = ?delivered,
-            remaining = drained.remaining,
+            remaining,
             "delivered notifications into the agent's context"
         );
     }
-    Ok(HookOutcome {
+    HookOutcome {
         output: render_output(format, event, context.as_deref()),
         delivered,
-    })
-}
-
-fn notice_of(event: &NotificationEvent) -> HookNotice {
-    HookNotice {
-        id: event.id,
-        kind: event.kind.as_str().to_string(),
-        severity: event.severity.as_str().to_string(),
-        source: event.source.clone(),
-        summary: event.summary.clone(),
-        follow_up: event.follow_up.clone(),
-        trust: match event.trust {
-            Trust::Substrate => NoticeTrust::Substrate,
-            Trust::External => NoticeTrust::External,
-        },
-        retracted: event.retracted,
-        supersedes: event.supersedes,
     }
 }
 
@@ -369,7 +463,7 @@ fn notice_of(event: &NotificationEvent) -> HookNotice {
 mod tests {
     use super::*;
     use ah_agents::notification_capability::{
-        BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+        BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
     };
 
     /// No session, no database, or an event the hook does not answer: the
@@ -380,6 +474,7 @@ mod tests {
             session_id: None,
             org_id: "org".to_string(),
             database: None,
+            endpoint: None,
         };
         let post_tool_use = r#"{"hook_event_name":"PostToolUse"}"#;
         assert_eq!(
@@ -406,6 +501,7 @@ mod tests {
             format: NotificationHookFormat::Gemini,
             session: session.map(str::to_string),
             database: database.map(PathBuf::from),
+            endpoint: None,
         }
     }
 
@@ -535,6 +631,97 @@ mod tests {
             ),
             "org_ambient",
             "a blank bound organization names nothing"
+        );
+    }
+
+    /// The drain endpoint is paired with its session exactly like the
+    /// database: `--endpoint` only with `--session`, the Gemini environment
+    /// endpoint only with the Gemini environment session, and never with
+    /// `AH_SESSION_ID`.
+    ///
+    /// Fails if a stray endpoint could serve a session named by another
+    /// source, or if a bound endpoint stops reaching the hook (the statically
+    /// sandboxed hook would then fall back to the denied database write).
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn the_endpoint_resolves_only_with_its_own_session() {
+        let endpoint = |args: &AgentNotificationHookArgs, variables: &[(&str, &str)]| {
+            HookEnvironment::resolve(
+                args,
+                |name| {
+                    variables
+                        .iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| value.to_string())
+                },
+                None,
+                "org".to_string(),
+            )
+            .endpoint
+        };
+        let with_endpoint = |session: Option<&str>| AgentNotificationHookArgs {
+            endpoint: Some(PathBuf::from("/run/flag/drain.sock")),
+            ..args(session, None)
+        };
+        let bound = [
+            (BOUND_SESSION_ENV, "ses_bound"),
+            (BOUND_ENDPOINT_ENV, "/run/bound/drain.sock"),
+            (super::super::monitor::ENV_SESSION_ID, "ses_ambient"),
+        ];
+        assert_eq!(
+            endpoint(&with_endpoint(Some("ses_flag")), &bound),
+            Some(PathBuf::from("/run/flag/drain.sock"))
+        );
+        assert_eq!(
+            endpoint(&args(Some("ses_flag"), None), &bound),
+            None,
+            "a flag-named session never takes the environment's endpoint"
+        );
+        assert_eq!(
+            endpoint(&with_endpoint(None), &bound),
+            Some(PathBuf::from("/run/bound/drain.sock")),
+            "an --endpoint without --session pairs with nothing; the bound pair wins"
+        );
+        assert_eq!(
+            endpoint(
+                &with_endpoint(None),
+                &[
+                    (BOUND_ENDPOINT_ENV, "/run/bound/drain.sock"),
+                    (super::super::monitor::ENV_SESSION_ID, "ses_ambient"),
+                ]
+            ),
+            None,
+            "an ambient AH_SESSION_ID session takes no endpoint from any source"
+        );
+    }
+
+    /// A bound endpoint nothing listens at is unreachable, so the hook falls
+    /// back to the database route — here absent — and answers the no-op
+    /// output instead of failing the tool call.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[tokio::test]
+    async fn an_unreachable_endpoint_falls_back_and_never_breaks_the_tool_call() {
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let environment = HookEnvironment {
+            session_id: Some("ses".to_string()),
+            org_id: "org".to_string(),
+            database: Some(scratch.path().join("absent.sqlite")),
+            endpoint: Some(scratch.path().join("nobody-listens.sock")),
+        };
+        assert_eq!(
+            deliver(
+                HookFormat::Codex,
+                r#"{"hook_event_name":"PostToolUse"}"#,
+                &environment
+            )
+            .await,
+            HookOutcome::noop()
         );
     }
 }

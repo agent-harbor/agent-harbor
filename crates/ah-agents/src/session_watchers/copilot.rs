@@ -34,8 +34,8 @@ use tracing::{debug, trace, warn};
 
 use super::recorder_ingest::{NativeSessionFileIdentity, native_session_file_identity};
 use super::{
-    DEFAULT_POLL_INTERVAL, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
-    SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
+    DEFAULT_POLL_INTERVAL, EntryParseFailures, IncrementalJsonlParser, SessionEntryType,
+    SessionFileEvent, SessionFileWatcher, SessionWatcherError, SessionWatcherResult,
 };
 
 /// Return the session ID encoded by a Copilot 1.0.40 session-event path.
@@ -62,6 +62,12 @@ pub(crate) fn copilot_session_id_from_path(path: &Path) -> Option<String> {
     (session_id.get_version() == Some(uuid::Version::Random)).then(|| candidate.to_owned())
 }
 
+/// Progress the watch loop reports back to its [`CopilotSessionWatcher`].
+struct CopilotLoopProgress {
+    has_partial_line: Arc<AtomicBool>,
+    parse_failures: Arc<EntryParseFailures>,
+}
+
 /// Watches a Copilot `events.jsonl` semantic session stream.
 #[derive(Debug)]
 pub struct CopilotSessionWatcher {
@@ -69,6 +75,8 @@ pub struct CopilotSessionWatcher {
     running: Arc<AtomicBool>,
     offset: Arc<AtomicU64>,
     has_partial_line: Arc<AtomicBool>,
+    /// Entries that failed to parse; see [`EntryParseFailures`].
+    parse_failures: Arc<EntryParseFailures>,
     shutdown_tx: Option<mpsc::Sender<()>>,
 }
 
@@ -98,6 +106,7 @@ impl CopilotSessionWatcher {
             running: Arc::new(AtomicBool::new(false)),
             offset: Arc::new(AtomicU64::new(0)),
             has_partial_line: Arc::new(AtomicBool::new(false)),
+            parse_failures: EntryParseFailures::new(),
             shutdown_tx: None,
         }
     }
@@ -403,11 +412,15 @@ impl CopilotSessionWatcher {
         session_path: PathBuf,
         running: Arc<AtomicBool>,
         offset: Arc<AtomicU64>,
-        has_partial_line: Arc<AtomicBool>,
+        progress: CopilotLoopProgress,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
         start_from_end: bool,
     ) {
+        let CopilotLoopProgress {
+            has_partial_line,
+            parse_failures,
+        } = progress;
         let mut parser = IncrementalJsonlParser::new(0);
         let mut buffer = vec![0_u8; 8192];
         let mut seen_event_ids = HashSet::new();
@@ -560,7 +573,7 @@ impl CopilotSessionWatcher {
                                 }
                             }
                             Err(error) => {
-                                warn!(%error, "skipping malformed Copilot session event");
+                                parse_failures.record("CopilotSessionWatcher", None, &error);
                             }
                         }
                     }
@@ -606,7 +619,10 @@ impl SessionFileWatcher for CopilotSessionWatcher {
             self.session_path.clone(),
             Arc::clone(&self.running),
             Arc::clone(&self.offset),
-            Arc::clone(&self.has_partial_line),
+            CopilotLoopProgress {
+                has_partial_line: Arc::clone(&self.has_partial_line),
+                parse_failures: Arc::clone(&self.parse_failures),
+            },
             event_tx,
             shutdown_rx,
             start_from_end,
@@ -630,6 +646,10 @@ impl SessionFileWatcher for CopilotSessionWatcher {
 
     fn current_offset(&self) -> u64 {
         self.offset.load(Ordering::Relaxed)
+    }
+
+    fn entry_parse_failures(&self) -> Option<Arc<EntryParseFailures>> {
+        Some(Arc::clone(&self.parse_failures))
     }
 
     fn is_caught_up(&self) -> bool {

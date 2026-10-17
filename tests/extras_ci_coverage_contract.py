@@ -126,12 +126,14 @@ def main(just: str) -> None:
     )
     recipes = json.loads(parsed.stdout)["recipes"]
     focused = recipes["test-rust-package-focused"]
-    require(not focused["attributes"], "focused recipe cannot be platform-conditional")
+    # `[positional-arguments]` forwards `*args` intact (see `quote-args` in the
+    # Justfile); a platform attribute could drop the recipe somewhere.
+    require(focused["attributes"] == ["positional-arguments"], "focused recipe cannot be platform-conditional")
     expected = (
         '"{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- '
         '"{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c '
         "'CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} "
-        "cargo nextest run -p {{pkg}} --profile single {{args}}'"
+        "cargo nextest run -p {{pkg}} --profile single'\"$(shift; {{quote-args}})\""
     )
     require(recipe_body(focused) == expected, "focused recipe must execute the full package via existing guarded nextest wrappers")
     contract = recipes["test-extras-ci-coverage-contract"]

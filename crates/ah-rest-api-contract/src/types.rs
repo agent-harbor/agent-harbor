@@ -3129,13 +3129,90 @@ pub struct SessionView {
     /// The authoritative liveness / restore state, derived from the durable
     /// session status.
     pub liveness: SessionLiveness,
+    /// The session's durable account affinity and any live rate-limit wait
+    /// (`RAR6`). `None` when the server did not resolve it, and for a session
+    /// on ambient credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_affinity: Option<SessionAccountAffinity>,
+}
+
+/// What a session's account affinity looks like to a reader (`RAR6`):
+/// the account it is bound to, how it got there, what it is allowed to use,
+/// and whether it is waiting out a rate limit right now.
+///
+/// The account is a `String` here, where the durable event types hold
+/// `Option<Vec<u8>>`: those are UTF-8 bytes for SSZ compatibility in the event
+/// log, a constraint this view does not share.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAccountAffinity {
+    /// The account the session is bound to
+    /// (`ah_local_db::account_affinity`). `None` on ambient credentials.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub associated_account: Option<String>,
+    /// Every account this session has been bound to, oldest first, as
+    /// `AccountLineageReplay` reconstructs it. A session that never switched
+    /// has one entry, or none when it never bound an account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_lineage: Vec<SessionAccountSwitch>,
+    /// The accounts its governed repositories permit, intersected -- what a
+    /// switch is allowed to choose from.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_allowed_accounts: Vec<String>,
+    /// The rate-limit wait it is parked in, when it is parked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_wait: Option<SessionRateLimitWait>,
+}
+
+/// One step of a session's account lineage (`RAR6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionAccountSwitch {
+    /// The account bound at this step.
+    pub account: String,
+    /// Why it was bound (`launch`, `rate-limit`, `operator`), as the durable
+    /// event recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When it was bound, Unix milliseconds.
+    pub at_ms: u64,
+}
+
+/// A live 5-hour limit wait-out (`RAR6`), from
+/// `ah_local_db::active_rate_limit_wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRateLimitWait {
+    /// The rate-limited account being waited out.
+    pub account: String,
+    /// When the limit resets, Unix milliseconds -- the authoritative value, so
+    /// a reader that renders its own countdown stays correct across a clock
+    /// skew or a slow page.
+    pub reset_at_ms: u64,
+    /// Seconds left at the moment this view was built, for a reader that only
+    /// prints it. Derived from `reset_at_ms`, never the other way round.
+    pub remaining_seconds: u64,
 }
 
 impl SessionView {
     /// Wrap a session, deriving its liveness from the persisted status.
     pub fn new(session: Session) -> Self {
         let liveness = session.status.liveness();
-        Self { session, liveness }
+        Self {
+            session,
+            liveness,
+            account_affinity: None,
+        }
+    }
+
+    /// Record the session's account affinity (`RAR6`).
+    #[must_use]
+    pub fn with_account_affinity(mut self, affinity: SessionAccountAffinity) -> Self {
+        self.account_affinity = Some(affinity);
+        self
     }
 }
 
@@ -4493,6 +4570,42 @@ pub struct SessionFleetHostEvent {
 )]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct SessionStartedEvent {
+    /// The account the session's first process is bound to (`RAR-AREQ6`), an
+    /// Agent Harbor account label (never credential material). `None` for a
+    /// session on ambient or custom-endpoint credentials, and for events
+    /// recorded before `RAR4`. UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        default,
+        rename = "associatedAccount",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub associated_account: Option<Vec<u8>>,
+    /// The bound account's upstream provider (`anthropic`, `openai`, ...).
+    /// UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        default,
+        rename = "associatedProvider",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub associated_provider: Option<Vec<u8>>,
+    /// The effective repository LLM policy the session started under, a JSON
+    /// object `{allowed_providers?, allowed_accounts?,
+    /// history_exposed_repositories?}`
+    /// ([`ah_domain_types::SessionLlmPolicySummary`]). Stored as JSON bytes so
+    /// the SSZ union stays a flat list; the JSON surface renders the object.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<Object>))]
+    #[serde(
+        default,
+        rename = "llmPolicy",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_json_bytes",
+        deserialize_with = "session_event_json::deserialize_option_json_bytes"
+    )]
+    pub llm_policy: Option<Vec<u8>>,
     /// Unix timestamp.
     pub timestamp: u64,
 }
@@ -4543,6 +4656,18 @@ pub struct SessionResumedEvent {
         deserialize_with = "session_event_json::deserialize_option_utf8"
     )]
     pub participant_id: Option<Vec<u8>>,
+    /// The account the resumed process is re-bound to — the session's
+    /// persisted `associated_account` (`RAR-AREQ6`). `None` for a session on
+    /// ambient credentials and for events recorded before `RAR4`. UTF-8 encoded
+    /// for SSZ compatibility.
+    #[serde(
+        default,
+        rename = "associatedAccount",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub associated_account: Option<Vec<u8>>,
     /// Unix timestamp.
     pub timestamp: u64,
 }
@@ -4898,6 +5023,137 @@ pub struct SessionLeadershipMigratedEvent {
     /// this sequence before any handoff).
     #[serde(rename = "flushedSeq")]
     pub flushed_seq: u64,
+    /// The account the session continues on at the target executor: its
+    /// preserved `associated_account`, or the permitted alternate an
+    /// `--allow-account-switch` migration bound (a `SessionAccountSwitched`
+    /// with reason `executor_migration` precedes this event then). `None` for a
+    /// session with no bound account. UTF-8 encoded for SSZ compatibility.
+    #[serde(
+        default,
+        rename = "associatedAccount",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub associated_account: Option<Vec<u8>>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Session-lifecycle event: the automated credential switcher is **waiting out
+/// a rate/usage limit** on the session's associated account instead of
+/// switching away from it (`RAR-AREQ8`; emitted by `RAR5`), because the limit's
+/// reset is within `wait-out-session-limit-up-to` or no permitted alternate
+/// exists. The account is preserved, so its warm prompt cache survives.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionWaitingForRateLimitResetEvent {
+    /// The limited (and preserved) account. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub account: Vec<u8>,
+    /// The account's upstream provider, when known. UTF-8 encoded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub provider: Option<Vec<u8>>,
+    /// The exhausted limit window (`5h`, `7d`, ...), when known. UTF-8 encoded.
+    #[serde(
+        default,
+        rename = "limitWindow",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub limit_window: Option<Vec<u8>>,
+    /// The limit's reset time, Unix milliseconds.
+    #[serde(rename = "resetAtMs")]
+    pub reset_at_ms: u64,
+    /// The planned wait, seconds.
+    #[serde(rename = "waitSeconds")]
+    pub wait_seconds: u64,
+    /// `hold_in_flight` or `park_dormant`. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub mode: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Session-lifecycle event: a rate/usage-limit wait-out **finished**
+/// (`RAR-AREQ8`; emitted by `RAR5`), unpausing the session watchdogs.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionRateLimitWaitCompletedEvent {
+    /// The account the wait was on. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub account: Vec<u8>,
+    /// `resumed_same_account`, `cancelled` or `switched_after_retry_failure`.
+    /// UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub outcome: Vec<u8>,
+    /// Unix timestamp.
+    pub timestamp: u64,
+}
+
+/// Session-lifecycle event: the session was **re-bound to another account**
+/// (`RAR-AREQ6`, `RAR-AREQ8`), updating its durable `associated_account`. The
+/// `reason` is one of `rate_limit`, `auth_failure`,
+/// `resume_account_unavailable` and `executor_migration`
+/// ([`ah_domain_types::AccountLineageReason`]). Account labels only — never
+/// credential material.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAccountSwitchedEvent {
+    /// The previously bound account, when one was recorded. UTF-8 encoded.
+    #[serde(
+        default,
+        rename = "fromAccount",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub from_account: Option<Vec<u8>>,
+    /// The newly bound account. UTF-8 encoded.
+    #[serde(
+        rename = "toAccount",
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub to_account: Vec<u8>,
+    /// The new account's upstream provider, when known. UTF-8 encoded.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "session_event_json::serialize_option_utf8",
+        deserialize_with = "session_event_json::deserialize_option_utf8"
+    )]
+    pub provider: Option<Vec<u8>>,
+    /// Why the switch happened. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub reason: Vec<u8>,
     /// Unix timestamp.
     pub timestamp: u64,
 }
@@ -5112,7 +5368,69 @@ pub enum SessionEvent {
     /// event and persisted as an AHR `RecAgentEvent` (event-kind tag
     /// `EVENT_TAG_LINK_SPANS`); clients hit-test it to linkify content.
     LinkSpans(crate::link_map::SessionLinkSpansEvent),
+    /// Session-lifecycle: the automated credential switcher is waiting out a
+    /// rate/usage limit on the session's associated account (`RAR5`).
+    SessionWaitingForRateLimitReset(SessionWaitingForRateLimitResetEvent),
+    /// Session-lifecycle: a rate/usage-limit wait-out finished (`RAR5`).
+    SessionRateLimitWaitCompleted(SessionRateLimitWaitCompletedEvent),
+    /// Session-lifecycle: the session was re-bound to another account
+    /// (`RAR4` resume/migration fallbacks, `RAR5` runtime switching).
+    SessionAccountSwitched(SessionAccountSwitchedEvent),
 }
+
+/// Reconstruct a session's `associated_account`, account lineage and any
+/// wait-out in progress from its recorded events — the durable
+/// `session_events` log or an `.ahr` stream alike (`RAR-AREQ6`). Events that
+/// are not account-bearing are ignored; each event's own `timestamp` dates its
+/// lineage entry.
+pub fn replay_account_lineage<'a>(
+    events: impl IntoIterator<Item = &'a SessionEvent>,
+) -> ah_domain_types::AccountLineageReplay {
+    let mut replay = ah_domain_types::AccountLineageReplay::new();
+    for event in events {
+        if let Some(account_event) = event.account_event() {
+            replay.apply(&account_event, event.timestamp());
+        }
+    }
+    replay
+}
+
+/// The canonical durable form of a session event: its `type` tag as the
+/// `session_events.kind` and its JSON as the payload. The REST server's
+/// durable sink, [`DURABLE_ACCOUNT_EVENT_CODEC`] and the `.ahr` event payload
+/// all use it.
+pub fn durable_session_event(event: &SessionEvent) -> Result<(String, String), serde_json::Error> {
+    let value = serde_json::to_value(event)?;
+    let kind = value
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    Ok((kind, serde_json::to_string(&value)?))
+}
+
+fn encode_durable_account_event(
+    event: &ah_domain_types::SessionAccountEvent,
+    timestamp: u64,
+) -> Result<(String, String), serde_json::Error> {
+    durable_session_event(&SessionEvent::from_account_event(event, timestamp))
+}
+
+fn decode_durable_account_event(
+    payload: &str,
+) -> Result<ah_domain_types::DecodedAccountEvent, serde_json::Error> {
+    let event: SessionEvent = serde_json::from_str(payload)?;
+    Ok(event.account_event().map(|account_event| (account_event, event.timestamp())))
+}
+
+/// The durable codec of account-bearing lifecycle events: the contract
+/// [`SessionEvent`] JSON, so `ah-local-db` appends and replays them in the one
+/// form SSE consumers and `.ahr` readers decode.
+pub const DURABLE_ACCOUNT_EVENT_CODEC: ah_domain_types::DurableAccountEventCodec =
+    ah_domain_types::DurableAccountEventCodec {
+        encode: encode_durable_account_event,
+        decode: decode_durable_account_event,
+    };
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
 /// Grouping the fragments keeps the diff constructor ergonomic while staying below
@@ -5166,6 +5484,9 @@ impl SessionEvent {
             SessionEvent::ContextInjection(event) => event.timestamp,
             SessionEvent::LoginRequired(event) => event.timestamp,
             SessionEvent::LinkSpans(event) => event.timestamp,
+            SessionEvent::SessionWaitingForRateLimitReset(event) => event.timestamp,
+            SessionEvent::SessionRateLimitWaitCompleted(event) => event.timestamp,
+            SessionEvent::SessionAccountSwitched(event) => event.timestamp,
         }
     }
 
@@ -5568,7 +5889,205 @@ impl SessionEvent {
     /// Create a `SessionStarted` lifecycle event (the session's first live
     /// process started). See `specs/Session-Lifecycle.md`.
     pub fn session_started(timestamp: u64) -> Self {
-        Self::SessionStarted(SessionStartedEvent { timestamp })
+        Self::SessionStarted(SessionStartedEvent {
+            associated_account: None,
+            associated_provider: None,
+            llm_policy: None,
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionStarted` lifecycle event recording the session's
+    /// initial `associated_account`, its provider and the effective repository
+    /// LLM policy it started under (`RAR-AREQ6`).
+    pub fn session_started_bound(
+        associated_account: Option<&str>,
+        associated_provider: Option<&str>,
+        llm_policy: Option<&ah_domain_types::SessionLlmPolicySummary>,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionStarted(SessionStartedEvent {
+            associated_account: associated_account.map(|a| a.as_bytes().to_vec()),
+            associated_provider: associated_provider.map(|p| p.as_bytes().to_vec()),
+            llm_policy: llm_policy.map(|policy| {
+                // Encode through a `Value` so the bytes are exactly what a JSON
+                // round-trip (the durable log, the `.ahr` payload) reproduces.
+                // A plain struct of strings always serializes.
+                serde_json::to_value(policy)
+                    .and_then(|value| serde_json::to_vec(&value))
+                    .unwrap_or_else(|_| b"{}".to_vec())
+            }),
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionWaitingForRateLimitReset` lifecycle event (`RAR5`).
+    pub fn session_waiting_for_rate_limit_reset(
+        account: impl Into<String>,
+        provider: Option<String>,
+        limit_window: Option<String>,
+        reset_at_ms: u64,
+        wait_seconds: u64,
+        mode: ah_domain_types::RateLimitWaitMode,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionWaitingForRateLimitReset(SessionWaitingForRateLimitResetEvent {
+            account: account.into().into_bytes(),
+            provider: provider.map(String::into_bytes),
+            limit_window: limit_window.map(String::into_bytes),
+            reset_at_ms,
+            wait_seconds,
+            mode: mode.as_str().as_bytes().to_vec(),
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionRateLimitWaitCompleted` lifecycle event (`RAR5`).
+    pub fn session_rate_limit_wait_completed(
+        account: impl Into<String>,
+        outcome: ah_domain_types::RateLimitWaitOutcome,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionRateLimitWaitCompleted(SessionRateLimitWaitCompletedEvent {
+            account: account.into().into_bytes(),
+            outcome: outcome.as_str().as_bytes().to_vec(),
+            timestamp,
+        })
+    }
+
+    /// Create a `SessionAccountSwitched` lifecycle event.
+    pub fn session_account_switched(
+        from_account: Option<&str>,
+        to_account: impl Into<String>,
+        provider: Option<&str>,
+        reason: ah_domain_types::AccountLineageReason,
+        timestamp: u64,
+    ) -> Self {
+        Self::SessionAccountSwitched(SessionAccountSwitchedEvent {
+            from_account: from_account.map(|a| a.as_bytes().to_vec()),
+            to_account: to_account.into().into_bytes(),
+            provider: provider.map(|p| p.as_bytes().to_vec()),
+            reason: reason.as_str().as_bytes().to_vec(),
+            timestamp,
+        })
+    }
+
+    /// The contract event for a domain [`ah_domain_types::SessionAccountEvent`]
+    /// (the inverse of [`Self::account_event`]). A `SessionResumed` is
+    /// attributed to the `system` deliverer: the account events are produced
+    /// by the resume machinery, not by a participant's delivery.
+    pub fn from_account_event(
+        event: &ah_domain_types::SessionAccountEvent,
+        timestamp: u64,
+    ) -> Self {
+        use ah_domain_types::SessionAccountEvent as E;
+        match event {
+            E::SessionStarted {
+                account,
+                provider,
+                policy,
+            } => Self::session_started_bound(
+                account.as_deref(),
+                provider.as_deref(),
+                policy.as_ref(),
+                timestamp,
+            ),
+            E::SessionResumed { account } => Self::SessionResumed(SessionResumedEvent {
+                deliverer: SessionDeliverer::System,
+                participant_id: None,
+                associated_account: account.as_ref().map(|a| a.as_bytes().to_vec()),
+                timestamp,
+            }),
+            E::SessionWaitingForRateLimitReset {
+                account,
+                provider,
+                limit_window,
+                reset_at_ms,
+                wait_seconds,
+                mode,
+            } => Self::session_waiting_for_rate_limit_reset(
+                account.clone(),
+                provider.clone(),
+                limit_window.clone(),
+                *reset_at_ms,
+                *wait_seconds,
+                *mode,
+                timestamp,
+            ),
+            E::SessionRateLimitWaitCompleted { account, outcome } => {
+                Self::session_rate_limit_wait_completed(account.clone(), *outcome, timestamp)
+            }
+            E::SessionAccountSwitched {
+                from_account,
+                to_account,
+                provider,
+                reason,
+            } => Self::session_account_switched(
+                from_account.as_deref(),
+                to_account.clone(),
+                provider.as_deref(),
+                *reason,
+                timestamp,
+            ),
+        }
+    }
+
+    /// The domain [`ah_domain_types::SessionAccountEvent`] this event carries,
+    /// if it is account-bearing: `SessionStarted` / `SessionResumed` that name
+    /// an account (or a policy), and every `SessionWaitingForRateLimitReset`,
+    /// `SessionRateLimitWaitCompleted` and `SessionAccountSwitched`. Returns
+    /// `None` for every other event, and for a wait/switch event whose enum
+    /// fields carry a spelling this build does not know (a newer producer's
+    /// value is never guessed).
+    pub fn account_event(&self) -> Option<ah_domain_types::SessionAccountEvent> {
+        use ah_domain_types::SessionAccountEvent as E;
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        let opt = |bytes: &Option<Vec<u8>>| bytes.as_deref().map(text);
+        match self {
+            SessionEvent::SessionStarted(event) => {
+                let policy = event
+                    .llm_policy
+                    .as_deref()
+                    .and_then(|bytes| serde_json::from_slice(bytes).ok());
+                if event.associated_account.is_none() && policy.is_none() {
+                    return None;
+                }
+                Some(E::SessionStarted {
+                    account: opt(&event.associated_account),
+                    provider: opt(&event.associated_provider),
+                    policy,
+                })
+            }
+            SessionEvent::SessionResumed(event) => {
+                event.associated_account.as_ref()?;
+                Some(E::SessionResumed {
+                    account: opt(&event.associated_account),
+                })
+            }
+            SessionEvent::SessionWaitingForRateLimitReset(event) => {
+                Some(E::SessionWaitingForRateLimitReset {
+                    account: text(&event.account),
+                    provider: opt(&event.provider),
+                    limit_window: opt(&event.limit_window),
+                    reset_at_ms: event.reset_at_ms,
+                    wait_seconds: event.wait_seconds,
+                    mode: ah_domain_types::RateLimitWaitMode::parse(&text(&event.mode))?,
+                })
+            }
+            SessionEvent::SessionRateLimitWaitCompleted(event) => {
+                Some(E::SessionRateLimitWaitCompleted {
+                    account: text(&event.account),
+                    outcome: ah_domain_types::RateLimitWaitOutcome::parse(&text(&event.outcome))?,
+                })
+            }
+            SessionEvent::SessionAccountSwitched(event) => Some(E::SessionAccountSwitched {
+                from_account: opt(&event.from_account),
+                to_account: text(&event.to_account),
+                provider: opt(&event.provider),
+                reason: ah_domain_types::AccountLineageReason::parse(&text(&event.reason))?,
+            }),
+            _ => None,
+        }
     }
 
     /// Create a `SessionAwaitingInput` lifecycle event, carrying the opening
@@ -5587,6 +6106,7 @@ impl SessionEvent {
         Self::SessionResumed(SessionResumedEvent {
             deliverer,
             participant_id: None,
+            associated_account: None,
             timestamp,
         })
     }
@@ -5598,6 +6118,7 @@ impl SessionEvent {
         Self::SessionResumed(SessionResumedEvent {
             deliverer: participant.deliverer(),
             participant_id: Some(participant.participant_id.clone().into_bytes()),
+            associated_account: None,
             timestamp,
         })
     }
@@ -5731,6 +6252,7 @@ impl SessionEvent {
             target_executor: target_executor.into().into_bytes(),
             target_os: target_os.into().into_bytes(),
             flushed_seq,
+            associated_account: None,
             timestamp,
         })
     }

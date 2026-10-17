@@ -5,16 +5,25 @@
 
 import {
   OPERATIONS_CONTRACT_VERSION,
+  SCRIPT_INTERPRETERS,
+  inferScriptInterpreter,
   isContractErrorBody,
   isSettledOperationStatus,
   type ContractErrorBody,
   type ContractErrorCode,
+  type CreateOperationRequest,
+  type DeliverWaitEventResponse,
   type OperationEvent,
   type OperationRecord,
   type OperationStatus,
+  type ReconcileOperationRequest,
+  type ScriptAsset,
+  type ScriptInterpreter,
   type SdkContracts,
   type StartOperationRequest,
   type StartedOperation,
+  type WaitEventList,
+  type WaitEventRecord,
 } from './workflow-contract.js';
 
 export * from './workflow-contract.js';
@@ -46,6 +55,14 @@ export interface SdkCapabilities {
     graphDepth: number;
     operations?: number;
     operationWaitMs?: number;
+    /** The largest script asset a `script` operation may carry, in bytes. */
+    scriptAssetBytes?: number;
+    /** The largest result an execution may write, in bytes. */
+    executionResultBytes?: number;
+    /** The largest wait-event payload accepted, in bytes. */
+    waitEventPayloadBytes?: number;
+    /** How many unconsumed wait events the task may buffer. */
+    waitEventBuffer?: number;
   };
 }
 
@@ -796,6 +813,119 @@ export class OperationWaitTimeout extends SdkError {
   }
 }
 
+/** Options of {@link TaskOrchestrationSDK.startOperation}. */
+export interface StartOperationOptions {
+  /**
+   * The directory a `script` request's path-string `asset` is resolved
+   * against. Default: the current working directory.
+   */
+  assetRoot?: string;
+}
+
+/** Options of {@link pinScriptAsset}. */
+export interface PinScriptAssetOptions {
+  /** The directory `path` is resolved against. Default: the current working directory. */
+  assetRoot?: string;
+  /** The interpreter to run the script with. Default: inferred from the extension. */
+  interpreter?: ScriptInterpreter;
+}
+
+/** The body of {@link TaskOrchestrationSDK.deliverWaitEvent}; `contractVersion` is added by the SDK. */
+export interface DeliverWaitEventInput {
+  event: string;
+  eventId: string;
+  correlation?: string;
+  payload?: unknown;
+}
+
+/**
+ * Pin a script asset from a file: read it, digest its bytes and settle its
+ * interpreter, producing the {@link ScriptAsset} a `script` operation carries.
+ *
+ * `path` is resolved against `assetRoot` (default: the current directory) for
+ * READING only; the asset records `path` exactly as given, because the server
+ * treats it as descriptive identity and refuses anything that is not a plain
+ * relative `/`-separated path. The interpreter is `options.interpreter` when
+ * given, otherwise inferred from the extension (`.mjs`/`.js`/`.cjs` → node,
+ * `.py` → python, `.sh`/`.bash` → bash); a path that implies none is refused
+ * with an Error naming it, before anything is sent.
+ *
+ * The file must be valid UTF-8: the digest is of its bytes, and the server
+ * re-derives it from the UTF-8 encoding of `content`, so a lossy decode would
+ * produce an asset the server refuses (`asset_unavailable`). A leading BOM is
+ * kept for the same reason.
+ *
+ * Node-only. The node modules are imported dynamically so the SDK module
+ * still loads in a browser bundle, where only inline assets can be used.
+ */
+export async function pinScriptAsset(
+  path: string,
+  options: PinScriptAssetOptions = {},
+): Promise<ScriptAsset> {
+  const interpreter = options.interpreter ?? inferScriptInterpreter(path);
+  if (interpreter === undefined) {
+    throw new Error(
+      `cannot infer the interpreter of script asset '${path}' from its extension ` +
+        `(known: .mjs, .js, .cjs, .py, .sh, .bash); pass interpreter explicitly`,
+    );
+  }
+  if (!SCRIPT_INTERPRETERS.includes(interpreter)) {
+    throw new Error(
+      `script asset '${path}' names unknown interpreter '${String(interpreter)}' ` +
+        `(known: ${SCRIPT_INTERPRETERS.join(', ')})`,
+    );
+  }
+  const [{ readFile }, { createHash }, { resolve }] = await Promise.all([
+    import('node:fs/promises'),
+    import('node:crypto'),
+    import('node:path'),
+  ]);
+  const location = resolve(options.assetRoot ?? process.cwd(), path);
+  let bytes: Uint8Array;
+  try {
+    bytes = await readFile(location);
+  } catch (error) {
+    throw new Error(
+      `cannot read script asset '${path}' (${location}): ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  let content: string;
+  try {
+    // `fatal` refuses invalid UTF-8 instead of substituting U+FFFD, and
+    // `ignoreBOM` keeps a leading BOM in the text, so `content`'s UTF-8
+    // encoding is byte-for-byte the file and the digest below matches it.
+    content = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  } catch (error) {
+    throw new Error(`script asset '${path}' (${location}) is not valid UTF-8`, { cause: error });
+  }
+  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  return { path, digest, interpreter, content };
+}
+
+/**
+ * Turn a {@link StartOperationRequest} into its wire body: a `script` request
+ * whose `asset` is a path string gets its asset pinned (and loses the
+ * top-level `interpreter`, which only steered the pin); every other request
+ * passes through unchanged.
+ */
+async function resolveOperationRequest<S extends JsonSchema>(
+  request: StartOperationRequest<S>,
+  options: StartOperationOptions,
+): Promise<CreateOperationRequest<S>> {
+  if (request.kind !== 'script' || typeof request.asset !== 'string') {
+    return request as CreateOperationRequest<S>;
+  }
+  const { asset, interpreter, ...rest } = request as StartOperationRequest<S> & {
+    asset: string;
+    interpreter?: ScriptInterpreter;
+  };
+  const pinOptions: PinScriptAssetOptions = {};
+  if (options.assetRoot !== undefined) pinOptions.assetRoot = options.assetRoot;
+  if (interpreter !== undefined) pinOptions.interpreter = interpreter;
+  return { ...rest, kind: 'script', asset: await pinScriptAsset(asset, pinOptions) };
+}
+
 export interface WaitOperationOptions {
   /** Overall deadline. Absent: wait until the operation settles. */
   timeoutMs?: number;
@@ -885,14 +1015,21 @@ export class TaskOrchestrationSDK {
    * A placement or budget refusal does not throw: the operation is recorded
    * `blocked`/`deferred` with a typed `error`, and {@link resumeOperation}
    * re-attempts it.
+   *
+   * A `script` request may name its asset by path (`asset: 'scripts/x.mjs'`,
+   * optionally with `interpreter`); it is pinned with {@link pinScriptAsset}
+   * against `options.assetRoot` BEFORE anything is sent, so an unreadable
+   * file or an unknown extension costs no request at all.
    */
   async startOperation<const S extends JsonSchema = JsonSchema>(
     request: StartOperationRequest<S>,
+    options: StartOperationOptions = {},
   ): Promise<StartedOperation<InferSchema<S>>> {
+    const body = await resolveOperationRequest(request, options);
     const contracts = await this.negotiateContracts();
-    if (!contracts.operations.kinds.includes(request.kind)) {
+    if (!contracts.operations.kinds.includes(body.kind)) {
       throw new UnsupportedContract(
-        `the server does not execute '${request.kind}' operations (it executes ${contracts.operations.kinds.join(', ') || 'none'})`,
+        `the server does not execute '${body.kind}' operations (it executes ${contracts.operations.kinds.join(', ') || 'none'})`,
         'unsupported_operation_kind',
         contracts.operations.kinds,
       );
@@ -902,7 +1039,7 @@ export class TaskOrchestrationSDK {
       `/tasks/${encodeURIComponent(taskId)}/operations`,
       {
         method: 'POST',
-        body: JSON.stringify({ contractVersion: OPERATIONS_CONTRACT_VERSION, ...request }),
+        body: JSON.stringify({ contractVersion: OPERATIONS_CONTRACT_VERSION, ...body }),
       },
     );
   }
@@ -1018,6 +1155,59 @@ export class TaskOrchestrationSDK {
       `${this.operationPath(await this.taskId(), operationId)}/resume`,
       { method: 'POST', headers: { 'If-Match': etag } },
     );
+  }
+
+  /**
+   * Resolve an operation `blocked` with `effect_ambiguous`, after
+   * establishing outside Agent Harbor whether its effect happened:
+   * `{ outcome: 'performed', result }` settles it `succeeded`,
+   * `{ outcome: 'notPerformed' }` returns it to `pending` so the effect is
+   * attempted once more. Pass the ETag of the record you decided on (`'*'`
+   * reconciles whatever revision is current). Any other status is refused
+   * (`invalid_lifecycle_transition`).
+   */
+  async reconcileOperation(
+    operationId: string,
+    decision: ReconcileOperationRequest,
+    etag = '*',
+  ): Promise<OperationRecord> {
+    return this.request<OperationRecord>(
+      `${this.operationPath(await this.taskId(), operationId)}/reconcile`,
+      { method: 'POST', headers: { 'If-Match': etag }, body: JSON.stringify(decision) },
+    );
+  }
+
+  /**
+   * Deliver an event that `wait` operations correlate by name and
+   * correlation key. Delivering the same `eventId` again is recognised as a
+   * duplicate (`disposition: 'existing'`); the same id with different content
+   * throws {@link OperationRejected} `operation_key_conflict`, and a full
+   * buffer throws `event_buffer_full` (retryable — the server sends
+   * `Retry-After`). The contract is negotiated first, as for operations.
+   */
+  async deliverWaitEvent(input: DeliverWaitEventInput): Promise<DeliverWaitEventResponse> {
+    await this.negotiateContracts();
+    const taskId = await this.taskId();
+    const body: Record<string, unknown> = {
+      contractVersion: OPERATIONS_CONTRACT_VERSION,
+      event: input.event,
+      eventId: input.eventId,
+      payload: input.payload ?? null,
+    };
+    if (input.correlation !== undefined) body['correlation'] = input.correlation;
+    return this.request<DeliverWaitEventResponse>(
+      `/tasks/${encodeURIComponent(taskId)}/wait-events`,
+      { method: 'POST', body: JSON.stringify(body) },
+    );
+  }
+
+  /** The task's buffered and consumed wait events. */
+  async listWaitEvents(): Promise<WaitEventRecord[]> {
+    const taskId = await this.taskId();
+    const response = await this.request<WaitEventList>(
+      `/tasks/${encodeURIComponent(taskId)}/wait-events`,
+    );
+    return response.events;
   }
 
   private operationPath(taskId: string, operationId: string): string {

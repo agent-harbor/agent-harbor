@@ -1489,4 +1489,738 @@ mod tests {
             );
         });
     }
+
+    /// RAR5 verification, end to end through the managed proxy: a Claude
+    /// session bound to `company-a-primary` whose governed repositories permit
+    /// `company-a-primary` and `company-a-backup` but not the healthy
+    /// `personal-unrestricted`. Against a loopback upstream scripted with
+    /// Anthropic 5h/7d rate-limit headers:
+    ///
+    /// 1. a 429 whose reset fits Claude Code's measured client timeout is held
+    ///    in flight and replayed on `company-a-primary`
+    ///    (`SessionWaitingForRateLimitReset` + `SessionRateLimitWaitCompleted`);
+    /// 2. a 429 whose reset is within `wait-out-session-limit-up-to` but past
+    ///    that timeout parks the session `Dormant` with its wake-up scheduled
+    ///    at the reset, and the wake-up resumes it on `company-a-primary`;
+    /// 3. a 429 whose reset is beyond the threshold switches — skipping
+    ///    `personal-unrestricted` — to `company-a-backup`, re-binding the
+    ///    session's `associated_account` (`SessionAccountSwitched`).
+    ///
+    /// The negative control removes `company-a-backup`: the same far-off limit
+    /// then parks on `company-a-primary` and still never reaches
+    /// `personal-unrestricted`, the only other account left. It runs twice:
+    /// once with the policy carried only by the session's
+    /// `DynamicCredentialSource` (the reload filter), once only by its session
+    /// binding (the `switch_to_next_credential` filter), so each layer is
+    /// proven to hold on its own.
+    #[tokio::test]
+    async fn test_proxy_runtime_switcher_enforces_governed_repo_policy_and_dormant_timeout_resume()
+    {
+        use crate::rate_limit_wait::unix_now_ms;
+        use ah_domain_types::{AccountLineageReason, RateLimitWaitMode, RateLimitWaitOutcome};
+        use ah_local_db::{SessionEventStore, SessionStore, TenantContext};
+        use ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC as CODEC;
+        use rar5::*;
+
+        let fixture = Fixture::new().await;
+        let log = &fixture.log;
+        let tenant = TenantContext::default();
+        let store = SessionStore::for_database(&fixture.database, &tenant);
+        let events = SessionEventStore::for_database(&fixture.database, tenant.org_id().as_str());
+
+        // ---- The main session, launched as `ah agent start` launches it: the
+        // policy in both the dynamic source and the session binding. ----
+        fixture.create_session(MAIN_SESSION, &[PRIMARY, BACKUP]).await;
+        let permitted = || Some(vec![PRIMARY.to_string(), BACKUP.to_string()]);
+        let main_key = fixture.prepare(MAIN_SESSION, permitted(), permitted()).await;
+
+        // (1) 5h limit rejected, reset in 2 s: within N and within Claude
+        // Code's hold limit — held in flight, replayed on the same account.
+        let now_s = unix_now_ms() / 1000;
+        fixture.upstream.script(
+            PRIMARY,
+            limit_429(&[
+                ("5h", "rejected", now_s + 2),
+                ("7d", "allowed", now_s + 3 * 86_400),
+            ]),
+        );
+        let started = std::time::Instant::now();
+        let response = fixture.turn(&main_key).await;
+        log.line(format!(
+            "turn 1: status {} after {:?}",
+            response.status,
+            started.elapsed()
+        ));
+        assert_eq!(
+            response.status, 200,
+            "turn 1 is served after the hold ({})",
+            log.path
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(900),
+            "the request was held until the reset ({})",
+            log.path
+        );
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY, PRIMARY],
+            "{}",
+            log.path
+        );
+        let record = store.get(MAIN_SESSION).await.unwrap().unwrap();
+        assert_eq!(record.associated_account.as_deref(), Some(PRIMARY));
+        assert_eq!(record.status, "running");
+        let kinds = account_event_kinds(&events, MAIN_SESSION).await;
+        assert_eq!(
+            kinds,
+            vec![
+                "session_waiting_for_rate_limit_reset:hold_in_flight".to_string(),
+                "session_rate_limit_wait_completed:resumed_same_account".to_string(),
+            ],
+            "{}",
+            log.path
+        );
+
+        // (2) 5h limit rejected, reset in 10 min: within N = 15 min but past
+        // Claude Code's client timeout — parked Dormant until the reset.
+        let now_s = unix_now_ms() / 1000;
+        let reset_s = now_s + 600;
+        fixture.upstream.script(
+            PRIMARY,
+            limit_429(&[
+                ("5h", "rejected", reset_s),
+                ("7d", "allowed", now_s + 3 * 86_400),
+            ]),
+        );
+        let response = fixture.turn(&main_key).await;
+        log.line(format!(
+            "turn 2: status {} headers {:?}",
+            response.status, response.headers
+        ));
+        assert_eq!(
+            response.status, 429,
+            "the parked turn ends on a 429 ({})",
+            log.path
+        );
+        let retry_after: u64 = response.headers["retry-after"].parse().unwrap();
+        assert!(
+            (590..=601).contains(&retry_after),
+            "Retry-After {retry_after}"
+        );
+        assert_eq!(fixture.upstream.take_seen(), vec![PRIMARY], "{}", log.path);
+        let record = store.get(MAIN_SESSION).await.unwrap().unwrap();
+        assert_eq!(
+            record.status, "paused",
+            "the session is Dormant ({})",
+            log.path
+        );
+        assert_eq!(record.associated_account.as_deref(), Some(PRIMARY));
+        let wait = ah_local_db::active_rate_limit_wait(&events, CODEC, MAIN_SESSION)
+            .await
+            .unwrap()
+            .expect("an active park");
+        assert_eq!(wait.account, PRIMARY);
+        assert_eq!(wait.mode, RateLimitWaitMode::ParkDormant);
+        assert_eq!(
+            wait.reset_at_ms,
+            reset_s * 1000,
+            "the wake-up is scheduled at t_reset"
+        );
+        let before_reset =
+            ah_local_db::due_rate_limit_wakeups(&fixture.database, CODEC, reset_s * 1000 - 1)
+                .await
+                .unwrap();
+        assert!(before_reset.iter().all(|due| due.session_id != MAIN_SESSION));
+        let at_reset =
+            ah_local_db::due_rate_limit_wakeups(&fixture.database, CODEC, reset_s * 1000)
+                .await
+                .unwrap();
+        let due = at_reset
+            .iter()
+            .find(|due| due.session_id == MAIN_SESSION)
+            .expect("the parked session is due at t_reset");
+        assert_eq!(due.wait.account, PRIMARY);
+
+        // The wake-up at t_reset resumes the session through the continuation
+        // path (`ah agent start` re-binding the persisted account): Dormant ->
+        // Resuming -> Live on company-a-primary, although company-a-backup is
+        // healthy and permitted.
+        let resumed = ah_local_db::resume_session_account_affinity(
+            &store,
+            &events,
+            CODEC,
+            MAIN_SESSION,
+            &fixture.resume_candidates(),
+            |candidates| candidates.first().map(|candidate| candidate.account.clone()),
+            reset_s * 1000,
+        )
+        .await
+        .expect("the parked session resumes");
+        assert_eq!(resumed.account, PRIMARY);
+        assert!(resumed.transitioned_from_dormant);
+        // The resumption ends the park: SessionRateLimitWaitCompleted.
+        assert_eq!(
+            resumed.completed_rate_limit_wait,
+            Some(RateLimitWaitOutcome::ResumedSameAccount)
+        );
+        assert!(ah_local_db::mark_resumed_session_live(&store, MAIN_SESSION).await.unwrap());
+        assert_eq!(
+            account_event_kinds(&events, MAIN_SESSION).await[2..],
+            [
+                "session_waiting_for_rate_limit_reset:park_dormant".to_string(),
+                "session_rate_limit_wait_completed:resumed_same_account".to_string(),
+            ],
+            "{}",
+            log.path
+        );
+        let record = store.get(MAIN_SESSION).await.unwrap().unwrap();
+        assert_eq!(record.status, "running");
+        assert_eq!(record.associated_account.as_deref(), Some(PRIMARY));
+        assert!(
+            ah_local_db::active_rate_limit_wait(&events, CODEC, MAIN_SESSION)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // (3) 7d limit rejected, reset in 3 days (> N): switch within the
+        // policy — personal-unrestricted is skipped, company-a-backup serves.
+        let now_s = unix_now_ms() / 1000;
+        fixture.upstream.script(
+            PRIMARY,
+            limit_429(&[
+                ("5h", "allowed", now_s + 3600),
+                ("7d", "rejected", now_s + 3 * 86_400),
+            ]),
+        );
+        let response = fixture.turn(&main_key).await;
+        log.line(format!("turn 3: status {}", response.status));
+        assert_eq!(response.status, 200, "{}", log.path);
+        assert_eq!(
+            fixture.upstream.take_seen(),
+            vec![PRIMARY, BACKUP],
+            "{}",
+            log.path
+        );
+        let record = store.get(MAIN_SESSION).await.unwrap().unwrap();
+        assert_eq!(record.associated_account.as_deref(), Some(BACKUP));
+        let last = record.account_affinity().account_lineage.last().cloned().unwrap();
+        assert_eq!(
+            (last.account.as_str(), last.reason),
+            (BACKUP, AccountLineageReason::RateLimit)
+        );
+        let replay = events.replay_account_lineage(CODEC, MAIN_SESSION).await.unwrap();
+        assert_eq!(replay.associated_account(), Some(BACKUP));
+        assert_eq!(
+            account_event_kinds(&events, MAIN_SESSION).await.last().map(String::as_str),
+            Some("session_account_switched:company-a-primary->company-a-backup:rate_limit")
+        );
+
+        // ---- Negative control: company-a-backup removed, so the only other
+        // account is the forbidden one. Once per policy layer. ----
+        fixture.remove_account(BACKUP).await;
+        let only_primary = || Some(vec![PRIMARY.to_string()]);
+        for (session_id, source_permits, binding_permits) in [
+            (NEGATIVE_SOURCE_SESSION, only_primary(), None),
+            (NEGATIVE_BINDING_SESSION, None, only_primary()),
+        ] {
+            fixture.create_session(session_id, &[PRIMARY]).await;
+            let key = fixture.prepare(session_id, source_permits, binding_permits).await;
+            let now_s = unix_now_ms() / 1000;
+            let far_reset_s = now_s + 3 * 86_400;
+            fixture.upstream.script(
+                PRIMARY,
+                limit_429(&[
+                    ("5h", "allowed", now_s + 3600),
+                    ("7d", "rejected", far_reset_s),
+                ]),
+            );
+            let response = fixture.turn(&key).await;
+            log.line(format!(
+                "negative control {session_id}: status {}",
+                response.status
+            ));
+            assert_eq!(response.status, 429, "{session_id} ({})", log.path);
+            assert_eq!(
+                fixture.upstream.take_seen(),
+                vec![PRIMARY],
+                "{session_id} never leaves company-a-primary ({})",
+                log.path
+            );
+            let record = store.get(session_id).await.unwrap().unwrap();
+            assert_eq!(record.status, "paused", "{session_id}");
+            assert_eq!(record.associated_account.as_deref(), Some(PRIMARY));
+            let wait = ah_local_db::active_rate_limit_wait(&events, CODEC, session_id)
+                .await
+                .unwrap()
+                .expect("an active park on company-a-primary");
+            assert_eq!(
+                (wait.account.as_str(), wait.mode, wait.reset_at_ms),
+                (PRIMARY, RateLimitWaitMode::ParkDormant, far_reset_s * 1000),
+                "{session_id} waits on company-a-primary until t_reset"
+            );
+        }
+
+        // The main session's reload never even loaded the forbidden account.
+        let loaded = fixture.loaded_alternates(&main_key).await;
+        assert!(
+            !loaded.iter().any(|account| account == PERSONAL),
+            "the forbidden account is never loaded as an alternate: {loaded:?}"
+        );
+
+        // Across every turn of every session, personal-unrestricted's token
+        // never reached the provider.
+        assert!(
+            !fixture.upstream.all_seen().iter().any(|account| account == PERSONAL),
+            "personal-unrestricted's token was sent upstream ({})",
+            log.path
+        );
+    }
+
+    /// Fixtures of the RAR5 runtime-switcher test: a real SQLite session
+    /// registry, a real credential registry and a loopback upstream.
+    mod rar5 {
+        use std::collections::{HashMap, VecDeque};
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        use crate::config::{AuthMode, ProxyConfig};
+        use crate::converters::ApiFormat;
+        use crate::proxy::{
+            DynamicCredentialSource, ExtendedProviderDefinition, LlmApiProxy, ModelMapping,
+            ProviderDefinition, ProxyMode, ProxyRequest, ProxyResponse,
+        };
+        use crate::rate_limit_wait::{RateLimitWaitSettings, SessionAccountBinding};
+        use ah_domain_types::{AccountLineageReason, AgentSoftware, SessionAccountAffinity};
+
+        pub const PRIMARY: &str = "company-a-primary";
+        pub const PERSONAL: &str = "personal-unrestricted";
+        pub const BACKUP: &str = "company-a-backup";
+        pub const MAIN_SESSION: &str = "rar5-main-session";
+        pub const NEGATIVE_SOURCE_SESSION: &str = "rar5-negative-control-source-policy";
+        pub const NEGATIVE_BINDING_SESSION: &str = "rar5-negative-control-binding-policy";
+
+        fn token(account: &str) -> String {
+            format!("sk-ant-oat01-{account}")
+        }
+
+        /// One scripted upstream answer: a status and its headers.
+        pub type Scripted = (u16, Vec<(String, String)>);
+
+        /// A 429 carrying Anthropic unified rate-limit headers, one
+        /// `(window, status, reset Unix seconds)` per window.
+        pub fn limit_429(windows: &[(&str, &str, u64)]) -> Scripted {
+            let mut headers = Vec::new();
+            for (window, status, reset) in windows {
+                headers.push((
+                    format!("anthropic-ratelimit-unified-{window}-status"),
+                    status.to_string(),
+                ));
+                headers.push((
+                    format!("anthropic-ratelimit-unified-{window}-reset"),
+                    reset.to_string(),
+                ));
+            }
+            (429, headers)
+        }
+
+        /// A per-test transcript file (the path is printed on failure).
+        pub struct TestLog {
+            pub path: String,
+        }
+
+        impl TestLog {
+            pub fn line(&self, line: String) {
+                use std::io::Write as _;
+                if let Ok(mut file) =
+                    std::fs::OpenOptions::new().create(true).append(true).open(&self.path)
+                {
+                    let _ = writeln!(file, "{line}");
+                }
+            }
+        }
+
+        /// The loopback provider: records the account of every request's
+        /// `Authorization` bearer and answers from a per-account script
+        /// (HTTP 200 once a script is drained).
+        #[derive(Clone, Default)]
+        pub struct Upstream {
+            seen: Arc<Mutex<Vec<String>>>,
+            all: Arc<Mutex<Vec<String>>>,
+            scripts: Arc<Mutex<HashMap<String, VecDeque<Scripted>>>>,
+        }
+
+        impl Upstream {
+            pub fn script(&self, account: &str, response: Scripted) {
+                self.scripts
+                    .lock()
+                    .unwrap()
+                    .entry(token(account))
+                    .or_default()
+                    .push_back(response);
+            }
+
+            pub fn take_seen(&self) -> Vec<&'static str> {
+                std::mem::take(&mut *self.seen.lock().unwrap())
+                    .into_iter()
+                    .map(|account| match account.as_str() {
+                        PRIMARY => PRIMARY,
+                        PERSONAL => PERSONAL,
+                        BACKUP => BACKUP,
+                        _ => "unknown",
+                    })
+                    .collect()
+            }
+
+            pub fn all_seen(&self) -> Vec<String> {
+                self.all.lock().unwrap().clone()
+            }
+
+            async fn serve(self) -> String {
+                use axum::http::{HeaderMap, StatusCode};
+                use axum::response::IntoResponse;
+                let upstream = self.clone();
+                let app = axum::Router::new().route(
+                    "/v1/messages",
+                    axum::routing::post(move |headers: HeaderMap| {
+                        let upstream = upstream.clone();
+                        async move {
+                            let bearer = headers
+                                .get("authorization")
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(|value| value.strip_prefix("Bearer "))
+                                .unwrap_or("")
+                                .to_string();
+                            let account =
+                                bearer.strip_prefix("sk-ant-oat01-").unwrap_or("unknown").to_string();
+                            upstream.seen.lock().unwrap().push(account.clone());
+                            upstream.all.lock().unwrap().push(account);
+                            let scripted = upstream
+                                .scripts
+                                .lock()
+                                .unwrap()
+                                .get_mut(&bearer)
+                                .and_then(VecDeque::pop_front);
+                            match scripted {
+                                Some((status, headers)) => {
+                                    let mut response = (
+                                        StatusCode::from_u16(status).unwrap(),
+                                        axum::Json(serde_json::json!({
+                                            "type": "error",
+                                            "error": {
+                                                "type": "rate_limit_error",
+                                                "message": "This request would exceed your account's rate limit."
+                                            }
+                                        })),
+                                    )
+                                        .into_response();
+                                    for (name, value) in headers {
+                                        response.headers_mut().insert(
+                                            axum::http::HeaderName::from_bytes(name.as_bytes())
+                                                .unwrap(),
+                                            axum::http::HeaderValue::from_str(&value).unwrap(),
+                                        );
+                                    }
+                                    response
+                                }
+                                None => (
+                                    StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "id": "msg_rar5",
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": "claude-sonnet-4-5",
+                                        "content": [{ "type": "text", "text": "ok" }],
+                                        "stop_reason": "end_turn",
+                                        "stop_sequence": null,
+                                        "usage": { "input_tokens": 1, "output_tokens": 1 }
+                                    })),
+                                )
+                                    .into_response(),
+                            }
+                        }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                });
+                format!("http://{address}")
+            }
+        }
+
+        pub struct Fixture {
+            _dir: tempfile::TempDir,
+            pub database: ah_local_db::Database,
+            database_path: PathBuf,
+            credentials: ah_credentials::CredentialsConfig,
+            storage_path: PathBuf,
+            pub upstream: Upstream,
+            base_url: String,
+            pub proxy: LlmApiProxy,
+            pub log: TestLog,
+        }
+
+        impl Fixture {
+            pub async fn new() -> Self {
+                let dir = tempfile::tempdir().unwrap();
+                let database_path = dir.path().join("state.db");
+                let database = ah_local_db::Database::open_sqlite_path(
+                    &database_path,
+                    &ah_local_db::PoolConfig::default(),
+                )
+                .await
+                .unwrap();
+                let storage_path = dir.path().join("credentials");
+                let credentials = ah_credentials::CredentialsConfig {
+                    storage_path: Some(storage_path.clone()),
+                    ..Default::default()
+                };
+                ah_credentials::storage::ensure_credentials_dirs(&credentials).await.unwrap();
+                // Registry order: the forbidden account sits between the two
+                // permitted ones, so an unfiltered switch would reach it first.
+                for account in [PRIMARY, PERSONAL, BACKUP] {
+                    let registry = ah_credentials::AccountRegistry::new(credentials.clone());
+                    registry.load().await.unwrap();
+                    let stored =
+                        ah_credentials::Account::new(account.to_string(), AgentSoftware::Claude);
+                    registry.add_account(stored.clone()).await.unwrap();
+                    registry.save().await.unwrap();
+                    ah_credentials::storage::write_account_credentials(
+                        &credentials,
+                        &stored,
+                        &serde_json::json!({
+                            "claudeAiOauth": {
+                                "accessToken": token(account),
+                                "refreshToken": format!("refresh-{account}"),
+                                "expiresAt": 4_102_444_800_000u64
+                            }
+                        }),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                }
+                let upstream = Upstream::default();
+                let base_url = upstream.clone().serve().await;
+                let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+                let log = TestLog {
+                    path: std::env::temp_dir()
+                        .join(format!(
+                            "rar5-runtime-switcher-{}.log",
+                            uuid::Uuid::new_v4()
+                        ))
+                        .display()
+                        .to_string(),
+                };
+                Self {
+                    _dir: dir,
+                    database,
+                    database_path,
+                    credentials,
+                    storage_path,
+                    upstream,
+                    base_url,
+                    proxy,
+                    log,
+                }
+            }
+
+            /// A Live session row bound to company-a-primary under a policy
+            /// permitting `permitted`.
+            pub async fn create_session(&self, session_id: &str, permitted: &[&str]) {
+                let store = ah_local_db::SessionStore::for_database(
+                    &self.database,
+                    &ah_local_db::TenantContext::default(),
+                );
+                let mut record =
+                    ah_local_db::SessionRecord::new(session_id, "running", "2026-10-16T08:00:00Z");
+                let mut affinity = SessionAccountAffinity {
+                    effective_allowed_providers: Some(vec!["anthropic".to_string()]),
+                    effective_allowed_accounts: Some(
+                        permitted.iter().map(|account| format!("claude:{account}")).collect(),
+                    ),
+                    history_exposed_repositories: vec!["repo-company-a".to_string()],
+                    ..Default::default()
+                };
+                affinity.bind(
+                    PRIMARY,
+                    Some("anthropic".to_string()),
+                    AccountLineageReason::Initial,
+                    1_000,
+                );
+                record.set_account_affinity(affinity);
+                store.insert(&record).await.unwrap();
+            }
+
+            /// Prepare a proxy session the way `ah agent start` does
+            /// (`/prepare-session`): the primary credential, a dynamic
+            /// credential source, and the RAR5 wait-out settings and session
+            /// binding. `source_permits` / `binding_permits` are the two policy
+            /// layers.
+            pub async fn prepare(
+                &self,
+                session_id: &str,
+                source_permits: Option<Vec<String>>,
+                binding_permits: Option<Vec<String>>,
+            ) -> String {
+                let api_key = format!("sk-session-{}", uuid::Uuid::new_v4().simple());
+                self.proxy
+                    .prepare_session_extended(
+                        api_key.clone(),
+                        vec![ExtendedProviderDefinition {
+                            provider: ProviderDefinition {
+                                name: "anthropic".to_string(),
+                                base_url: self.base_url.clone(),
+                                headers: HashMap::from([(
+                                    "authorization".to_string(),
+                                    format!("Bearer {}", token(PRIMARY)),
+                                )]),
+                                auth_mode: AuthMode::OAuthSubscription,
+                                browser_backend: None,
+                            },
+                            alternate_credentials: Vec::new(),
+                            dynamic_credential_source: Some(DynamicCredentialSource {
+                                agent: AgentSoftware::Claude,
+                                primary_account_name: PRIMARY.to_string(),
+                                provider_name: "anthropic".to_string(),
+                                auth_mode: AuthMode::OAuthSubscription,
+                                credentials_storage_path: self.storage_path.clone(),
+                                primary_credential_path: None,
+                                permitted_accounts: source_permits,
+                                preferred_accounts: Vec::new(),
+                            }),
+                        }],
+                        vec![ModelMapping {
+                            source_pattern: "claude".to_string(),
+                            provider: "anthropic".to_string(),
+                            model: String::new(),
+                        }],
+                        "anthropic".to_string(),
+                        true,
+                    )
+                    .await
+                    .unwrap();
+                self.proxy
+                    .configure_session_rate_limits(
+                        &api_key,
+                        &RateLimitWaitSettings {
+                            wait_out_session_limit_up_to_secs: Some(15 * 60),
+                            agent: Some(AgentSoftware::Claude),
+                        },
+                        Some(SessionAccountBinding {
+                            session_id: Some(session_id.to_string()),
+                            database: Some(self.database_path.clone()),
+                            org_id: None,
+                            associated_account: Some(PRIMARY.to_string()),
+                            provider: Some("anthropic".to_string()),
+                            permitted_accounts: binding_permits,
+                            preferred_accounts: Vec::new(),
+                        }),
+                    )
+                    .await
+                    .unwrap();
+                api_key
+            }
+
+            /// One agent turn through the proxy.
+            pub async fn turn(&self, api_key: &str) -> ProxyResponse {
+                self.proxy
+                    .proxy_request(ProxyRequest {
+                        client_format: ApiFormat::Anthropic,
+                        mode: ProxyMode::Live,
+                        payload: serde_json::json!({
+                            "model": "claude-sonnet-4-5",
+                            "max_tokens": 16,
+                            "messages": [{ "role": "user", "content": "continue" }]
+                        }),
+                        headers: HashMap::from([(
+                            "authorization".to_string(),
+                            format!("Bearer {api_key}"),
+                        )]),
+                        request_id: format!("rar5-{}", uuid::Uuid::new_v4()),
+                        streaming: false,
+                    })
+                    .await
+                    .unwrap()
+            }
+
+            /// The alternates the session currently has loaded.
+            pub async fn loaded_alternates(&self, api_key: &str) -> Vec<String> {
+                self.proxy
+                    .get_session_config(api_key)
+                    .await
+                    .and_then(|config| config.alternate_credentials.get("anthropic").cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|credential| credential.account_name)
+                    .collect()
+            }
+
+            /// The registry accounts as resume candidates (all usable).
+            pub fn resume_candidates(&self) -> Vec<ah_local_db::ResumeAccountCandidate> {
+                [PRIMARY, PERSONAL, BACKUP]
+                    .into_iter()
+                    .map(|account| ah_local_db::ResumeAccountCandidate {
+                        account: account.to_string(),
+                        provider: Some("anthropic".to_string()),
+                        usable: true,
+                    })
+                    .collect()
+            }
+
+            pub async fn remove_account(&self, account: &str) {
+                let registry = ah_credentials::AccountRegistry::new(self.credentials.clone());
+                registry.load().await.unwrap();
+                registry
+                    .remove_account_by_name_and_agent(account, &AgentSoftware::Claude)
+                    .await
+                    .unwrap();
+                registry.save().await.unwrap();
+            }
+        }
+
+        /// The session's durable account events as `kind:detail` strings.
+        pub async fn account_event_kinds(
+            events: &ah_local_db::SessionEventStore<'_>,
+            session_id: &str,
+        ) -> Vec<String> {
+            use ah_domain_types::SessionAccountEvent as E;
+            let mut kinds = Vec::new();
+            for row in events.read_after(session_id, 0).await.unwrap() {
+                let Some(payload) = row.payload.as_deref() else {
+                    continue;
+                };
+                let Some((event, _)) =
+                    (ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC.decode)(payload).unwrap()
+                else {
+                    continue;
+                };
+                kinds.push(match &event {
+                    E::SessionWaitingForRateLimitReset { mode, .. } => {
+                        format!("{}:{}", event.kind(), mode.as_str())
+                    }
+                    E::SessionRateLimitWaitCompleted { outcome, .. } => {
+                        format!("{}:{}", event.kind(), outcome.as_str())
+                    }
+                    E::SessionAccountSwitched {
+                        from_account,
+                        to_account,
+                        reason,
+                        ..
+                    } => format!(
+                        "{}:{}->{}:{}",
+                        event.kind(),
+                        from_account.as_deref().unwrap_or("-"),
+                        to_account,
+                        reason
+                    ),
+                    other => other.kind().to_string(),
+                });
+            }
+            kinds
+        }
+    }
 }

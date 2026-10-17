@@ -448,6 +448,50 @@ per-agent variable table with the session launchers. The full statement,
 including how credential aliases are grouped, lives in
 [LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
 
+### Remote proxy accounts
+
+A remote LLM proxy (`specs/Remote-LLM-Proxy.md`) presents
+credentials from **the proxy host's own registry**, not from the device. The
+precedence above therefore changes in remote mode:
+
+1. **The proxy host's account is the only credential that reaches the
+   provider.** The proxy drops every credential the agent sends (the
+   authorization and API-key headers, `chatgpt-account-id`,
+   `openai-organization`, `x-goog-api-key` and `key=` query parameters) on
+   every request and adds the headers of the selected account. A credential
+   exported on the device (step 2 above) or a placeholder (step 3) is never
+   forwarded; it is replaced.
+2. **The device selects the account through its capture session.** The
+   selection names an agent and optionally an account name. A named account
+   must exist in the proxy host's registry under exactly that name for that
+   agent. Without a name, the proxy host's configured default account for the
+   agent (`[credentials] default-accounts` in the configuration file given to
+   `serve-remote --credentials-config`) is used.
+3. **There is no further fallback.** A missing account, a missing default, an
+   inactive account or an encrypted account (the service holds no passphrase)
+   is refused with a typed error before any upstream connection. The proxy
+   never picks another account or another agent's account, and never falls
+   back to the agent's own credential.
+4. **Only static keys and long-lived issued tokens are served.** A credential
+   that rotates on use (an OAuth login carrying a refresh token, or a browser
+   session) is refused with `remote_proxy_rotating_credential_unsupported`.
+   Presenting it from the proxy host as well as from the machine that
+   refreshes it would trip refresh-token reuse detection and invalidate the
+   token family. The check reads the declared credential kind and also
+   searches the stored payload for refresh tokens and cookies
+   (`CredentialKind::rotates_on_use`).
+5. **A credential is presented only to its own provider's hosts.** An
+   Anthropic key is never sent to an OpenAI host, even for an agent that talks
+   to both. OpenCode's own key belongs to `opencode.ai` only. A request to
+   an intercepted host that no storable account's credential belongs to is
+   refused with `remote_proxy_no_injection_rule`.
+
+The mapping from a stored account to provider headers is the one a local
+launch uses (`ah_credentials::provider_headers`), so an account is presented
+the same way locally and through a remote proxy. The configuration and the
+registry are re-read for every new connection, so an account added or a
+default changed on the proxy host applies without restarting the proxy.
+
 ### AH-Managed Agent Homes and Subscription Token Refresh
 
 As of 2026-05-22, isolated runtime homes are not treated as throwaway session scratch space. Agent
@@ -516,6 +560,34 @@ Credential authority rules:
 This design means AH does not need to trust a stale registry snapshot when the third-party agent has
 already refreshed its own subscription tokens. It also avoids relying on host-home symlinks or
 custom provider configuration, both of which can bypass normal subscription-handling paths.
+
+#### Claude Code: an independent setup token, never the interactive OAuth credential
+
+The projection model above assumes a refreshed token can be re-imported without harming the
+source. That assumption does not hold for a claude.ai **subscription OAuth** credential
+(`claudeAiOauth` in `~/.claude/.credentials.json`). Its refresh token is **single-use**: refreshing
+it rotates it server-side and invalidates every other holder of the previous value. The developer's
+interactive Claude Code holds that same refresh token, so if an agent is given a projection of it —
+whether by symlink _or by copy_ — the agent's first refresh logs the developer out (observed as a
+spurious "usage limit"/auth error on their next interactive turn), and concurrent agents log each
+other out.
+
+Therefore the AH-managed home for Claude Code must authenticate with its **own** long-lived
+credential, independent of the developer's interactive login:
+
+- A `claude setup-token` (a long-lived `sk-ant-oat…` token), stored under the AH config directory
+  (`claude/setup-token`) and supplied to the agent as `CLAUDE_CODE_OAUTH_TOKEN`; or
+- An explicitly projected credential file (`AH_CLAUDE_CREDENTIALS_JSON_FILE`) that is an
+  AH-owned account's own token, not a reference to `~/.claude`; or
+- An Anthropic API key (`ANTHROPIC_API_KEY`).
+
+`prepare_session_claude_home` must never symlink or copy the developer's `~/.claude` credential or
+`~/.claude.json` into the managed home, and must never run a pre-launch refresh against them. When
+none of the independent sources above is available, a non-interactive launch fails closed with
+instructions to run `claude setup-token` rather than silently falling back to the interactive
+credential. This is the one agent family where the "carry the native credential file forward and
+re-import fresher tokens" rule is replaced by strict isolation, because its token cannot be shared
+without harming the source.
 
 ### Git Identity In An AH-Managed Home
 
@@ -826,9 +898,9 @@ recommendation.
 > `RAR1` (prompt-cache research), `RAR2` (configuration schema, policy floor and the
 > governed-repository intersection resolver) and `RAR3` (governed-repository extraction,
 > Manager manifest-only triage, contract admission and policy-constrained launch,
-> review and ask-expert account selection) are implemented; durable session affinity
-> (`RAR4`), the runtime wait-out/switch decision (`RAR5`) and surfacing (`RAR6`) are
-> planned.
+> review and ask-expert account selection), durable session affinity (`RAR4`) and the
+> runtime wait-out/switch decision with policy-filtered switching (`RAR5`) are
+> implemented; surfacing (`RAR6`) is planned.
 
 Users of Agent Harbor commonly hold multiple LLM accounts across several providers while working on
 a mix of **open-source**, **personal private**, and **proprietary company-governed** projects.
@@ -1069,7 +1141,7 @@ $$\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRe
    $r \in \text{GovernedRepos}(S)$, its allowed set, and the configuration scope/rule that
    introduced the restriction.
 
-### Enforcement at Session Start, Runtime Switching, and Auxiliary Calls ☐
+### Enforcement at Session Start, Runtime Switching, and Auxiliary Calls ✓
 
 _Serves: `RAR-AREQ4`_
 
@@ -1083,8 +1155,15 @@ _Serves: `RAR-AREQ4`_
 > configured default, and refuses the ambient-credential fallback when the governed
 > repositories restrict anything. For item 2 a launch's proxy session is confined to the
 > policy (the routed provider must be allowed, static alternates are permitted accounts
-> only, and `DynamicCredentialSource::permitted_accounts` confines every reload); the
-> wait-out/switch decision and `associated_account` update are `RAR5`. For item 3,
+> only, and `DynamicCredentialSource::permitted_accounts` confines every reload). Since
+> `RAR5` the proxy session also carries the session binding
+> (`llm_api_proxy::rate_limit_wait::SessionAccountBinding`: the session row, its
+> permitted accounts and `preferred-accounts`), and every runtime switch
+> (`SessionManager::switch_to_next_credential`) skips an alternate either layer excludes —
+> including one seeded at launch — ranks the rest by `preferred-accounts`, never reloads
+> an excluded account's credential (not even the primary account's refreshed home
+> credential once the policy excludes it), rewrites every account-bound header and
+> re-binds the session's durable `associated_account`. For item 3,
 > `ah review` (reviewer fan-out and `--account`) and ask-expert (service provider, and the
 > browser profile as the account when accounts are restricted) enforce the policy of the
 > repositories visible where they run; compaction/summarization and title generation run
@@ -1120,7 +1199,7 @@ where repository content reaches an LLM:
      defaulting to the session's current `associated_account` so auxiliary calls also benefit from
      and preserve account affinity.
 
-## Session-to-Account Affinity and Persistence ☐
+## Session-to-Account Affinity and Persistence ✓
 
 _Serves: `RAR-AREQ6`, `RAR-AREQ7`_
 
@@ -1150,9 +1229,65 @@ per-provider map `associated_accounts_by_provider` for multi-provider sessions).
 labels share the same `upstream_account_fingerprint`, the affinity scorer recognizes them as
 cache-compatible.
 
-### Durable Persistence and Lifecycle Preservation ☐
+### Durable Persistence and Lifecycle Preservation ✓
 
 _Serves: `RAR-AREQ3`, `RAR-AREQ6`_
+
+> **Status (`RAR4`):** implemented.
+>
+> - **Persistence.** `SessionRecord` (`crates/ah-local-db/src/models.rs`)
+>   carries `associated_account`, `associated_provider`, `account_lineage`,
+>   `effective_allowed_providers`, `effective_allowed_accounts` and
+>   `history_exposed_repositories` (SQLite and PostgreSQL migration
+>   `20261016000101_session_account_affinity`). The shared vocabulary is
+>   `ah_domain_types::SessionAccountAffinity`; lifecycle writes never touch
+>   the binding (`SessionStore::update` leaves the columns alone and an
+>   account-less upsert keeps them), which changes only through
+>   `record_account_affinity` and the atomic `record_account_switch`.
+> - **Live load.** `SessionStore::live_account_session_counts` counts the
+>   `provisioning` / `running` / `resuming` sessions per account;
+>   `ah agent start` reads it from the daemon registry and
+>   `ah_credentials::selection::candidates_with_live_counts` feeds it into
+>   `AccountCandidate.concurrent_sessions` for scored selection.
+> - **Events.** `SessionStarted` (account, provider, `llmPolicy`) and
+>   `SessionResumed` (account) carry the binding; `SessionWaitingForRateLimitReset`,
+>   `SessionRateLimitWaitCompleted` and `SessionAccountSwitched` are contract
+>   variants mirrored by `ah_domain_types::SessionAccountEvent`, the ACP bridge
+>   and the TUI. The durable `session_events` log and the `.ahr` stream store
+>   the same contract JSON, and `ah_rest_api_contract::replay_account_lineage`
+>   / `SessionEventStore::replay_account_lineage` (decoding through
+>   `ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC`) reconstruct the
+>   current account and lineage from either. The REST server stamps a
+>   `SessionStarted` / `SessionResumed` / `SessionLeadershipMigrated` produced
+>   without an account with the session's persisted one.
+> - **Fork (item 1).** `SessionForker::fork_session_with_affinity` /
+>   `fork_session_in_place_with_affinity` resolve the child's affinity
+>   (`resolve_fork_account_affinity`) before any workspace or session file
+>   exists: over $\text{RemainingRepos}(S_{\text{child}}) \cup
+>   \text{GovernedRepos}(S_{\text{parent}})$, narrowed by the parent's
+>   persisted allow-lists, failing closed with `DisjointRepositoryLlmPolicy`.
+>   The REST timeline branch (`POST /api/v1/sessions/{id}/branch`, also behind
+>   `ah session branch` and `ah agent command fork`) persists the inherited
+>   affinity on the child row, and the short-lived fork row builder
+>   (`ah_local_db::fork_sessions::short_lived_fork_record`, for the planned
+>   persistent-agent forks) inherits the parent's affinity. The CLI surfaces `ah session prompt --btw`,
+>   `ah session new --seed-from` and ACP `session/fork` are not implemented
+>   yet ([Persistent-Agents.md](Persistent-Agents.md) plans them on these
+>   primitives), so they have no call site of their own.
+> - **Resume (item 2).** `ah_local_db::resume_session_account_affinity` moves
+>   a `Dormant` session (`paused`, or `stopped` after a daemon/host crash) to
+>   `Resuming`, re-binds its persisted account whenever the registry still
+>   holds it and the persisted policy permits it, and otherwise falls back
+>   through `ah_credentials::select_permitted_fallback` strictly inside the
+>   persisted policy, recording
+>   `SessionAccountSwitched(reason = "resume_account_unavailable")`;
+>   `mark_resumed_session_live` completes `Resuming` → `Live`. `ah agent start`
+>   runs it for every continuation it launches (the REST resume of
+>   `Session::deliver`, a crash-restored session, a `switch-os` target) and
+>   seeds the proxy's `DynamicCredentialSource.permitted_accounts` with the
+>   persisted policy.
+> - **Migration (item 3).** See
+>   [Session-Leadership-Migration.md](Session-Leadership-Migration.md) step 6.
 
 A session's account association is persisted in:
 
@@ -1262,9 +1397,56 @@ The production code exposes this contract through
 `AgentSoftware::credential_switching_capability()`. That capability is intentionally
 version-sensitive and must be updated whenever a supported third-party agent version changes.
 
-### Configurable 5-Hour Session Limit Wait-Out Before Switching ☐
+### Configurable 5-Hour Session Limit Wait-Out Before Switching ✓
 
 _Serves: `RAR-AREQ8`_
+
+> **Implementation (`RAR5`).** Reset extraction is
+> `ah_credentials::limit_reset::classify_upstream_fault` (Anthropic unified
+> `<window>-status`/`-reset` for the `rejected` windows only, the aggregate unified pair,
+> Codex primary/secondary windows at ≥100 %, API counters with an exhausted
+> `-remaining`, the `resets_at` / `resets_in_seconds` / `retry_after` body,
+> `Retry-After` on a usage-limit 429, then the account's cached
+> `HealthTelemetry::rate_limits.reset_at`; the latest reset among the exhausted windows
+> wins), which also separates a capacity overload (529, 503, an overload-shaped or bare
+> `Retry-After` 429 — held through by the existing overload path) and a 401/403
+> credential failure. The decision is `llm_api_proxy::proxy::decide_rate_limit_action`
+> over `RateLimitWaitPolicy` ($N$ and the agent's measured hold limit,
+> `llm_api_proxy::rate_limit_wait::client_hold_limit`, from the
+> [F8 calibration](3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md#f8f9-prompt-cache-account-affinity-findings-2026-10-16)).
+> $N$ is resolved by `ah agent start` (`--wait-out-session-limit-up-to`, then
+> `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`, then the configuration key, then
+> **15m**) and sent with the session binding in `/prepare-session`; the proxy writes the
+> session's row and durable log through `SessionAccountLedger` (`ah-local-db`). A hold
+> sleeps until the reset and replays on the same account (`SessionWaitingForRateLimitReset`
+> `hold_in_flight`, then `SessionRateLimitWaitCompleted` `resumed_same_account`, or
+> `switched_after_retry_failure` when the retry fails again and the switcher moves on).
+> A park (`ah_local_db::park_session_for_rate_limit`) moves the session `paused`
+> (`Dormant`) with a `park_dormant` wait whose `reset_at_ms` is the scheduled wake-up, and
+> answers the agent's request with a 429 carrying `Retry-After`; the daemon's
+> `RateLimitWakeWorker` (`ah-rest-server`, spawned with every server, 5 s poll) retires
+> any agent process the daemon's executor still runs for the parked session
+> (`TaskController::park_task`, keeping its workspace) and, at the reset, resumes it
+> through `Session::deliver` with a system continuation — the continuation's
+> `ah agent start` re-binds the persisted account (`resume_session_account_affinity`,
+> which also ends the wait-out). An agent process the executor does not own (a launch in
+> the user's terminal, recorded into the daemon) is not retired: the parked turn ended
+> on the 429, and the wake-up goes through the same `Dormant` delivery path. A park
+> needs the session binding, which `ah agent start` sends whenever the launch runs a
+> daemon-registered session (`--session-id` / `AH_SESSION_ID` naming a row in the daemon
+> database); a proxy session prepared without one surfaces the limit to the agent
+> instead. The managed proxy is used only by launches given `--llm-api-proxy-url`;
+> daemon-executed tasks (`ah task`, REST task creation) do not pass it, so their
+> sessions are not proxied and have no wait-out. While a session waits — until its
+> wait-out is recorded as completed, and at most 120 s past its reset — the
+> `session.slow` timer is paused (`ah_notification_routing::RateLimitWaitGate`, read
+> from the durable log by the CLI's progress channel, which `ah review` runs use), and
+> the anti-halting `stall.concluded` publisher (`AntiHaltingChannel::observe`) takes the
+> same gate. The stall detector takes a planned-wait pause
+> (`StallDetector::pause_until`, `AntiHaltingMonitor::pause_for_rate_limit_wait`).
+> Neither `AntiHaltingChannel` nor `AntiHaltingMonitor` has a production caller yet
+> (both are exercised by tests only), so in production the paused watchdog is
+> `session.slow`; the anti-halting pauses take effect once the monitor is wired.
 
 Subscription plans (such as Claude Pro/Max and ChatGPT Plus/Pro) and tiered API accounts enforce
 rolling **5-hour session limits** alongside **7-day weekly limits** (both of which report a specific

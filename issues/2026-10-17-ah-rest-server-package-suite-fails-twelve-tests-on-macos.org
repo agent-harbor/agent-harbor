@@ -1,0 +1,142 @@
+#+TITLE: The =ah-rest-server= package suite fails twelve tests on macOS, in three unrelated families
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ f72b57268a (agents), macOS aarch64, `just test-rust-package ah-rest-server`
+  :area: crates/ah-rest-server (snapshots, session diff routing, sharing redaction, legacy metadata)
+  :END:
+
+* Observed
+
+  #+begin_example
+  Summary [2264.139s] 2466 tests run: 2452 passed (1 slow), 14 failed, 9 skipped
+  #+end_example
+
+  Twelve distinct tests, and they are not one bug. Grouped by the reason they actually give:
+
+** 1. AgentHarborFS store creation (3 tests) -- and the Windows issue is not Windows-only
+
+  | test | reason |
+  |------+--------|
+  | =agentharborfs_snapshots::tests::an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried= | =org A imports its own content: Internal("failed to create A…")= |
+  | =agentharborfs_snapshots::tests::static_import_materialization_never_follows_a_link_on_disk= | =the manifest is a valid tree: Internal("failed to create A…")= |
+  | =tenant_isolation::test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant= | =tenant A should create a…= |
+
+**** Corrected (2026-10-17): not the Windows issue, and now fixed
+
+  This note first said these share the root cause of
+  =issues/2026-10-14-server-agentharborfs-snapshots-fail-on-windows-with-persistent-stores.org=
+  and that "that root cause is not a Windows peculiarity". *That was wrong.* The evidence was
+  matching test *names*; the errors differ:
+
+  | where | error |
+  |-------+-------|
+  | that issue, Windows | a =BackstoreMode::Persistent= store under =storage_root/stores/=, =Access is denied. (os error 5)= |
+  | here, macOS | an AHR *import mount* under =/tmp=, =Permission denied (os error 13)= |
+
+  Different code path, different cause. Same-named tests failing on two platforms is as
+  consistent with two causes meeting at one assertion as with one shared cause, and the former
+  is what this was.
+
+  The macOS cause, in full:
+
+  #+begin_example
+  failed to create AgentHarborFS AHR import mount
+    '/tmp/agent-harbor-agentharborfs-imports/<uuid>/mount': Permission denied (os error 13)
+
+  drwxr-xr-x 74 _github-runner-agent-harbor wheel /tmp/agent-harbor-agentharborfs-imports
+  #+end_example
+
+  =AgentHarborFsSnapshots::import_mount_path= mounts under a short fixed =/tmp= path on macOS
+  rather than under =storage_root= as every other platform does -- plausibly because a mount
+  path has length limits, though the arm carried no stated reason. =/tmp= is shared between
+  users, so on a machine that runs CI *and* interactive work the runner user creates the
+  directory =drwxr-xr-x= first and every other user's run then fails at =create_dir_all=. The
+  74 links are that many CI runs.
+
+  Fixed by making the directory per-uid, which keeps the path short so whatever the arm exists
+  for still holds: =ah-rest-server agentharborfs_snapshots= goes 14 run, 14 passed.
+
+** 2. Session diff/files routing answers 404 where the test wants 503 (4 tests)
+
+  =session_diff_executor_routing=:
+  =session_diff_returns_503_for_unrouted_vm_workspace=,
+  =session_diff_returns_503_for_unrouted_remote_vm_workspace=,
+  =session_files_returns_503_for_unrouted_vm_workspace=,
+  =session_files_returns_503_for_unrouted_remote_vm_workspace=.
+
+  #+begin_example
+  assertion `left == right` failed
+    left: 404
+   right: 503
+  #+end_example
+
+  A behavioural disagreement, not a timeout: an unrouted VM workspace is being reported as
+  absent rather than as unroutable. Four tests agree on it.
+
+*** Traced (2026-10-17): local fallback swallows the distinction
+
+  The 503 these tests want comes from one place --
+  =resolve_executor_dispatch= (=crates/ah-rest-server/src/executor_routing.rs:1247=)
+  answering =DispatchDecision::Unreachable=, which
+  =crates/ah-rest-server/src/handlers/sessions.rs:5960= turns into
+  =ServerError::ServiceUnavailable=. The 404 comes from the sibling arm:
+  =ExecutorRoute::Local => DispatchDecision::LocalFallback=, which the handler reads as
+  =Ok(None)= and then serves locally -- and a VM workspace has nothing local to serve, so the
+  answer is "absent".
+
+  The fixture is the tell. =insert_vm_session= (=session_diff_executor_routing.rs:284=) builds
+  the session with =workspace_provider: "vm"= *and* =runtime: RuntimeConfig { runtime_type:
+  RuntimeType::Local, .. }=, so the route resolves =Local=, takes the fallback and 404s.
+  =executor_routing.rs= never consults =workspace_provider= at all (no occurrence in the
+  file), while =handlers/sessions.rs= does elsewhere (around =:1103=-=:1230=).
+
+  So the decision is whether a *non-local workspace provider* may take the local fallback:
+
+  1. *The tests are right.* A workspace that lives in a VM cannot be served from the daemon's
+     own filesystem, so routing should refuse the fallback and report the session unroutable.
+     That means =resolve_executor_dispatch= (or its caller) has to see the workspace provider,
+     which today it cannot.
+  2. *The implementation is right* and these four tests encode an older contract, in which a
+     =RuntimeType::Local= session is local whatever its workspace provider says, and 404 is
+     the honest answer for a diff that does not exist locally.
+
+  Nothing in =specs/= settles it: "unrouted" appears nowhere, and there is no REST spec file
+  stating the rule. Both readings are coherent, which is why this is recorded rather than
+  decided here -- picking one would be changing an API's status code on a guess, and the four
+  tests are evidence of intent rather than proof of it. It wants whoever owns session-diff
+  routing.
+
+** 3. Two more behavioural assertions, each its own
+
+  - =session_sharing_redaction_honesty::external_grant_redacts_diff_files_and_content= --
+    =assertion `left == right` failed=. A redaction test, so worth looking at before the
+    routing ones.
+  - =rest_sessions_legacy_metadata::rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation=
+    -- =assertion `left == right` failed: a malformed non-null con…=.
+
+** Not a failure: one load artefact, measured
+
+  =executor::tests::legacy_terminal_event_publishes_status_without_ack_or_duplicate_event=
+  failed with =legacy connection cleanup timeout: Elapsed(())= -- a
+  =timeout(Duration::from_secs(1), …)= at =executor.rs:15959=, during a 2264-second suite run
+  on a host whose load average was above 50. Re-run alone it passes in 4.165 s
+  (=1 test run: 1 passed=). A one-second bound inside a full-suite run is not a result; it is
+  the host. Counted here only so the next reader does not chase it.
+
+* Not caused by the RAR5 work on this branch
+
+  =f72b57268a feat(rar): wake a terminal-owned parked session in place, not twice= added
+  =AgentProcessOwnership=, =TaskController::agent_process_ownership= (a *default* trait
+  method, so no existing implementor changed behaviour) and the =External= branch of the
+  rate-limit wake-up worker. None of the twelve is in that path -- no failure names
+  =rate_limit=, ownership or parking -- and the only one in a file it touched
+  (=executor.rs=) is the load artefact above, which passes alone.
+
+* Expected
+
+  Each family tracked and fixed on its own. The first one should be folded into the
+  2026-10-14 issue with its scope widened beyond Windows, since the same creation failure is
+  what both see.

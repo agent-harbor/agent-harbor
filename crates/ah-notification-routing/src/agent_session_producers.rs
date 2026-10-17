@@ -757,6 +757,24 @@ pub fn human_duration(duration: Duration) -> String {
 pub struct AgentSessionProgress {
     queue: AgentEventQueue,
     source: String,
+    rate_limit_wait_gate: Option<std::sync::Arc<dyn RateLimitWaitGate>>,
+}
+
+/// Whether a session is in a **planned rate/usage-limit wait-out**
+/// (`RAR-AREQ8`, milestone `RAR5`): the automated credential switcher is
+/// holding its turn, or has parked it `Dormant`, until its account's limit
+/// resets. While it waits, the session's watchdogs — the `session.slow`
+/// timer and the anti-halting stall publisher — are paused: a wait the
+/// switcher planned and announced (`SessionWaitingForRateLimitReset`) is not an
+/// unannounced hang.
+///
+/// The durable source of truth is the session's event log; the CLI provides
+/// the implementation that reads it.
+#[async_trait::async_trait]
+pub trait RateLimitWaitGate: Send + Sync {
+    /// The reset time (Unix milliseconds) of the wait-out `session_id` is in,
+    /// or `None` when it is not waiting.
+    async fn waiting_until(&self, org_id: &str, session_id: &str) -> Option<u64>;
 }
 
 impl AgentSessionProgress {
@@ -771,6 +789,27 @@ impl AgentSessionProgress {
         Self {
             queue,
             source: source.into(),
+            rate_limit_wait_gate: None,
+        }
+    }
+
+    /// Pause this publisher's watchdog notifications for sessions in a planned
+    /// rate/usage-limit wait-out ([`RateLimitWaitGate`]).
+    #[must_use]
+    pub fn with_rate_limit_wait_gate(
+        mut self,
+        gate: std::sync::Arc<dyn RateLimitWaitGate>,
+    ) -> Self {
+        self.rate_limit_wait_gate = Some(gate);
+        self
+    }
+
+    /// The reset time of the rate-limit wait-out `session_id` is in, if a
+    /// gate is installed and it is waiting.
+    pub async fn rate_limit_wait(&self, org_id: &str, session_id: &str) -> Option<u64> {
+        match &self.rate_limit_wait_gate {
+            Some(gate) => gate.waiting_until(org_id, session_id).await,
+            None => None,
         }
     }
 
@@ -903,6 +942,11 @@ impl AgentSessionProgress {
         threshold: Duration,
     ) -> Result<Option<NotificationEvent>, QueueError> {
         if elapsed < threshold {
+            return Ok(None);
+        }
+        // A planned rate-limit wait-out is not slowness: the timer is paused
+        // while the subject session waits for its account's reset.
+        if self.rate_limit_wait(org_id, subject_id).await.is_some() {
             return Ok(None);
         }
         let event = NewEvent::substrate(
