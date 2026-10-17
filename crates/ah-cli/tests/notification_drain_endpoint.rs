@@ -39,8 +39,10 @@
 #![cfg(unix)]
 
 use std::collections::BTreeSet;
+#[cfg(target_os = "linux")]
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
 #[path = "common/failure_log.rs"]
@@ -66,6 +68,7 @@ const OTHER_ORG: &str = "44444444-4444-4444-4444-444444444444";
 
 const KIND: &str = "session.finished";
 
+#[cfg(target_os = "linux")]
 const AH: &str = env!("CARGO_BIN_EXE_ah");
 
 /// A migrated daemon database holding session records and their queues.
@@ -75,6 +78,10 @@ const AH: &str = env!("CARGO_BIN_EXE_ah");
 /// instead of hiding it behind its private `/tmp`: the regression is the
 /// *write* being denied, not the file being invisible.
 struct Ledger {
+    /// The scratch directory `database` lives in. Held, not read: dropping
+    /// it deletes the directory, so it must outlive every test on every
+    /// platform, while the only read (`dir`) is Linux-only.
+    #[allow(dead_code)]
     root: tempfile::TempDir,
     database: PathBuf,
     store: NotificationStore,
@@ -145,6 +152,7 @@ impl Ledger {
         .expect("bind the production drain endpoint")
     }
 
+    #[cfg(target_os = "linux")]
     fn dir(&self, name: &str) -> PathBuf {
         let path = self.root.path().join(name);
         std::fs::create_dir_all(&path).expect("create a scratch directory");
@@ -156,6 +164,7 @@ impl Ledger {
 /// see, as `ah agent start`'s sandbox arm makes the real one visible by
 /// carrying its directory in. Each cell runs in its own process under
 /// nextest, so the variable cannot leak between cells.
+#[cfg(target_os = "linux")]
 fn socket_dir_visible_to_the_sandbox(ledger: &Ledger) {
     let dir = ledger.dir("s");
     // SAFETY: set before any thread of this cell reads the environment; each
@@ -164,11 +173,13 @@ fn socket_dir_visible_to_the_sandbox(ledger: &Ledger) {
 }
 
 /// The hook payload Codex sends after a successful tool call.
+#[cfg(target_os = "linux")]
 const POST_TOOL_USE: &str = r#"{"hook_event_name":"PostToolUse","tool_name":"shell"}"#;
 
 /// Run `ah agent notification-hook --format codex <binding…>` with the Codex
 /// payload on stdin — inside `ah sandbox --mode static --no-escape` when
 /// `sandboxed`, else directly on the host — and return its stdout.
+#[cfg(target_os = "linux")]
 fn run_hook(
     ledger: &Ledger,
     log: &mut FailureLog,
@@ -239,6 +250,7 @@ fn run_hook(
 }
 
 /// The ids of the `[event N]` headers in a hook's rendered output.
+#[cfg(target_os = "linux")]
 fn delivered_ids(stdout: &str) -> Vec<u64> {
     stdout
         .match_indices("[event ")
