@@ -175,6 +175,28 @@ pub struct ChatHistoryStatusArgs {
     pub json: bool,
 }
 
+/// Conversations requested per `backfillThreads` call; each chunk is stored
+/// before the next is requested.
+const BACKFILL_CHUNK_SIZE: usize = 50;
+
+/// Conversations to request in the next chunk of a sweep capped at `limit`
+/// that has extracted `extracted` so far; `None` once the cap is reached.
+fn next_chunk_size(limit: u64, extracted: usize) -> Option<usize> {
+    let remaining = usize::try_from(limit).unwrap_or(usize::MAX).saturating_sub(extracted);
+    (remaining > 0).then(|| remaining.min(BACKFILL_CHUNK_SIZE))
+}
+
+/// Running totals of one `(provider, profile)` sweep across its chunks.
+#[derive(Default)]
+struct SweepTotals {
+    discovered: usize,
+    extracted: usize,
+    synced: usize,
+    account_email: Option<String>,
+    /// `(status, message)` of the failure that ended the sweep, if any.
+    error: Option<(String, String)>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileSweepReport {
@@ -676,194 +698,225 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
                 );
             }
 
-            let profile_path_cloned = profile_path.clone();
-            let skip_ids_cloned = skip_ids.clone();
-            let limit = Some(args.limit);
-            let timeout = args.timeout;
+            // Ask for the conversations in chunks, storing each before the
+            // next is requested: a provider that rate-limits (ChatGPT) can
+            // take hours over a large account, and one long RPC would lose
+            // everything to its timeout.
+            let mut skip = skip_ids.clone();
+            let mut sweep = SweepTotals {
+                account_email: metadata_email.clone(),
+                ..SweepTotals::default()
+            };
+            loop {
+                let Some(chunk_limit) = next_chunk_size(args.limit, sweep.extracted) else {
+                    break;
+                };
+                let profile_path_cloned = profile_path.clone();
+                let skip_ids_cloned = skip.clone();
+                let limit = Some(chunk_limit as u64);
+                let timeout = args.timeout;
 
-            let rpc_outcome = tokio::task::spawn_blocking(move || -> Result<_> {
-                let display_session = DisplaySession::ensure()?;
-                cloud_coding::backfill_threads(
-                    service,
-                    &profile_path_cloned,
-                    limit,
-                    &skip_ids_cloned,
-                    timeout,
-                    &display_session,
-                )
-            })
-            .await
-            .context("backfill_threads blocking task join error")?;
+                let rpc_outcome = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let display_session = DisplaySession::ensure()?;
+                    cloud_coding::backfill_threads(
+                        service,
+                        &profile_path_cloned,
+                        limit,
+                        &skip_ids_cloned,
+                        timeout,
+                        &display_session,
+                    )
+                })
+                .await
+                .context("backfill_threads blocking task join error")?;
 
-            match rpc_outcome {
-                Ok(resp) => {
-                    let effective_email = resp
-                        .account_email
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .or_else(|| metadata_email.clone());
-
-                    if let Some(ref email) = effective_email {
-                        persist_profile_metadata_email(profile_path, &provider, email);
-                    }
-
-                    let discovered_count = resp.discovered_threads.len();
-                    total_discovered += discovered_count;
-
-                    let mut synced_in_batch = 0usize;
-                    let backfill_time = Utc::now();
-
-                    for extracted in &resp.threads {
-                        let turns = build_chat_turns(&extracted.turns, &extracted.markdown);
-                        if turns.is_empty() {
-                            continue;
-                        }
-                        let title = extracted
-                            .title
+                match rpc_outcome {
+                    Ok(resp) => {
+                        let effective_email = resp
+                            .account_email
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .unwrap_or("(untitled)")
-                            .to_string();
+                            .map(String::from)
+                            .or_else(|| metadata_email.clone());
 
-                        let existing = existing_sessions.iter().find(|s| {
-                            s.provider == provider
-                                && s.profile_name == *profile_name
-                                && s.provider_conversation_id.as_deref()
-                                    == Some(extracted.id.as_str())
-                        });
-                        let times = resolve_session_times(extracted, existing, backfill_time);
-
-                        let mut extra_metadata = BTreeMap::new();
-                        extra_metadata.insert("session_kind".to_string(), "chat".to_string());
-                        extra_metadata.insert("profile_name".to_string(), profile_name.clone());
-                        extra_metadata.insert(
-                            TIMESTAMP_SOURCE_KEY.to_string(),
-                            times.source.as_str().to_string(),
-                        );
                         if let Some(ref email) = effective_email {
-                            extra_metadata.insert("account_email".to_string(), email.clone());
+                            persist_profile_metadata_email(profile_path, &provider, email);
                         }
 
-                        let session_id = format!("{}:{}:{}", provider, profile_name, extracted.id);
-                        let req = UpsertChatSessionRequest {
-                            session_id,
-                            provider: provider.clone(),
-                            profile_name: profile_name.clone(),
-                            provider_conversation_id: Some(extracted.id.clone()),
-                            origin: ChatOrigin::Human {
-                                surface: ChatSurface::Backfill,
-                            },
-                            cipher: ChatAeadCipher::Aes256Gcm,
-                            source: extracted.source.clone(),
-                            created_at: times.created_at,
-                            updated_at: times.updated_at,
-                            payload: ChatConversationPayload {
-                                title,
-                                provider_url: extracted.url.clone(),
-                                model: extracted.model.clone().filter(|m| !m.trim().is_empty()),
-                                turns,
-                                extra_metadata,
-                            },
-                        };
+                        let discovered_count = resp.discovered_threads.len();
+                        sweep.discovered = sweep.discovered.max(discovered_count);
+                        sweep.account_email = effective_email.clone();
 
-                        store.upsert_session(&req).await.with_context(|| {
-                            format!(
-                                "Failed to upsert session {}:{}:{}",
-                                provider, profile_name, extracted.id
+                        let mut synced_in_batch = 0usize;
+                        let backfill_time = Utc::now();
+
+                        for extracted in &resp.threads {
+                            let turns = build_chat_turns(&extracted.turns, &extracted.markdown);
+                            if turns.is_empty() {
+                                continue;
+                            }
+                            let title = extracted
+                                .title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("(untitled)")
+                                .to_string();
+
+                            let existing = existing_sessions.iter().find(|s| {
+                                s.provider == provider
+                                    && s.profile_name == *profile_name
+                                    && s.provider_conversation_id.as_deref()
+                                        == Some(extracted.id.as_str())
+                            });
+                            let times = resolve_session_times(extracted, existing, backfill_time);
+
+                            let mut extra_metadata = BTreeMap::new();
+                            extra_metadata.insert("session_kind".to_string(), "chat".to_string());
+                            extra_metadata.insert("profile_name".to_string(), profile_name.clone());
+                            extra_metadata.insert(
+                                TIMESTAMP_SOURCE_KEY.to_string(),
+                                times.source.as_str().to_string(),
+                            );
+                            if let Some(ref email) = effective_email {
+                                extra_metadata.insert("account_email".to_string(), email.clone());
+                            }
+
+                            let session_id =
+                                format!("{}:{}:{}", provider, profile_name, extracted.id);
+                            let req = UpsertChatSessionRequest {
+                                session_id,
+                                provider: provider.clone(),
+                                profile_name: profile_name.clone(),
+                                provider_conversation_id: Some(extracted.id.clone()),
+                                origin: ChatOrigin::Human {
+                                    surface: ChatSurface::Backfill,
+                                },
+                                cipher: ChatAeadCipher::Aes256Gcm,
+                                source: extracted.source.clone(),
+                                created_at: times.created_at,
+                                updated_at: times.updated_at,
+                                payload: ChatConversationPayload {
+                                    title,
+                                    provider_url: extracted.url.clone(),
+                                    model: extracted.model.clone().filter(|m| !m.trim().is_empty()),
+                                    turns,
+                                    extra_metadata,
+                                },
+                            };
+
+                            store.upsert_session(&req).await.with_context(|| {
+                                format!(
+                                    "Failed to upsert session {}:{}:{}",
+                                    provider, profile_name, extracted.id
+                                )
+                            })?;
+                            synced_in_batch += 1;
+                        }
+
+                        // Update durable backfill cursor in `chat_backfill_cursors`.
+                        let provider_summaries: Vec<ProviderThreadSummary> = resp
+                            .discovered_threads
+                            .iter()
+                            .map(|t| ProviderThreadSummary {
+                                id: t.id.clone(),
+                                title: t.title.clone().unwrap_or_default(),
+                                url: t.url.clone().unwrap_or_default(),
+                                updated_at_hint: t.updated_at.clone(),
+                            })
+                            .collect();
+                        let prev_cursor =
+                            store.get_backfill_cursor(&provider, profile_name).await.ok().flatten();
+                        let plan = BackfillSyncPlanner::plan_sweep(
+                            &provider_summaries,
+                            prev_cursor.as_ref(),
+                            args.limit as usize,
+                        );
+                        let _ = store
+                            .record_backfill_sweep_success(
+                                &provider,
+                                profile_name,
+                                &plan,
+                                synced_in_batch as u64,
+                                300,
+                                Utc::now(),
                             )
-                        })?;
-                        synced_in_batch += 1;
+                            .await;
+
+                        sweep.synced += synced_in_batch;
+                        sweep.extracted += resp.threads.len();
+                        // Later chunks skip what this one returned, whether or
+                        // not it yielded turns, so no conversation is read twice.
+                        skip.extend(resp.threads.iter().map(|t| t.id.clone()));
+
+                        if !args.json {
+                            eprintln!(
+                                "[chat-history]   -> chunk ok: discovered={} synced={} (sweep total {})",
+                                discovered_count, synced_in_batch, sweep.synced
+                            );
+                        }
+                        // A chunk that returns nothing new means every remaining
+                        // conversation is stored, skipped or failing to fetch.
+                        if resp.threads.is_empty() {
+                            break;
+                        }
                     }
+                    Err(err) => {
+                        let is_auth = cloud_coding::is_authentication_error(&err);
+                        let status = if is_auth {
+                            "not_authenticated"
+                        } else {
+                            "error"
+                        };
+                        let err_msg = format!("{err:#}");
+                        let _ = store
+                            .record_backfill_failure(&provider, profile_name, &err_msg, Utc::now())
+                            .await;
 
-                    // Update durable backfill cursor in `chat_backfill_cursors`.
-                    let provider_summaries: Vec<ProviderThreadSummary> = resp
-                        .discovered_threads
-                        .iter()
-                        .map(|t| ProviderThreadSummary {
-                            id: t.id.clone(),
-                            title: t.title.clone().unwrap_or_default(),
-                            url: t.url.clone().unwrap_or_default(),
-                            updated_at_hint: t.updated_at.clone(),
-                        })
-                        .collect();
-                    let prev_cursor =
-                        store.get_backfill_cursor(&provider, profile_name).await.ok().flatten();
-                    let plan = BackfillSyncPlanner::plan_sweep(
-                        &provider_summaries,
-                        prev_cursor.as_ref(),
-                        args.limit as usize,
-                    );
-                    let _ = store
-                        .record_backfill_sweep_success(
-                            &provider,
-                            profile_name,
-                            &plan,
-                            synced_in_batch as u64,
-                            300,
-                            Utc::now(),
-                        )
-                        .await;
-
-                    total_synced += synced_in_batch;
-                    let skipped_count = discovered_count.saturating_sub(resp.threads.len());
-
-                    if !args.json {
-                        eprintln!(
-                            "[chat-history]   -> ok: discovered={} newly_synced={} skipped_existing={}",
-                            discovered_count, synced_in_batch, skipped_count
-                        );
-                    }
-
-                    reports.push(ProfileSweepReport {
-                        provider,
-                        profile_name: profile_name.clone(),
-                        account_email: effective_email,
-                        status: "ok".to_string(),
-                        discovered_count,
-                        synced_count: synced_in_batch,
-                        skipped_existing_count: skipped_count,
-                        error: None,
-                    });
-                }
-                Err(err) => {
-                    let is_auth = cloud_coding::is_authentication_error(&err);
-                    let status = if is_auth {
-                        "not_authenticated"
-                    } else {
-                        "error"
-                    };
-                    let err_msg = format!("{err:#}");
-                    let _ = store
-                        .record_backfill_failure(&provider, profile_name, &err_msg, Utc::now())
-                        .await;
-
-                    if !args.json {
-                        eprintln!(
-                            "[chat-history]   -> {}: {}",
-                            status,
-                            err.to_string().lines().next().unwrap_or("failed")
-                        );
-                    }
-
-                    reports.push(ProfileSweepReport {
-                        provider,
-                        profile_name: profile_name.clone(),
-                        account_email: metadata_email,
-                        status: status.to_string(),
-                        discovered_count: 0,
-                        synced_count: 0,
-                        skipped_existing_count: 0,
-                        error: Some(err_msg),
-                    });
-
-                    if !is_multi_sweep {
-                        return Err(err);
+                        if !args.json {
+                            eprintln!(
+                                "[chat-history]   -> {}: {}",
+                                status,
+                                err.to_string().lines().next().unwrap_or("failed")
+                            );
+                        }
+                        sweep.error = Some((status.to_string(), err_msg));
+                        // Chunks already stored stay stored; a single-sweep run
+                        // still reports a failure that happened before any
+                        // progress as an error.
+                        if !is_multi_sweep && sweep.synced == 0 {
+                            return Err(err);
+                        }
+                        break;
                     }
                 }
             }
+
+            // Update durable backfill cursor accounting and the sweep report.
+            total_synced += sweep.synced;
+            total_discovered += sweep.discovered;
+            let skipped_count = sweep.discovered.saturating_sub(sweep.extracted);
+            if !args.json && sweep.error.is_none() {
+                eprintln!(
+                    "[chat-history]   -> ok: discovered={} newly_synced={} skipped_existing={}",
+                    sweep.discovered, sweep.synced, skipped_count
+                );
+            }
+            let (status, error) = match sweep.error {
+                Some((status, msg)) => (status, Some(msg)),
+                None => ("ok".to_string(), None),
+            };
+            reports.push(ProfileSweepReport {
+                provider,
+                profile_name: profile_name.clone(),
+                account_email: sweep.account_email,
+                status,
+                discovered_count: sweep.discovered,
+                synced_count: sweep.synced,
+                skipped_existing_count: skipped_count,
+                error,
+            });
         }
     }
 
@@ -1491,5 +1544,17 @@ mod tests {
         );
         assert_eq!(turns[1].citations[1].kind.as_deref(), Some("file"));
         assert_eq!(turns[1].citations[1].url, None);
+    }
+
+    /// Sweeps are requested in chunks of at most `BACKFILL_CHUNK_SIZE`, and
+    /// stop exactly at the `--limit` cap.
+    #[test]
+    fn chunks_respect_the_sweep_limit() {
+        assert_eq!(next_chunk_size(1000, 0), Some(BACKFILL_CHUNK_SIZE));
+        assert_eq!(next_chunk_size(1000, 990), Some(10));
+        assert_eq!(next_chunk_size(1000, 1000), None);
+        assert_eq!(next_chunk_size(1000, 1200), None);
+        assert_eq!(next_chunk_size(7, 0), Some(7));
+        assert_eq!(next_chunk_size(0, 0), None);
     }
 }
