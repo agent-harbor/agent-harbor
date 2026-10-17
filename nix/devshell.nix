@@ -410,6 +410,15 @@
         # identities due to missing GUI session context.
         # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
         pkgs.rcodesign
+        # The tart guest drivers log into the VM over ssh with a password,
+        # because a freshly built guest has no key installed yet. Both
+        # `nix/vm-recipes/macos-executor/ci-macos-executor-suites.sh` and
+        # `build-macos-executor-image.sh` refuse to start without it, and
+        # that recipe's README names it as something the dev shell supplies.
+        # It never was: `Live guest suites` failed with "sshpass is not
+        # installed (it is in the dev shell)" after `just` and `tart` had
+        # both resolved, so the shell was active and only this was missing.
+        pkgs.sshpass
       ];
 
       # Override videoTools to use cached mpv on Darwin
