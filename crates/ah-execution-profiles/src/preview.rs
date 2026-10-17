@@ -103,6 +103,44 @@ pub trait RevisionSource: Send + Sync {
     async fn revision(&self, revision: &str) -> Result<Option<(String, RevisionDocument)>, String>;
 }
 
+/// The repository LLM policy inputs (`RAR6`) for a preview, from the closure it
+/// just planned and the configuration layer views it resolved in.
+///
+/// `parked` and `history_exposed` are empty: a preview has no session root to
+/// read a parking directory from, and nothing is parked before a launch. The
+/// contract's `repositories` grant is applied inside
+/// [`crate::contract::ExecutionContract::apply_repo_llm_policy`], not here.
+fn preview_repo_llm_policy_inputs(
+    config: &ah_config_types::sandbox_profiles::EffectiveConfig,
+    closure: &PlannedClosure,
+    accounts: &[ah_credentials::routing::ConfiguredAccount],
+) -> Result<crate::session_policy::RepoLlmPolicyInputs, String> {
+    use ah_credentials::routing::{
+        GovernedRepo, repo_policy_layers_from_views, routing_layers_from_views,
+    };
+    let routing = routing_layers_from_views(config.layers())?;
+    let mut workspace_repositories = Vec::new();
+    for repository in &closure.plan.repositories {
+        workspace_repositories.push(GovernedRepo {
+            id: repository.id.clone(),
+            remote_url: Some(repository.url.clone()),
+            path: Some(repository.path.clone()),
+            policy_layers: repo_policy_layers_from_views(config.layers(), Some(&repository.id))?,
+        });
+    }
+    Ok(crate::session_policy::RepoLlmPolicyInputs {
+        workspace_repositories,
+        parked: std::collections::BTreeSet::new(),
+        history_exposed: Vec::new(),
+        role: crate::session_policy::SessionRole::Implementation,
+        routing,
+        manager_policy: Default::default(),
+        workspace_root_repository: None,
+        configured_accounts: accounts.to_vec(),
+        requested_account: None,
+    })
+}
+
 /// What a preview reads.
 pub struct PreviewContext<'a> {
     /// The configuration of the scope the profile resolves in.
@@ -121,6 +159,16 @@ pub struct PreviewContext<'a> {
     /// admission will, and a disjoint policy is a
     /// `disjoint-repository-llm-policy` error diagnostic.
     pub repo_llm_policy: Option<&'a crate::session_policy::RepoLlmPolicyInputs>,
+    /// The caller's configured credential accounts (`RAR6`), for a caller that
+    /// cannot supply whole [`PreviewContext::repo_llm_policy`] because it does
+    /// not know the governed repositories until this preview plans them -- the
+    /// server. Labels only: [`ConfiguredAccount`] is `{ agent, name, provider }`
+    /// and carries no secret material.
+    ///
+    /// Empty leaves the policy exactly as `repo_llm_policy` left it. An empty
+    /// inventory is not usable: no account could be bound, so every governed
+    /// repository would read as refused.
+    pub configured_accounts: &'a [ah_credentials::routing::ConfiguredAccount],
 }
 
 /// A resolved launch and what the preview learned about it.
@@ -338,7 +386,26 @@ pub async fn preview(
         let grant: Option<BTreeSet<String>> =
             body.repositories.as_ref().map(|list| list.iter().cloned().collect());
         match context.planner.plan(workspace, projects).await {
-            Ok(planned) => closure = Some(closure_of(&planned, grant.as_ref(), &mut contract)),
+            Ok(planned) => {
+                // `RAR6`: a caller that does not know the governed repositories
+                // until this preview plans them cannot pass whole
+                // `repo_llm_policy` into the resolution above -- the inputs
+                // come from this closure, and the closure is planned from the
+                // body that resolution produced. Given an account inventory,
+                // resolve the policy here instead, so a preview answers what a
+                // launch would. A malformed layer leaves it unresolved, exactly
+                // as an absent inventory does.
+                if context.repo_llm_policy.is_none() && !context.configured_accounts.is_empty() {
+                    if let Ok(inputs) = preview_repo_llm_policy_inputs(
+                        context.config,
+                        &planned,
+                        context.configured_accounts,
+                    ) {
+                        contract.apply_repo_llm_policy(&inputs);
+                    }
+                }
+                closure = Some(closure_of(&planned, grant.as_ref(), &mut contract));
+            }
             Err(reason) => contract.push_diagnostic(FieldDiagnostic::warning(
                 "projects",
                 DiagnosticCode::ClosureUnavailable,
