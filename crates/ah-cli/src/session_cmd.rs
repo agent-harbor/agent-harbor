@@ -195,6 +195,19 @@ pub enum SessionCommands {
     Recording(SessionRecordingArgs),
     /// Export an AHR recording to a native agent session file.
     Export(ExportArgs),
+    /// Migrate a native session from one agent to another and install it
+    /// where the target agent resumes it.
+    ///
+    /// Resolves the source (an AntiGravity conversation ID,
+    /// conversations/<id>.db, brain/<id>/ or a transcript), takes the session
+    /// ID and working directory from it, converts it, and installs it into
+    /// the target agent's own store: for Claude Code,
+    /// $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl
+    /// (CLAUDE_CONFIG_DIR defaults to ~/.claude). Prints the installed path,
+    /// the exact command that resumes it, and the fidelity report. An
+    /// existing session with the same ID is never overwritten. See
+    /// specs/Native-Session-Migration.md.
+    Migrate(crate::session_migrate_cmd::SessionMigrateArgs),
     /// Import a native agent session file into AHR format.
     Import(ImportArgs),
     /// Local AHR resume placeholder retained under an explicit name.
@@ -859,6 +872,11 @@ pub struct ExportArgs {
     pub output: Option<PathBuf>,
     #[command(flatten)]
     pub identity: SessionIdentityArgs,
+    /// Agent version to stamp when the format carries one. claude-code
+    /// defaults to the installed `claude --version` (the first claude on
+    /// PATH) and fails when that cannot be determined.
+    #[arg(long = "target-version", value_name = "VERSION")]
+    pub target_version: Option<String>,
 }
 
 #[derive(Args)]
@@ -1392,6 +1410,7 @@ pub async fn handle_session_command(
                 &args.format,
                 args.output.as_deref(),
                 &args.identity.overrides(),
+                args.target_version.as_deref(),
             )
             .await?;
             if json {
@@ -1400,6 +1419,7 @@ pub async fn handle_session_command(
                 write_stdout(format_convert_result(&result))
             }
         }
+        SessionCommands::Migrate(args) => args.run(json).await,
         SessionCommands::Import(args) => {
             tracing::info!("Importing {}", args.session_file.display());
             let agent = if let Some(agent) = &args.agent {
@@ -1529,6 +1549,7 @@ fn session_id_slots(
         | SessionCommands::List(_)
         | SessionCommands::Join(_)
         | SessionCommands::Export(_)
+        | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
         // `cost` reads an AHR recording named by path, not a session id.

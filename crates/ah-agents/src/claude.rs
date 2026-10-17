@@ -12,7 +12,6 @@ use crate::traits::{
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 #[cfg(not(windows))]
 use std::ffi::OsString;
@@ -666,26 +665,21 @@ impl ClaudeAgent {
         }
     }
 
-    /// Parse version from `claude --version` output
+    /// Parse version from `claude --version` output (the shared parser, so
+    /// launches and session conversion read the same version).
     fn parse_version(output: &str) -> AgentResult<AgentVersion> {
-        // Expected format: "claude version X.Y.Z" or "X.Y.Z"
-        let version_regex = Regex::new(r"(\d+\.\d+\.\d+)").map_err(|e| {
-            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
-        })?;
-
-        if let Some(caps) = version_regex.captures(output) {
-            let version = caps[1].to_string();
-            Ok(AgentVersion {
+        crate::claude_code::installed_version::parse_claude_version(output)
+            .map(|version| AgentVersion {
                 version,
                 commit: None,
                 release_date: None,
             })
-        } else {
-            Err(AgentError::VersionDetectionFailed(format!(
-                "Could not parse version from output: {}",
-                output
-            )))
-        }
+            .ok_or_else(|| {
+                AgentError::VersionDetectionFailed(format!(
+                    "Could not parse version from output: {}",
+                    output
+                ))
+            })
     }
 
     /// Set up Claude Code configuration to skip onboarding screens

@@ -137,15 +137,89 @@ pub fn gemini_project_key(project_path: &Path) -> String {
     }
 }
 
-/// Claude Code's per-project directory name for `project_path`.
+/// Claude Code caps a project directory name at this many characters; a
+/// longer name is truncated and suffixed with a hash of the path
+/// ([`claude_project_dir_name`]).
+pub const CLAUDE_MAX_PROJECT_DIR_NAME_LEN: usize = 200;
+
+/// Claude Code's per-project directory name (its "slug") for `project_path`.
 ///
 /// Claude Code stores a session as
-/// `~/.claude/projects/<encoded project path>/<session-id>.jsonl` and encodes
-/// the path by replacing every character outside `[A-Za-z0-9]` with `-`
-/// (`A.replace(/[^a-zA-Z0-9]/g, "-")` in the CLI). Kept in step with
-/// `ah_agents::claude_code::session_writer::encode_project_path`, which uses the
-/// same rule for the writer's own storage pattern.
+/// `$CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl` (`CLAUDE_CONFIG_DIR`
+/// defaults to `~/.claude`). The slug replaces every UTF-16 code unit of the
+/// path outside `[A-Za-z0-9]` with `-` (`path.replace(/[^a-zA-Z0-9]/g, "-")`
+/// in the CLI): `/home/u/my.repo` becomes `-home-u-my-repo`, `é` becomes one
+/// `-`, and a character outside the Basic Multilingual Plane (a surrogate
+/// pair in JavaScript) becomes two.
+///
+/// A slug longer than [`CLAUDE_MAX_PROJECT_DIR_NAME_LEN`] is cut to that
+/// length and suffixed with `-` and the path's hash: the 32-bit Java-style
+/// string hash (`h = h * 31 + unit`, wrapping) over the path's UTF-16 code
+/// units, its absolute value written in base 36. That rule was confirmed
+/// against Claude Code 2.1.300, which stored working directories of 259 and
+/// 344 UTF-16 units under the directory names this function produces.
+///
+/// This is a pure string function and does not canonicalize: Claude Code
+/// derives the slug from its process working directory, which the kernel
+/// reports with symlinks resolved, so pass the canonical path
+/// (`ah_agents::claude_code::session_store::claude_project_dir_for_cwd` does).
+///
+/// It is not the key of Claude Code's trust configuration in `.claude.json`
+/// (`ah_agents::claude::claude_project_key`, the raw path). It is the one
+/// implementation of the slug: `ah_agents::claude_code::session_store` and the
+/// Claude Code session writer's storage pattern call it.
 pub fn claude_project_dir_name(project_path: &Path) -> String {
+    let text = project_path.to_string_lossy();
+    let slug: String = text
+        .encode_utf16()
+        .map(|unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte),
+            _ => '-',
+        })
+        .collect();
+    if slug.len() <= CLAUDE_MAX_PROJECT_DIR_NAME_LEN {
+        return slug;
+    }
+    // `slug` is ASCII, so byte and character offsets agree.
+    format!(
+        "{}-{}",
+        &slug[..CLAUDE_MAX_PROJECT_DIR_NAME_LEN],
+        java_string_hash_base36(&text)
+    )
+}
+
+/// JavaScript's `Math.abs(hash).toString(36)` of the 32-bit Java-style string
+/// hash over UTF-16 code units, which Claude Code appends to a truncated slug.
+fn java_string_hash_base36(text: &str) -> String {
+    let hash = text.encode_utf16().fold(0i32, |hash, unit| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(unit))
+    });
+    // `unsigned_abs` keeps `i32::MIN` exact, as `Math.abs` on a double does.
+    let mut value = hash.unsigned_abs();
+    if value == 0 {
+        return "0".to_string();
+    }
+    let mut digits = Vec::new();
+    while value > 0 {
+        let digit = (value % 36) as u8;
+        digits.push(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' + digit - 10
+        });
+        value /= 36;
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("base-36 digits are ASCII")
+}
+
+/// Qwen Code's per-project directory name for `project_path`
+/// (`~/.qwen/projects/<name>/chats/<session-id>.jsonl`): every character
+/// outside `[A-Za-z0-9]` becomes `-` (qwen's `sanitizeCwd`), as
+/// `ah_agents::qwen_session` derives it. Claude Code's length cap
+/// ([`claude_project_dir_name`]) was measured against Claude Code only and is
+/// not assumed for Qwen Code.
+pub fn qwen_project_dir_name(project_path: &Path) -> String {
     project_path
         .to_string_lossy()
         .chars()
@@ -355,6 +429,40 @@ mod tests {
     /// Normalize to `/` so one expectation can describe both separators.
     fn norm(path: &Path) -> String {
         path.to_string_lossy().replace('\\', "/")
+    }
+
+    #[test]
+    fn java_hash_matches_javascript() {
+        assert_eq!(java_string_hash_base36(""), "0");
+        assert_eq!(java_string_hash_base36("a"), "2p");
+        // "hello".hashCode() == 99162322 in Java; base 36 "1n1e4y".
+        assert_eq!(java_string_hash_base36("hello"), "1n1e4y");
+        // A negative hash takes its absolute value: "polygenelubricants"
+        // hashes to i32::MIN, whose absolute value is 2^31 = "zik0zk".
+        assert_eq!(java_string_hash_base36("polygenelubricants"), "zik0zk");
+    }
+
+    #[test]
+    fn claude_project_dir_name_matches_claude_code_for_a_long_non_ascii_path() {
+        // Claude Code 2.1.300, run (with a temporary CLAUDE_CONFIG_DIR and the
+        // API pointed at a closed local port) in this 344-unit directory,
+        // created the project directory asserted here.
+        let path = format!(
+            "/private/tmp/claude-508/-Users-zahary-ah-session-migration/\
+             7a51eb70-6fb9-442d-9b57-8c56e676e5ad/scratchpad/slugcheck/w/{}/x_y.z/{}/\u{fc}n\u{ef}/end",
+            "Zq9".repeat(40),
+            "long dir ".repeat(10)
+        );
+        assert_eq!(path.encode_utf16().count(), 344);
+        assert_eq!(
+            claude_project_dir_name(Path::new(&path)),
+            "-private-tmp-claude-508--Users-zahary-ah-session-migration-\
+             7a51eb70-6fb9-442d-9b57-8c56e676e5ad-scratchpad-slugcheck-w-\
+             Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9-inb45a"
+        );
+        // Qwen Code's name is not capped.
+        assert_eq!(qwen_project_dir_name(Path::new(&path)).len(), 344);
+        assert_eq!(qwen_project_dir_name(Path::new("/a/b.c")), "-a-b-c");
     }
 
     #[test]

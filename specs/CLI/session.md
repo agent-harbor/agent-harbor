@@ -335,6 +335,78 @@ OPTIONS
   --json                  (global) Print the report as JSON
 ```
 
+### ah session migrate
+
+Specified by [Native-Session-Migration.md](../Native-Session-Migration.md) R5.
+
+```text
+ah session migrate <SOURCE> --to <AGENT> [OPTIONS]
+
+DESCRIPTION
+  Convert a native session for another agent and install it where that agent
+  resumes it. The source is resolved like `ah session-file convert` resolves
+  it (an AntiGravity conversation ID, conversations/<id>.db, brain/<id>/ or a
+  transcript, preferring transcript_full.jsonl). The session ID and working
+  directory come from the source, never from the directory the command runs
+  in.
+
+  For Claude Code the session is installed at
+  $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl (CLAUDE_CONFIG_DIR
+  defaults to ~/.claude). <slug> encodes the canonical working directory:
+  every character other than an ASCII letter or digit becomes `-`, and a slug
+  over 200 characters is truncated and suffixed with a hash, as Claude Code
+  does. The file is written atomically. An existing session with the same ID
+  anywhere in the store is never overwritten (Claude Code resolves
+  `--resume <id>` across projects); the command fails and suggests
+  --session-id.
+
+  The session is stamped with the installed `claude --version` (the first
+  claude on PATH, which the printed resume command runs) unless
+  --target-version is given; when the version cannot be determined the
+  command fails naming --target-version.
+
+  Prints the installed path, the exact resume command
+  (`cd '<cwd>' && claude --resume <session-id>`, quoted for a POSIX shell),
+  and the fidelity report: event counts, lossy input, where the session ID
+  and working directory came from, that tool names are the source agent's,
+  and the live-state and live-source reports (reported as not checked until
+  live-state extraction lands). With --json the same data is one JSON object
+  (the `ah session-file convert` result plus installed_path, resume_command,
+  dry_run, installed, rearm_prompt and live_source).
+
+  Only claude-code is supported as an install target; use
+  `ah session-file convert` to write other formats to a file.
+
+ARGS
+  SOURCE   The session to migrate (native session file or AntiGravity
+           reference)
+
+OPTIONS
+  --to <AGENT>                 Target agent whose store receives the session
+  --from <AGENT>               Source native agent format (default: detected)
+  --session-id <ID>            Session ID for the installed session (default:
+                               the source's own; a fresh UUID when it is not one)
+  --cwd <DIR>                  Working directory (default: the one the source
+                               records)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --agy-data-dir <DIR>         Also search this AntiGravity data root
+                               (repeatable)
+  --require-full               Refuse an AntiGravity conversation without
+                               transcript_full.jsonl
+  --dry-run                    Print the path, resume command and report;
+                               write nothing
+  --verify                     Load the installed session in the target agent
+                               non-interactively without persisting anything;
+                               may cost model tokens. Not implemented yet: the
+                               command refuses it
+  --rearm-prompt-file <PATH>   Write the re-arm prompt for the source's
+                               scheduled work. Not implemented yet: the command
+                               refuses it
+  --target-version <VERSION>   Agent version to stamp instead of the installed
+                               one
+  --json                       (global) Print the result as JSON
+```
+
 ### ah session logs
 
 ```text
@@ -481,6 +553,11 @@ target format through the existing per-agent `AgentSessionWriter`
 implementations. `inspect-ahr` decodes an Agent Harbor `.ahr` recording by
 path and replaces the debugging-only `just inspect-ahr` helper for normal CLI
 use.
+
+`convert` is a file-to-file primitive. To install a converted session where
+the target agent resumes it, use [`ah session migrate`](#ah-session-migrate).
+`--target-version` defaults, for a Claude Code target, to the installed
+`claude --version`; there is no fixed placeholder version.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is

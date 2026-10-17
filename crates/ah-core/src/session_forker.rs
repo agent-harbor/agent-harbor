@@ -41,7 +41,7 @@
 //! let mut forker = SessionForker::new(provider);
 //!
 //! // Register session writers for supported agents
-//! forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+//! forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::for_forks()));
 //!
 //! // Fork a session from a snapshot
 //! let forked = forker.fork_session(
@@ -903,7 +903,7 @@ pub struct ReconstructedFork {
 /// let mut forker = SessionForker::new(provider);
 ///
 /// // Register writers for each supported agent type
-/// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+/// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::for_forks()));
 ///
 /// // Fork a session
 /// let forked = forker.fork_session(&snapshot, &timeline, 5, "Continue here", AgentType::ClaudeCode).await?;
@@ -967,7 +967,7 @@ impl SessionForker {
     /// use std::sync::Arc;
     ///
     /// let mut forker = SessionForker::new(provider);
-    /// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::default()));
+    /// forker.register_writer(AgentType::ClaudeCode, Arc::new(ClaudeCodeSessionWriter::for_forks()));
     /// ```
     pub fn register_writer(&mut self, agent_type: AgentType, writer: Arc<dyn AgentSessionWriter>) {
         self.session_writers.insert(agent_type, writer);
@@ -1302,7 +1302,7 @@ impl SessionForker {
                 .agent_home
                 .join(".qwen")
                 .join("projects")
-                .join(crate::agent_paths::claude_project_dir_name(
+                .join(crate::agent_paths::qwen_project_dir_name(
                     &target.working_dir,
                 ))
                 .join("chats")

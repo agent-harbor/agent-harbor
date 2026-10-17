@@ -22,6 +22,13 @@
 //! | `test_t6_*`          | T6   | R5          | M3             |
 //! | `test_t10_*`         | T10  | R5          | M3             |
 //!
+//! The `test_migrate_*` and `test_r5_*` tests (M3) cover the rest of R5:
+//! `--dry-run` writes nothing, an ID taken anywhere in the store is refused
+//! and `--session-id` escapes it, `--target-version` and a missing or failing
+//! `claude`, the resume command's shell quoting, a symlinked `--cwd`, the
+//! JSON result, the refused not-yet-implemented `--verify` and
+//! `--rearm-prompt-file`, and the help texts.
+//!
 //! The `test_r1_*` and `test_r2_*` tests (M1) cover the parts of R1 and R2
 //! that no trap exercises: bare-ID search and its errors, `--agy-data-dir`,
 //! the `--app_data_dir` of a running `agy`, `--require-full` on `inspect` and
@@ -49,7 +56,11 @@
 //! first on `PATH` that prints a fixed version. It exists so that version
 //! stamping (R5, T10) has a deterministic installed version to stamp and so
 //! that no test ever runs the real `claude` binary (which would read the
-//! operator's account state). Resuming with the real `claude` is M5's E2E test.
+//! operator's account state and could call the Anthropic API). Version
+//! stamping reads only `claude --version`, so the stand-in exercises the
+//! whole code path under test. `test_r5_missing_or_failing_claude_names_target_version`
+//! also uses a variant that exits non-zero, and a `PATH` with no `claude` at
+//! all, for the error paths. Resuming with the real `claude` is M5's E2E test.
 //! `test_r1_running_agy_app_data_dir_names_a_root` also starts a `/bin/sh`
 //! process whose `argv[0]` is `agy` and whose arguments carry
 //! `--app_data_dir`: launching the real `agy` needs a signed-in account, and
@@ -145,6 +156,12 @@ impl MigrationEnv {
             self.fake_bin.display(),
             std::env::var("PATH").unwrap_or_default()
         );
+        self.ah_with_path(log, label, args, &path)
+    }
+
+    /// [`Self::ah`] with an explicit `PATH`, for the cases where the
+    /// stand-in `claude` must be absent or replaced.
+    fn ah_with_path(&self, log: &mut FailureLog, label: &str, args: &[&str], path: &str) -> Output {
         let output = Command::new(ah_bin())
             .args(args)
             .current_dir(&self.unrelated_cwd)
@@ -156,6 +173,9 @@ impl MigrationEnv {
             // `GEMINI_DIR` would point AntiGravity data-root discovery at the
             // operator's real Gemini home.
             .env_remove("GEMINI_DIR")
+            // Only the `claude` on `PATH` is consulted for the installed
+            // version; keep an operator's launcher override out regardless.
+            .env_remove("AH_CLAUDE_BINARY")
             .output()
             .expect("run ah");
         log.note(&format!("ah {}", args.join(" ")));
@@ -1876,5 +1896,530 @@ fn test_r2_refusal_hint_honors_agy_data_dir() {
     assert!(
         text.contains(path_str(&transcript)),
         "the hint names the transcript under the --agy-data-dir root"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R5 — `ah session migrate` beyond the traps (M3)
+// ---------------------------------------------------------------------------
+
+/// `ah [--json] session migrate <source> --to claude-code <extra>`.
+fn migrate(
+    env: &MigrationEnv,
+    log: &mut FailureLog,
+    label: &str,
+    json: bool,
+    source: &str,
+    extra: &[&str],
+) -> Output {
+    let mut args = Vec::new();
+    if json {
+        args.push("--json");
+    }
+    args.extend_from_slice(&["session", "migrate", source, "--to", "claude-code"]);
+    args.extend_from_slice(extra);
+    env.ah(log, label, &args)
+}
+
+/// Every file under `dir`, recursively (empty when `dir` does not exist).
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// `--dry-run` prints the path the session would be installed at and the
+/// resume command, and leaves the Claude Code store untouched; a real run
+/// afterwards installs exactly there.
+#[test]
+fn test_migrate_dry_run_writes_nothing() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "migrate-dry-run");
+    let id = conv.id();
+    let installed = env
+        .claude_config_dir
+        .join("projects")
+        .join(claude_project_slug(&conv.workspaces[0]))
+        .join(format!("{id}.jsonl"));
+    let before = files_under(&env.claude_config_dir);
+
+    let output = migrate(&env, &mut log, "dry-run", false, &id, &["--dry-run"]);
+    let text = combined(&output);
+    assert!(output.status.success(), "a dry run succeeds");
+    assert!(
+        text.contains(path_str(&installed)),
+        "the dry run prints the path it would install at"
+    );
+    assert!(
+        text.contains(&format!("claude --resume {id}")),
+        "the dry run prints the resume command"
+    );
+    assert!(text.contains("nothing was written"), "the dry run says so");
+    assert_eq!(
+        files_under(&env.claude_config_dir),
+        before,
+        "a dry run writes nothing into the store"
+    );
+    assert!(!env.claude_config_dir.join("projects").exists());
+
+    let output = migrate(&env, &mut log, "dry-run-json", true, &id, &["--dry-run"]);
+    assert!(output.status.success(), "a JSON dry run succeeds");
+    let json = stdout_json(&output);
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["installed"], false);
+    assert_eq!(json["installed_path"], path_str(&installed));
+    assert!(!installed.exists(), "still nothing written");
+
+    let output = migrate(&env, &mut log, "real-run", false, &id, &[]);
+    assert!(output.status.success(), "the real run succeeds");
+    assert_eq!(
+        files_under(&env.claude_config_dir),
+        vec![installed.clone()],
+        "the real run installs exactly the planned file and nothing else"
+    );
+}
+
+/// An ID already in the store, in any project directory, is refused
+/// (Claude Code resolves `--resume <id>` across projects), with the
+/// existing path named and `--session-id` suggested; a dry run refuses too.
+/// `--session-id` installs the copy under the new ID.
+#[test]
+fn test_migrate_refuses_existing_id_anywhere_and_session_id_escapes() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "migrate-existing-id");
+    let id = conv.id();
+    let projects = env.claude_config_dir.join("projects");
+    let elsewhere = projects.join("-some-other-project").join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(elsewhere.parent().unwrap()).expect("create other project");
+    std::fs::write(&elsewhere, b"existing\n").expect("write existing session");
+    let slug_dir = projects.join(claude_project_slug(&conv.workspaces[0]));
+
+    for (label, extra) in [
+        ("refused", &[][..]),
+        ("refused-dry-run", &["--dry-run"][..]),
+    ] {
+        let output = migrate(&env, &mut log, label, false, &id, extra);
+        let text = combined(&output);
+        assert!(
+            !output.status.success(),
+            "{label}: an existing ID is refused"
+        );
+        assert!(
+            text.contains("--session-id"),
+            "{label}: suggests --session-id"
+        );
+        assert!(
+            text.contains(path_str(&elsewhere)),
+            "{label}: names the existing session"
+        );
+        assert!(!slug_dir.exists(), "{label}: nothing installed");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"existing\n");
+    }
+
+    let new_id = "0b8f3f6e-5d1c-4f3a-9e7b-2c4d6e8fa0b1";
+    let output = migrate(
+        &env,
+        &mut log,
+        "escaped",
+        true,
+        &id,
+        &["--session-id", new_id],
+    );
+    assert!(
+        output.status.success(),
+        "--session-id installs under a new ID"
+    );
+    let installed = slug_dir.join(format!("{new_id}.jsonl"));
+    assert!(installed.is_file(), "installed at {}", installed.display());
+    let json = stdout_json(&output);
+    assert_eq!(json["session_id"], new_id);
+    assert_eq!(json["identity"]["session_id_source"], "flag");
+    assert!(
+        json["resume_command"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("claude --resume {new_id}"))
+    );
+    let records = claude_records(&installed);
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r["sessionId"] == new_id));
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), b"existing\n");
+}
+
+/// `--target-version` is stamped without consulting `claude` at all (it
+/// works with no `claude` on `PATH`); without it, a missing or failing
+/// `claude` fails the command naming `--target-version`, for `migrate`,
+/// `session-file convert` and `session export` alike, and nothing is
+/// installed.
+#[test]
+fn test_r5_missing_or_failing_claude_names_target_version() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-claude-version-errors");
+    let id = conv.id();
+    // A PATH with no `claude`: an empty directory plus the system dirs.
+    let empty_bin = env.root.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).expect("create empty bin");
+    for dir in ["/usr/bin", "/bin"] {
+        assert!(
+            !Path::new(dir).join("claude").exists(),
+            "precondition: no claude in {dir}"
+        );
+    }
+    let no_claude_path = format!("{}:/usr/bin:/bin", empty_bin.display());
+    // A `claude` that fails.
+    let failing_bin = env.root.join("failing-bin");
+    std::fs::create_dir_all(&failing_bin).expect("create failing bin");
+    let failing = failing_bin.join("claude");
+    std::fs::write(
+        &failing,
+        "#!/bin/sh\necho 'claude: broken install' >&2\nexit 2\n",
+    )
+    .expect("write failing claude");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755))
+            .expect("make failing claude executable");
+    }
+    let failing_path = format!("{}:/usr/bin:/bin", failing_bin.display());
+    let projects = env.claude_config_dir.join("projects");
+    let out = env.out_dir("r5-convert");
+
+    for (label, path, needle) in [
+        ("missing", &no_claude_path, "not found on PATH"),
+        ("failing", &failing_path, "broken install"),
+    ] {
+        let output = env.ah_with_path(
+            &mut log,
+            &format!("migrate-{label}"),
+            &["session", "migrate", &id, "--to", "claude-code"],
+            path,
+        );
+        let text = combined(&output);
+        assert!(!output.status.success(), "{label}: migrate fails");
+        assert!(
+            text.contains("--target-version"),
+            "{label}: names --target-version"
+        );
+        assert!(text.contains(needle), "{label}: says why ({needle})");
+        assert!(!projects.exists(), "{label}: nothing installed");
+
+        let output = env.ah_with_path(
+            &mut log,
+            &format!("convert-{label}"),
+            &[
+                "session-file",
+                "convert",
+                path_str(&conv.transcript_full_path),
+                "--to",
+                "claude-code",
+                "--output",
+                path_str(&out),
+            ],
+            path,
+        );
+        assert!(!output.status.success(), "{label}: convert fails");
+        assert!(combined(&output).contains("--target-version"));
+        assert!(
+            jsonl_files(&out).is_empty(),
+            "{label}: convert wrote nothing"
+        );
+    }
+
+    let output = env.ah_with_path(
+        &mut log,
+        "migrate-flag-without-claude",
+        &[
+            "--json",
+            "session",
+            "migrate",
+            &id,
+            "--to",
+            "claude-code",
+            "--target-version",
+            "2.1.5",
+        ],
+        &no_claude_path,
+    );
+    assert!(
+        output.status.success(),
+        "--target-version needs no installed claude"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json["target_version"]["version"], "2.1.5");
+    assert_eq!(json["target_version"]["source"], "flag");
+    let installed = PathBuf::from(json["installed_path"].as_str().unwrap());
+    let records = claude_records(&installed);
+    assert!(!records.is_empty());
+    assert!(records.iter().all(|r| r["version"] == "2.1.5"));
+}
+
+/// The printed resume command is a correct POSIX shell command for a
+/// working directory with spaces, a single quote and `$`: it splits into
+/// `cd <cwd> && claude --resume <id>`, and its `cd` part really enters the
+/// directory when a shell runs it.
+#[test]
+fn test_r5_resume_command_is_shell_quoted() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r5-resume-quoting");
+    let workspace = env.root.join("it's a $HOME dir").join("with  spaces");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let workspace = canonical(&workspace);
+    let conv =
+        env.conversation(AgyConversationSpec::new().with_workspace_paths(vec![workspace.clone()]));
+    let id = conv.id();
+
+    let output = migrate(&env, &mut log, "migrate", true, &id, &[]);
+    assert!(output.status.success(), "migrate succeeds");
+    let json = stdout_json(&output);
+    let command = json["resume_command"].as_str().expect("resume_command").to_string();
+    log.note(&format!("resume command: {command}"));
+    assert_eq!(
+        shell_words::split(&command).expect("the command parses as shell words"),
+        vec![
+            "cd".to_string(),
+            path_str(&workspace).to_string(),
+            "&&".to_string(),
+            "claude".to_string(),
+            "--resume".to_string(),
+            id.clone(),
+        ]
+    );
+    // Run the `cd` part in a real shell; `pwd -P` stands in for `claude`.
+    let cd_part = command
+        .strip_suffix(&format!(" && claude --resume {id}"))
+        .expect("the command ends with the claude invocation");
+    let shell = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("{cd_part} && pwd -P"))
+        .current_dir(&env.unrelated_cwd)
+        .output()
+        .expect("run /bin/sh");
+    log.output("sh-cd", &shell);
+    assert!(shell.status.success(), "the cd part runs");
+    assert_eq!(
+        String::from_utf8_lossy(&shell.stdout).trim_end_matches('\n'),
+        path_str(&workspace)
+    );
+    // The text output prints the same command.
+    let output = migrate(
+        &env,
+        &mut log,
+        "dry-run-text",
+        false,
+        &id,
+        &[
+            "--dry-run",
+            "--session-id",
+            "5e0a6a7c-3c39-4f0e-8a51-0d7c7b9e2f11",
+        ],
+    );
+    assert!(output.status.success());
+    assert!(combined(&output).contains(&format!(
+        "cd '{}' && claude --resume 5e0a6a7c-3c39-4f0e-8a51-0d7c7b9e2f11",
+        path_str(&workspace).replace('\'', r"'\''")
+    )));
+}
+
+/// A `--cwd` given through a symlink is installed under the slug of its
+/// canonical target, which is what Claude Code's working directory reports,
+/// and the resume command enters the canonical directory.
+#[test]
+fn test_r5_symlinked_cwd_is_canonicalized() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-symlinked-cwd");
+    let real = env.root.join("real.workspace");
+    std::fs::create_dir_all(&real).expect("create real workspace");
+    let real = canonical(&real);
+    let link = env.root.join("linked_workspace");
+    std::os::unix::fs::symlink(&real, &link).expect("symlink workspace");
+
+    let output = migrate(
+        &env,
+        &mut log,
+        "migrate",
+        true,
+        &conv.id(),
+        &["--cwd", path_str(&link)],
+    );
+    assert!(output.status.success(), "migrate succeeds");
+    let json = stdout_json(&output);
+    let expected = env
+        .claude_config_dir
+        .join("projects")
+        .join(claude_project_slug(&real))
+        .join(format!("{}.jsonl", conv.id()));
+    assert_eq!(json["installed_path"], path_str(&expected));
+    assert!(expected.is_file());
+    assert!(
+        json["resume_command"]
+            .as_str()
+            .unwrap()
+            .starts_with(&format!("cd '{}' ", path_str(&real)))
+    );
+}
+
+/// The JSON result carries what the text result prints: the installed path
+/// (also as `output`), the resume command, the stamped version and where it
+/// came from, the identity and R8 fidelity fields, and the M4 seams as
+/// explicit nulls (not checked).
+#[test]
+fn test_r5_migrate_json_result() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-json");
+    let id = conv.id();
+    let workspace = &conv.workspaces[0];
+
+    let output = migrate(&env, &mut log, "migrate-json", true, &id, &[]);
+    assert!(output.status.success(), "migrate succeeds");
+    let json = stdout_json(&output);
+    let installed = env
+        .claude_config_dir
+        .join("projects")
+        .join(claude_project_slug(workspace))
+        .join(format!("{id}.jsonl"));
+    assert_eq!(json["dry_run"], false);
+    assert_eq!(json["installed"], true);
+    assert_eq!(json["installed_path"], path_str(&installed));
+    assert_eq!(json["output"], path_str(&installed));
+    assert_eq!(
+        json["resume_command"],
+        format!("cd '{}' && claude --resume {id}", path_str(workspace))
+    );
+    assert_eq!(json["from"], "anti-gravity");
+    assert_eq!(json["to"], "claude-code");
+    assert_eq!(json["session_id"], id.as_str());
+    assert_eq!(json["cwd"], path_str(workspace));
+    assert_eq!(json["identity"]["session_id_source"], "metadata");
+    assert_eq!(json["identity"]["cwd_source"], "metadata");
+    assert_eq!(json["target_version"]["version"], FAKE_CLAUDE_VERSION);
+    assert_eq!(json["target_version"]["source"], "installed");
+    assert_eq!(
+        json["target_version"]["binary"],
+        path_str(&env.fake_bin.join("claude"))
+    );
+    let fidelity = &json["fidelity"];
+    assert!(fidelity["parsed_event_count"].as_u64().unwrap() > 0);
+    assert_eq!(fidelity["lossy_input"], false);
+    assert_eq!(fidelity["tool_names"], "source");
+    assert!(fidelity["live_state"].is_null(), "live state: not checked");
+    assert!(json["rearm_prompt"].is_null(), "no re-arm prompt before M4");
+    assert!(json["live_source"].is_null(), "live source: not checked");
+    assert!(installed.is_file());
+
+    // The text result prints the same facts.
+    let output = migrate(
+        &env,
+        &mut log,
+        "migrate-text",
+        false,
+        &id,
+        &[
+            "--dry-run",
+            "--session-id",
+            "9d2b1e4a-7c3f-4b8e-a1d0-6f5e4c3b2a19",
+        ],
+    );
+    let text = combined(&output);
+    assert!(output.status.success());
+    for needle in [
+        FAKE_CLAUDE_VERSION,
+        "Session ID:",
+        "CWD:",
+        "Lossy input:",
+        "Tool names:",
+        "Live state:",
+        "Live source:",
+        "Resume with",
+    ] {
+        assert!(text.contains(needle), "the text result has {needle}");
+    }
+}
+
+/// `--verify` (M5) and `--rearm-prompt-file` (M4) are refused with a "not
+/// implemented yet" error instead of being accepted and ignored, before
+/// anything is installed.
+#[test]
+fn test_r5_unimplemented_verify_and_rearm_are_refused() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-unimplemented");
+    let id = conv.id();
+    let rearm = env.root.join("rearm.txt");
+    for (label, extra) in [
+        ("verify", vec!["--verify"]),
+        ("rearm", vec!["--rearm-prompt-file", path_str(&rearm)]),
+    ] {
+        let output = migrate(&env, &mut log, label, false, &id, &extra);
+        let text = combined(&output);
+        assert!(!output.status.success(), "{label}: refused");
+        assert!(text.contains("not implemented yet"), "{label}: says why");
+        assert!(text.contains(extra[0]), "{label}: names the flag");
+        assert!(
+            !env.claude_config_dir.join("projects").exists(),
+            "{label}: nothing installed"
+        );
+    }
+    assert!(!rearm.exists());
+}
+
+/// `session-file convert --help` points to `ah session migrate` for
+/// installing, and `session migrate --help` warns that `--verify` may cost
+/// model tokens.
+#[test]
+fn test_r5_help_texts() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r5-help");
+    let output = env.ah(
+        &mut log,
+        "convert-help",
+        &["session-file", "convert", "--help"],
+    );
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        help.contains("ah session migrate"),
+        "convert --help points to `ah session migrate`"
+    );
+
+    let output = env.ah(&mut log, "migrate-help", &["session", "migrate", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout).to_lowercase();
+    for flag in [
+        "--to",
+        "--from",
+        "--session-id",
+        "--cwd",
+        "--allow-missing-cwd",
+        "--agy-data-dir",
+        "--require-full",
+        "--dry-run",
+        "--verify",
+        "--rearm-prompt-file",
+        "--target-version",
+    ] {
+        assert!(help.contains(flag), "migrate --help lists {flag}");
+    }
+    assert!(
+        help.contains("may cost model tokens"),
+        "migrate --help says --verify may cost model tokens"
     );
 }

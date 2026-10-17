@@ -30,6 +30,7 @@ use std::time::Duration;
 use ah_agents::agy_session::source::{
     self as agy_source, AgyDataRoots, AgyResolveOptions, AgySourceError, LossyFallback,
 };
+use ah_agents::claude_code::installed_version as claude_installed_version;
 use ah_agents::session_identity::{
     self, CwdSource, FidelityReport, IdentityOverrides, ResolvedIdentity, SessionIdSource,
     SourceIdentity, TargetIdentityRules,
@@ -78,6 +79,13 @@ pub enum SessionFileCommands {
     /// Inspect one native agent session file.
     Inspect(SessionFileInspectArgs),
     /// Convert native session files between supported agent formats.
+    ///
+    /// A file-to-file primitive: the result is written to --output, not
+    /// installed where the target agent looks for sessions. To install a
+    /// session so that the target agent can resume it, use
+    /// `ah session migrate <source> --to <agent>`, which places it in the
+    /// agent's store (Claude Code: $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl)
+    /// and prints the resume command.
     Convert(SessionFileConvertArgs),
     /// Inspect an Agent Harbor AHR recording file.
     #[command(name = "inspect-ahr")]
@@ -193,8 +201,10 @@ pub struct SessionFileConvertArgs {
     /// Append this user message to the converted session file.
     #[arg(long = "message")]
     pub message: Option<String>,
-    /// Agent version string to write when the target format carries one.
-    #[arg(long = "target-version")]
+    /// Agent version to stamp when the target format carries one. A Claude
+    /// Code target defaults to the installed `claude --version` (the first
+    /// claude on PATH) and fails when that cannot be determined.
+    #[arg(long = "target-version", value_name = "VERSION")]
     pub target_version: Option<String>,
     /// Replace existing output files.
     #[arg(long)]
@@ -273,7 +283,7 @@ impl From<DiscoveredSessionFile> for ResolvedSessionInput {
 
 impl ResolvedSessionInput {
     /// Print the lossy-input warning (R1) when this input fell back.
-    fn warn_if_lossy(&self) {
+    pub(crate) fn warn_if_lossy(&self) {
         if let Some(lossy) = &self.lossy_fallback {
             // Best effort: a warning that cannot be written must not fail
             // the command it accompanies.
@@ -322,6 +332,9 @@ pub struct NativeSessionConvertResult {
     pub identity: ResolvedIdentity,
     /// What R8 requires every result to report.
     pub fidelity: FidelityReport,
+    /// The agent version the converted session is stamped with, for targets
+    /// whose format carries one.
+    pub target_version: Option<TargetVersion>,
     pub input_events: usize,
     /// Non-empty input lines that failed to parse.
     pub skipped_line_count: usize,
@@ -466,13 +479,13 @@ struct NativeSessionRead {
 
 /// How [`read_native_session`] reads one input.
 #[derive(Debug, Clone, Copy, Default)]
-struct NativeReadOptions<'a> {
-    source_agent: Option<SessionFileAgent>,
+pub(crate) struct NativeReadOptions<'a> {
+    pub(crate) source_agent: Option<SessionFileAgent>,
     /// `--agy-data-dir` roots, for the transcript a refused input names.
-    agy_data_dirs: &'a [PathBuf],
+    pub(crate) agy_data_dirs: &'a [PathBuf],
     /// The AntiGravity conversation database, when resolution found it;
     /// otherwise it is looked up next to the transcript.
-    agy_database: Option<&'a Path>,
+    pub(crate) agy_database: Option<&'a Path>,
 }
 
 /// Where a conversion writes.
@@ -486,15 +499,99 @@ enum ConvertOutput {
 }
 
 struct ConvertNativeSessionOptions<'a> {
-    read: NativeReadOptions<'a>,
-    target_agent: SessionFileAgent,
-    identity: &'a IdentityOverrides,
-    /// The input fell back to the lossy AntiGravity transcript.
-    lossy_fallback: Option<LossyFallback>,
-    up_to_event_index: Option<usize>,
-    message: Option<&'a str>,
-    target_version: Option<&'a str>,
+    prepare: PrepareConversionOptions<'a>,
     overwrite: bool,
+}
+
+/// How [`prepare_native_conversion`] converts one input; shared by
+/// `session-file convert` and `ah session migrate`.
+pub(crate) struct PrepareConversionOptions<'a> {
+    pub(crate) read: NativeReadOptions<'a>,
+    pub(crate) target_agent: SessionFileAgent,
+    pub(crate) identity: &'a IdentityOverrides,
+    /// The input fell back to the lossy AntiGravity transcript.
+    pub(crate) lossy_fallback: Option<LossyFallback>,
+    pub(crate) up_to_event_index: Option<usize>,
+    pub(crate) message: Option<&'a str>,
+    /// `--target-version`; without it a Claude Code target is stamped with
+    /// the installed `claude --version` ([`resolve_target_version`]).
+    pub(crate) target_version: Option<&'a str>,
+}
+
+/// Which version a converted session is stamped with, and where it came
+/// from (R5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TargetVersion {
+    pub version: String,
+    pub source: TargetVersionSource,
+    /// The binary asked, for an installed version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub binary: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TargetVersionSource {
+    /// `--target-version`.
+    Flag,
+    /// The installed agent's `--version`.
+    Installed,
+}
+
+impl std::fmt::Display for TargetVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.source, &self.binary) {
+            (TargetVersionSource::Flag, _) => write!(f, "{} (from --target-version)", self.version),
+            (TargetVersionSource::Installed, Some(binary)) => {
+                write!(
+                    f,
+                    "{} (from `{} --version`)",
+                    self.version,
+                    binary.display()
+                )
+            }
+            (TargetVersionSource::Installed, None) => {
+                write!(f, "{} (installed)", self.version)
+            }
+        }
+    }
+}
+
+/// A converted session, generated in memory and not yet written anywhere.
+pub(crate) struct PreparedConversion {
+    pub(crate) input: PathBuf,
+    pub(crate) from: SessionFileAgent,
+    pub(crate) to: SessionFileAgent,
+    pub(crate) identity: ResolvedIdentity,
+    pub(crate) fidelity: FidelityReport,
+    pub(crate) content: SessionFileContent,
+    pub(crate) input_events: usize,
+    pub(crate) skipped_line_count: usize,
+    pub(crate) lossy_fallback: Option<LossyFallback>,
+    pub(crate) target_version: Option<TargetVersion>,
+}
+
+impl PreparedConversion {
+    /// The result of writing this conversion to `output`.
+    pub(crate) fn into_result(self, output: PathBuf) -> NativeSessionConvertResult {
+        NativeSessionConvertResult {
+            input: self.input,
+            output,
+            from: self.from,
+            to: self.to,
+            session_id: self.identity.session_id.clone(),
+            cwd: self.identity.cwd.clone(),
+            identity: self.identity,
+            fidelity: self.fidelity,
+            target_version: self.target_version,
+            input_events: self.input_events,
+            skipped_line_count: self.skipped_line_count,
+            lossy_fallback: self.lossy_fallback,
+            output_bytes: self.content.bytes.len(),
+            output_mime_type: self.content.mime_type,
+            checksum: self.content.checksum,
+        }
+    }
 }
 
 impl SessionFileArgs {
@@ -617,17 +714,19 @@ impl SessionFileConvertArgs {
                 &input.path,
                 output,
                 ConvertNativeSessionOptions {
-                    read: NativeReadOptions {
-                        source_agent: input.agent.or(self.from),
-                        agy_data_dirs: &self.source.agy_data_dirs,
-                        agy_database: input.agy_database.as_deref(),
+                    prepare: PrepareConversionOptions {
+                        read: NativeReadOptions {
+                            source_agent: input.agent.or(self.from),
+                            agy_data_dirs: &self.source.agy_data_dirs,
+                            agy_database: input.agy_database.as_deref(),
+                        },
+                        target_agent: self.to,
+                        identity: &overrides,
+                        lossy_fallback: input.lossy_fallback.clone(),
+                        up_to_event_index: self.up_to_event_index,
+                        message: self.message.as_deref(),
+                        target_version: self.target_version.as_deref(),
                     },
-                    target_agent: self.to,
-                    identity: &overrides,
-                    lossy_fallback: input.lossy_fallback.clone(),
-                    up_to_event_index: self.up_to_event_index,
-                    message: self.message.as_deref(),
-                    target_version: self.target_version.as_deref(),
                     overwrite: self.overwrite,
                 },
             )
@@ -690,14 +789,36 @@ async fn convert_native_session_file(
     output: ConvertOutput,
     options: ConvertNativeSessionOptions<'_>,
 ) -> Result<NativeSessionConvertResult> {
+    let target = options.prepare.target_agent;
+    let (prepared, output) = prepare_native_conversion(input, options.prepare, |identity| {
+        target_output_path(output, &identity.session_id, target)
+    })
+    .await?;
+    write_session_content(&output, &prepared.content, options.overwrite)?;
+    print_identity_warnings(&prepared.identity);
+    Ok(prepared.into_result(output))
+}
+
+/// Read `input` and convert it in memory for `options.target_agent`, without
+/// writing anything.
+///
+/// Everything that can refuse the conversion runs before the (possibly slow)
+/// version probe and generation: identity (R3, R4), then `place`, which
+/// decides where the result goes from the resolved identity and may refuse
+/// it (an output name that differs from the session ID, an ID already in the
+/// target store), then the target version and the writer.
+pub(crate) async fn prepare_native_conversion<T>(
+    input: &Path,
+    options: PrepareConversionOptions<'_>,
+    place: impl FnOnce(&ResolvedIdentity) -> Result<T>,
+) -> Result<(PreparedConversion, T)> {
     let session = read_native_session(input, options.read).await?;
     warn_skipped_lines(&session);
     let target = options.target_agent;
-    // Everything that can refuse the conversion runs before anything is
-    // written: identity (R3, R4), the output name and the writer.
     let identity = resolve_target_identity(&session.identity, options.identity, target)?;
-    let output = target_output_path(output, &identity.session_id, target)?;
-    let writer = writer_for_agent(target, options.target_version)?;
+    let placed = place(&identity)?;
+    let target_version = resolve_target_version(target, options.target_version).await?;
+    let writer = writer_for_agent(target, target_version.as_ref())?;
 
     let mut timeline = session.timeline.clone();
     timeline.agent_type = target.to_agent_type();
@@ -708,10 +829,6 @@ async fn convert_native_session_file(
     if let Some(message) = options.message {
         writer.inject_message(&mut content, message)?;
     }
-    write_session_content(&output, &content, options.overwrite)?;
-    for warning in &identity.warnings {
-        let _ = write_stderr_line(format!("warning: {warning}"));
-    }
     let fidelity = FidelityReport::new(
         &identity,
         session.events.len(),
@@ -720,22 +837,68 @@ async fn convert_native_session_file(
         options.lossy_fallback.is_some(),
         timeline_tool_names(&session.timeline),
     );
-    Ok(NativeSessionConvertResult {
+    let prepared = PreparedConversion {
         input: session.path,
-        output,
         from: session.source_agent,
         to: target,
-        session_id: identity.session_id.clone(),
-        cwd: identity.cwd.clone(),
         identity,
         fidelity,
+        content,
         input_events: session.events.len(),
         skipped_line_count: session.skipped_lines,
         lossy_fallback: options.lossy_fallback,
-        output_bytes: content.bytes.len(),
-        output_mime_type: content.mime_type,
-        checksum: content.checksum,
-    })
+        target_version,
+    };
+    Ok((prepared, placed))
+}
+
+/// Print the identity warnings (R3, R4) on stderr.
+pub(crate) fn print_identity_warnings(identity: &ResolvedIdentity) {
+    for warning in &identity.warnings {
+        // Best effort: a warning that cannot be written must not fail the
+        // command it accompanies.
+        let _ = write_stderr_line(format!("warning: {warning}"));
+    }
+}
+
+/// The version a `target` session is stamped with (R5, T10).
+///
+/// `--target-version` wins. Otherwise a Claude Code target gets the version
+/// of the installed `claude` (the first on `PATH`, the one the printed
+/// `claude --resume` runs); when that cannot be determined the conversion
+/// fails, naming `--target-version`, rather than stamping a placeholder.
+/// Codex keeps its writer's default; the other writers stamp no version.
+pub(crate) async fn resolve_target_version(
+    target: SessionFileAgent,
+    flag: Option<&str>,
+) -> Result<Option<TargetVersion>> {
+    if let Some(flag) = flag {
+        let version = flag.trim();
+        if version.is_empty() {
+            bail!("--target-version must not be empty");
+        }
+        return Ok(Some(TargetVersion {
+            version: version.to_string(),
+            source: TargetVersionSource::Flag,
+            binary: None,
+        }));
+    }
+    if target != SessionFileAgent::ClaudeCode {
+        return Ok(None);
+    }
+    match claude_installed_version::installed_claude_version().await {
+        Ok((binary, version)) => Ok(Some(TargetVersion {
+            version,
+            source: TargetVersionSource::Installed,
+            binary: Some(binary),
+        })),
+        Err(err) => bail!(
+            "cannot determine the installed Claude Code version: {err}. A converted Claude Code \
+             session is stamped with the version of the `claude` that will resume it; install \
+             Claude Code, or pass --target-version <version> (the `claude --version` of the \
+             machine that will resume it)"
+        ),
+    }
 }
 
 /// Resolve the converted session's ID and working directory for `target`
@@ -809,6 +972,7 @@ pub async fn export_ahr_to_native_session_file(
     format: &str,
     output: Option<&Path>,
     overrides: &IdentityOverrides,
+    target_version: Option<&str>,
 ) -> Result<NativeSessionConvertResult> {
     let target_agent = SessionFileAgent::from_export_format(format)?;
     let events = read_ahr_events(input)?;
@@ -833,14 +997,13 @@ pub async fn export_ahr_to_native_session_file(
         None => ConvertOutput::Directory(input.parent().map(Path::to_path_buf).unwrap_or_default()),
     };
     let output = target_output_path(output, &identity.session_id, target_agent)?;
-    let writer = writer_for_agent(target_agent, None)?;
+    let target_version = resolve_target_version(target_agent, target_version).await?;
+    let writer = writer_for_agent(target_agent, target_version.as_ref())?;
     timeline.session.session_id = identity.session_id.clone();
     timeline.session.cwd = identity.cwd_or_empty();
     let content = writer.generate_session_file(&timeline, timeline.len(), &timeline.session)?;
     write_session_content(&output, &content, false)?;
-    for warning in &identity.warnings {
-        let _ = write_stderr_line(format!("warning: {warning}"));
-    }
+    print_identity_warnings(&identity);
     let fidelity = FidelityReport::new(
         &identity,
         events.len(),
@@ -849,22 +1012,19 @@ pub async fn export_ahr_to_native_session_file(
         false,
         timeline_tool_names(&timeline),
     );
-    Ok(NativeSessionConvertResult {
+    let prepared = PreparedConversion {
         input: input.to_path_buf(),
-        output,
         from: target_agent,
         to: target_agent,
-        session_id: identity.session_id.clone(),
-        cwd: identity.cwd.clone(),
         identity,
         fidelity,
+        content,
         input_events: timeline.len(),
         skipped_line_count: 0,
         lossy_fallback: None,
-        output_bytes: content.bytes.len(),
-        output_mime_type: content.mime_type,
-        checksum: content.checksum,
-    })
+        target_version,
+    };
+    Ok(prepared.into_result(output))
 }
 
 pub async fn import_native_session_file_to_ahr(
@@ -1876,16 +2036,24 @@ fn looks_like_session_file_for_agent(path: &Path, agent: SessionFileAgent) -> bo
     }
 }
 
+/// The writer for `agent`, stamping `target_version` where the format
+/// carries a version ([`resolve_target_version`]).
 fn writer_for_agent(
     agent: SessionFileAgent,
-    target_version: Option<&str>,
+    target_version: Option<&TargetVersion>,
 ) -> Result<Box<dyn AgentSessionWriter>> {
+    let version = target_version.map(|version| version.version.clone());
     let writer: Box<dyn AgentSessionWriter> = match agent {
-        SessionFileAgent::ClaudeCode => Box::new(ClaudeCodeSessionWriter::new(
-            target_version.unwrap_or("1.0.0").to_string(),
-        )),
+        SessionFileAgent::ClaudeCode => {
+            // There is no placeholder: resolve_target_version either found
+            // the installed version or failed naming --target-version.
+            let Some(version) = version else {
+                bail!("no Claude Code version to stamp; pass --target-version <version>")
+            };
+            Box::new(ClaudeCodeSessionWriter::new(version))
+        }
         SessionFileAgent::Codex => Box::new(CodexSessionWriter::new(
-            target_version.unwrap_or("0.1.0").to_string(),
+            version.unwrap_or_else(|| "0.1.0".to_string()),
         )),
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
@@ -2494,13 +2662,15 @@ mod tests {
             &input,
             ConvertOutput::File(output.clone()),
             ConvertNativeSessionOptions {
-                read: NativeReadOptions::default(),
-                identity: &identity,
-                lossy_fallback: None,
-                target_agent: SessionFileAgent::Codex,
-                up_to_event_index: None,
-                message: Some("Continue from this converted session."),
-                target_version: Some("0.128.0"),
+                prepare: PrepareConversionOptions {
+                    read: NativeReadOptions::default(),
+                    identity: &identity,
+                    lossy_fallback: None,
+                    target_agent: SessionFileAgent::Codex,
+                    up_to_event_index: None,
+                    message: Some("Continue from this converted session."),
+                    target_version: Some("0.128.0"),
+                },
                 overwrite: false,
             },
         )
@@ -2551,13 +2721,15 @@ mod tests {
             &input,
             ConvertOutput::File(output.clone()),
             ConvertNativeSessionOptions {
-                read: NativeReadOptions::default(),
-                identity: &IdentityOverrides::default(),
-                lossy_fallback: None,
-                target_agent: SessionFileAgent::AntiGravity,
-                up_to_event_index: None,
-                message: Some("Continue from this converted session."),
-                target_version: None,
+                prepare: PrepareConversionOptions {
+                    read: NativeReadOptions::default(),
+                    identity: &IdentityOverrides::default(),
+                    lossy_fallback: None,
+                    target_agent: SessionFileAgent::AntiGravity,
+                    up_to_event_index: None,
+                    message: Some("Continue from this converted session."),
+                    target_version: None,
+                },
                 overwrite: false,
             },
         )
@@ -2619,13 +2791,15 @@ mod tests {
             &input,
             ConvertOutput::File(output.clone()),
             ConvertNativeSessionOptions {
-                read: NativeReadOptions::default(),
-                identity: &identity,
-                lossy_fallback: None,
-                target_agent: SessionFileAgent::ClaudeCode,
-                up_to_event_index: None,
-                message: Some("Continue from this converted session."),
-                target_version: Some("2.0.0"),
+                prepare: PrepareConversionOptions {
+                    read: NativeReadOptions::default(),
+                    identity: &identity,
+                    lossy_fallback: None,
+                    target_agent: SessionFileAgent::ClaudeCode,
+                    up_to_event_index: None,
+                    message: Some("Continue from this converted session."),
+                    target_version: Some("2.0.0"),
+                },
                 overwrite: false,
             },
         )
@@ -2697,13 +2871,15 @@ mod tests {
             &events_path,
             ConvertOutput::File(converted.clone()),
             ConvertNativeSessionOptions {
-                read: NativeReadOptions::default(),
-                identity: &IdentityOverrides::default(),
-                lossy_fallback: None,
-                target_agent: SessionFileAgent::Codex,
-                up_to_event_index: None,
-                message: None,
-                target_version: Some("0.128.0"),
+                prepare: PrepareConversionOptions {
+                    read: NativeReadOptions::default(),
+                    identity: &IdentityOverrides::default(),
+                    lossy_fallback: None,
+                    target_agent: SessionFileAgent::Codex,
+                    up_to_event_index: None,
+                    message: None,
+                    target_version: Some("0.128.0"),
+                },
                 overwrite: false,
             },
         )
@@ -2713,13 +2889,15 @@ mod tests {
             &events_path,
             ConvertOutput::File(forbidden_output.clone()),
             ConvertNativeSessionOptions {
-                read: NativeReadOptions::default(),
-                identity: &IdentityOverrides::default(),
-                lossy_fallback: None,
-                target_agent: SessionFileAgent::Copilot,
-                up_to_event_index: None,
-                message: None,
-                target_version: None,
+                prepare: PrepareConversionOptions {
+                    read: NativeReadOptions::default(),
+                    identity: &IdentityOverrides::default(),
+                    lossy_fallback: None,
+                    target_agent: SessionFileAgent::Copilot,
+                    up_to_event_index: None,
+                    message: None,
+                    target_version: None,
+                },
                 overwrite: false,
             },
         )
@@ -3202,6 +3380,7 @@ mod tests {
             "codex",
             Some(&output),
             &IdentityOverrides::default(),
+            None,
         )
         .await
         .expect("export AHR");
@@ -3237,6 +3416,7 @@ mod tests {
                 cwd: Some(cwd.clone()),
                 allow_missing_cwd: false,
             },
+            Some("2.0.0"),
         )
         .await
         .expect("export AHR to the default output");
@@ -3252,6 +3432,7 @@ mod tests {
             "claude-code",
             None,
             &IdentityOverrides::default(),
+            Some("2.0.0"),
         )
         .await
         .expect_err("no recorded cwd for a cwd-keyed target");
@@ -3321,6 +3502,7 @@ mod tests {
                 allow_missing_cwd: true,
                 ..IdentityOverrides::default()
             },
+            None,
         )
         .await
         .expect("export imported AHR");
@@ -3374,6 +3556,7 @@ mod tests {
             "codex",
             Some(&output),
             &IdentityOverrides::default(),
+            None,
         )
         .await
         .expect_err("raw-only AHR must not silently export as an empty native session");

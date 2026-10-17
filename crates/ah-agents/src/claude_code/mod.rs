@@ -53,7 +53,9 @@
 //! use ah_core::{AgentSessionWriter, ObservedEventTimeline, SessionMetadata, AgentType};
 //! use std::path::PathBuf;
 //!
-//! let writer = ClaudeCodeSessionWriter::new("1.0.0".to_string());
+//! // Stamp the version of the `claude` that will resume the session
+//! // (`installed_version::installed_claude_version`), never a placeholder.
+//! let writer = ClaudeCodeSessionWriter::new("2.1.5".to_string());
 //! let metadata = SessionMetadata::new("session-123".to_string(), PathBuf::from("/workspace"));
 //! let timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata.clone());
 //!
@@ -83,6 +85,8 @@
 //! ```
 
 pub mod hooks;
+pub mod installed_version;
+pub mod session_store;
 mod session_writer;
 
 pub use session_writer::{

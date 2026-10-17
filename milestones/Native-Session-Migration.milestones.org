@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M3 — ah session migrate (R5): install under $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl reusing ah_agents::session_identity (resolve_identity, FidelityReport) and SessionIdentityArgs; stamp claude --version; turn test_t6 and test_t10 green
+:next_steps: M4 — live state (R6, R7): extract AntiGravity schedules/background work into FidelityReport.live_state, build the re-arm prompt and pass it to InstallTarget::resume_command in crates/ah-cli/src/session_migrate_cmd.rs, fill live_source, and replace the --rearm-prompt-file refusal with the real write
 :last_updated: 2026-10-17
-:current_milestone: M3
-:executive_summary: M0–M2 done: agy refs resolve to transcript_full.jsonl; ID/cwd come from the source (DB protobuf), R8 fidelity reported; T6/T10 red until M3.
+:current_milestone: M4
+:executive_summary: M0–M3 done: agy refs resolve to transcript_full.jsonl; ID/cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version and prints the resume command. --verify (M5) and --rearm-prompt-file (M4) are refused until implemented.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -536,36 +536,307 @@ fails only on the dead code already recorded in
 
 ** M3: =ah session migrate= installs a resumable session (R5)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M2
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] =ah session migrate <source-ref> --to <agent>=, with =--dry-run=,
+- [x] =ah session migrate <source-ref> --to <agent>=, with =--dry-run=,
   =--verify=, =--session-id=, =--cwd= and =--rearm-prompt-file=.
-- [ ] Claude Code install path =$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl=,
+- [x] Claude Code install path =$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl=,
   using a new slug function (every non-alphanumeric character becomes =-=,
   applied to the canonical path) kept separate from =claude_project_key=.
   Refuse to overwrite an existing session ID.
-- [ ] The installed agent version is stamped (=claude --version=) unless
+- [x] The installed agent version is stamped (=claude --version=) unless
   =--target-version=; the =1.0.0= default is removed.
-- [ ] Output: the installed path and an exact, copy-pasteable resume command.
-- [ ] =convert --help= points to =migrate= for installing.
+- [x] Output: the installed path and an exact, copy-pasteable resume command.
+- [x] =convert --help= points to =migrate= for installing.
 
 *** Verification
 - test_name: test_t6_migrate_installs_under_claude_config_dir_slug
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: The migrated file lands at projects/<slug>/<uuid>.jsonl under a temp CLAUDE_CONFIG_DIR; a second migrate of the same ID refuses
-  status: failing 2026-10-16; red by design since M0, turns green with M3
+  status: passing 2026-10-17; assertions unchanged since M0
 - test_name: test_t10_claude_version_from_installed_claude_not_fixed_default
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: Without --target-version the Claude Code writer stamps the installed claude --version (a stand-in claude on PATH), never 1.0.0; --target-version overrides it
-  status: failing 2026-10-16; red by design since M0 (stamps 1.0.0), turns green with M3
+  status: passing 2026-10-17; assertions unchanged since M0
   allowed_mocks: A stand-in `claude` script that prints a fixed version, so the stamped version is deterministic and the real claude is never run
 - test_name: test_migrate_dry_run_writes_nothing
-  description: --dry-run prints the path and resume command and leaves the store untouched
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: --dry-run prints the path and resume command and leaves the store untouched (text and JSON: dry_run true, installed false); the real run afterwards installs exactly the planned file
+  status: passing 2026-10-17
+  vacuity_guard: The follow-up real run must create exactly the path the dry run printed, so an empty store is not a vacuous pass
+- test_name: test_migrate_refuses_existing_id_anywhere_and_session_id_escapes
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: An ID already present under another project directory is refused (also on --dry-run), naming the existing file and suggesting --session-id, with nothing installed; --session-id installs the copy under the new ID (sessionId, file name, resume command)
+  status: passing 2026-10-17
+- test_name: test_r5_missing_or_failing_claude_names_target_version
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: With no claude on PATH, or a claude that exits non-zero, migrate and session-file convert to claude-code fail naming --target-version and the cause, writing nothing; --target-version works with no claude installed and is stamped with source flag
+  status: passing 2026-10-17
+  allowed_mocks: A stand-in `claude` that exits 2, and a PATH of an empty directory plus /usr/bin:/bin (asserted to hold no claude)
+- test_name: test_r5_resume_command_is_shell_quoted
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: For a workspace path with a single quote, $HOME and double spaces, the resume command splits into cd <cwd> && claude --resume <id>, and its cd part, run by /bin/sh, enters the directory
+  status: passing 2026-10-17
+- test_name: test_r5_symlinked_cwd_is_canonicalized
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A --cwd given through a symlink installs under the slug of the canonical target, and the resume command enters the canonical directory
+  status: passing 2026-10-17
+- test_name: test_r5_migrate_json_result
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The JSON result has installed_path (= output), resume_command, from/to, session_id/cwd with metadata sources, target_version (installed, the stand-in's path), the R8 fidelity fields, and null live_state, rearm_prompt and live_source; the text result carries the same facts
+  status: passing 2026-10-17
+- test_name: test_r5_unimplemented_verify_and_rearm_are_refused
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: --verify and --rearm-prompt-file fail with "not implemented yet" naming the flag, before anything is installed or written
+  status: passing 2026-10-17
+- test_name: test_r5_help_texts
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: session-file convert --help names `ah session migrate`; session migrate --help lists every flag and says --verify may cost model tokens
+  status: passing 2026-10-17
+- test_name: slug_replaces_every_non_alphanumeric_character
+  file: crates/ah-agents/src/claude_code/session_store.rs
+  description: Slug unit test: dots, underscores, spaces, dashes, mixed case, a macOS temp path and a Windows path
+  status: passing 2026-10-17
+- test_name: slug_maps_non_ascii_per_utf16_code_unit
+  file: crates/ah-agents/src/claude_code/session_store.rs
+  description: A BMP non-ASCII character is one -, a CJK character is not an ASCII letter, a non-BMP character is two (JavaScript surrogate pair)
+  status: passing 2026-10-17
+- test_name: long_slug_is_truncated_with_claude_codes_hash
+  file: crates/ah-agents/src/claude_code/session_store.rs
+  description: A 259-unit path gives the 207-character directory Claude Code 2.1.300 created for it (200 + -8am42f); a slug at the cap is kept whole
+  status: passing 2026-10-17
+- test_name: project_dir_is_derived_from_the_canonical_cwd
+  file: crates/ah-agents/src/claude_code/session_store.rs
+  description: A symlinked cwd is keyed by its target; a missing directory is used as given
+  status: passing 2026-10-17
+- test_name: install_is_atomic_and_never_reuses_an_id_from_any_project
+  file: crates/ah-agents/src/claude_code/session_store.rs
+  description: Install writes the exact bytes with mode 0600 and no temp file left; the same ID under another project and a sub-agent <id>/ directory are refused with the path and --session-id named
+  status: passing 2026-10-17
+- test_name: resume_command_quotes_the_cwd_for_a_posix_shell
+  file: crates/ah-agents/src/claude_code/session_store.rs
+  description: The cwd is always single-quoted with ' written as '\'' and $ left literal; a re-arm prompt is appended as one quoted word
+  status: passing 2026-10-17
+- test_name: parses_the_shapes_claude_prints
+  file: crates/ah-agents/src/claude_code/installed_version.rs
+  description: "2.1.300 (Claude Code)", "claude version X", "vX", pre-release/build suffixes, a warning line first and a trailing period; output without a version (or an IP address) is refused
+  status: passing 2026-10-17
+- test_name: probes_and_reports_failures
+  file: crates/ah-agents/src/claude_code/installed_version.rs
+  description: The probe reads stdout then stderr, and reports a non-zero exit (with its output), no version, a timeout and a missing binary as distinct errors
+  status: passing 2026-10-17
+  allowed_mocks: Stand-in /bin/sh scripts in place of claude; the unit test must not run the real binary, and only --version output and exit status are interpreted
+- test_name: claude_project_dir_name_matches_claude_code_for_a_long_non_ascii_path
+  file: crates/ah-core/src/agent_paths.rs
+  description: The one slug implementation reproduces the directory Claude Code 2.1.300 created for a 344-unit path with non-ASCII letters (cap plus -inb45a); Qwen's name stays uncapped
+  status: passing 2026-10-17
+- test_name: a_fork_is_stamped_with_the_version_its_source_session_recorded
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: A for_forks writer stamps SessionMetadata::agent_version on every entry and never asks the installed claude
+  status: passing 2026-10-17
+  allowed_mocks: An injected installed-version lookup that counts calls
+- test_name: a_fork_without_a_recorded_version_gets_the_installed_one_asked_once
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: With no (or a blank) recorded version the installed version is stamped, probed once per writer
+  status: passing 2026-10-17
+  allowed_mocks: An injected installed-version lookup, so the result does not depend on the machine's claude
+- test_name: a_fork_with_no_version_anywhere_is_refused_and_never_stamps_a_placeholder
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: No recorded and no installed version fails generation and injection into an empty session, writing nothing; a failed probe is retried, not cached
+  status: passing 2026-10-17
+  allowed_mocks: An injected installed-version lookup that fails
+- test_name: an_injected_turn_keeps_the_forked_version
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: A queued turn appended to a fork carries the forked version; into an empty fork it carries the installed one
+  status: passing 2026-10-17
+  allowed_mocks: An injected installed-version lookup
+- test_name: production_claude_writer_stamps_the_forked_sessions_version
+  file: crates/ah-agents/src/session_writer_registry.rs
+  description: The production forker registry's Claude writer stamps the forked session's recorded version, never 1.0.0
+  status: passing 2026-10-17
+- test_name: forks_stamp_the_recorded_version_else_the_installed_one
+  file: crates/ah-agents/src/session_writer_registry.rs
+  description: Through SessionForker, the time-travel fork (with a queued turn) and the in-place fork both stamp the recorded version, else the installed one
+  status: passing 2026-10-17
+  allowed_mocks: An injected installed-version lookup and a snapshot provider that branches into a temp directory
+- test_name: a_fork_with_no_version_anywhere_fails_cleanly
+  file: crates/ah-agents/src/session_writer_registry.rs
+  description: An in-place fork with no version available fails naming the Claude Code version, before any session file or directory is written
+  status: passing 2026-10-17
+  allowed_mocks: An injected installed-version lookup that fails
+- test_name: the_blocking_probe_works_inside_a_runtime
+  file: crates/ah-agents/src/claude_code/installed_version.rs
+  description: The synchronous claude --version probe the fork writer uses works inside a tokio runtime, including its timeout (the_blocking_probe_works_outside_a_runtime covers the other case)
+  status: passing 2026-10-17
+  allowed_mocks: Stand-in /bin/sh scripts in place of claude
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: The whole migration suite is green after M3
+  status: passing 2026-10-17; 31 run, 31 passed
+
+*** Implementation Details
+Library code (=ah-agents=), so other callers place sessions the same way:
+
+- =crates/ah-agents/src/claude_code/session_store.rs=:
+  =claude_project_slug(path)= is the pure encoding: every UTF-16 code unit
+  other than an ASCII letter or digit becomes =-= (Claude Code's
+  =replace(/[^a-zA-Z0-9]/g, "-")=), and a slug over 200 characters is cut to
+  200 and suffixed with =-= and the base-36 absolute value of the 32-bit
+  Java-style string hash of the path. The truncation is not in the spec; it
+  was found by running Claude Code 2.1.300 in a 259-character directory and
+  reproduced exactly. =claude_project_dir_for_cwd= applies it to the
+  canonical cwd (=dunce=; a missing directory is used as given), because
+  Claude Code derives the slug from =getcwd()=, which resolves symlinks.
+  =claude_project_key= (trust config, raw path) is untouched.
+  =ClaudeSessionStore= (=from_env=: =$CLAUDE_CONFIG_DIR= if non-empty, else
+  =dirs::home_dir()/.claude=, honoring =HOME= like Claude Code's
+  =os.homedir()=) gives =session_path=, =existing_sessions(id)=,
+  =ensure_session_id_free= and =install=. The scan covers every project
+  directory: with 2.1.300, a session under the slug of directory A resumed
+  with =claude -p --resume <id>= run in an unrelated directory B, while an
+  unknown ID failed with =No conversation found with session ID= (probed with
+  a temp =CLAUDE_CONFIG_DIR= and =ANTHROPIC_BASE_URL= pointing at a closed
+  local port, so no request left the machine). A sub-agent =<id>/= directory
+  also takes the ID. =install= writes a =tempfile= in the project directory
+  (mode 0600), =sync_all=, then =persist_noclobber=, so a concurrent install
+  of the same path is refused rather than clobbered.
+  =claude_resume_command(cwd, id, prompt)= prints
+  =cd '<canonical cwd>' && claude --resume <id>= (cwd always single-quoted,
+  =shell_words::quote= for the ID) and appends a quoted prompt: M4's re-arm
+  prompt slots in there.
+- =crates/ah-agents/src/claude_code/installed_version.rs=:
+  =parse_claude_version= (first line with =X.Y.Z[-pre][+build]=, not part of
+  a longer dotted number) is now also what =ClaudeAgent::detect_version=
+  uses. =installed_claude_version()= asks the first =claude= on =PATH=
+  (=which=), the binary the printed resume command runs, through
+  =binary_resolver::agent_command= with a 15 s timeout and =kill_on_drop=;
+  it returns typed errors (not found, spawn, timeout, non-zero exit with
+  output, unparseable).
+
+CLI (=ah-cli=):
+
+- =session_file_cmd.rs=: =convert_native_session_file= is split into
+  =prepare_native_conversion(input, PrepareConversionOptions, place)=, which
+  reads, resolves identity (R3, R4), calls =place(&identity)= (the output
+  name check for =convert=, the store path and ID check for =migrate=) before
+  the version probe, then =resolve_target_version= and generation, and
+  returns a =PreparedConversion= with the bytes in memory.
+  =resolve_target_version=: =--target-version= wins; a Claude Code target
+  otherwise gets =installed_claude_version()= or fails naming
+  =--target-version=; Codex keeps its writer default (=0.1.0=, not part of
+  R5). =writer_for_agent= no longer has a Claude Code fallback.
+  =NativeSessionConvertResult= gains =target_version {version, source:
+  flag|installed, binary}=. =ah session export= gains =--target-version= and
+  the same default. The convert subcommand's long help points to
+  =ah session migrate=.
+- =session_migrate_cmd.rs= (=SessionMigrateArgs=, wired as
+  =SessionCommands::Migrate=): flattens =SessionSourceArgs= and
+  =SessionIdentityArgs=, resolves one input with =resolve_session_inputs=
+  (=InputScope::OneFile=), refuses targets other than claude-code
+  (=InstallTarget= is the seam for more), plans through
+  =prepare_native_conversion=, installs unless =--dry-run=, and prints the
+  path, the stamped version, =format_identity_report= (R8), a =Live source:=
+  line and the resume command. =--json= prints =SessionMigrateResult=: the
+  convert result flattened plus =installed_path=, =resume_command=,
+  =dry_run=, =installed=, =rearm_prompt= and =live_source=.
+- Seams. =--verify= and =--rearm-prompt-file= are defined and documented,
+  and refused with a "not implemented yet" error before anything is read or
+  written (M5 and M4 remove the refusals). =rearm_prompt= and =live_source=
+  are =null= (not checked); M4 sets them, passes the prompt to
+  =InstallTarget::resume_command=, and writes the file. The help says
+  =--verify= may cost model tokens.
+- Docs: =specs/CLI/session.md= gains =ah session migrate= (an OPTIONS block
+  pinned by a new =cli_doc_flag_parity= row) and the convert note; the
+  Claude writer's module docs describe the slug and the version source.
+
+Tests: the suite's header justifies the stand-in =claude= (version only)
+and the new failing variant; =MigrationEnv::ah_with_path= runs =ah= with a
+chosen =PATH=, and the harness also clears =AH_CLAUDE_BINARY=. Every test
+uses a temp =HOME= and =CLAUDE_CONFIG_DIR= and an unrelated cwd. Existing
+=session_file_cmd= unit tests now pass an explicit target version for Claude
+Code exports.
+
+The =1.0.0= default is gone from the whole workspace, the time-travel
+forker included (review pass): =DEFAULT_VERSION= and
+=impl Default for ClaudeCodeSessionWriter= are deleted, so no code path can
+stamp a placeholder. The writer has two constructors:
+=ClaudeCodeSessionWriter::new(version)= (conversions: the version the CLI
+resolved) and =ClaudeCodeSessionWriter::for_forks()=, which both forker
+registries now use (=register_production_session_writers= and the REST
+server's =register_default_writers=). A fork writer stamps, in order, the
+version the forked session recorded (=SessionMetadata::agent_version= of the
+timeline being forked, set when the timeline's builder knows it),
+else the version of the Claude Code the fork launches
+(=installed_version::launch_claude_version_blocking=: the binary
+=ClaudeAgent= resolves, =AH_CLAUDE_BINARY= then a user-local install then
+=PATH=, probed once per writer on a private runtime thread so it is safe
+inside the server's runtime; a failed probe is not cached), and otherwise
+fails the fork with an error naming both before any session file is
+written. The REST server's command-trace timelines record no agent version
+today, so in normal operation a fork is stamped with the installed Claude
+Code, which is the binary the fork then runs; the fork fails only on a
+machine that cannot run =claude --version= at all, where it could not
+resume the fork either. A message injected into an empty fork (no forked
+entries to read a version from) also takes the installed version.
+
+The slug has one implementation: =ah_core::agent_paths::claude_project_dir_name=
+(per UTF-16 unit, 200-character cap plus hash), which
+=session_store::claude_project_slug=, the Claude writer's
+=storage_pattern= and the in-place forker all call. The forker's in-place
+Qwen path, which used the same function, now calls
+=agent_paths::qwen_project_dir_name= (the uncapped rule it always applied).
+The long-path rule was re-confirmed against Claude Code 2.1.300 with a second
+directory (344 UTF-16 units, non-ASCII letters), run with a temporary
+=HOME= and =CLAUDE_CONFIG_DIR= and the API pointed at a closed local port.
+
+Spec interpretation:
+- R5's slug is "every character other than ASCII letters and digits becomes
+  =-=". Claude Code applies it per UTF-16 code unit and caps it at 200
+  characters plus a hash; the implementation follows the binary, which is
+  what decides where =--resume= and =/resume= look.
+- "An existing session with the same ID in the target store" is read as the
+  whole =projects= tree, since Claude Code resolves IDs across projects; a
+  dry run checks it too, so it predicts the real run.
+- The version stamped is that of the first =claude= on =PATH=, not
+  =AH_CLAUDE_BINARY= or =~/.local/bin=, because that is the binary the
+  printed =claude --resume= runs.
+- A dry run also requires a version (installed or flag), so a dry run that
+  succeeds means the real run will.
+- The resume command is POSIX-shell syntax on every platform.
+
+Suite state on 2026-10-17 (after the review pass): =session_migration_cli=
+31 run, 31 passed (with =cli_doc_flag_parity=, =cli_help_snapshots= and
+=session_local_conversion_cli=: 40 passed); =ah-agents= package 1353 passed
+(2 skipped); =ah-core= package 792 passed (3 skipped); =ah-rest-server=
+resume/fork/branch/switch-os tests 96 passed. The full =ah-cli= package (run
+in five chunks for disk space) ran 4063 tests; every failure is on the list
+already known on this machine before M2 (grok model listing, codex stored
+account, review registrar, codex sandbox, layer4 Dockerfile,
+daemon_discovery, daemon_footprint, daemon_rest, desktop_macos_current_user,
+remote_agent_matrix, launched_sub_session_notifications, session_forks_itself
+(its fake agent never starts, before any fork), and the rest of that list),
+plus =e2e_hot_upgrade_new_sessions_use_new_runner_version=, which passed when
+rerun alone. Clippy =-D warnings= is clean on =ah-core= and =ah-agents= (all
+targets), the =ah-rest-server= lib, bins and tests, and the =ah-cli= lib, bins
+and the migration, conversion and doc-parity test binaries.
+
+*** Key Source Files
+- crates/ah-agents/src/claude_code/session_store.rs - Claude Code project slug, store lookup across projects, atomic no-clobber install, resume command
+- crates/ah-agents/src/claude_code/installed_version.rs - claude --version probe and parser
+- crates/ah-agents/src/claude.rs - ClaudeAgent version parsing delegates to the shared parser
+- crates/ah-cli/src/session_migrate_cmd.rs - ah session migrate, its result, the M4/M5 seams
+- crates/ah-cli/src/session_file_cmd.rs - prepare_native_conversion, resolve_target_version, convert/export without the 1.0.0 default
+- crates/ah-agents/src/claude_code/session_writer.rs - no default version; =new= (fixed) and =for_forks= (recorded, else installed, else error)
+- crates/ah-agents/src/session_writer_registry.rs - the forker's production registry uses =for_forks=
+- crates/ah-rest-server/src/resume_machinery.rs - the REST resume forker's registry uses =for_forks=
+- crates/ah-core/src/agent_paths.rs - =claude_project_dir_name=, the one Claude Code slug implementation
+- crates/ah-cli/src/session_cmd.rs - Migrate subcommand, export --target-version
+- crates/ah-cli/tests/session_migration_cli.rs - T6, T10 and the R5 tests
+- specs/CLI/session.md - ah session migrate reference
 
 ** M4: Live state — schedules, background work, live source (R6, R7)
 :PROPERTIES:
@@ -580,7 +851,8 @@ fails only on the dead code already recorded in
 - [ ] =live_state[]= in the JSON result and a readable report in text output.
 - [ ] For Claude Code targets, a re-arm prompt (CronCreate with the same
   expression and prompt, the 7-day expiry noted; dropped items listed),
-  printed as part of the resume command and written to =--rearm-prompt-file=.
+  printed as part of the resume command and written to =--rearm-prompt-file=
+  (replacing the "not implemented yet" refusal M3 ships).
   It is never injected into the session file.
 - [ ] Live-source detection (an =agy= process naming the conversation, or a
   held presence lock) with the fork warning from R6.
@@ -608,7 +880,8 @@ fails only on the dead code already recorded in
   request the mock receives carries the converted history (the fixture's
   first user message and a tool result). Skip it with a clear message when
   =claude= is not on PATH.
-- [ ] =--verify= implemented on the same mechanism.
+- [ ] =--verify= implemented on the same mechanism (replacing the "not
+  implemented yet" refusal M3 ships in =session_migrate_cmd.rs=).
 - [ ] User documentation, "Migrating a session to another agent": the
   =migrate= flow, what carries over, what is re-armed, what is dropped, and
   the live-source caveat. Linked from the =ah session= help.
