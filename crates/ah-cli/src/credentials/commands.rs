@@ -151,6 +151,26 @@ pub enum CredentialCommands {
         #[arg(long)]
         vault_passphrase: Option<String>,
     },
+    /// Resolve the repository LLM policy for this checkout (`RAR6`): which
+    /// repositories govern the session, which providers and accounts their
+    /// intersected policy permits, and which account a launch would bind.
+    Resolve {
+        /// Resolve as this agent, so an agent-qualified account is ranked for
+        /// it. Omitted: rank across every configured agent.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Restrict the governed set to these repositories, as a launch's
+        /// `repositories` grant would. Repeatable; omitted means every member.
+        #[arg(long = "repo")]
+        repos: Vec<String>,
+        /// Resolve against this execution profile's grant rather than the
+        /// checkout's members.
+        #[arg(long)]
+        profile: Option<String>,
+        /// Also report where each repository's constraints come from.
+        #[arg(long)]
+        explain: bool,
+    },
     /// List stored credential accounts, or (with `--services`) the named service
     /// credentials sealed in the vault.
     List {
@@ -810,6 +830,22 @@ impl CredentialsArgs {
                     )
                     .await
                 }
+            }
+            CredentialCommands::Resolve {
+                agent,
+                repos,
+                profile,
+                explain,
+            } => {
+                resolve_repo_llm_policy(
+                    &credentials_config,
+                    agent.as_deref(),
+                    &repos,
+                    profile.as_deref(),
+                    explain,
+                    self.json,
+                )
+                .await
             }
             CredentialCommands::List { services } => {
                 if services {
@@ -2455,6 +2491,155 @@ async fn import_account(
     }
 
     Ok(())
+}
+
+/// `ah credentials resolve` (`RAR6`): report the repository LLM policy this
+/// checkout resolves to.
+///
+/// The resolution itself is `RAR3`'s -- `preview_policy_inputs` reads the
+/// governed repositories, their `[repo.llm-policy]` layers, the routing layers
+/// and the configured accounts exactly as a launch does, and
+/// `resolve_session_llm_policy` intersects them. This command formats that
+/// answer; it must never compute a second one, or `resolve` and a real launch
+/// could disagree, which is the one thing it exists to rule out.
+async fn resolve_repo_llm_policy(
+    config: &CredentialsConfig,
+    agent: Option<&str>,
+    repos: &[String],
+    profile: Option<&str>,
+    explain: bool,
+    json: bool,
+) -> Result<()> {
+    use ah_execution_profiles::session_policy::resolve_session_llm_policy;
+
+    if let Some(profile) = profile {
+        // The grant lives in the profile's contract, which this command does
+        // not resolve; saying so beats quietly ignoring the flag.
+        anyhow::bail!(
+            "--profile {profile} is not resolved yet: pass the repositories with --repo, or \
+             use `ah execution-profile preview --profile {profile}`"
+        );
+    }
+
+    let start = std::env::current_dir()
+        .map_err(|error| anyhow::anyhow!("cannot read the current directory: {error}"))?;
+    let Some(inputs) =
+        crate::agent::repo_llm_policy::preview_policy_inputs(&start, config).await?
+    else {
+        if json {
+            println!("{}", json!({ "governedRepositories": [], "policy": serde_json::Value::Null }));
+        } else {
+            println!(
+                "No repository LLM policy applies here: no governed repository constrains \
+                 providers or accounts, and no account is configured."
+            );
+        }
+        return Ok(());
+    };
+
+    let grant: Option<Vec<String>> = (!repos.is_empty()).then(|| repos.to_vec());
+    let resolved = match resolve_session_llm_policy(&inputs, grant.as_deref(), agent) {
+        Ok(resolved) => resolved,
+        Err(error) => {
+            // A disjoint policy names the repositories that conflict, which is
+            // the answer here rather than a failure to produce one.
+            if json {
+                println!("{}", json!({ "error": error.to_string() }));
+            } else {
+                println!("Refused: {error}");
+            }
+            return Ok(());
+        }
+    };
+
+    let policy = &resolved.policy;
+    if json {
+        let mut payload = json!({
+            "governedRepositories": policy.governed_repositories,
+            "remainingRepositories": resolved.remaining_repositories,
+            "historyExposedRepositories": resolved.history_exposed_repositories,
+            "parkedRepositories": resolved.parked_repositories,
+            "allowedProviders": policy.allowed_providers,
+            "providersRestricted": policy.providers_restricted,
+            "allowedAccounts": policy.allowed_accounts,
+            "preferredAccounts": policy.preferred_accounts,
+            "associatedAccount": resolved.associated_account,
+            "manifestOnlyTriage": resolved.manifest_only_triage,
+        });
+        if explain {
+            let origins: Vec<serde_json::Value> = inputs
+                .workspace_repositories
+                .iter()
+                .map(|repo| {
+                    json!({
+                        "repository": repo.id,
+                        "remoteUrl": repo.remote_url,
+                        "path": repo.path,
+                        "policyLayers": repo
+                            .policy_layers
+                            .iter()
+                            .map(|layer| layer.scope.to_string())
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            payload["origins"] = serde_json::Value::Array(origins);
+            payload["ignoredRoutingScopes"] = json!(policy.ignored_routing_scopes);
+        }
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
+    }
+
+    println!("Governed repositories: {}", join_or_dash(&policy.governed_repositories));
+    println!("  remaining:       {}", join_or_dash(&resolved.remaining_repositories));
+    if !resolved.history_exposed_repositories.is_empty() {
+        println!(
+            "  history exposes: {}",
+            join_or_dash(&resolved.history_exposed_repositories)
+        );
+    }
+    if !resolved.parked_repositories.is_empty() {
+        println!("  parked:          {}", join_or_dash(&resolved.parked_repositories));
+    }
+    println!(
+        "Allowed providers: {}{}",
+        join_or_dash(&policy.allowed_providers),
+        if policy.providers_restricted { " (restricted)" } else { "" }
+    );
+    println!("Allowed accounts:  {}", join_or_dash(&policy.allowed_accounts));
+    println!("Preferred order:   {}", join_or_dash(&policy.preferred_accounts));
+    match &resolved.associated_account {
+        Some(account) => println!("Would bind:        {account}"),
+        None => println!("Would bind:        (ambient credentials)"),
+    }
+    if resolved.manifest_only_triage {
+        println!("Manifest-only triage: yes");
+    }
+    if explain {
+        println!("\nWhere the constraints come from:");
+        for repo in &inputs.workspace_repositories {
+            let scopes: Vec<String> =
+                repo.policy_layers.iter().map(|layer| layer.scope.to_string()).collect();
+            println!("  {}: {}", repo.id, join_or_dash(&scopes));
+        }
+        if !policy.ignored_routing_scopes.is_empty() {
+            println!(
+                "  ignored (untrusted) routing scopes: {}",
+                join_or_dash(&policy.ignored_routing_scopes)
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A comma-separated list, or `-` when there is nothing to list -- so an empty
+/// set reads as an answer rather than as a missing line.
+fn join_or_dash(values: &[String]) -> String {
+    if values.is_empty() {
+        "-".to_string()
+    } else {
+        values.join(", ")
+    }
 }
 
 async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) -> Result<()> {
