@@ -26,6 +26,19 @@
 //! that replays a fact after a crash, a restart or a race with another replica
 //! inserts nothing ([`FeedAppendOutcome::Duplicate`]).
 //!
+//! # The organization is part of every key
+//!
+//! A workspace's log, checkpoints and producer state are keyed by its
+//! organization *and* its identity (migration
+//! `20261015000004_workspace_feed_org_keys`), and every read and write here
+//! names both. On hosted PostgreSQL the forced tenant floor already binds a
+//! signed request to its own organization's rows; the organization in the key
+//! makes sure a row that another organization writes under the same
+//! `workspace_uid` lives in that organization's key space, so it can neither
+//! take a position or a dedup key this workspace needs nor reveal by a
+//! conflict whether one exists, and a login that sees several organizations
+//! (SQLite, the hosted background login) never mixes their rows.
+//!
 //! # Producers
 //!
 //! * The **session producer** is [`mirror_session_event`], called by every
@@ -283,11 +296,17 @@ pub type WorkspaceFeedResult<T> = std::result::Result<T, WorkspaceFeedError>;
 ///   no-op.
 pub async fn lock_workspace(
     conn: &mut sqlx::AnyConnection,
+    org_id: &str,
     workspace_uid: &str,
 ) -> Result<(), sqlx::Error> {
     if conn_is_postgres(conn) {
+        // The organization is part of the key, as it is of every feed key
+        // (migration `20261015000004_workspace_feed_org_keys`): another
+        // organization naming this workspace identity contends for its own
+        // lock, never for this one. A collision of the hashed key would only
+        // serialize two appenders that need not wait for each other.
         sqlx::query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended($1, 0))")
-            .bind(format!("{APPEND_LOCK_NAMESPACE}{workspace_uid}"))
+            .bind(format!("{APPEND_LOCK_NAMESPACE}{org_id}:{workspace_uid}"))
             .execute(&mut *conn)
             .await?;
     } else {
@@ -323,13 +342,15 @@ pub async fn append_on(
     if events.is_empty() {
         return Ok(Vec::new());
     }
-    lock_workspace(conn, workspace_uid).await?;
+    lock_workspace(conn, org_id, workspace_uid).await?;
     let now = db_now_conn(conn).await?;
     let head_sql = portable_conn(
         conn,
-        "SELECT COALESCE(MAX(seq), 0) AS head FROM workspace_feed_events WHERE workspace_uid = ?",
+        "SELECT COALESCE(MAX(seq), 0) AS head FROM workspace_feed_events \
+         WHERE org_id = ? AND workspace_uid = ?",
     );
     let mut head: i64 = sqlx::query(&head_sql)
+        .bind(org_id)
         .bind(workspace_uid)
         .fetch_one(&mut *conn)
         .await?
@@ -342,7 +363,7 @@ pub async fn append_on(
          (workspace_uid, seq, org_id, class, kind, session_id, repository, ref_name, \
           commit_sha, path, milestone_id, payload, dedup_key, observed_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT (workspace_uid, dedup_key) DO NOTHING",
+         ON CONFLICT (org_id, workspace_uid, dedup_key) DO NOTHING",
     );
     let mut outcomes = Vec::with_capacity(events.len());
     for event in events {
@@ -640,14 +661,15 @@ impl<'a> WorkspaceFeedStore<'a> {
     }
 
     /// The position of the workspace's newest event, 0 when the log is empty.
-    pub async fn head(&self, workspace_uid: &str) -> WorkspaceFeedResult<i64> {
+    pub async fn head(&self, org_id: &str, workspace_uid: &str) -> WorkspaceFeedResult<i64> {
         let mut conn = self.pool.acquire().await?;
         let sql = portable_conn(
             &mut conn,
             "SELECT COALESCE(MAX(seq), 0) AS head FROM workspace_feed_events \
-             WHERE workspace_uid = ?",
+             WHERE org_id = ? AND workspace_uid = ?",
         );
         Ok(sqlx::query(&sql)
+            .bind(org_id)
             .bind(workspace_uid)
             .fetch_one(&mut *conn)
             .await?
@@ -657,6 +679,7 @@ impl<'a> WorkspaceFeedStore<'a> {
     /// Up to `limit` events after position `after`, oldest first.
     pub async fn read_after(
         &self,
+        org_id: &str,
         workspace_uid: &str,
         after: i64,
         limit: i64,
@@ -666,10 +689,11 @@ impl<'a> WorkspaceFeedStore<'a> {
             &mut conn,
             &format!(
                 "SELECT {EVENT_COLUMNS} FROM workspace_feed_events \
-                 WHERE workspace_uid = ? AND seq > ? ORDER BY seq ASC LIMIT ?"
+                 WHERE org_id = ? AND workspace_uid = ? AND seq > ? ORDER BY seq ASC LIMIT ?"
             ),
         );
         let rows = sqlx::query(&sql)
+            .bind(org_id)
             .bind(workspace_uid)
             .bind(after)
             .bind(limit.max(0))
@@ -682,6 +706,7 @@ impl<'a> WorkspaceFeedStore<'a> {
     /// when it never acknowledged anything.
     pub async fn checkpoint(
         &self,
+        org_id: &str,
         workspace_uid: &str,
         subscriber_id: &str,
     ) -> WorkspaceFeedResult<i64> {
@@ -689,9 +714,10 @@ impl<'a> WorkspaceFeedStore<'a> {
         let sql = portable_conn(
             &mut conn,
             "SELECT acked_seq FROM workspace_feed_checkpoints \
-             WHERE workspace_uid = ? AND subscriber_id = ?",
+             WHERE org_id = ? AND workspace_uid = ? AND subscriber_id = ?",
         );
         Ok(sqlx::query(&sql)
+            .bind(org_id)
             .bind(workspace_uid)
             .bind(subscriber_id)
             .fetch_optional(&mut *conn)
@@ -705,12 +731,13 @@ impl<'a> WorkspaceFeedStore<'a> {
     /// `limit` of them: what delivery replays after a restart.
     pub async fn unacknowledged(
         &self,
+        org_id: &str,
         workspace_uid: &str,
         subscriber_id: &str,
         limit: i64,
     ) -> WorkspaceFeedResult<Vec<FeedEvent>> {
-        let checkpoint = self.checkpoint(workspace_uid, subscriber_id).await?;
-        self.read_after(workspace_uid, checkpoint, limit).await
+        let checkpoint = self.checkpoint(org_id, workspace_uid, subscriber_id).await?;
+        self.read_after(org_id, workspace_uid, checkpoint, limit).await
     }
 
     /// Acknowledge every event up to and including `seq` for the subscriber,
@@ -742,9 +769,10 @@ impl<'a> WorkspaceFeedStore<'a> {
         let head_sql = portable_conn(
             &mut tx,
             "SELECT COALESCE(MAX(seq), 0) AS head FROM workspace_feed_events \
-             WHERE workspace_uid = ?",
+             WHERE org_id = ? AND workspace_uid = ?",
         );
         let head: i64 = sqlx::query(&head_sql)
+            .bind(org_id)
             .bind(workspace_uid)
             .fetch_one(&mut *tx)
             .await?
@@ -760,7 +788,7 @@ impl<'a> WorkspaceFeedStore<'a> {
             "INSERT INTO workspace_feed_checkpoints \
              (workspace_uid, subscriber_id, org_id, acked_seq, updated_at) \
              VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (workspace_uid, subscriber_id) DO UPDATE SET \
+             ON CONFLICT (org_id, workspace_uid, subscriber_id) DO UPDATE SET \
                acked_seq = CASE WHEN workspace_feed_checkpoints.acked_seq < excluded.acked_seq \
                                 THEN excluded.acked_seq \
                                 ELSE workspace_feed_checkpoints.acked_seq END, \
@@ -775,12 +803,13 @@ impl<'a> WorkspaceFeedStore<'a> {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        self.checkpoint(workspace_uid, subscriber_id).await
+        self.checkpoint(org_id, workspace_uid, subscriber_id).await
     }
 
     /// Which of `keys` are already recorded in the workspace's log.
     pub async fn recorded_keys(
         &self,
+        org_id: &str,
         workspace_uid: &str,
         keys: &[String],
     ) -> WorkspaceFeedResult<HashSet<String>> {
@@ -794,10 +823,10 @@ impl<'a> WorkspaceFeedStore<'a> {
                 &mut conn,
                 &format!(
                     "SELECT dedup_key FROM workspace_feed_events \
-                     WHERE workspace_uid = ? AND dedup_key IN ({placeholders})"
+                     WHERE org_id = ? AND workspace_uid = ? AND dedup_key IN ({placeholders})"
                 ),
             );
-            let mut query = sqlx::query(&sql).bind(workspace_uid);
+            let mut query = sqlx::query(&sql).bind(org_id).bind(workspace_uid);
             for key in chunk {
                 query = query.bind(key);
             }
@@ -811,6 +840,7 @@ impl<'a> WorkspaceFeedStore<'a> {
     /// Whether the commit producer has taken a baseline of the repository.
     pub async fn is_baselined(
         &self,
+        org_id: &str,
         workspace_uid: &str,
         repository: &str,
     ) -> WorkspaceFeedResult<bool> {
@@ -818,9 +848,10 @@ impl<'a> WorkspaceFeedStore<'a> {
         let sql = portable_conn(
             &mut conn,
             "SELECT 1 AS present FROM workspace_feed_repositories \
-             WHERE workspace_uid = ? AND repository = ?",
+             WHERE org_id = ? AND workspace_uid = ? AND repository = ?",
         );
         Ok(sqlx::query(&sql)
+            .bind(org_id)
             .bind(workspace_uid)
             .bind(repository)
             .fetch_optional(&mut *conn)
@@ -831,6 +862,7 @@ impl<'a> WorkspaceFeedStore<'a> {
     /// The tips last recorded for the repository's tracked branches.
     pub async fn ref_tips(
         &self,
+        org_id: &str,
         workspace_uid: &str,
         repository: &str,
     ) -> WorkspaceFeedResult<BTreeMap<String, String>> {
@@ -838,9 +870,10 @@ impl<'a> WorkspaceFeedStore<'a> {
         let sql = portable_conn(
             &mut conn,
             "SELECT ref_name, commit_sha FROM workspace_feed_refs \
-             WHERE workspace_uid = ? AND repository = ?",
+             WHERE org_id = ? AND workspace_uid = ? AND repository = ?",
         );
         let rows = sqlx::query(&sql)
+            .bind(org_id)
             .bind(workspace_uid)
             .bind(repository)
             .fetch_all(&mut *conn)
@@ -863,13 +896,13 @@ impl<'a> WorkspaceFeedStore<'a> {
         tips: &BTreeMap<String, String>,
     ) -> WorkspaceFeedResult<bool> {
         let mut tx = self.pool.begin().await?;
-        lock_workspace(&mut tx, workspace_uid).await?;
+        lock_workspace(&mut tx, org_id, workspace_uid).await?;
         let now = db_now_conn(&mut tx).await?;
         let insert_repository = portable_conn(
             &mut tx,
             "INSERT INTO workspace_feed_repositories \
              (workspace_uid, repository, org_id, url, baselined_at) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (workspace_uid, repository) DO NOTHING",
+             ON CONFLICT (org_id, workspace_uid, repository) DO NOTHING",
         );
         let inserted = sqlx::query(&insert_repository)
             .bind(workspace_uid)
@@ -928,13 +961,14 @@ impl<'a> WorkspaceFeedStore<'a> {
             new,
         } = *update;
         let mut tx = self.pool.begin().await?;
-        lock_workspace(&mut tx, workspace_uid).await?;
+        lock_workspace(&mut tx, org_id, workspace_uid).await?;
         let current_sql = portable_conn(
             &mut tx,
             "SELECT commit_sha FROM workspace_feed_refs \
-             WHERE workspace_uid = ? AND repository = ? AND ref_name = ?",
+             WHERE org_id = ? AND workspace_uid = ? AND repository = ? AND ref_name = ?",
         );
         let current: Option<String> = sqlx::query(&current_sql)
+            .bind(org_id)
             .bind(workspace_uid)
             .bind(repository)
             .bind(ref_name)
@@ -953,7 +987,7 @@ impl<'a> WorkspaceFeedStore<'a> {
                     "INSERT INTO workspace_feed_refs \
                      (workspace_uid, repository, ref_name, org_id, commit_sha, updated_at) \
                      VALUES (?, ?, ?, ?, ?, ?) \
-                     ON CONFLICT (workspace_uid, repository, ref_name) DO UPDATE SET \
+                     ON CONFLICT (org_id, workspace_uid, repository, ref_name) DO UPDATE SET \
                        commit_sha = excluded.commit_sha, updated_at = excluded.updated_at",
                 );
                 sqlx::query(&upsert)
@@ -970,9 +1004,10 @@ impl<'a> WorkspaceFeedStore<'a> {
                 let delete = portable_conn(
                     &mut tx,
                     "DELETE FROM workspace_feed_refs \
-                     WHERE workspace_uid = ? AND repository = ? AND ref_name = ?",
+                     WHERE org_id = ? AND workspace_uid = ? AND repository = ? AND ref_name = ?",
                 );
                 sqlx::query(&delete)
+                    .bind(org_id)
                     .bind(workspace_uid)
                     .bind(repository)
                     .bind(ref_name)
@@ -1031,7 +1066,7 @@ mod tests {
         );
         let other = store.append("org", "ws_B", &[event("commit", "c1")]).await.expect("append");
         assert_eq!(other, vec![FeedAppendOutcome::Appended(1)]);
-        let read = store.read_after("ws_A", 0, 10).await.expect("read");
+        let read = store.read_after("org", "ws_A", 0, 10).await.expect("read");
         assert_eq!(read.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
         assert_eq!(read[0].payload, Some(serde_json::json!({"n": 1})));
     }
@@ -1054,7 +1089,7 @@ mod tests {
         ));
         assert_eq!(store.acknowledge("org", "ws_A", "sub", 2).await.unwrap(), 2);
         assert_eq!(store.acknowledge("org", "ws_A", "sub", 1).await.unwrap(), 2);
-        assert!(store.unacknowledged("ws_A", "sub", 10).await.unwrap().is_empty());
+        assert!(store.unacknowledged("org", "ws_A", "sub", 10).await.unwrap().is_empty());
     }
 
     const MOVE: RefMove<'static> = RefMove {
@@ -1085,9 +1120,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stale, RefUpdateOutcome::Stale);
-        assert_eq!(store.head("ws_A").await.unwrap(), 1);
+        assert_eq!(store.head("org", "ws_A").await.unwrap(), 1);
         assert_eq!(
-            store.ref_tips("ws_A", "repo").await.unwrap().get("main").map(String::as_str),
+            store
+                .ref_tips("org", "ws_A", "repo")
+                .await
+                .unwrap()
+                .get("main")
+                .map(String::as_str),
             Some("b")
         );
     }

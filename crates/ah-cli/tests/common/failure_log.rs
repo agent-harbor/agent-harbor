@@ -24,6 +24,11 @@ impl FailureLog {
         Self { file, path }
     }
 
+    /// Included into several test binaries through `#[path]`, each using a
+    /// different subset, so an unused one here is the module being shared
+    /// rather than dead code -- in `notification_drain_endpoint` the only
+    /// callers are its `#[cfg(target_os = "linux")]` tests.
+    #[allow(dead_code)]
     pub fn output(&mut self, label: &str, output: &Output) {
         writeln!(
             self.file,

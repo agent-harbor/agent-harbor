@@ -70,21 +70,50 @@ fn tenancy(state: &AppState) -> Tenancy {
     }
 }
 
-/// The preparer directory previews plan from: the configured one, else (on a
-/// single-tenant server) this user's, which `ah workspace materialize`
-/// records into.
-fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
-    let base = match (
+/// The server's project materializer directory: the configured one, else (on
+/// a single-tenant server) this user's, which `ah workspace materialize`
+/// records into. A multi-tenant server has one only when it is configured.
+pub(crate) fn preparer_base(state: &AppState) -> Option<std::path::PathBuf> {
+    match (
         &state.config.execution.project_materializer_dir,
         tenancy(state),
     ) {
-        (Some(dir), _) => dir.clone(),
-        (None, Tenancy::SingleTenant) => ah_core::project_materializer_dir()?,
-        (None, Tenancy::MultiTenant) => return None,
-    };
+        (Some(dir), _) => Some(dir.clone()),
+        (None, Tenancy::SingleTenant) => ah_core::project_materializer_dir(),
+        (None, Tenancy::MultiTenant) => None,
+    }
+}
+
+/// The preparer directories under [`preparer_base`]: `cache/` and `state/`.
+/// Previews and the workspace feed's commit sweep plan from the snapshots
+/// recorded in `state/`.
+pub(crate) fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
+    let base = preparer_base(state)?;
     Some(PreparerDirs {
         cache_dir: base.join("cache"),
         state_dir: base.join("state"),
+    })
+}
+
+/// The built-in plain Git materializer, which `ah` serves itself
+/// (`ah __project-materializer plain-git`), or `None` when this server cannot
+/// find its `ah` executable.
+pub(crate) fn builtin_plain_git() -> Option<ProjectMaterializerDescriptor> {
+    let ah = ah_core::agent_executor::ah_full_path().ok()?;
+    Some(ProjectMaterializerDescriptor {
+        id: PLAIN_GIT_ID.to_string(),
+        argv: vec![
+            ah,
+            "__project-materializer".to_string(),
+            PLAIN_GIT_ID.to_string(),
+        ],
+        protocol_version: PROTOCOL_VERSION,
+        config: None,
+        required_capabilities: vec![
+            capability::NETWORK_FETCH.to_string(),
+            capability::CREDENTIALS_REPOSITORY.to_string(),
+        ],
+        origin: DescriptorOrigin::Builtin,
     })
 }
 
@@ -92,22 +121,8 @@ fn preparer_dirs(state: &AppState) -> Option<PreparerDirs> {
 /// (served by `ah`) and descriptors from the trusted database layers.
 fn registry(resolved: &config_core::Resolved) -> ProjectMaterializerRegistry {
     let mut registry = ProjectMaterializerRegistry::new();
-    if let Ok(ah) = ah_core::agent_executor::ah_full_path() {
-        registry.register_builtin(ProjectMaterializerDescriptor {
-            id: PLAIN_GIT_ID.to_string(),
-            argv: vec![
-                ah,
-                "__project-materializer".to_string(),
-                PLAIN_GIT_ID.to_string(),
-            ],
-            protocol_version: PROTOCOL_VERSION,
-            config: None,
-            required_capabilities: vec![
-                capability::NETWORK_FETCH.to_string(),
-                capability::CREDENTIALS_REPOSITORY.to_string(),
-            ],
-            origin: DescriptorOrigin::Builtin,
-        });
+    if let Some(builtin) = builtin_plain_git() {
+        registry.register_builtin(builtin);
     }
     registry.register_from_configuration(&resolved.json, &resolved.provenance);
     registry
@@ -115,13 +130,14 @@ fn registry(resolved: &config_core::Resolved) -> ProjectMaterializerRegistry {
 
 /// The closure planner of one request: the workspace materializer over the
 /// server's preparer directory, its effects counted.
-struct ServerPlanner {
+pub(crate) struct ServerPlanner {
     inner: Option<MaterializerClosurePlanner>,
     unavailable: String,
 }
 
 impl ServerPlanner {
-    fn new(state: &AppState, resolved: &config_core::Resolved) -> Self {
+    /// The planner of one request over the server's preparer directory.
+    pub(crate) fn new(state: &AppState, resolved: &config_core::Resolved) -> Self {
         let Some(dirs) = preparer_dirs(state) else {
             return Self {
                 inner: None,
@@ -232,6 +248,11 @@ pub async fn preview_execution_profile(
         planner: &planner,
         revisions: Some(&revisions),
         tenancy: tenancy(&state),
+        // The server does not see the requester's checkout: which workspace
+        // members are parked in its session root, which accounts it holds.
+        // A local `ah execution-profile preview` resolves the repository LLM
+        // policy; the server's preview reports the profile contract only.
+        repo_llm_policy: None,
     };
     Ok(Json(preview(&context, &request).await))
 }
@@ -306,6 +327,11 @@ pub async fn publish_execution_profile(
         planner: &planner,
         revisions: None,
         tenancy: tenancy(&state),
+        // The server does not see the requester's checkout: which workspace
+        // members are parked in its session root, which accounts it holds.
+        // A local `ah execution-profile preview` resolves the repository LLM
+        // policy; the server's preview reports the profile contract only.
+        repo_llm_policy: None,
     };
     let resolution = resolve_request(
         &context,
@@ -371,4 +397,81 @@ pub async fn get_execution_profile_revision(
             ServerError::NotFound(format!("execution profile revision {revision} not found"))
         })?;
     Ok(Json(revision_of(row, false)?))
+}
+
+/// The execution contract a task was admitted under
+/// (`specs/Execution-Profiles.md` § "Admission").
+#[utoipa::path(
+    get,
+    path = "/api/v1/tasks/{id}/execution-contract",
+    params(("id" = String, Path, description = "The task id")),
+    responses(
+        (status = 200, description = "The task's admitted contract", body = ah_rest_api_contract::ExecutionContractRecord),
+        (status = 404, description = "No such task, or it was admitted before contracts existed")
+    ),
+    tag = "execution-profiles"
+)]
+pub async fn get_task_execution_contract(
+    Extension(tenant_ctx): Extension<ah_local_db::TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<ah_rest_api_contract::ExecutionContractRecord>> {
+    // The same visibility as reading the task itself.
+    ah_local_db::TaskStore::for_database(state.db.as_ref(), &tenant_ctx)
+        .with_team(team_ctx.team().cloned())
+        .get(&ah_local_db::TaskId(task_id.clone()))
+        .await
+        .map_err(|error| ServerError::Internal(format!("Failed to look up task: {error}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+    let contract =
+        crate::admission::contract_for_task(&state.db, tenant_ctx.org_id().as_ref(), &task_id)
+            .await?
+            .ok_or_else(|| {
+                ServerError::NotFound(format!("task {task_id} has no execution contract"))
+            })?;
+    Ok(Json(contract.record()))
+}
+
+/// The execution contract a session launches under: its own (a sub-session,
+/// an operation's session), else its task's.
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/execution-contract",
+    params(("id" = String, Path, description = "The session id")),
+    responses(
+        (status = 200, description = "The session's contract", body = ah_rest_api_contract::ExecutionContractRecord),
+        (status = 404, description = "No such session, or it has no contract")
+    ),
+    tag = "execution-profiles"
+)]
+pub async fn get_session_execution_contract(
+    Extension(tenant_ctx): Extension<ah_local_db::TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Json<ah_rest_api_contract::ExecutionContractRecord>> {
+    // The same visibility rule as reading the session itself.
+    crate::handlers::sessions::require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let org_id = tenant_ctx.org_id().as_ref().to_string();
+    let task_id = {
+        let record = ah_local_db::SessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+            .get(&session_id)
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!("read session {session_id}: {error}"))
+            })?;
+        record.and_then(|record| record.task_id)
+    };
+    let contract = crate::admission::contract_for_launch(
+        state.db.as_ref(),
+        &org_id,
+        &session_id,
+        task_id.as_deref(),
+    )
+    .await
+    .map_err(ServerError::Internal)?
+    .ok_or_else(|| {
+        ServerError::NotFound(format!("session {session_id} has no execution contract"))
+    })?;
+    Ok(Json(contract.record()))
 }

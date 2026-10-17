@@ -159,6 +159,7 @@ pub mod mcp_config;
 pub mod message_rewriter;
 pub mod message_router;
 pub mod native_tui_question;
+pub mod notification_capability;
 pub mod oauth_key_exchange;
 pub(crate) mod paths;
 pub mod pending_request;
@@ -615,6 +616,8 @@ mod tests {
             skill_files: Vec::new(),
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 

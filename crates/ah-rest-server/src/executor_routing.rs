@@ -297,21 +297,22 @@ pub trait ExecutorPullClient: Send + Sync {
 }
 
 /// How long a durable `ExecuteAgent` command may wait for its result: the
-/// command's TTL, and the lifetime of the credentials minted for it
-/// (`hosted_placement::dispatch_request`).
+/// command's TTL, the lifetime of its credential grant, and the lifetime of
+/// the credentials minted for it (`hosted_placement::dispatch_request`).
 pub const EXECUTE_AGENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// The value a finished `ExecuteAgent` command keeps in place of each
-/// credential it delivered.
+/// The value a finished `ExecuteAgent` command keeps in place of the
+/// credential reference (or any credential value) it carried.
 const REDACTED_CREDENTIAL: &str = "<redacted: delivered>";
 
-/// `request` with its credential values removed: what a durable command keeps
-/// once it no longer needs to deliver them.
+/// `request` with its credential reference and any credential value removed:
+/// what a durable command keeps once it no longer needs to deliver them.
 fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
     let mut redacted = request.clone();
     if let PullRpcRequest::ExecuteAgent {
         credential_env,
         credential_files,
+        credential_reference,
         ..
     } = &mut redacted
     {
@@ -321,8 +322,60 @@ fn without_credential_values(request: &PullRpcRequest) -> PullRpcRequest {
         for file in credential_files.iter_mut() {
             file.contents_utf8 = REDACTED_CREDENTIAL.to_string();
         }
+        if credential_reference.is_some() {
+            *credential_reference = Some(REDACTED_CREDENTIAL.to_string());
+        }
     }
     redacted
+}
+
+/// Move a durable `ExecuteAgent`'s credentials behind a single-use reference
+/// (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived secrets in
+/// durable payloads").
+///
+/// Every `credential_env` and `credential_files` value leaves the request:
+/// they are sealed into a grant bound to `binding` (the command, its executor
+/// and organization) with the deployment's executor credential key, and the
+/// request carries only the grant's reference, which the executor redeems over
+/// its own SVID-authenticated connection when the run starts. A request with
+/// no credential is returned unchanged with no grant. A credentialed request
+/// without a configured key is refused: a durable command never carries a
+/// credential value.
+pub fn seal_execute_agent_credentials(
+    mut request: PullRpcRequest,
+    key: Option<&ah_local_db::ExecutorCredentialKey>,
+    binding: &ah_local_db::GrantBinding<'_>,
+) -> Result<(PullRpcRequest, Option<ah_local_db::SealedCredentialGrant>), PullClientError> {
+    let PullRpcRequest::ExecuteAgent {
+        credential_env,
+        credential_files,
+        credential_reference,
+        ..
+    } = &mut request
+    else {
+        return Ok((request, None));
+    };
+    if credential_env.is_empty() && credential_files.is_empty() {
+        return Ok((request, None));
+    }
+    let key = key.ok_or_else(|| {
+        PullClientError::Transport(
+            "this server has no executor credential key, and a durable command never carries \
+             a credential value; refusing to dispatch a credentialed ExecuteAgent"
+                .to_string(),
+        )
+    })?;
+    let bundle = ah_executor_control_proto::CredentialBundle {
+        credential_env: std::mem::take(credential_env),
+        credential_files: std::mem::take(credential_files),
+    };
+    let plaintext = serde_json::to_vec(&bundle).map_err(|err| {
+        PullClientError::Transport(format!("encode the executor credential bundle: {err}"))
+    })?;
+    let sealed = ah_local_db::seal_credential_grant(key, binding, &plaintext)
+        .map_err(|err| PullClientError::Transport(err.to_string()))?;
+    *credential_reference = Some(sealed.reference.clone());
+    Ok((request, Some(sealed)))
 }
 
 /// Production router for the split hosted HTTP/gateway topology.
@@ -335,6 +388,7 @@ pub struct DurableExecutorRouter {
     request_database: Option<Arc<Database>>,
     command_timeout: std::time::Duration,
     execution_timeout: std::time::Duration,
+    credential_key: Option<ah_local_db::ExecutorCredentialKey>,
 }
 
 impl DurableExecutorRouter {
@@ -344,6 +398,7 @@ impl DurableExecutorRouter {
             request_database: None,
             command_timeout: std::time::Duration::from_secs(120),
             execution_timeout: EXECUTE_AGENT_TIMEOUT,
+            credential_key: None,
         }
     }
 
@@ -357,7 +412,16 @@ impl DurableExecutorRouter {
             request_database: Some(database),
             command_timeout: std::time::Duration::from_secs(120),
             execution_timeout: EXECUTE_AGENT_TIMEOUT,
+            credential_key: None,
         }
+    }
+
+    /// Seal the credentials of every `ExecuteAgent` this router dispatches
+    /// with `key` (the deployment's `AH_EXECUTOR_CREDENTIAL_KEY`). Without a
+    /// key a credentialed `ExecuteAgent` is refused.
+    pub fn with_credential_key(mut self, key: Option<ah_local_db::ExecutorCredentialKey>) -> Self {
+        self.credential_key = key;
+        self
     }
 
     pub fn with_command_timeout(mut self, command_timeout: std::time::Duration) -> Self {
@@ -380,6 +444,7 @@ impl DurableExecutorRouter {
                 assignment,
                 command_timeout: self.command_timeout,
                 execution_timeout: self.execution_timeout,
+                credential_key: self.credential_key.clone(),
             }),
         }
     }
@@ -391,6 +456,7 @@ struct DurableExecutorPullClient {
     assignment: HostedExecutorAssignment,
     command_timeout: std::time::Duration,
     execution_timeout: std::time::Duration,
+    credential_key: Option<ah_local_db::ExecutorCredentialKey>,
 }
 
 #[async_trait]
@@ -413,9 +479,21 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         };
         let idempotent = !execute_agent;
         let verb = request.method_name().to_string();
+        // The command never carries a credential value: an `ExecuteAgent`'s
+        // credentials are sealed into a grant bound to this command and its
+        // executor, and the command carries the grant's single-use reference.
+        let (request, grant) = seal_execute_agent_credentials(
+            request,
+            self.credential_key.as_ref(),
+            &ah_local_db::GrantBinding {
+                org_id: &self.assignment.org_id,
+                executor_id: &self.assignment.executor_id,
+                command_id: &command_id,
+            },
+        )?;
         let payload = serde_json::json!({ "request": request }).to_string();
-        // What the command keeps once it is finished: an `ExecuteAgent`'s
-        // credentials are delivered, not stored.
+        // What the command keeps once it is finished: not even the spent
+        // reference.
         let finished_payload = execute_agent.then(|| {
             serde_json::json!({ "request": without_credential_values(&request) }).to_string()
         });
@@ -424,40 +502,63 @@ impl ExecutorPullClient for DurableExecutorPullClient {
         } else {
             CommandStore::new(&self.pool)
         };
-        store
-            .enqueue(&EnqueueCommand {
-                command_id: command_id.clone(),
-                executor_id: self.assignment.executor_id.clone(),
-                cell_id: DEFAULT_CELL_ID.to_string(),
-                shard_id: shard_id_for(
-                    &self.assignment.org_id,
-                    "session",
-                    &self.assignment.session_id,
-                ),
-                org_id: self.assignment.org_id.clone(),
-                // A session id is immutable and receives exactly one workflow
-                // owner in this first BYO release. The executor persists the
-                // accepted epoch and therefore fences any older redelivery.
-                shard_epoch: 1,
-                verb,
-                payload: Some(payload.clone()),
-                idempotent,
-                priority: 0,
-                expires_in_secs: Some(timeout.as_secs() as i64),
-            })
-            .await
-            .map_err(|err| PullClientError::Transport(err.to_string()))?;
-        if execute_agent {
+        let command = EnqueueCommand {
+            command_id: command_id.clone(),
+            executor_id: self.assignment.executor_id.clone(),
+            cell_id: DEFAULT_CELL_ID.to_string(),
+            shard_id: shard_id_for(
+                &self.assignment.org_id,
+                "session",
+                &self.assignment.session_id,
+            ),
+            org_id: self.assignment.org_id.clone(),
+            // A session id is immutable and receives exactly one workflow
+            // owner in this first BYO release. The executor persists the
+            // accepted epoch and therefore fences any older redelivery.
+            shard_epoch: 1,
+            verb,
+            payload: Some(payload.clone()),
+            idempotent,
+            priority: 0,
+            expires_in_secs: Some(timeout.as_secs() as i64),
+        };
+        if let Some(grant) = grant.as_ref() {
             // The launch identity is stable, so an `ExecuteAgent` re-entered
-            // after a restart finds its command already enqueued, carrying the
-            // credentials the stopped process minted. While it still waits for
-            // delivery it carries this dispatch's instead.
-            if let Err(err) = store.replace_queued_payload(&command_id, &payload).await {
-                tracing::warn!(
-                    command_id = %command_id,
-                    error = %err,
-                    "failed to refresh a queued command with this dispatch's payload"
-                );
+            // after a restart finds its command already enqueued. While it
+            // still waits for delivery, its payload and grant become this
+            // dispatch's (a fresh reference, and the credentials this dispatch
+            // minted), atomically; once claimed or delivered, the executor may
+            // already hold the earlier reference, so both are kept.
+            let installed = store
+                .enqueue_with_credential_grant(
+                    &command,
+                    &ah_local_db::NewCredentialGrant {
+                        secret_sha256: &grant.secret_sha256,
+                        sealed_bundle: &grant.sealed_bundle,
+                    },
+                )
+                .await
+                .map_err(|err| PullClientError::Transport(err.to_string()))?;
+            tracing::debug!(
+                command_id = %command_id,
+                installed = ?installed,
+                "enqueued a credentialed command behind a single-use credential reference"
+            );
+        } else {
+            store
+                .enqueue(&command)
+                .await
+                .map_err(|err| PullClientError::Transport(err.to_string()))?;
+            if execute_agent {
+                // A re-entered `ExecuteAgent` whose command still waits for
+                // delivery carries this dispatch's payload.
+                if let Err(err) = store.replace_queued_payload(&command_id, &payload).await {
+                    tracing::warn!(
+                        command_id = %command_id,
+                        error = %err,
+                        "failed to refresh a queued command with this dispatch's payload"
+                    );
+                }
             }
         }
 
@@ -471,17 +572,31 @@ impl ExecutorPullClient for DurableExecutorPullClient {
                 (state.as_ref(), finished_payload.as_ref())
             {
                 if state.is_terminal() {
-                    // A finished command delivers nothing more: keep no
-                    // credential in it (Durable-Execution-State-and-HA.md §4,
-                    // "No long-lived secrets in durable payloads").
+                    // A finished command delivers nothing more: keep neither
+                    // its spent reference nor its grant
+                    // (Durable-Execution-State-and-HA.md §4, "No long-lived
+                    // secrets in durable payloads"). A grant is unredeemable
+                    // once its command is finished in any case.
                     if let Err(err) =
                         store.redact_finished_payload(&command_id, finished_payload).await
                     {
                         tracing::warn!(
                             command_id = %command_id,
                             error = %err,
-                            "failed to remove the delivered credentials from a finished command"
+                            "failed to remove the credential reference from a finished command"
                         );
+                    }
+                    if grant.is_some() {
+                        if let Err(err) = ah_local_db::ExecutorCredentialGrantStore::new(&self.pool)
+                            .revoke(&command_id)
+                            .await
+                        {
+                            tracing::warn!(
+                                command_id = %command_id,
+                                error = %err,
+                                "failed to delete the credential grant of a finished command"
+                            );
+                        }
                     }
                 }
             }
@@ -1376,6 +1491,12 @@ mod tests {
                 starting_point_selection_kind: None,
                 starting_point_artifact_identity: None,
                 starting_point_fallback_reason: None,
+                associated_account: None,
+                associated_provider: None,
+                account_lineage: Vec::new(),
+                effective_allowed_providers: None,
+                effective_allowed_accounts: None,
+                history_exposed_repositories: Vec::new(),
             })
             .await
             .expect("session");
@@ -1410,6 +1531,7 @@ mod tests {
             fs_snapshots: None,
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            credential_reference: None,
             output_files: Vec::new(),
         };
         let first_client = client.clone();
@@ -1748,5 +1870,77 @@ mod tests {
             "current child teardown should remove the alias"
         );
         assert!(router.route_session("parent-session").await.is_none());
+    }
+
+    /// Batch S2: every credential value of an `ExecuteAgent` moves behind the
+    /// single-use reference; a request without credentials is unchanged; a
+    /// credentialed request without a key is refused rather than carried.
+    #[test]
+    fn credentials_move_behind_a_reference_or_the_dispatch_is_refused() {
+        let key = ah_local_db::ExecutorCredentialKey::from_bytes(&[0x61; 32]).expect("key");
+        let binding = ah_local_db::GrantBinding {
+            org_id: "org-1",
+            executor_id: "executor-1",
+            command_id: "command-1",
+        };
+        let credentialed = crate::hosted_placement::execute_agent_request(
+            "session-1",
+            "manager-harness",
+            "default",
+            "go",
+            None,
+            None,
+            vec![ah_executor_control_proto::AgentCredentialEnv {
+                name: "AH_SDK_TOKEN".to_string(),
+                value: "sealed-away-token".to_string(),
+            }],
+        );
+        let (sealed_request, grant) =
+            seal_execute_agent_credentials(credentialed.clone(), Some(&key), &binding)
+                .expect("seal the credentials");
+        let grant = grant.expect("a credentialed request gets a grant");
+        let encoded = serde_json::to_string(&sealed_request).expect("encode");
+        assert!(!encoded.contains("sealed-away-token") && !encoded.contains("AH_SDK_TOKEN"));
+        let PullRpcRequest::ExecuteAgent {
+            credential_env,
+            credential_files,
+            credential_reference,
+            ..
+        } = &sealed_request
+        else {
+            panic!("still an agent launch");
+        };
+        assert!(credential_env.is_empty() && credential_files.is_empty());
+        assert_eq!(
+            credential_reference.as_deref(),
+            Some(grant.reference.as_str())
+        );
+        assert_eq!(
+            grant.secret_sha256,
+            ah_local_db::reference_sha256(&grant.reference)
+        );
+        // What the finished command keeps: not even the spent reference.
+        let finished =
+            serde_json::to_string(&without_credential_values(&sealed_request)).expect("encode");
+        assert!(!finished.contains(&grant.reference));
+
+        let plain = crate::hosted_placement::execute_agent_request(
+            "session-2",
+            "codex",
+            "default",
+            "go",
+            None,
+            None,
+            Vec::new(),
+        );
+        let (unchanged, no_grant) =
+            seal_execute_agent_credentials(plain.clone(), Some(&key), &binding).expect("plain");
+        assert_eq!(unchanged, plain);
+        assert!(no_grant.is_none());
+
+        assert!(
+            seal_execute_agent_credentials(credentialed, None, &binding).is_err(),
+            "a credentialed command without a key must be refused, never carried"
+        );
     }
 }

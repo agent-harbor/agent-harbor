@@ -1315,21 +1315,69 @@ Every experiment must run under transparent proxy injection and must record:
 
 Required scenarios:
 
-| ID  | Scenario                                                                               | Backend behavior                                                                                                            | Expected classification                                                                                                                                    |
-| --- | -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| F0  | Capture sentinel                                                                       | Return a known success from backend                                                                                         | Abort if no capture or if real upstream is reached.                                                                                                        |
-| F1  | One transient 500 then success                                                         | First request 500, second request success                                                                                   | Retry count and delay measured.                                                                                                                            |
-| F2  | Persistent 505                                                                         | Always return 505                                                                                                           | Retry budget exhausted or permanent halt classified.                                                                                                       |
-| F3  | Temporary 429                                                                          | 429 with short retry header/info, then success                                                                              | Retry and delay handling measured.                                                                                                                         |
-| F4  | Subscription or quota exhausted                                                        | Provider-shaped usage/quota/weekly/monthly limit                                                                            | Credential marked unhealthy; agent should not loop forever.                                                                                                |
-| F5  | Expired auth with credential swap                                                      | First request 401/403, AH switches local selected credential                                                                | Determines whether the agent dynamically re-reads auth.                                                                                                    |
-| F6  | Proxy-side credential switch ☐                                                         | First upstream credential fails, proxy retries with another permitted account                                               | Agent receives success; `associated_account` updated; unauthorized accounts skipped (`RAR4`, `RAR5`).                                                      |
-| F7  | Mid-stream failure                                                                     | SSE starts, then emits provider error or drops connection                                                                   | Measures stream retry versus halt behavior.                                                                                                                |
-| F8  | 5-hour session limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$ or 7d) ☐    | 429 with `5h` vs `7d` reset headers ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}\}$)                  | Measures client HTTP timeout survival $T_{\text{client\_max}}(\text{agent})$, in-flight hold vs `Dormant` park + resume, and `5h` wait-out vs `7d` switch. |
-| F9  | Two-account prompt-cache affinity ($A \to A$ vs $A \to B$, same-org & cross-account) ☐ | Replay ≥4,096-token prefix on same account $A$ vs alternate account $B$ (both native agent resume and proxy header rewrite) | Measures per-account `cache_read_input_tokens` / `cached_tokens` isolation and post-429 cache survival via MITM (`RAR1`).                                  |
+| ID  | Scenario                                                                             | Backend behavior                                                                                                            | Expected classification                                                                                                                                                                                                        |
+| --- | ------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| F0  | Capture sentinel                                                                     | Return a known success from backend                                                                                         | Abort if no capture or if real upstream is reached.                                                                                                                                                                            |
+| F1  | One transient 500 then success                                                       | First request 500, second request success                                                                                   | Retry count and delay measured.                                                                                                                                                                                                |
+| F2  | Persistent 505                                                                       | Always return 505                                                                                                           | Retry budget exhausted or permanent halt classified.                                                                                                                                                                           |
+| F3  | Temporary 429                                                                        | 429 with short retry header/info, then success                                                                              | Retry and delay handling measured.                                                                                                                                                                                             |
+| F4  | Subscription or quota exhausted                                                      | Provider-shaped usage/quota/weekly/monthly limit                                                                            | Credential marked unhealthy; agent should not loop forever.                                                                                                                                                                    |
+| F5  | Expired auth with credential swap                                                    | First request 401/403, AH switches local selected credential                                                                | Determines whether the agent dynamically re-reads auth.                                                                                                                                                                        |
+| F6  | Proxy-side credential switch ✓                                                       | First upstream credential fails, proxy retries with another permitted account                                               | Agent receives success; `associated_account` updated; unauthorized accounts skipped (`RAR4`, `RAR5`).                                                                                                                          |
+| F7  | Mid-stream failure                                                                   | SSE starts, then emits provider error or drops connection                                                                   | Measures stream retry versus halt behavior.                                                                                                                                                                                    |
+| F8  | Rate/usage-limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$) ✓            | 429 with `5h` or `7d` reset headers ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}, 3600\text{s}\}$)    | Measures client HTTP timeout survival $T_{\text{client\_max}}(\text{agent})$, in-flight hold vs `Dormant` park + resume, and unified $\Delta t \le N$ wait-out vs $\Delta t > N$ switch across both session and weekly limits. |
+| F9  | Two-account prompt-cache affinity ($A \to A$ vs $A \to B$, same-org & cross-account) | Replay ≥4,096-token prefix on same account $A$ vs alternate account $B$ (both native agent resume and proxy header rewrite) | Measures per-account `cache_read_input_tokens` / `cached_tokens` isolation and post-429 cache survival via MITM (`RAR1`; harness landed, findings below).                                                                      |
 
 The test harness should make F0 mandatory before F1-F9. This prevents the Codex bypass observed on
 2026-05-20 from recurring unnoticed.
+
+### F8/F9 Prompt-Cache Account Affinity Findings (2026-10-16)
+
+`just probe-account-cache-affinity` (`scripts/probe_account_cache_affinity.py`, `RAR1`) runs F9 and
+the cache side of F8 through `raw-tls-mitm-launch` with account-bound header rewriting
+(`--account-credential`, `--active-account-file`) and the account-attributed ledger
+(`--cache-affinity-ledger`); the protocol and the full result table are in
+[Prompt Caching → Empirical Findings](Prompt-Caching.md#empirical-findings-2026-10-16).
+
+- **Real accounts: not measured.** The `m3` workstation had no provider API keys and one subscription
+  login per provider (Claude Code, Codex ChatGPT) on 2026-10-16, so no two-account pair existed;
+  subscription OAuth tokens were not replayed outside their own agents.
+- **Simulator (CI mode, run `20261015T231317Z`)**, every outcome as modelled:
+  - F9 cross-account switch with every account-bound header rewritten: served, `cache_read = 0`,
+    `cache_write = 4096`, ledger `cross_account_cache_cold_reset = true`.
+  - F9 switch that rewrites only `Authorization` on a Codex-style credential: `403 AccountMismatch`
+    (account $A$'s `chatgpt-account-id` on $B$'s bearer). The proxy-side switch must therefore rewrite
+    the full header set, which `AccountCredentialRewriter` does by default.
+  - F9 same-organization keys: shared (`cache_read = 4096`), switch without cold reset.
+  - F8 cache side, 5-minute model: replay after a 429 plus 120 s reads the prefix, after 360 s rewrites
+    it; a 60 s / 180 s in-flight hold is survived by a 300 s client timeout and the next turn reads,
+    600 s / 900 s holds time the client out and the next turn rewrites.
+- The simulator rows validate the harness, not a provider.
+- **Real agents, F8 (`RAR5`, 2026-10-16, `m3`)** — `just probe-account-cache-affinity agent-hold`
+  held each real agent's first inference request for $\Delta t \in \{60, 180, 600, 900\}$ s through
+  `raw-tls-mitm-launch` before forwarding it to the real provider (full table in
+  [Prompt Caching → Real-agent F8 calibration](Prompt-Caching.md#real-agent-f8-calibration-rar5-2026-10-16-host-m3)):
+  - **Claude Code `2.1.300`** (subscription OAuth): waited through 60 s and 180 s holds; in all six
+    holds of 600 s and 900 s it abandoned the held request and retried after 358.5–360.3 s, then
+    completed on the retry. $T_{\text{client\_max}} \approx 360$ s; the proxy holds a Claude request
+    in flight for at most **328 s** (shortest abandonment minus a 30 s margin) and parks the session
+    `Dormant` for a longer wait-out.
+  - **Codex CLI `0.162.1`** (ChatGPT sign-in, HTTPS/SSE transport): waited through every hold up to
+    900 s with no retry; $T_{\text{client\_max}} \ge 900$ s and the proxy's hold limit is **900 s**.
+    Its preferred WebSocket transport was refused by the probe backend (no WebSocket relay), so the
+    WebSocket timeout is **not measured**.
+  - Same-account warm prefix across the hold: Claude Code's stable 28,168-token prefix was read after
+    60 s and 180 s holds, and requests released after 600 s / 900 s holds read the full 38,916-token
+    prefix (refreshed by the client's own retry ~240 s / ~540 s earlier). Codex read its stable
+    11,264-token prefix after every hold and its conversation-specific remainder after 60 s and 600 s
+    but not 180 s or 900 s (best-effort routing, no monotone expiry within 900 s).
+  - These limits are the per-agent hold limits in code
+    (`llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION`); agents without a row are never
+    held (always parked).
+- **Not measured (2026-10-16, `m3`):** whether a **real provider's 429** preserves the account's warm
+  entry (inducing one would exhaust the host's only subscription per provider); every **real
+  two-account F9 row** (one account per provider); and Gemini CLI, Grok, OpenCode and Cursor Agent,
+  which had no provider login on `m3`.
 
 ## Session-File Scanning
 

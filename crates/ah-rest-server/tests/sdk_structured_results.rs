@@ -142,6 +142,7 @@ async fn start_server(
 async fn create_task(server: &RunningServer, workspace: &Path) -> anyhow::Result<String> {
     std::fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

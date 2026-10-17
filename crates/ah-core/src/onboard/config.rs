@@ -164,7 +164,9 @@ fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
 
 /// Return user-scoped configuration file path.
 ///
-/// For now, uses simple logic. In future, could use config-core if needed.
+/// The resolved location when `user-config-location` moves the user file
+/// (config-core's resolver), otherwise `$AH_HOME/config.toml` or the
+/// per-platform default.
 pub fn user_config_path() -> PathBuf {
     // This is the `$AH_HOME` → `<effective config dir>/agent-harbor` rule, and
     // [`crate::user_home::ah_base_config_dir`] is its single definition. This
@@ -184,6 +186,18 @@ pub fn user_config_path() -> PathBuf {
     // signature cannot report that, so keep the historical relative last resort
     // rather than inventing an absolute one — but it is now reachable only in
     // that genuinely broken case, not on every isolated run.
+    //
+    // Self-Hosted-Fleet M8: when `user-config-location` (the system key or
+    // `AH_USER_CONFIG_LOCATION`) moves the user file, onboarding writes where
+    // the loader reads — the resolved location — like every other user-scope
+    // writer (specs/Configuration.md, "Choosing the user configuration
+    // location"). `AH_HOME` and the platform default keep the rule above.
+    let (resolved, reason) = config_core::paths::resolve_user_config_path_with_reason(
+        &config_core::paths::system_config_path(),
+    );
+    if reason.is_location_switch() {
+        return resolved;
+    }
     crate::user_home::ah_base_config_dir()
         .unwrap_or_else(|| PathBuf::from(".").join("agent-harbor"))
         .join("config.toml")
@@ -403,5 +417,40 @@ mod tests {
         assert!(content.contains("multiplexer = \"tmux\""));
 
         std::env::remove_var("AH_HOME");
+    }
+
+    /// Self-Hosted-Fleet M8 regression: onboarding writes the RESOLVED user
+    /// file when `user-config-location` moves it (here through
+    /// `AH_USER_CONFIG_LOCATION`), not the per-platform default the loader no
+    /// longer reads. Before the fix, the wizard's selections landed in
+    /// `<config dir>/agent-harbor/config.toml` while every other onboarding
+    /// key (and the loader) used the resolved file.
+    #[test]
+    fn user_config_path_follows_user_config_location() {
+        let isolated = TempDir::new().unwrap();
+        let resolved = isolated.path().join("dotfiles").join("ah").join("config.toml");
+        std::env::remove_var("AH_HOME");
+        std::env::set_var("HOME", isolated.path());
+        std::env::set_var("USERPROFILE", isolated.path());
+        std::env::set_var("XDG_CONFIG_HOME", isolated.path().join("xdg"));
+        std::env::set_var("AH_USER_CONFIG_LOCATION", &resolved);
+
+        assert_eq!(user_config_path(), resolved);
+
+        let selections = UserSelections {
+            multiplexer: "tmux".to_string(),
+            agents: vec!["codex".to_string()],
+        };
+        persist_selections(&selections).expect("persist should succeed");
+        let content = std::fs::read_to_string(&resolved)
+            .expect("onboarding must create the resolved user config");
+        assert!(content.contains("multiplexer = \"tmux\""), "{content}");
+        assert!(
+            !isolated.path().join("xdg").join("agent-harbor").join("config.toml").exists(),
+            "the per-platform default must not be written"
+        );
+
+        std::env::remove_var("AH_USER_CONFIG_LOCATION");
+        std::env::remove_var("XDG_CONFIG_HOME");
     }
 }

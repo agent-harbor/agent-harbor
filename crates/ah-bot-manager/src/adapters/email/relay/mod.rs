@@ -24,6 +24,15 @@
 //! the bytes feed [`super::events::parse_email_event`] exactly as the
 //! IMAP path does.
 //!
+//! These per-install webhooks serve an Email Channel install's own bot
+//! mailbox. Agent mailboxes of the deployment's mail domain are fed by the
+//! deployment-level relay endpoints of the inbound path instead
+//! (`ah_rest_server::inbound_email::relay`), which reuse the Mailgun and
+//! Postmark verifiers here (SendGrid's native ECDSA signature is verified
+//! there), require the raw message ([`RelayDelivery`], built by
+//! [`mailgun_delivery`], [`sendgrid_delivery`] and [`postmark_delivery`]) and
+//! take the routing key from the provider's envelope fields.
+//!
 //! Each provider lives in its own submodule.
 
 pub mod common;
@@ -31,7 +40,10 @@ pub mod mailgun;
 pub mod postmark;
 pub mod sendgrid;
 
-pub use common::{RelayParseError, RelayProvider, parsed_into_raw_email};
-pub use mailgun::{MailgunVerifier, parse_mailgun_form};
-pub use postmark::{PostmarkAuth, parse_postmark_json};
-pub use sendgrid::{SendgridVerifier, parse_sendgrid_form};
+pub use common::{
+    RelayDelivery, RelayParseError, RelayProvider, parse_form_body, parse_multipart_form,
+    parse_urlencoded_form, parsed_into_raw_email,
+};
+pub use mailgun::{MailgunVerifier, mailgun_delivery, parse_mailgun_form};
+pub use postmark::{PostmarkAuth, parse_postmark_json, postmark_delivery};
+pub use sendgrid::{SendgridVerifier, parse_sendgrid_form, sendgrid_delivery};

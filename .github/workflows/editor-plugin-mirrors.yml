@@ -84,12 +84,16 @@ jobs:
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: editor-plugins
 
-      # Needs Neovim and Emacs, which the default dev shell carries: the check
-      # loads every Lua module and byte-compiles every Elisp file, which is
-      # what catches a syntax error or a stale require that no file-presence
-      # assertion would.
+      # `editor-plugins` is node, Neovim, Emacs, just, rsync and git -- the
+      # check loads every Lua module and byte-compiles every Elisp file, which
+      # is what catches a syntax error or a stale require that no
+      # file-presence assertion would, and it needs nothing else. It used
+      # `default`, whose closure is four times larger (9751 store paths
+      # against 2476) because it carries the whole test infrastructure; four
+      # runs in two days failed on `cache.nixos.org` timeouts realising it,
+      # the v0.6.10 release publish among them.
       - name: Build and validate both mirror trees
         run: just ide-check-editor-mirrors
 
@@ -115,7 +119,7 @@ jobs:
         with:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
-          devshell: default
+          devshell: editor-plugins
 
       # GITHUB_TOKEN is scoped to this repository and cannot push to the
       # mirrors; mint a CI Token Provider app token the way the other

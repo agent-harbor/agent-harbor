@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod account_cache;
+pub mod account_cache_simulator;
 pub mod anti_halting;
 pub mod backends;
 pub mod browser_backend;
@@ -20,10 +22,17 @@ pub mod error;
 pub mod expected_events;
 pub mod metrics;
 pub mod mitm;
+/// Agent Notification Channel M9: the first-response `ah agent monitor`
+/// bootstrap and the fold of its synthesized turn into upstream requests.
+pub mod monitor_bootstrap;
 pub mod notification_socket;
 pub mod openai_responses_types;
 pub mod pattern_backstop;
 pub mod proxy;
+/// RAR5: the wait-out policy, client hold limits, session binding and the
+/// durable session-account ledger of the automated credential switcher.
+pub mod rate_limit_wait;
+pub mod remote;
 pub mod request_recorder;
 pub mod request_shield;
 pub mod response_rehydrate;
@@ -33,6 +42,9 @@ pub mod secret_shielding;
 pub mod subscription_mode;
 pub(crate) mod tool_calling;
 pub mod translation_common;
+/// Process-scoped trust injection for an intercepting proxy CA, shared by the
+/// local launch and the remote-proxy launch.
+pub mod trust_env;
 
 pub use config::{AuthMode, BackendConfig, BackendsConfig, ProxyConfig};
 pub use error::{Error, Result};

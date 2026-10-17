@@ -42,6 +42,21 @@ use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub mod named_api_keys;
+
+pub use named_api_keys::{NamedApiKeyError, NamedApiKeys};
+
+/// JWT claim carrying the *name* of the named API key a session was exchanged
+/// for (never the key). A token naming a key that is no longer configured is
+/// refused, so removing a client's key also revokes its sessions.
+pub const API_KEY_NAME_CLAIM: &str = "ah_api_key";
+
+/// JWT claim binding a session to the *value* of the named API key it was
+/// exchanged for ([`NamedApiKeys::session_binding`]; never the key itself).
+/// Replacing a client's key in place (same name, new value) changes the
+/// binding, which revokes the sessions the previous value was exchanged for.
+pub const API_KEY_BINDING_CLAIM: &str = "ah_api_key_binding";
+
 /// Authentication configuration
 ///
 /// Supports both API key and JWT authentication. JWT validation can be
@@ -65,6 +80,12 @@ pub struct AuthConfig {
     /// A key that matches no entry (and no scalar [`Self::api_key`]) is rejected,
     /// never silently attributed.
     pub api_keys: Option<HashMap<String, String>>,
+    /// Named per-client API keys (Self-Hosted-Fleet M3). Each authenticates as
+    /// the deployment owner, like [`Self::api_key`], but under a client name
+    /// that the session exchange binds into the sessions it mints, so
+    /// removing the key revokes that client only. `Some(empty)` still requires
+    /// authentication.
+    pub named_api_keys: Option<NamedApiKeys>,
     /// JWT secret for token validation (Bearer header)
     pub jwt_secret: Option<String>,
     /// Expected JWT issuer(s). If set, tokens must have a matching `iss` claim.
@@ -94,6 +115,8 @@ impl std::fmt::Debug for AuthConfig {
                 "api_keys",
                 &self.api_keys.as_ref().map(|keys| format!("[{} REDACTED keys]", keys.len())),
             )
+            // Names only; `NamedApiKeys`' own Debug never renders key material.
+            .field("named_api_keys", &self.named_api_keys)
             .field(
                 "jwt_secret",
                 &self.jwt_secret.as_ref().map(|_| "[REDACTED]"),
@@ -110,6 +133,7 @@ impl AuthConfig {
         Self {
             api_key: Some(api_key),
             api_keys: None,
+            named_api_keys: None,
             jwt_secret: None,
             jwt_issuers: None,
             jwt_audiences: None,
@@ -125,6 +149,7 @@ impl AuthConfig {
         Self {
             api_key: None,
             api_keys: Some(api_keys),
+            named_api_keys: None,
             jwt_secret: None,
             jwt_issuers: None,
             jwt_audiences: None,
@@ -136,10 +161,32 @@ impl AuthConfig {
         Self {
             api_key: None,
             api_keys: None,
+            named_api_keys: None,
             jwt_secret: Some(secret),
             jwt_issuers: None,
             jwt_audiences: None,
         }
+    }
+
+    /// The authentication a [`crate::config::ServerConfig`] describes. Every
+    /// place that authenticates inbound requests builds its config here, so a
+    /// newly added credential kind cannot be honored on one route and ignored
+    /// on another.
+    pub fn from_server_config(config: &crate::config::ServerConfig) -> Self {
+        Self {
+            api_key: config.api_key.clone(),
+            api_keys: config.api_keys.clone(),
+            named_api_keys: config.named_api_keys.clone(),
+            jwt_secret: config.jwt_secret.clone(),
+            jwt_issuers: config.jwt_issuers.clone(),
+            jwt_audiences: config.jwt_audiences.clone(),
+        }
+    }
+
+    /// Add named per-client API keys (Self-Hosted-Fleet M3).
+    pub fn with_named_api_keys(mut self, keys: NamedApiKeys) -> Self {
+        self.named_api_keys = Some(keys);
+        self
     }
 
     /// Add expected JWT issuer(s) for validation.
@@ -171,7 +218,7 @@ impl AuthConfig {
     /// Whether API-key authentication is configured, including an empty
     /// per-user allowlist that currently authorizes no keys.
     fn api_key_auth_configured(&self) -> bool {
-        self.api_key.is_some() || self.api_keys.is_some()
+        self.api_key.is_some() || self.api_keys.is_some() || self.named_api_keys.is_some()
     }
 
     /// Emit a single startup log line summarising how the server will
@@ -232,28 +279,47 @@ impl AuthConfig {
     /// it is never silently attributed to a user. The secret key material is
     /// never logged.
     pub fn validate_api_key(&self, provided_key: &str) -> Result<Option<String>, ServerError> {
-        // `matched` distinguishes "no match" (None) from "matched, attributed to
-        // Some(user) or None". We deliberately compare against every configured
-        // key rather than returning early, so a caller cannot distinguish which
-        // key matched (or how far a near-miss got) from response timing.
-        let mut matched: Option<Option<String>> = None;
+        self.authenticate_api_key(provided_key).map(|identity| identity.user_id)
+    }
+
+    /// [`Self::validate_api_key`], additionally reporting the client name when
+    /// the key is one of the [`Self::named_api_keys`]. The session exchange
+    /// binds that name into the sessions it mints.
+    pub fn authenticate_api_key(&self, provided_key: &str) -> Result<ApiKeyIdentity, ServerError> {
+        // `matched` distinguishes "no match" (None) from "matched". We
+        // deliberately compare against every configured key rather than
+        // returning early, so a caller cannot distinguish which key matched
+        // (or how far a near-miss got) from response timing.
+        let mut matched: Option<ApiKeyIdentity> = None;
 
         if let Some(expected_key) = &self.api_key {
             if constant_time_compare(expected_key.as_bytes(), provided_key.as_bytes()) {
-                matched = Some(None);
+                matched = Some(ApiKeyIdentity::default());
+            }
+        }
+
+        if let Some(keys) = &self.named_api_keys {
+            if let Some(name) = keys.match_key(provided_key) {
+                matched = Some(ApiKeyIdentity {
+                    user_id: None,
+                    key_name: Some(name.to_string()),
+                });
             }
         }
 
         if let Some(keys) = &self.api_keys {
             for (key, user_id) in keys {
                 if constant_time_compare(key.as_bytes(), provided_key.as_bytes()) {
-                    matched = Some(Some(user_id.clone()));
+                    matched = Some(ApiKeyIdentity {
+                        user_id: Some(user_id.clone()),
+                        key_name: None,
+                    });
                 }
             }
         }
 
         match matched {
-            Some(user_id) => Ok(user_id),
+            Some(identity) => Ok(identity),
             None if self.api_key_auth_configured() => {
                 Err(ServerError::Auth("Invalid API key".to_string()))
             }
@@ -319,15 +385,45 @@ impl AuthConfig {
             validation.set_required_spec_claims(&required_claims);
 
             // Decode and validate the token
-            let token_data =
-                decode::<Claims>(token, &decoding_key, &validation).map_err(map_jwt_error)?;
+            let token_data = decode::<KeyBoundClaims>(token, &decoding_key, &validation)
+                .map_err(map_jwt_error)?;
 
-            Ok(token_data.claims)
+            // Self-Hosted-Fleet M3: a session exchanged for a named API key is
+            // only as alive as that key. Removing the key from the server's
+            // configuration, or replacing its value, revokes the sessions
+            // bound to it.
+            if let Some(name) = token_data.claims.api_key_name.as_deref() {
+                let binding = token_data.claims.api_key_binding.as_deref();
+                if !self.named_key_session_is_current(name, binding, secret) {
+                    return Err(ServerError::Auth(
+                        "the API key this session was issued for has been revoked".to_string(),
+                    ));
+                }
+            }
+
+            Ok(token_data.claims.claims)
         } else {
             Err(ServerError::Auth(
                 "JWT authentication not configured".to_string(),
             ))
         }
+    }
+
+    /// Whether a session exchanged for the named API key `name`, carrying
+    /// `binding` ([`API_KEY_BINDING_CLAIM`]), is still bound to the key
+    /// configured under that name. `session_secret` is the secret the session
+    /// is signed with, which also keys the binding
+    /// ([`NamedApiKeys::session_binding`]). False once the key is removed or
+    /// its value replaced.
+    pub fn named_key_session_is_current(
+        &self,
+        name: &str,
+        binding: Option<&str>,
+        session_secret: &str,
+    ) -> bool {
+        self.named_api_keys.as_ref().is_some_and(|keys| {
+            keys.session_binding_is_current(name, binding, session_secret.as_bytes())
+        })
     }
 
     /// Extract authentication headers for HTTP requests
@@ -390,6 +486,41 @@ pub struct Claims {
     /// deserializing cleanly.
     #[serde(default)]
     pub active_team_id: Option<String>,
+}
+
+/// [`Claims`] plus the optional [`API_KEY_NAME_CLAIM`]. Kept separate from
+/// `Claims` so the many places that construct `Claims` are unaffected; the
+/// session exchange encodes this shape and [`AuthConfig::validate_jwt`]
+/// decodes it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyBoundClaims {
+    #[serde(flatten)]
+    pub claims: Claims,
+    /// Name of the named API key the session was exchanged for.
+    #[serde(
+        rename = "ah_api_key",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key_name: Option<String>,
+    /// Binding to the value of that key ([`API_KEY_BINDING_CLAIM`]).
+    #[serde(
+        rename = "ah_api_key_binding",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub api_key_binding: Option<String>,
+}
+
+/// Who an accepted API key authenticates (see
+/// [`AuthConfig::authenticate_api_key`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ApiKeyIdentity {
+    /// The user a per-user `[auth.api_keys]` key attributes requests to.
+    /// `None` for the shared key and for named keys: the deployment owner.
+    pub user_id: Option<String>,
+    /// The client name, for a named key.
+    pub key_name: Option<String>,
 }
 
 /// Authentication middleware
@@ -825,10 +956,14 @@ mod tests {
     fn debug_redacts_api_key_and_jwt_secret() {
         let secret_api_key = "sk-live-attack-api-key-should-not-leak";
         let secret_jwt = "hs256-attack-jwt-signing-secret-should-not-leak";
+        let secret_named = "sk-named-client-key-should-not-leak";
 
         let config = AuthConfig {
             api_key: Some(secret_api_key.to_string()),
             api_keys: None,
+            named_api_keys: Some(
+                NamedApiKeys::new([("laptop".to_string(), secret_named.to_string())]).unwrap(),
+            ),
             jwt_secret: Some(secret_jwt.to_string()),
             jwt_issuers: Some(vec!["issuer-a".to_string()]),
             jwt_audiences: Some(vec!["audience-a".to_string()]),
@@ -842,6 +977,10 @@ mod tests {
             assert!(
                 !rendering.contains(secret_jwt),
                 "AuthConfig Debug leaked JWT secret: {rendering}"
+            );
+            assert!(
+                !rendering.contains(secret_named),
+                "AuthConfig Debug leaked a named API key: {rendering}"
             );
             assert!(
                 rendering.contains("[REDACTED]"),
@@ -874,5 +1013,141 @@ mod tests {
             !rendering.contains("[REDACTED]"),
             "no secret to redact: {rendering}"
         );
+    }
+
+    // =========================================================================
+    // Self-Hosted-Fleet M3: named per-client API keys
+    // =========================================================================
+
+    fn named(pairs: &[(&str, &str)]) -> NamedApiKeys {
+        NamedApiKeys::new(pairs.iter().map(|(n, k)| (n.to_string(), k.to_string()))).unwrap()
+    }
+
+    /// A session token as the exchange mints it: bound to the key `name` has
+    /// in `keys` (or unbound when `name` is `None`).
+    fn key_bound_token(name: Option<&str>, keys: &NamedApiKeys) -> String {
+        let claims = KeyBoundClaims {
+            claims: valid_claims(),
+            api_key_name: name.map(str::to_string),
+            api_key_binding: name
+                .and_then(|name| keys.session_binding(name, TEST_SECRET.as_bytes())),
+        };
+        let key = EncodingKey::from_secret(TEST_SECRET.as_bytes());
+        encode(&Header::new(Algorithm::HS256), &claims, &key).expect("encode")
+    }
+
+    #[test]
+    fn named_keys_authenticate_as_the_owner_under_their_name() {
+        let config = AuthConfig::with_api_key("shared".to_string())
+            .with_named_api_keys(named(&[("laptop", "key-a"), ("ci", "key-b")]));
+        assert_eq!(
+            config.authenticate_api_key("key-a").unwrap(),
+            ApiKeyIdentity {
+                user_id: None,
+                key_name: Some("laptop".to_string())
+            }
+        );
+        assert_eq!(config.validate_api_key("key-b").unwrap(), None);
+        // The shared scalar key keeps working next to the named keys.
+        assert_eq!(
+            config.authenticate_api_key("shared").unwrap(),
+            ApiKeyIdentity::default()
+        );
+        assert!(config.validate_api_key("key-c").is_err());
+    }
+
+    #[test]
+    fn an_empty_named_key_set_still_requires_auth() {
+        let config = AuthConfig::default().with_named_api_keys(named(&[]));
+        assert!(
+            config.requires_auth(),
+            "revoking every client must not open the server"
+        );
+        assert!(config.validate_api_key("anything").is_err());
+    }
+
+    #[test]
+    fn session_bound_to_a_removed_key_is_refused() {
+        let both_keys = named(&[("laptop", "key-a"), ("ci", "key-b")]);
+        let with_both = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
+            .with_named_api_keys(both_keys.clone());
+        let ci_only = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
+            .with_named_api_keys(named(&[("ci", "key-b")]));
+        let no_named = AuthConfig::with_jwt_secret(TEST_SECRET.to_string());
+
+        let laptop = key_bound_token(Some("laptop"), &both_keys);
+        let ci = key_bound_token(Some("ci"), &both_keys);
+        let unbound = key_bound_token(None, &both_keys);
+
+        assert!(with_both.validate_jwt(&laptop).is_ok());
+        assert!(with_both.validate_jwt(&ci).is_ok());
+        let error = ci_only.validate_jwt(&laptop).expect_err("removed key revokes its session");
+        assert!(error.to_string().contains("revoked"), "{error}");
+        assert!(
+            ci_only.validate_jwt(&ci).is_ok(),
+            "other clients are unaffected"
+        );
+        assert!(
+            no_named.validate_jwt(&ci).is_err(),
+            "no named keys at all revokes every bound session"
+        );
+        // Sessions not bound to a named key (shared key, platform) are unaffected.
+        assert!(ci_only.validate_jwt(&unbound).is_ok());
+        assert!(no_named.validate_jwt(&unbound).is_ok());
+    }
+
+    #[test]
+    fn session_bound_to_a_replaced_key_value_is_refused() {
+        // A compromised client's key is replaced in place: same name, new
+        // value. Sessions exchanged for the old value must die with it.
+        let before = named(&[("laptop", "key-a"), ("ci", "key-b")]);
+        let rotated = AuthConfig::with_jwt_secret(TEST_SECRET.to_string())
+            .with_named_api_keys(named(&[("laptop", "key-a"), ("ci", "key-b2")]));
+        let error = rotated
+            .validate_jwt(&key_bound_token(Some("ci"), &before))
+            .expect_err("a replaced key revokes the sessions of its old value");
+        assert!(error.to_string().contains("revoked"), "{error}");
+        assert!(
+            rotated.validate_jwt(&key_bound_token(Some("laptop"), &before)).is_ok(),
+            "the untouched client keeps its session"
+        );
+
+        // A name claim without its binding is never accepted.
+        let unbound_name = KeyBoundClaims {
+            claims: valid_claims(),
+            api_key_name: Some("laptop".to_string()),
+            api_key_binding: None,
+        };
+        let token = encode(
+            &Header::new(Algorithm::HS256),
+            &unbound_name,
+            &EncodingKey::from_secret(TEST_SECRET.as_bytes()),
+        )
+        .expect("encode");
+        assert!(rotated.validate_jwt(&token).is_err());
+    }
+
+    #[test]
+    fn key_bound_claims_use_the_documented_claim_names() {
+        let claims = KeyBoundClaims {
+            claims: valid_claims(),
+            api_key_name: Some("laptop".to_string()),
+            api_key_binding: Some("0123abcd".to_string()),
+        };
+        let json = serde_json::to_value(&claims).unwrap();
+        assert_eq!(json[API_KEY_NAME_CLAIM], "laptop");
+        assert_eq!(json[API_KEY_BINDING_CLAIM], "0123abcd");
+        assert_eq!(
+            json["sub"], "user-123",
+            "standard claims stay at the top level"
+        );
+        let unbound = serde_json::to_value(KeyBoundClaims {
+            claims: valid_claims(),
+            api_key_name: None,
+            api_key_binding: None,
+        })
+        .unwrap();
+        assert!(unbound.get(API_KEY_NAME_CLAIM).is_none());
+        assert!(unbound.get(API_KEY_BINDING_CLAIM).is_none());
     }
 }

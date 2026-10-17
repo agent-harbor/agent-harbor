@@ -68,6 +68,12 @@ layer comes from:
    `user-config-location` from it, and only then resolves and loads the user
    layer.
 
+The first of steps 2 and 3 that is set decides. A value it rejects (a
+relative path, or a bare `~`, which names a directory) does not hand the
+decision to the next step: the user file is the per-platform default, a
+warning names the rejected value and its source, and `ah config --explain`
+reports it as the reason.
+
 The key is honored **only at system scope** (and through the environment
 variable). A value in any other layer — user, workspace file, repo, repo-user,
 `--config`, or a database layer — cannot influence where the user layer was
@@ -322,6 +328,11 @@ Configuration keys are therefore split into two classes:
     [Trust-tiered secret-shielding sources](#trust-tiered-secret-shielding-sources));
   - request-capture / plaintext-artifact writers and `record_llm_bodies`-style options;
   - third-party mode and any monitoring-profile selection;
+  - `repo.llm-policy.allowed-providers` and `allowed-accounts` (set intersection: a
+    lower-trust scope may only narrow), and the routing attributes
+    `repo.llm-policy.classification`, `organization` and `tags` (honoured only from
+    trusted scopes) — see
+    [Repository LLM Provider/Account Policy](#repository-llm-provideraccount-policy-and-credential-switching);
   - `[network] allow-dynamic-domains` — arming the egress broker lets the agent
     request runtime network domains, which _widens_ egress, so a lower scope may
     only turn it off, never self-grant it (see
@@ -1247,6 +1258,149 @@ and env-var expansion), `max-depth` (usize, 3), `exclude-patterns` (array; defau
 (false), `groups` (array), `visibility`
 (`all`|`public`|`private`|`internal`, `all`), `timeout-seconds` (30).
 
+### Repository LLM Provider/Account Policy and Credential Switching
+
+✓ Implemented by `RAR2` (schema, policy floor and resolver). Per-repository LLM
+provider and account governance lives under `[repo.llm-policy]` (and per-repository
+entries `[repositories.<id>.llm-policy]` in the workspace's configured
+`membership-path` such as `workspace/projects.toml`, or in `.agents/workspace.toml`),
+declarative account-routing rules under `[credentials.routing]` /
+`[[credentials.routing.rules]]`, the Manager pre-reduction triage policy under
+`[manager_agent.llm-policy]`, and the rate/usage-limit wait-out knob under
+`[credentials.switching]`. See
+[Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions-)
+and
+[Credentials Management → Configurable 5-Hour Session Limit Wait-Out Before Switching](Credentials-Management.md#configurable-5-hour-session-limit-wait-out-before-switching-).
+
+```toml
+# In <repo>/.agents/config.toml, <repo>/.agents/config.user.toml, or DB repo scope:
+[repo.llm-policy]
+# Note: classification, organization, and tags are honored for routing-rule matching
+# ONLY when declared in trusted layers (System, DB Org, DB Team, User, DB Workspace,
+# DB Repo, or an enrolled workspace manifest). Untrusted in-tree .agents/config.toml
+# may only narrow allowed-providers and allowed-accounts.
+classification    = "proprietary"             # open-source | personal | proprietary
+organization      = "company-a"               # optional owner/org slug
+tags              = ["hipaa", "client-a"]     # optional tags matched by routing rules
+allowed-providers = ["anthropic", "openai"]   # providers allowed to see this repo's code
+allowed-accounts  = ["company-a-work"]        # accounts allowed to see this repo's code
+
+# In user, workspace, DB team, DB org, or system config:
+[credentials.routing]
+default-unmatched-policy = "allow"            # allow (default) | deny (strict enterprise)
+
+[[credentials.routing.rules]]
+name               = "personal-projects"
+match              = { classification = ["personal", "open-source"] }
+allowed-providers  = ["anthropic", "openai", "google", "xai"]
+allowed-accounts   = ["personal"]
+preferred-accounts = ["personal"]
+
+[[credentials.routing.rules]]
+name               = "company-a-projects"
+match              = { organization = "company-a", remote-glob = "*github.com[:/]company-a/*" }
+allowed-providers  = ["anthropic", "openai"]
+allowed-accounts   = ["company-a-work", "company-a-backup"]
+preferred-accounts = ["company-a-work"]
+
+[manager_agent.llm-policy]
+# Optional dedicated policy for Manager manifest-only workspace triage when the full
+# unreduced workspace spans disjoint company policies (see Manager-Agent.md):
+triage-mode      = "manifest-only"            # intersection (default) | manifest-only
+allowed-providers = ["anthropic", "openai"]
+allowed-accounts  = ["personal"]
+
+[credentials.switching]
+# Wait out a rate/usage limit (whether a 5-hour session limit or a weekly limit)
+# up to N minutes before switching the session's associated account. If the limit
+# reset time is more than N minutes away, switch to an alternate account allowed by
+# the session's governed repository set.
+wait-out-session-limit-up-to = "15m"
+```
+
+- **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
+  membership-file entry `ah_git_materializer::membership::RepositoryEntry::llm_policy`
+  and the workspace-layer entry read by
+  `ah_config_types::llm_policy::workspace_repository_llm_policy`);
+  `ah_config_types::llm_policy::{CredentialRoutingConfig, CredentialRoutingRule,
+RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
+  `credential_storage::CredentialsConfig::routing`); `ManagerAgentConfig` /
+  `ManagerLlmPolicyConfig` / `TriageMode` (`[manager_agent.llm-policy]`, the
+  `manager_agent` field of `config_core::SchemaRoot`; the rest of `[manager_agent]` stays
+  untyped for the Manager loop driver); `CredentialSwitchingConfig` /
+  `WaitOutThreshold` (`[credentials.switching]`, carried by
+  `CredentialsConfig::switching`). `[repo.llm-policy]` is in the checked-in
+  `specs/config.schema.expected.json`. Every table rejects unknown keys. Provider,
+  account, classification and tag values are plain strings rather than closed enums:
+  an unknown spelling matches nothing and so narrows to nothing, whereas a closed enum
+  would make the whole layer fail to load and contribute no narrowing at all.
+- **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
+  of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
+  values and malformed strings are schema/deserialization errors. Its default is
+  **15 minutes**. A launch resolves it as `--wait-out-session-limit-up-to <DURATION>`
+  (declared `Option<String>` with no clap `default_value`, on `ah agent start` and the
+  agent launchers / `ah session new` through the shared launch flags), then
+  `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` (mapped explicitly: the generic `AH_*`
+  overlay cannot address the nested `credentials.switching` table), then the merged
+  configuration layers, then the default
+  (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
+  fails the launch naming its origin. The resolved value reaches the LLM API proxy's
+  automated credential switcher in `/prepare-session` (`RAR5`).
+- **Enforcement.** The policy above is enforced at session admission
+  (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
+  proxy session a launch prepares (provider check, static alternates, dynamic reload
+  confined to the permitted accounts) since `RAR3`, and in the proxy's runtime
+  switching — wait-out versus switch, alternates ranked by `preferred-accounts`, the
+  session's durable `associated_account` re-bound on a switch — since `RAR5`.
+- **Routing-rule `match` keys** (`repo-id`, `remote-glob`, `remote-regex`,
+  `organization`, `path-glob`, `classification`, `tags`) are ANDed; a list value matches
+  when any element does (for `tags`, when the repository carries any listed tag). An empty
+  `match` table matches every repository. In `remote-glob` / `path-glob`, `*` matches any
+  run of characters including `/`, `?` one character, `[...]` a class (`[!...]`
+  negated). `organization` compares case-insensitively and falls back to the owner
+  segment of the normalized `origin` remote when no trusted scope declares one. A rule
+  whose glob or regex does not compile fails admission closed rather than being treated as
+  a non-match (a non-match could let a later, more permissive rule apply).
+- **Monotonic security-critical narrowing and pins**: `repo.llm-policy.allowed-providers`
+  and `repo.llm-policy.allowed-accounts` are security-critical data-governance keys
+  (`SecurityCriticalKey::RepoLlmPolicyAllowedProviders` and
+  `SecurityCriticalKey::RepoLlmPolicyAllowedAccounts` in
+  `crates/ah-config-types/src/policy_floor.rs`) with the `Monotonicity::Intersection`
+  lattice: the effective set is the intersection of every scope that names the key
+  (omitted means unrestricted at that layer), so trusted layers narrow each other and an
+  untrusted layer (`repo`, `repo-user`, an unenrolled `workspace.toml`) can only narrow.
+  Entries an untrusted layer lists outside the trusted layers' intersection are rejected
+  and reported as a policy-floor violation (`Constraint::WideningRejected`, naming the key,
+  the scope and the rejected entries) by `ah config <key> --explain` and
+  `ah config --explain-security`; they never reach the effective set. For
+  `allowed-accounts`, an agent-qualified token (`claude:company-a`) is inside a set that
+  holds the bare label `company-a`, not the other way round. The routing attributes
+  `repo.llm-policy.classification`, `organization` and `tags` are security-critical with the
+  `Monotonicity::TrustedScopesOnly` lattice: a value from an untrusted scope is ignored
+  (`Constraint::UntrustedValueIgnored`) and the strongest trusted value stands, so a
+  repository cannot select a more permissive routing rule by classifying itself. Any layer
+  may pin these keys (and `credentials.routing.rules`) with `enforced`; a pinned key is
+  masked out of every higher layer, narrowing included, and the dropped override is shown
+  by `--explain`.
+- **Routing layers.** `[[credentials.routing.rules]]` are honoured only from trusted layers
+  (system, DB org/team, user, an enrolled workspace file, DB workspace/repo); a routing
+  table in an untrusted layer is ignored and reported. Within one layer the first matching
+  rule wins; the sets chosen in different layers, and the repository's own
+  `[repo.llm-policy]`, intersect. `default-unmatched-policy` resolves to the strictest
+  trusted value (`deny` beats `allow`).
+- **Intersection across a session's governed repositories**:
+  `ah_credentials::config::resolve_effective_repo_llm_policy` computes, over
+  $\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$,
+  the intersection of every repository's allowed providers and of the configured accounts
+  each repository permits (an account's provider comes from its agent; an account whose
+  provider the agent does not fix satisfies only an unrestricted provider set), ranks the
+  permitted accounts by the matched rules' `preferred-accounts`, records per-repository
+  provenance (`RepoConstraintOrigin`), and fails closed with
+  `DisjointRepoPolicyError` (`disjoint-repository-llm-policy`) naming every restricting
+  repository, its constraints and their origins. Its layer inputs are read from a resolved
+  configuration by `ah_credentials::routing::{repo_policy_layers_from_resolved,
+routing_layers_from_resolved}`.
+
 ### `[starting-point]` Section
 
 Starting-point selection and warm-cache policy
@@ -1490,14 +1644,90 @@ see [Session-Sharing.md](Session-Sharing.md) for behavior.
 | `sharing.max-scope`         | enum                                                  | Operator ceiling on share scope                                                                 | none                             |
 | `sharing.redact-categories` | table                                                 | External-share redaction opt-ins: `file-paths`, `file-content`, `tool-output` (bool, all false) | off                              |
 
+### `[inbound-email]` Section
+
+Where the deployment's agent mailboxes live (`InboundEmailConfig`,
+`crates/ah-config-types/src/inbound_email.rs`; `deny_unknown_fields`). The address
+model is specified in [Communication-Channels.md §"Inbound email: agent mailboxes"](Communication-Channels.md#inbound-email-agent-mailboxes);
+the keys are parsed by `ah_credentials::inbound_address::AddressTemplate::from_config`.
+Set **exactly one** of the two keys:
+
+| Key                              | Type   | Purpose                                                                                                                                                               | Default |
+| -------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |
+| `inbound-email.mail-domain`      | string | Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`. The hosted platform sets `mail.agent-harbor.com`.                                      | none    |
+| `inbound-email.address-template` | string | Self-hosted address template: `"{slug}.{purpose}@ah.example.com"`, slug-less `"{purpose}@ah.example.com"`, or plus-addressing `"agents+{slug}.{purpose}@example.com"` | none    |
+
+```toml
+[inbound-email]
+address-template = "agents+{slug}.{purpose}@example.com"
+```
+
+- Setting both keys is a configuration error (the address shape would be ambiguous).
+- Setting neither means the deployment has no inbound mailboxes: features that need
+  one (the `email_channel` enrollment factor, login-link forwarding) refuse with an
+  error naming these keys. There is no built-in default domain.
+- The template grammar is `[<mailbox>+]["{slug}."]"{purpose}"@<domain>`: the only
+  placeholders are `{slug}` and `{purpose}`; `{purpose}` is required and ends the local
+  part; `{slug}` is optional and, when present, is followed directly by `.`; the only
+  literal text allowed before them is a plus-addressing mailbox prefix ending in `+`;
+  the domain is a plain DNS name without placeholders. Templates are case-insensitive and
+  normalised to lowercase. Anything else is refused when the template is parsed.
+
+Three further keys tune the server's provider-neutral inbound message API
+(`POST /api/v1/inbound-email/messages`, [Communication-Channels.md §"The inbound
+message API"](Communication-Channels.md#inbound-email-agent-mailboxes)). The server
+reads the whole section from its own TOML file (`ah-rest-server --config`) and refuses
+to start when a value is out of range:
+
+| Key                                         | Type    | Purpose                                                                                                                                                                              | Default           |
+| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------- |
+| `inbound-email.max-message-bytes`           | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.                                                                                         | 26214400 (25 MiB) |
+| `inbound-email.signature-window-seconds`    | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600.                                                                                        | 300               |
+| `inbound-email.adapter-requests-per-minute` | integer | Front-door rate limit of one adapter key on the API (requests naming a configured, unrevoked key with a fresh timestamp); other requests keep the per-client-IP limit. 1 to 1000000. | 3000              |
+
+A self-hosted deployment may also have the server poll a dedicated catch-all mailbox
+of its mail domain over IMAP ([Communication-Channels.md §"IMAP source"](Communication-Channels.md#inbound-email-agent-mailboxes);
+setup in [docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)).
+The `[inbound-email.imap]` table (`InboundEmailImapConfig`; `deny_unknown_fields`)
+needs an address template, and the server refuses to start when it is invalid:
+
+| Key                                        | Type    | Purpose                                                                                                                                         | Default                   |
+| ------------------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `inbound-email.imap.host`                  | string  | IMAP server host name (required)                                                                                                                | none                      |
+| `inbound-email.imap.username`              | string  | Login of the catch-all mailbox (required)                                                                                                       | none                      |
+| `inbound-email.imap.port`                  | integer | IMAP port                                                                                                                                       | 993 with TLS, 143 without |
+| `inbound-email.imap.tls`                   | boolean | Implicit TLS (IMAPS), verified against the system trust store; `false` only for a local server or TLS proxy                                     | `true`                    |
+| `inbound-email.imap.mailbox`               | string  | Folder to poll                                                                                                                                  | `INBOX`                   |
+| `inbound-email.imap.recipient-header`      | string  | Trace header naming the original envelope recipient (topmost occurrence only): `delivered-to`, `x-original-to`, `envelope-to`, `x-forwarded-to` | `delivered-to`            |
+| `inbound-email.imap.poll-interval-seconds` | integer | Seconds between polls. 5 to 3600.                                                                                                               | 30                        |
+
+```toml
+[inbound-email]
+address-template = "{slug}.{purpose}@ah.example.com"
+
+[inbound-email.imap]
+host = "imap.gmail.com"
+username = "catchall@mailhost.example.com"
+```
+
+The adapter keys that sign requests to the API, the key that encrypts login mail
+held for a pending login, the IMAP mailbox password and the relay providers' webhook
+secrets are secrets and are **not** configuration keys: the server reads them from its
+runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`, `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`,
+`AH_INBOUND_LOGIN_MAIL_KEY`, `AH_INBOUND_EMAIL_IMAP_PASSWORD`,
+`AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`, `AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY`
+(a signature public key, configured with the secrets),
+`AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`; see Communication-Channels.md). A relay
+provider's endpoint is enabled by its secret.
+
 ### `[general]` / TUI keys and `[keymap]`
 
 The TUI root exposes many keys beyond those in [Keys](#keys) above
 (`TuiConfig`, `crates/ah-tui/src/tui_config.rs`): `multiplexer` /
 `default-multiplexer`, `theme`, `high-contrast`, `word-wrap`, `native-output`,
 `active-sessions-activity-rows`, `activity-lines-count`, `selection-dialog-style`,
-`workspace-terms-menu`, `autocomplete-behavior`, `scroll-behavior`,
-`mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
+`workspace-suggestions`, `workspace-terms-menu`, `autocomplete-behavior`,
+`scroll-behavior`, `mouse-interaction`, `output-format`, `agent-ui-style` (alias `output-flavor`).
 `[general].*` keys are hoisted to the root at load time.
 
 `[keymap]` is a table of editor/TUI **action → key-chord** bindings
@@ -2618,84 +2848,6 @@ maximum artifact age, artifact directory, generic-profile aliases, fallback
 executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
-
-## Planned Changes: Repository LLM Provider/Account Policy and Credential Switching
-
-☐ Add per-repository LLM provider and account governance metadata under
-`[repo.llm-policy]` (and per-repository entries in `workspace/projects.toml` /
-`.agents/workspace.toml`), declarative account-routing rules under
-`[credentials.routing]` / `[[credentials.routing.rules]]`, the Manager pre-reduction
-triage policy under `[manager_agent.llm-policy]`, and the 5-hour session-limit
-wait-out knob under `[credentials.switching]`. See
-[Credentials Management → Repository-Scoped Provider and Account Routing & Restrictions](Credentials-Management.md#repository-scoped-provider-and-account-routing--restrictions-)
-and
-[Credentials Management → Configurable 5-Hour Session Limit Wait-Out Before Switching](Credentials-Management.md#configurable-5-hour-session-limit-wait-out-before-switching-).
-
-```toml
-# In <repo>/.agents/config.toml, <repo>/.agents/config.user.toml, or DB repo scope:
-[repo.llm-policy]
-# Note: classification, organization, and tags are honored for routing-rule matching
-# ONLY when declared in trusted layers (System, DB Org, DB Team, User, DB Workspace,
-# DB Repo, or an enrolled workspace manifest). Untrusted in-tree .agents/config.toml
-# may only narrow allowed-providers and allowed-accounts.
-classification    = "proprietary"             # open-source | personal | proprietary
-organization      = "company-a"               # optional owner/org slug
-tags              = ["hipaa", "client-a"]     # optional tags matched by routing rules
-allowed-providers = ["anthropic", "openai"]   # providers allowed to see this repo's code
-allowed-accounts  = ["company-a-work"]        # accounts allowed to see this repo's code
-
-# In user, workspace, DB team, DB org, or system config:
-[credentials.routing]
-default-unmatched-policy = "allow"            # allow (default) | deny (strict enterprise)
-
-[[credentials.routing.rules]]
-name               = "personal-projects"
-match              = { classification = ["personal", "open-source"] }
-allowed-providers  = ["anthropic", "openai", "google", "xai"]
-allowed-accounts   = ["personal"]
-preferred-accounts = ["personal"]
-
-[[credentials.routing.rules]]
-name               = "company-a-projects"
-match              = { organization = "company-a", remote-glob = "*github.com[:/]company-a/*" }
-allowed-providers  = ["anthropic", "openai"]
-allowed-accounts   = ["company-a-work", "company-a-backup"]
-preferred-accounts = ["company-a-work"]
-
-[manager_agent.llm-policy]
-# Optional dedicated policy for Manager manifest-only workspace triage when the full
-# unreduced workspace spans disjoint company policies (see Manager-Agent.md):
-triage-mode      = "manifest-only"            # intersection (default) | manifest-only
-allowed-providers = ["anthropic", "openai"]
-allowed-accounts  = ["personal"]
-
-[credentials.switching]
-# Wait out a 5-hour session limit up to N minutes before switching the session's
-# associated account. If the limit reset is more than N minutes away, switch to an
-# alternate account allowed by the session's governed repository set.
-wait-out-session-limit-up-to = "15m"
-```
-
-- **Monotonic security-critical narrowing and pins**: `repo.llm-policy.allowed-providers`
-  and `repo.llm-policy.allowed-accounts` are security-critical data-governance keys
-  (`SecurityCriticalKey::RepoLlmPolicyAllowedProviders` and
-  `SecurityCriticalKey::RepoLlmPolicyAllowedAccounts` in
-  `crates/ah-config-types/src/policy_floor.rs:474`). Untrusted repository layers (`repo`,
-  `repo-user`, and an unenrolled `workspace.toml`) may **narrow** (intersect) the allowed
-  provider and account sets established by trusted layers (`System`, `DB Org`, `DB Team`,
-  `User`, `DB Workspace`, `DB Repo`), and **never widen** them. Trusted layers may pin routing
-  rules via `enforced`.
-- **Intersection across a session's governed repositories**: When a session (such as
-  an implementation session spawned after a Manager session reduces the workspace's
-  repositories) runs over a governed repository set
-  $\text{GovernedRepos}(S) = \text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$,
-  the effective policy is the intersection across all $r \in \text{GovernedRepos}(S)$,
-  enforced both at session start and during runtime proxy credential switching.
-- **Precedence mapping for session-limit wait-out**:
-  `credentials.switching.wait-out-session-limit-up-to` ↔
-  `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` ↔ `--wait-out-session-limit-up-to` (declared
-  as `Option<String>` with no clap `default_value` so it participates in standard layer
-  precedence; see [CLI Credentials Spec](CLI/credentials.md#planned-changes)).
 
 ## Quality-first model defaults
 

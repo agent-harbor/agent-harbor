@@ -140,6 +140,33 @@ pub enum ServerError {
         /// executor, sorted by feature name then reason.
         unmet: Vec<ah_local_db::placement::UnmetFeatureReason>,
     },
+
+    /// Admission refused the launch's execution contract
+    /// (`specs/Execution-Profiles.md` § "Admission"): a dependency outside the
+    /// repository grant, a credential the contract does not release, an
+    /// untrusted layer setting a confinement field, a child widening its
+    /// parent's envelope. Its own variant because the body carries the
+    /// field-level diagnostics as data (`422`), each naming its field, code
+    /// and origins.
+    #[error(
+        "the launch was not admitted: {}",
+        crate::admission::describe(diagnostics)
+    )]
+    AdmissionRefused {
+        /// Every diagnostic that refused it.
+        diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic>,
+    },
+}
+
+/// The `422` body for [`ServerError::AdmissionRefused`].
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AdmissionRefusedBody {
+    /// Stable machine-readable code (`admission_refused`).
+    pub error: String,
+    /// One line naming every refusal.
+    pub detail: String,
+    /// The field-level diagnostics.
+    pub diagnostics: Vec<ah_rest_api_contract::FieldDiagnostic>,
 }
 
 /// The `409` body for [`ServerError::NoMatchingExecutor`].
@@ -159,6 +186,16 @@ impl ServerError {
     /// Convert error to Problem+JSON response
     pub fn to_problem(&self) -> ProblemDetails {
         match self {
+            // A write the row's current state refused (decided by the write's
+            // own predicate, `ah_local_db::Error::Conflict`) is the caller's
+            // conflict, not a server failure.
+            ServerError::Database(ah_local_db::Error::Conflict(detail)) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/conflict".to_string(),
+                title: "Conflict".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: detail.clone(),
+                errors: Default::default(),
+            },
             ServerError::Database(err) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/database".to_string(),
                 title: "Database Error".to_string(),
@@ -386,6 +423,15 @@ impl ServerError {
                 }
             }
             // The real body is rendered by `IntoResponse` below, which carries
+            // the diagnostics as data.
+            ServerError::AdmissionRefused { diagnostics } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/admission-refused".to_string(),
+                title: "Launch Not Admitted".to_string(),
+                status: Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
+                detail: crate::admission::describe(diagnostics),
+                errors: Default::default(),
+            },
+            // The real body is rendered by `IntoResponse` below, which carries
             // the unmet list as data rather than as prose.
             ServerError::NoMatchingExecutor { unmet } => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/no-matching-executor".to_string(),
@@ -431,6 +477,17 @@ impl IntoResponse for ServerError {
                 Json(NoMatchingExecutorBody {
                     error: "no_matching_executor",
                     unmet: unmet.clone(),
+                }),
+            )
+                .into_response();
+        }
+        if let ServerError::AdmissionRefused { diagnostics } = &self {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(AdmissionRefusedBody {
+                    error: "admission_refused".to_string(),
+                    detail: crate::admission::describe(diagnostics),
+                    diagnostics: diagnostics.clone(),
                 }),
             )
                 .into_response();

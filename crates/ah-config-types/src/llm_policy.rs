@@ -1,0 +1,670 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Repository-scoped LLM provider/account routing configuration (RAR2).
+//!
+//! The normative text is `specs/Credentials-Management.md` §"Repository-Scoped
+//! Provider and Account Routing & Restrictions" (`RAR-AREQ1`..`RAR-AREQ5`,
+//! `RAR-AREQ8`) and `specs/Configuration.md` §"Repository LLM Provider/Account
+//! Policy and Credential Switching". This module holds the **schema** of the four
+//! sections that feature reads:
+//!
+//! | section | type |
+//! |---|---|
+//! | `[repo.llm-policy]` | [`crate::repo::RepoLlmPolicyConfig`] |
+//! | `[credentials.routing]` / `[[credentials.routing.rules]]` | [`CredentialRoutingConfig`] / [`CredentialRoutingRule`] |
+//! | `[manager_agent.llm-policy]` | [`ManagerLlmPolicyConfig`] |
+//! | `[credentials.switching]` | [`CredentialSwitchingConfig`] |
+//!
+//! The policy itself — which layers may say what, and how the sets combine —
+//! lives in [`crate::policy_floor`] (the per-key monotonic floor) and in
+//! `ah_credentials::config::resolve_effective_repo_llm_policy` (the intersection
+//! over a session's governed repositories).
+
+use std::fmt;
+use std::time::Duration;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::repo::RepoLlmPolicyConfig;
+
+/// The canonical upstream LLM providers a repository policy can name
+/// (`allowed-providers`).
+///
+/// An account resolves to one of these from its agent software and auth backend
+/// (`ah_credentials::routing::provider_for_agent`). Configuration stores the
+/// provider as a plain string so an unknown spelling narrows to nothing instead
+/// of making the layer fail to load; [`Self::from_id`] is the parser.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UpstreamLlmProvider {
+    /// Anthropic (Claude OAuth and the Anthropic API).
+    Anthropic,
+    /// OpenAI (Codex ChatGPT plans and the OpenAI API).
+    Openai,
+    /// Google (Gemini API and Code Assist).
+    Google,
+    /// xAI (Grok).
+    Xai,
+    /// AWS Bedrock.
+    Bedrock,
+    /// Google Vertex AI.
+    Vertex,
+    /// Cursor's hosted models.
+    Cursor,
+    /// GitHub Copilot.
+    Github,
+    /// OpenRouter.
+    Openrouter,
+}
+
+impl UpstreamLlmProvider {
+    /// Every provider, in the order the spec lists them.
+    pub const ALL: &'static [Self] = &[
+        Self::Anthropic,
+        Self::Openai,
+        Self::Google,
+        Self::Xai,
+        Self::Bedrock,
+        Self::Vertex,
+        Self::Cursor,
+        Self::Github,
+        Self::Openrouter,
+    ];
+
+    /// The configuration spelling.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Google => "google",
+            Self::Xai => "xai",
+            Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
+            Self::Cursor => "cursor",
+            Self::Github => "github",
+            Self::Openrouter => "openrouter",
+        }
+    }
+
+    /// Parse a configuration spelling. Compared exactly after trimming and
+    /// ASCII-lowercasing; anything else is `None`.
+    pub fn from_id(raw: &str) -> Option<Self> {
+        let wanted = raw.trim().to_ascii_lowercase();
+        Self::ALL.iter().copied().find(|provider| provider.id() == wanted)
+    }
+}
+
+impl Serialize for UpstreamLlmProvider {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.id())
+    }
+}
+
+impl fmt::Display for UpstreamLlmProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.id())
+    }
+}
+
+/// `[credentials.routing] default-unmatched-policy`.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    PartialEq,
+    Ord,
+    PartialOrd,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultUnmatchedPolicy {
+    /// A repository no trusted rule or trusted policy matches imposes no
+    /// restriction beyond its inline `[repo.llm-policy]` (the default).
+    #[default]
+    Allow,
+    /// Every governed repository must match a trusted routing rule or carry a
+    /// trusted explicit policy; an unclassified repository fails admission
+    /// closed. Ordered after `Allow` so the strictest layer is the maximum.
+    Deny,
+}
+
+impl DefaultUnmatchedPolicy {
+    /// The configuration spelling.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+}
+
+/// A routing-rule match field: one value, or a list any element of which may
+/// match (`classification = ["personal", "open-source"]`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum RoutingMatchValue {
+    /// A single value.
+    One(String),
+    /// Any of several values.
+    Any(Vec<String>),
+}
+
+impl RoutingMatchValue {
+    /// The accepted values, as a slice-like vector.
+    pub fn values(&self) -> Vec<&str> {
+        match self {
+            Self::One(value) => vec![value.as_str()],
+            Self::Any(values) => values.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
+/// The `match` table of one `[[credentials.routing.rules]]` entry.
+///
+/// Every field that is present must match (AND across keys); a list value inside
+/// one field matches when the repository's value is any of its entries. An empty
+/// table matches every repository, which is how a layer writes a catch-all rule
+/// at the end of its list.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct RoutingRuleMatch {
+    /// Workspace repository id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<RoutingMatchValue>,
+    /// Glob over the repository's Git remote URL (`*` and `?` match any
+    /// character including `/`; `[...]` is a character class).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_glob: Option<RoutingMatchValue>,
+    /// Regular expression over the repository's Git remote URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_regex: Option<RoutingMatchValue>,
+    /// Owner/organization slug, from a trusted declaration or the normalized
+    /// remote URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization: Option<RoutingMatchValue>,
+    /// Glob over the repository's local path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_glob: Option<RoutingMatchValue>,
+    /// Trusted repository classification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<RoutingMatchValue>,
+    /// Trusted repository tags; matches when the repository carries any of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<RoutingMatchValue>,
+}
+
+/// One `[[credentials.routing.rules]]` entry.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialRoutingRule {
+    /// Rule name, reported as the constraint's origin.
+    pub name: String,
+    /// The predicate (`match = { ... }`).
+    #[serde(default, rename = "match")]
+    pub matcher: RoutingRuleMatch,
+    /// Providers a matching repository may be sent to. Omitted: unrestricted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_providers: Option<Vec<String>>,
+    /// Accounts a matching repository may be sent to. Omitted: unrestricted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_accounts: Option<Vec<String>>,
+    /// Ordered tie-break among permitted accounts; entries outside
+    /// `allowed-accounts` are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_accounts: Option<Vec<String>>,
+}
+
+/// `[credentials.routing]`.
+///
+/// Rules are honoured only from **trusted** layers (system, DB org/team, user,
+/// an enrolled workspace file, DB workspace/repo); within one layer the first
+/// matching rule wins, and the sets chosen in different layers intersect.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialRoutingConfig {
+    /// What a repository no trusted rule or policy matches is allowed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_unmatched_policy: Option<DefaultUnmatchedPolicy>,
+    /// Routing rules, evaluated in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<CredentialRoutingRule>,
+}
+
+/// `[manager_agent.llm-policy] triage-mode`.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum TriageMode {
+    /// The Manager uses the full workspace's intersection like any session.
+    #[default]
+    Intersection,
+    /// When the full workspace's intersection is empty the Manager triages from
+    /// the manifest only, with member worktrees parked, under this section's own
+    /// provider/account policy (`RAR-AREQ5`).
+    ManifestOnly,
+}
+
+/// `[manager_agent.llm-policy]` — the Manager's own credential policy for
+/// manifest-only triage of a workspace whose repositories have disjoint
+/// policies.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ManagerLlmPolicyConfig {
+    /// `intersection` (default) or `manifest-only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triage_mode: Option<TriageMode>,
+    /// Providers the Manager may use while triaging from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_providers: Option<Vec<String>>,
+    /// Accounts the Manager may use while triaging from the manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_accounts: Option<Vec<String>>,
+}
+
+/// `[manager_agent]` as far as this crate types it.
+///
+/// Only `llm-policy` is typed here. The section's other keys (`enabled`,
+/// `heartbeat_interval_secs`, `[manager_agent.heartbeat]`, …) belong to the
+/// Manager Agent loop driver (`specs/Manager-Agent.md` §"Configuration"), so the
+/// table deliberately does **not** deny unknown fields.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub struct ManagerAgentConfig {
+    /// `[manager_agent.llm-policy]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_policy: Option<ManagerLlmPolicyConfig>,
+}
+
+/// `[credentials.switching]`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialSwitchingConfig {
+    /// Wait out a rate/usage limit (5-hour session or weekly) whose reset is at
+    /// most this far away instead of switching the session's account. A duration
+    /// string (`"15m"`, `"90s"`, `"1h30m"`) or integer minutes (`15`); `0` always
+    /// switches when a permitted alternate exists (`RAR-AREQ8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>))]
+    pub wait_out_session_limit_up_to: Option<WaitOutThreshold>,
+}
+
+/// A wait-out threshold: `wait-out-session-limit-up-to`.
+///
+/// Deserializes from integer minutes or a duration string and serializes back as
+/// the canonical duration string, so a round trip through `ah config set` keeps
+/// the key readable.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct WaitOutThreshold(pub Duration);
+
+impl WaitOutThreshold {
+    /// The threshold as a [`Duration`].
+    pub const fn duration(self) -> Duration {
+        self.0
+    }
+
+    /// Parse the string form: integer minutes (`"15"`), or one or more
+    /// `<digits><unit>` groups with units `h`, `m`, `s` in that order
+    /// (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let text = raw.trim();
+        if text.is_empty() {
+            return Err("empty duration".to_string());
+        }
+        if text.bytes().all(|b| b.is_ascii_digit()) {
+            let minutes: u64 = text.parse().map_err(|e| format!("{raw:?}: {e}"))?;
+            return minutes
+                .checked_mul(60)
+                .map(|secs| Self(Duration::from_secs(secs)))
+                .ok_or_else(|| format!("{raw:?} is too large"));
+        }
+        let mut total: u64 = 0;
+        let mut digits = String::new();
+        // Units must appear at most once and in descending order.
+        let mut last_rank = 0u8;
+        for ch in text.chars() {
+            if ch.is_ascii_digit() {
+                digits.push(ch);
+                continue;
+            }
+            let (rank, unit_secs) = match ch {
+                'h' => (1u8, 3600u64),
+                'm' => (2, 60),
+                's' => (3, 1),
+                other => {
+                    return Err(format!(
+                        "{raw:?}: unexpected {other:?}; expected a duration such as \"15m\", \"1h30m\" or \"90s\""
+                    ));
+                }
+            };
+            if digits.is_empty() || rank <= last_rank {
+                return Err(format!(
+                    "{raw:?}: expected <digits><unit> groups in h, m, s order"
+                ));
+            }
+            last_rank = rank;
+            let value: u64 = digits.parse().map_err(|e| format!("{raw:?}: {e}"))?;
+            digits.clear();
+            total = value
+                .checked_mul(unit_secs)
+                .and_then(|secs| total.checked_add(secs))
+                .ok_or_else(|| format!("{raw:?} is too large"))?;
+        }
+        if !digits.is_empty() {
+            return Err(format!("{raw:?}: trailing digits without a unit"));
+        }
+        Ok(Self(Duration::from_secs(total)))
+    }
+
+    /// The canonical string form (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`).
+    pub fn render(self) -> String {
+        let secs = self.0.as_secs();
+        if secs == 0 {
+            return "0m".to_string();
+        }
+        let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+        let mut out = String::new();
+        if h > 0 {
+            out.push_str(&format!("{h}h"));
+        }
+        if m > 0 {
+            out.push_str(&format!("{m}m"));
+        }
+        if s > 0 {
+            out.push_str(&format!("{s}s"));
+        }
+        out
+    }
+}
+
+impl fmt::Display for WaitOutThreshold {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.render())
+    }
+}
+
+impl Serialize for WaitOutThreshold {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.render())
+    }
+}
+
+impl<'de> Deserialize<'de> for WaitOutThreshold {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = WaitOutThreshold;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("integer minutes or a duration string such as \"15m\"")
+            }
+            fn visit_u64<E: serde::de::Error>(self, minutes: u64) -> Result<Self::Value, E> {
+                minutes
+                    .checked_mul(60)
+                    .map(|secs| WaitOutThreshold(Duration::from_secs(secs)))
+                    .ok_or_else(|| E::custom("wait-out threshold is too large"))
+            }
+            fn visit_i64<E: serde::de::Error>(self, minutes: i64) -> Result<Self::Value, E> {
+                let minutes = u64::try_from(minutes)
+                    .map_err(|_| E::custom("wait-out threshold must not be negative"))?;
+                self.visit_u64(minutes)
+            }
+            fn visit_str<E: serde::de::Error>(self, raw: &str) -> Result<Self::Value, E> {
+                WaitOutThreshold::parse(raw).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+impl schemars::JsonSchema for WaitOutThreshold {
+    fn schema_name() -> String {
+        "WaitOutThreshold".to_string()
+    }
+
+    fn json_schema(_: &mut schemars::r#gen::SchemaGenerator) -> schemars::schema::Schema {
+        use schemars::schema::{
+            InstanceType, NumberValidation, Schema, SchemaObject, StringValidation,
+            SubschemaValidation,
+        };
+        let minutes = SchemaObject {
+            instance_type: Some(InstanceType::Integer.into()),
+            number: Some(Box::new(NumberValidation {
+                minimum: Some(0.0),
+                ..NumberValidation::default()
+            })),
+            ..SchemaObject::default()
+        };
+        let duration = SchemaObject {
+            instance_type: Some(InstanceType::String.into()),
+            string: Some(Box::new(StringValidation {
+                pattern: Some(r"^\s*([0-9]+|([0-9]+h)?([0-9]+m)?([0-9]+s)?)\s*$".to_string()),
+                ..StringValidation::default()
+            })),
+            ..SchemaObject::default()
+        };
+        let mut schema = SchemaObject {
+            subschemas: Some(Box::new(SubschemaValidation {
+                any_of: Some(vec![Schema::Object(minutes), Schema::Object(duration)]),
+                ..SubschemaValidation::default()
+            })),
+            ..SchemaObject::default()
+        };
+        schema.metadata().description = Some(
+            "Integer minutes, or a duration string such as \"15m\", \"1h30m\" or \"90s\"."
+                .to_string(),
+        );
+        Schema::Object(schema)
+    }
+}
+
+/// The `[repositories.<id>.llm-policy]` table of one repository in a workspace
+/// layer (`.agents/workspace.toml`, or a DB workspace fragment).
+///
+/// `[repositories]` also carries the repository-catalog settings
+/// ([`crate::repositories::RepositoriesConfig`]: `local`, `github`, `gitlab`, …),
+/// so this reads exactly one entry by id rather than typing the whole table. A
+/// present but malformed `llm-policy` is an error, never "no policy": silently
+/// dropping a restriction would be the fail-open shape.
+pub fn workspace_repository_llm_policy(
+    layer: &serde_json::Value,
+    repo_id: &str,
+) -> Result<Option<RepoLlmPolicyConfig>, String> {
+    let Some(policy) = layer
+        .get("repositories")
+        .and_then(|repositories| repositories.get(repo_id))
+        .and_then(|entry| entry.get("llm-policy"))
+    else {
+        return Ok(None);
+    };
+    serde_json::from_value(policy.clone())
+        .map(Some)
+        .map_err(|e| format!("repositories.{repo_id}.llm-policy: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_sections_parse_with_spec_spellings() {
+        let text = r#"
+[repo.llm-policy]
+classification = "proprietary"
+organization = "company-a"
+tags = ["hipaa"]
+allowed-providers = ["anthropic", "openai"]
+allowed-accounts = ["company-a-work"]
+
+[credentials.routing]
+default-unmatched-policy = "deny"
+
+[[credentials.routing.rules]]
+name = "personal-projects"
+match = { classification = ["personal", "open-source"] }
+allowed-providers = ["anthropic"]
+allowed-accounts = ["personal"]
+preferred-accounts = ["personal"]
+
+[[credentials.routing.rules]]
+name = "company-a"
+match = { organization = "company-a", remote-glob = "*github.com[:/]company-a/*" }
+
+[manager_agent.llm-policy]
+triage-mode = "manifest-only"
+allowed-accounts = ["personal"]
+
+[credentials.switching]
+wait-out-session-limit-up-to = "15m"
+"#;
+        #[derive(Deserialize)]
+        struct Doc {
+            repo: crate::repo::RepoSection,
+            credentials: Credentials,
+            manager_agent: ManagerAgentConfig,
+        }
+        #[derive(Deserialize)]
+        struct Credentials {
+            routing: CredentialRoutingConfig,
+            switching: CredentialSwitchingConfig,
+        }
+        let doc: Doc = toml::from_str(text).expect("parses");
+        let policy = doc.repo.llm_policy.expect("llm-policy");
+        assert_eq!(policy.classification.as_deref(), Some("proprietary"));
+        assert_eq!(
+            policy.allowed_providers,
+            Some(vec!["anthropic".to_string(), "openai".to_string()])
+        );
+        assert_eq!(
+            doc.credentials.routing.default_unmatched_policy,
+            Some(DefaultUnmatchedPolicy::Deny)
+        );
+        assert_eq!(doc.credentials.routing.rules.len(), 2);
+        assert_eq!(
+            doc.credentials.routing.rules[0].matcher.classification,
+            Some(RoutingMatchValue::Any(vec![
+                "personal".to_string(),
+                "open-source".to_string()
+            ]))
+        );
+        assert_eq!(
+            doc.credentials.routing.rules[1].matcher.organization,
+            Some(RoutingMatchValue::One("company-a".to_string()))
+        );
+        assert_eq!(
+            doc.manager_agent.llm_policy.expect("policy").triage_mode,
+            Some(TriageMode::ManifestOnly)
+        );
+        assert_eq!(
+            doc.credentials.switching.wait_out_session_limit_up_to,
+            Some(WaitOutThreshold(Duration::from_secs(15 * 60)))
+        );
+    }
+
+    #[test]
+    fn t_unknown_keys_are_refused_in_the_policy_tables() {
+        assert!(toml::from_str::<RepoLlmPolicyConfig>("allowed-provider = [\"x\"]").is_err());
+        assert!(
+            toml::from_str::<CredentialRoutingRule>(
+                "name = \"r\"\nmatch = { clasification = \"x\" }"
+            )
+            .is_err()
+        );
+        assert!(toml::from_str::<CredentialSwitchingConfig>("wait-out = 3").is_err());
+        // `[manager_agent]` itself is open: its other keys belong to the loop driver.
+        let open: ManagerAgentConfig =
+            toml::from_str("enabled = true\n[llm-policy]\ntriage-mode = \"intersection\"\n")
+                .expect("other manager_agent keys are tolerated");
+        assert_eq!(
+            open.llm_policy.expect("policy").triage_mode,
+            Some(TriageMode::Intersection)
+        );
+    }
+
+    #[test]
+    fn t_wait_out_threshold_accepts_minutes_and_duration_strings() {
+        let minutes = |m: u64| WaitOutThreshold(Duration::from_secs(m * 60));
+        for (raw, want) in [
+            ("15m", minutes(15)),
+            ("0m", minutes(0)),
+            ("15", minutes(15)),
+            ("1h30m", minutes(90)),
+            ("90s", WaitOutThreshold(Duration::from_secs(90))),
+            ("2h", minutes(120)),
+        ] {
+            assert_eq!(WaitOutThreshold::parse(raw), Ok(want), "{raw}");
+        }
+        for bad in ["", "m", "15x", "30m1h", "1h1h", "15m3", "-5"] {
+            assert!(
+                WaitOutThreshold::parse(bad).is_err(),
+                "{bad:?} must not parse"
+            );
+        }
+        #[derive(Deserialize)]
+        struct T {
+            v: WaitOutThreshold,
+        }
+        assert_eq!(toml::from_str::<T>("v = 15").expect("int").v, minutes(15));
+        assert_eq!(
+            toml::from_str::<T>("v = \"15m\"").expect("str").v,
+            minutes(15)
+        );
+        assert!(toml::from_str::<T>("v = -1").is_err());
+        assert_eq!(minutes(90).render(), "1h30m");
+        assert_eq!(minutes(0).render(), "0m");
+        assert_eq!(WaitOutThreshold(Duration::from_secs(90)).render(), "1m30s");
+        // Round trip through the canonical spelling.
+        for t in [
+            minutes(15),
+            minutes(90),
+            WaitOutThreshold(Duration::from_secs(61)),
+        ] {
+            assert_eq!(WaitOutThreshold::parse(&t.render()), Ok(t));
+        }
+    }
+
+    #[test]
+    fn t_provider_ids_round_trip_and_unknown_spellings_do_not_parse() {
+        for provider in UpstreamLlmProvider::ALL {
+            assert_eq!(UpstreamLlmProvider::from_id(provider.id()), Some(*provider));
+        }
+        assert_eq!(UpstreamLlmProvider::ALL.len(), 9);
+        assert_eq!(
+            UpstreamLlmProvider::from_id(" Anthropic "),
+            Some(UpstreamLlmProvider::Anthropic)
+        );
+        assert_eq!(UpstreamLlmProvider::from_id("antropic"), None);
+        assert_eq!(UpstreamLlmProvider::from_id("anthropic-api"), None);
+    }
+
+    #[test]
+    fn t_workspace_repository_llm_policy_reads_one_entry_and_refuses_malformed() {
+        let layer = serde_json::json!({
+            "repositories": {
+                "local": { "enabled": true },
+                "company-a-api": { "llm-policy": { "allowed-accounts": ["corp-a-1"] } },
+                "broken": { "llm-policy": { "allowed-acounts": ["x"] } },
+            }
+        });
+        assert_eq!(
+            workspace_repository_llm_policy(&layer, "company-a-api"),
+            Ok(Some(RepoLlmPolicyConfig {
+                allowed_accounts: Some(vec!["corp-a-1".to_string()]),
+                ..RepoLlmPolicyConfig::default()
+            }))
+        );
+        assert_eq!(workspace_repository_llm_policy(&layer, "local"), Ok(None));
+        assert_eq!(workspace_repository_llm_policy(&layer, "absent"), Ok(None));
+        let err = workspace_repository_llm_policy(&layer, "broken").expect_err("malformed");
+        assert!(err.contains("repositories.broken.llm-policy"), "{err}");
+    }
+}

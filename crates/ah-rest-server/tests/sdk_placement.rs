@@ -158,6 +158,7 @@ async fn create_task(
     std::fs::create_dir_all(workspace)?;
     let requires = serde_json::from_value(fleet_requires)?;
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

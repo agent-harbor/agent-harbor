@@ -55,6 +55,28 @@ mod schema {
         pub supported_agents: Option<SupportedAgents>,
         #[serde(default)]
         pub init: RepoInit,
+        pub llm_policy: Option<RepoLlmPolicy>,
+    }
+
+    /// `[repo.llm-policy]` (mirrors `ah_config_types::repo::RepoLlmPolicyConfig`):
+    /// per-repository LLM provider/account restrictions and the trusted routing
+    /// attributes. Every field is a plain string so an unknown spelling narrows to
+    /// nothing rather than failing the layer.
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct RepoLlmPolicy {
+        /// `open-source` | `personal` | `proprietary`; honoured only from trusted layers.
+        pub classification: Option<String>,
+        /// Owner/organization slug; honoured only from trusted layers.
+        pub organization: Option<String>,
+        /// Routing tags; honoured only from trusted layers.
+        pub tags: Option<Vec<String>>,
+        /// Upstream providers allowed to see the repository's code (set intersection
+        /// across layers; untrusted layers may only narrow).
+        pub allowed_providers: Option<Vec<String>>,
+        /// Accounts (`label` or `agent:label`) allowed to see the repository's code
+        /// (set intersection across layers; untrusted layers may only narrow).
+        pub allowed_accounts: Option<Vec<String>>,
     }
 
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -341,6 +363,66 @@ mod schema {
         pub redact_categories: RedactCategories,
     }
 
+    /// Minimal inbound-email section for schema generation
+    /// (mirrors `ah_config_types::inbound_email::InboundEmailConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct InboundEmail {
+        /// Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`.
+        /// Mutually exclusive with `address-template`.
+        pub mail_domain: Option<String>,
+        /// Self-hosted address template using `{slug}` and `{purpose}`, e.g.
+        /// `agents+{slug}.{purpose}@example.com`. Mutually exclusive with `mail-domain`.
+        pub address_template: Option<String>,
+        /// Largest raw message (bytes) the server's inbound message API accepts;
+        /// default 26214400 (25 MiB).
+        pub max_message_bytes: Option<u64>,
+        /// Allowed clock difference (seconds) of an inbound message API signature
+        /// timestamp; default 300.
+        pub signature_window_seconds: Option<u64>,
+        /// Front-door rate limit (requests per minute) of one inbound message API
+        /// adapter key; default 3000.
+        pub adapter_requests_per_minute: Option<u64>,
+        /// A dedicated catch-all mailbox the server polls over IMAP (self-hosted).
+        pub imap: Option<InboundEmailImap>,
+    }
+
+    /// The header naming the original envelope recipient of a message in the
+    /// IMAP catch-all mailbox (only its topmost occurrence is read).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    // reason: the variants are header names (Delivered-To, X-Original-To, …),
+    // which all end in "To"; the suffix is the meaning, not noise.
+    #[allow(clippy::enum_variant_names)]
+    pub enum InboundEmailImapRecipientHeader {
+        DeliveredTo,
+        XOriginalTo,
+        EnvelopeTo,
+        XForwardedTo,
+    }
+
+    /// Minimal inbound-email IMAP table for schema generation
+    /// (mirrors `ah_config_types::inbound_email::InboundEmailImapConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct InboundEmailImap {
+        /// IMAP server host name.
+        pub host: String,
+        /// IMAP server port; default 993 with TLS, 143 without.
+        pub port: Option<u16>,
+        /// Implicit TLS (IMAPS); default true.
+        pub tls: Option<bool>,
+        /// Login user name of the catch-all mailbox (the password is the runtime
+        /// secret AH_INBOUND_EMAIL_IMAP_PASSWORD).
+        pub username: String,
+        /// Folder to poll; default INBOX.
+        pub mailbox: Option<String>,
+        /// Header naming the original envelope recipient; default delivered-to.
+        pub recipient_header: Option<InboundEmailImapRecipientHeader>,
+        /// Seconds between polls (5 to 3600); default 30.
+        pub poll_interval_seconds: Option<u64>,
+    }
+
     /// The root configuration schema
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "kebab-case")]
@@ -361,6 +443,8 @@ mod schema {
         pub execution_profiles: Option<std::collections::BTreeMap<String, ExecutionProfileBody>>,
         pub rendezvous: Option<Rendezvous>,
         pub sharing: Option<Sharing>,
+        #[serde(rename = "inbound-email")]
+        pub inbound_email: Option<InboundEmail>,
         #[serde(default)]
         pub enforced: Vec<String>,
     }

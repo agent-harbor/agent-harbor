@@ -97,6 +97,8 @@ impl TcpSocketEntry {
             retransmits: self.retransmits,
             rtt_us: None, // Not available from /proc/net/tcp
             inode: self.inode,
+            recv_queue_bytes: None,
+            send_queue_bytes: None,
         }
     }
 }

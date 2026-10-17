@@ -404,6 +404,14 @@ pub fn write_stdout_line(text: impl AsRef<str>) -> Result<()> {
     stdout.write_all(b"\n").context("failed to write stdout")
 }
 
+/// Write one line of user-facing output (a warning, not a log record) to
+/// stderr. Unlike `tracing`, it is shown whatever the log level.
+pub fn write_stderr_line(text: impl AsRef<str>) -> Result<()> {
+    let mut stderr = io::stderr().lock();
+    stderr.write_all(text.as_ref().as_bytes()).context("failed to write stderr")?;
+    stderr.write_all(b"\n").context("failed to write stderr")
+}
+
 pub fn encode_path_segment_path(path: &str) -> String {
     let mut encoded = String::with_capacity(path.len());
     for byte in path.as_bytes() {

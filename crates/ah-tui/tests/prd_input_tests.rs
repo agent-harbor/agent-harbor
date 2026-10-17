@@ -1618,6 +1618,73 @@ mod autocomplete_ghost {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    /// Pins the production default, and the measurement that keeps it there.
+    ///
+    /// `workspace_suggestions` defaults to `false`, so the dashboard's `@`,
+    /// `/`, `~` and terms completion are inert in every build a user runs.
+    /// `Task-Entry-TUI-PRD.md` describes those triggers as present, so this is
+    /// a known deviation, not the intent -- and every other test in this file
+    /// sets `Some(true)` explicitly, which is why nothing else notices.
+    ///
+    /// It is pinned rather than fixed because flipping the default costs more
+    /// than it buys today. With it on, `ah-tui`'s PTY latency test
+    /// `ds011_draft_card_text_entry` measures key-input echo at **20.49 s
+    /// against its 20 s budget**, up from 4.38 s, and
+    /// `shift_enter_multiline_pty` at 10.10 s, up from 4.01 s: a live
+    /// autocomplete floods `rx_ui`, which the dashboard loop's
+    /// `select_biased!` prefers over the key-event arm. That test's comment is
+    /// explicit that a multi-second echo is a product defect rather than a
+    /// budget to raise.
+    ///
+    /// **When the suggestion refresh is off the input path**, invert this
+    /// test, flip the default in `Settings::default`, and re-measure those two
+    /// cases. Until then this records what the shipped behaviour actually is,
+    /// so that the gap is a decision with a number attached and not an
+    /// accident.
+    #[test]
+    fn default_settings_suspend_autocomplete() {
+        let mut vm = build_view_model_with_terms_and_settings(
+            vec!["helloWorld".to_string(), "helloUniverse".to_string()],
+            Settings::default(),
+        );
+
+        for ch in ['h', 'e', 'l'] {
+            let _ = vm.handle_char_input(ch);
+        }
+
+        assert_eq!(vm.draft_cards[0].description.lines().join("\n"), "hel");
+        assert!(
+            !vm.autocomplete.is_open() && vm.autocomplete.ghost_state().is_none(),
+            "autocomplete is live under default settings. If that is deliberate, the \
+             input-latency measurements in this test's comment need re-taking and \
+             ds011_draft_card_text_entry needs to still pass."
+        );
+    }
+
+    /// Turning it on through configuration must work, because that is the only
+    /// way a user can reach the feature while the default stays off.
+    #[test]
+    fn configured_workspace_suggestions_make_autocomplete_live() {
+        let settings = Settings {
+            workspace_suggestions: Some(true),
+            ..Default::default()
+        };
+        let mut vm = build_view_model_with_terms_and_settings(
+            vec!["helloWorld".to_string(), "helloUniverse".to_string()],
+            settings,
+        );
+
+        for ch in ['h', 'e', 'l'] {
+            let _ = vm.handle_char_input(ch);
+        }
+
+        assert!(
+            vm.autocomplete.is_open() || vm.autocomplete.ghost_state().is_some(),
+            "`workspace-suggestions = on` must produce suggestions; with the default \
+             off, this is the whole of the feature's reachability"
+        );
+    }
+
     /// Verifies plaintext ghost completion does not accept with Right arrow.
     #[test]
     fn plaintext_terms_ghost_must_not_accept_with_right_arrow() {

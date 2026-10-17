@@ -2185,7 +2185,8 @@ impl<'a> SessionDeliveryStore<'a> {
                     &format!(
                         "UPDATE feedback_requests SET status = 'answered', \
                          response = {response_expression}, response_comment = ?, \
-                         responder_user_id = ?, updated_at = {timestamp_expression} \
+                         responder_user_id = ?, updated_at = {timestamp_expression}, \
+                         answered_at = {timestamp_expression} \
                          WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
                            AND delivery_operation_id = ?"
                     ),
@@ -2194,6 +2195,7 @@ impl<'a> SessionDeliveryStore<'a> {
                     .bind(response_json)
                     .bind(response_comment)
                     .bind(responder_user_id)
+                    .bind(&now)
                     .bind(&now)
                     .bind(feedback_id)
                     .bind(&operation.org_id)

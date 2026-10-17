@@ -698,6 +698,7 @@ fn workflow_task_request(
     workflow: &str,
     args: &[String],
     sub_session_launch: Option<ah_rest_api_contract::SubSessionLaunchEnvelope>,
+    workspace: Option<ah_rest_api_contract::WorkspaceConfig>,
 ) -> ah_rest_api_contract::CreateTaskRequest {
     use ah_rest_api_contract::{
         CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
@@ -714,7 +715,7 @@ fn workflow_task_request(
     // joining the cwd rather than canonicalising: on Windows `canonicalize`
     // returns a `\\?\` verbatim path, which the daemon would then store as the
     // task's workspace and hand to every path join downstream.
-    let workspace = if repo_root.is_absolute() {
+    let workspace_path = if repo_root.is_absolute() {
         repo_root.to_path_buf()
     } else {
         std::env::current_dir()
@@ -723,6 +724,7 @@ fn workflow_task_request(
     };
 
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -738,8 +740,12 @@ fn workflow_task_request(
             devcontainer_path: None,
             resources: None,
         },
-        workspace: None,
-        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        // The enrolled workspace the run is in, when the task goes to the local
+        // daemon (`crate::workspace_enrollment::launch_workspace`): its sessions
+        // record it and resolve its DB workspace layer, and the sub-sessions
+        // narrowed from the task's execution contract inherit it.
+        workspace,
+        workspace_path: Some(workspace_path.to_string_lossy().to_string()),
         // The workflow edits the caller's checkout in place; it is the operator's
         // own working tree, not a snapshot the server manages.
         working_copy_mode: Some("in_place".to_string()),
@@ -903,8 +909,10 @@ impl ExecArgs {
         workflow: &str,
         args: &[String],
         sub_session_launch: Option<ah_rest_api_contract::SubSessionLaunchEnvelope>,
+        workspace: Option<ah_rest_api_contract::WorkspaceConfig>,
     ) -> Result<(String, String)> {
-        let request = workflow_task_request(repo_root, workflow, args, sub_session_launch);
+        let request =
+            workflow_task_request(repo_root, workflow, args, sub_session_launch, workspace);
         let created = target
             .rest_client()
             .create_task(&request)
@@ -1021,12 +1029,20 @@ impl ExecArgs {
             // ask and sub-session it makes is booked against that task. This is
             // also the only way to obtain a credential the SDK accepts: tokens
             // are task-scoped by construction.
+            // The workflow task names the enrolled workspace it runs in when it
+            // goes to the local daemon, as `ah task` does.
+            let workspace = crate::workspace_enrollment::launch_workspace(
+                repo_root,
+                !self.rest.has_configured_base_url(config),
+            )
+            .await;
             let (task_id, sdk_token) = Self::open_workflow_task(
                 &target,
                 repo_root,
                 &self.workflow,
                 &self.args,
                 self.sub_session_launch.clone(),
+                workspace,
             )
             .await?;
 
@@ -1228,6 +1244,7 @@ mod tests {
             "spec",
             &["new".to_string(), "--quick".to_string()],
             None,
+            None,
         );
 
         assert!(
@@ -1280,7 +1297,7 @@ mod tests {
     #[test]
     fn a_relative_repo_root_becomes_an_absolute_workspace() {
         let request =
-            super::workflow_task_request(std::path::Path::new("sub/dir"), "plan", &[], None);
+            super::workflow_task_request(std::path::Path::new("sub/dir"), "plan", &[], None, None);
         let workspace = request.workspace_path.expect("a workspace path");
         assert!(
             std::path::Path::new(&workspace).is_absolute(),

@@ -886,3 +886,142 @@ fn wait_for(deadline: Duration, mut condition: impl FnMut() -> bool) -> bool {
     }
     condition()
 }
+
+/// Inside an agent `ah agent start` launched, `AH_HOME` and
+/// `AH_DAEMON_DB_PATH` are scrubbed, so the monitor's default database is not
+/// the session's when the launch used a custom `AH_HOME`. `--database` names
+/// it, and so does the binding an agent launch put in the agent's environment
+/// for the notification hook — the two readers of one queue look in the same
+/// place.
+#[tokio::test]
+async fn test_monitor_finds_the_database_without_the_session_environment() {
+    use ah_agents::notification_capability::{BOUND_DATABASE_ENV, BOUND_SESSION_ENV};
+    let mut fixture = MonitorFixture::new("database-without-session-env").await;
+    fixture.record_session(ORG_A, "ses_scrubbed", "completed").await;
+    fixture.append(ORG_A, "ses_scrubbed", "found under a custom AH_HOME").await;
+    // The agent's own HOME: the default database the monitor would compute
+    // without `AH_HOME` lives under it, and does not exist.
+    let agent_home = fixture.path("agent-home");
+    std::fs::create_dir_all(&agent_home).expect("create the agent HOME");
+
+    let scrubbed = |fixture: &MonitorFixture| {
+        let mut command = fixture.command(ORG_A);
+        command
+            .env_remove("AH_HOME")
+            .env_remove("AH_DAEMON_DB_PATH")
+            .env_remove(BOUND_SESSION_ENV)
+            .env_remove(BOUND_DATABASE_ENV)
+            .env("HOME", &agent_home)
+            .env("XDG_DATA_HOME", agent_home.join(".data"))
+            .env("XDG_STATE_HOME", agent_home.join(".state"))
+            .args(["agent", "monitor"]);
+        command
+    };
+
+    let mut explicit = scrubbed(&fixture);
+    explicit
+        .args(["--session", "ses_scrubbed", "--database"])
+        .arg(&fixture.database);
+    let output = explicit.output().expect("run ah agent monitor --database");
+    assert_success(&output, &mut fixture.log);
+    let explicit_events = events(&output.stdout, &mut fixture.log);
+    assert_eq!(explicit_events.len(), 1, "{explicit_events:?}");
+    assert_eq!(
+        explicit_events[0]["summary"],
+        "found under a custom AH_HOME"
+    );
+
+    let mut bound = scrubbed(&fixture);
+    bound
+        .env(BOUND_SESSION_ENV, "ses_scrubbed")
+        .env(BOUND_DATABASE_ENV, &fixture.database);
+    let output = bound.output().expect("run ah agent monitor with the bound pair");
+    assert_success(&output, &mut fixture.log);
+    let bound_events = events(&output.stdout, &mut fixture.log);
+    assert_eq!(bound_events.len(), 1, "{bound_events:?}");
+}
+
+/// Agent notification channel M9: a monitor streaming the session it runs
+/// inside (its `AH_SESSION_ID` names the session it reads) records its
+/// presence while it streams and withdraws it when the session ends; a
+/// supervisor's monitor following a session it launched (`AH_SESSION_ID`
+/// names the supervisor) records nothing — so watching a child never stops
+/// the child's own proxy from bootstrapping the child's monitor.
+#[tokio::test]
+async fn test_only_a_sessions_own_monitor_records_its_presence() {
+    use ah_notification_routing::MonitorPresence;
+    use std::io::BufRead as _;
+    let mut fixture = MonitorFixture::new("own-monitor-presence").await;
+    fixture.record_session(ORG_A, "ses_own", "running").await;
+    fixture.record_session(ORG_A, "ses_child", "running").await;
+    let presence = MonitorPresence::new(fixture.store.pool().clone());
+    let attached = |session: &'static str| {
+        let presence = presence.clone();
+        async move {
+            presence
+                .attached(ORG_A, session, chrono::Utc::now())
+                .await
+                .expect("read presence")
+        }
+    };
+
+    let spawn = |fixture: &MonitorFixture, enclosing: &str, target: &str| {
+        let mut command = fixture.command(ORG_A);
+        command
+            .env("AH_SESSION_ID", enclosing)
+            .args(["agent", "monitor", "--session", target])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command.spawn().expect("spawn ah agent monitor")
+    };
+    let mut own = spawn(&fixture, "ses_own", "ses_own");
+    let mut supervisor = spawn(&fixture, "ses_parent", "ses_child");
+
+    let started = Instant::now();
+    let mut own_attached = false;
+    while started.elapsed() < PROCESS_DEADLINE {
+        if attached("ses_own").await {
+            own_attached = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    fixture.log.record(format!("own monitor attached: {own_attached}"));
+    assert!(
+        own_attached,
+        "the session's own monitor records its presence"
+    );
+
+    // The supervisor's monitor is demonstrably streaming — it delivers the
+    // child's event — and still records nothing for the child.
+    fixture.append(ORG_A, "ses_child", "child event").await;
+    let stdout = supervisor.stdout.take().expect("supervisor stdout");
+    let line = std::io::BufReader::new(stdout)
+        .lines()
+        .next()
+        .expect("a line")
+        .expect("read the supervisor's stdout");
+    fixture.log.record(format!("supervisor line: {line}"));
+    assert!(line.contains("child event"), "{line}");
+    assert!(
+        !attached("ses_child").await,
+        "a supervisor watching a session it launched is not that session's monitor"
+    );
+
+    fixture.set_status(ORG_A, "ses_own", "completed").await;
+    fixture.set_status(ORG_A, "ses_child", "completed").await;
+    for child in [&mut own, &mut supervisor] {
+        assert!(
+            wait_for(PROCESS_DEADLINE, || child
+                .try_wait()
+                .ok()
+                .flatten()
+                .is_some()),
+            "the monitor exits when its session ends"
+        );
+    }
+    assert!(
+        !attached("ses_own").await,
+        "an exited monitor withdraws its presence"
+    );
+}

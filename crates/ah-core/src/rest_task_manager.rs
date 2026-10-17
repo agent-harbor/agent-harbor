@@ -215,6 +215,18 @@ where
 pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) -> SessionEvent {
     let datetime_ts = session_event_timestamp_to_datetime(event.timestamp());
 
+    // Account-bearing lifecycle events (`RAR-AREQ6`) are bridged 1:1 into the
+    // core `SessionAccount` event, so the TUI and the ACP bridge see the bound
+    // account, wait-outs and switches the durable log and the `.ahr` stream
+    // record. A `SessionStarted` / `SessionResumed` without an account keeps
+    // its plain log projection below.
+    if let Some(account_event) = event.account_event() {
+        return SessionEvent::SessionAccount {
+            event: account_event,
+            ts: datetime_ts,
+        };
+    }
+
     match event {
         ah_rest_api_contract::SessionEvent::Status(event) => {
             // One projection, in the contract, so a status added to the enum
@@ -687,6 +699,44 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // Reached only when `account_event` could not decode the event (an
+        // enum spelling this build does not know): keep it visible as a log
+        // line rather than dropping it.
+        ah_rest_api_contract::SessionEvent::SessionWaitingForRateLimitReset(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "waiting out a rate limit on {} until {} ({})",
+                    String::from_utf8_lossy(&event.account),
+                    event.reset_at_ms,
+                    String::from_utf8_lossy(&event.mode)
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionRateLimitWaitCompleted(event) => {
+            SessionEvent::Log {
+                level: LogLevel::Info,
+                message: format!(
+                    "rate-limit wait on {} completed: {}",
+                    String::from_utf8_lossy(&event.account),
+                    String::from_utf8_lossy(&event.outcome)
+                ),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        ah_rest_api_contract::SessionEvent::SessionAccountSwitched(event) => SessionEvent::Log {
+            level: LogLevel::Info,
+            message: format!(
+                "session account switched to {} ({})",
+                String::from_utf8_lossy(&event.to_account),
+                String::from_utf8_lossy(&event.reason)
+            ),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 
@@ -797,6 +847,7 @@ where
         };
 
         let request = ah_rest_api_contract::CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,

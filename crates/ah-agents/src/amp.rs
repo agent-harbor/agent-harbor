@@ -446,12 +446,9 @@ impl AgentExecutor for AmpAgent {
                 .unwrap_or_else(|| "None".to_string())
         );
 
-        // Determine if we're using a custom HOME directory
-        let using_custom_home = if let Ok(system_home) = std::env::var("HOME") {
-            std::path::Path::new(&system_home) != config.home_dir
-        } else {
-            true
-        };
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Prepare Amp home directories and copy credentials if needed.
         //
@@ -889,6 +886,8 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 

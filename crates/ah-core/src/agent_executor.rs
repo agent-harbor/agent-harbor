@@ -16,7 +16,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tracing::{error, info, warn};
 
 mod process;
-pub use process::AgentProcessHandle;
+pub use process::{AgentProcessHandle, ContainedCommand, ContainedOutcome};
 
 const AGENT_PROCESS_OUTPUT_TAIL_BYTES: usize = 8192;
 const AGENT_PROCESS_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);

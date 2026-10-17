@@ -695,12 +695,9 @@ impl AgentExecutor for CursorAgent {
                 .unwrap_or_default()
         );
 
-        // Check if we're using a custom HOME directory
-        let using_custom_home = if let Ok(system_home) = std::env::var("HOME") {
-            std::path::Path::new(&system_home) != config.home_dir
-        } else {
-            true // If no system HOME, we're definitely using custom
-        };
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Set up authentication config if copying credentials and using custom HOME
         if config.copy_credentials && using_custom_home {

@@ -15,11 +15,16 @@ A real ``ah-rest-server`` cannot be made to answer that way without building an
 old one. The positive operation paths against the real server are covered by
 ``crates/ah-rest-server/tests/gw_operations.rs``
 (``e2e_gw_operation_contract_and_idempotency``); the operation tests below
-mirror ``js-libs/sdk/tests/operations.test.ts`` on the TypeScript side.
+mirror ``js-libs/sdk/tests/operations.test.ts`` on the TypeScript side, and the
+GW2 tests (script-asset pinning, the ``script``/``workflow``/``integration``/
+``wait`` kinds, ``reconcile`` and the wait-event buffer) mirror
+``js-libs/sdk/tests/operations-gw2.test.ts``. Script assets are pinned from
+real temporary files; only the server is scripted.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 import threading
@@ -30,6 +35,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from agent_harbor import (
+    CONTRACT_ERROR_CODES,
     BudgetExhausted,
     LoopStateConflict,
     OperationNotSucceeded,
@@ -39,6 +45,8 @@ from agent_harbor import (
     SdkScopeViolation,
     TaskOrchestrationSDK,
     UnsupportedContract,
+    infer_script_interpreter,
+    pin_script_asset,
 )
 
 
@@ -380,6 +388,7 @@ class TaskOrchestrationSDKTests(SdkTestCase):
 
 OPERATION_ID = "op_0123456789abcdef0123456789abcdef"
 OPERATIONS_PATH = "/api/v1/tasks/task-1/operations"
+WAIT_EVENTS_PATH = "/api/v1/tasks/task-1/wait-events"
 
 CONTRACTS = {
     "operations": {"versions": [1], "kinds": ["session"], "lifecycle": ["cancel", "resume"]},
@@ -424,6 +433,11 @@ class FakeOperationsHandler(BaseHTTPRequestHandler):
     # server does (`wait_operation` in crates/ah-rest-server/src/handlers/
     # operations.rs). False models a server that answers immediately.
     hold_waits = True
+    # `(status, body)` answers to `POST /wait-events`, consumed in order; when
+    # empty the event is accepted as `created`.
+    wait_event_answers: list[tuple[int, dict[str, object]]] = []
+    # What `GET /wait-events` reports.
+    wait_events: list[dict[str, object]] = []
     requests: list[dict[str, object]] = []
 
     def do_GET(self) -> None:
@@ -451,6 +465,9 @@ class FakeOperationsHandler(BaseHTTPRequestHandler):
         if url.path == OPERATIONS_PATH:
             self._json({"operations": [operation_record("running")]})
             return
+        if url.path == WAIT_EVENTS_PATH:
+            self._json({"events": self.wait_events})
+            return
         self._json({"detail": "not found"}, status=404)
 
     def do_POST(self) -> None:
@@ -469,6 +486,24 @@ class FakeOperationsHandler(BaseHTTPRequestHandler):
         ):
             status = "cancelled" if url.path.endswith("/cancel") else "running"
             self._json(operation_record(status))
+            return
+        if url.path == f"{OPERATIONS_PATH}/{OPERATION_ID}/reconcile":
+            body = self.requests[-1]["body"] or {}
+            if body.get("outcome") == "performed":
+                self._json(operation_record("succeeded", result=body.get("result")))
+            else:
+                self._json(operation_record("pending"))
+            return
+        if url.path == WAIT_EVENTS_PATH:
+            if self.wait_event_answers:
+                status, answer = self.wait_event_answers.pop(0)
+                self._json(answer, status=status)
+                return
+            body = self.requests[-1]["body"] or {}
+            held = {
+                key: body[key] for key in ("eventId", "event", "correlation", "payload") if key in body
+            }
+            self._json({"disposition": "created", "event": {**held, "receivedAt": "t"}}, 201)
             return
         self._json({"detail": "not found"}, status=404)
 
@@ -498,7 +533,10 @@ class FakeOperationsHandler(BaseHTTPRequestHandler):
         return
 
 
-class OperationsTests(SdkTestCase):
+class FakeOperationsCase(SdkTestCase):
+    """Runs :class:`FakeOperationsHandler` for each test and logs every
+    request it saw to the test's log file. Holds no tests of its own."""
+
     def setUp(self) -> None:
         super().setUp()
         FakeOperationsHandler.sdk_body = {
@@ -511,6 +549,8 @@ class OperationsTests(SdkTestCase):
         FakeOperationsHandler.wait_statuses = ["running"]
         FakeOperationsHandler.wait_extra = {}
         FakeOperationsHandler.hold_waits = True
+        FakeOperationsHandler.wait_event_answers = []
+        FakeOperationsHandler.wait_events = []
         FakeOperationsHandler.requests = []
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOperationsHandler)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -535,6 +575,8 @@ class OperationsTests(SdkTestCase):
     def start(self, sdk: TaskOrchestrationSDK, kind: str = "session") -> dict[str, object]:
         return sdk.start_operation({"kind": kind, "key": "impl/M2", "role": "reviewer", "prompt": "p"})
 
+
+class OperationsTests(FakeOperationsCase):
     # -- negotiation --------------------------------------------------------
 
     def test_start_is_refused_against_a_server_that_advertises_no_contracts(self) -> None:
@@ -743,6 +785,295 @@ class OperationsTests(SdkTestCase):
         self.assertEqual(cancel["if_match"], '"rev-3"')
         resume = self.requests_to("POST", f"{OPERATIONS_PATH}/{OPERATION_ID}/resume")[0]
         self.assertEqual(resume["if_match"], "*")
+
+
+def with_kinds(*kinds: str) -> dict[str, object]:
+    """A `GET /sdk` body whose contracts advertise exactly ``kinds``."""
+    return {
+        "version": "1.0",
+        "taskId": "task-1",
+        "capabilities": [],
+        "contracts": {
+            **CONTRACTS,
+            "operations": {
+                "versions": [1],
+                "kinds": list(kinds),
+                "lifecycle": ["cancel", "resume", "reconcile"],
+            },
+        },
+    }
+
+
+def sha256_of(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+class Gw2OperationsTests(FakeOperationsCase):
+    """GW2: script-asset pinning, the new kinds, reconcile and wait events."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self._assets = tempfile.TemporaryDirectory(prefix="agent-harbor-python-sdk-assets-")
+        self.asset_root = Path(self._assets.name)
+
+    def tearDown(self) -> None:
+        self._assets.cleanup()
+        super().tearDown()
+
+    def posts_to_operations(self) -> list[dict[str, object]]:
+        return self.requests_to("POST", OPERATIONS_PATH)
+
+    # -- script-asset pinning ------------------------------------------------
+
+    def test_a_path_asset_is_read_digested_and_sent_as_given(self) -> None:
+        FakeOperationsHandler.sdk_body = with_kinds("script")
+        content = 'import json\nprint("héllo ✓")\n'
+        (self.asset_root / "steps").mkdir()
+        (self.asset_root / "steps" / "check.py").write_text(content, encoding="utf-8")
+
+        self.sdk().start_operation(
+            {"kind": "script", "key": "lint", "asset": "steps/check.py", "idempotent": True},
+            asset_root=self.asset_root,
+        )
+
+        [post] = self.posts_to_operations()
+        self.assertEqual(
+            post["body"],
+            {
+                "contractVersion": 1,
+                "kind": "script",
+                "key": "lint",
+                "idempotent": True,
+                "asset": {
+                    "path": "steps/check.py",
+                    "digest": sha256_of(content),
+                    "interpreter": "python",
+                    "content": content,
+                },
+            },
+        )
+
+    def test_an_explicit_interpreter_is_honoured_and_not_sent_at_the_top_level(self) -> None:
+        FakeOperationsHandler.sdk_body = with_kinds("script")
+        (self.asset_root / "run.sh").write_text("echo ok\n", encoding="utf-8")
+
+        self.sdk().start_operation(
+            {"kind": "script", "key": "k", "asset": "run.sh", "interpreter": "sh"},
+            asset_root=str(self.asset_root),
+        )
+
+        body = self.posts_to_operations()[0]["body"]
+        self.assertNotIn("interpreter", body)
+        self.assertEqual(body["asset"]["interpreter"], "sh")
+        self.assertEqual(body["asset"]["path"], "run.sh")
+
+    def test_an_unknown_extension_is_refused_before_any_request(self) -> None:
+        FakeOperationsHandler.sdk_body = with_kinds("script")
+        (self.asset_root / "notes.txt").write_text("x", encoding="utf-8")
+
+        with self.assertRaises(ValueError) as refused:
+            self.sdk().start_operation(
+                {"kind": "script", "key": "k", "asset": "notes.txt"}, asset_root=self.asset_root
+            )
+
+        self.assertIn("notes.txt", str(refused.exception))
+        self.assertEqual(FakeOperationsHandler.requests, [])
+
+    def test_an_unreadable_or_non_utf8_asset_is_refused(self) -> None:
+        with self.assertRaises(ValueError) as missing:
+            pin_script_asset("missing/run.py", asset_root=self.asset_root)
+        self.assertIn("missing/run.py", str(missing.exception))
+
+        (self.asset_root / "bad.py").write_bytes(b"p\xff\xfe\n")
+        with self.assertRaises(ValueError) as invalid:
+            pin_script_asset("bad.py", asset_root=self.asset_root)
+        self.assertIn("UTF-8", str(invalid.exception))
+
+        with self.assertRaises(ValueError):
+            pin_script_asset("run.py", asset_root=self.asset_root, interpreter="perl")
+
+    def test_an_inline_asset_passes_through_untouched(self) -> None:
+        FakeOperationsHandler.sdk_body = with_kinds("script")
+        asset = {"path": "a.js", "digest": sha256_of("1"), "interpreter": "node", "content": "1"}
+
+        self.sdk().start_operation({"kind": "script", "key": "k", "asset": asset})
+
+        self.assertEqual(self.posts_to_operations()[0]["body"]["asset"], asset)
+
+    def test_interpreter_inference_matches_the_contract(self) -> None:
+        paths = ["a.mjs", "a.js", "a.cjs", "a.py", "a.sh", "a.bash", "a.txt", "Makefile"]
+        self.assertEqual(
+            [infer_script_interpreter(path) for path in paths],
+            ["node", "node", "node", "python", "bash", "bash", None, None],
+        )
+
+    # -- negotiation of the new kinds ---------------------------------------
+
+    def test_each_gw2_kind_is_sent_only_when_advertised(self) -> None:
+        requests = {
+            "workflow": {"kind": "workflow", "key": "k", "command": "release-notes", "args": ["--since", "v1"]},
+            "integration": {"kind": "integration", "key": "k", "action": "notify-n8n", "input": {"ok": True}},
+            "wait": {
+                "kind": "wait",
+                "key": "k",
+                "until": {"on": "event", "event": "deploy", "correlation": "c-1"},
+                "timeoutSeconds": 60,
+            },
+        }
+        for kind, request in requests.items():
+            with self.subTest(kind=kind):
+                FakeOperationsHandler.requests = []
+                FakeOperationsHandler.sdk_body = with_kinds("session")
+                with self.assertRaises(UnsupportedContract) as refused:
+                    self.sdk().start_operation(request)
+                self.assertEqual(refused.exception.code, "unsupported_operation_kind")
+                self.assertEqual(self.posts_to_operations(), [])
+
+                FakeOperationsHandler.sdk_body = with_kinds("session", kind)
+                self.sdk().start_operation(request)
+                self.assertEqual(
+                    self.posts_to_operations()[0]["body"], {"contractVersion": 1, **request}
+                )
+
+    # -- reconcile -------------------------------------------------------------
+
+    def test_reconcile_sends_if_match_and_the_decision(self) -> None:
+        sdk = self.sdk(task_id="task-1")
+
+        performed = sdk.reconcile_operation(
+            OPERATION_ID, "performed", result={"sent": True}, etag='"rev-4"'
+        )
+        pending = sdk.reconcile_operation(OPERATION_ID, "notPerformed")
+
+        self.assertEqual(performed["status"], "succeeded")
+        self.assertEqual(performed["result"], {"sent": True})
+        self.assertEqual(pending["status"], "pending")
+        first, second = self.requests_to("POST", f"{OPERATIONS_PATH}/{OPERATION_ID}/reconcile")
+        self.assertEqual(first["if_match"], '"rev-4"')
+        self.assertEqual(first["body"], {"outcome": "performed", "result": {"sent": True}})
+        self.assertEqual(second["if_match"], "*")
+        self.assertEqual(second["body"], {"outcome": "notPerformed"})
+
+    def test_reconcile_refuses_a_bad_outcome_before_any_request(self) -> None:
+        sdk = self.sdk(task_id="task-1")
+        for outcome in ("performd", "not_performed", ""):
+            with self.subTest(outcome=outcome), self.assertRaises(ValueError):
+                sdk.reconcile_operation(OPERATION_ID, outcome)
+        with self.assertRaises(ValueError):
+            sdk.reconcile_operation(OPERATION_ID, "notPerformed", result={"x": 1})
+        self.assertEqual(FakeOperationsHandler.requests, [])
+
+    # -- wait events -----------------------------------------------------------
+
+    def test_deliver_wait_event_sends_the_contract_version_after_negotiating(self) -> None:
+        FakeOperationsHandler.sdk_body = with_kinds("wait")
+
+        delivered = self.sdk().deliver_wait_event(
+            "deploy", "evt-1", {"sha": "abc"}, correlation="c-1"
+        )
+
+        self.assertEqual(delivered["disposition"], "created")
+        self.assertEqual(delivered["event"]["eventId"], "evt-1")
+        self.assertEqual(FakeOperationsHandler.requests[0]["path"], "/api/v1/sdk")
+        [post] = self.requests_to("POST", WAIT_EVENTS_PATH)
+        self.assertEqual(
+            post["body"],
+            {
+                "contractVersion": 1,
+                "event": "deploy",
+                "eventId": "evt-1",
+                "correlation": "c-1",
+                "payload": {"sha": "abc"},
+            },
+        )
+
+    def test_deliver_wait_event_without_payload_or_correlation(self) -> None:
+        self.sdk().deliver_wait_event("deploy", "evt-1")
+
+        [post] = self.requests_to("POST", WAIT_EVENTS_PATH)
+        self.assertEqual(
+            post["body"], {"contractVersion": 1, "event": "deploy", "eventId": "evt-1", "payload": None}
+        )
+
+    def test_deliver_wait_event_is_refused_without_the_contract(self) -> None:
+        FakeOperationsHandler.sdk_body = {"version": "1.0", "taskId": "task-1", "capabilities": []}
+
+        with self.assertRaises(UnsupportedContract):
+            self.sdk().deliver_wait_event("deploy", "evt-1")
+
+        self.assertEqual(self.requests_to("POST", WAIT_EVENTS_PATH), [])
+
+    def test_a_full_buffer_and_an_event_id_conflict_are_typed(self) -> None:
+        FakeOperationsHandler.wait_event_answers = [
+            (429, {"error": "event_buffer_full", "detail": "task-1 buffers at most 256 events"}),
+            (
+                409,
+                {
+                    "error": "operation_key_conflict",
+                    "detail": "evt-1 was delivered with other content",
+                    "field": "eventId",
+                },
+            ),
+        ]
+        sdk = self.sdk()
+
+        with self.assertRaises(OperationRejected) as full:
+            sdk.deliver_wait_event("deploy", "evt-1")
+        self.assertNotIsInstance(full.exception, BudgetExhausted)
+        self.assertEqual(full.exception.code, "event_buffer_full")
+        self.assertEqual(full.exception.status, 429)
+
+        with self.assertRaises(OperationRejected) as conflict:
+            sdk.deliver_wait_event("deploy", "evt-1")
+        self.assertEqual(conflict.exception.code, "operation_key_conflict")
+        self.assertEqual(conflict.exception.detail["field"], "eventId")
+
+    def test_list_wait_events_parses_buffered_and_consumed_events(self) -> None:
+        held = {"eventId": "evt-1", "event": "deploy", "payload": {"sha": "abc"}, "receivedAt": "t"}
+        consumed = {**held, "eventId": "evt-2", "consumedBy": OPERATION_ID, "consumedAt": "t2"}
+        FakeOperationsHandler.wait_events = [held, consumed]
+
+        events = self.sdk(task_id="task-1").list_wait_events()
+
+        self.assertEqual(events, [held, consumed])
+
+    # -- error codes -----------------------------------------------------------
+
+    def test_contract_error_codes_follow_the_contract_order(self) -> None:
+        self.assertEqual(len(CONTRACT_ERROR_CODES), 25)
+        self.assertEqual(len(set(CONTRACT_ERROR_CODES)), 25)
+        self.assertEqual(
+            CONTRACT_ERROR_CODES[-4:],
+            ("effect_ambiguous", "wait_timed_out", "event_buffer_full", "not_registered"),
+        )
+
+    def test_the_gw2_codes_are_recognised_as_contract_errors(self) -> None:
+        FakeOperationsHandler.sdk_body = with_kinds("workflow")
+        sdk = self.sdk()
+        for code, status in (
+            ("effect_ambiguous", 409),
+            ("wait_timed_out", 408),
+            ("not_registered", 400),
+        ):
+            with self.subTest(code=code):
+                FakeOperationsHandler.start_refusal = (status, {"error": code, "detail": "d"})
+                with self.assertRaises(OperationRejected) as refused:
+                    sdk.start_operation({"kind": "workflow", "key": "k", "command": "x"})
+                self.assertEqual(refused.exception.code, code)
+                self.assertEqual(refused.exception.status, status)
+
+    def test_wait_raises_for_an_effect_ambiguous_block(self) -> None:
+        FakeOperationsHandler.wait_statuses = ["blocked"]
+        FakeOperationsHandler.wait_extra = {
+            "error": {"error": "effect_ambiguous", "detail": "response never came"},
+            "pinned": {"name": "notify-n8n", "digest": "sha256:01", "idempotent": False},
+        }
+
+        with self.assertRaises(OperationNotSucceeded) as settled:
+            self.sdk(task_id="task-1").wait_operation(OPERATION_ID)
+
+        self.assertEqual(settled.exception.operation["error"]["error"], "effect_ambiguous")
+        self.assertEqual(settled.exception.operation["pinned"]["name"], "notify-n8n")
 
 
 if __name__ == "__main__":

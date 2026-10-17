@@ -121,6 +121,29 @@ pub async fn install(
             "bot_email_address is required".to_string(),
         ));
     }
+    // An agent mailbox on this deployment's own inbound mail domain
+    // (`{slug}.{purpose}@{mail-domain}`) is not an IMAP mailbox: inbound
+    // purpose dispatch hands mail for it to the email install whose
+    // `bot_email_address` it is, across tenants
+    // (`inbound_email::handlers::EmailChannelHandler`). Letting any tenant
+    // admin claim such an address here would let them receive another
+    // user's agent mail, or block it by making the mailbox ambiguous.
+    // Agent mailboxes are provisioned by the deployment, not by this
+    // endpoint.
+    if matches!(
+        crate::inbound_email::envelope::EnvelopeRecipient::route(
+            req.bot_email_address.trim(),
+            state.inbound_email.settings().address_template.as_ref(),
+        )
+        .route,
+        crate::inbound_email::envelope::RecipientRoute::Mailbox(_)
+    ) {
+        return Err(ServerError::BadRequest(
+            "bot_email_address is an agent mailbox of this deployment's inbound mail domain; \
+             it cannot be installed as an IMAP mailbox"
+                .to_string(),
+        ));
+    }
     if req.imap_host.trim().is_empty() || req.smtp_host.trim().is_empty() {
         return Err(ServerError::BadRequest(
             "imap_host and smtp_host are required".to_string(),

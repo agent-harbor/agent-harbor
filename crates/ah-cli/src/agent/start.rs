@@ -166,6 +166,339 @@ pub(crate) fn local_agent_executor(agent: AgentSoftware) -> Option<Box<dyn Agent
     })
 }
 
+/// The notification-hook launch for `agent` (agent notification channel M4,
+/// `native-hook`; `specs/Agent-Notification-Channel.md` § "Tiers"), or `None`
+/// for an agent `ah agent start` launches without a hook contract.
+///
+/// The hook command runs `ah_binary` (this `ah`); with none there is nothing
+/// to install. The agent's version is detected here because the adapter
+/// installs the hook only for a version the contract was verified against: a
+/// failed or timed-out probe ([`probe_agent_version`]) passes `None`, which
+/// the adapter treats as unverified and degrades rather than assuming the
+/// contract holds. The probed version travels in the launch config
+/// ([`AgentLaunchConfig::notification_hook`]), and the request-capture path
+/// reuses it instead of probing a second time.
+///
+/// `binding` ([`notification_hook_binding`]) fixes the session the installed
+/// hook drains; `None` leaves the hook to its environment fallback.
+pub(crate) async fn notification_hook_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    ah_binary: Option<PathBuf>,
+    binding: Option<ah_agents::notification_capability::HookBinding>,
+) -> Option<ah_agents::notification_capability::NotificationHookLaunch> {
+    if !matches!(agent, AgentSoftware::Codex | AgentSoftware::Gemini) {
+        return None;
+    }
+    let ah_binary = ah_binary?;
+    let version = probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await;
+    let launch =
+        ah_agents::notification_capability::NotificationHookLaunch::new(ah_binary, version);
+    Some(match binding {
+        Some(binding) => launch.bound_to(binding),
+        None => launch,
+    })
+}
+
+/// The session binding for this launch's notification hook: `session_id` and
+/// the daemon database holding its queue (`database`, as
+/// `agent::monitor::session_database_path` resolved it), made absolute, and
+/// the organization `tenant` the launch runs in. The organization reaches only
+/// the environment form of the binding (Gemini CLI, whose strict hook-env
+/// sanitization redacts `AH_TENANT_ID`), never a hook command line.
+///
+/// It must be computed **before** [`scrub_internal_env_vars`]: the database is
+/// named by `AH_DAEMON_DB_PATH` / `AH_HOME`, which the scrub removes — and
+/// whose removal from the agent is exactly why the hook cannot find its queue
+/// on its own (`ah_agents::notification_capability::hook`, "Binding the hook
+/// to its session").
+///
+/// `None` — no session, no database path, or a value that cannot be bound
+/// (logged) — installs the unbound hook, which falls back to the environment.
+pub(crate) fn notification_hook_binding(
+    session_id: Option<&str>,
+    database: anyhow::Result<PathBuf>,
+    tenant: &str,
+) -> Option<ah_agents::notification_capability::HookBinding> {
+    let session_id = session_id?;
+    let database = match database.and_then(|path| Ok(std::path::absolute(path)?)) {
+        Ok(database) => database,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id,
+                "no daemon database to bind the notification hook to; it falls back to its \
+                 environment: {error:#}"
+            );
+            return None;
+        }
+    };
+    match ah_agents::notification_capability::HookBinding::new(session_id, database)
+        .and_then(|binding| binding.with_tenant(tenant))
+    {
+        Ok(binding) => Some(binding),
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                "not binding the notification hook; it falls back to its environment: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// Bind the hook to the drain endpoint an enclosing launcher hosts for its
+/// session (`socket`, from [`crate::notification_drain::inherited_endpoint`],
+/// which already checked the session matches). A socket the binding cannot
+/// carry is logged and leaves the binding as it was.
+pub(crate) fn reuse_inherited_drain_endpoint(
+    binding: Option<ah_agents::notification_capability::HookBinding>,
+    socket: &Path,
+) -> Option<ah_agents::notification_capability::HookBinding> {
+    let binding = binding?;
+    match binding.clone().with_endpoint(socket) {
+        Ok(bound) => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                socket = %socket.display(),
+                "binding the notification hook to the drain endpoint its enclosing launcher hosts"
+            );
+            Some(bound)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "not reusing the inherited drain endpoint; the hook keeps the database route: \
+                 {error}"
+            );
+            Some(binding)
+        }
+    }
+}
+
+/// Bind the session-scoped notification drain endpoint for `binding`'s
+/// session (`crate::notification_drain`) and add its socket to the binding.
+///
+/// The endpoint's scope is taken from the binding itself — its session, its
+/// organization (else [`super::monitor::authenticated_org`]) and its database —
+/// so the hook and its endpoint cannot disagree about which queue they drain.
+/// A failure to bind is logged and leaves the binding as it was: the hook then
+/// keeps the direct database route, and the launch proceeds, because the
+/// agent's work is not the notification.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_notification_drain_endpoint(
+    binding: Option<ah_agents::notification_capability::HookBinding>,
+) -> (
+    Option<ah_agents::notification_capability::HookBinding>,
+    Option<crate::notification_drain::NotificationDrainEndpoint>,
+) {
+    use crate::notification_drain::{NotificationDrainEndpoint, NotificationDrainScope};
+
+    let Some(binding) = binding else {
+        return (None, None);
+    };
+    let scope = NotificationDrainScope {
+        session_id: binding.session_id().to_string(),
+        org_id: binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        database: binding.database().to_path_buf(),
+    };
+    let endpoint = match NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => endpoint,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "could not bind the notification drain endpoint; the hook keeps the database \
+                 route, which a static sandbox denies: {error:#}"
+            );
+            return (Some(binding), None);
+        }
+    };
+    match binding.clone().with_endpoint(endpoint.socket_path()) {
+        Ok(bound) => (Some(bound), Some(endpoint)),
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_hook_install",
+                session_id = binding.session_id(),
+                "not binding the hook to its drain endpoint; it keeps the database route: {error}"
+            );
+            (Some(binding), None)
+        }
+    }
+}
+
+/// The longest `ah agent start` waits for an agent's `--version` probe. A
+/// native binary answers in milliseconds and a Node-based one (Gemini CLI) in
+/// one or two seconds on a cold cache; past this bound the binary is treated
+/// as having reported nothing, so a hung wrapper delays the launch by at most
+/// this much instead of blocking it.
+pub(crate) const AGENT_VERSION_PROBE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(15);
+
+/// Ask the agent binary for its version, bounded by `timeout`, and never fail
+/// the launch over it: an error or a timeout is logged and answered with
+/// `None`, which every consumer treats as "unknown" (the notification hook
+/// degrades; request capture stamps no version).
+///
+/// The probe runs `<agent> --version` in the launcher's own environment,
+/// before the session's sandbox or interposition is applied — as `ah health`
+/// does — because it runs before the session exists. The adapters spawn it
+/// with `kill_on_drop`, so a probe abandoned at the timeout does not leave the
+/// binary running.
+pub(crate) async fn probe_agent_version(
+    executor: &dyn AgentExecutor,
+    timeout: std::time::Duration,
+) -> Option<String> {
+    match tokio::time::timeout(timeout, executor.detect_version()).await {
+        Ok(Ok(version)) => Some(version.version),
+        Ok(Err(error)) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "agent_version_probe",
+                agent = executor.name(),
+                "could not detect the agent's version; treating it as unknown: {error}"
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "agent_version_probe",
+                agent = executor.name(),
+                timeout_secs = timeout.as_secs_f64(),
+                "the agent's --version probe did not answer in time; treating the version as \
+                 unknown"
+            );
+            None
+        }
+    }
+}
+
+/// The capability-record agent type of `agent`, for the agents that have one.
+fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
+    use ah_core::AgentType;
+    Some(match agent {
+        AgentSoftware::Claude => AgentType::ClaudeCode,
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => AgentType::Codex,
+        AgentSoftware::Gemini => AgentType::Gemini,
+        AgentSoftware::Qwen => AgentType::Qwen,
+        AgentSoftware::Opencode => AgentType::OpenCode,
+        AgentSoftware::Goose => AgentType::Goose,
+        AgentSoftware::Grok => AgentType::Grok,
+        AgentSoftware::Copilot => AgentType::Copilot,
+        AgentSoftware::AntiGravity => AgentType::AntiGravity,
+        _ => return None,
+    })
+}
+
+/// The first-response `ah agent monitor` bootstrap for this launch (Agent
+/// Notification Channel M9, `native-stream`;
+/// `specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+/// bootstrap"): the spec the LLM API proxy is handed, and what the agent must
+/// be launched with for it to work
+/// ([`ah_agents::notification_capability::MonitorBootstrapLaunch`]) — or
+/// `None` when the session will not get one.
+///
+/// It needs all of: an LLM API proxy in the session's path (`proxied` — the
+/// bootstrap is the proxy's), an agent whose capability record verifies a
+/// background stream-watching tool for the version it reports, the session
+/// binding (`binding`, from [`notification_hook_binding`]: the session id, the
+/// absolute daemon database the environment scrub would otherwise hide from
+/// the monitor, and the organization the session belongs to, which the proxy
+/// reads the session's monitor presence in), and this `ah` (`ah_binary`) for
+/// the command.
+///
+/// For an agent whose requests name their conversation (Claude Code's
+/// `X-Claude-Code-Session-Id`), a fresh conversation id is minted here: the
+/// adapter starts the agent under it (`--session-id`) and the proxy bootstraps
+/// only that conversation — never a sub-agent's, nor a nested agent process's
+/// that inherited the proxy's environment.
+///
+/// The agent's `--version` is probed only for an agent that has a verified
+/// row at all and only when proxied, so a launch the bootstrap cannot apply to
+/// pays nothing. A failed or timed-out probe reports no version, and an
+/// unreported version degrades — logged with the record's reason — rather than
+/// assuming the contract holds. `probed_version` lets a caller that already
+/// probed (the notification hook) skip the second run.
+pub(crate) async fn monitor_bootstrap_for_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    ah_binary: Option<PathBuf>,
+    binding: Option<&ah_agents::notification_capability::HookBinding>,
+    proxied: bool,
+    probed_version: Option<Option<String>>,
+) -> Option<(
+    ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+    ah_agents::notification_capability::MonitorBootstrapLaunch,
+)> {
+    use ah_agents::notification_capability::{
+        MonitorBootstrapLaunch, StreamTier, VERIFIED_STREAM_WATCH_TOOLS, monitor_bootstrap_spec,
+        notification_capability,
+    };
+    if !proxied {
+        return None;
+    }
+    let agent_type = notification_agent_type(agent)?;
+    let key = ah_agents::agent_compaction::capability::agent_key(&agent_type);
+    if !VERIFIED_STREAM_WATCH_TOOLS.iter().any(|row| row.agent == key) {
+        return None;
+    }
+    let (Some(binding), Some(ah_binary)) = (binding, ah_binary) else {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            "no session binding or ah binary for the ah agent monitor bootstrap; the session \
+             is not bootstrapped"
+        );
+        return None;
+    };
+    let version = match probed_version {
+        Some(version) => version,
+        None => probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await,
+    };
+    let capability = notification_capability(&agent_type, version.as_deref());
+    let ledger = crate::agent_launchers::request_capture_out_dir(agent, binding.session_id())
+        .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE);
+    let conversation_id = matches!(
+        &capability.stream,
+        StreamTier::Verified {
+            conversation: Some(_),
+            ..
+        }
+    )
+    .then(|| uuid::Uuid::new_v4().to_string());
+    let Some(spec) = monitor_bootstrap_spec(
+        &capability,
+        &ah_binary,
+        binding,
+        Some(ledger),
+        conversation_id,
+    ) else {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "monitor_bootstrap",
+            agent = executor.name(),
+            reason = capability
+                .stream_degradation()
+                .unwrap_or_else(|| "the session binding names no organization".to_string()),
+            "the agent's background stream-watching tool is not verified for this version, or \
+             the session cannot be bound to it; the session is not bootstrapped"
+        );
+        return None;
+    };
+    let launch = MonitorBootstrapLaunch::for_spec(&capability, &spec);
+    Some((spec, launch))
+}
+
 /// Every agent `ah agent start` can run locally — for the questions that are
 /// about all of them at once, such as which configuration directories hold
 /// credentials a branch view must leave live
@@ -1290,6 +1623,22 @@ impl ProxyProviderKind {
         }
     }
 
+    /// The upstream provider repository policy names this proxy provider by
+    /// (`allowed-providers`). OpenRouter is an aggregator whose upstream is a
+    /// per-model fact, so it is `Openrouter`, permitted only where the policy
+    /// names it.
+    fn upstream_provider(self) -> Option<ah_credentials::config::UpstreamLlmProvider> {
+        use ah_credentials::config::UpstreamLlmProvider as P;
+        Some(match self {
+            Self::OpenAi => P::Openai,
+            Self::Anthropic => P::Anthropic,
+            Self::Google => P::Google,
+            Self::GitHub => P::Github,
+            Self::Cursor => P::Cursor,
+            Self::OpenRouter => P::Openrouter,
+        })
+    }
+
     fn base_url(self) -> &'static str {
         match self {
             Self::OpenAi => "https://api.openai.com/v1",
@@ -1708,6 +2057,34 @@ impl HomeIsolationMode {
     }
 }
 
+/// What a launch knows about its session's durable account affinity
+/// (`RAR4`; see [`crate::agent::session_affinity`]).
+#[derive(Clone, Debug, Default)]
+pub struct LaunchAffinityState {
+    /// Live AH-managed sessions per account, for scored selection.
+    pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// A continuation's persisted affinity: its cumulative repository LLM
+    /// policy narrows the account resolution, the proxy's permitted accounts
+    /// and its switching alternates.
+    pub persisted: Option<ah_domain_types::SessionAccountAffinity>,
+    /// The account a continuation re-bound (its persisted account, or the
+    /// permitted fallback), resolved as if passed with `--account`.
+    pub rebound_account: Option<String>,
+    /// The daemon session registry row this launch runs (`RAR5`): the LLM API
+    /// proxy re-binds its `associated_account` on a runtime switch, records
+    /// the wait-out events and parks it until a rate-limit reset.
+    pub registry: Option<SessionRegistryRef>,
+}
+
+/// Where a launched session's durable row lives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionRegistryRef {
+    /// The daemon database.
+    pub database: PathBuf,
+    /// The session's id.
+    pub session_id: String,
+}
+
 /// Agent start command arguments
 #[derive(Args, Clone)]
 pub struct AgentStartArgs {
@@ -1802,6 +2179,15 @@ pub struct AgentStartArgs {
     /// LLM API proxy URL to use for routing requests
     #[arg(long, value_name = "URL")]
     pub llm_api_proxy_url: Option<String>,
+
+    /// Wait out a rate/usage limit (5-hour session or weekly) on the session's
+    /// account when its reset is at most this far away, instead of switching
+    /// accounts: integer minutes or a duration (`15m`, `1h30m`, `90s`); `0`
+    /// always switches when a permitted alternate exists. Overrides
+    /// `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` and
+    /// `[credentials.switching] wait-out-session-limit-up-to` (default 15m).
+    #[arg(long, value_name = "DURATION")]
+    pub wait_out_session_limit_up_to: Option<String>,
 
     /// Working copy mode
     #[arg(long, value_enum, default_value = "isolated")]
@@ -2111,6 +2497,21 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub extra_mcp_servers: Vec<ah_domain_types::mcp::McpServerConfig>,
 
+    /// The first-response `ah agent monitor` bootstrap resolved for this
+    /// launch (Agent Notification Channel M9; [`monitor_bootstrap_for_launch`]),
+    /// handed to the LLM API proxy the session's traffic passes: the
+    /// transparent-capture wrapper's `--monitor-bootstrap`, or a managed proxy
+    /// session's `monitor_bootstrap`. Resolved by `run` before the environment
+    /// scrub, not a flag.
+    #[arg(skip)]
+    pub monitor_bootstrap: Option<ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec>,
+
+    /// The launch's durable account affinity (`RAR4`), filled by `run` from the
+    /// daemon session registry before credentials are resolved (not a CLI
+    /// flag).
+    #[arg(skip)]
+    pub launch_affinity: LaunchAffinityState,
+
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
     /// When set, the agent runs directly without being wrapped in an `ah agent record`
@@ -2228,6 +2629,27 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     // test code calling `best_effort_kill_all_ah_tmux_sessions()` or
     // `take_exit_request()` would kill live agent panes on the production socket.
     "AH_TMUX_SOCKET",
+    // A notification hook's session binding, carried in an agent process's
+    // environment (Gemini CLI): an inherited one names the ENCLOSING
+    // session, and the hook honours it before `AH_SESSION_ID`, so a nested
+    // agent would drain its parent's queue. The adapter sets this launch's
+    // own binding on the agent command.
+    ah_agents::notification_capability::BOUND_SESSION_ENV,
+    ah_agents::notification_capability::BOUND_DATABASE_ENV,
+    ah_agents::notification_capability::BOUND_TENANT_ENV,
+    // An inherited drain endpoint is scoped to the enclosing session; the
+    // hook honours it only with the bound session above, which is scrubbed
+    // too, but a stale name must not reach a nested agent at all.
+    ah_agents::notification_capability::BOUND_ENDPOINT_ENV,
+    // The drain endpoint an enclosing `ah sandbox` hands this launch. It is
+    // read (and reused for a matching session) before the scrub; the agent
+    // reaches it only through its hook binding.
+    crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+    crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+    // A session declaration for `ah sandbox`: inherited by the agent, it would
+    // make every `ah sandbox` the agent runs host a drain endpoint for that
+    // session without the agent having declared one.
+    crate::notification_drain::ENV_SANDBOX_SESSION_ID,
 ];
 
 /// Scrub AH-internal env vars so they don't leak to agent-spawned child processes.
@@ -2310,6 +2732,12 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_MONITORING",
     "AH_MONITORING_CAPABILITIES",
     "AH_NOTIFICATION_SOCKET",
+    // The organization the session was bootstrapped for. Not a control-plane
+    // secret — it names the session's own tenant — and the in-session readers
+    // of the notification queue (`ah agent monitor`, the notification hook)
+    // and its producers resolve the session within it, so dropping it would
+    // make a non-default-tenant session invisible to its own agent.
+    "AH_TENANT_ID",
     "AH_STATIC_INTERCEPT",
     "AH_STATIC_SYSCALL_INTERCEPTION_METHOD",
 ];
@@ -2876,6 +3304,16 @@ impl AgentStartArgs {
             .session_id
             .clone()
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4()));
+        // The version `notification_hook_launch` already probed for this
+        // launch, if it did; request capture reuses it below rather than
+        // running the agent's `--version` a second time.
+        let probed_version = config
+            .notification_hook
+            .as_ref()
+            .map(|hook| hook.agent_version.clone())
+            .or_else(|| {
+                self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
+            });
         let mut prepared = agent.prepare_launch(config).await?;
         if !capture_requested {
             return Ok((prepared, false));
@@ -2920,7 +3358,10 @@ impl AgentStartArgs {
         // `capture-agent-request-fixtures from-log`). Best-effort: a failed or
         // slow probe simply omits the version (recorded as empty) rather than
         // aborting the launch.
-        let agent_version = agent.detect_version().await.ok().map(|v| v.version);
+        let agent_version = match probed_version {
+            Some(version) => version,
+            None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
+        };
         let custom_backend = self.custom_llm_api_capture_backend(agent_software);
         let wrapped = match custom_backend {
             Some(backend) => {
@@ -2947,6 +3388,12 @@ impl AgentStartArgs {
                 "Request capture was requested but no transparent capture wrapper was available"
             );
             return Ok((prepared, false));
+        };
+        // Agent Notification Channel M9: the wrapper's MITM is the proxy this
+        // session's traffic passes, so it carries the monitor bootstrap.
+        let proxy_args = match &self.monitor_bootstrap {
+            Some(spec) => crate::agent_launchers::with_monitor_bootstrap_args(proxy_args, spec),
+            None => proxy_args,
         };
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
@@ -5064,6 +5511,7 @@ impl AgentStartArgs {
         });
 
         Ok(CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -5399,6 +5847,10 @@ impl AgentStartArgs {
         // Capture once: the workload environment deliberately loses AH_HOME and
         // AH_DAEMON_DB_PATH before sandbox construction and lifecycle callbacks.
         let report_store = crate::session_report::launch_reports_dir();
+        // RAR4: the daemon session registry this launch reads its account
+        // affinity and the live per-account load from.
+        let daemon_db_path =
+            crate::agent::session_affinity::LaunchAccountAffinity::daemon_db_path();
         let mut launch_preparation = crate::session_settle::LaunchPreparation::new(
             report_store.clone(),
             self.session_id.clone(),
@@ -5486,8 +5938,45 @@ impl AgentStartArgs {
         let (prepared_workspace, handed_over_workspace) =
             self.settle_launch_workspace(attached_branch, delegated_scope).await?;
 
+        // The repository LLM policy of the session's governed repositories
+        // (RAR3): every credential choice below — the launch account, the
+        // proxy's provider and its switching alternates — stays inside it.
+        let repo_llm_policy = self.resolve_repo_llm_policy().await?;
+
+        // RAR4: durable session-to-account affinity. A continuation (a resume
+        // after `Session::deliver` or a daemon/host crash, a `switch-os`
+        // target) re-binds its persisted account instead of re-running
+        // selection; every launch scores accounts by their live load.
+        let launch_affinity = crate::agent::session_affinity::LaunchAccountAffinity::open(
+            daemon_db_path.as_deref(),
+            self.session_id.as_deref(),
+        )
+        .await;
+        let session_record = launch_affinity.record().await;
+        self.prepare_launch_affinity(&launch_affinity, session_record.as_ref()).await?;
+        // RAR5: the proxy session records runtime account switches and
+        // wait-outs on this row.
+        if let (Some(database), Some(record)) = (daemon_db_path.as_ref(), session_record.as_ref()) {
+            self.launch_affinity.registry = Some(SessionRegistryRef {
+                database: database.clone(),
+                session_id: record.id.clone(),
+            });
+        }
+
         // Resolve credentials account if --account specified or defaults available
-        let resolved_credentials = self.resolve_credentials().await?;
+        let resolved_credentials = self.resolve_credentials(repo_llm_policy.as_ref()).await?;
+        if let (Some(record), ResolvedCredentials::Account(account)) =
+            (session_record.as_ref(), &resolved_credentials)
+        {
+            if let Err(error) =
+                launch_affinity.record_launch(record, account, repo_llm_policy.as_ref()).await
+            {
+                tracing::warn!(
+                    session_id = %record.id,
+                    "Could not record the session's account binding: {error:#}"
+                );
+            }
+        }
 
         // Determine effective agent: account's agent type takes precedence if specified
         let agent_software = effective_agent_for_account(self.agent, &resolved_credentials);
@@ -5685,7 +6174,99 @@ impl AgentStartArgs {
         // credentials. This is required for local and remote proxy launches.
         let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
 
-        self.apply_reporting_launch_config(&config);
+        // The session's notification readers are bound to it here, while
+        // `AH_HOME` and `AH_DAEMON_DB_PATH` still name its database: the scrub
+        // below removes them from the agent, so a reader that looked for them
+        // would find nothing on most launch paths.
+        let session_binding = self.bind_launch_session(
+            &config,
+            super::monitor::session_database_path(),
+            &super::monitor::authenticated_org(),
+        );
+
+        // Agent notification channel M4 (`native-hook`): for an agent with a
+        // hook contract, ask its adapter to install the notification hook.
+        // The adapter installs it only for an agent version the contract was
+        // verified against, so the version is detected here and handed over.
+        //
+        // The hook's drain advances a cursor in the daemon database, a write a
+        // sandbox may deny the agent (the static Linux posture always does).
+        // So a launch that builds a Linux local sandbox — and spawns and
+        // waits on the agent, which keeps this process alive for the whole
+        // session — serves a drain endpoint scoped to exactly this session
+        // from outside the sandbox and binds the hook to it
+        // (`crate::notification_drain`). It is bound here, before the hook is
+        // installed, because its path is part of the install-time binding; the
+        // sandbox arm below carries its directory in, and it is dropped — the
+        // socket and its directory removed — when `run` returns. Every other
+        // arm `exec`s or does not sandbox, so its hook keeps the database
+        // route the agent's own privileges allow.
+        //
+        // An enclosing launcher may already host one: `ah sandbox` binds a
+        // drain endpoint outside the sandbox it builds (the static posture's
+        // only launcher), and this process — inside that sandbox — could not
+        // serve the drain itself, because its own write is denied too. So an
+        // endpoint handed down for exactly this session is reused, and wins
+        // over binding one here (`crate::notification_drain`, "Hosted by the
+        // launcher that builds the sandbox"). Read before the scrub below
+        // removes the hand-off names from the agent.
+        let inherited_drain_socket = session_binding.as_ref().and_then(|binding| {
+            crate::notification_drain::inherited_endpoint(binding.session_id(), |name| {
+                std::env::var(name).ok()
+            })
+        });
+        let session_binding = match inherited_drain_socket.as_deref() {
+            Some(socket) => reuse_inherited_drain_endpoint(session_binding, socket),
+            None => session_binding,
+        };
+        #[cfg(target_os = "linux")]
+        let (session_binding, notification_drain_endpoint) = if inherited_drain_socket.is_none()
+            && self.sandbox
+            && self.sandbox_type == "local"
+            && matches!(agent_software, AgentSoftware::Codex | AgentSoftware::Gemini)
+        {
+            bind_notification_drain_endpoint(session_binding)
+        } else {
+            (session_binding, None)
+        };
+        if let Some(hook) = notification_hook_launch(
+            agent_software,
+            agent.as_ref(),
+            std::env::current_exe().ok(),
+            session_binding.clone(),
+        )
+        .await
+        {
+            config = config.notification_hook(hook);
+        }
+
+        // Agent notification channel M9 (`native-stream`): for an agent whose
+        // background stream-watching tool is verified, the LLM API proxy the
+        // session passes starts `ah agent monitor` under that tool on the
+        // first request. Resolved here, while the binding is at hand; handed
+        // to the proxy below (managed proxy) or by the capture wrapper.
+        //
+        // The agent is launched for it too: the adapter starts the conversation
+        // under the id the spec pinned and allows exactly the bootstrapped
+        // command (`AgentLaunchConfig::monitor_bootstrap`).
+        let proxied = self.llm_api_proxy_url.is_some()
+            || self.request_capture_should_wrap_agent(agent_software);
+        self.monitor_bootstrap = match monitor_bootstrap_for_launch(
+            agent_software,
+            agent.as_ref(),
+            std::env::current_exe().ok(),
+            session_binding.as_ref(),
+            proxied,
+            config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
+        )
+        .await
+        {
+            Some((spec, launch)) => {
+                config = config.monitor_bootstrap(launch);
+                Some(spec)
+            }
+            None => None,
+        };
 
         // Handle LLM API proxy configuration.
         if let Some(proxy_url) = &self.llm_api_proxy_url {
@@ -5701,12 +6282,21 @@ impl AgentStartArgs {
                         agent.as_ref(),
                         agent_software,
                         &resolved_credentials,
+                        repo_llm_policy.as_ref(),
                     )
                 },
             )
             .await?;
             config = config.api_server(proxy_url.clone());
             config = config.api_key(session_api_key);
+        }
+
+        // RAR4: a resumed session's credentials (and its proxy, seeded with
+        // the persisted policy) are in place — Resuming -> Live.
+        if self.launch_affinity.rebound_account.is_some() {
+            if let Some(record) = session_record.as_ref() {
+                launch_affinity.mark_live(&record.id).await;
+            }
         }
 
         // Request broker (M3 sudo + EG0/EG2a domain): the ONE guest↔host request
@@ -6331,6 +6921,28 @@ impl AgentStartArgs {
                          directory read-only"
                     );
                     ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
+                }
+                // The notification hook's drain endpoint, bound before the
+                // hook was installed (see where `session_binding` is computed).
+                // Without its directory the hook inside cannot connect, falls
+                // back to the database, and in a static posture that write is
+                // denied.
+                let drain_dir = notification_drain_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_dir().to_path_buf())
+                    .or_else(|| {
+                        inherited_drain_socket
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(Path::to_path_buf)
+                    });
+                if let Some(drain_dir) = drain_dir {
+                    tracing::info!(
+                        socket_dir = %drain_dir.display(),
+                        "Linux sandbox: carrying the notification drain endpoint's directory \
+                         read-only"
+                    );
+                    ipc_endpoint_dirs.push(drain_dir);
                 }
                 if let Some(socket) = session_fork_socket.as_ref() {
                     if let Some(dir) = socket.parent() {
@@ -6989,13 +7601,20 @@ impl AgentStartArgs {
         }
     }
 
-    /// Prepare a session with the LLM API proxy
+    /// Prepare a session with the LLM API proxy.
+    ///
+    /// Under a repository LLM policy (RAR3) the proxy session is confined to
+    /// it: the provider the proxy routes the session's models to must be an
+    /// allowed provider, static switching alternates are only permitted
+    /// accounts, and the dynamic credential source carries the permitted
+    /// account list so a mid-session reload cannot pick up an excluded one.
     async fn prepare_proxy_session(
         &self,
         proxy_url: &str,
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<String> {
         // Generate or use provided API key for session
         let session_api_key = self.llm_api_key.clone().unwrap_or_else(|| {
@@ -7004,8 +7623,29 @@ impl AgentStartArgs {
         });
 
         let credential_materials = self
-            .proxy_credential_materials(agent, agent_software, resolved_credentials)
+            .proxy_credential_materials(
+                agent,
+                agent_software,
+                resolved_credentials,
+                repo_llm_policy,
+            )
             .await?;
+
+        // Proxy model routing: every model mapping below routes to this one
+        // provider, so it must be one the governed repositories allow.
+        if let Some(policy) = repo_llm_policy {
+            let provider = credential_materials.provider_kind.upstream_provider();
+            if !policy.permits_provider(provider) {
+                anyhow::bail!(
+                    "{}: the LLM API proxy would route this session to {}, which the session's \
+                     governed repositories [{}] do not allow (allowed providers: {})",
+                    ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+                    credential_materials.provider_kind.name(),
+                    policy.governed_repositories.join(", "),
+                    policy.allowed_providers.join(", ")
+                );
+            }
+        }
 
         let provider_name = credential_materials.provider_kind.name();
         let base_url = credential_materials.provider_kind.base_url();
@@ -7038,6 +7678,20 @@ impl AgentStartArgs {
         let auto_switch_enabled =
             alternate_credential_count > 0 || dynamic_credential_source_enabled;
 
+        // RAR5: the wait-out threshold and the session the proxy session
+        // serves, so a rate/usage limit is waited out or switched within the
+        // session's policy, and the switch re-binds its durable account.
+        let wait_out = self.resolved_wait_out()?;
+        let rate_limit_wait_out = llm_api_proxy::rate_limit_wait::RateLimitWaitSettings {
+            wait_out_session_limit_up_to_secs: Some(wait_out.threshold.as_secs()),
+            agent: Some(agent_software),
+        };
+        let session_account_binding = self.proxy_session_account_binding(
+            &credential_materials,
+            resolved_credentials,
+            repo_llm_policy,
+        );
+
         // Prepare session with proxy using new API format
         let client = Client::new();
         let prepare_url = format!("{}/prepare-session", proxy_url.trim_end_matches('/'));
@@ -7056,7 +7710,12 @@ impl AgentStartArgs {
             ],
             "model_mappings": model_mappings,
             "default_provider": provider_name,
-            "auto_switch_enabled": auto_switch_enabled
+            "auto_switch_enabled": auto_switch_enabled,
+            "rate_limit_wait_out": rate_limit_wait_out,
+            "session_account_binding": session_account_binding,
+            // Agent Notification Channel M9: the proxy bootstraps `ah agent
+            // monitor` on this session's first request (`null`: it does not).
+            "monitor_bootstrap": self.monitor_bootstrap
         });
 
         let response = client
@@ -7093,11 +7752,81 @@ impl AgentStartArgs {
         Ok(session_api_key)
     }
 
+    /// The launch's `wait-out-session-limit-up-to` (flag, then
+    /// `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`, then the merged
+    /// configuration, then 15m).
+    fn resolved_wait_out(&self) -> anyhow::Result<crate::agent::wait_out::ResolvedWaitOut> {
+        use crate::agent::wait_out::{
+            WAIT_OUT_ENV, configured_wait_out, resolve_wait_out_threshold,
+        };
+        let env = std::env::var(WAIT_OUT_ENV).ok();
+        // The configuration is only consulted when neither override is set.
+        let config = if self.wait_out_session_limit_up_to.is_none()
+            && env.as_deref().is_none_or(|value| value.trim().is_empty())
+        {
+            let start = match &self.cwd {
+                Some(cwd) => cwd.clone(),
+                None => std::env::current_dir().context("reading the working directory")?,
+            };
+            let root = config_core::paths::discover_repo_root(&start).unwrap_or(start);
+            crate::config::load_config(Some(&root.to_string_lossy()), None, None)
+                .context("loading credentials.switching.wait-out-session-limit-up-to")?
+                .resolved_json
+        } else {
+            serde_json::Value::Null
+        };
+        let resolved = resolve_wait_out_threshold(
+            self.wait_out_session_limit_up_to.as_deref(),
+            env.as_deref(),
+            configured_wait_out(&config),
+        )?;
+        tracing::info!(
+            threshold_secs = resolved.threshold.as_secs(),
+            source = ?resolved.source,
+            "Resolved wait-out-session-limit-up-to for the session's credential switcher"
+        );
+        Ok(resolved)
+    }
+
+    /// The `/prepare-session` `session_account_binding`: the session row the
+    /// proxy session updates and the policy it switches within. `None` for an
+    /// environment-credential launch (no stored account to bind).
+    fn proxy_session_account_binding(
+        &self,
+        credential_materials: &ProxyCredentialSessionMaterials,
+        resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> Option<llm_api_proxy::rate_limit_wait::SessionAccountBinding> {
+        let ResolvedCredentials::Account(account) = resolved_credentials else {
+            return None;
+        };
+        let registry = self.launch_affinity.registry.clone();
+        Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
+            session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
+            database: registry.map(|registry| registry.database),
+            org_id: None,
+            associated_account: Some(credential_materials.primary_account_name.clone()),
+            provider: credential_materials
+                .provider_kind
+                .upstream_provider()
+                .map(|provider| provider.id().to_string()),
+            permitted_accounts: Self::proxy_permitted_accounts(
+                account.as_ref(),
+                repo_llm_policy,
+                self.launch_affinity.persisted.as_ref(),
+            ),
+            preferred_accounts: repo_llm_policy
+                .map(|policy| policy.preferred_accounts.clone())
+                .unwrap_or_default(),
+        })
+    }
+
     async fn proxy_credential_materials(
         &self,
         agent: &dyn AgentExecutor,
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<ProxyCredentialSessionMaterials> {
         match resolved_credentials {
             ResolvedCredentials::Account(account) => {
@@ -7118,6 +7847,7 @@ impl AgentStartArgs {
                         account.as_ref(),
                         provider_kind,
                         primary.auth_mode,
+                        repo_llm_policy,
                     )
                     .await?;
                 let dynamic_credential_source = Some(self.proxy_dynamic_credential_source(
@@ -7125,6 +7855,7 @@ impl AgentStartArgs {
                     account.as_ref(),
                     provider_kind,
                     primary.auth_mode,
+                    repo_llm_policy,
                 )?);
                 Ok(ProxyCredentialSessionMaterials {
                     primary_account_name: account.name.clone(),
@@ -7159,6 +7890,7 @@ impl AgentStartArgs {
         primary_account: &ah_credentials::Account,
         provider_kind: ProxyProviderKind,
         auth_mode: AgentAuthMode,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<serde_json::Value> {
         let credentials_storage_path = credentials_config
             .storage_dir()
@@ -7181,7 +7913,52 @@ impl AgentStartArgs {
             "auth_mode": Self::proxy_auth_mode_str(auth_mode),
             "credentials_storage_path": credentials_storage_path,
             "primary_credential_path": primary_credential_path,
+            "permitted_accounts": Self::proxy_permitted_accounts(
+                primary_account,
+                repo_llm_policy,
+                self.launch_affinity.persisted.as_ref(),
+            ),
+            "preferred_accounts": repo_llm_policy
+                .map(|policy| policy.preferred_accounts.clone())
+                .unwrap_or_default(),
         }))
+    }
+
+    /// The account labels of `primary_account`'s agent that the repository
+    /// policy permits, for the proxy's dynamic credential reload; `None`
+    /// (unrestricted) without a policy. A continuation's persisted
+    /// (cumulative) policy narrows it further (`RAR4`): the resumed proxy is
+    /// seeded with the session's persisted `EffectiveRepoLlmPolicy`.
+    fn proxy_permitted_accounts(
+        primary_account: &ah_credentials::Account,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+        persisted: Option<&ah_domain_types::SessionAccountAffinity>,
+    ) -> Option<Vec<String>> {
+        let from_policy: Option<Vec<String>> = repo_llm_policy.map(|policy| {
+            policy
+                .permitted_for_agent(primary_account.agent.cli_arg())
+                .map(|account| account.name.clone())
+                .collect()
+        });
+        let persisted_accounts = persisted.and_then(|affinity| {
+            affinity.effective_allowed_accounts.as_ref().map(|allowed| {
+                let mut labels: Vec<String> = Vec::new();
+                for token in allowed {
+                    let label = ah_domain_types::account_label(token).to_string();
+                    if !labels.contains(&label) {
+                        labels.push(label);
+                    }
+                }
+                labels
+            })
+        });
+        match (from_policy, persisted_accounts) {
+            (Some(policy), Some(persisted)) => {
+                Some(policy.into_iter().filter(|name| persisted.contains(name)).collect())
+            }
+            (Some(policy), None) => Some(policy),
+            (None, persisted) => persisted,
+        }
     }
 
     async fn proxy_alternate_credentials(
@@ -7190,6 +7967,7 @@ impl AgentStartArgs {
         primary_account: &ah_credentials::Account,
         primary_provider_kind: ProxyProviderKind,
         primary_auth_mode: AgentAuthMode,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
     ) -> anyhow::Result<Vec<ProxyCredentialMaterial>> {
         let registry = ah_credentials::AccountRegistry::new(credentials_config.clone());
         registry
@@ -7200,6 +7978,21 @@ impl AgentStartArgs {
         let mut alternates = Vec::new();
         for account in registry.active_accounts_for_agent(&primary_account.agent).await {
             if account.name == primary_account.name && account.agent == primary_account.agent {
+                continue;
+            }
+            // A switching alternate receives the same repository content as the
+            // primary, so it must be permitted by the governed repositories.
+            if repo_llm_policy.is_some_and(|policy| !policy.permits_account(&account))
+                || !crate::agent::session_affinity::persisted_permits(
+                    self.launch_affinity.persisted.as_ref(),
+                    &account,
+                )
+            {
+                tracing::info!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    "Skipping stored account as a proxy alternate because the session's governed repositories do not permit it"
+                );
                 continue;
             }
 
@@ -8620,6 +9413,25 @@ impl AgentStartArgs {
         crate::extras::extras_store_roots()
     }
 
+    /// Adopt the session this launch runs as, then bind the session's
+    /// notification readers (the M4 hook, the M9 monitor bootstrap) to it
+    /// ([`notification_hook_binding`]).
+    ///
+    /// The order is the point. Sub-session reporting may have minted this
+    /// launch a session of its own — a nested launch that inherited its
+    /// parent's `AH_SESSION_ID` gets a new id in `config` — and a binding made
+    /// before adopting it would name the parent: the child agent's hook would
+    /// drain, and its monitor would stream, the parent's queue.
+    fn bind_launch_session(
+        &mut self,
+        config: &AgentLaunchConfig,
+        database: anyhow::Result<PathBuf>,
+        tenant: &str,
+    ) -> Option<ah_agents::notification_capability::HookBinding> {
+        self.apply_reporting_launch_config(config);
+        notification_hook_binding(self.session_id.as_deref(), database, tenant)
+    }
+
     /// Bind the durable artifact subtree on every sandbox path before entry.
     fn apply_reporting_launch_config(&mut self, config: &AgentLaunchConfig) {
         if let Some((_, id)) = config.env_vars.iter().find(|(key, _)| key == "AH_SESSION_ID") {
@@ -9168,16 +9980,76 @@ impl AgentStartArgs {
         })
     }
 
+    /// Fill [`Self::launch_affinity`] from the daemon session registry
+    /// (`RAR4`): the live per-account load, and for a continuation its
+    /// persisted policy and the account
+    /// [`crate::agent::session_affinity::LaunchAccountAffinity::rebind_continuation`]
+    /// re-binds (moving a `Dormant` session to `Resuming`). An explicit
+    /// `--account`, or a custom `--llm-api` endpoint, is the caller's choice
+    /// and is not overridden; the persisted policy still constrains it.
+    async fn prepare_launch_affinity(
+        &mut self,
+        launch_affinity: &crate::agent::session_affinity::LaunchAccountAffinity,
+        session_record: Option<&ah_local_db::SessionRecord>,
+    ) -> anyhow::Result<()> {
+        self.launch_affinity.live_session_counts =
+            launch_affinity.live_session_counts(session_record).await;
+        let Some(record) = session_record else {
+            return Ok(());
+        };
+        let persisted = record.account_affinity();
+        if persisted.associated_account.is_some()
+            || persisted.effective_allowed_accounts.is_some()
+            || persisted.effective_allowed_providers.is_some()
+        {
+            self.launch_affinity.persisted = Some(persisted);
+        }
+        if self.account.is_some() || self.should_skip_stored_credentials_for_custom_llm_api() {
+            return Ok(());
+        }
+        let credentials_config = self.load_credentials_config()?;
+        if let Some(binding) = launch_affinity
+            .rebind_continuation(
+                record,
+                &credentials_config,
+                &self.agent,
+                &self.launch_affinity.live_session_counts,
+            )
+            .await?
+        {
+            self.launch_affinity.persisted = Some(binding.affinity.clone());
+            self.launch_affinity.rebound_account = Some(binding.account);
+        }
+        Ok(())
+    }
+
     /// Resolve credentials using the M5 priority chain.
     ///
     /// This method implements the account resolution priority:
-    /// 1. Explicit CLI flag (`--account <name>`)
+    /// 1. Explicit CLI flag (`--account <name>`), else the account a
+    ///    continuation re-bound ([`Self::prepare_launch_affinity`])
     /// 2. Config defaults (`credentials.defaults.<agent>`)
     /// 3. Most-recent active account for agent type
     /// 4. Interactive prompt (if multiple accounts, no default)
     /// 5. Fallback to environment variables (existing behavior)
-    async fn resolve_credentials(&self) -> anyhow::Result<ResolvedCredentials> {
+    async fn resolve_credentials(
+        &self,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> anyhow::Result<ResolvedCredentials> {
         if self.should_skip_stored_credentials_for_custom_llm_api() {
+            // A custom `--llm-api` endpoint is neither a configured account nor
+            // a known provider, so it cannot carry the content of repositories
+            // that restrict providers or accounts.
+            if let Some(policy) = repo_llm_policy.filter(|policy| policy.restricts()) {
+                anyhow::bail!(
+                    "{}: --llm-api sends the session to a custom endpoint, but the session's \
+                     governed repositories [{}] restrict LLM providers or accounts; pass \
+                     --account with a permitted account (permitted: {})",
+                    ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+                    policy.governed_repositories.join(", "),
+                    policy.allowed_accounts.join(", ")
+                );
+            }
             tracing::debug!(
                 llm_api = ?self.llm_api,
                 "Skipping stored credential resolution for explicit custom LLM API"
@@ -9201,16 +10073,51 @@ impl AgentStartArgs {
         }
 
         let resolution_config = AccountResolutionConfig {
-            explicit_account: self.account.clone(),
+            // An explicit `--account` wins; a continuation otherwise resolves
+            // the account its persisted affinity re-bound.
+            explicit_account: self
+                .account
+                .clone()
+                .or_else(|| self.launch_affinity.rebound_account.clone()),
             agent: self.agent,
             // Allow interactive prompts in interactive (non-batch) mode
             allow_interactive: !self.non_interactive,
             task_account_hint: None, // Task metadata would be passed here if available
+            repo_policy: repo_llm_policy.cloned(),
+            live_session_counts: self.launch_affinity.live_session_counts.clone(),
+            persisted_affinity: self.launch_affinity.persisted.clone(),
         };
 
         resolve_account(&credentials_config, &resolution_config)
             .await
             .context("Failed to resolve credential account")
+    }
+
+    /// The repository LLM policy of this launch's governed repositories: the
+    /// workspace members visible from `--cwd` (else the working directory),
+    /// minus those parked in the session root. `None` outside a workspace or
+    /// when no repository LLM policy is configured.
+    async fn resolve_repo_llm_policy(
+        &self,
+    ) -> anyhow::Result<Option<ah_credentials::config::EffectiveRepoLlmPolicy>> {
+        let start = match &self.cwd {
+            Some(cwd) => cwd.clone(),
+            None => std::env::current_dir().context("reading the working directory")?,
+        };
+        let credentials_config = self.load_credentials_config()?;
+        let resolved =
+            crate::agent::repo_llm_policy::resolve_launch_repo_policy(&start, &credentials_config)
+                .await?;
+        if let Some(resolved) = &resolved {
+            tracing::info!(
+                session_root = %resolved.session_root.display(),
+                remaining = ?resolved.session.remaining_repositories,
+                allowed_providers = ?resolved.policy().allowed_providers,
+                allowed_accounts = ?resolved.policy().allowed_accounts,
+                "Resolved the repository LLM policy of the launch's governed repositories"
+            );
+        }
+        Ok(resolved.map(|resolved| resolved.session.policy))
     }
 
     fn should_skip_stored_credentials_for_custom_llm_api(&self) -> bool {
@@ -13604,6 +14511,9 @@ fn task_event_to_session_event(
             options,
             ts.timestamp_millis() as u64,
         )),
+        CoreSessionEvent::SessionAccount { event, ts } => Some(
+            ApiSessionEvent::from_account_event(event, ts.timestamp_millis() as u64),
+        ),
     }
 }
 

@@ -222,3 +222,41 @@ fn test_openapi_spec_includes_session_delivery_reconciliation_contract() {
         serde_json::json!(["sessionId", "operationId", "state", "outcome", "finalized"])
     );
 }
+
+/// Inbound Email M2: the provider-neutral inbound message API is part of the
+/// published contract, with its signed headers and status codes.
+#[test]
+fn test_openapi_spec_includes_inbound_message_api() {
+    let openapi = ApiDoc::openapi();
+    let path = openapi
+        .paths
+        .paths
+        .get("/api/v1/inbound-email/messages")
+        .expect("the inbound message API path is documented");
+    let post = path.post.as_ref().expect("POST is documented");
+    let parameters: Vec<&str> = post
+        .parameters
+        .iter()
+        .flatten()
+        .map(|parameter| parameter.name.as_str())
+        .collect();
+    for header in [
+        "X-AH-Envelope-To",
+        "X-AH-Envelope-From",
+        "X-AH-Received-At",
+        "X-AH-Signature",
+    ] {
+        assert!(
+            parameters.contains(&header),
+            "{header} missing from {parameters:?}"
+        );
+    }
+    let body = post.request_body.as_ref().expect("request body documented");
+    assert!(body.content.contains_key("message/rfc822"));
+    for status in ["202", "400", "401", "413", "503"] {
+        assert!(
+            post.responses.responses.contains_key(status),
+            "{status} missing"
+        );
+    }
+}

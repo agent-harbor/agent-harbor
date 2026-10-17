@@ -38,6 +38,16 @@
   crates/ah-scheduled-tasks-runtime/src` finds the state only in run-row
   construction and the in-flight count, never in a query that dispatches.
 
+* Still present after WA5 (2026-10-14)
+
+  Re-checked against the WA5 slice 1 working tree (on 570246e90). WA5 moved
+  a =task= target's dispatch in process (=AdmittingFireDispatcher=,
+  =crates/ah-rest-server/src/scheduled_launch.rs=), but the runner still only
+  dispatches what =due_now= returns, so a triggered =Pending= run never
+  reaches that dispatcher either. When it is fixed, the trigger must go
+  through the same =FireDispatcher= so it is admitted with its occurrence as
+  caller and its run as idempotency key, like a scheduled fire.
+
 * Suggested direction
 
   Have the trigger go through the runner's claim-and-dispatch path (for

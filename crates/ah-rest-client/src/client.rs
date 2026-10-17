@@ -2141,6 +2141,31 @@ impl RestClient {
         .await
     }
 
+    /// The execution contract task `task_id` was admitted under.
+    pub async fn get_task_execution_contract(
+        &self,
+        task_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutionContractRecord> {
+        self.get(&format!(
+            "/api/v1/tasks/{}/execution-contract",
+            encode_path_segment(task_id)
+        ))
+        .await
+    }
+
+    /// The execution contract session `session_id` launches under: its own
+    /// (a sub-session's, an operation's), else its task's.
+    pub async fn get_session_execution_contract(
+        &self,
+        session_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutionContractRecord> {
+        self.get(&format!(
+            "/api/v1/sessions/{}/execution-contract",
+            encode_path_segment(session_id)
+        ))
+        .await
+    }
+
     /// Read the database configuration session `session_id` resolves.
     pub async fn get_session_configuration(
         &self,
@@ -2179,6 +2204,7 @@ impl RestClient {
 
         // Create the draft request
         let draft_request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,

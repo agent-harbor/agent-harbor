@@ -4831,7 +4831,12 @@ fn write_mock_native_tui(dir: &Path, marker_rel: &str) -> PathBuf {
     let script = format!(
         "#!/bin/sh\n\
          # Mock native-TUI agent: self-exec the canonical marker command.\n\
-         # (argv is ignored; the native launch path passes codex flags.)\n\
+         # `ah agent start` probes `--version` before launching (the\n\
+         # notification hook is installed only for a verified codex version),\n\
+         # so answer that like a CLI does instead of running the marker command\n\
+         # outside the session; every other argv is ignored (the native launch\n\
+         # path passes codex flags).\n\
+         if [ \"$1\" = --version ]; then echo 'codex-cli 0.0.0-mock'; exit 0; fi\n\
          exec sh -c 'printf \"edit+command marker %s\\n\" \"$AH_REMOTE_EXEC_NONCE\" > '\"'\"'{marker}'\"'\"'; printf \"READBACK \"; cat '\"'\"'{marker}'\"'\"'; printf \"DONE\\n\"'\n",
         marker = marker_rel
     );

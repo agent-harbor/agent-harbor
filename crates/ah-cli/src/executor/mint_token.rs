@@ -43,8 +43,9 @@ pub struct MintTokenArgs {
     pub executor_id: Option<String>,
 
     /// Capability lifetime. Accepts a plain number of seconds or an `Ns`/`Nm`/
-    /// `Nh` suffix (e.g. `600`, `10m`, `15m`). The server clamps it to its own
-    /// ≤15-minute budget. Defaults to the server's default when omitted.
+    /// `Nh` suffix (e.g. `600`, `10m`, `15m`). The server accepts
+    /// 1 to 15 minutes and rejects anything outside that window; it defaults
+    /// to 10 minutes when omitted.
     #[arg(long = "ttl", value_name = "DURATION")]
     pub ttl: Option<String>,
 

@@ -1215,16 +1215,13 @@ fn apply_secret_source_consent(
     }
 }
 
+/// `(--inject-node-extra-ca, --inject-curl-ca, --inject-codex-ca)` for `agent`.
+///
+/// The per-agent table lives in `llm_api_proxy::trust_env` so the local
+/// launch and the remote-proxy launch inject the same trust variables.
 fn request_capture_ca_injection(agent: AgentSoftware) -> (bool, bool, bool) {
-    match agent {
-        AgentSoftware::Claude | AgentSoftware::Gemini => (true, false, false),
-        AgentSoftware::Codex | AgentSoftware::CloudCodex => (true, true, true),
-        AgentSoftware::CursorCli | AgentSoftware::Opencode | AgentSoftware::Qwen => {
-            (true, true, false)
-        }
-        AgentSoftware::Goose | AgentSoftware::Grok => (false, true, false),
-        _ => (true, true, false),
-    }
+    let flags = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
+    (flags.node_extra_ca, flags.curl_ca, flags.codex_ca)
 }
 
 fn find_node_connect_shim() -> Option<PathBuf> {
@@ -1725,6 +1722,37 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
         wrapper_args,
         notification_socket.to_string_lossy().to_string(),
     ))
+}
+
+/// Add the session's first-response `ah agent monitor` bootstrap (Agent
+/// Notification Channel M9) to a transparent-capture wrapper command line
+/// built by [`wrap_command_with_transparent_request_capture_backend`]: the
+/// spec as `--monitor-bootstrap <json>`, and the session it names as
+/// `--ah-session-id`, explicitly — the wrapper otherwise reads the session
+/// from `AH_SESSION_ID`, which the launcher's environment scrub removes on
+/// most launch paths. Both go before the `--` that starts the child command,
+/// where the wrapper's own options end; a command line without one is
+/// returned unchanged, since there is nowhere safe to put them.
+pub(crate) fn with_monitor_bootstrap_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+) -> Vec<String> {
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let Ok(json) = serde_json::to_string(spec) else {
+        return wrapper_args;
+    };
+    wrapper_args.splice(
+        separator..separator,
+        [
+            "--monitor-bootstrap".to_string(),
+            json,
+            "--ah-session-id".to_string(),
+            spec.session_id.clone(),
+        ],
+    );
+    wrapper_args
 }
 
 /// Detect the real agent binary nested in an ACP client command.
@@ -2512,7 +2540,63 @@ define_agent_launcher!(
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use std::path::{Path, PathBuf};
+
+    /// Agent notification channel M9: the monitor bootstrap reaches the
+    /// transparent-capture wrapper as its own options — the spec and the
+    /// session it names, explicitly, since the wrapper would otherwise read a
+    /// scrubbed `AH_SESSION_ID` — never as part of the child command.
+    #[test]
+    fn the_monitor_bootstrap_goes_to_the_wrapper_before_the_child_command() {
+        let capability = ah_agents::notification_capability::notification_capability(
+            &ah_core::AgentType::ClaudeCode,
+            Some("2.1.272"),
+        );
+        let binding = ah_agents::notification_capability::HookBinding::new(
+            "ses_m9",
+            "/var/lib/ah/daemon.sqlite",
+        )
+        .and_then(|binding| binding.with_tenant("org_m9"))
+        .expect("bindable");
+        let spec = ah_agents::notification_capability::monitor_bootstrap_spec(
+            &capability,
+            std::path::Path::new("/opt/ah/bin/ah"),
+            &binding,
+            None,
+            Some("conv_m9".to_string()),
+        )
+        .expect("verified");
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "claude",
+            "--",
+            "--print",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_monitor_bootstrap_args(args.clone(), &spec);
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--monitor-bootstrap");
+        let parsed: ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec =
+            serde_json::from_str(&spliced[4]).expect("the spec round-trips as JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..7], ["--ah-session-id", "ses_m9"]);
+        assert_eq!(
+            &spliced[7..],
+            &args[3..],
+            "the child command, including its own `--`, is untouched"
+        );
+
+        let no_child = vec!["raw-tls-mitm-launch".to_string()];
+        assert_eq!(
+            with_monitor_bootstrap_args(no_child.clone(), &spec),
+            no_child
+        );
+    }
 
     /// `define_agent_launcher!` produces `--branch` and `--role` on **every**
     /// generated command and maps both onto the same `AgentStartArgs` fields.

@@ -812,6 +812,14 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
             level: "info".into(),
             message: format!("[agent_question:{:?}] {}", kind, prompt),
         }],
+        SessionEvent::SessionAccount { event, .. } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!(
+                "[{}] {}",
+                event.kind(),
+                serde_json::to_string(&event).unwrap_or_default()
+            ),
+        }],
     }
 }
 

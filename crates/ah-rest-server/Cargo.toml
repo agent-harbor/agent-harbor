@@ -223,12 +223,20 @@ ed25519-dalek = { version = "2.2", default-features = false, features = [
   "rand_core",
 ] }
 hex = { workspace = true }
+# Inbound message API request signatures (HMAC-SHA256, constant-time verify).
+hmac = "0.12"
+# Inbound Email M8: SendGrid signs Inbound Parse webhooks with ECDSA P-256 /
+# SHA-256 (DER signature, SubjectPublicKeyInfo key). p256 is already in the
+# workspace lockfile (ah-authenticator).
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
 rand = "0.8"
 rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
 x509-parser = "0.16"
+# Inbound message API adapter keys are wiped from memory on drop.
+zeroize = "1.6"
 
 # Embedded static assets for the WebUI
 mime_guess = "2"
@@ -271,10 +279,20 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 
 # Async runtime
+# Inbound Email M8: rustls, rustls-native-certs and tokio-rustls give the IMAP
+# inbound source implicit TLS (IMAPS) against the platform trust store. Kept
+# here rather than in ah-bot-manager, whose dependencies platform/ locks too.
+rustls = { workspace = true, features = ["std", "tls12", "ring"] }
+rustls-native-certs = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "logging",
+  "tls12",
+  "ring",
+] }
 tokio-stream = { version = "0.1", features = ["sync", "time"] }
 tokio-tungstenite = "0.23"
-tokio-util = { version = "0.7", features = ["codec"] }
+tokio-util = { version = "0.7", features = ["codec", "compat"] }
 toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = [

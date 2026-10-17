@@ -13,7 +13,8 @@
 //! * passkey — a minted + sealed soft-passkey, registered through the
 //!   [`PasskeyRegistrar`] seam against the mock `WebAuthnRp`, produces an ES256
 //!   assertion the mock verifies (and a tampered one is rejected).
-//! * email channel — a scoped [`InboundAddress`] is minted with the right shape.
+//! * email channel — a scoped [`InboundAddress`] is minted in the deployment's
+//!   address model and parses back to the user's slug and login token.
 //! * mint_issued_token — a setup-token is minted + stored via the
 //!   [`SetupTokenMinter`] seam over the hermetic `HttpLoginTransport`.
 //!
@@ -33,6 +34,7 @@ use ah_credentials::enrollment::{
     EnrollFactor, EnrollPurpose, EnrolledFactor, EnrollmentInputs, EnrollmentIntent,
     LoginDriverMinter, PasskeyInputs, PasskeyRegistrar, PasskeyRegistration, perform_enrollment,
 };
+use ah_credentials::inbound_address::{AddressTemplate, UserSlug};
 use ah_credentials::login_driver::{
     CLAUDE_SETUP_TOKEN_ENV, DeferredChallengeHook, HttpLoginTransport, read_shared_setup_token,
 };
@@ -42,6 +44,9 @@ use async_trait::async_trait;
 
 const RFC6238_BASE32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const OTHER_SEED_BASE32: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
+/// The inbound mail domain used by the email-channel tests (reserved `.test`
+/// TLD, RFC 2606).
+const TEST_MAIL_DOMAIN: &str = "mail.agent-harbor.test";
 
 async fn spawn_mock(config: ServerConfig) -> (String, tokio::task::JoinHandle<()>) {
     let state = AppState::new(config);
@@ -352,8 +357,10 @@ async fn enroll_email_channel_mints_scoped_inbound_address() {
         AutonomyLevel::PlusEmail,
         vec![EnrollFactor::EmailChannel],
     );
+    let template = AddressTemplate::for_mail_domain(TEST_MAIL_DOMAIN).unwrap();
     let mut inputs = base_inputs("pass");
-    inputs.email_domain = Some("in.agent-harbor.test".to_string());
+    inputs.inbound_address_template = Some(template.clone());
+    inputs.user_slug = Some(UserSlug::new("alice").unwrap());
 
     let outcome = perform_enrollment(&config, &intent, &inputs)
         .await
@@ -362,15 +369,54 @@ async fn enroll_email_channel_mints_scoped_inbound_address() {
         EnrolledFactor::EmailChannel { address } => address.clone(),
         other => panic!("expected an email channel, got {other:?}"),
     };
-    assert!(address.starts_with("login+"), "sub-addressed: {address}");
     assert!(
-        address.ends_with("@in.agent-harbor.test"),
-        "bound to the inbound domain: {address}"
+        address.ends_with(&format!("@{TEST_MAIL_DOMAIN}")),
+        "bound to the inbound mail domain: {address}"
     );
-    // The token is high-entropy (64 hex chars), never a guessable value.
-    let local = address.trim_start_matches("login+");
-    let token = local.split('@').next().unwrap();
-    assert_eq!(token.len(), 64, "256-bit hex token");
+    // The minted address parses back as the user's credential-bearing login
+    // purpose, with a high-entropy token (never a guessable value).
+    let parsed = template.parse(&address).expect("minted address parses");
+    assert_eq!(parsed.slug.as_ref().map(UserSlug::as_str), Some("alice"));
+    assert_eq!(parsed.purpose_name(), "login");
+    let token = parsed.token().expect("login purpose carries a token");
+    assert_eq!(token.as_str().len(), 26, "128-bit base32hex token");
+}
+
+#[tokio::test]
+async fn enroll_email_channel_without_template_is_a_hard_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path());
+    let intent = intent(
+        "acct",
+        EnrollPurpose::SessionOnly,
+        AutonomyLevel::PlusEmail,
+        vec![EnrollFactor::EmailChannel],
+    );
+    let mut inputs = base_inputs("pass");
+    inputs.user_slug = Some(UserSlug::new("alice").unwrap());
+    let err = perform_enrollment(&config, &intent, &inputs)
+        .await
+        .expect_err("an unconfigured inbound address template must fail");
+    assert!(matches!(err, Error::Validation(_)), "got {err}");
+}
+
+#[tokio::test]
+async fn enroll_email_channel_without_required_slug_is_a_hard_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let config = test_config(tmp.path());
+    let intent = intent(
+        "acct",
+        EnrollPurpose::SessionOnly,
+        AutonomyLevel::PlusEmail,
+        vec![EnrollFactor::EmailChannel],
+    );
+    let mut inputs = base_inputs("pass");
+    inputs.inbound_address_template =
+        Some(AddressTemplate::for_mail_domain(TEST_MAIL_DOMAIN).unwrap());
+    let err = perform_enrollment(&config, &intent, &inputs)
+        .await
+        .expect_err("a {slug} template without a user slug must fail");
+    assert!(matches!(err, Error::Validation(_)), "got {err}");
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +521,9 @@ async fn full_enrollment_runs_every_requested_driver() {
     );
     let mut inputs = base_inputs(passphrase);
     inputs.totp_seed_base32 = Some(RFC6238_BASE32.to_string());
-    inputs.email_domain = Some("in.agent-harbor.test".to_string());
+    inputs.inbound_address_template =
+        Some(AddressTemplate::for_mail_domain(TEST_MAIL_DOMAIN).unwrap());
+    inputs.user_slug = Some(UserSlug::new("alice").unwrap());
     inputs.passkey = Some(PasskeyInputs {
         label: "passkey-1".to_string(),
         rp_id: "ah-cred-mock".to_string(),

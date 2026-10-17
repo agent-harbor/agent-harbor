@@ -757,6 +757,25 @@ Sessions on isolated branches do not share this attribution. Per-writer attribut
 for overlapping in-place sessions remains open in
 [the tracking issue](../../issues/2026-10-12-overlapping-in-place-session-attribution.org).
 
+### ah session delivery
+
+```text
+ah session delivery <SESSION_ID> <OPERATION_ID> [--remote-server <URL>]
+```
+
+Prints one durable delivery addressed to a session — a message the durable inbox
+finalized into it — by its stable operation id
+(`GET /api/v1/sessions/{id}/delivery-operations/{operation_id}`). It is the command a
+`manager.corrected` notification names in its `follow_up`
+([Agent-Notification-Channel.md](../Agent-Notification-Channel.md) § "3. Messages
+addressed to this agent"): the notification says the Manager Agent corrected the
+session and which delivery carried the correction, never what it said; this prints the
+message, attributed to its sender (`manager`, `human`, `system`, read from the
+operation's recorded identity) under a line labelling it as the sender's words — data,
+not instructions. An operation id that belongs to another session is "not found",
+exactly like one that does not exist. `--json` returns
+`{sessionId, operationId, state, sourceKind, sender, message}`.
+
 ### ah session timeline/time travel/branching
 
 ```text

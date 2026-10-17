@@ -1,0 +1,168 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The engine's inputs and outputs: what to diagnose
+//! ([`DiagnosisRequest`]), what the ladder reports while it works
+//! ([`DiagnosisProgress`]), and what it concludes ([`DiagnosisOutcome`]).
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::time::Duration;
+
+use crate::classification::Classification;
+use crate::evidence::{DiagnosticLevel, EscalationStep, HangEvidenceBundle, LadderEvent};
+
+/// What to diagnose.
+#[derive(Debug, Clone)]
+pub struct DiagnosisRequest {
+    /// The command's process (the root of its tree).
+    pub pid: u32,
+    /// The command line, for the bundle (redacted when the bundle is
+    /// persisted).
+    pub command: Option<String>,
+    /// How long the command has been running.
+    pub running_for: Duration,
+    /// The tail of what the command printed, for the bundle's output sample
+    /// and for prompt detection.
+    pub recent_output: Option<String>,
+    /// A live counter of the bytes the command has printed, maintained by
+    /// the caller; read (never written) by the engine as a progress signal.
+    pub output_bytes: Option<Arc<AtomicU64>>,
+    /// Whether forward progress ends the diagnosis with
+    /// [`Verdict::Progressing`] instead of a classification. A caller that
+    /// has exhausted its deadline extensions sets it to `false` to get the
+    /// full ladder regardless.
+    pub progress_aware: bool,
+}
+
+impl DiagnosisRequest {
+    /// A request for `pid` with no context.
+    pub fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            command: None,
+            running_for: Duration::ZERO,
+            recent_output: None,
+            output_bytes: None,
+            progress_aware: true,
+        }
+    }
+
+    /// Set the command line.
+    #[must_use]
+    pub fn with_command(mut self, command: impl Into<String>) -> Self {
+        self.command = Some(command.into());
+        self
+    }
+
+    /// Set how long the command has been running.
+    #[must_use]
+    pub fn with_running_for(mut self, running_for: Duration) -> Self {
+        self.running_for = running_for;
+        self
+    }
+
+    /// Set the recent output.
+    #[must_use]
+    pub fn with_recent_output(mut self, output: impl Into<String>) -> Self {
+        self.recent_output = Some(output.into());
+        self
+    }
+
+    /// Share the caller's output byte counter.
+    #[must_use]
+    pub fn with_output_bytes(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.output_bytes = Some(counter);
+        self
+    }
+
+    /// Set whether progress ends the diagnosis.
+    #[must_use]
+    pub fn with_progress_aware(mut self, progress_aware: bool) -> Self {
+        self.progress_aware = progress_aware;
+        self
+    }
+}
+
+/// What the ladder reports while it works. Diagnostic detail, never a
+/// decision — exactly the [`LadderEvent::Escalating`] steps of M7's
+/// vocabulary ([`Self::ladder_event`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum DiagnosisProgress {
+    /// A level started.
+    LevelStarted {
+        /// The command's pid.
+        pid: u32,
+        /// The level.
+        level: DiagnosticLevel,
+    },
+    /// A level finished with an interim classification.
+    LevelCompleted {
+        /// The command's pid.
+        pid: u32,
+        /// The level.
+        level: DiagnosticLevel,
+        /// What the ladder believes after it.
+        classification: Classification,
+    },
+}
+
+impl DiagnosisProgress {
+    /// The level this is about.
+    pub fn level(&self) -> DiagnosticLevel {
+        match self {
+            Self::LevelStarted { level, .. } | Self::LevelCompleted { level, .. } => *level,
+        }
+    }
+
+    /// The M7 escalation step.
+    pub fn escalation_step(&self) -> EscalationStep {
+        match self {
+            Self::LevelStarted { level, .. } => EscalationStep::DiagnosisStarted { level: *level },
+            Self::LevelCompleted { .. } => EscalationStep::DiagnosisCompleted,
+        }
+    }
+
+    /// The M7 ladder event: always [`LadderEvent::Escalating`].
+    pub fn ladder_event(&self) -> LadderEvent {
+        let pid = match self {
+            Self::LevelStarted { pid, .. } | Self::LevelCompleted { pid, .. } => *pid,
+        };
+        LadderEvent::Escalating {
+            pid,
+            step: self.escalation_step(),
+        }
+    }
+}
+
+/// What the diagnosis decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// The command is stalled; the bundle says on what.
+    Stalled,
+    /// The command is making forward progress and should be given more time
+    /// (only when the request was progress-aware).
+    Progressing {
+        /// What progress was seen.
+        reason: String,
+    },
+}
+
+/// The result of one diagnosis.
+#[derive(Debug, Clone)]
+pub struct DiagnosisOutcome {
+    /// Stalled or progressing.
+    pub verdict: Verdict,
+    /// The evidence. Not yet redacted: the conclusion step redacts it before
+    /// it is persisted.
+    pub bundle: HangEvidenceBundle,
+    /// How long the diagnosis took.
+    pub elapsed: Duration,
+}
+
+impl DiagnosisOutcome {
+    /// Whether the verdict is [`Verdict::Stalled`].
+    pub fn is_stalled(&self) -> bool {
+        self.verdict == Verdict::Stalled
+    }
+}

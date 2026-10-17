@@ -6,7 +6,7 @@
 //! command", milestone M2).
 //!
 //! ```text
-//! ah agent monitor [--session <id>] [--since <event-id>] [--format json]
+//! ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--format json]
 //! ```
 //!
 //! One JSON object per line on stdout, for an agent that can consume a
@@ -33,6 +33,21 @@
 //!     to a file when `--log-dir` / `--log-file` is given), because a stray
 //!     log line on stdout would be parsed as an event by every reader.
 //!
+//! ## Presence: a session's own monitor says it is attached
+//!
+//! A monitor that streams the queue of the session it runs inside — its
+//! `AH_SESSION_ID` (or the session an agent launch bound into its
+//! environment) names the session it reads — is that session's own reader,
+//! and records its presence while it streams
+//! ([`ah_notification_routing::MonitorPresence`]): a heartbeat every
+//! [`MONITOR_PRESENCE_HEARTBEAT`], withdrawn when the stream ends. The LLM API
+//! proxy reads it before its first-response bootstrap, so a session whose own
+//! monitor is already running is not given a second one (milestone M9). A
+//! monitor watching another session — a supervisor following a session it
+//! launched — records nothing: its stream reaches the supervisor, not that
+//! session's agent. Presence is best effort: a database the reader cannot
+//! write (a statically sandboxed session) costs a log line, never the stream.
+//!
 //! ## Tenancy
 //!
 //! `--session <id>` is a **request**, not an authorization.  The id is
@@ -52,8 +67,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, EventId, NO_EVENT_SEEN,
-    ResolvedAgentSession, SessionLifecycle, SqliteAgentSessionRecords,
+    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, EventId, MONITOR_PRESENCE_HEARTBEAT,
+    MonitorPresence, NO_EVENT_SEEN, ResolvedAgentSession, SessionLifecycle,
+    SqliteAgentSessionRecords,
 };
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -63,7 +79,7 @@ use tracing::{debug, info, warn};
 /// recording infrastructure into every process launched inside a session —
 /// the same variable the other in-session `ah agent` commands resolve from
 /// (see [`crate::agent::command`]).
-const ENV_SESSION_ID: &str = "AH_SESSION_ID";
+pub(crate) const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 
 /// Environment variable carrying the organization the session was
 /// bootstrapped for.  Projected by the session bootstrap alongside the rest
@@ -73,11 +89,17 @@ const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 /// In a local single-user installation there is no authentication to read an
 /// organization from, and the default tenant is the only one that exists;
 /// this variable is what a multi-tenant bootstrap sets so a session's
-/// processes act inside their own organization.  It is deliberately the
-/// *only* way to name a non-default organization: there is no `--org` flag,
+/// processes act inside their own organization.  An organization is named
+/// only through the environment a launcher sets: there is no `--org` flag,
 /// because a flag would make the caller's claim about its own tenancy part
 /// of the command line, which is precisely the shape of the defect this
-/// campaign found in nine chat-install endpoints.
+/// campaign found in nine chat-install endpoints.  The one other carrier is
+/// the same kind — an environment variable set by the launcher: a Gemini CLI
+/// launch's
+/// [`BOUND_TENANT_ENV`](ah_agents::notification_capability::BOUND_TENANT_ENV),
+/// honoured only together with the session it was bound to
+/// ([`locate_session`]), because Gemini's strict hook-environment
+/// sanitization redacts this variable.
 const ENV_TENANT_ID: &str = "AH_TENANT_ID";
 
 /// How often the reader looks for new events and re-checks the session's
@@ -103,11 +125,23 @@ pub enum MonitorFormat {
 pub struct AgentMonitorArgs {
     /// Session whose notification queue to stream.
     ///
-    /// Defaults to the session this process is running inside, resolved from
-    /// `AH_SESSION_ID`. An id belonging to another organization is not
-    /// resolvable: it is reported as "no such session".
+    /// Defaults to the session this process is running inside: the one an
+    /// agent launch bound into the agent's environment
+    /// (`GEMINI_CLI_AH_NOTIFICATION_SESSION_ID`), else `AH_SESSION_ID`. An id
+    /// belonging to another organization is not resolvable: it is reported as
+    /// "no such session".
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
+
+    /// The daemon database holding the session's queue.
+    ///
+    /// Defaults to the database bound into the agent's environment when that
+    /// is where the session came from, else `AH_DAEMON_DB_PATH`,
+    /// `$AH_HOME/daemon.sqlite` or the platform default. `ah agent start`
+    /// scrubs `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent, so inside a
+    /// session launched with a custom `AH_HOME` this is the way to name it.
+    #[arg(long, value_name = "PATH")]
+    pub database: Option<PathBuf>,
 
     /// Resume **after** this event id, replaying everything the reader has
     /// not seen.
@@ -127,9 +161,13 @@ pub struct AgentMonitorArgs {
 impl AgentMonitorArgs {
     /// Stream the resolved session's queue to stdout until the session ends.
     pub async fn run(self) -> Result<()> {
-        let session_id = self.resolve_session_id()?;
-        let authenticated_org = authenticated_org();
-        let database = session_database_path()?;
+        let (session_id, database, bound_tenant) =
+            self.resolve_location_from(|name| std::env::var(name).ok())?;
+        let authenticated_org = bound_tenant.unwrap_or_else(authenticated_org);
+        let database = match database {
+            Some(database) => database,
+            None => session_database_path()?,
+        };
 
         // Diagnostics belong in the log, never on stdout: a reader frames
         // stdout by lines and would parse this as an event.
@@ -148,37 +186,202 @@ impl AgentMonitorArgs {
         // The reader gets an allowlist that admits nothing.  It never
         // appends, and an empty allowlist makes that structural rather than
         // a matter of which methods this file happens to call.
-        let queue = AgentEventQueue::new(pool, AdmissionAllowlist::new());
+        let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
+
+        let presence = enclosing_session_from(|name| std::env::var(name).ok())
+            .filter(|enclosing| *enclosing == target.session_id)
+            .map(|_| OwnReaderPresence::new(MonitorPresence::new(pool), &target));
 
         let since = self.since.unwrap_or(NO_EVENT_SEEN);
         let mut stdout = std::io::stdout().lock();
-        stream_events(&queue, &records, &target, since, &mut stdout, POLL_INTERVAL).await
-    }
-
-    /// The session to stream: the explicit `--session`, else the session
-    /// this process runs inside.
-    fn resolve_session_id(&self) -> Result<String> {
-        self.resolve_session_id_from(std::env::var(ENV_SESSION_ID).ok())
-    }
-
-    /// The resolution itself, with the environment passed in.
-    ///
-    /// Split from [`Self::resolve_session_id`] so the precedence is testable
-    /// without mutating the process environment — a test that sets a variable
-    /// for itself sets it for every test sharing the binary.
-    fn resolve_session_id_from(&self, from_environment: Option<String>) -> Result<String> {
-        if let Some(session) = self.session.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(session.to_string());
+        let streamed = stream_events_with_presence(
+            &queue,
+            &records,
+            &target,
+            since,
+            &mut stdout,
+            POLL_INTERVAL,
+            presence.as_ref(),
+        )
+        .await;
+        if let Some(presence) = &presence {
+            presence.withdraw().await;
         }
-        from_environment
+        streamed
+    }
+
+    /// The session to stream and, when something names them, the database
+    /// holding its queue and the organization it was bound in
+    /// ([`locate_session`]); `None` for the database means the default daemon
+    /// database, and for the organization [`authenticated_org`].
+    ///
+    /// The environment is read through `variable` so the precedence is
+    /// testable without mutating the process environment — a test that sets a
+    /// variable for itself sets it for every test sharing the binary.
+    fn resolve_location_from(
+        &self,
+        variable: impl Fn(&str) -> Option<String>,
+    ) -> Result<(String, Option<PathBuf>, Option<String>)> {
+        let location = locate_session(self.session.as_deref(), self.database.as_deref(), variable);
+        let session_id = location.session_id.with_context(|| {
+            format!(
+                "no session to monitor: pass --session <id>, or run inside a session \
+                 (the session bootstrap exports {ENV_SESSION_ID})"
+            )
+        })?;
+        Ok((session_id, location.database, location.tenant))
+    }
+}
+
+/// The session this process runs inside, as an agent launch told it: the
+/// session bound into the agent's environment
+/// ([`BOUND_SESSION_ENV`](ah_agents::notification_capability::BOUND_SESSION_ENV)),
+/// else `AH_SESSION_ID`. A monitor reading this session's queue is the
+/// session's own reader (module docs, "Presence").
+fn enclosing_session_from(variable: impl Fn(&str) -> Option<String>) -> Option<String> {
+    use ah_agents::notification_capability::BOUND_SESSION_ENV;
+    [BOUND_SESSION_ENV, ENV_SESSION_ID].into_iter().find_map(|name| {
+        variable(name)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
-            .with_context(|| {
-                format!(
-                    "no session to monitor: pass --session <id>, or run inside a session \
-                     (the session bootstrap exports {ENV_SESSION_ID})"
-                )
-            })
+    })
+}
+
+/// The presence record of a session's own monitor (module docs, "Presence").
+pub struct OwnReaderPresence {
+    presence: MonitorPresence,
+    org_id: String,
+    session_id: String,
+    warned: std::sync::atomic::AtomicBool,
+}
+
+impl OwnReaderPresence {
+    /// Presence for the monitor streaming `target`, recorded through
+    /// `presence`.
+    pub fn new(presence: MonitorPresence, target: &ResolvedAgentSession) -> Self {
+        Self {
+            presence,
+            org_id: target.org_id.clone(),
+            session_id: target.session_id.clone(),
+            warned: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Refresh the heartbeat, at stream position `position`. A failure is
+    /// logged once as a warning and afterwards at debug: the stream matters
+    /// more than the record.
+    async fn heartbeat(&self, position: EventId) {
+        if let Err(error) = self
+            .presence
+            .heartbeat(&self.org_id, &self.session_id, position, chrono::Utc::now())
+            .await
+        {
+            if self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                debug!(
+                    component = "ah-cli",
+                    operation = "agent_monitor",
+                    session_id = %self.session_id,
+                    "could not refresh this monitor's presence: {error}"
+                );
+            } else {
+                warn!(
+                    component = "ah-cli",
+                    operation = "agent_monitor",
+                    session_id = %self.session_id,
+                    "could not record this monitor's presence; the stream continues, but the \
+                     session's proxy cannot see that a monitor is attached: {error}"
+                );
+            }
+        }
+    }
+
+    /// Withdraw the presence when the stream ends.
+    pub async fn withdraw(&self) {
+        if let Err(error) = self.presence.withdraw(&self.org_id, &self.session_id).await {
+            debug!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %self.session_id,
+                "could not withdraw this monitor's presence; it expires on its own: {error}"
+            );
+        }
+    }
+}
+
+/// Where an in-session reader of the notification queue finds its session and
+/// the database holding the queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionLocation {
+    /// The session, if any source names one.
+    pub session_id: Option<String>,
+    /// The database, if any source names one; `None` means the default daemon
+    /// database ([`session_database_path`]).
+    pub database: Option<PathBuf>,
+    /// The organization the launch bound, when the session came from the
+    /// launch-bound environment; `None` means [`authenticated_org`].
+    pub tenant: Option<String>,
+    /// The drain endpoint the launch bound, when the session came from the
+    /// launch-bound environment
+    /// ([`BOUND_ENDPOINT_ENV`](ah_agents::notification_capability::BOUND_ENDPOINT_ENV)).
+    /// Only `ah agent notification-hook` uses it.
+    pub endpoint: Option<PathBuf>,
+}
+
+/// Resolve the session and its database **as a pair**, from the first source
+/// that names a session. Shared by `ah agent monitor` and `ah agent
+/// notification-hook`, so the two readers of one queue always look in the
+/// same place:
+///
+///   1. `--session`: the database is `--database`, else the default;
+///   2. the binding an agent launch put in the agent's environment
+///      ([`BOUND_SESSION_ENV`](ah_agents::notification_capability::BOUND_SESSION_ENV)
+///      — set where the hook configuration is shared between sessions, so
+///      it cannot carry flags): the database is `--database`, else
+///      [`BOUND_DATABASE_ENV`](ah_agents::notification_capability::BOUND_DATABASE_ENV),
+///      else the default; and the organization is
+///      [`BOUND_TENANT_ENV`](ah_agents::notification_capability::BOUND_TENANT_ENV),
+///      else `AH_TENANT_ID` (Gemini CLI's strict sanitization redacts the
+///      latter, never a `GEMINI_CLI_` name);
+///   3. `AH_SESSION_ID`: the database is `--database`, else the default.
+///
+/// A bound database or organization is never paired with a session from
+/// another source, so a stray one cannot redirect an `AH_SESSION_ID` lookup.
+/// Blank values name nothing.
+///
+/// `ah agent start` scrubs `AH_SESSION_ID`, `AH_HOME` and `AH_DAEMON_DB_PATH`
+/// from the agent (re-adding only the session id, on its sandbox and recorder
+/// paths), which is why sources 1 and 2 exist: the default database the agent
+/// would compute is not the session's whenever the launch used a custom
+/// `AH_HOME`.
+pub(crate) fn locate_session(
+    session_flag: Option<&str>,
+    database_flag: Option<&Path>,
+    variable: impl Fn(&str) -> Option<String>,
+) -> SessionLocation {
+    use ah_agents::notification_capability::{
+        BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+    };
+    let non_empty = |value: Option<String>| {
+        value.map(|value| value.trim().to_string()).filter(|value| !value.is_empty())
+    };
+    let (session_id, bound_database, tenant, endpoint) =
+        if let Some(session) = non_empty(session_flag.map(str::to_string)) {
+            (Some(session), None, None, None)
+        } else if let Some(session) = non_empty(variable(BOUND_SESSION_ENV)) {
+            (
+                Some(session),
+                non_empty(variable(BOUND_DATABASE_ENV)).map(PathBuf::from),
+                non_empty(variable(BOUND_TENANT_ENV)),
+                non_empty(variable(BOUND_ENDPOINT_ENV)).map(PathBuf::from),
+            )
+        } else {
+            (non_empty(variable(ENV_SESSION_ID)), None, None, None)
+        };
+    SessionLocation {
+        session_id,
+        database: database_flag.map(Path::to_path_buf).or(bound_database),
+        tenant,
+        endpoint,
     }
 }
 
@@ -187,7 +390,7 @@ impl AgentMonitorArgs {
 /// Read from the environment the session bootstrap projects, falling back to
 /// the single-user default tenant — the same tenant every other local `ah`
 /// command operates in ([`ah_local_db::DEFAULT_TENANT_ID`]).
-fn authenticated_org() -> String {
+pub(crate) fn authenticated_org() -> String {
     std::env::var(ENV_TENANT_ID)
         .ok()
         .map(|value| value.trim().to_string())
@@ -201,7 +404,7 @@ fn authenticated_org() -> String {
 /// the notification tables against its own database path, so the reader has
 /// to look at the same file: the unified daemon/server database
 /// (`AH_DAEMON_DB_PATH`, or `$AH_HOME/daemon.sqlite`, or the platform default).
-fn session_database_path() -> Result<PathBuf> {
+pub(crate) fn session_database_path() -> Result<PathBuf> {
     ah_local_db::Database::default_daemon_path()
         .context("could not determine the Agent Harbor daemon database path")
 }
@@ -331,8 +534,30 @@ pub async fn stream_events<W: Write>(
     out: &mut W,
     poll_interval: Duration,
 ) -> Result<()> {
+    stream_events_with_presence(queue, records, target, since, out, poll_interval, None).await
+}
+
+/// [`stream_events`] for a session's own monitor, which also keeps its
+/// presence record fresh (module docs, "Presence"): a heartbeat when the
+/// stream starts and every [`MONITOR_PRESENCE_HEARTBEAT`] after.
+pub async fn stream_events_with_presence<W: Write>(
+    queue: &AgentEventQueue,
+    records: &dyn AgentSessionRecords,
+    target: &ResolvedAgentSession,
+    since: EventId,
+    out: &mut W,
+    poll_interval: Duration,
+    presence: Option<&OwnReaderPresence>,
+) -> Result<()> {
     let mut cursor = since;
+    let mut last_heartbeat: Option<std::time::Instant> = None;
     loop {
+        if let Some(presence) = presence {
+            if last_heartbeat.is_none_or(|at| at.elapsed() >= MONITOR_PRESENCE_HEARTBEAT) {
+                presence.heartbeat(cursor).await;
+                last_heartbeat = Some(std::time::Instant::now());
+            }
+        }
         let lifecycle = match records
             .resolve_within_org(&target.org_id, &target.session_id)
             .await
@@ -670,37 +895,101 @@ mod tests {
     /// refuses rather than guessing.
     #[test]
     fn the_session_comes_from_the_flag_or_the_environment() {
+        let ambient = |value: &'static str| {
+            move |name: &str| (name == ENV_SESSION_ID).then(|| value.to_string())
+        };
         let explicit = AgentMonitorArgs {
             session: Some("  ses_explicit  ".to_string()),
+            database: None,
             since: None,
             format: MonitorFormat::Json,
         };
         assert_eq!(
-            explicit
-                .resolve_session_id_from(Some("ses_from_env".to_string()))
-                .expect("explicit"),
-            "ses_explicit",
+            explicit.resolve_location_from(ambient("ses_from_env")).expect("explicit"),
+            ("ses_explicit".to_string(), None, None),
             "an explicit --session wins over the session environment",
         );
 
         let implicit = AgentMonitorArgs {
             session: None,
+            database: None,
             since: None,
             format: MonitorFormat::Json,
         };
         assert_eq!(
-            implicit
-                .resolve_session_id_from(Some(" ses_from_env ".to_string()))
-                .expect("env"),
-            "ses_from_env",
+            implicit.resolve_location_from(ambient(" ses_from_env ")).expect("env"),
+            ("ses_from_env".to_string(), None, None),
         );
         assert!(
-            implicit.resolve_session_id_from(None).is_err(),
+            implicit.resolve_location_from(|_| None).is_err(),
             "with no flag and no session environment there is nothing to monitor",
         );
         assert!(
-            implicit.resolve_session_id_from(Some("   ".to_string())).is_err(),
+            implicit.resolve_location_from(ambient("   ")).is_err(),
             "a blank session environment is not a session id",
+        );
+    }
+
+    /// The monitor finds its session and database exactly as the
+    /// notification hook does: `--database` names the database for any
+    /// session source, and a launch-bound pair in the agent's environment
+    /// beats `AH_SESSION_ID` — whose database is the default, never the bound
+    /// one.
+    #[test]
+    fn the_database_travels_with_the_session_source() {
+        use ah_agents::notification_capability::{
+            BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+        };
+        let variables = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs.iter().find(|(key, _)| *key == name).map(|(_, value)| value.to_string())
+            }
+        };
+        let args = |database: Option<&str>| AgentMonitorArgs {
+            session: None,
+            database: database.map(PathBuf::from),
+            since: None,
+            format: MonitorFormat::Json,
+        };
+        const BOUND: &[(&str, &str)] = &[
+            (BOUND_SESSION_ENV, "ses_bound"),
+            (BOUND_DATABASE_ENV, "/bound/daemon.sqlite"),
+            (BOUND_TENANT_ENV, "org_bound"),
+            (ENV_SESSION_ID, "ses_ambient"),
+        ];
+        assert_eq!(
+            args(None).resolve_location_from(variables(BOUND)).unwrap(),
+            (
+                "ses_bound".to_string(),
+                Some(PathBuf::from("/bound/daemon.sqlite")),
+                Some("org_bound".to_string())
+            )
+        );
+        assert_eq!(
+            args(Some("/flag/db")).resolve_location_from(variables(BOUND)).unwrap(),
+            (
+                "ses_bound".to_string(),
+                Some(PathBuf::from("/flag/db")),
+                Some("org_bound".to_string())
+            )
+        );
+        const STRAY: &[(&str, &str)] = &[
+            (BOUND_DATABASE_ENV, "/bound/daemon.sqlite"),
+            (BOUND_TENANT_ENV, "org_bound"),
+            (ENV_SESSION_ID, "ses_ambient"),
+        ];
+        assert_eq!(
+            args(None).resolve_location_from(variables(STRAY)).unwrap(),
+            ("ses_ambient".to_string(), None, None),
+            "a bound database or tenant without its session redirects nothing"
+        );
+        assert_eq!(
+            args(Some("/flag/db")).resolve_location_from(variables(STRAY)).unwrap(),
+            (
+                "ses_ambient".to_string(),
+                Some(PathBuf::from("/flag/db")),
+                None
+            )
         );
     }
 }

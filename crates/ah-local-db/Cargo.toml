@@ -75,3 +75,18 @@ uuid = { workspace = true }
 # through `ExecutorFeaturesStore::replace_features` to prove end-to-end
 # round-trip including the canonical `feature_set_hash`.
 ah-connectivity = { workspace = true }
+# RAR4 verification: the live per-account session counts are fed into the real
+# `ah_credentials::selection::select_assignments`, and the resume fallback is
+# chosen by it. `ah-credentials` depends on this crate; a dev-dependency cycle
+# is permitted and no type of this crate crosses into it.
+ah-credentials = { workspace = true }
+# RAR4 verification: account lifecycle events are written to and replayed from
+# real `.ahr` frames (`ah-recorder` reaches this crate through `ah-core`; the
+# same permitted dev-dependency cycle).
+ah-recorder = { workspace = true }
+# RAR4 verification: the durable account-event codec under test is the REST
+# contract's (`DURABLE_ACCOUNT_EVENT_CODEC`). Production code takes the codec
+# as a parameter instead, so this crate's normal dependencies (and the
+# `platform` workspace's lockfile, which resolves this crate by path) do not
+# include the contract crate.
+ah-rest-api-contract = { workspace = true }

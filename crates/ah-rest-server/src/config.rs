@@ -168,6 +168,24 @@ pub struct PlatformConfig {
     #[serde(skip)]
     pub org_context_signer: Option<ah_platform_api::security::OrgContextSigner>,
 
+    /// The deployment-shared key that signs SDK tokens, so a token any replica
+    /// mints verifies on every replica and after a restart. Sourced only from
+    /// `AH_SDK_TOKEN_HMAC_KEY` (exactly 32 bytes, hex or base64); never from
+    /// TOML. Required in a real-hosted deployment; elsewhere a server signs
+    /// with a key of its own. Its `Debug` implementation redacts the key.
+    #[serde(skip)]
+    pub sdk_token_key: Option<crate::sdk_auth::SdkTokenKey>,
+
+    /// The deployment-shared key that seals executor credential grants: the
+    /// values a durable `ExecuteAgent` command references instead of carrying
+    /// (Durable-Execution-State-and-HA.md §4). The executor gateways hold the
+    /// same key to open a grant their executor redeems; no database holds it.
+    /// Sourced only from `AH_EXECUTOR_CREDENTIAL_KEY` (exactly 32 bytes, hex or
+    /// base64); never from TOML. Required in a real-hosted deployment. Its
+    /// `Debug` implementation redacts the key.
+    #[serde(skip)]
+    pub executor_credential_key: Option<ah_local_db::ExecutorCredentialKey>,
+
     /// The enterprise-SSO key-encryption key (KEK) `(kek_bytes, kek_id)` used to
     /// envelope-encrypt per-org SSO client secrets (M15-G2). Decoded from
     /// `SSO_SECRETS_KEK` (hex/base64 32 bytes) + `SSO_SECRETS_KEK_ID`. The
@@ -408,6 +426,13 @@ pub struct ServerConfig {
     /// a multi-tenant identity provider. See `specs/Remote-Mode.md` §3.1.
     pub api_keys: Option<HashMap<String, String>>,
 
+    /// Named per-client API keys (Self-Hosted-Fleet M3), loaded from the
+    /// `AH_API_KEYS_DIR` directory by [`Self::with_api_key_env`]. Each
+    /// authenticates as the deployment owner; removing one revokes that client
+    /// and the sessions it exchanged its key for. See
+    /// [`crate::auth::NamedApiKeys`].
+    pub named_api_keys: Option<crate::auth::NamedApiKeys>,
+
     /// Additional configuration file to load
     pub config_file: Option<String>,
 
@@ -494,6 +519,46 @@ pub struct ServerConfig {
     /// runs, but means every restart invalidates all previously-stored
     /// channel tokens.  Production deployments **must** set this.
     pub token_encryption_key_path: Option<PathBuf>,
+
+    /// Inbound Email M2: the `[inbound-email]` section — the deployment's
+    /// inbound address model (`mail-domain` / `address-template`, used to
+    /// route envelope recipients) and the inbound message API's limits
+    /// (`max-message-bytes`, `signature-window-seconds`). Validated when the
+    /// server's dependencies are built. Boxed: the configuration is moved by
+    /// value through the server's start-up futures, whose debug-build frames
+    /// sit close to a test thread's stack size.
+    pub inbound_email: Box<ah_config_types::inbound_email::InboundEmailConfig>,
+
+    /// Inbound Email M2: the inbound message API's adapter keys. Secrets, so
+    /// never read from the configuration file: the binary fills them from the
+    /// runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`,
+    /// `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`) with
+    /// [`Self::with_inbound_email_env`]. Empty by default, which refuses every
+    /// request. `Debug` lists key ids only.
+    pub inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring,
+
+    /// Inbound Email M3: the deployment's login mail key, which seals login
+    /// mail held in the server database for a pending login
+    /// (Communication-Channels.md, "Held mail is encrypted"). A secret shared
+    /// by every replica, so never read from the configuration file: the
+    /// binary fills it from `AH_INBOUND_LOGIN_MAIL_KEY` with
+    /// [`Self::with_inbound_login_mail_key`]. When `None`, a server on
+    /// PostgreSQL with inbound mailboxes refuses to start, and any other
+    /// server seals with a key of its own process. `Debug` redacts it.
+    pub inbound_login_mail_key: Option<ah_local_db::LoginMailKey>,
+
+    /// Inbound Email M8: the deployment's relay-provider webhook secrets
+    /// (Mailgun, SendGrid, Postmark), which enable the agent-mailbox relay
+    /// routes. Filled from `AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`,
+    /// `AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY` (a public key) and
+    /// `AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH` by
+    /// [`Self::with_inbound_email_process_env`]. `Debug` names the configured
+    /// providers only.
+    pub inbound_email_relay: crate::inbound_email::relay::RelaySecrets,
+
+    /// Inbound Email M8: the password of the `[inbound-email.imap]` catch-all
+    /// mailbox, from `AH_INBOUND_EMAIL_IMAP_PASSWORD`. `Debug` redacts it.
+    pub inbound_email_imap_password: Option<crate::inbound_email::imap::ImapPassword>,
 
     /// Where the shared platform-bot token is read from at startup (M2
     /// of the Telegram-Chat initiative).  When `None`, the server runs
@@ -770,6 +835,47 @@ pub struct ServerConfig {
     /// orphan of an operation nobody reads can run.
     pub operation_orphan_sweep_interval: std::time::Duration,
 
+    /// How often the workspace feed's commit sweep runs
+    /// (`specs/Coordinator-Agent.md` §"What it is fed";
+    /// [`crate::workspace_feed_sweep::start_commit_sweep`]): it fetches the
+    /// tracked branches of every enrolled workspace's repositories and records
+    /// what changed. The first sweep runs when the server starts, so this
+    /// bounds how late a push reaches the workspace log.
+    pub workspace_feed_sweep_interval: std::time::Duration,
+
+    /// How often each replica's operation progress driver advances every
+    /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
+    /// API", GW2).
+    ///
+    /// Reading an operation advances it, but nothing may depend on a client
+    /// reading: a wait's deadline or timeout, the takeover of a claim a
+    /// stopped replica left, the recovery of an interrupted execution or an
+    /// ambiguous effect, and the delivery of a buffered event to the wait
+    /// registered first all happen within one interval of becoming due, on
+    /// whichever replica's pass gets there first
+    /// ([`crate::handlers::operations::drive_unsettled_operations`]). Every
+    /// action a pass takes is the same compare-and-swap (and, for effects,
+    /// the same leased claim) a request takes, so concurrent passes never act
+    /// twice.
+    pub operation_progress_interval: std::time::Duration,
+
+    /// How long an executor's lease on a running `script`/`workflow`
+    /// operation is honoured without renewal (`specs/Graph-Workflows.md`
+    /// §"Shared operation API", GW2).
+    ///
+    /// The executor running the operation's execution session renews the
+    /// lease on the operation's row every third of this period. An execution
+    /// whose lease lapsed before it reported an outcome was interrupted — its
+    /// executor crashed or was cut off — and every replica can see it from
+    /// the database: the operation is retried if repeating it is safe, and
+    /// blocked as an ambiguous effect otherwise.
+    pub operation_execution_lease: std::time::Duration,
+
+    /// The workflow commands and integration actions operations may invoke,
+    /// and the wait-event buffer's limits (`[operations]`; see
+    /// [`crate::operation_registry`]).
+    pub operations: crate::operation_registry::OperationsConfig,
+
     /// Test-support seam into the operation dispatch's in-doubt windows
     /// ([`crate::task_operations::OperationDispatchProbe`]). `None` outside
     /// the tests of those races.
@@ -777,9 +883,30 @@ pub struct ServerConfig {
     #[doc(hidden)]
     pub operation_dispatch_probe:
         Option<std::sync::Arc<dyn crate::task_operations::OperationDispatchProbe>>,
+
+    /// Test-support seam into a feedback answer's window between the
+    /// handler's checks and the store's write
+    /// ([`crate::handlers::feedback::FeedbackRespondProbe`]). `None` outside
+    /// the tests of that race.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub feedback_respond_probe:
+        Option<std::sync::Arc<dyn crate::handlers::feedback::FeedbackRespondProbe>>,
 }
 
 impl ServerConfig {
+    /// Whether this configuration selects the REAL-HOSTED platform surface:
+    /// a multi-tenant deployment serving the DB-backed platform router over a
+    /// forced-RLS PostgreSQL request pool, whose background work runs on the
+    /// separate restricted worker login (`AH_WORKER_DATABASE_URL`). Topology
+    /// only; fail-closed security validation separately rejects a
+    /// non-PostgreSQL backend.
+    pub fn is_real_hosted(&self) -> bool {
+        self.platform.enabled
+            && self.deployment_mode == DeploymentMode::MultiTenant
+            && !self.platform.local_identity_fixtures_enabled
+    }
+
     /// Compose the canonical webhook URL Telegram will call when M4's
     /// transport-switch handler flips a row to `webhook`.  Returns
     /// `None` when [`Self::public_base_url`] is unset; callers in that
@@ -877,6 +1004,12 @@ pub struct ExecutionConfig {
     /// records into; a multi-tenant server has none, and previews report the
     /// closure as unavailable.
     pub project_materializer_dir: Option<PathBuf>,
+
+    /// How many sessions the in-process executor runs at once; queued
+    /// sessions wait for a free slot and are dispatched — re-authorized
+    /// against their execution contract — when one frees up. `None`: the
+    /// executor's default (5).
+    pub max_concurrent_sessions: Option<usize>,
 }
 
 impl Default for ExecutionConfig {
@@ -894,6 +1027,7 @@ impl Default for ExecutionConfig {
             expected_events_socket_path: None,
             acp_stdio_launch_command_override: None,
             project_materializer_dir: None,
+            max_concurrent_sessions: None,
         }
     }
 }
@@ -913,6 +1047,7 @@ impl Default for ServerConfig {
             jwt_audiences: None,
             api_key: None,
             api_keys: None,
+            named_api_keys: None,
             config_file: None,
             rate_limit: RateLimitConfig::default(),
             acp: AcpConfig::default(),
@@ -927,6 +1062,11 @@ impl Default for ServerConfig {
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,
+            inbound_email: Box::default(),
+            inbound_email_keys: crate::inbound_email::keyring::InboundEmailKeyring::empty(),
+            inbound_login_mail_key: None,
+            inbound_email_relay: crate::inbound_email::relay::RelaySecrets::default(),
+            inbound_email_imap_password: None,
             platform_bot_token_source: None,
             public_base_url: None,
             max_branded_bots_per_tenant: DEFAULT_MAX_BRANDED_BOTS_PER_TENANT,
@@ -986,8 +1126,14 @@ impl Default for ServerConfig {
             hosted_pg_names: None,
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
+            workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
+            operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
+            operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
+            operations: crate::operation_registry::OperationsConfig::default(),
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
+            #[cfg(feature = "test-support")]
+            feedback_respond_probe: None,
         }
     }
 }
@@ -1001,6 +1147,24 @@ pub const DEFAULT_OPERATION_DISPATCH_LEASE: std::time::Duration =
 /// stopped long before a human would wonder why two sessions ran.
 pub const DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(15);
+
+/// Default value for [`ServerConfig::workspace_feed_sweep_interval`]: a push
+/// reaches the workspace log within a minute, and an idle repository costs
+/// one `git ls-remote` a minute.
+pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// Default value for [`ServerConfig::operation_progress_interval`]: a wait's
+/// deadline or timeout fires, and an interrupted run or abandoned dispatch is
+/// recovered, within a few seconds of becoming due.
+pub const DEFAULT_OPERATION_PROGRESS_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Default value for [`ServerConfig::operation_execution_lease`]: an executor
+/// renews it every 20 s, so a crashed executor's run is recognised as
+/// interrupted within a minute.
+pub const DEFAULT_OPERATION_EXECUTION_LEASE: std::time::Duration =
+    std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::max_branded_bots_per_tenant`].
 pub const DEFAULT_MAX_BRANDED_BOTS_PER_TENANT: u32 = 5;
@@ -1511,6 +1675,15 @@ pub struct TomlConfig {
 
     #[serde(default)]
     pub rendezvous: TomlRendezvousConfig,
+
+    /// `[inbound-email]`: inbound address model and inbound message API limits.
+    #[serde(default, rename = "inbound-email")]
+    pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
+
+    /// `[operations]`: registered workflow commands and integration actions,
+    /// and the operation execution and wait-event limits.
+    #[serde(default)]
+    pub operations: Option<crate::operation_registry::TomlOperationsConfig>,
 }
 
 /// Server section of TOML config
@@ -1540,6 +1713,82 @@ pub struct TomlServerConfig {
 
     /// Directory where session recordings are stored
     pub recordings_dir: Option<String>,
+}
+
+/// Environment variable naming a file that holds the shared API key (the file
+/// form of `AH_API_KEY`, for deployments that keep secrets out of the
+/// environment). Surrounding whitespace is trimmed.
+pub const API_KEY_FILE_ENV: &str = "AH_API_KEY_FILE";
+
+/// Environment variable naming a directory of named per-client API keys: one
+/// file per client, the file name being the client name (see
+/// [`crate::auth::NamedApiKeys::load_dir`]).
+pub const API_KEYS_DIR_ENV: &str = "AH_API_KEYS_DIR";
+
+/// Where a server's API-key credentials come from (Self-Hosted-Fleet M3).
+///
+/// Separate from the process environment so the resolution rules are
+/// testable; [`Self::from_process_env`] is what server binaries use.
+#[derive(Debug, Clone, Default)]
+pub struct ApiKeySources {
+    /// The shared key itself (`AH_API_KEY`).
+    pub api_key: Option<String>,
+    /// A file holding the shared key (`AH_API_KEY_FILE`).
+    pub api_key_file: Option<PathBuf>,
+    /// A directory of named per-client keys (`AH_API_KEYS_DIR`).
+    pub api_keys_dir: Option<PathBuf>,
+}
+
+impl ApiKeySources {
+    /// Read `AH_API_KEY`, [`API_KEY_FILE_ENV`] and [`API_KEYS_DIR_ENV`];
+    /// empty values count as unset.
+    pub fn from_process_env() -> Self {
+        let nonempty =
+            |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+        Self {
+            api_key: nonempty("AH_API_KEY"),
+            api_key_file: nonempty(API_KEY_FILE_ENV).map(PathBuf::from),
+            api_keys_dir: nonempty(API_KEYS_DIR_ENV).map(PathBuf::from),
+        }
+    }
+
+    /// Whether any API-key credential is configured (before reading files).
+    pub fn is_configured(&self) -> bool {
+        self.api_key.is_some() || self.api_key_file.is_some() || self.api_keys_dir.is_some()
+    }
+
+    /// Resolve the shared key and the named keys. Setting both the key and
+    /// the key file is an error (one would silently shadow the other); an
+    /// unreadable or empty key file and an invalid key directory are errors,
+    /// so a provisioning mistake never starts a server with fewer credentials
+    /// than the operator configured.
+    pub fn resolve(&self) -> Result<(Option<String>, Option<crate::auth::NamedApiKeys>), String> {
+        let api_key = match (&self.api_key, &self.api_key_file) {
+            (Some(_), Some(_)) => {
+                return Err(format!("set only one of AH_API_KEY and {API_KEY_FILE_ENV}"));
+            }
+            (Some(key), None) => Some(key.clone()),
+            (None, Some(path)) => {
+                let raw =
+                    zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|error| {
+                        format!("read API key file {}: {error}", path.display())
+                    })?);
+                let key = raw.trim();
+                if key.is_empty() {
+                    return Err(format!("API key file {} is empty", path.display()));
+                }
+                Some(key.to_string())
+            }
+            (None, None) => None,
+        };
+        let named = self
+            .api_keys_dir
+            .as_deref()
+            .map(crate::auth::NamedApiKeys::load_dir)
+            .transpose()
+            .map_err(|error| format!("load named API keys: {error}"))?;
+        Ok((api_key, named))
+    }
 }
 
 /// Auth section of TOML config
@@ -1688,6 +1937,70 @@ impl ServerConfig {
         self
     }
 
+    /// Fill the shared API key and the named per-client keys from resolved
+    /// [`ApiKeySources`], each only when no explicit configuration has already
+    /// populated it (the same precedence as [`Self::with_auth_env_fallbacks`]).
+    pub fn with_api_key_sources(mut self, sources: &ApiKeySources) -> Result<Self, String> {
+        let (api_key, named) = sources.resolve()?;
+        if self.api_key.is_none() {
+            self.api_key = api_key;
+        }
+        if self.named_api_keys.is_none() {
+            self.named_api_keys = named;
+        }
+        Ok(self)
+    }
+
+    /// Install the inbound message API's adapter keys from the runtime-secret
+    /// environment values `AH_INBOUND_EMAIL_KEYS` and
+    /// `AH_INBOUND_EMAIL_REVOKED_KEY_IDS` (either may be absent). A malformed
+    /// value is an error, so a typo cannot silently disable or weaken a key.
+    pub fn with_inbound_email_env(
+        mut self,
+        keys: Option<&str>,
+        revoked_key_ids: Option<&str>,
+    ) -> Result<Self, String> {
+        self.inbound_email_keys =
+            crate::inbound_email::keyring::InboundEmailKeyring::from_env_values(
+                keys,
+                revoked_key_ids,
+            )?;
+        Ok(self)
+    }
+
+    /// [`Self::with_inbound_email_env`],
+    /// [`Self::with_inbound_login_mail_key`], the relay-provider secrets and
+    /// the IMAP mailbox password over the process environment: what the
+    /// `ah-rest-server` binary and the `ah` daemon call at startup.
+    pub fn with_inbound_email_process_env(mut self) -> Result<Self, String> {
+        self.inbound_email_keys =
+            crate::inbound_email::keyring::InboundEmailKeyring::from_process_env()?;
+        self.inbound_email_relay = crate::inbound_email::relay::RelaySecrets::from_process_env()?;
+        self.inbound_email_imap_password =
+            crate::inbound_email::imap::ImapPassword::from_process_env();
+        let login_mail_key = std::env::var(ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV)
+            .ok()
+            .map(zeroize::Zeroizing::new);
+        self.with_inbound_login_mail_key(login_mail_key.as_deref().map(String::as_str))
+    }
+
+    /// Install the login mail key from the runtime-secret environment value
+    /// `AH_INBOUND_LOGIN_MAIL_KEY` (absent or empty leaves it unset). A value
+    /// that is not exactly 32 bytes as hex or base64 is an error, so a typo
+    /// cannot leave a deployment sealing with keys its replicas do not share.
+    pub fn with_inbound_login_mail_key(mut self, raw: Option<&str>) -> Result<Self, String> {
+        self.inbound_login_mail_key = match raw.map(str::trim).filter(|raw| !raw.is_empty()) {
+            None => None,
+            Some(raw) => Some(ah_local_db::LoginMailKey::decode(raw).ok_or_else(|| {
+                format!(
+                    "{} must be exactly 32 bytes as hex or base64",
+                    ah_local_db::INBOUND_LOGIN_MAIL_KEY_ENV
+                )
+            })?),
+        };
+        Ok(self)
+    }
+
     /// Load configuration from a TOML file and merge with the current config.
     ///
     /// Values from the TOML file override the current configuration.
@@ -1712,7 +2025,36 @@ impl ServerConfig {
                 source: e,
             })?;
 
-        Ok(self.merge_toml(&toml_config))
+        let mut config = self.merge_toml(&toml_config);
+        // The operations registry is validated as a whole, and an invalid one
+        // refuses the configuration: registering part of it would grant
+        // authority nobody wrote down.
+        if let Some(operations) = toml_config.operations.as_ref() {
+            config.operations = crate::operation_registry::OperationsConfig::from_toml(operations)
+                .map_err(|message| ConfigError::Invalid {
+                    path: path.to_string(),
+                    message,
+                })?;
+            if let Some(seconds) = operations.execution_lease_seconds {
+                if seconds == 0 {
+                    return Err(ConfigError::Invalid {
+                        path: path.to_string(),
+                        message: "operations.execution-lease-seconds must be positive".to_string(),
+                    });
+                }
+                config.operation_execution_lease = std::time::Duration::from_secs(seconds);
+            }
+            if let Some(millis) = operations.progress_interval_millis {
+                if millis == 0 {
+                    return Err(ConfigError::Invalid {
+                        path: path.to_string(),
+                        message: "operations.progress-interval-millis must be positive".to_string(),
+                    });
+                }
+                config.operation_progress_interval = std::time::Duration::from_millis(millis);
+            }
+        }
+        Ok(config)
     }
 
     /// Merge TOML configuration into this config, returning a new config.
@@ -1804,6 +2146,10 @@ impl ServerConfig {
 
         if let Some(ref url) = toml.execution.default_llm_provider_url {
             config.execution.default_llm_provider_url = Some(url.clone());
+        }
+
+        if let Some(inbound_email) = &toml.inbound_email {
+            config.inbound_email = Box::new(inbound_email.clone());
         }
 
         if let Some(starting_point) = &toml.starting_point {
@@ -1915,6 +2261,9 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+
+    #[error("Invalid configuration in '{path}': {message}")]
+    Invalid { path: String, message: String },
 }
 
 #[cfg(test)]
@@ -2229,6 +2578,66 @@ mod toml_tests {
 
         assert_eq!(merged.jwt_secret.as_deref(), Some("env-jwt-secret"));
         assert_eq!(merged.api_key.as_deref(), Some("env-api-key"));
+    }
+
+    #[test]
+    fn api_key_sources_resolve_file_and_named_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("api-key");
+        std::fs::write(&key_file, "  shared-key-from-file\n").unwrap();
+        let keys_dir = dir.path().join("keys");
+        std::fs::create_dir(&keys_dir).unwrap();
+        std::fs::write(keys_dir.join("laptop"), "key-a").unwrap();
+
+        let config = ServerConfig::default()
+            .with_api_key_sources(&ApiKeySources {
+                api_key: None,
+                api_key_file: Some(key_file.clone()),
+                api_keys_dir: Some(keys_dir.clone()),
+            })
+            .unwrap();
+        assert_eq!(config.api_key.as_deref(), Some("shared-key-from-file"));
+        let named = config.named_api_keys.expect("named keys loaded");
+        assert_eq!(named.match_key("key-a"), Some("laptop"));
+
+        // An explicit key wins over the environment sources.
+        let explicit = ServerConfig {
+            api_key: Some("explicit".to_string()),
+            ..Default::default()
+        }
+        .with_api_key_sources(&ApiKeySources {
+            api_key_file: Some(key_file.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(explicit.api_key.as_deref(), Some("explicit"));
+
+        // Ambiguous or broken sources fail instead of silently dropping a key.
+        let both = ApiKeySources {
+            api_key: Some("k".to_string()),
+            api_key_file: Some(key_file),
+            api_keys_dir: None,
+        };
+        assert!(both.resolve().is_err());
+        let empty_file = dir.path().join("empty");
+        std::fs::write(&empty_file, "\n").unwrap();
+        assert!(
+            ApiKeySources {
+                api_key_file: Some(empty_file),
+                ..Default::default()
+            }
+            .resolve()
+            .is_err()
+        );
+        assert!(
+            ApiKeySources {
+                api_keys_dir: Some(dir.path().join("absent")),
+                ..Default::default()
+            }
+            .resolve()
+            .is_err()
+        );
+        assert!(!ApiKeySources::default().is_configured());
     }
 
     #[test]

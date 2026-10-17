@@ -327,6 +327,7 @@ pub async fn run_stdio(state: AcpTransportState) -> crate::acp::AcpResult<()> {
             _ = tick.tick() => {
                 let mut ctx = context.lock().await;
                 let notifier = ctx.notifier.clone();
+                reverify_subscriptions(&state, &mut ctx).await;
                 let flushed_events =
                     flush_session_events_stdio(&mut ctx, &notifier, &state.app_state).await;
                 let flushed_pty = flush_pty_events_stdio(&mut ctx, &notifier).await;
@@ -473,6 +474,7 @@ async fn handle_uds_stream(
             _ = tick.tick() => {
                 let mut ctx = context.lock().await;
                 let notifier = ctx.notifier.clone();
+                reverify_subscriptions(&state, &mut ctx).await;
                 let flushed_events =
                     flush_session_events_stdio(&mut ctx, &notifier, &state.app_state).await;
                 let flushed_pty = flush_pty_events_stdio(&mut ctx, &notifier).await;
@@ -650,6 +652,7 @@ async fn handle_socket(
                 _ = tick.tick() => {
                 let mut ctx_guard = context.lock().await;
                     let notifier = ctx_guard.notifier.clone();
+                    reverify_subscriptions(&state, &mut ctx_guard).await;
                     let flushed_events =
                         flush_session_events(&mut ctx_guard, &notifier, &state.app_state).await;
                     let flushed_pty =
@@ -1036,6 +1039,9 @@ struct AcpSessionContext {
     /// client-supplied follow commands.
     execution_commands: HashMap<String, HashMap<String, String>>,
     notifier: Notifier,
+    /// When the caller's right to the sessions it is subscribed to was last
+    /// re-verified ([`reverify_subscriptions`]).
+    subscriptions_verified_at: Option<Instant>,
 }
 
 fn json_error(id: Value, code: i64, message: &str) -> Value {
@@ -1247,6 +1253,21 @@ async fn authenticated_acp_org(
     Ok(claimed)
 }
 
+/// The authenticated JWT claims of a multi-tenant ACP caller. An API key or an
+/// anonymous connection carries no organization, and a multi-tenant deployment
+/// has no default organization to fall back to, so both are refused.
+fn authenticated_acp_claims(ctx: &AcpSessionContext) -> ServerResult<&Claims> {
+    ctx.auth_claims
+        .as_ref()
+        .filter(|claims| claims.org_id.is_some())
+        .ok_or_else(|| {
+            ServerError::Auth(
+                "ACP sessions in a multi-tenant deployment require an authenticated organization"
+                    .to_string(),
+            )
+        })
+}
+
 /// Resolve the authenticated ACP caller exactly as the REST tenant middleware
 /// resolves a Bearer request ([`crate::middleware::tenant::resolve_jwt_caller`]):
 /// its organization, its role and live membership (on the hosted request pool,
@@ -1317,16 +1338,7 @@ async fn bind_acp_session(
             .await?
             .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()));
     }
-    let claims =
-        ctx.auth_claims
-            .as_ref()
-            .filter(|claims| claims.org_id.is_some())
-            .ok_or_else(|| {
-                ServerError::Auth(
-                "ACP sessions in a multi-tenant deployment require an authenticated organization"
-                    .to_string(),
-            )
-            })?;
+    let claims = authenticated_acp_claims(ctx)?;
     let (team_ctx, principal) = resolve_acp_caller(state, claims).await?;
     let request_principal = crate::middleware::tenant::RequestPrincipal(Some(claims.clone()));
     if !crate::handlers::sessions::caller_may_address_session(
@@ -1831,8 +1843,10 @@ async fn handle_session_list(
 ) -> ServerResult<Value> {
     let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
     let limit = params.get("limit").and_then(|v| v.as_u64());
+    let multi_tenant =
+        state.app_state.config.deployment_mode == crate::config::DeploymentMode::MultiTenant;
 
-    let filters = FilterQuery {
+    let mut filters = FilterQuery {
         status: params.get("status").and_then(|v| v.as_str()).map(|s| s.to_string()),
         agent: params.get("agent").and_then(|v| v.as_str()).map(|s| s.to_string()),
         project_id: params
@@ -1840,28 +1854,52 @@ async fn handle_session_list(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
             .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.project_id.clone())),
-        // A multi-tenant listing is the caller's organization's, never one the
-        // client names (see `authenticated_acp_org`).
-        org_id: if state.app_state.config.deployment_mode
-            == crate::config::DeploymentMode::MultiTenant
-        {
-            Some(
-                authenticated_acp_org(state, ctx, params.get("tenantId").and_then(|v| v.as_str()))
-                    .await?
-                    .unwrap_or_default(),
-            )
-        } else {
-            params
-                .get("tenantId")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-                .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone()))
-        },
+        org_id: None,
         task_id: params.get("taskId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         ..FilterQuery::default()
     };
 
-    let sessions = state.app_state.session_store.list_sessions(&filters).await?;
+    let sessions = if multi_tenant {
+        // A multi-tenant listing is exactly the REST listing for the same
+        // caller (`handlers::sessions::list_sessions`): the caller is resolved
+        // as the REST tenant middleware resolves a Bearer request (the
+        // organization from the signed claim, live membership and the active
+        // team re-verified), and the store lists that organization's sessions
+        // narrowed to the selected team plus the organization-level ones
+        // (`SessionStore::list_sessions_for_team`). The organization is never
+        // one the client names, and before Batch S2 the listing ignored the
+        // active team and showed every team's sessions
+        // (`issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`).
+        let claims = authenticated_acp_claims(ctx)?;
+        if let Some(client_org) = params.get("tenantId").and_then(|v| v.as_str()) {
+            if claims.org_id.as_deref() != Some(client_org) {
+                warn!(
+                    client_org,
+                    "ignoring a client-supplied ACP tenantId: the organization comes from the \
+                     authenticated identity"
+                );
+            }
+        }
+        let (team_ctx, _principal) = resolve_acp_caller(state, claims).await?;
+        let org_id = team_ctx.tenant().org_id().as_str().to_string();
+        state
+            .app_state
+            .session_store
+            .list_sessions_for_team(
+                &filters,
+                &org_id,
+                team_ctx.team().map(|team| team.as_str()),
+                false,
+            )
+            .await?
+    } else {
+        filters.org_id = params
+            .get("tenantId")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| ctx.auth_claims.as_ref().and_then(|c| c.org_id.clone()));
+        state.app_state.session_store.list_sessions(&filters).await?
+    };
     let start = offset.min(sessions.len() as u64) as usize;
     let end = limit
         .map(|l| start.saturating_add(l as usize).min(sessions.len()))
@@ -2380,6 +2418,120 @@ async fn handle_session_resume_stdio(
         "sessionId": session_id,
         "status": "running"
     }))
+}
+
+/// How long a live subscription keeps delivering after its caller's right to
+/// the session was last verified, at most ([`reverify_subscriptions`]).
+const ACP_SUBSCRIPTION_REVERIFY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Stop every live subscription whose caller may no longer address its session.
+///
+/// `session/load` and `session/new` subscribe a connection to a session's
+/// events (and its terminal) once, after binding the session to the caller
+/// ([`bind_acp_session`]). Every ACP method re-verifies the caller, but a
+/// subscription is not a method: before Batch S2 it kept streaming the
+/// session's events after the caller's organization membership, or the team
+/// membership that let it address the session, was revoked, until the
+/// connection closed
+/// (`issues/2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked.org`).
+///
+/// So, in a multi-tenant deployment, before a batch of events is delivered the
+/// caller is resolved again exactly as the methods resolve it
+/// ([`resolve_acp_caller`]: live organization membership and the active team
+/// re-verified on the hosted request pool) and each subscribed session must
+/// still pass the REST session routes' ownership rule
+/// ([`crate::handlers::sessions::caller_may_address_session`]). A session that
+/// fails, or every session when the caller itself no longer resolves, loses its
+/// subscriptions, and its undelivered events are dropped with them. A failed
+/// verification fails closed. The check runs only when an event is waiting and
+/// at most once per [`ACP_SUBSCRIPTION_REVERIFY_INTERVAL`], so a revocation
+/// stops the stream within that interval, and an idle subscription costs no
+/// query.
+async fn reverify_subscriptions(state: &AcpTransportState, ctx: &mut AcpSessionContext) {
+    if state.app_state.config.deployment_mode != crate::config::DeploymentMode::MultiTenant {
+        return;
+    }
+    let pending = ctx.receivers.values().any(|receiver| !receiver.is_empty())
+        || ctx.pty_receivers.values().any(|receiver| !receiver.is_empty());
+    if !pending {
+        return;
+    }
+    if ctx
+        .subscriptions_verified_at
+        .is_some_and(|verified_at| verified_at.elapsed() < ACP_SUBSCRIPTION_REVERIFY_INTERVAL)
+    {
+        return;
+    }
+    let subscribed: std::collections::BTreeSet<String> =
+        ctx.receivers.keys().chain(ctx.pty_receivers.keys()).cloned().collect();
+    let revoked: Vec<(String, String)> = match subscription_caller(state, ctx).await {
+        Ok((team_ctx, principal, request_principal)) => {
+            let mut revoked = Vec::new();
+            for session_id in &subscribed {
+                match crate::handlers::sessions::caller_may_address_session(
+                    &state.app_state,
+                    &team_ctx,
+                    &principal,
+                    &request_principal,
+                    session_id,
+                )
+                .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => revoked.push((
+                        session_id.clone(),
+                        "the caller may no longer address the session".to_string(),
+                    )),
+                    Err(error) => revoked.push((session_id.clone(), error.to_string())),
+                }
+            }
+            revoked
+        }
+        Err(error) => {
+            let reason = error.to_string();
+            subscribed
+                .iter()
+                .map(|session_id| (session_id.clone(), reason.clone()))
+                .collect()
+        }
+    };
+    if revoked.is_empty() {
+        ctx.subscriptions_verified_at = Some(Instant::now());
+        return;
+    }
+    let org_id = ctx.auth_claims.as_ref().and_then(|claims| claims.org_id.clone());
+    for (session_id, reason) in revoked {
+        warn!(
+            target: "ah_audit",
+            event = "acp_subscription_revoked",
+            session_id = %session_id,
+            org_id = ?org_id,
+            reason = %reason,
+            "stopped an ACP subscription whose caller may no longer address the session"
+        );
+        ctx.receivers.remove(&session_id);
+        ctx.pty_receivers.remove(&session_id);
+        ctx.sessions.remove(&session_id);
+        ctx.execution_commands.remove(&session_id);
+    }
+}
+
+/// The caller [`reverify_subscriptions`] checks each subscription against.
+async fn subscription_caller(
+    state: &AcpTransportState,
+    ctx: &AcpSessionContext,
+) -> ServerResult<(
+    ah_local_db::TeamContext,
+    crate::middleware::tenant::AuthenticatedTenantPrincipal,
+    crate::middleware::tenant::RequestPrincipal,
+)> {
+    let claims = authenticated_acp_claims(ctx)?;
+    let (team_ctx, principal) = resolve_acp_caller(state, claims).await?;
+    Ok((
+        team_ctx,
+        principal,
+        crate::middleware::tenant::RequestPrincipal(Some(claims.clone())),
+    ))
 }
 
 async fn subscribe_session(ctx: &mut AcpSessionContext, app_state: &AppState, session_id: &str) {
@@ -3049,6 +3201,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         .unwrap_or_default();
 
     Ok(CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: params.get("tenantId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         project_id: params.get("projectId").and_then(|v| v.as_str()).map(|s| s.to_string()),

@@ -1035,14 +1035,58 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   encrypted and short-TTL. A durable queue row must never become a standing
   credential store.
 
-  Status: a hosted `manager-harness` session's SDK token is minted at
-  dispatch and never stored in its `hosted_executor_assignments` row, expires
-  with the dispatch, and every finished `ExecuteAgent` command has its
-  credential values removed
-  ([Hosted-Tenant-Isolation.md §Engines](Hosted-Tenant-Isolation.md#engines)).
-  While the command is in flight its credentials are still inlined in
-  plaintext, not as references or encrypted values
-  (`issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org`).
+  **Executor credentials travel as a single-use reference.** An
+  `ExecuteAgent` written to the queue carries no `credential_env` or
+  `credential_files` value. The dispatching replica seals all of them into an
+  **executor credential grant** (`executor_credential_grants`, one per
+  command, keyed by `command_id` and deleted with it) with the deployment's
+  `AH_EXECUTOR_CREDENTIAL_KEY` (the key-committing AEAD of `ah-vault-crypto`,
+  the binding as associated data), and the command carries only an opaque
+  reference (a format-version prefix and 32 random bytes) whose SHA-256 the
+  grant stores.
+  The grant is bound to the command, the target executor and its
+  organization, and expires with the command (`expires_at` is the command's).
+  The enqueue and the grant are one transaction
+  (`CommandStore::enqueue_with_credential_grant`).
+
+  At task start the executor redeems the reference over its own
+  SVID-authenticated connection: after its journal entry is `started`, it
+  opens a stream to the gateway that terminates the connection and sends a
+  `RedeemCredentials` control message (`command_id`, `reference`). The gateway
+  takes the executor and the organization from the connection's validated
+  SVID, never from the message, and releases the credentials
+  (`CredentialsRedeemed`) only when the grant is bound to exactly that
+  executor, organization and command, the reference hashes to the grant's
+  hash, the grant is unspent and unexpired, and the command is `claimed` or
+  `sent` and unexpired. The same transaction burns the grant (its sealed
+  bundle is cleared and `redeemed_at` stamped), so a replay or a racing
+  redemption gets nothing; the bundle is opened before the burn commits, so a
+  gateway with the wrong key spends nothing. Every refusal is the same
+  `CredentialRedemptionRefused` (`credentials_refused`); the executor then
+  fails the run without starting it, the gateway records the result as
+  terminal, and a redelivery is answered from the executor's journal without
+  presenting the spent reference again. An executor that predates the field
+  ignores it and runs without the credentials, which a credentialed agent
+  refuses.
+
+  A dispatch recovered after a restart re-seals the credentials (and re-mints
+  what it mints, such as an SDK token) under a new reference, and replaces
+  the payload and the grant together while the command is still `queued`; the
+  stopped server's reference then redeems nothing. Once the command is claimed
+  or delivered, both are kept, since its executor may hold the reference. The
+  dispatch that sees the command finish deletes its grant and keeps no
+  reference in the finished payload. No reference, hash input or credential
+  value is logged, and none reaches an event or an audit row.
+
+  The REST replicas and the executor gateways share
+  `AH_EXECUTOR_CREDENTIAL_KEY`; no database holds it, and a hosted server and
+  the dedicated gateway (`ah server executor-gateway`) refuse to start without
+  it. The background login installs and deletes grants; the gateway login
+  reads them and may update only the burn columns; the request login holds
+  nothing ([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#registry),
+  class G). A VM session launch (`/vm-sessions/launch`) calls its
+  just-enrolled executor directly over QUIC and writes no durable command, so
+  its scoped credentials ride that stream.
 
 ### Database is the consistency authority — make it actually HA (Finding)
 

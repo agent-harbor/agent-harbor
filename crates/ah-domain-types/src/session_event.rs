@@ -627,4 +627,17 @@ pub enum SessionEvent {
         options: Vec<SessionAgentQuestionOption>,
         ts: DateTime<Utc>,
     },
+    /// An account-bearing session lifecycle event (`RAR-AREQ6`): the session
+    /// started or resumed bound to an account, is waiting out a rate/usage
+    /// limit on it, finished that wait, or was switched to another account.
+    /// Bridged 1:1 from the contract's `SessionStarted` / `SessionResumed`
+    /// (when they carry an account) and `SessionWaitingForRateLimitReset` /
+    /// `SessionRateLimitWaitCompleted` / `SessionAccountSwitched` variants so
+    /// in-process consumers (the TUI, the ACP bridge) see the same events the
+    /// durable log and the `.ahr` stream record.
+    SessionAccount {
+        /// The account event.
+        event: crate::session_account::SessionAccountEvent,
+        ts: DateTime<Utc>,
+    },
 }

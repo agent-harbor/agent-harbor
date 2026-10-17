@@ -85,7 +85,7 @@ ah agent command switch-os <os> [--executor <executor-id>] [--allow-account-swit
 - `--executor <executor-id>` — optional. Pin the migration to a **specific** target executor
   machine instead of letting the server choose one. When omitted, the server selects/provisions
   an appropriate target-OS executor.
-- `--allow-account-switch` ☐ — optional. Authorize selecting a policy-permitted alternate
+- `--allow-account-switch` ✓ — optional. Authorize selecting a policy-permitted alternate
   account on the target executor if the session's `associated_account` is `HostBound` or
   unavailable on the target executor (emitting `SessionAccountSwitched(reason = "executor_migration")`
   and accepting a cold prompt-cache rebuild on the target). Without this flag, migration fails
@@ -136,7 +136,7 @@ the server performs the executor management.
    verified** against its content hash. When the target already holds the whole snapshot (it
    was a synced follower's host), this step is effectively a no-op. Files outside version
    control are not carried.
-6. **Continue the session (preserving `associated_account` and repository LLM policy)** ☐
+6. **Continue the session (preserving `associated_account` and repository LLM policy)** ✓
    (Serves: [`RAR-AREQ6`](Credentials-Management.md#authoritative-requirements);
    Milestone: [`RAR4`](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
    The server resumes the session on the target executor through the
@@ -156,6 +156,21 @@ the server performs the executor management.
    step 3 confirms or refuses the migration before step 3 unless `--allow-account-switch` was
    explicitly passed. The new process is the session's new live handle; the old lease is marked
    desired-terminated and torn down.
+
+   _Implementation (`RAR4`):_ before confirming, `SwitchOsOrchestrator` reads the session's
+   durable affinity into a `SwitchOsAccountHandoff` (`associated_account`,
+   `associated_provider`, `effective_allowed_*`, `history_exposed_repositories`), asks the
+   `TargetAccountPortability` seam how each account reaches the target
+   (`RegistryAccountPortability` by default: `StaticKey` / `LongLivedIssuedToken` are
+   vault-synced, a `RotatingToken` continues only through the pinned target executor's own
+   enrolled lineage, a browser session is `HostBound` until its DBSC gate verified it
+   `Migratable`) and runs `ah_rest_api_contract::plan_switch_os_account`. A `HostBound`
+   account without `--allow-account-switch` is a `409` at step 2; with it, the first
+   permitted alternate the target can materialize is bound on the session row and recorded as
+   `SessionAccountSwitched(reason = "executor_migration")`. The target lease's attributes
+   and the `SessionLeadershipMigrated` event name the bound account, and the continuation's
+   `ah agent start` re-binds it from the session row.
+
 7. **Emit a handoff event.** A session-leadership-migration event is recorded (source executor,
    target executor + OS, the flushed sequence high-water-mark, and the preserved
    `associated_account`) so the UI and analytics can show the handoff and the session graph

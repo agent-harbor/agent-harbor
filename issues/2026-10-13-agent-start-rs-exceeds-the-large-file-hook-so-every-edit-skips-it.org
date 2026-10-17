@@ -40,3 +40,20 @@
   =mod tests= block runs from line 14120 to the end, line 24873). Moving it to
   =agent/start/tests.rs= would bring the file well under the limit without
   changing behaviour.
+
+* Recurrence (2026-10-14)
+
+  The WA5 slice 1 commit (Workspace-and-Execution-Profiles) adds one line to
+  =start.rs= (a new =CreateTaskRequest.execution_profile= field, =None= at its
+  one literal there); the file is 1070880 bytes. It was committed with
+  =SKIP=check-added-large-files= after the same hook was run separately over
+  every other file of the commit, and passed, so the skip excuses only this
+  file. The split was not done in that commit: =origin/agents= carries six
+  further commits to =start.rs= (1075267 bytes there), and moving its test
+  module in a feature commit would turn each of them into a conflict.
+
+* Recurrence (2026-10-15)
+
+  Merging =origin/agents= into =agents= after WA5 slice 1 stages the merged
+  =start.rs= (1075304 bytes). The merge commit was made with
+  =SKIP=check-added-large-files=; every other hook ran over it.

@@ -298,6 +298,17 @@ fn run_in_own_namespace(log: &UnitLog, name: &str, env: &[(&str, &str)]) -> Resu
     // A shell stays PID 1 in the new namespace (and reaps it on exit via
     // `--kill-child`); the test binary runs as its child, so it is never PID
     // 1 (which the guard refuses to anchor at).
+    //
+    // The trailing `exit $?` is what makes that true. A shell given one
+    // simple command execs it instead of forking, so the binary REPLACED the
+    // shell and became PID 1 itself -- measured:
+    //
+    //   sh -c "sleep 4"           -> no child; that pid is `sleep`
+    //   sh -c "sleep 4; exit $?"  -> a child; that pid is `/bin/sh`
+    //
+    // which is why the inner run reported `pid 1` and died on "the guard did
+    // not arm" before it reached the `hidepid` remount it exists to cover.
+    // Two commands defeat the optimisation; `exit $?` keeps the status.
     let mut unshare = std::process::Command::new("unshare")
         .args([
             "--user",
@@ -309,7 +320,7 @@ fn run_in_own_namespace(log: &UnitLog, name: &str, env: &[(&str, &str)]) -> Resu
             "--",
             "sh",
             "-c",
-            r#""$1" "$2" --exact --nocapture --test-threads=1"#,
+            r#""$1" "$2" --exact --nocapture --test-threads=1; exit $?"#,
             "sh",
         ])
         .arg(&exe)

@@ -69,6 +69,10 @@ futures = { workspace = true }
 regex = "1.10"
 reqwest = { workspace = true, features = ["json"] }
 rusqlite = { workspace = true }
+# Version-range pinning of the notification hook contracts
+# (`notification_capability::VERIFIED_VERSIONS`): agent versions are compared
+# with SemVer precedence, including pre-releases such as Gemini CLI nightlies.
+semver = "1"
 # Workspace dependencies
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

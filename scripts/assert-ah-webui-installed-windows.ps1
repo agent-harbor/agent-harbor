@@ -9,7 +9,13 @@ param(
   [string]$InstallerPath = "",
   [string]$InstallRoot = "",
   [int]$Port = 18099,
-  [int]$MaxWaitSecs = 30
+  # Passed to assert-ah-webui-embedded.ps1, so it must be at least that
+  # script's own default (120): the installed server starts as slowly as the
+  # built one. At 30 the v0.6.11 release failed here while ah.exe was still
+  # making progress -- SQLite took 14 s to open and migrations finished 18 s in
+  # on the loaded release VM -- after the same binary had passed the direct
+  # check. tests/assert-webui-ps1-test holds the two defaults together.
+  [int]$MaxWaitSecs = 120
 )
 
 $ErrorActionPreference = "Stop"

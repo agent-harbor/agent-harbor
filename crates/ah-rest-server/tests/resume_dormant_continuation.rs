@@ -299,6 +299,7 @@ fn machinery(root: PathBuf, launcher: Arc<RecordingLauncher>) -> ProductionResum
 
 fn task_request() -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -589,6 +590,8 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
         .await
         .expect("regenerate native session file through production machinery");
     assert_eq!(handle.session_id(), id);
+    // Take what the assertions need and release the guard before the
+    // `stop().await` below; a std mutex must not be held across an await.
     let path = {
         let launched = launcher.launched.lock().unwrap();
         assert_eq!(launched.len(), 1);

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA2 has one open deliverable, added 2026-10-14: the plain Git membership's =track= key and =plan= reporting each repository's tracked branches (=e2e_wa2_membership_track_branches=); Enabled-Practices EP17 starts its commit sweep from it, and EP12 waits on EP17. WA5 is the main line: one admission path that resolves every existing caller with =ah_execution_profiles::resolve_contract= (inline fields through =normalize_create_task_request=), authorizes the resulting =ResolvedExecutionContract= against current grants, persists it before dispatch, and hands the profile's repository grant to =PlanAuthorization::granted_repositories= when it resolves and materializes the closure (the WA4 preview already reports =closure-outside-grant=). Callers bind profiles with =ExecutionProfileRevisions::create_binding= / =activate=. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=).
-  :last_updated: 2026-10-14
+  :next_steps: WA5 slice 2: move conversation dispatch onto task creation (=RealAgentHandler= no longer launches agents; message ordering, draft approval and receipts kept) and add it to the WA5 test driver; =test_message_text_cannot_select_profile_tenant_or_credential=; the binding-level budget ledger with child accounting (=e2e_wa5_budget_ledger_counts_children=); confined materializer fetches (=e2e_wa5_materializer_fetches_are_confined=). Admission itself (=ah_rest_server::admission=, =execution_contracts=) is in place for manual, scheduled, delegated-agent, SDK sub-session and GW1 operation launches. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=); it also reports each repository's =track= as its repo fragment's =branch=, and makes the server plan through the materializer a workspace names (the workspace feed sweep of Enabled-Practices EP17 and previews select plain Git today), so the sweep follows those branches.
+  :last_updated: 2026-10-16
   :current_milestone: WA5
-  :executive_summary: Enrolled workspace identity and sources, project materializers (fetches unconfined until WA5; tracked-branch key planned), execution profiles with intersected grants, immutable revisions and a pure preview; admission next.
+  :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches (fetches unconfined until WA5 slice 2), execution profiles with intersected grants, immutable revisions and a pure preview; one admission path persists each launch's execution contract before dispatch and re-checks its grants at dispatch.
   :END:
 
 * Introduction
@@ -17,10 +17,10 @@
   WA1 and WA2 come first. WA2b, WA3 and WA4 then proceed in parallel: WA4
   needs WA1's catalog, because a profile names an enrolled workspace, and WA2's
   =plan=, because preview returns the dependency closure. WA5-WA8 build on
-  them. WA1 and WA4 are completed. WA2 is partially completed: its
-  protocol, plain Git adapter and conformance suite are delivered, and the
-  tracked-branch membership key (=track=), added 2026-10-14 for the
-  Enabled-Practices EP17 workspace event feed, is planned. Coverage is claimed only for the
+  them. WA1, WA2 and WA4 are completed and WA5 is in progress. WA2 covers its
+  protocol, plain Git adapter and conformance suite, and the tracked-branch
+  membership key (=track=, added 2026-10-14 for the Enabled-Practices EP17
+  workspace event feed and delivered 2026-10-15). Coverage is claimed only for the
   deliverables ticked and the tests marked passing; everything else below is
   planned.
 
@@ -59,6 +59,36 @@
     needs a backend whose path-class cell is measured.
   - *Tests added* for deliverables that had none.
 
+  Revised 2026-10-16 after an audit of the whole file against the code, the
+  specs and the cross-referenced campaigns. The audit found no error in the
+  dependency graph, the cross-campaign references (all reciprocal and
+  acyclic), the WA2b external prereqs (all five reprobuild-pm issues still
+  open) or any claim about a named symbol. Both corrections below are to prose
+  describing work that had already shipped correctly; neither is a code
+  defect. Text corrected:
+  - *The catalog migration.* =workspaces= carried *two* name-uniqueness
+    constraints, not one: the global =UNIQUE(name)= and a per-organization
+    =idx_workspaces_tenant_unique_name=. WA1's deliverable named only the
+    first, which would have left two teams of one organization unable to share
+    a name and failed =e2e_wa1_catalog_api_create_read_list=. The shipped
+    =20261011000001_workspace_catalog= replaces both, keyed on
+    =COALESCE(team_id, '')=; only the deliverable text was wrong.
+  - *WA4's field lists.* The schema headline omitted working-copy mode, which
+    =Execution-Profiles.md= carries in the shared launch contract and which
+    the shipped =ExecutionProfileBody= has as =working_copy_mode=; the
+    normalization headline named only sandbox, starting point and the
+    network/VM flags out of =SubSessionLaunchEnvelope='s sixteen fields, as if
+    the envelope were normalized field by field, and omitted
+    =CreateTaskRequest.working_copy_mode= entirely. Both headlines now match
+    what shipped: =ExecutionProfileBody= is the full schema field list, and
+    =normalize.rs= destructures =CreateTaskRequest= exhaustively (no =..= rest
+    pattern) while carrying the envelope whole.
+  Two earlier concerns were closed by the implementation rather than here: the
+  =find_top_most_vcs_parent= departure recorded in the detection issue is
+  fixed in code and in =Workspaces.md= §"Auto-Detection Algorithm" (the issue
+  file is retired), and =ah config --explain= without a key is a real flag
+  (=crates/ah-cli/src/lib.rs=), so the spelling used throughout is correct.
+
   Cross-campaign ordering: GW1 session operations admit through
   =create_sub_session= and are adapted in WA5; GW2 graph operations and GW8
   trigger bindings adopt the contract in WA5b. PA5 (platform) needs WA4, WA5
@@ -82,8 +112,8 @@
 
 *** Deliverables
     - [X] =ws_<ULID>= identity in =.ah-workspace=; =ah workspace enroll= (including =--new=) by a principal with workspace-administration permission, offline provisional IDs and their registration, =ah workspace unenroll= revoking the enrolled authority without deleting history.
-    - [X] Workspace catalog API (create/read/list/enroll/delete) replacing the placeholder handlers; one team per workspace. Deletion, which =ah workspace delete= calls for a registered workspace, removes the catalog row and emits a workspace-deleted event, so server state keyed by the workspace (EP5's owned schedules) can be retired. A migration adds the =uid= column and replaces the global =UNIQUE(name)= on =workspaces= with uniqueness per owning team.
-    - [X] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll.
+    - [X] Workspace catalog API (create/read/list/enroll/delete) replacing the placeholder handlers; one team per workspace. Deletion, which =ah workspace delete= calls for a registered workspace, removes the catalog row and emits a workspace-deleted event, so server state keyed by the workspace (EP5's owned schedules) can be retired. A migration adds the =uid= column and replaces both name-uniqueness constraints on =workspaces= — the global =UNIQUE(name)= (=workspaces_name_key= on PostgreSQL) and the per-organization =idx_workspaces_tenant_unique_name= — with uniqueness per owning team, keyed on =COALESCE(team_id, '')= so the organization-level rows, whose =team_id= is NULL, are unique among themselves instead of being exempt.
+    - [X] Reconcile the existing =ah workspace create=/=list=/=show= commands, and the =repos=, =delete= and =register= commands =Workspaces.md= specifies but the CLI lacks, with enroll/unenroll. =ah workspace delta=, which serializes a working tree for cross-environment starting points, is untouched: it names a workspace by path and has no catalog or enrollment role.
     - [X] =ah workspace migrate [--dry-run]= reconciling =tasks.workspace_path=, =sessions.workspace_path=, the integer =workspaces.id= and the free-form string references, with a conflict report and no guessed mappings.
     - [X] Root, dedicated (pinned repo/rev/path) and DB-only sources; exactly one selected, with no discovery of siblings' workspace files; =.agents/config.toml= (repo scope) and =.agents/workspace.toml= (workspace scope) kept distinct; source and origin reported by =ah config --explain= and =ah workspace show=.
     - [X] A =.ah/config.toml= found on disk is reported as unread and offered for import, never loaded implicitly.
@@ -238,14 +268,14 @@
     - =crates/ah-cli/src/workspace_cmd.rs= (writes =.ah-workspace=; =enroll=, =register=, =unenroll=, =list=, =repos=); =crates/ah-cli/src/workspace_enrollment.rs= (this machine's enrollment record, the input of =enrollment_record()=); =crates/ah-rest-server/src/handlers/workspaces.rs= (catalog API); =crates/ah-local-db/src/workspace_catalog.rs= (=WorkspaceCatalog=) and migration =20261011000001_workspace_catalog=.
     - =crates/config-core/src/provenance.rs=: =Scope=, =Scope::trust_tier()= (returns =ah_config_types::policy_floor::ConfigScopeTier=); =crates/ah-cli/src/config.rs=: =load_config()= / =load_config_with_injected()=.
     - =crates/ah-rest-server/src/config.rs= (DB workspace merge, =workspace_key=); =crates/ah-rest-server/src/handlers/extras_defaults.rs= (the one production selector of the DB workspace scope).
-    - =crates/ah-local-db/migrations/20260921000001_genesis.up.sql= and its PostgreSQL twin (=workspaces= with =UNIQUE(name)=, =tasks.workspace_path=, =sessions.workspace_path=, =sessions.workspace_id=).
+    - =crates/ah-local-db/migrations/20260921000001_genesis.up.sql= and its PostgreSQL twin (=workspaces= with both =UNIQUE(name)= and the per-organization =idx_workspaces_tenant_unique_name=, =tasks.workspace_path=, =sessions.workspace_path=, =sessions.workspace_id=); =20261011000001_workspace_catalog= replaces both with =idx_workspaces_team_unique_name=.
     - =crates/ah-local-db/src/workspace_references.rs= (=WorkspaceReferences=: the reference sites and their =workspace_uid=, session configuration scope) and migration =20261012000001_workspace_references=; =crates/ah-cli/src/workspace_migrate.rs= (=ah workspace migrate=: the pure =plan()= and the report).
     - =crates/ah-cli/src/workspace_db_layer.rs= (client-side DB workspace layer: local database, user-named server, refusal of a checkout-named server, enrollment-record refresh) with =crates/ah-cli/src/workspace_db_layer_cache.rs= (the kept answer and backoff that bound an unreachable server to one wait), and migration =20261012000003_workspace_config_keys= (legacy integer DB-workspace keys moved on every database, hosted included) and =crates/ah-rest-server/src/workspace_events.rs= (workspace-deleted events); =DbLayerSelectors::for_session= and =resolve_database_configuration= in =crates/ah-rest-server/src/config.rs=.
     - The 2026-10-09 detection issue (a member repository's =.ah/= became the workspace root) is fixed; its issue file was removed with the fix.
 
 ** WA2: Materializer protocol, plain Git adapter and conformance suite
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on: WA1
    :complexity: medium
    :END:
@@ -257,7 +287,7 @@
     - [X] Plain Git adapter (TOML membership, no build hooks).
     - [X] Conformance suite runnable against any materializer executable.
     - [X] Shared multi-repository test fixture (see Introduction).
-    - [ ] Tracked branches for the workspace event feed (added 2026-10-14 for Enabled-Practices EP17): the plain Git membership accepts an optional per-repository =track = ["<branch>", ...]=, validated (branch names under =git check-ref-format --branch=, no =refs/= prefix, no glob characters, no duplicates; any other key still refused); without =track=, =resolve= tracks the repository's =ref= when the remote has it as a branch, the remote's =HEAD= branch when =ref= is absent, and nothing for a tag or commit. The snapshot records the tracked branches and =plan= reports each repository's =track=; the schema and goldens carry the field. See =specs/Workspace-Repositories.md= (Tracked branches).
+    - [X] Tracked branches for the workspace event feed (added 2026-10-14 for Enabled-Practices EP17): the plain Git membership accepts an optional per-repository =track = ["<branch>", ...]=, validated (branch names under =git check-ref-format --branch=, no =refs/= prefix, no glob characters, no duplicates; any other key still refused); without =track=, =resolve= tracks the repository's =ref= when the remote has it as a branch, the remote's =HEAD= branch when =ref= is absent, and nothing for a tag or commit. The snapshot records the tracked branches and =plan= reports each repository's =track=; the schema and goldens carry the field. See =specs/Workspace-Repositories.md= (Tracked branches). Delivered: =ah_project_materializer::track= (the branch-name rules, checked without running Git and compared with =git check-ref-format --branch= by its unit tests), =RepositoryEntry::track= and =SnapshotData::track= in =crates/ah-git-materializer=, =default_track= (=git ls-remote= of =refs/heads/<ref>= or of the remote =HEAD=), =PlannedRepository::track=; the schema allows an empty project selection, which answers the catalog alone (how the server learns every project before planning them all).
 
 *** Verification
     - test_name: test_materializer_schema_golden_v1
@@ -336,7 +366,7 @@
     - test_name: e2e_wa2_membership_track_branches
       description: Real Git adapter process against local bare remotes. A repository with =track = ["main", "release"]= plans with exactly those branches; one without =track= whose =ref= is a branch tracks that branch, one with no =ref= tracks the remote's =HEAD= branch, one pinned to a tag or a commit tracks nothing, and =track = []= tracks nothing. A listed branch the remote lacks is accepted. A =track= entry that is empty, starts with =refs/=, contains =*= or repeats another, and an unknown repository key, are each refused as a membership error.
       file: crates/ah-git-materializer/tests/wa2_materializer_e2e.rs
-      status: pending
+      status: passing 2026-10-15
       negative_control: The golden =plan= response with =track= validates against the schema; one with a non-string =track= entry does not.
 
 *** Modules to Study & Entry Points
@@ -344,7 +374,7 @@
     - =crates/ah-repo/src/test_helpers.rs=: =initialize_git_repo_with_config()= (fixture base).
     - =crates/ah-source-snapshot/src/lib.rs=: =IsolatedGitSnapshot= (self-contained clones without alternates; precedent for destination-only writes).
     - Name collision to avoid: =ah_delegated_agent_workspace::Materializer= is unrelated.
-    - Delivered: =crates/ah-project-materializer= (=protocol=, =schema=, =client= with sandboxed pure operations, =validate= (plan refusals), =verify= (result and on-disk checks), =invocation= (durable keys), =preparer=, =registry=, =adapter= (=serve=), =conformance= and the =ah-materializer-conformance= runner); =crates/ah-git-materializer= (adapter and the =ah-materializer-fixture= test fixture); =crates/ah-cli/src/workspace_materialize.rs=; =crates/ah-repo/src/test_helpers/multi_repo.rs= (=GitLayout=, projects, dependencies); =SessionSandbox::run_with_stdin= in =crates/sandbox-core/src/session.rs=.
+    - Delivered: =crates/ah-project-materializer= (=protocol=, =schema=, =track= (tracked-branch rules), =client= with sandboxed pure operations, =validate= (plan refusals), =verify= (result and on-disk checks), =invocation= (durable keys), =preparer=, =registry=, =adapter= (=serve=), =conformance= and the =ah-materializer-conformance= runner); =crates/ah-git-materializer= (adapter and the =ah-materializer-fixture= test fixture); =crates/ah-cli/src/workspace_materialize.rs=; =crates/ah-repo/src/test_helpers/multi_repo.rs= (=GitLayout=, projects, dependencies); =SessionSandbox::run_with_stdin= in =crates/sandbox-core/src/session.rs=.
 
 ** WA2b: Reprobuild adapter
    :PROPERTIES:
@@ -359,6 +389,7 @@
     - [ ] Preparation never touches the user's =.repro/workspace.toml=, the host-wide clones cache or its borrower list.
     - [ ] A pinned =repro= available to the test environment.
     - [ ] Report each repository's =track= as the =branch= its repo fragment declares (empty when it declares none), for the workspace event feed (Enabled-Practices EP17).
+    - [ ] A workspace names its materializer, and the server plans through it: the workspace feed sweep (=ah_rest_server::workspace_feed_sweep=) and execution profile previews both select the built-in plain Git materializer today, so a workspace resolved only by the Reprobuild adapter is not swept. A workspace whose materializer the server cannot run is logged and reported, not skipped. See =specs/Workspace-Repositories.md= (Tracked branches).
 
 *** Verification
     - test_name: e2e_wa2b_materializer_conformance_reprobuild_adapter
@@ -370,6 +401,9 @@
       vacuity_guard: The same checksums do change when the fixture runs =repro sync= directly (proves the probe sees writes).
     - test_name: e2e_wa2b_reprobuild_track_is_fragment_branch
       description: On the fixture workspace, =plan= reports each repository's =track= as its repo fragment's declared =branch=, and an empty =track= for a fragment without one.
+      status: pending
+    - test_name: e2e_wa2b_feed_sweep_plans_through_workspace_materializer
+      description: A real server over two enrolled workspaces, one naming the Reprobuild adapter and one naming a materializer the server cannot run: the sweep follows the first workspace's fragment branches, and reports the second (logged, and in the sweep's report) rather than skipping it silently.
       status: pending
 
 ** WA3: Full workspace baselines and parked-repo session views
@@ -455,13 +489,13 @@
    :END:
 
 *** Deliverables
-    - [X] =[execution-profiles.<name>]= schema: workspace/projects/repositories, sandbox profile, starting point, agent/model, capabilities, credential references, network, executor requirements, =budget= (=TaskBudget= shape), =max-runtime=, delivery. No concurrency field.
+    - [X] =[execution-profiles.<name>]= schema: workspace/projects/repositories, sandbox profile, starting point, working-copy mode, agent/model, capabilities, credential references, network, executor requirements, =budget= (=TaskBudget= shape), =max-runtime=, delivery. No concurrency field. =ExecutionProfileBody= below is the full field list; this line names the groups.
       [[file:../crates/ah-config-types/src/execution_profiles.rs][ExecutionProfileBody]] in the configuration schema (=SchemaRoot=, the =config-core= build mirror and =specs/config.schema.expected.json=); the binding's execution keys (=execution-profile=, =execution-profile-revision=, =execution-overrides=, =credential=, =concurrency=) are =ExecutionBindingBody=, which the GW8 trigger table embeds.
     - [X] Capability vocabulary and its validation.
       Closed, product-owned vocabulary (=issues.*=, =pulls.*=, =branches.*=, =discussions.*=, =messages.*=, =attention.request=) scoped to the operations the forge, chat, email and notification clients expose; an unknown name is an =unknown-capability= field diagnostic ([[file:../crates/ah-execution-profiles/src/validate.rs][validate.rs]]).
     - [X] Override and narrowing rules (replace/narrow per field, grants intersected, child budgets carved from the parent) and immutable published revisions; a workspace given by name is stored as its ID.
       Per-field rule table ([[file:../crates/ah-execution-profiles/src/rules.rs][rules.rs]], every schema key covered by a test), layer/binding/override merge ([[file:../crates/ah-execution-profiles/src/merge.rs][merge.rs]], [[file:../crates/ah-execution-profiles/src/contract.rs][contract.rs]]), child narrowing ([[file:../crates/ah-execution-profiles/src/narrow.rs][narrow.rs]]), publication normalization (workspace stored as its =ws_= identity, sandbox profile pinned to the SBP catalog's =NormalizedProfile.revision=, RFC 8785 digest; [[file:../crates/ah-execution-profiles/src/revision.rs][revision.rs]]); revisions, bindings and binding revisions in SQLite and PostgreSQL (migration =20261013000001_execution_profiles=, immutability triggers, [[file:../crates/ah-local-db/src/execution_profiles.rs][ah-local-db store]]), converged by =ah-migrate= to the forced tenant floor with request SELECT/INSERT only and checked at hosted boot.
-    - [X] Inline-field normalization into an anonymous profile, covering =CreateTaskRequest.sub_session_launch= (sandbox, starting point, network and VM flags; still refused from multi-tenant tenants), =fleet.required_hosts= from =ah task --executor=, and metadata-commit delivery (=AdvancedDelivery::MetadataCommits=, the default since task files were retired); ambiguous duplicates rejected.
+    - [X] Inline-field normalization into an anonymous profile, covering all sixteen fields of =CreateTaskRequest.sub_session_launch= — the envelope is serialized whole into the profile's =sub-sessions=, with =supervisor= lifted out, so a field added to it travels without an edit here; still refused from multi-tenant tenants — =CreateTaskRequest.working_copy_mode=, =fleet.required_hosts= from =ah task --executor=, and metadata-commit delivery (=AdvancedDelivery::MetadataCommits=, the default since task files were retired); ambiguous duplicates rejected.
       [[file:../crates/ah-execution-profiles/src/normalize.rs][normalize.rs]] matches every =CreateTaskRequest= field by name, without a =..= rest pattern (a new field does not compile until classified), splits scheduled-task targets (=timeout_secs= becomes =max-runtime=) and delegated agents; =ProfileDeliveryMode= maps the local launcher's metadata-commit/notify-only switches; inline/profile duplicates without an explicit override are =ambiguous-field= errors naming both origins.
     - [X] Pure preview endpoint and CLI, returning the dependency closure from WA2's =plan=.
       =POST /api/v1/execution-profiles/preview= ([[file:../crates/ah-rest-server/src/handlers/execution_profiles.rs][handler]]), =ah execution-profile preview= ([[file:../crates/ah-cli/src/execution_profile_cmd.rs][CLI]]), publication (=POST /api/v1/execution-profiles/{name}/publish=, =ah execution-profile publish=) and read-back (=GET /api/v1/execution-profile-revisions/{revision}=); REST contract, OpenAPI golden, Rust client and TS REST client updated. The closure comes from the materializer's sandboxed =plan= over the snapshot the WA2 preparer now records on every =resolve= ([[file:../crates/ah-project-materializer/src/snapshots.rs][snapshots.rs]]); the server counts its launch side effects where they happen ([[file:../crates/ah-rest-server/src/side_effects.rs][side_effects.rs]]).
@@ -539,7 +573,7 @@
       negative_control: The same commit, or a caller that cannot read the commit, plans from the recorded snapshot.
 
 *** Modules to Study & Entry Points
-    - =crates/ah-rest-api-contract/src/types.rs=: =CreateTaskRequest= (=sub_session_launch=, =fleet=, =workspace_path=), =SubSessionLaunchEnvelope=, =TaskBudget=, =BudgetUnit=, =CreateSessionRequest=; =crates/ah-rest-api-contract/src/validation.rs=: =validate_sub_session_launch_envelope()=; =crates/ah-rest-server/src/handlers/tasks.rs=: =validate_sub_session_launch()= (multi-tenant refusal).
+    - =crates/ah-rest-api-contract/src/types.rs=: =CreateTaskRequest= (=sub_session_launch=, =fleet=, =working_copy_mode=, =workspace_path=, and the =workspace= identity WA1 added), =SubSessionLaunchEnvelope=, =TaskBudget=, =BudgetUnit=, =CreateSessionRequest=; =crates/ah-rest-api-contract/src/validation.rs=: =validate_sub_session_launch_envelope()=; =crates/ah-rest-server/src/handlers/tasks.rs=: =validate_sub_session_launch()= (multi-tenant refusal).
     - =crates/ah-cli/src/task.rs=: =TaskCreateArgs= (mixes in =schedule_*= flags; =--executor=); =crates/ah-local-db/src/models.rs=: =CreateTaskParams=.
     - =crates/config-core/src/lib.rs= (=with_fragment_and_pins=) and =crates/ah-config-types/src/policy_floor.rs=.
     - =specs/Sandbox-Profiles.md= and =specs/Sandboxing/Sandbox-Profile-Catalog.md= (catalog the =sandbox-profile= field references). Shipped by SBP-M2 in =crates/ah-config-types/src/sandbox_profiles.rs=: =config_core::Resolved::sandbox_effective_config()= gives the layers of one scope, =SandboxProfileCatalog::from_config= builds that scope's catalog, and =normalize(name)= validates the name (unknown names list the resolvable ones) and returns =NormalizedProfile= with =canonical_json= (RFC 8785) and =revision= (=sha256:…=), which publication stores and bindings pin. Not shipped: resolving a =SandboxSpec= from a stored revision rather than from live configuration; the normalized JSON is not a profile body (=limits.cpu-max= and =io-max= are structured), so a pinned launch needs a constructor from it, added by whichever milestone first launches from a pinned revision.
@@ -548,27 +582,39 @@
 
 ** WA5: Unified admission for existing callers
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: WA1 WA2 WA4
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] One admission path that authorizes the resolved contract against current grants, policy, closure, credential release, placement and spending rights (the security policy floor and the sandbox catalog's untrusted-widening rule applied to each resolved field with the trust tier of the layer that set it: WA4 records the tier in every =FieldOrigin::Layer= but does not refuse an untrusted layer's =sandbox-profile=, =sandbox=, =sudo= or =secret-shielding=), and persists =ResolvedExecutionContract= before dispatch. A session the executor claims from the live cache before its durable row exists (the =cached_task_binding= fallback) launches under that persisted contract.
-    - [ ] Adapt manual CLI/REST/SDK creation, scheduled tasks, delegated agents and conversation dispatch. SDK sub-sessions resolve their =workspace= isolation and =launchSlot= against the task's =sub_session_launch= envelope inside the contract. Every adapted caller names the enrolled workspace (=CreateTaskRequest.workspace.id= today, a field of the contract after WA4), so its sessions record it and resolve its DB workspace layer; WA1 made the server honor the field but no caller sets it yet.
-    - [ ] Adapt GW1's session operations, which admit through =create_sub_session= today; each =task_operations= row records the contract its session launched under.
+    - [X] One admission path that authorizes the resolved contract against current grants, policy, closure, credential release, placement and spending rights (the security policy floor and the sandbox catalog's untrusted-widening rule applied to each resolved field with the trust tier of the layer that set it: WA4 records the tier in every =FieldOrigin::Layer= but does not refuse an untrusted layer's =sandbox-profile=, =sandbox=, =sudo= or =secret-shielding=), and persists =ResolvedExecutionContract= before dispatch. A session the executor claims from the live cache before its durable row exists (the =cached_task_binding= fallback) launches under that persisted contract.
+      =ah_rest_server::admission= (=admit=, =admit_task_request=, =PreparedLaunch::persist=, =reauthorize=) over the pure =ah_execution_profiles::admission= (=seal=, =untrusted_layer_refusals=, =child_contract=, =revoked_grants=, =policy_revision=); the sealed =ExecutionContract= (REST contract, content-addressed) is stored in =execution_contracts= (migration =20261016000100_execution_contracts=, SQLite and PostgreSQL, immutable, forced tenant RLS with request SELECT/INSERT, checked at hosted boot) before the task row and before a session reaches the executor's cache. Placement and spending stay with the existing fleet assignment, feature matcher and spend ceiling, which now run on the request rebuilt from the contract. =Idempotency-Key= retries recover the persisted contract. At dispatch =task_launch_context= reads the contract through the row or the cache binding and re-checks the workspace, team membership and live-profile grants; under a contract the sub-session envelope is the contract's.
+    - [ ] Adapt manual CLI/REST/SDK creation, scheduled tasks, delegated agents and conversation dispatch.
+      Done for manual creation (=CreateTaskRequest.executionProfile=; =ah task= and =ah exec='s workflow task name the enrolled workspace (=workspace.id=, =workspace_enrollment::launch_workspace=) when they submit to the local daemon, never to a remote server), scheduled tasks (=scheduled_launch::AdmittingFireDispatcher=: caller =schedule=, occurrence reference and idempotency key, =timeout_secs= as =max-runtime=), delegated agents and SDK sub-sessions (narrowed from the task's contract; =spawnSession.execution=, =launchSlot= resolved against the contract's envelope). Delegated agents: the adapter is =SessionManager::with_admission= over =admission::DelegatedAgentAdmission=, exercised by =e2e_wa5_delegated_agent_admission_parity= with a runtime the test installs. The REST server itself still constructs no delegated-agent session runtime (=Delegated-Agent-Layer.md= ⚠, owned by that campaign), so no delegated-agent session launches in a served deployment yet; when the runtime is wired it must be built =with_admission= (recorded in both specs). Remaining: conversation dispatch (slice 2), which needs the =RealAgentHandler= move below.
+    - [X] Adapt GW1's session operations, which admit through =create_sub_session= today; each =task_operations= row records the contract its session launched under.
+      =OperationRecord.executionContract=, set on dispatch, on recovery of an in-doubt dispatch and on adoption (=create_sub_session_admitted=).
     - [ ] Move conversation dispatch onto task creation (=RealAgentHandler= no longer launches agents directly), keeping message ordering, draft approval and outbound receipts.
     - [ ] Binding-level budget ledger with child accounting; an exhausted budget leaves unfinished obligations visible.
     - [ ] A test driver that launches equivalent settings through every adapted caller.
+      =Driver= in =tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs= (manual, schedule, SDK sub-session, GW1 operation); the delegated agent is driven by =crates/ah-rest-server/tests/wa5_admission.rs=. Conversation dispatch joins it in slice 2.
     - [ ] Confined materializer fetches: the preparer runs =resolve= in the session sandbox with only the cache writable and =materialize= with only its staging directory writable (the cache read-only), the network only with =network.fetch=, and only the credential references the admitted contract releases for the plan. WA2 runs both unconfined and verifies what it publishes (=Workspace-Repositories.md= "Trust model").
 
 *** Verification
     - test_name: e2e_wa5_manual_and_scheduled_admission_parity
       description: Real server/executor. A manual launch and a schedule occurrence with equivalent settings persist identical resolved contracts, apart from caller-owned fields, and keep occurrence IDs.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The manual contract is asserted to be the profile's, with the workspace and the closure (app, lib) pinned at 40-hex commits of the enrolled source; the occurrence is asserted to have created its task through the runner.
+      negative_control: A manual launch with other settings (another =max-runtime=) admits a different digest.
+      falsifying_mutation: Wiring the runner to the bare =RestFireDispatcher= again (no =AdmittingFireDispatcher=) leaves the occurrence without a task admitted under its occurrence identity, which turns the test red (demonstrated 2026-10-14).
     - test_name: e2e_wa5_delegated_agent_admission_parity
       description: A delegated-agent session resolves the same contract as the equivalent manual launch; its monthly budget and session concurrency remain caller-owned.
-      status: pending
+      file: crates/ah-rest-server/tests/wa5_admission.rs
+      status: passing 2026-10-14
+      allowed_mocks: =StubSandboxProvisioner= and the workspace materializer's stub fetchers, as in the existing delegated-agent REST tests: admission and its persisted contract precede both.
+      vacuity_guard: The agent's workspace, sandbox profile (pinned), template and tool scope are asserted in the contract, and the session row is linked to it by its =execution_contract_admitted= audit row.
+      negative_control: A manual launch with another sandbox profile admits a different digest; the agent's concurrency cap refuses a second session before admission, so no second contract exists, and the contract holds no budget and no concurrency.
     - test_name: e2e_wa5_conversation_dispatch_creates_tasks
       description: Inbound messages produce tasks through the admission path; output ordering and draft approval are preserved across a server restart.
       status: pending
@@ -579,25 +625,70 @@
       negative_control: The same change made through the authenticated configuration API takes effect.
     - test_name: e2e_wa5_revocation_during_wait_blocks_dispatch
       description: A grant revoked while a launch waits for placement causes refusal at dispatch; the persisted historical contract does not revive it.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: With =execution.max_concurrent_sessions = 1= and a blocker session holding the slot, the launch is asserted =queued= after admission and its contract asserted to hold =issues.comment=.
+      negative_control: A launch admitted after the revocation, under the narrowed grant, is dispatched and starts its process.
+      falsifying_mutation: Skipping =admission::reauthorize= in =task_launch_context= launches the waiting session (demonstrated 2026-10-14).
     - test_name: test_child_scope_widening_rejected
       description: Child sessions requesting wider repositories, capabilities or budget than the parent's remaining envelope are refused with field-level diagnostics.
-      status: pending
+      file: crates/ah-rest-server/tests/wa5_admission.rs
+      status: passing 2026-10-14
+      vacuity_guard: The parent contract's grants are asserted before the spawn; the refused spawn leaves no session and no child contract.
+      negative_control: A spawn within the envelope is admitted under a narrowed contract (repositories, capabilities, a carved budget) naming its parent.
+      falsifying_mutation: Taking the child's request as its contract without =narrow_child= admits the widening spawn (demonstrated 2026-10-14).
     - test_name: e2e_wa5_sdk_sub_session_and_gw1_operation_parity
       description: Real server/executor. An SDK sub-session and a GW1 session operation with settings equivalent to a manual launch persist the same resolved contract, apart from caller-owned fields. The operation's =task_operations= row references it, and a spawn naming a =launchSlot= carries the slot's settings from the task's envelope.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The task's contract is asserted to carry the sub-session envelope; each child's record is its own (=parentContractId= the task's), and the =task_operations= row's document is read from the database.
+      negative_control: An undeclared launch slot is refused (=400=); the slotted child's fields equal the task's while its digest differs by the recorded slot.
     - test_name: test_session_claimed_before_its_row_launches_under_persisted_contract
       description: Extends =a_session_claimed_before_its_row_is_written_launches_under_its_tasks_envelope= in =executor.rs=. A session claimed from the live cache before its durable row exists launches under its task's persisted contract.
-      status: pending
-      falsifying_mutation: Reading the task only from the durable session row leaves the session without a contract, which turns the test red.
+      file: crates/ah-rest-server/src/executor.rs
+      status: passing 2026-10-14
+      falsifying_mutation: Reading the task only from the durable session row leaves the session without a contract, which turns the test red (demonstrated 2026-10-14).
+      vacuity_guard: The fixture asserts the session's row does not exist yet; the task row's own envelope disagrees with the contract's, so the plan shows which one applied.
     - test_name: e2e_wa5_retry_recovers_persisted_contract
       description: A launch retried with the same idempotency key after a server restart recovers its persisted contract; configuration defaults changed in between do not apply.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The first launch's contract is asserted to hold the old default (=30m=); the stopped launch's contract is written by the production admission and persist and its task row asserted absent before the restart.
+      falsifying_mutation: Ignoring the persisted contract of a key in =admission::admit= re-resolves the stopped launch under the changed defaults and answers it as a replay of a task that does not exist, which turns the test red (demonstrated 2026-10-14).
       negative_control: A new launch without the key uses the changed defaults.
     - test_name: e2e_wa5_closure_outside_grant_refused_at_admission
       description: A launch whose dependency closure adds a repository outside the repository grant is refused at admission, naming the repository and the reason it was added. Nothing is cloned and no task is created.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The workspace source's snapshot is resolved and enrolled at its commit, and every side-effect counter is zero before the launch.
+      falsifying_mutation: Dropping the =closure-outside-grant= check from =admission::seal= admits the launch (demonstrated 2026-10-14).
       negative_control: Granting the repository explicitly admits the same launch.
+    - test_name: untrusted_layers_cannot_set_the_confinement_fields
+      description: An untrusted-tier layer setting =sandbox-profile=, =sandbox=, =sudo=, =secret-shielding=, =network=, =allow-lower-tier-sandbox=, =allow-wildcard-egress= or =sub-sessions= is refused at admission naming the field and the layer; a configured layer's values, and an untrusted value a configured layer replaced, are not.
+      file: crates/ah-execution-profiles/src/admission.rs
+      status: passing 2026-10-14
+      negative_control: The same fields from a configured layer pass.
+    - test_name: an_idempotency_key_is_scoped_to_its_principal_and_team
+      description: An =Idempotency-Key= is the launching principal's in its team. Another team, another member of the same team, or the organization level sending the same key and request is =409= with an answer that names neither the launch nor its contract.
+      file: crates/ah-rest-server/tests/wa5_admission.rs
+      status: passing 2026-10-14
+      vacuity_guard: The first launch's contract is asserted persisted under the key.
+      negative_control: The same principal's retry with the key recovers that contract.
+      falsifying_mutation: Dropping the team and principal comparison from =admission::check_same_request= answers another team's launch as a retry of the first (demonstrated 2026-10-14).
+    - test_name: the_executor_reads_contracts_through_its_admission_database
+      description: The executor reads a session's contract and re-authorizes it through its admission database (on a real hosted cell, the request login; its own database is the background worker login, which holds no grant on =execution_contracts=, =workspaces= or =team_members=).
+      file: crates/ah-rest-server/src/executor.rs
+      status: passing 2026-10-14
+      vacuity_guard: The contract is asserted absent from the executor's own database.
+      negative_control: The same executor without an admission database launches the session without the contract.
+      falsifying_mutation: Reading through the executor's own database in =TaskExecutor::admission_database= launches the session without its contract (demonstrated 2026-10-14).
+    - test_name: e2e_wa5_cli_workflow_task_names_the_enrolled_workspace
+      description: =ah exec= run in a workspace enrolled on this machine, against the local daemon, names the workspace, so its workflow task's contract carries the =ws_= identity (the helper =ah task= shares).
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The workspace's identity is read from its =.ah-workspace= after =ah workspace enroll=, and each contract is read from the daemon's database.
+      negative_control: The same run from an unenrolled checkout admits a contract naming no workspace.
+      falsifying_mutation: Passing =local = false= to =launch_workspace= from =ah exec= leaves the enrolled run's contract without its workspace (demonstrated 2026-10-14).
     - test_name: e2e_wa5_budget_ledger_counts_children
       description: Child sessions' spend counts against the binding-level ledger. Once it is exhausted further launches are refused, and unfinished obligations stay visible.
       status: pending

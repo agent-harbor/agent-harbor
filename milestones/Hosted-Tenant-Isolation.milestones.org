@@ -825,9 +825,10 @@
       decision about how an executor forks a workspace at a snapshot
       ([[file:../issues/2026-10-10-a-hosted-session-cannot-be-branched-on-its-executor.org][issue]]);
       until then a hosted branch is refused with =501= before any side effect.
-    - [ ] The manager harness itself authenticates its session creation with
-      the SDK token and spawns sub-sessions
-      ([[file:../issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org][issue]]).
+    - [X] The manager harness itself authenticates its session creation with
+      the SDK token and spawns sub-sessions through the SDK route, placed on the
+      task's fleet; it runs the model's snippets with the prompt's =m= global
+      (it bound =h=, so every snippet failed) (Batch S2).
     - [X] Server-side snapshot, moment, checkpoint and seek routes and
       =POST /api/v1/snapshots= read (and seek wrote) the hosted server's own
       filesystem at a tenant-chosen workspace path (critical, measured); they
@@ -871,9 +872,19 @@
       in its assignment row, expires with the dispatch, and a finished command
       keeps no credential value; a recovered dispatch refreshes a still-queued
       command's credentials (Batch S1, HTI design rule 14).
-    - [ ] An executor's credentials are not plaintext in its durable command
-      while it runs
-      ([[file:../issues/2026-10-14-an-executors-credentials-are-plaintext-in-its-durable-command-while-it-runs.org][issue]]).
+    - [X] An executor's credentials are never in its durable command: the
+      command carries a single-use reference to a sealed grant
+      (=executor_credential_grants=, class G) bound to the command, its executor
+      and its organization, expiring with the command; the executor redeems it
+      over its SVID-authenticated connection at task start, and the first
+      redemption burns it (Batch S2, HTI design rule 14).
+    - [X] SDK tokens are signed with the deployment's =AH_SDK_TOKEN_HMAC_KEY=, so
+      they verify on every replica and after a restart; a hosted server refuses
+      to boot without it (Batch S2).
+    - [X] ACP =session/list= lists exactly the REST listing for the caller (its
+      active team and the organization-level sessions), and a live ACP
+      subscription stops within a second of its caller's membership being
+      revoked (Batch S2).
     - [ ] Hosted snapshots, moments, checkpoints and seek on the session's
       executor
       ([[file:../issues/2026-10-10-hosted-session-snapshots-cannot-run-on-the-sessions-executor.org][issue]]).
@@ -891,8 +902,29 @@
     - test_name: hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found
       description: org B naming org A's ACP and task sessions in every session method gets exactly the not-found answer of a missing id, changes nothing and receives no update; a teamless member gets REST's 404 answer for a team session; a removed member is refused
       status: passing
-    - test_name: hosted_byo_manager_harness_sdk_token_is_never_stored_in_plaintext
-      description: the assignment's stored request holds no SDK token; after a restart the queued command carries a token the restarted server accepts; the finished command keeps no credential value
+    - test_name: hosted_byo_executor_credentials_reach_the_executor_only_through_a_single_use_reference
+      description: the durable command carries a reference and no credential; the grant is bound, sealed and expires with the command; a restart re-mints a queued command's reference; another executor, organization or command, a tampered or stale reference and a replay are refused; the redeemed SDK token works; no table holds the token; the finished command keeps no reference and its grant is deleted; a finished or expired command redeems nothing
+      status: passing
+    - test_name: a_credential_grant_is_redeemed_once_by_its_own_executor_while_its_command_is_in_flight
+      description: on SQLite and PostgreSQL, a grant is redeemed once, by its own executor and organization, only while its command is claimed or sent and unexpired; a recovered dispatch replaces it only while queued; the wrong key opens and spends nothing
+      status: passing
+    - test_name: the_gateway_redeems_a_grant_only_for_its_own_connection_and_only_once
+      description: the access point answers every refused redemption identically and releases the credentials once, for the connection's own executor and organization
+      status: passing
+    - test_name: a_credential_reference_is_redeemed_before_the_agent_runs_or_the_run_is_refused
+      description: the executor redeems a command's reference after its journal entry is started and before the agent runs; a refused or unredeemable reference fails the run without starting it, and a redelivery never presents it again
+      status: passing
+    - test_name: hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart
+      description: a token one replica minted is accepted by another replica and by the first after a restart; a server with another key refuses it
+      status: passing
+    - test_name: hosted_byo_manager_harness_spawns_a_placed_sub_session_through_the_sdk
+      description: the product's harness CLI, run with the redeemed credentials, spawns a sub-session through the SDK route; it is placed on the org's executor and no other org's executor receives work
+      status: passing
+    - test_name: hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team
+      description: ACP session/list returns exactly REST's listing for the caller, never another team's or org's session, whatever tenantId the client sends
+      status: passing
+    - test_name: hosted_byo_acp_subscription_stops_when_the_callers_membership_is_revoked
+      description: a member's subscription delivers while it is a member; after its removal, a session's events reach a still-member and never the removed one
       status: passing
     - test_name: an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried
       description: a manifest naming another org's hash yields no blob, export, status, prefetch or share access to it; each org still reads what it stored

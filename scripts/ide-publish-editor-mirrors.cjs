@@ -269,6 +269,11 @@ function resolveVersion(options) {
   return requireSemver(match[1], 'Cargo.toml');
 }
 
+function semverTriple(value) {
+  const match = value.match(/^(\d+)\.(\d+)\.(\d+)$/);
+  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
+}
+
 function requireSemver(value, origin) {
   if (!/^\d+\.\d+\.\d+$/.test(value)) {
     fail(`${origin} gives ${value}, which is not a bare major.minor.patch version`);
@@ -353,6 +358,34 @@ function readAhMin(target) {
     .match(/\(defconst agent-harbor-ah-minimum-version\s+"([^"]+)"/);
   if (!match) fail(`no agent-harbor-ah-minimum-version in ${path.relative(repoRoot, file)}`);
   return match[1];
+}
+
+// The version a mirror checkout currently carries, read back out of the file
+// the publisher stamps. Returns nil for a mirror that has never been published
+// or whose stamp cannot be parsed, both of which mean "nothing to protect".
+function publishedVersion(target, checkout) {
+  const file =
+    target.name === 'nvim'
+      ? path.join(checkout, 'lua', 'agent-harbor', 'version.lua')
+      : path.join(checkout, 'agent-harbor-version.el');
+  if (!fs.existsSync(file)) return null;
+  const text = fs.readFileSync(file, 'utf8');
+  const match =
+    target.name === 'nvim'
+      ? text.match(/M\.version = "([^"]+)"/)
+      : text.match(/\(defconst agent-harbor-version "([^"]+)"/);
+  if (!match) return null;
+  const triple = match[1].match(/^(\d+)\.(\d+)\.(\d+)$/);
+  // Only a bare release version counts. A `-dev`/`snapshot` stamp is not a
+  // release and must never block one.
+  return triple ? [Number(triple[1]), Number(triple[2]), Number(triple[3])] : null;
+}
+
+function compareTriples(a, b) {
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
+  }
+  return 0;
 }
 
 function stampNvim({ treeDir, version }) {
@@ -659,6 +692,29 @@ function publish({
     run('git', ['checkout', '-B', branch || 'main'], { cwd: checkout, label: 'naming the branch' });
   }
 
+  // Publishing an older release than the mirror already carries must not move
+  // the branch: re-running a failed older release job, or tagging out of
+  // order, would otherwise rewind every user tracking the default branch from
+  // the newest plugin to an older one. The tag is still worth creating -- that
+  // is the whole point of such a re-run -- so the content is committed on a
+  // detached HEAD and only the tag is pushed.
+  let tagOnly = false;
+  if (channel === 'release' && !noTag) {
+    const already = publishedVersion(target, checkout);
+    const publishing = semverTriple(versionString);
+    if (already && publishing && compareTriples(publishing, already) < 0) {
+      tagOnly = true;
+      console.log(
+        `   ${mirror} already carries ${already.join('.')}, newer than ${versionString}: ` +
+          'tagging without moving the branch',
+      );
+      run('git', ['checkout', '--quiet', '--detach'], {
+        cwd: checkout,
+        label: 'detaching HEAD',
+      });
+    }
+  }
+
   syncInto(treeDir, checkout);
 
   run('git', ['add', '-A'], { cwd: checkout });
@@ -674,7 +730,11 @@ function publish({
   console.log(dirty.trimEnd());
 
   if (dryRun) {
-    console.log(`   dry run: would commit and push the above to ${mirror}`);
+    console.log(
+      tagOnly
+        ? `   dry run: would commit the above on a detached HEAD and push only ${tag}`
+        : `   dry run: would commit and push the above to ${mirror}`,
+    );
     return;
   }
 
@@ -696,6 +756,10 @@ function publish({
     ],
     { cwd: checkout, label: 'committing' },
   );
+  if (tagOnly) {
+    maybeTag({ checkout, tag, dryRun, noTag, mirror });
+    return;
+  }
   const head = capture('git', ['rev-parse', '--abbrev-ref', 'HEAD'], checkout);
   run('git', ['push', 'origin', `HEAD:refs/heads/${head}`], {
     cwd: checkout,

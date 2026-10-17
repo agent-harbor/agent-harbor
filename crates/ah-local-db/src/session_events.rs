@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use ah_domain_types::{AccountLineageReplay, DurableAccountEventCodec, SessionAccountEvent};
 use sqlx::{Any, AnyPool, Row, Transaction};
 
 use crate::db_time::{conn_is_postgres, db_now};
@@ -40,16 +41,38 @@ pub struct SessionEvent {
     pub created_at: String,
 }
 
+/// The `kind`s (REST contract `type` tags) of the account-bearing session
+/// lifecycle events [`SessionEventStore::replay_account_lineage`] folds.
+///
+/// This crate does not depend on the REST contract: account events are encoded
+/// and decoded through a [`DurableAccountEventCodec`], whose canonical
+/// implementation is `ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC`.
+pub const ACCOUNT_EVENT_KINDS: &[&str] = &[
+    "session_started",
+    "session_resumed",
+    "session_waiting_for_rate_limit_reset",
+    "session_rate_limit_wait_completed",
+    "session_account_switched",
+];
+
 /// Errors specific to the session-event store.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionEventError {
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
+    /// A durable event payload could not be encoded or decoded.
+    #[error("session event payload error: {0}")]
+    Payload(#[from] serde_json::Error),
     /// The signed tenant transaction of a tenant-scoped store could not be
     /// opened.
     #[error("persistence error: {0}")]
     Persistence(#[from] crate::Error),
 }
+
+/// How many times [`SessionEventStore::append`] tries to claim the next `seq`
+/// before reporting the collision. Each loss means another append of the same
+/// session landed first.
+const MAX_APPEND_ATTEMPTS: usize = 16;
 
 /// Result alias.
 pub type SessionEventResult<T> = std::result::Result<T, SessionEventError>;
@@ -92,10 +115,16 @@ impl<'a> SessionEventStore<'a> {
     }
 
     /// Append an event, assigning the next monotonic per-session `seq`. Returns
-    /// the assigned `seq`. Any replica may call this; the `seq` is allocated
-    /// inside a transaction so concurrent appends from different replicas do not
-    /// collide (the `(session_id, seq)` PK rejects a duplicate and the loser
-    /// retries).
+    /// the assigned `seq`. Any replica may call this.
+    ///
+    /// The `seq` is allocated by the INSERT itself (`INSERT … SELECT
+    /// MAX(seq) + 1 … RETURNING seq`), so there is no window between reading
+    /// the next `seq` and claiming it. On SQLite a write statement holds the
+    /// database's write lock from its start, so concurrent appends — from
+    /// every replica sharing the file — serialize and never collide. On
+    /// PostgreSQL two concurrent statements can still compute the same
+    /// `seq`; the `(session_id, seq)` key refuses the second, which retries
+    /// (bounded) against the new maximum.
     pub async fn append(
         &self,
         session_id: &str,
@@ -103,77 +132,57 @@ impl<'a> SessionEventStore<'a> {
         payload: Option<&str>,
     ) -> SessionEventResult<i64> {
         let now = db_now(self.pool).await?;
-        // Build dialect-portable query strings once (the backend cannot change
-        // mid-call). Both the seq-allocation SELECT and the INSERT carry `?`
-        // placeholders that PostgreSQL needs rewritten to `$n`.
-        let next_sql = portable(
-            self.pool,
-            "SELECT COALESCE(MAX(seq), 0) + 1 AS next FROM session_events WHERE session_id = ?",
-        )
-        .await?;
         let insert_sql = portable(
             self.pool,
-            r#"
-                INSERT INTO session_events (session_id, seq, kind, payload, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                "#,
+            "INSERT INTO session_events (session_id, seq, kind, payload, created_at) \
+             SELECT ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ? \
+             FROM session_events WHERE session_id = ? \
+             RETURNING seq",
         )
         .await?;
-        // Bounded retry on a PK collision (two replicas racing the same next seq).
-        for _ in 0..16 {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            // One transaction per attempt: signed for the store's organization
+            // when it has one, and shared with the workspace feed's session
+            // producer (EP17), which records a lifecycle event atomically with
+            // the append.
             let mut tx = self.begin().await?;
-            let next: i64 = sqlx::query(&next_sql)
+            // `fetch_all`, not `fetch_one`: the statement must be stepped to
+            // completion. On SQLite a write statement left after its first
+            // RETURNING row would keep its write — and the write lock — open.
+            let inserted = sqlx::query(&insert_sql)
                 .bind(session_id)
-                .fetch_one(&mut *tx)
-                .await?
-                .try_get("next")?;
-
-            let res = sqlx::query(&insert_sql)
-                .bind(session_id)
-                .bind(next)
                 .bind(kind)
                 .bind(payload)
                 .bind(&now)
-                .execute(&mut *tx)
+                .bind(session_id)
+                .fetch_all(&mut *tx)
                 .await;
-
-            match res {
-                Ok(_) => {
-                    // The workspace feed's session producer (EP17) records a
-                    // lifecycle event in the same transaction.
+            match inserted {
+                Ok(rows) => {
+                    let row = rows.first().ok_or(sqlx::Error::RowNotFound)?;
+                    let seq: i64 = row.try_get("seq")?;
                     crate::workspace_feed::mirror_session_event(
-                        &mut tx, session_id, next, kind, payload, &now,
+                        &mut tx, session_id, seq, kind, payload, &now,
                     )
                     .await?;
                     tx.commit().await?;
-                    return Ok(next);
+                    return Ok(seq);
                 }
-                Err(_) => {
-                    // PK collision (raced) — roll back and retry with a fresh max.
-                    let _ = tx.rollback().await;
+                Err(error)
+                    if attempt < MAX_APPEND_ATTEMPTS
+                        && crate::branch_workspaces::is_unique_violation(&error) =>
+                {
+                    // Another replica's concurrent append took this `seq`. The
+                    // failed statement aborted this transaction (PostgreSQL);
+                    // roll it back and retry against the new maximum.
+                    tx.rollback().await?;
                     continue;
                 }
+                Err(error) => return Err(error.into()),
             }
         }
-        // Final attempt surfaces the real error.
-        let mut tx = self.begin().await?;
-        let next: i64 = sqlx::query(&next_sql)
-            .bind(session_id)
-            .fetch_one(&mut *tx)
-            .await?
-            .try_get("next")?;
-        sqlx::query(&insert_sql)
-            .bind(session_id)
-            .bind(next)
-            .bind(kind)
-            .bind(payload)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await?;
-        crate::workspace_feed::mirror_session_event(&mut tx, session_id, next, kind, payload, &now)
-            .await?;
-        tx.commit().await?;
-        Ok(next)
     }
 
     /// **Atomic epoch-fenced append (M11, §4 "no double write across cutover").**
@@ -465,6 +474,47 @@ impl<'a> SessionEventStore<'a> {
         Ok(())
     }
 
+    /// Append an account-bearing lifecycle event that occurred at `at_ms` in
+    /// the canonical durable form `codec` produces (the REST contract's
+    /// `SessionEvent` JSON, which the REST server's durable sink and the `.ahr`
+    /// stream carry too), so every reader decodes it alike.
+    pub async fn append_account_event(
+        &self,
+        codec: DurableAccountEventCodec,
+        session_id: &str,
+        event: &SessionAccountEvent,
+        at_ms: u64,
+    ) -> SessionEventResult<i64> {
+        let (kind, payload) = (codec.encode)(event, at_ms)?;
+        self.append(session_id, &kind, Some(&payload)).await
+    }
+
+    /// Reconstruct the session's current `associated_account`, its account
+    /// lineage and any wait-out in progress by replaying its durable event log
+    /// (`RAR-AREQ6`), decoding each payload with `codec`. Rows that are not
+    /// account-bearing lifecycle events are skipped; a malformed account event
+    /// is an error rather than a silently shorter lineage.
+    pub async fn replay_account_lineage(
+        &self,
+        codec: DurableAccountEventCodec,
+        session_id: &str,
+    ) -> SessionEventResult<AccountLineageReplay> {
+        let rows = self.read_after(session_id, 0).await?;
+        let mut replay = AccountLineageReplay::new();
+        for row in rows {
+            if !ACCOUNT_EVENT_KINDS.contains(&row.kind.as_str()) {
+                continue;
+            }
+            let Some(payload) = row.payload.as_deref() else {
+                continue;
+            };
+            if let Some((event, at_ms)) = (codec.decode)(payload)? {
+                replay.apply(&event, at_ms);
+            }
+        }
+        Ok(replay)
+    }
+
     /// Read a consumer's durable cursor (0 when it has never acked).
     pub async fn cursor_of(&self, session_id: &str, consumer_id: &str) -> SessionEventResult<i64> {
         let sql = portable(
@@ -512,6 +562,53 @@ mod tests {
         // Monotonic: a lower ack does not lower it.
         store.ack_cursor("s1", "consumer-a", 1).await.unwrap();
         assert_eq!(store.cursor_of("s1", "consumer-a").await.unwrap(), 2);
+    }
+
+    /// Two replicas sharing one SQLite file append to the same session at
+    /// once: every append succeeds and the sequence numbers are exactly
+    /// `1..=n`, with no gap and no duplicate. A `seq` read in one statement
+    /// and claimed in another let concurrent appends fail on the write lock
+    /// they had to upgrade to.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_appends_from_two_replicas_get_contiguous_seqs() {
+        use crate::connection::PoolConfig;
+
+        const PER_REPLICA: i64 = 24;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("events.db");
+        let first = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open the first replica");
+        let second = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open the second replica");
+
+        let mut appends = tokio::task::JoinSet::new();
+        for replica in [&first, &second] {
+            for n in 0..PER_REPLICA {
+                let pool = replica.pool().clone();
+                appends.spawn(async move {
+                    SessionEventStore::new(&pool)
+                        .append("shared", "progress", Some(&format!(r#"{{"n":{n}}}"#)))
+                        .await
+                });
+            }
+        }
+        let mut seqs = Vec::new();
+        while let Some(joined) = appends.join_next().await {
+            seqs.push(joined.expect("append task").expect("every concurrent append succeeds"));
+        }
+        seqs.sort_unstable();
+        assert_eq!(seqs, (1..=2 * PER_REPLICA).collect::<Vec<_>>());
+
+        let stored: Vec<i64> = SessionEventStore::new(first.pool())
+            .read_after("shared", 0)
+            .await
+            .expect("read back")
+            .into_iter()
+            .map(|event| event.seq)
+            .collect();
+        assert_eq!(stored, (1..=2 * PER_REPLICA).collect::<Vec<_>>());
     }
 
     #[tokio::test]
@@ -580,5 +677,209 @@ mod tests {
         let all = events.read_after("sess-fence", 0).await.unwrap();
         assert_eq!(all.len(), 2);
         assert!(!all.iter().any(|e| e.payload.as_deref() == Some(r#"{"zombie":true}"#)));
+    }
+
+    /// Write `events` as `.ahr` agent-event frames exactly as the REST
+    /// server's events stream does (session-info tag, the event's JSON
+    /// payload), then read the file back and decode every frame.
+    fn ahr_round_trip(
+        dir: &std::path::Path,
+        name: &str,
+        events: &[ah_rest_api_contract::SessionEvent],
+    ) -> Vec<ah_rest_api_contract::SessionEvent> {
+        use ah_recorder::ahr_events::AhrEvent;
+        use ah_recorder::format::{EVENT_TAG_SESSION_INFO, RecAgentEvent, Record};
+        use ah_recorder::reader::AhrReader;
+        use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
+
+        let path = dir.join(format!("{name}.ahr"));
+        let mut writer = AhrWriter::create(&path, WriterConfig::default()).expect("create .ahr");
+        for (index, event) in events.iter().enumerate() {
+            let (_, payload) =
+                ah_rest_api_contract::durable_session_event(event).expect("encode event");
+            writer
+                .append_record(Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    u32::try_from(index).expect("small index"),
+                    EVENT_TAG_SESSION_INFO,
+                    payload.into_bytes(),
+                )))
+                .expect("append frame");
+        }
+        writer.finalize().expect("finalize .ahr");
+
+        let mut reader = AhrReader::new(&path).expect("open .ahr");
+        let mut decoded = Vec::new();
+        while let Some(block) = reader.read_next_block().expect("read block") {
+            for frame in block {
+                if let AhrEvent::AgentEvent { payload, .. } = frame {
+                    decoded.push(serde_json::from_slice(&payload).expect("decode frame"));
+                }
+            }
+        }
+        decoded
+    }
+
+    /// Append a REST-contract event in its canonical durable form, exactly as
+    /// the REST server's durable sink does.
+    async fn append_contract_event(
+        store: &SessionEventStore<'_>,
+        session_id: &str,
+        event: &ah_rest_api_contract::SessionEvent,
+    ) {
+        let (kind, payload) =
+            ah_rest_api_contract::durable_session_event(event).expect("encode event");
+        store.append(session_id, &kind, Some(&payload)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_ahr_stream_records_and_reconstructs_account_lineage_events() {
+        use ah_domain_types::{
+            AccountLineageReason, RateLimitWaitMode, RateLimitWaitOutcome, SessionLlmPolicySummary,
+        };
+        use ah_rest_api_contract::SessionEvent as ApiEvent;
+
+        let db = Database::open_in_memory().await.unwrap();
+        let store = SessionEventStore::new(db.pool());
+        let ahr_dir = tempfile::tempdir().expect("tempdir");
+        let policy = SessionLlmPolicySummary {
+            allowed_providers: Some(vec!["anthropic".into()]),
+            allowed_accounts: Some(vec!["acct-1".into(), "acct-2".into()]),
+            history_exposed_repositories: vec!["repo-company-a".into()],
+        };
+
+        // SessionStarted("acct-1") -> SessionWaitingForRateLimitReset("acct-1",
+        // 300 s) -> SessionRateLimitWaitCompleted("acct-1") ->
+        // SessionAccountSwitched("acct-1" -> "acct-2").
+        let stream = vec![
+            ApiEvent::session_started_bound(
+                Some("acct-1"),
+                Some("anthropic"),
+                Some(&policy),
+                1_000,
+            ),
+            ApiEvent::session_waiting_for_rate_limit_reset(
+                "acct-1",
+                Some("anthropic".into()),
+                Some("5h".into()),
+                301_000,
+                300,
+                RateLimitWaitMode::ParkDormant,
+                1_000,
+            ),
+            ApiEvent::session_rate_limit_wait_completed(
+                "acct-1",
+                RateLimitWaitOutcome::ResumedSameAccount,
+                301_500,
+            ),
+            ApiEvent::session_account_switched(
+                Some("acct-1"),
+                "acct-2",
+                Some("anthropic"),
+                AccountLineageReason::RateLimit,
+                900_000,
+            ),
+        ];
+
+        // (a) The durable `session_events` log.
+        for event in &stream {
+            append_contract_event(&store, "sess-acct", event).await;
+        }
+        let rows = store.read_after("sess-acct", 0).await.unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.kind.as_str()).collect::<Vec<_>>(),
+            vec![
+                "session_started",
+                "session_waiting_for_rate_limit_reset",
+                "session_rate_limit_wait_completed",
+                "session_account_switched",
+            ]
+        );
+        let durable = store
+            .replay_account_lineage(
+                ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
+                "sess-acct",
+            )
+            .await
+            .unwrap();
+        assert_eq!(durable.associated_account(), Some("acct-2"));
+        assert_eq!(durable.account_lineage().len(), 2);
+        assert_eq!(durable.account_lineage()[0].account, "acct-1");
+        assert_eq!(
+            durable.account_lineage()[0].reason,
+            AccountLineageReason::Initial
+        );
+        assert_eq!(durable.account_lineage()[1].account, "acct-2");
+        assert_eq!(
+            durable.account_lineage()[1].reason,
+            AccountLineageReason::RateLimit
+        );
+        assert_eq!(durable.account_lineage()[1].at_ms, 900_000);
+        assert_eq!(durable.active_wait(), None);
+        // The policy recorded on SessionStarted is reconstructed too.
+        assert_eq!(
+            durable.affinity().effective_allowed_accounts,
+            Some(vec!["acct-1".to_string(), "acct-2".to_string()])
+        );
+        assert_eq!(
+            durable.affinity().history_exposed_repositories,
+            vec!["repo-company-a".to_string()]
+        );
+
+        // (b) Real `.ahr` frames: every event round-trips and the replay is
+        // the same, deterministically.
+        let decoded = ahr_round_trip(ahr_dir.path(), "switched", &stream);
+        assert_eq!(decoded, stream);
+        let from_ahr = ah_rest_api_contract::replay_account_lineage(&decoded);
+        assert_eq!(from_ahr, durable);
+        assert_eq!(
+            ah_rest_api_contract::replay_account_lineage(&decoded),
+            from_ahr,
+            "replay is deterministic"
+        );
+
+        // SessionResumed carries the re-bound account; resuming on the same
+        // account does not extend the lineage, and its frame round-trips.
+        let resumed = ApiEvent::from_account_event(
+            &ah_domain_types::SessionAccountEvent::SessionResumed {
+                account: Some("acct-2".into()),
+            },
+            950_000,
+        );
+        let mut with_resume = stream.clone();
+        with_resume.push(resumed);
+        let decoded = ahr_round_trip(ahr_dir.path(), "resumed", &with_resume);
+        assert_eq!(decoded, with_resume);
+        let resumed_replay = ah_rest_api_contract::replay_account_lineage(&decoded);
+        assert_eq!(resumed_replay.associated_account(), Some("acct-2"));
+        assert_eq!(resumed_replay.account_lineage().len(), 2);
+
+        // Negative control: SessionStarted and the wait-out alone keep the
+        // session on "acct-1" with a single lineage entry, in both stores.
+        let waits_only = &stream[..3];
+        for event in waits_only {
+            append_contract_event(&store, "sess-wait", event).await;
+        }
+        let durable_waits = store
+            .replay_account_lineage(
+                ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC,
+                "sess-wait",
+            )
+            .await
+            .unwrap();
+        assert_eq!(durable_waits.associated_account(), Some("acct-1"));
+        assert_eq!(durable_waits.account_lineage().len(), 1);
+        let ahr_waits = ah_rest_api_contract::replay_account_lineage(&ahr_round_trip(
+            ahr_dir.path(),
+            "waits",
+            waits_only,
+        ));
+        assert_eq!(ahr_waits, durable_waits);
+        // Mid-wait, the replay reports the wait in progress on the same account.
+        let mid_wait = ah_rest_api_contract::replay_account_lineage(&stream[..2]);
+        let wait = mid_wait.active_wait().expect("a wait-out is in progress");
+        assert_eq!(wait.account, "acct-1");
+        assert_eq!(wait.reset_at_ms, 301_000);
+        assert_eq!(mid_wait.associated_account(), Some("acct-1"));
     }
 }

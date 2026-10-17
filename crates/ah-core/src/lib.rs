@@ -64,6 +64,7 @@ pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod slack_channel;
 pub mod starting_point_selector;
+pub mod state_roots;
 pub mod status_reporter;
 pub mod task;
 pub mod task_config;
@@ -258,8 +259,9 @@ pub use filtered_snapshot_policy::{
 /// restoring filesystem state, generating trimmed session files, injecting user messages,
 /// and preparing launch configurations.
 pub use session_forker::{
-    AgentLaunchConfig, ForkError, ForkedSession, InPlaceForkTarget, ReconstructedFork,
-    SessionForker, in_place_fork_unsupported_reason, prepare_gemini_session_path,
+    AgentLaunchConfig, ForkAccountAffinityRequest, ForkChildPolicy, ForkError, ForkedSession,
+    InPlaceForkTarget, ReconstructedFork, SessionForker, in_place_fork_unsupported_reason,
+    prepare_gemini_session_path, resolve_fork_account_affinity,
 };
 
 /// Audit management for sandbox filesystem access logging.
@@ -275,6 +277,10 @@ pub use audit_manager::{AuditManager, AuditManagerConfig, AuditQuery};
 /// environment (e.g., Claude Code sets HOME to its agent sandbox directory).
 pub use user_home::resolve_real_user_home;
 
+/// Every directory Agent Harbor keeps host state under — the one list a view
+/// must keep live. See [`state_roots`].
+pub use state_roots::{ah_state_roots, ensure_ah_state_roots_exist};
+
 /// The home this process should treat as `~` — the resolver every **write**
 /// must go through, because it is the only one an isolated caller can redirect.
 ///
@@ -283,8 +289,8 @@ pub use user_home::resolve_real_user_home;
 /// entirely, so code that writes through it escapes test isolation on Windows
 /// while looking correct on Linux. See [`user_home`] for the full analysis.
 pub use user_home::{
-    AH_TEST_HOME_ENV, ah_base_config_dir, project_materializer_dir, resolve_effective_config_dir,
-    resolve_effective_local_data_dir, resolve_effective_user_home,
+    AH_TEST_HOME_ENV, ah_base_config_dir, is_callers_own_home, project_materializer_dir,
+    resolve_effective_config_dir, resolve_effective_local_data_dir, resolve_effective_user_home,
 };
 
 /// REST API server lifecycle management.

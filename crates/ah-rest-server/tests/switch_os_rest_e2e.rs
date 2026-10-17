@@ -482,6 +482,8 @@ async fn e2e_switch_os_rest_migrates_session_to_target() {
         flushed_seq: 5,
         fenced_snapshot_id: None,
         fence: Some(fx.fence()),
+        allow_account_switch: false,
+        account_handoff: None,
     };
 
     let response = reqwest::Client::new()
@@ -687,6 +689,8 @@ async fn e2e_switch_os_rest_refuses_when_the_flushed_history_is_not_held() {
         flushed_seq: held + 50,
         fenced_snapshot_id: None,
         fence: Some(fx.fence()),
+        allow_account_switch: false,
+        account_handoff: None,
     };
 
     let response = reqwest::Client::new()

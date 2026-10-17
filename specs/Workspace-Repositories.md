@@ -99,8 +99,14 @@ not exist:
 
 1. ✓ Give each `workspaces` row a `uid` holding the ULID; existing integer IDs remain
    internal keys so `sessions.workspace_id` and the extras-defaults DB scope keep
-   working. Replace the global `UNIQUE(name)` with uniqueness per owning team, so
-   two teams may use the same name ([Workspaces](Workspaces.md#multi-tenant-scoping)).
+   working. Replace **both** name-uniqueness constraints — the global `UNIQUE(name)`
+   (the named constraint `workspaces_name_key` on PostgreSQL) and the
+   per-organization `idx_workspaces_tenant_unique_name` — with uniqueness per owning
+   team, so two teams of one organization may use the same name
+   ([Workspaces](Workspaces.md#multi-tenant-scoping)). The replacement keys on
+   `COALESCE(team_id, '')`, because `team_id` is NULL for an organization-level
+   workspace and NULLs are distinct in a plain unique index, which would exempt
+   those rows from the constraint entirely.
    Done by `20261011000001_workspace_catalog`; rows that predate it get random
    identities in ULID form.
 2. ✓ Map `tasks.workspace_path` and `sessions.workspace_path` values to workspace IDs
@@ -294,10 +300,13 @@ JSON (keys sorted, no insignificant whitespace) of its other fields, and the
 preparer recomputes it before `plan` sees the snapshot. A plan lists the requested
 projects, the catalog, the closure (each repository's ID, path, URL, ref, pinned
 commit, `depends_on`, credential reference and reasons — `project`, `selected`, or
-`dependency` of another; planned in WA2: the branches the workspace event feed
+`dependency` of another; and the branches the workspace event feed
 tracks, `track`), build inputs, required credentials and required
 capabilities. `materialize` returns each repository's path and commit, the
 dependency links, and `git-head` evidence (`HEAD` and its tree) per repository.
+A `plan` that selects no project answers the catalog alone, with an empty
+closure: that is how a server learns a workspace's projects before it plans
+them all (the workspace event feed's sweep, below).
 
 ✓ The preparer records every snapshot it resolves under its state directory
 (`snapshots/`, indexed by materializer and source repository and revision, and
@@ -381,7 +390,10 @@ with a read-only view of the cache), bounded network/build capabilities
 (network only with `network.fetch`), and logged outputs. It is planned with the
 admission path that releases credential references (WA5); until then a registered
 materializer's `resolve` and `materialize` run with the full rights of whoever runs
-the preparer. Build
+the preparer. A multi-tenant server's workspace feed sweep, which fetches the
+URLs a membership declares, uses no credential at all until then: it never
+fetches with the server account's own
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md#the-servers-own-credentials)). Build
 hooks require the same explicit authorization as other executable workspace
 assets.
 
@@ -438,7 +450,7 @@ cache and pins each to a commit; `plan` computes the closure under `depends-on`;
 `materialize` makes self-contained clones (no alternates, no hard links) checked
 out, detached, at the pinned commits.
 
-**Tracked branches.** Planned (WA2): `track` declares the branches of the
+**Tracked branches.** ✓ Implemented by WA2. `track` declares the branches of the
 repository that the workspace event feed follows
 ([Coordinator → What it is fed](Coordinator-Agent.md#what-it-is-fed)). It
 affects neither the closure nor what is materialized. Each entry is a branch
@@ -453,12 +465,25 @@ remote's `HEAD` names. A `ref` that is a tag or a commit follows nothing. A
 listed branch that the remote lacks is not an error: the feed records it when it
 appears. `resolve` records the tracked branches of every repository in the
 snapshot, and `plan` reports them as each repository's `track` (an array of
-branch names, possibly empty) for each repository of the closure. A server
-builds the feed's sweep list from the enrolled workspace's
-membership: it resolves the enrolled source revision through the workspace's
-materializer and plans every project of the catalog, and each repository's URL
-and `track` become one tracked repository; a repository that no project reaches
-is not followed.
+branch names, possibly empty) for each repository of the closure; the schema
+makes the field optional, so a materializer that predates it reports nothing
+tracked. Consumers check the entries with the same rules
+(`ah_project_materializer::track`). A server builds the feed's sweep list from
+the enrolled workspace's membership: it plans every project of the catalog at
+the accepted source revision through the workspace's materializer, and each
+repository's URL and non-empty `track` become one tracked repository; a
+repository that no project reaches is not followed. The catalog records the
+accepted revision as a commit and not the source's location, so the server
+plans from the resolution snapshot its preparer recorded for that commit (as a
+[pure preview](Execution-Profiles.md#pure-preview) does) rather than resolving
+it; a workspace whose accepted commit was never resolved into the server's
+project materializer directory has nothing to sweep yet. Nothing records which
+materializer a workspace uses yet, so the server plans with the built-in plain
+Git materializer, the one previews select too: a workspace whose accepted
+commit only another materializer resolved has no plain Git snapshot and is not
+swept. Planned (WA2b): the workspace names its materializer, and the sweep and
+previews plan through that one, reporting a workspace whose materializer the
+server cannot run instead of skipping it.
 
 **Reprobuild adapter.** Consumes Reprobuild's projects/repo-sets/repo fragments and
 lock records through Reprobuild commands, without duplicating its metadata parser
@@ -570,7 +595,9 @@ only the visible view. An agent cannot restore a parked repository; expanding th
 selection is a new preparation with a new recorded contract. Placement refuses
 dependencies/capabilities unavailable on the chosen executor.
 
-**Per-repository LLM provider and account restrictions over the reduced session view ☐**
+**Per-repository LLM provider and account restrictions over the reduced session view ✓**
+(`RAR3`: `ah_execution_profiles::session_policy` reads `.ah-parked/`, parks members with
+`park_repositories` and refuses in-place restoration)
 (_Serves: `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ5`_).
 Each repository in a workspace may carry metadata restricting which LLM providers
 (`allowed-providers`) and which specific named LLM credential accounts

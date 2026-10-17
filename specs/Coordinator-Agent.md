@@ -131,13 +131,57 @@ its repositories and branches from a `TrackedRepositorySource`.
 The branches a workspace tracks are part of its repository membership
 ([Workspace Repositories → Tracked branches](Workspace-Repositories.md#project-materializer-protocol)).
 The plain Git membership file declares them per repository with `track`; without
-it the repository's `ref` is tracked when it is a branch, and nothing when it is a
-tag or a commit. The Reprobuild adapter tracks each repo fragment's `branch`. The
-materializer's `plan` reports them as each repository's `track`. Planned (WA2,
-then EP17): the server builds its `TrackedRepositorySource` from the enrolled
-workspace's catalog record and that membership, planned at the accepted source
-revision, and starts the sweep when it starts. Until then it does not run the
-sweep.
+it the repository's `ref` is tracked when it is a branch of the remote, the
+remote's `HEAD` branch when `ref` is absent, and nothing when it is a tag or a
+commit. The Reprobuild adapter will track each repo fragment's `branch` (planned,
+Workspace-and-Execution-Profiles WA2b). The materializer's `plan` reports them as
+each repository's `track`.
+
+**Implemented (EP17, 2026-10-15).** The server builds its
+`TrackedRepositorySource` from the catalog and that membership
+(`ah_rest_server::workspace_feed_sweep::CatalogTrackedRepositories`): for each
+workspace whose enrollment is in force and accepted a revision, it plans every
+project of the workspace's catalog from the resolution snapshot recorded for the
+accepted commit in its project materializer directory (the catalog records the
+commit, not the source's location, so the server plans what `ah workspace
+materialize` or a launch resolved, as an execution profile preview does), and
+each repository of the closure with a non-empty `track` is swept. A workspace
+whose accepted commit nobody resolved yet has nothing to sweep. The server plans
+with its built-in plain Git materializer, as previews do; planning through the
+materializer a workspace names is planned with the Reprobuild adapter
+(Workspace-and-Execution-Profiles WA2b). The sweep starts
+with the server, runs at once and then every `workspace_feed_sweep_interval` (one
+minute by default); a server without a project materializer directory (a
+multi-tenant one that is not configured with one) does not start it. It is
+tenant-global and runs on the background login. A multi-tenant server fetches
+anonymous network URLs only (`https`, `http` and `git`), never a local path or
+`file://`, and runs Git with only those transports allowed.
+
+A multi-tenant server never fetches a tenant's URL with its own credentials
+(Hosted-Tenant-Isolation, "The server's own credentials"): a tenant naming a
+private repository the server's account can read would otherwise receive its
+history in their log. Every Git process of its sweep starts from an empty
+environment that keeps only `PATH`, the locale, the TLS trust anchors and the
+egress proxy, with `HOME` and `XDG_CONFIG_HOME` in a fresh, empty, private
+directory removed after the sweep, `GIT_CONFIG_NOSYSTEM=1` and
+`GIT_CONFIG_GLOBAL=/dev/null` (the transport allow-list still applied with
+`-c` and `GIT_ALLOW_PROTOCOL`), `credential.helper` and `http.extraHeader`
+reset, no netrc, no Kerberos ticket cache, no askpass program, no prompt
+(`GIT_TERMINAL_PROMPT=0`) and no SSH agent. SSH URLs (`ssh://` and the
+scp-like form) are refused: SSH always authenticates, so an anonymous SSH
+fetch reaches nothing, and the server has no trusted host key to check a
+tenant's host against; its SSH command is still pinned to offer no identity
+and trust no host key, as a second wall. Such a server therefore sweeps
+public repositories only. A repository that needs a credential fails
+visibly: the sweep logs it and reports it unreachable with Git's reason, and
+records nothing for it. Scoped repository credentials, released for one
+tenant's repository by the admission path planned with
+Workspace-and-Execution-Profiles WA5, will make private repositories,
+SSH ones included, reachable. A single-tenant server's repositories are its
+operator's, and it fetches them with the operator's credentials. Every
+key of the feed's tables leads with the organization, so rows that another
+organization writes under the same workspace identity neither collide with nor
+reveal this workspace's positions, dedup keys, checkpoints or branch tips.
 
 ## What it is allowed to assert
 

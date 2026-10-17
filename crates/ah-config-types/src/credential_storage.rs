@@ -368,6 +368,17 @@ pub struct CredentialsConfig {
     /// Key: `credentials.native-projection`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_projection: Option<bool>,
+
+    /// `[credentials.routing]` / `[[credentials.routing.rules]]`: declarative
+    /// repository-to-provider/account routing (RAR2). Honoured only from trusted
+    /// layers; see [`crate::llm_policy::CredentialRoutingConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<crate::llm_policy::CredentialRoutingConfig>,
+
+    /// `[credentials.switching]`: the rate/usage-limit wait-out threshold of the
+    /// automated credential switcher (`RAR-AREQ8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switching: Option<crate::llm_policy::CredentialSwitchingConfig>,
 }
 
 /// The dotted key carrying the explicit plaintext acknowledgement.

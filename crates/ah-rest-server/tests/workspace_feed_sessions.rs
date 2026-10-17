@@ -74,6 +74,7 @@ impl TaskController for RecordingController {
 
 fn task_request(workspace: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -232,7 +233,7 @@ async fn e2e_feed_session_events_mirrored() {
         .unwrap();
 
     let events = WorkspaceFeedStore::new(state.db.pool())
-        .read_after(&workspace, 0, 100)
+        .read_after(DEFAULT_TENANT_ID, &workspace, 0, 100)
         .await
         .expect("read the workspace log");
     log.record(format_args!("{events:#?}"));

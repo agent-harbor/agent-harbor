@@ -1,0 +1,37 @@
+#+TITLE: =migrations-append-only= refuses to merge upstream into a branch that already has a newer migration
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor, merging origin/agents ba86d7e6a into agents a9ad84609
+  :area: scripts/hooks/check-migrations-append-only.py (diff_endpoints, staged_name_status), docs/Database-Migrations.md
+  :END:
+
+* Observed
+
+  The local line adds =20261016000100_execution_contracts=, which is numbered above every
+  migration on =origin/agents=. Merging =origin/agents= into it, the pre-commit run of
+  =migrations-append-only= fails. It lists every migration upstream published since the merge
+  base as "added", and refuses each one because it is "not above the highest existing version
+  20261016000100":
+
+  #+begin_example
+  added    crates/ah-local-db/migrations/20261015000002_inbound_email_nonces.up.sql
+    (version 20261015000002 is not above the highest existing version 20261016000100;
+     migrations are forward-only)
+  #+end_example
+
+  Without =--diff-range=, the hook diffs the index against =HEAD=. During a merge, =HEAD= is
+  only the first parent. Migrations that are already published on the second parent therefore
+  look like new local additions. The range the push publishes is fine:
+  =check-migrations-append-only.py --diff-range origin/agents..<merge>= exits 0, because over
+  that range the only addition is the one new migration, and it is numbered last.
+
+* Expected
+
+  A merge commit is judged against the parent whose migrations it adds to. A migration present
+  in any parent is existing, not added, and the version rule applies only to files that are in
+  no parent (for example, check against =MERGE_HEAD= as well as =HEAD= when =MERGE_HEAD=
+  exists). Until then, such a merge is committed with =SKIP=migrations-append-only=, and its
+  body records the =--diff-range= check that passed.

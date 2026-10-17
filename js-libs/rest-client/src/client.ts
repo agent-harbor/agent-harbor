@@ -73,6 +73,7 @@ import type {
   ExecutionProfilePreview,
   ExecutionProfilePreviewRequest,
   ExecutionProfileRevision,
+  ExecutionContractRecord,
   PublishExecutionProfileRequest,
   DeleteOrgConfirmation,
   DeleteSnapshotResponse,
@@ -3203,6 +3204,28 @@ export class ApiClient {
    */
   async getExecutionProfileRevision(revision: string): Promise<ExecutionProfileRevision> {
     return this.request(`/execution-profile-revisions/${encodeURIComponent(revision)}`);
+  }
+
+  /**
+   * Reads the execution contract a task was admitted under
+   * (`GET /api/v1/tasks/{id}/execution-contract`).
+   *
+   * @param taskId - The task id
+   * @returns The admitted contract and its launch record
+   */
+  async getTaskExecutionContract(taskId: string): Promise<ExecutionContractRecord> {
+    return this.request(`/tasks/${encodeURIComponent(taskId)}/execution-contract`);
+  }
+
+  /**
+   * Reads the execution contract a session launches under — its own, or its
+   * task's (`GET /api/v1/sessions/{id}/execution-contract`).
+   *
+   * @param sessionId - The session id
+   * @returns The admitted contract and its launch record
+   */
+  async getSessionExecutionContract(sessionId: string): Promise<ExecutionContractRecord> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/execution-contract`);
   }
 
   /**

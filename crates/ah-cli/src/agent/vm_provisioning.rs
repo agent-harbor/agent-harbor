@@ -268,6 +268,7 @@ impl AgentStartArgs {
             llm_api: None,
             llm_api_key: None,
             llm_api_proxy_url: None,
+            wait_out_session_limit_up_to: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
             home_isolation: super::start::HomeIsolationMode::Isolated,
@@ -313,6 +314,8 @@ impl AgentStartArgs {
             role_without_extras: Vec::new(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
+            monitor_bootstrap: None,
+            launch_affinity: Default::default(),
             no_record: true,
             no_monitoring: false,
             no_viewer: true,
@@ -787,6 +790,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             fs_snapshots: Some(args.fs_snapshots.as_config_str().to_string()),
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            credential_reference: None,
             output_files: args.collect_output_files_as_wire_paths()?,
         };
         tracing::info!(

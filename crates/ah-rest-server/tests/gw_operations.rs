@@ -47,6 +47,12 @@
 //!    after a cancel, with the holder gone and nobody reading — a surviving
 //!    replica's periodic sweep stops it.
 //!
+//! [`a_live_claim_is_recorded_by_its_holder_while_its_session_is_visible`]
+//! pins one more window inside a dispatch: its session is visible by its
+//! labels and its claim is live, but its binding is not yet written. Every
+//! other replica's reads, replays, waits and progress passes honour the claim,
+//! and the dispatcher records its own dispatch as `dispatched`.
+//!
 //! ## Test doubles, and why each is unavoidable
 //!
 //! - **No executor runs the sessions.** The server is built with
@@ -111,10 +117,11 @@ use ah_rest_api_contract::{
     RuntimeType, SessionEvent, SessionStatus,
 };
 use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_server::handlers::operations::drive_unsettled_operations;
 use ah_rest_server::task_operations::{DispatchPoint, DispatchProbeAction, OperationDispatchProbe};
 use ah_rest_server::{
     Server, ServerConfig, dependencies::DefaultServerDependencies, models::SessionStore,
-    sdk_auth::SdkTokenIssuer,
+    sdk_auth::SdkTokenIssuer, state::AppState,
 };
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
@@ -157,6 +164,9 @@ impl Drop for TestLog {
 
 struct RunningServer {
     base_url: String,
+    /// The replica's application state, for driving its operation progress
+    /// pass directly ([`drive_unsettled_operations`]).
+    state: AppState,
     sdk_issuer: Arc<SdkTokenIssuer>,
     session_store: Arc<dyn SessionStore>,
     db: Arc<ah_local_db::Database>,
@@ -260,6 +270,12 @@ async fn start_server_with(temp: &Path, options: ReplicaOptions) -> anyhow::Resu
         enable_cors: true,
         operation_dispatch_lease: options.lease,
         operation_orphan_sweep_interval: options.sweep_interval,
+        // This scenario checks the recoveries a READ performs (and which
+        // read performs them), so the operation progress driver — which
+        // performs the same recoveries unread, checked by GW2's
+        // `e2e_gw_operation_progress_without_polling` — stays out of the way
+        // after its startup pass, like the periodic orphan sweep.
+        operation_progress_interval: QUIET_SWEEP_INTERVAL,
         operation_dispatch_probe: options.probe.map(|gate| gate as Arc<dyn OperationDispatchProbe>),
         ..ServerConfig::default()
     };
@@ -268,6 +284,7 @@ async fn start_server_with(temp: &Path, options: ReplicaOptions) -> anyhow::Resu
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
     let session_store = Arc::clone(&state.session_store);
     let db = Arc::clone(&state.db);
+    let replica_state = state.clone();
     let server = Server::with_state(config, state).await?;
     let bound = server.bind().await?;
     let base_url = format!("http://{}", bound.local_addr());
@@ -290,6 +307,7 @@ async fn start_server_with(temp: &Path, options: ReplicaOptions) -> anyhow::Resu
     }
     Ok(RunningServer {
         base_url,
+        state: replica_state,
         sdk_issuer,
         session_store,
         db,
@@ -314,6 +332,7 @@ async fn create_task(
 ) -> anyhow::Result<String> {
     fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: budget.map(serde_json::from_value).transpose()?,
         org_id: None,
         project_id: None,
@@ -837,7 +856,7 @@ async function main() {{
   }}
   let unsupported: unknown = null;
   try {{
-    await sdk.startOperation({{ kind: 'script', key: 'ts/script' }} as unknown as StartOperationRequest);
+    await sdk.startOperation({{ kind: 'observation', key: 'ts/observe' }} as unknown as StartOperationRequest);
   }} catch (error) {{
     if (!(error instanceof UnsupportedContract)) throw error;
     unsupported = error.code;
@@ -889,7 +908,7 @@ except OperationRejected as error:
     conflict = {{"code": error.code, "status": error.status, "operationId": error.detail.get("operationId")}}
 unsupported = None
 try:
-    sdk.start_operation({{"kind": "wait", "key": "py/wait"}})
+    sdk.start_operation({{"kind": "observation", "key": "py/observe"}})
 except UnsupportedContract as error:
     unsupported = error.code
 with open(os.environ["GW1_PROGRESS"], "w", encoding="utf-8") as handle:
@@ -1093,11 +1112,11 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     );
     assert_eq!(
         discovered["contracts"]["operations"]["kinds"],
-        json!(["session"])
+        json!(["session", "integration", "wait"])
     );
     assert_eq!(
         discovered["contracts"]["operations"]["lifecycle"],
-        json!(["cancel", "resume"])
+        json!(["cancel", "resume", "reconcile"])
     );
     assert_eq!(
         discovered["contracts"]["workflowGraph"]["schemaVersions"],
@@ -1308,7 +1327,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     .await?;
     assert_eq!(
         script_refusal["supported"],
-        json!(["session"]),
+        json!(["session", "integration", "wait"]),
         "the refusal names what IS executable"
     );
     let recorded = list_ops(&server, &manager, &task_id, "").await?;
@@ -1359,8 +1378,12 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // the row holds the claim and nothing later.
     let db = Arc::clone(&server.db);
     server.stop().await;
-    rewind_to_first_claim(&db, &task_id, &impl_id, ClaimedAt::Recorded).await?;
+    let crashed_claim_deadline =
+        rewind_to_first_claim(&db, &task_id, &impl_id, ClaimedAt::Recorded).await?;
     drop(db);
+    // A live claim is honoured by every replica, even with its session
+    // visible: the crashed holder's claim is recovered once its lease lapses.
+    sleep_past(crashed_claim_deadline).await;
     server = start_server(temp.path()).await?;
     server.advertise("linux-executor", &[feature("os.linux")]).await;
     let manager = server.manager_token(&task_id);
@@ -2497,4 +2520,188 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
 
 fn reviewer_token(server: &RunningServer, task_id: &str) -> String {
     server.role_token(task_id, "reviewer")
+}
+
+// ---------------------------------------------------------------------------
+// A live claim whose session is already visible
+// ---------------------------------------------------------------------------
+
+/// A replica that reads an operation while its dispatch's session is visible
+/// but not yet recorded — `specs/Graph-Workflows.md` §"Shared operation API":
+/// "A live claim is honoured by every replica".
+///
+/// A session's row and its labels commit together, so from that commit every
+/// replica can find the session by its `sdk.operation` and
+/// `sdk.operationAttempt` labels, before its dispatcher has written the
+/// binding. A reader arriving in that window used to bind the session as an
+/// in-doubt recovery while the dispatcher's claim was still live; the
+/// dispatcher's own write then lost, and the operation's history said
+/// `recovered` for a dispatch that was never in doubt. The gate holds the
+/// dispatch exactly there — session created, binding unwritten — while
+/// another replica reads, lists, replays the same key, waits on and drives
+/// the operation; none of them may bind the session, and the dispatcher
+/// records its dispatch as `dispatched`.
+///
+/// Like the milestone scenario, its async body outgrows a test thread's
+/// default stack in an unoptimized build, so it runs on a dedicated thread
+/// with an explicit stack and its own runtime.
+#[test]
+fn a_live_claim_is_recorded_by_its_holder_while_its_session_is_visible() -> anyhow::Result<()> {
+    std::thread::Builder::new()
+        .name("gw-live-claim".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?
+                .block_on(Box::pin(live_claim_recorded_by_its_holder()))
+        })?
+        .join()
+        .map_err(|_| anyhow::anyhow!("the scenario thread panicked"))?
+}
+
+async fn live_claim_recorded_by_its_holder() -> anyhow::Result<()> {
+    let mut log = TestLog::new("live-claim-visible-session");
+    let temp = tempfile::tempdir()?;
+    let reader = start_server(temp.path()).await?;
+    reader.advertise("linux-executor", &[feature("os.linux")]).await;
+    let task_id = create_task(&reader, &temp.path().join("workspace"), None).await?;
+    let gate = Arc::new(DispatchGate::default());
+    let holder = start_server_with(
+        temp.path(),
+        ReplicaOptions {
+            probe: Some(Arc::clone(&gate)),
+            // Far longer than the scenario: the claim is live for every look
+            // the reader takes, whatever the machine's load.
+            lease: Duration::from_secs(600),
+            ..ReplicaOptions::default()
+        },
+    )
+    .await?;
+    let holder_manager = holder.manager_token(&task_id);
+    let reader_manager = reader.manager_token(&task_id);
+    let key = "live-claim/visible-session";
+    let operation = unscoped_operation_id(&task_id, key);
+    let request = json!({
+        "contractVersion": 1, "kind": "session", "key": key,
+        "role": "reviewer", "prompt": "Review it, recorded by its dispatcher."
+    });
+
+    let mut created = gate.arm(&operation, DispatchPoint::SessionCreated);
+    let (holder_created, looked) = tokio::join!(
+        start_op(&holder, &holder_manager, &task_id, request.clone()),
+        async {
+            created.held("visible session").await?;
+            let visible = sessions_of_operation(&reader, &task_id, &operation).await?;
+            let deadline = stored_claim_deadline(&reader.db, &operation).await?;
+            let (read, _) = read_op(&reader, &reader_manager, &task_id, &operation).await?;
+            let listed = list_ops(&reader, &reader_manager, &task_id, "").await?;
+            let (replay_status, replay) =
+                start_op(&reader, &reader_manager, &task_id, request.clone()).await?;
+            let (wait_status, _, waited) = sdk_call(
+                &reader,
+                reqwest::Method::GET,
+                &format!("/tasks/{task_id}/operations/{operation}/wait?timeoutMs=300"),
+                &reader_manager,
+                None,
+                None,
+            )
+            .await?;
+            let driven = drive_unsettled_operations(&reader.state).await?;
+            let (after_drive, _) = read_op(&reader, &reader_manager, &task_id, &operation).await?;
+            let still_live = chrono::Utc::now() < deadline;
+            created.release(DispatchProbeAction::Continue);
+            anyhow::Ok((
+                visible,
+                read,
+                listed,
+                (replay_status, replay),
+                (wait_status, waited),
+                driven,
+                after_drive,
+                still_live,
+            ))
+        }
+    );
+    let (status, holder_created) = holder_created?;
+    let (
+        visible,
+        read,
+        listed,
+        (replay_status, replay),
+        (wait_status, waited),
+        driven,
+        after_drive,
+        still_live,
+    ) = looked?;
+    log.record(format!(
+        "visible={visible:?} read={read} replay={replay_status} {replay} wait={wait_status} \
+         {waited} driven={driven:?} after_drive={after_drive} holder={status} {holder_created}"
+    ));
+
+    // The window was the one under test: the session existed, labelled, and
+    // the claim was live for every look.
+    assert_eq!(
+        visible.len(),
+        1,
+        "the dispatch's session is visible: {visible:?}"
+    );
+    assert!(
+        still_live,
+        "the claim stayed live throughout the reader's looks"
+    );
+    // Every look honoured the claim: nothing bound the session.
+    for (what, record) in [
+        ("read", &read),
+        ("replay", &replay["operation"]),
+        ("wait", &waited),
+        ("read after the drive", &after_drive),
+    ] {
+        assert_eq!(record["status"], "pending", "{what}: {record}");
+        assert!(record.get("sessionId").is_none(), "{what}: {record}");
+        assert_eq!(record["receipts"], json!([]), "{what}: {record}");
+    }
+    let listed_record = listed
+        .iter()
+        .find(|record| record["id"] == operation.as_str())
+        .expect("the operation is listed");
+    assert_eq!(listed_record["status"], "pending", "{listed_record}");
+    assert_eq!(replay_status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["disposition"], "existing", "{replay}");
+    assert_eq!(wait_status, StatusCode::OK, "{waited}");
+    assert_eq!(driven.advanced, 0, "the drive moved nothing: {driven:?}");
+
+    // The dispatcher recorded its own dispatch, of the session it created.
+    assert_eq!(status, StatusCode::CREATED, "{holder_created}");
+    let recorded = &holder_created["operation"];
+    assert_eq!(recorded["status"], "running", "{recorded}");
+    assert_eq!(recorded["sessionId"], visible[0].as_str(), "{recorded}");
+    assert_eq!(recorded["attempts"], 1, "{recorded}");
+    assert_eq!(
+        recorded["receipts"][0]["kind"], "session_dispatched",
+        "{recorded}"
+    );
+    let (_, _, events) = sdk_call(
+        &reader,
+        reqwest::Method::GET,
+        &format!("/tasks/{task_id}/operations/{operation}/events"),
+        &reader_manager,
+        None,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        event_kinds(&events),
+        ["intent_recorded", "dispatch_claimed", "dispatched"],
+        "{events}"
+    );
+    assert_eq!(
+        sessions_of_operation(&reader, &task_id, &operation).await?,
+        visible,
+        "one session, the dispatcher's"
+    );
+
+    holder.stop().await;
+    reader.stop().await;
+    Ok(())
 }

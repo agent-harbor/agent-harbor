@@ -1,0 +1,549 @@
+# Inbox Prioritization
+
+> **Status:** ☐ Proposed, 2026-10-13. Nothing here is implemented. Option names,
+> the recency boost, the four priority levels and the no-money UI rule were decided
+> on 2026-10-13; keeping a cache warm through a fork is under investigation
+> ([Keeping the cache warm](#keeping-the-cache-warm-experimental)).
+
+## Overview
+
+The Input-Required inbox ([WebUI PRD](WebUI-PRD.md#input-required-modal)) collects
+every session that waits for the user: a blocked question, a turn that ended
+awaiting instructions, a permission gate, a login request, an async feedback
+request. Today it is ordered by urgency class and then by age, so the user works
+through it in arrival order.
+
+Two things should change that order:
+
+1. **Session priority.** The user marks some sessions as more important than others,
+   and answers them first.
+2. **Cache warmth.** A stopped session whose provider prompt cache is still alive
+   resumes at a fraction of the cost of one whose cache has expired: 10 to 80 times
+   less for the input of the next turn on most token-billed surfaces
+   ([Prompt Caching → Cache Lifetime by Surface](3rd-Party-Agents/Prompt-Caching.md#cache-lifetime-by-surface)).
+   While the cache is warm, the session's priority is temporarily raised.
+3. **Recency.** A session that stopped moments ago is easier to answer, because the
+   user's memory of it is fresh. It gets the same temporary raise for a short
+   window, whatever its billing.
+
+This document specifies the session priority, the cache-warmth estimate, the
+**next-item selector** that combines them, and a cache-aware timing mode for the
+existing auto-answer mechanism
+([Agent Question Automation](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob)).
+
+## Goals
+
+- The user can give any session a priority, at creation or later, from every
+  surface that creates or shows sessions.
+- For every stopped session, Agent Harbor estimates when its prompt cache expires and
+  how much re-reading it would cost relative to a warm resume, using one
+  implementation shared by the WebUI, the TUI and the Manager.
+- The inbox's **Next** action takes the user to the item that should be handled
+  first, and says why.
+- Auto-answering can be timed against the cache deadline instead of only against the
+  time since the question was asked.
+
+## Non-goals
+
+- Scheduling agent work. Priority orders the user's attention; it does not change
+  how executors, queues or rate limits treat a session.
+- Changing which questions may be auto-answered. That remains the `--auto-answer`
+  set; this document only adds a timing mode.
+- Extending a cache lifetime by provider configuration, such as asking Claude Code
+  for a 1-hour cache. That is the agent's launch configuration, not inbox behavior.
+- Showing money. Provider prices are API prices, and what a subscriber pays is not
+  their sum; a separate plan will estimate the value a subscription delivers. Until
+  then the UI shows time left, never a cost, and the stake below is an internal
+  ranking weight only.
+
+## Inbox Items
+
+| Item                         | Agent state                | Cache at risk |
+| ---------------------------- | -------------------------- | ------------- |
+| Blocked question             | stopped, waiting on answer | yes           |
+| Ended turn awaiting the user | stopped                    | yes           |
+| Permission gate              | stopped                    | yes           |
+| Login request                | stopped or degraded        | yes           |
+| Async feedback request       | still working              | no            |
+
+Only a **stopped** session lets its cache age: a running agent keeps refreshing its
+prefix with every request. The cache-warmth boost below therefore applies to the
+first four kinds only. The recency boost applies to the same four.
+
+## Session Priority
+
+### Levels
+
+A session has one of four priority levels:
+
+| Level    | Meaning                                                                  |
+| -------- | ------------------------------------------------------------------------ |
+| `urgent` | Always first. Reserved for the user; nothing else raises a session here. |
+| `high`   | Ahead of normal work.                                                    |
+| `normal` | The default.                                                             |
+| `low`    | Handled when nothing else waits.                                         |
+
+Levels are discrete so that the order stays explainable ("high priority, cache
+warm") and so that the cache boost can be defined as one step.
+
+### Lifecycle
+
+- A session's priority is set when it is created: from the request, else from the
+  configured default, else `normal`.
+- A fork, and a child session started by a session, inherits the parent's priority
+  at creation and is independent afterwards.
+- The priority can be changed at any time. The change is recorded as a
+  `SessionEvent::PriorityChanged { from, to, by }` timeline event and broadcast over
+  SSE, so every open view updates.
+- Priority is stored on the session record and survives daemon restarts and session
+  resumes.
+
+### Surfaces
+
+| Surface | Form                                                                                                                                                                   |
+| ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| CLI     | `--priority <urgent\|high\|normal\|low>` on `ah task`, `ah agent start` and `ah session new`; `ah session priority <session-id> <level>`                               |
+| Env     | `AH_PRIORITY`                                                                                                                                                          |
+| TOML    | `[inbox] default-priority = "normal"`                                                                                                                                  |
+| REST    | `priority` on `CreateTaskRequest`; `PATCH /api/v1/sessions/{id}` with `{ "priority": "high" }`; `priority` on every session in list and detail responses               |
+| WebUI   | A priority control on the session card menu, the task details header and the inbox item; in the inbox, keys `1`–`4` set `urgent` to `low` when no text field has focus |
+
+The CLI flag is precedence-participating and follows the standard chain
+([Configuration](Configuration.md)): CLI flags, then `AH_*` environment, then the
+repo-user, repo, user and system layers. The default is applied after the layers
+merge.
+
+Session cards show a priority chip for every level except `normal`.
+
+## Cache Warmth
+
+### What is estimated
+
+For each stopped session Agent Harbor keeps a `CacheWarmth` estimate:
+
+```rust
+pub struct CacheWarmth {
+    pub state: WarmthState,              // warm | expiring | cold | neutral | unknown
+    pub deadline: Option<DateTime<Utc>>, // when the cached prefix is expected to expire
+    pub confidence: WarmthConfidence,    // exact | estimated | learned
+    pub surface: SurfaceId,              // row of the surface catalog (below)
+    pub ttl_secs: Option<u64>,
+    pub anchor: Option<DateTime<Utc>>,   // start of the last session-tied request
+    pub prefix_tokens: Option<u64>,
+    pub stake: Option<Stake>,            // what expiry adds to the next turn (internal)
+    pub source: WarmthSource,            // agent | provider | capture | learned | activity
+}
+
+pub enum Stake {
+    TokenEquivalents(u64), // token-billed surfaces, in base-input tokens
+    PrefillSeconds(f64),   // local inference
+}
+```
+
+- `warm` — the deadline is ahead by more than the reach margin (see
+  [Next-Item Selector](#next-item-selector)).
+- `expiring` — the deadline is ahead, but by less than the reach margin.
+- `cold` — the deadline has passed, or an event invalidated the prefix.
+- `neutral` — the surface does not bill by token, so timing changes nothing the user
+  pays.
+- `unknown` — the surface or the anchor cannot be determined.
+
+The **confidence** comes from the surface's timer class in the
+[lifetime table](3rd-Party-Agents/Prompt-Caching.md#cache-lifetime-by-surface).
+A `capacity` surface (llama.cpp, vLLM, LM Studio) has no deadline. It is `warm`
+while no other session has used the same model on the same server since the anchor,
+and `unknown` otherwise.
+
+### Anchor
+
+The lifetime runs from the **start of the last session-tied request**: the
+provider refreshes the entry when it processes the prompt, not when the response
+finishes. Requests that do not extend the main conversation's prefix are not
+anchors: those with `is_session_tied = false` on the `LlmRequest` event
+([LLM Request Capture](LLM-Request-Capture.md)), such as titles, summaries, and
+Claude Code subagents and forks, which run on their own 5-minute prefixes.
+
+### Sources, in order of precedence
+
+1. **Agent-reported.** Claude Code 2.1.251 and later reports the main
+   conversation's cache to its status line: `prompt_cache.warm`, `ttl`,
+   `expires_at` and `recache_tokens_if_cold`. Agent Harbor sets a status-line
+   command in the settings it launches Claude Code with, and reads these fields.
+2. **Provider-reported.** An explicit Gemini cache reports its `expireTime`.
+3. **Captured traffic.** When the session's traffic passes through the capture
+   ([LLM Request Capture](LLM-Request-Capture.md#implementation-status-ep14)),
+   each request's `CacheObservation` gives the requested lifetime (Anthropic
+   `cache_control.ttl`, OpenAI `prompt_cache_options.ttl`, Kimi
+   `prompt_cache_options.ttl`), and its usage confirms whether the request hit,
+   wrote or missed. The deadline is the anchor plus the lifetime; when the request
+   states none, the surface catalog's default applies.
+4. **Learned.** For a `learned` surface, the lifetime is fitted from observed pairs
+   of (idle gap before a request, whether that request hit) for the same surface and
+   model, across all sessions of the installation. Until 20 such pairs exist the
+   catalog default applies, 5 minutes unless the table says otherwise.
+5. **Activity only.** Without capture or agent reports, the anchor is the timestamp
+   of the last agent activity event before the turn ended. That is later than the
+   true anchor, so the deadline is moved earlier by the catalog's
+   `activity-margin` and the confidence is at most `estimated`.
+
+### Surface identification
+
+The surface is identified from the provider host, the model, the agent and its
+version, and the authentication mode of the session's credentials account
+(subscription or API key). The catalog is versioned data,
+`crates/ah-llm-cost/data/cache-surfaces.toml`, beside the price table. Each row
+names its match rules, mechanism, default lifetime, expiry semantics (sliding or
+fixed), timer class and evidence. Its rows mirror the lifetime table and are updated
+with it.
+
+Plan state can change the surface. A Claude Code subscription that starts drawing
+on usage credits drops the main conversation to a 5-minute lifetime; Agent Harbor
+reads that from the account's `RateLimitInfo` and re-evaluates the estimate.
+
+### Invalidation
+
+These make the cache `cold` regardless of the deadline:
+
+- a model switch, an effort or thinking change, a tool-set change, or an agent
+  upgrade in the session ([What Breaks Prefix Identity](3rd-Party-Agents/Prompt-Caching.md#what-breaks-prefix-identity));
+- compaction. Claude Code 2.1.286 and later compacts an idle main conversation of
+  200,000 tokens or more at about 90% of a 1-hour lifetime (about 54 minutes); for
+  such a session the deadline is the expected compaction time.
+
+### Stake
+
+The stake is how much expiry adds to the next turn, measured without prices:
+
+```text
+stake = prefix_tokens × (cold_multiplier − warm_multiplier)
+```
+
+It is a count of **base-input-token equivalents**. `prefix_tokens` is the whole
+prompt of the anchor request (cache reads, cache writes and uncached input). The
+multipliers come from the price table (`crates/ah-llm-cost/data/price-table.toml`);
+the cold multiplier is the write multiplier for the lifetime tier the session
+uses. For a 150,000-token Claude Code prefix on a 1-hour cache that is about
+292,000; on a request-, task- or seat-billed surface there is no stake and the
+state is `neutral`. Local inference uses the expected prefill time instead, from
+the observed prefill rate.
+
+The stake only gates the boost and breaks ties. It is never shown. It deliberately
+ignores price differences between models: the API price is not what a subscriber
+pays, and comparing sessions on different models in dollars would mislead. When the
+subscription-value plan exists, the stake can be weighted by it.
+
+### Where it lives
+
+`ah_llm_cost::warmth` computes `CacheWarmth` as a pure function of the session's
+observations, the surface catalog, the price table and the current time. The REST
+server, the Manager and the TUI all call it.
+
+The REST server keeps the estimate on each session, recomputes it on every
+`LlmRequest` event, status change and plan-state change, and publishes it as
+`cacheWarmth` on session list and detail responses and as a `cache_warmth` SSE event
+whenever the state or deadline changes. Clients count down from `deadline`
+locally; the server does not push once a second.
+
+## Next-Item Selector
+
+### Order
+
+The selector runs on the server, which serves the ordered inbox with each item's
+priority, boost reasons, deadline and explanation (`GET /api/v1/inbox`). The WebUI
+and the TUI render that order rather than computing their own.
+
+A stopped session can be **boosted** for one of two reasons:
+
+- **Cache warm** — its state is `warm` and its stake is at least `boost-threshold`
+  (default 25,000 token equivalents, or 10 seconds of prefill for local inference).
+  The boost lasts until the cache deadline minus the reach margin.
+- **Recent** — it stopped less than `recency-window` ago (default 10 minutes). The
+  boost lasts until the stop time plus the window. This applies on every surface,
+  including `neutral` and `unknown` ones.
+
+Each boost has an end time, called its **deadline** below; a session with both
+reasons uses the later one. The selector orders the inbox as follows:
+
+1. **Effective priority.** It starts as the session's priority level. A boost raises
+   it one level, from `low` to `normal` or from `normal` to `high`, for an item whose
+   agent is stopped (see [Inbox Items](#inbox-items)). The boost never reaches
+   `urgent`, which stays the user's own. A `high` session that qualifies keeps its
+   level and is marked boosted.
+2. Higher effective priority first.
+3. Within one level, boosted items first, earliest deadline first, so the cache or
+   the memory closest to fading is used first.
+4. Then items whose agent is stopped before async feedback requests (the current
+   rule).
+5. Then the larger stake first.
+6. Then the oldest first.
+
+The **reach margin** is the time a user needs to read an item and answer it. It
+defaults to 60 seconds for lifetimes of 10 minutes or less and 3 minutes for longer
+ones, and is configurable. An item whose cache has less time left than the reach
+margin is `expiring`, loses its cache boost, and is shown as "cache likely to expire
+before you finish". The selector stops pushing the user toward a cache that cannot
+be saved.
+
+### Stability
+
+The order is recomputed when the user moves to the next item, when an item arrives
+or leaves, and when a boost starts or ends. The item on screen is never replaced
+while the user is on it. **Next** goes to the top of the recomputed order, excluding
+the current item. **Prev** walks back through the items visited in this inbox
+session, not through the order.
+
+### Explanation
+
+Every item shows why it is where it is, in one line, for example:
+
+- "High priority · cache warm, 3:12 left"
+- "Normal priority, raised · stopped 2 minutes ago"
+- "Normal priority · cache cold"
+- "Low priority · request-billed plan, timing does not change cost"
+
+The countdown is shown for `exact` and `estimated` confidence. A `learned` estimate
+is shown as "likely warm" without seconds.
+
+### Notifications
+
+When a boosted item's deadline is within `notify-before` (default off) and the inbox
+is not open, a `SessionCacheExpiring` event is raised through
+[Notification Routing](Notification-Routing.md), so the user can be told on another
+channel.
+
+## WebUI Changes
+
+- **Input Required Modal.** Items follow the selector's order. Each shows its
+  priority chip, the warmth chip with the countdown and the explanation line, and a
+  priority control. **Next** and auto-advance after an answer use the selector. The
+  progress indicator stays ("2 of 5").
+- **Auto-show inbox.** Opens on the selector's top item rather than the newest.
+- **Session cards.** A priority chip (except `normal`), and, on stopped sessions, a
+  warmth indicator: "warm 12m", "expiring", "cold", or nothing for `neutral` and
+  `unknown`.
+- **Dashboard.** A sort option "Inbox order" that applies the selector to the task
+  list.
+
+The TUI dashboard and the activity TUI get the same order and indicators in a
+follow-up milestone; they call the same `ah_llm_cost::warmth`.
+
+## Cost-Aware Auto-Answer Timing
+
+### Today
+
+`--auto-answer` decides **whether** the Manager may answer a category of question
+on the user's behalf. The [autonomy curve](Manager-Agent.md#autonomy-bias) decides
+**when**, as a function of the time elapsed since the question was asked. Neither
+knows about the cache.
+
+### Deadline-anchored timing
+
+`--auto-answer-timing` selects when the Manager's decision for a waiting item is
+evaluated:
+
+| Value            | Evaluated                                                                                        |
+| ---------------- | ------------------------------------------------------------------------------------------------ |
+| `elapsed`        | When the autonomy curve schedules it, by time since the question. Today's behavior; the default. |
+| `cache-deadline` | At `deadline − fire margin` if the user has not answered by then; otherwise as `elapsed`.        |
+| `earliest`       | At whichever of the two comes first.                                                             |
+
+The cache deadline is used only when the session is `warm`, the confidence is
+`exact` or `estimated`, and the stake is at least `boost-threshold`. On other
+surfaces `cache-deadline` and `earliest` behave as `elapsed`. The recency boost
+plays no part in timing.
+
+What the Manager may do at that moment is still bounded by `--auto-answer` and by
+the current autonomy bias:
+
+- **Category permitted.** The Manager may answer, as it would at any other
+  evaluation.
+- **Category not permitted.** The Manager may only take the `continue` action,
+  which `ConsentBoundary` always allows: steer the agent toward work that does not
+  depend on the open question. That keeps the cache warm without deciding anything
+  for the user. If there is no such work, the Manager does nothing and the cache
+  expires.
+
+The **fire margin** covers the Manager's own decision time and the request's
+latency: the larger of 60 seconds and 10% of the lifetime, plus the observed 90th
+percentile of the Manager's decision time. For a 5-minute cache that fires at about
+3 minutes 30 seconds; for a 1-hour Claude Code cache at about 53 minutes, or
+earlier when idle compaction would come first.
+
+### Keeping the cache warm (experimental)
+
+☐ `--keep-cache-warm <off|auto>` (default `off`) lets Agent Harbor act on a waiting
+session so that its cache outlives the user's delay. With `auto` it uses the first
+strategy that applies to the session:
+
+1. **A maintenance turn in a fork.** Agent Harbor forks the stopped session and
+   runs one useful turn in the fork. The fork's first request reproduces the
+   parent's prefix, so it reads the parent's cached entry; on a sliding-lifetime
+   surface that read restarts the entry's lifetime, and the parent stays warm
+   without a turn of its own. Useful turns include:
+   - in a session of an agentic-loop milestones campaign
+     ([Long-Horizon Task Execution](Long-Horizon-Task-Execution.md)), updating the
+     milestone file's state and its executive summary;
+   - summarizing what the session did and what it waits for, for the inbox's context
+     panel.
+
+   A fork's file edits reach the parent's workspace only for files the maintenance
+   task declares (the milestone file), only while the parent is stopped, and each is
+   recorded on the parent's timeline. Whether a fork's read keeps the parent warm
+   depends on the agent and the surface: the fork must reproduce the prefix, send
+   the parent's cache-routing key where the surface needs one, and read with a
+   lifetime at least as long as the parent's. The results per agent and surface are
+   in [Fork Keep-Warm](../docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md);
+   the catalog records them, and this strategy is used only where one is confirmed.
+   As of 2026-10-14:
+   - **Confirmed:** a Claude Code process fork (`--resume <id> --fork-session`) on
+     a subscription. A fork turn at 3.5 minutes kept the parent's 5-minute entry
+     alive at 7 minutes, and a fork's own writes default to 1 hour like the parent's
+     ([experiment](../docs/research/Prompt-Cache-Lifetimes/Claude-Code-Fork-Keep-Warm-Experiment.md)).
+   - **Expected from documentation:** Anthropic-backed forks of goose, opencode and
+     claude-code-acp, where both sides use the same lifetime.
+   - **Unreliable:** Codex 0.159.2 on a ChatGPT plan. An ephemeral fork
+     (`codex exec fork --ephemeral`) reads the parent's full prefix; a durable fork
+     does not. The fork kept the parent warm in one of two runs, and the plan's cache
+     lasted only 3 to 6 minutes
+     ([experiment](../docs/research/Prompt-Cache-Lifetimes/Codex-Fork-Keep-Warm-Experiment.md)).
+   - **Not possible:** Gemini explicit caches, whose expiry reads do not extend;
+     Antigravity on Gemini Flash, whose resumes miss even seconds apart, and which
+     has no fork in print mode
+     ([experiment](../docs/research/Prompt-Cache-Lifetimes/Antigravity-Cache-Experiment.md)).
+
+   Anthropic's cache is keyed by content, so any request with the same prefix,
+   including one by another session, restarts the entry's lifetime. The experiment
+   observed this directly.
+
+2. **A maintenance turn in the session.** For a session whose turn ended (not one
+   blocked on a question or a permission), driven by the Manager, the same
+   maintenance turn can run in the session itself. It always keeps the cache warm,
+   but it grows the session's history and changes what the user sees when they
+   return, so it is used only where a fork is not confirmed.
+3. **A replayed request.** When the session's traffic passes through Agent Harbor's
+   proxy, the proxy re-sends the session's last request byte for byte as a
+   non-generating request (Anthropic `max_tokens: 0`, OpenAI
+   `prompt_cache_options.prewarm`). That reads the prefix at the cache rate and
+   restarts its lifetime. No agent turn happens, and nothing useful is produced.
+
+Even when the cache is not kept warm, a long-idle campaign session benefits from
+one maintenance turn shortly before its cache expires: the turn is cheap while the
+cache is warm, and the milestone file is current when the user returns.
+
+An action is taken only when it is expected to pay:
+
+```text
+P(user replies within the next lifetime) × cold_cost > action_cost
+```
+
+Both costs are in token equivalents. A maintenance turn's output counts as useful
+work and is not charged against it. The probability comes from the user's observed
+reply times. On a 5-minute Opus 5.5 cache a replayed request costs about 0.05× of
+the prefix and a cold resume 1.25×, so up to about 25 replays still cost less than
+one cold resume. Nothing is done on `neutral`, `learned` or `capacity` surfaces, a
+per-session cap bounds the actions, and keeping warm stops after `keep-warm-max-idle`
+(default 2 hours) without a reply. Whether automated keep-warm traffic is acceptable
+on subscription plans has to be checked against each provider's terms before this
+ships.
+
+## Configuration
+
+These keys are added to [Configuration](Configuration.md) and
+`configuration-keys-inventory.md` when the implementation lands.
+
+| Key                           | Type                                | Default               | Purpose                                                                                           |
+| ----------------------------- | ----------------------------------- | --------------------- | ------------------------------------------------------------------------------------------------- |
+| `inbox.default-priority`      | `urgent\|high\|normal\|low`         | `normal`              | Priority of a session created without one                                                         |
+| `inbox.cache-boost`           | boolean                             | `true`                | Apply the cache-warm boost                                                                        |
+| `inbox.boost-threshold`       | integer (token equivalents)         | `25000`               | Minimum stake for a cache-warm boost                                                              |
+| `inbox.local-boost-threshold` | duration                            | `10s`                 | Minimum expected prefill time for a cache-warm boost on local inference                           |
+| `inbox.recency-window`        | duration or `off`                   | `10m`                 | How long a session that just stopped stays boosted                                                |
+| `inbox.reach-margin`          | duration or `auto`                  | `auto` (60 s / 3 min) | Time a user needs to answer an item                                                               |
+| `inbox.notify-before`         | duration or `off`                   | `off`                 | Raise `SessionCacheExpiring` this long before a boosted deadline                                  |
+| `manager.auto-answer-timing`  | `elapsed\|cache-deadline\|earliest` | `elapsed`             | When the Manager's decision is evaluated; CLI `--auto-answer-timing`, env `AH_AUTO_ANSWER_TIMING` |
+| `manager.keep-cache-warm`     | `off\|auto`                         | `off`                 | Keep a waiting session's cache warm; CLI `--keep-cache-warm`, env `AH_KEEP_CACHE_WARM`            |
+| `manager.keep-warm-max-idle`  | duration                            | `2h`                  | Stop keeping a session warm after this long without a reply                                       |
+
+## Testing Strategy
+
+Tests follow
+[Designing Automated Tests](../docs/contributors/Designing-Automated-Tests.md):
+each behavior is tested at the lowest layer that encodes its rule and again at
+the user-facing boundary that reaches it. Only the LLM is mocked, through the
+LLM API Proxy scenario mock or `mock-agent`; time is controlled through the
+server's injectable clock or paused tokio time. The milestone file names each
+test and its harness.
+
+- **Priority.** Domain-type, database and CLI-resolver unit tests; REST tests of
+  `PATCH` and its SSE event, with a rejection twin for an unknown level; a fork
+  through the REST path inheriting the parent's priority; `ah task --priority`
+  reaching the REST session.
+- **Warmth function.** Table-driven tests over every catalog row: anchor
+  selection (session-tied requests only), lifetime from directives and defaults,
+  sliding and fixed expiry, plan-state flip, invalidation, compaction deadline,
+  stake, and the `learned` fit against synthetic (gap, hit) samples. Pure
+  function, real catalog and price-table files, and the repository's recorded
+  Claude Code requests. A test keeps the catalog and the lifetime table in step.
+- **Capture to estimate.** Real agent binaries behind the LLM API Proxy, whose
+  scenario returns provider-shaped usage with cache fields, with the server clock
+  advanced past the deadline. The test asserts the `cacheWarmth` the REST server
+  publishes after each turn and the SSE `cache_warmth` events; its twin disables
+  capture and asserts the activity-only fallback.
+- **Claude Code status line.** Launch-settings unit tests, and a real Claude Code
+  in the native TUI harness behind the proxy, asserting that `expires_at` reaches
+  the estimate and outranks the capture.
+- **Selector.** Unit tests of the ordering rules; a REST test of
+  `GET /api/v1/inbox`; WebUI view-model tests with a test clock, a scenario test,
+  and a Playwright test against the mock server asserting the order, the
+  explanation lines, the countdown, that no money is shown, and that the visible
+  item is not replaced while it is shown; a contract test keeping the mock server's
+  responses on the server's OpenAPI schema; a TUI golden snapshot.
+- **Auto-answer timing.** Schedule unit tests per mode, and a Manager
+  golden-snapshot test in the style of
+  [Agent Question Automation, Layer 5](Agent-Question-Automation.md#layer-5--manager-stream-golden-snapshot-e2e-for-auto-answering-the-load-bearing-coverage):
+  with the category permitted, the Manager answers before the deadline; with it not
+  permitted, it only steers.
+- **Keep-warm.** Strategy-selection and expected-pay unit tests; a replay test on
+  recorded requests; a real Claude Code fork behind the proxy whose request
+  reproduces the parent's prefix and moves the parent's deadline; a twin on a
+  request-billed surface where nothing is sent.
+- **Live confirmation is manual.** No automated test calls a real provider. The
+  experiments in
+  [the lifetime dossiers](../docs/research/Prompt-Cache-Lifetimes/README.md) are
+  repeated by hand when the catalog's evidence is renewed, and their results
+  replace `learned` defaults.
+
+## Open Questions
+
+1. Which agents and surfaces can keep a parent warm through a fork
+   ([Fork Keep-Warm](../docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md)).
+2. Do provider terms allow automated keep-warm traffic on subscription plans?
+3. Is 10 minutes the right default recency window?
+
+## Implementation Outline
+
+A `.plan.org` in `milestones/` is written once this spec is approved. The expected
+order:
+
+1. Session priority: storage, timeline event, REST, CLI, configuration.
+2. Surface catalog and `ah_llm_cost::warmth`, with the table-driven tests.
+3. REST `cacheWarmth` and SSE, fed by capture, activity and learned sources.
+4. Claude Code status-line source.
+5. Next-item selector and WebUI changes.
+6. Deadline-anchored auto-answer timing.
+7. TUI parity.
+8. Maintenance turns before expiry for campaign sessions.
+9. Keep-warm strategies (experimental), gated per agent and surface by the fork
+   results.
+
+## Related Specifications
+
+- [WebUI PRD → Input Required Modal](WebUI-PRD.md#input-required-modal)
+- [Agent Question Automation](Agent-Question-Automation.md)
+- [Manager Agent → Autonomy bias](Manager-Agent.md#autonomy-bias)
+- [Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)
+- [LLM Request Capture → Cost and Cache Accounting](LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)
+- [Notification Routing](Notification-Routing.md)
+- [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md)
+- [Persistent Agents → How a fork is made](Persistent-Agents.md#how-a-fork-is-made)
+- [Configuration](Configuration.md)

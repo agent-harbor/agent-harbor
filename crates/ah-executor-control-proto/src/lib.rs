@@ -116,6 +116,37 @@ impl fmt::Debug for AgentCredentialEnv {
     }
 }
 
+/// The prefix of every `ExecuteAgent` `credential_reference`:
+/// the version of the reference format, followed by the base64url (no
+/// padding) encoding of 32 random bytes. The server stores only a hash of it.
+pub const CREDENTIAL_REFERENCE_PREFIX: &str = "ahcr1.";
+
+/// The error code of an `ExecuteAgent` whose credential reference could not be
+/// redeemed: refused by the gateway (unknown, already redeemed, bound to
+/// another executor or command, expired, or its command no longer in flight)
+/// or unreachable. The run never starts without its credentials, and the
+/// gateway treats the code as terminal: a redelivery could only present the
+/// same, now spent, reference.
+pub const CREDENTIALS_REFUSED_CODE: &str = "credentials_refused";
+
+/// The credentials a redeemed `ExecuteAgent` `credential_reference` delivers:
+/// exactly the `credential_env` and `credential_files` the server built the
+/// run with. Their `Debug` renderings redact every value.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CredentialBundle {
+    #[serde(default)]
+    pub credential_env: Vec<AgentCredentialEnv>,
+    #[serde(default)]
+    pub credential_files: Vec<AgentCredentialFile>,
+}
+
+impl CredentialBundle {
+    /// Whether the bundle carries no credential at all.
+    pub fn is_empty(&self) -> bool {
+        self.credential_env.is_empty() && self.credential_files.is_empty()
+    }
+}
+
 // =============================================================================
 // Request envelope
 // =============================================================================
@@ -284,6 +315,23 @@ pub enum PullRpcRequest {
         /// Scoped credential env vars to expose to the agent process.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         credential_env: Vec<AgentCredentialEnv>,
+        /// The opaque, single-use reference a durable command carries in
+        /// place of `credential_env` and `credential_files`
+        /// ([`CREDENTIAL_REFERENCE_PREFIX`]).
+        ///
+        /// A command written to the durable queue never holds a credential
+        /// value: the server seals the credentials in a grant bound to the
+        /// command and the target executor, and the command carries only this
+        /// reference. When the executor starts the run it redeems the
+        /// reference over its own SVID-authenticated connection for the
+        /// [`CredentialBundle`] (the gateway checks the binding and burns the
+        /// grant), then runs the agent with those values
+        /// (`specs/Durable-Execution-State-and-HA.md` §4, "No long-lived
+        /// secrets in durable payloads"). Older executors ignore the field
+        /// and run without the credentials, which a credentialed agent such
+        /// as the manager harness refuses.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_reference: Option<String>,
         /// Relative files to collect from the executor-side cwd after the
         /// agent exits. Used for coordinator-readable artifacts such as
         /// review reports produced in an isolated VM/devcontainer workspace.
@@ -652,6 +700,15 @@ impl PullRpcError {
         }
     }
 
+    /// Build the refused-credential-reference envelope
+    /// ([`CREDENTIALS_REFUSED_CODE`]).
+    pub fn credentials_refused(detail: impl Into<String>) -> Self {
+        Self {
+            code: CREDENTIALS_REFUSED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
     /// Build the reattach-too-late rejection envelope
     /// ([`AGENT_RESULT_NOT_RETAINED_CODE`]).
     pub fn agent_result_not_retained(detail: impl Into<String>) -> Self {
@@ -875,6 +932,62 @@ mod tests {
             json.contains("await_agent_result"),
             "method tag must be on the wire: {json}"
         );
+    }
+
+    /// A durable command carries a credential reference instead of values: it
+    /// survives the wire, a command written before the field existed still
+    /// decodes (with no reference), and a redeemed bundle never renders a
+    /// value in `Debug` output.
+    #[test]
+    fn credential_reference_round_trips_and_the_bundle_never_renders_values() {
+        let request = PullRpcRequest::ExecuteAgent {
+            session_id: Some("s-1".into()),
+            agent: MANAGER_HARNESS_AGENT.into(),
+            prompt: Some("go".into()),
+            cwd: None,
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            credential_reference: Some(format!("{CREDENTIAL_REFERENCE_PREFIX}opaque")),
+            output_files: Vec::new(),
+        };
+        let json = serde_json::to_string(&request).expect("serialize");
+        assert!(!json.contains("credential_env"), "{json}");
+        let decoded: PullRpcRequest = serde_json::from_str(&json).expect("decode");
+        assert_eq!(decoded, request);
+
+        let legacy: PullRpcRequest =
+            serde_json::from_str(r#"{"method":"execute_agent","agent":"codex"}"#)
+                .expect("a command without a reference decodes");
+        assert!(matches!(
+            legacy,
+            PullRpcRequest::ExecuteAgent {
+                credential_reference: None,
+                ..
+            }
+        ));
+
+        let bundle = CredentialBundle {
+            credential_env: vec![AgentCredentialEnv {
+                name: "AH_SDK_TOKEN".into(),
+                value: "secret-token-value".into(),
+            }],
+            credential_files: vec![AgentCredentialFile {
+                relative_path: ".codex/auth.json".into(),
+                contents_utf8: "secret-file-value".into(),
+            }],
+        };
+        let rendered = format!("{bundle:?}");
+        assert!(rendered.contains("AH_SDK_TOKEN"), "{rendered}");
+        assert!(
+            !rendered.contains("secret-token-value") && !rendered.contains("secret-file-value"),
+            "{rendered}"
+        );
+        assert!(!bundle.is_empty());
+        assert!(CredentialBundle::default().is_empty());
     }
 
     #[test]

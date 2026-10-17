@@ -85,7 +85,25 @@ hex = { workspace = true }
 # on the Twilio REST API.
 base64 = { workspace = true }
 
+# Agent Notification Channel M7 — class 1. The escalation ladder's vocabulary
+# (`LadderEvent`, `StallConclusion`) and the evidence bundle it references live
+# in `ah-hang-diag`, which both the Anti-Halting Monitor and this crate already
+# sit above, so the monitor and the channel meet there without either one
+# depending on the other.
+ah-hang-diag = { workspace = true }
+
+# Quoting the paths a `follow_up` command names (an evidence bundle, a
+# milestones file), so the command a reader copies runs whatever directory the
+# path lives in. 1.1 matches the version `ah-cli` already uses.
+shell-words = "1.1"
+
 [dev-dependencies]
+# The real Anti-Halting Monitor, for the class-1 tests in
+# `tests/agent_session_anti_halting.rs`: they drive the monitor's own ladder
+# through its production `LadderEventForwarder` into the channel, because "only
+# the conclusion is published" is a property of that whole path and a
+# hand-built event stream would assume the very mapping under test.
+ah-command-trace-server = { workspace = true }
 # The REST contract's `SessionStatus`, for ONE test only
 # (`agent_session_records::tests::test_the_notification_terminal_set_accepts_both_states`):
 # this crate classifies the raw `sessions.status` column with its own

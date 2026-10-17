@@ -8,6 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
+use crate::rate_limit_wait::{
+    RateLimitWaitPolicy, RateLimitWaitSettings, SessionAccountBinding, SessionAccountLedger,
+    unix_now_ms,
+};
 use crate::{
     browser_backend::BrowserBackendPool,
     config::{AuthMode, BrowserBackendConfig, ProviderConfig, ProxyConfig},
@@ -48,6 +52,13 @@ const OVERLOAD_RETRY_MAX_ATTEMPTS: u32 = 10;
 /// 429 without a `Retry-After` header. Six attempts at this interval cover
 /// the 180s window we promise for header-less overloads.
 const OVERLOAD_FIXED_WAIT_NO_HEADER: Duration = Duration::from_secs(30);
+
+/// How many times one request is held in flight through rate/usage-limit
+/// wait-outs (`RAR5`) before the switcher parks the session instead: a
+/// provider whose reset passes without lifting the limit must not keep the
+/// agent's request open indefinitely. The cumulative hold is also bounded by
+/// the agent's client hold limit.
+const RATE_LIMIT_MAX_HOLDS_PER_REQUEST: u32 = 2;
 
 /// Copy headers from a reqwest response into a lowercase-keyed string map
 /// suitable for [`ProviderResponse`]. Non-UTF-8 header values are silently
@@ -177,12 +188,39 @@ fn provider_api_key_from_headers(
     }
 }
 
+/// Whether `name` carries account identity (`RAR1`'s
+/// [`crate::account_cache::ACCOUNT_BOUND_HEADERS`] plus the API-key headers of
+/// Google and Azure-style providers).
+fn is_account_bound_header(name: &str) -> bool {
+    crate::account_cache::ACCOUNT_BOUND_HEADERS
+        .iter()
+        .chain(["x-goog-api-key", "api-key"].iter())
+        .any(|bound| bound.eq_ignore_ascii_case(name))
+}
+
+/// `current` provider headers re-pointed at `credential`'s account: every
+/// account-bound header is dropped and replaced by the credential's own, so a
+/// switch never leaves the previous account's `chatgpt-account-id` (or
+/// organization) beside the new bearer, while non-account headers are kept.
+fn headers_with_credential(
+    current: &HashMap<String, String>,
+    credential: &CredentialSet,
+) -> HashMap<String, String> {
+    let mut headers: HashMap<String, String> = current
+        .iter()
+        .filter(|(name, _)| !is_account_bound_header(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
+    headers.extend(credential.headers.iter().map(|(name, value)| (name.clone(), value.clone())));
+    headers
+}
+
 fn provider_with_credential_set(
     provider: &ProviderInfo,
     credential: &CredentialSet,
 ) -> ProviderInfo {
     let mut next_provider = provider.clone();
-    next_provider.headers = credential.headers.clone();
+    next_provider.headers = headers_with_credential(&provider.headers, credential);
     next_provider.api_key = provider_api_key_from_headers(
         &next_provider.name,
         next_provider.auth_mode,
@@ -273,9 +311,57 @@ pub struct DynamicCredentialSource {
     /// from the primary account.
     #[serde(default)]
     pub primary_credential_path: Option<PathBuf>,
+    /// The account labels the session's repository LLM policy permits
+    /// (`RAR-AREQ4`), set by the launcher from the session's
+    /// `EffectiveRepoLlmPolicy`. `None` is unrestricted; `Some` confines every
+    /// reload to these accounts, so an account added to `accounts.toml`
+    /// mid-session, or an existing one the governed repositories exclude, is
+    /// never loaded as an alternate.
+    #[serde(default)]
+    pub permitted_accounts: Option<Vec<String>>,
+    /// The session policy's `preferred-accounts`, best first (`RAR5`):
+    /// reloaded alternates are ranked by it before their registry order.
+    #[serde(default)]
+    pub preferred_accounts: Vec<String>,
 }
 
 impl DynamicCredentialSource {
+    /// Whether the session's repository policy lets `account_name` receive its
+    /// requests.
+    fn permits_account(&self, account_name: &str) -> bool {
+        self.permitted_accounts
+            .as_ref()
+            .is_none_or(|permitted| permitted.iter().any(|name| name == account_name))
+    }
+
+    /// The `preferred-accounts` tier of `account_name` (lower is preferred).
+    fn preference_tier(&self, account_name: &str) -> usize {
+        self.preferred_accounts
+            .iter()
+            .position(|name| name == account_name)
+            .unwrap_or(self.preferred_accounts.len())
+    }
+
+    /// The account's cached rate-limit telemetry
+    /// (`HealthTelemetry::rate_limits` in `accounts.toml`), the reset-time
+    /// fallback when a limit response carries none.
+    async fn cached_rate_limits(
+        &self,
+        account_name: &str,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        let registry = ah_credentials::AccountRegistry::new(ah_credentials::CredentialsConfig {
+            storage_path: Some(self.credentials_storage_path.clone()),
+            ..Default::default()
+        });
+        registry.load().await.ok()?;
+        registry
+            .active_accounts_for_agent(&self.agent)
+            .await
+            .into_iter()
+            .find(|account| account.name == account_name)
+            .and_then(|account| account.telemetry.rate_limits)
+    }
+
     async fn load_primary_home_credential(
         &self,
         credentials_config: &ah_credentials::CredentialsConfig,
@@ -433,7 +519,16 @@ impl DynamicCredentialSource {
         })?;
 
         let mut alternates = Vec::new();
-        if let Some(primary_account) = registry
+        // The primary account's refreshed home credential is an alternate only
+        // while the policy still permits that account: a credential on disk is
+        // never presented for an account the governed repositories exclude.
+        if !self.permits_account(&self.primary_account_name) {
+            warn!(
+                account = %self.primary_account_name,
+                agent = ?self.agent,
+                "Not reloading the primary account's home credential because the session's repository LLM policy does not permit it"
+            );
+        } else if let Some(primary_account) = registry
             .active_accounts_for_agent(&self.agent)
             .await
             .into_iter()
@@ -450,6 +545,14 @@ impl DynamicCredentialSource {
 
         for account in registry.active_accounts_for_agent(&self.agent).await {
             if account.name == self.primary_account_name && account.agent == self.agent {
+                continue;
+            }
+            if !self.permits_account(&account.name) {
+                info!(
+                    account = %account.name,
+                    agent = ?account.agent,
+                    "Skipping dynamic credential candidate because the session's repository LLM policy does not permit it"
+                );
                 continue;
             }
 
@@ -503,6 +606,14 @@ impl DynamicCredentialSource {
                 headers: headers_for_stored_credential(&provider_name, &credential_info),
                 priority: (alternates.len() + 1) as u32,
             });
+        }
+
+        // Rank by `preferred-accounts` first, keeping the registry order within
+        // a tier (`sort_by_key` is stable), then renumber priorities so the
+        // session's priority sort preserves the ranking.
+        alternates.sort_by_key(|credential| self.preference_tier(&credential.account_name));
+        for (index, credential) in alternates.iter_mut().enumerate() {
+            credential.priority = index as u32;
         }
 
         Ok(alternates)
@@ -958,6 +1069,78 @@ pub struct SessionConfig {
     pub credential_state: HashMap<String, ProviderCredentialState>,
     /// Whether auto-switch on credential errors is enabled.
     pub auto_switch_enabled: bool,
+    /// The rate/usage-limit wait-out policy (`RAR5`): the threshold $N$ and
+    /// the agent's in-flight hold limit.
+    pub rate_limit_wait: RateLimitWaitPolicy,
+    /// The Agent Harbor session this proxy session serves: its bound account
+    /// and repository LLM policy (`RAR5`). `None` for a proxy session prepared
+    /// without one, whose switching is confined only by its
+    /// [`DynamicCredentialSource`].
+    pub account_binding: Option<SessionAccountBinding>,
+}
+
+impl SessionConfig {
+    /// Whether the session's repository LLM policy lets `account_name` serve
+    /// `provider_name`'s requests: the session binding's
+    /// $\text{EffectiveAccounts}(S)$ and the provider's dynamic source must
+    /// both permit it (`RAR-AREQ4`).
+    pub fn permits_account(&self, provider_name: &str, account_name: &str) -> bool {
+        self.account_binding
+            .as_ref()
+            .is_none_or(|binding| binding.permits(account_name))
+            && self
+                .dynamic_credential_sources
+                .get(provider_name)
+                .is_none_or(|source| source.permits_account(account_name))
+    }
+
+    /// The `preferred-accounts` tier of `account_name` (lower is preferred).
+    fn preference_tier(&self, provider_name: &str, account_name: &str) -> usize {
+        match &self.account_binding {
+            Some(binding) if !binding.preferred_accounts.is_empty() => {
+                binding.preference_tier(account_name)
+            }
+            _ => self
+                .dynamic_credential_sources
+                .get(provider_name)
+                .map_or(0, |source| source.preference_tier(account_name)),
+        }
+    }
+
+    /// The label of the account currently serving `provider_name`: the
+    /// switched-to alternate, else the session's bound primary account.
+    pub fn active_account_label(&self, provider_name: &str) -> String {
+        self.credential_state
+            .get(provider_name)
+            .and_then(|state| state.active_account_name.clone())
+            .or_else(|| self.primary_account_name(provider_name))
+            .unwrap_or_else(|| "primary".to_string())
+    }
+
+    /// The name of the session's primary account, when the launcher named it.
+    fn primary_account_name(&self, provider_name: &str) -> Option<String> {
+        self.account_binding
+            .as_ref()
+            .and_then(|binding| binding.associated_account.clone())
+            .or_else(|| {
+                self.dynamic_credential_sources
+                    .get(provider_name)
+                    .map(|source| source.primary_account_name.clone())
+            })
+    }
+}
+
+/// How a credential switch treats the other credentials of the account that
+/// is serving the provider now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SameAccount {
+    /// Never switch to the same account (its usage limit is shared by all
+    /// its credentials).
+    Exclude,
+    /// Try the same account's refreshed credential before any other account.
+    TryFirst,
+    /// Only the same account's refreshed (not yet failed) credential.
+    Only,
 }
 
 /// Session information stored per API key
@@ -1096,6 +1279,8 @@ impl SessionManager {
             dynamic_credential_sources,
             credential_state,
             auto_switch_enabled,
+            rate_limit_wait: RateLimitWaitPolicy::default(),
+            account_binding: None,
         };
 
         // Calculate hash for deduplication. Credential switching mutates
@@ -1165,12 +1350,34 @@ impl SessionManager {
 
     /// Advance the active credential for a session provider.
     ///
-    /// The returned credential set has already been persisted as the current
-    /// credential for subsequent requests in this session.
+    /// Only alternates the session's repository LLM policy permits are
+    /// eligible ($\text{AllowedProviders}(S) \cap \text{AllowedAccounts}(S)$,
+    /// [`SessionConfig::permits_account`]), ranked by `preferred-accounts`
+    /// and then by their priority (`RAR-AREQ4`); an excluded alternate is
+    /// skipped even when it was seeded at launch. The returned credential set
+    /// has already been persisted as the current credential for subsequent
+    /// requests in this session.
     pub async fn switch_to_next_credential(
         &self,
         api_key: &str,
         provider_name: &str,
+    ) -> Option<(CredentialSet, u32)> {
+        self.switch_to_next_permitted_credential(api_key, provider_name, SameAccount::TryFirst)
+            .await
+    }
+
+    /// [`Self::switch_to_next_credential`] with an explicit treatment of the
+    /// other credentials of the account currently serving the provider: the
+    /// account's refreshed token is retried before any decision
+    /// ([`SameAccount::Only`]); a usage limit is per account, so a rotation
+    /// after a rate-limit fault never lands on the same account
+    /// ([`SameAccount::Exclude`]); after an authentication failure the
+    /// account's refreshed token is tried first ([`SameAccount::TryFirst`]).
+    pub async fn switch_to_next_permitted_credential(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        same_account: SameAccount,
     ) -> Option<(CredentialSet, u32)> {
         let config_hash = {
             let sessions = self.sessions.read().await;
@@ -1181,30 +1388,30 @@ impl SessionManager {
         let (config, _) = config_cache.get_mut(&config_hash)?;
 
         let active_headers = config.providers.get(provider_name)?.headers.clone();
+        let active_label = config.active_account_label(provider_name);
         let failed_credential_ids = {
             let state = config.credential_state.get_mut(provider_name)?;
             let failed_account = state.active_account_name.as_deref().unwrap_or("primary");
             let failed_credential_id = credential_attempt_id(failed_account, &active_headers);
             state.failed_credential_ids.insert(failed_credential_id);
+            // The same credential reloaded under the account's own label (the
+            // primary's home credential) is the failed one too.
+            state
+                .failed_credential_ids
+                .insert(credential_attempt_id(&active_label, &active_headers));
             if state.exhausted {
                 return None;
             }
             state.failed_credential_ids.clone()
         };
 
-        let next_credential =
-            config.alternate_credentials.get(provider_name).and_then(|alternates| {
-                alternates
-                    .iter()
-                    .enumerate()
-                    .find(|(_, credential)| {
-                        !failed_credential_ids.contains(&credential_attempt_id(
-                            &credential.account_name,
-                            &credential.headers,
-                        ))
-                    })
-                    .map(|(index, credential)| (index, credential.clone()))
-            });
+        let next_credential = Self::next_permitted_alternate(
+            config,
+            provider_name,
+            &failed_credential_ids,
+            &active_label,
+            same_account,
+        );
 
         let state = config.credential_state.get_mut(provider_name)?;
         match next_credential {
@@ -1216,7 +1423,8 @@ impl SessionManager {
                 let switch_count = state.switch_count;
 
                 if let Some(provider_config) = config.providers.get_mut(provider_name) {
-                    provider_config.headers = credential.headers.clone();
+                    provider_config.headers =
+                        headers_with_credential(&provider_config.headers, &credential);
                     provider_config.api_key = provider_api_key_from_headers(
                         &provider_config.name,
                         provider_config.auth_mode,
@@ -1231,6 +1439,154 @@ impl SessionManager {
                 None
             }
         }
+    }
+
+    /// The best permitted alternate that has not failed: the active
+    /// account's own refreshed credential first when `same_account` says so
+    /// (or never), then the lowest `preferred-accounts` tier, then list
+    /// (priority) order.
+    fn next_permitted_alternate(
+        config: &SessionConfig,
+        provider_name: &str,
+        failed_credential_ids: &HashSet<String>,
+        active_label: &str,
+        same_account: SameAccount,
+    ) -> Option<(usize, CredentialSet)> {
+        let alternates = config.alternate_credentials.get(provider_name)?;
+        alternates
+            .iter()
+            .enumerate()
+            .filter(|(_, credential)| {
+                !failed_credential_ids.contains(&credential_attempt_id(
+                    &credential.account_name,
+                    &credential.headers,
+                ))
+            })
+            .filter(|(_, credential)| match same_account {
+                SameAccount::Exclude => credential.account_name != active_label,
+                SameAccount::Only => credential.account_name == active_label,
+                SameAccount::TryFirst => true,
+            })
+            .filter(|(_, credential)| {
+                let permitted = config.permits_account(provider_name, &credential.account_name);
+                if !permitted {
+                    info!(
+                        provider = %provider_name,
+                        account = %credential.account_name,
+                        "Skipping credential alternate because the session's repository LLM policy does not permit it"
+                    );
+                }
+                permitted
+            })
+            .min_by_key(|(index, credential)| {
+                (
+                    credential.account_name != active_label,
+                    config.preference_tier(provider_name, &credential.account_name),
+                    *index,
+                )
+            })
+            .map(|(index, credential)| (index, credential.clone()))
+    }
+
+    /// Whether a permitted alternate account (other than the one serving the
+    /// provider now) is available for the session, after the latest
+    /// [`Self::refresh_dynamic_credentials_for_provider`]. This is the "a
+    /// permitted alternate exists" input of the wait-out decision
+    /// ([`decide_rate_limit_action`]).
+    pub async fn has_permitted_alternate(&self, api_key: &str, provider_name: &str) -> bool {
+        self.has_permitted_credential(api_key, provider_name, SameAccount::Exclude)
+            .await
+    }
+
+    /// Whether a permitted, not yet failed credential matching `same_account`
+    /// is available (without switching to it).
+    pub async fn has_permitted_credential(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        same_account: SameAccount,
+    ) -> bool {
+        let Some(config_hash) =
+            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
+        else {
+            return false;
+        };
+        let config_cache = self.config_cache.read().await;
+        let Some((config, _)) = config_cache.get(&config_hash) else {
+            return false;
+        };
+        let Some(state) = config.credential_state.get(provider_name) else {
+            return false;
+        };
+        let active_label = config.active_account_label(provider_name);
+        // The serving credential itself is no candidate.
+        let mut failed = state.failed_credential_ids.clone();
+        if let Some(provider) = config.providers.get(provider_name) {
+            let serving = state.active_account_name.as_deref().unwrap_or("primary");
+            failed.insert(credential_attempt_id(serving, &provider.headers));
+            failed.insert(credential_attempt_id(&active_label, &provider.headers));
+        }
+        Self::next_permitted_alternate(config, provider_name, &failed, &active_label, same_account)
+            .is_some()
+    }
+
+    /// Install the session's wait-out policy and Agent Harbor session binding
+    /// (`RAR5`, from `/prepare-session`). Returns `false` for an unknown
+    /// session.
+    pub async fn configure_rate_limit_handling(
+        &self,
+        api_key: &str,
+        policy: RateLimitWaitPolicy,
+        binding: Option<SessionAccountBinding>,
+    ) -> bool {
+        let Some(config_hash) =
+            self.sessions.read().await.get(api_key).map(|session| session.config_hash)
+        else {
+            return false;
+        };
+        let mut config_cache = self.config_cache.write().await;
+        let Some((config, _)) = config_cache.get_mut(&config_hash) else {
+            return false;
+        };
+        config.rate_limit_wait = policy;
+        config.account_binding = binding;
+        true
+    }
+
+    /// The session's wait-out policy and binding.
+    pub async fn rate_limit_handling(
+        &self,
+        api_key: &str,
+    ) -> Option<(RateLimitWaitPolicy, Option<SessionAccountBinding>)> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        Some((config.rate_limit_wait, config.account_binding.clone()))
+    }
+
+    /// The label of the account serving `provider_name` for the session.
+    pub async fn active_account_label(&self, api_key: &str, provider_name: &str) -> Option<String> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
+        let config_cache = self.config_cache.read().await;
+        let (config, _) = config_cache.get(&config_hash)?;
+        Some(config.active_account_label(provider_name))
+    }
+
+    /// The cached rate-limit telemetry of `account_name`, read through the
+    /// provider's dynamic source (`None` without one).
+    async fn cached_rate_limits(
+        &self,
+        api_key: &str,
+        provider_name: &str,
+        account_name: &str,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        let config_hash = self.sessions.read().await.get(api_key)?.config_hash;
+        let source = {
+            let config_cache = self.config_cache.read().await;
+            let (config, _) = config_cache.get(&config_hash)?;
+            config.dynamic_credential_sources.get(provider_name)?.clone()
+        };
+        source.cached_rate_limits(account_name).await
     }
 
     /// Refresh dynamic credential alternates for a provider from the on-disk
@@ -1656,6 +2012,51 @@ fn anthropic_payload_to_sse(payload: &serde_json::Value) -> String {
     sse
 }
 
+/// The answer to the agent's request when the automated credential switcher
+/// parked the session until its account's limit resets (`RAR5`): an HTTP 429
+/// in the client's own error format with `Retry-After`, so the agent ends its
+/// turn on an ordinary rate-limit error. Agent Harbor resumes the session on
+/// the same account at the reset.
+fn session_parked_response(
+    client_format: ApiFormat,
+    account: &str,
+    reset_at_ms: u64,
+    wait: Duration,
+) -> ProxyResponse {
+    let reset_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
+        i64::try_from(reset_at_ms).unwrap_or(i64::MAX),
+    )
+    .map(|at| at.to_rfc3339())
+    .unwrap_or_else(|| reset_at_ms.to_string());
+    let message = format!(
+        "Agent Harbor paused this session: account {account} reached its usage limit, which \
+         resets at {reset_at}. The session resumes automatically on the same account then."
+    );
+    let payload = match client_format {
+        ApiFormat::Anthropic => serde_json::json!({
+            "type": "error",
+            "error": { "type": "rate_limit_error", "message": message },
+        }),
+        ApiFormat::OpenAI | ApiFormat::OpenAIResponses => serde_json::json!({
+            "error": {
+                "type": "rate_limit_exceeded",
+                "code": "rate_limit_exceeded",
+                "message": message,
+            },
+        }),
+    };
+    let retry_after_secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    ProxyResponse::with_defaults(
+        429,
+        payload,
+        HashMap::from([
+            ("content-type".to_string(), "application/json".to_string()),
+            ("retry-after".to_string(), retry_after_secs.to_string()),
+        ]),
+        None,
+    )
+}
+
 /// Main LLM API proxy struct
 pub struct LlmApiProxy {
     config: Arc<RwLock<ProxyConfig>>,
@@ -1667,6 +2068,17 @@ pub struct LlmApiProxy {
     browser_backend_pool: Arc<BrowserBackendPool>,
     /// Optional local backend router (health checks + session affinity).
     backend_router: Option<Arc<crate::backends::BackendRouter>>,
+    /// Agent Notification Channel M9: each prepared session's first-response
+    /// `ah agent monitor` bootstrap, keyed by the session's API key. Kept
+    /// apart from [`SessionConfig`], which identical routing configurations
+    /// share: the bootstrap's at-most-once latch belongs to one session.
+    monitor_bootstraps:
+        Arc<RwLock<HashMap<String, Arc<crate::monitor_bootstrap::MonitorBootstrap>>>>,
+    /// `RAR5`: each prepared session's durable account ledger (its row in the
+    /// daemon database and its event log), keyed by the session's API key.
+    /// Like the monitor bootstraps it belongs to one session, not to the
+    /// routing configuration identical sessions may share.
+    session_ledgers: Arc<RwLock<HashMap<String, Arc<SessionAccountLedger>>>>,
 }
 
 impl LlmApiProxy {
@@ -1729,6 +2141,8 @@ impl LlmApiProxy {
             http_client,
             browser_backend_pool,
             backend_router,
+            monitor_bootstraps: Arc::new(RwLock::new(HashMap::new())),
+            session_ledgers: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -1785,7 +2199,135 @@ impl LlmApiProxy {
 
     /// End a session explicitly
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
+        self.monitor_bootstraps.write().await.remove(api_key);
+        self.session_ledgers.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
+    }
+
+    /// Install a prepared session's rate/usage-limit wait-out policy and its
+    /// Agent Harbor session binding (`RAR5`, the `/prepare-session`
+    /// `rate_limit_wait_out` and `session_account_binding` objects), opening
+    /// the session's durable account ledger when the binding names the
+    /// session and its database.
+    ///
+    /// A binding whose database cannot be opened is an error: a session whose
+    /// account switches could not be persisted would silently drift from its
+    /// durable `associated_account`.
+    pub async fn configure_session_rate_limits(
+        &self,
+        api_key: &str,
+        settings: &RateLimitWaitSettings,
+        binding: Option<SessionAccountBinding>,
+    ) -> anyhow::Result<()> {
+        let ledger = match &binding {
+            Some(binding) => SessionAccountLedger::open(binding).await?,
+            None => None,
+        };
+        self.install_session_rate_limits(api_key, settings.policy(), binding, ledger)
+            .await
+    }
+
+    /// [`Self::configure_session_rate_limits`] with an explicit policy and an
+    /// already opened ledger.
+    pub async fn install_session_rate_limits(
+        &self,
+        api_key: &str,
+        policy: RateLimitWaitPolicy,
+        binding: Option<SessionAccountBinding>,
+        ledger: Option<SessionAccountLedger>,
+    ) -> anyhow::Result<()> {
+        if !self
+            .session_manager
+            .configure_rate_limit_handling(api_key, policy, binding)
+            .await
+        {
+            anyhow::bail!("no prepared proxy session for this API key");
+        }
+        let mut ledgers = self.session_ledgers.write().await;
+        match ledger {
+            Some(ledger) => {
+                ledgers.insert(api_key.to_string(), Arc::new(ledger));
+            }
+            None => {
+                ledgers.remove(api_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bootstrap `ah agent monitor` on the first qualifying request of the
+    /// session whose API key is `api_key` (Agent Notification Channel M9,
+    /// [`crate::monitor_bootstrap`]). The spec's ledger must be writable by
+    /// this proxy; a bootstrap that cannot be audited is refused. The spec
+    /// arrives over the network, so its ledger path is confined
+    /// ([`crate::monitor_bootstrap::check_requested_ledger_path`]) before the
+    /// proxy creates anything there.
+    pub async fn register_monitor_bootstrap(
+        &self,
+        api_key: String,
+        spec: ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+    ) -> anyhow::Result<()> {
+        if let Some(ledger) = spec.ledger.as_deref() {
+            crate::monitor_bootstrap::check_requested_ledger_path(ledger)?;
+        }
+        // The presence lookup runs in the organization the spec names, which
+        // the launcher took from the organization it authenticated: this one
+        // proxy serves sessions of many organizations, so its own environment
+        // names none of them. `/prepare-session` is unauthenticated, so a
+        // caller can name any organization here — but the bootstrap only ever
+        // answers requests carrying the API key registered with it, and the
+        // lookup is read-only (`monitor_bootstrap::MonitorBootstrap`), so
+        // naming another organization changes nothing but whether the caller's
+        // own session is bootstrapped.
+        let bootstrap = crate::monitor_bootstrap::MonitorBootstrap::new(spec)?;
+        self.monitor_bootstraps.write().await.insert(api_key, Arc::new(bootstrap));
+        Ok(())
+    }
+
+    /// The monitor-bootstrap stage of [`Self::proxy_request`] for an
+    /// Anthropic Messages request: `Some` answer when the request is the
+    /// session's bootstrap turn; otherwise any synthesized turn is folded out
+    /// of `request.payload` before it is routed (`None`).
+    async fn monitor_bootstrap_stage(&self, request: &mut ProxyRequest) -> Option<ProxyResponse> {
+        use crate::monitor_bootstrap::{Interception, MessagesEndpoint, fold_synthesized_turns};
+        if request.client_format != ApiFormat::Anthropic {
+            return None;
+        }
+        let bootstrap = match Self::extract_api_key_from_headers(&request.headers) {
+            Some(api_key) => self.monitor_bootstraps.read().await.get(&api_key).cloned(),
+            None => None,
+        };
+        let Some(bootstrap) = bootstrap else {
+            fold_synthesized_turns(&mut request.payload);
+            return None;
+        };
+        match bootstrap
+            .intercept(
+                MessagesEndpoint::Messages,
+                &request.headers,
+                &mut request.payload,
+            )
+            .await
+        {
+            Interception::Respond(response) => {
+                let (marker, value) = response.marker_header();
+                let headers = HashMap::from([
+                    (
+                        "content-type".to_string(),
+                        response.content_type().to_string(),
+                    ),
+                    (marker.to_string(), value.to_string()),
+                ]);
+                let sse_data = response.streaming.then(|| response.body_text());
+                Some(ProxyResponse::with_defaults(
+                    200,
+                    response.message,
+                    headers,
+                    sse_data,
+                ))
+            }
+            Interception::Rewritten | Interception::Unchanged => None,
+        }
     }
 
     /// Get session configuration for an API key
@@ -1804,7 +2346,14 @@ impl LlmApiProxy {
     }
 
     /// Process an API request through the proxy
-    pub async fn proxy_request(&self, request: ProxyRequest) -> Result<ProxyResponse> {
+    pub async fn proxy_request(&self, mut request: ProxyRequest) -> Result<ProxyResponse> {
+        // Agent Notification Channel M9. A synthesized bootstrap turn never
+        // reached a provider, so it is answered before the request metrics:
+        // it is not a provider request and must not be counted as one.
+        if let Some(response) = self.monitor_bootstrap_stage(&mut request).await {
+            return Ok(response);
+        }
+
         let start_time = std::time::Instant::now();
 
         // Record request metrics
@@ -1908,13 +2457,32 @@ impl LlmApiProxy {
         // switch). Only the auto-switch path resolves an account.
         let (response, serving_credential_account) =
             if session_config.as_ref().is_some_and(|config| config.auto_switch_enabled) {
-                self.send_provider_request_with_credential_switching(
-                    api_key.as_deref(),
-                    &provider,
-                    converted_request,
-                    &mut wait_timing,
-                )
-                .await?
+                match self
+                    .send_provider_request_with_credential_switching(
+                        api_key.as_deref(),
+                        &provider,
+                        converted_request,
+                        &mut wait_timing,
+                    )
+                    .await
+                {
+                    Ok(served) => served,
+                    Err(Error::SessionParked {
+                        account,
+                        reset_at_ms,
+                        wait,
+                        ..
+                    }) => {
+                        self.metrics.record_request_wait(request, &wait_timing).await;
+                        return Ok(session_parked_response(
+                            request.client_format,
+                            &account,
+                            reset_at_ms,
+                            wait,
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 (
                     self.send_provider_request(&provider, converted_request).await?,
@@ -1990,6 +2558,7 @@ impl LlmApiProxy {
                     status: 0,
                     message: format!("Failed to read backend response: {}", e),
                     retry_after: None,
+                    headers: HashMap::new(),
                 })?;
 
                 if success
@@ -2013,6 +2582,7 @@ impl LlmApiProxy {
                             e, body_text
                         ),
                         retry_after: None,
+                        headers: HashMap::new(),
                     })?;
 
                 let (payload, sse_data) =
@@ -2038,6 +2608,7 @@ impl LlmApiProxy {
                     status: 0,
                     message: format!("Backend {} request failed: {}", backend.name, e),
                     retry_after: None,
+                    headers: HashMap::new(),
                 })
             }
         }
@@ -2337,6 +2908,7 @@ impl LlmApiProxy {
                 status: status.as_u16(),
                 message: body,
                 retry_after,
+                headers: captured_headers,
             });
         }
 
@@ -2366,6 +2938,15 @@ impl LlmApiProxy {
     /// ACTUALLY served the successful response (Platform-Analytics PM1) — this
     /// reflects any mid-request switch, so downstream token attribution is
     /// per-request rather than per-session.
+    ///
+    /// A rate/usage-limit or credential fault goes through the `RAR5`
+    /// wait-out decision ([`decide_rate_limit_action`]): a limit whose reset is
+    /// within `wait-out-session-limit-up-to` (or that no permitted alternate
+    /// could serve) is waited out on the same account — holding this request
+    /// when the wait fits the agent's client timeout, parking the session
+    /// `Dormant` until the reset otherwise ([`Error::SessionParked`]) — and
+    /// any other is switched strictly within the session's repository LLM
+    /// policy, re-binding the session's durable `associated_account`.
     async fn send_provider_request_with_credential_switching(
         &self,
         api_key: Option<&str>,
@@ -2383,15 +2964,33 @@ impl LlmApiProxy {
             .active_credential_account(api_key, &active_provider.name)
             .await
             .unwrap_or_else(|| "primary".to_string());
+        let (wait_policy, binding) =
+            self.session_manager.rate_limit_handling(api_key).await.unwrap_or_default();
+        let ledger = self.session_ledgers.read().await.get(api_key).cloned();
         let mut transient_retries = 0;
         let mut overload_attempts: u32 = 0;
         let mut total_overload_wait = Duration::ZERO;
+        // RAR5: an in-flight hold in progress (the account it waits on), and
+        // the hold time this request has already spent.
+        let mut holding_on: Option<String> = None;
+        let mut total_held = Duration::ZERO;
+        let mut holds: u32 = 0;
 
         loop {
             let error = match self.send_provider_request(&active_provider, request.clone()).await {
                 // The account currently active is the one that served this
                 // successful response (including after any prior switch below).
-                Ok(response) => return Ok((response, Some(active_account))),
+                Ok(response) => {
+                    if let Some(account) = holding_on.take() {
+                        self.record_wait_completed(
+                            ledger.as_deref(),
+                            &account,
+                            ah_domain_types::RateLimitWaitOutcome::ResumedSameAccount,
+                        )
+                        .await;
+                    }
+                    return Ok((response, Some(active_account)));
+                }
                 Err(error) => error,
             };
 
@@ -2399,11 +2998,30 @@ impl LlmApiProxy {
                 status,
                 message,
                 retry_after,
+                headers,
                 ..
             } = error
             else {
                 return Err(error);
             };
+
+            let account_label = self
+                .session_manager
+                .active_account_label(api_key, &active_provider.name)
+                .await
+                .unwrap_or_else(|| active_account.clone());
+            let now_ms = unix_now_ms();
+            let cached_limits = self
+                .session_manager
+                .cached_rate_limits(api_key, &active_provider.name, &account_label)
+                .await;
+            let fault = ah_credentials::classify_upstream_fault(
+                status,
+                &headers,
+                &message,
+                now_ms,
+                cached_limits.as_ref(),
+            );
 
             // Capacity-overload handling takes precedence over the existing
             // credential-switching path. This is the failure shape we see in
@@ -2412,8 +3030,15 @@ impl LlmApiProxy {
             // `Retry-After` header. Honoring the wait here hides the
             // throttle from the agent, which would otherwise observe a
             // synthetic stop event and halt the turn until the user types
-            // "please resume work".
-            if let Some(suggested) = overload_retry_wait(status, &message, retry_after) {
+            // "please resume work". A time-bounded account limit is never an
+            // overload (RAR5): it goes to the wait-out decision below.
+            let overload_wait = match fault {
+                ah_credentials::UpstreamFault::Overload { .. } => {
+                    overload_retry_wait(status, &message, retry_after)
+                }
+                _ => None,
+            };
+            if let Some(suggested) = overload_wait {
                 overload_attempts += 1;
                 let wait = suggested.min(OVERLOAD_RETRY_BUDGET);
                 let prospective_total = total_overload_wait.saturating_add(wait);
@@ -2433,6 +3058,7 @@ impl LlmApiProxy {
                         status,
                         message,
                         retry_after,
+                        headers,
                     });
                 }
                 total_overload_wait = prospective_total;
@@ -2481,6 +3107,7 @@ impl LlmApiProxy {
                         status,
                         message,
                         retry_after,
+                        headers,
                     });
                 }
             }
@@ -2490,6 +3117,9 @@ impl LlmApiProxy {
             // model-wait vs proxy-wait is derivable (Session-Analytics M0).
             let credential_switch_started = Instant::now();
 
+            // Reload the registry first: it refreshes the primary account's
+            // home token and confines the alternates to the session's policy,
+            // so the wait-out decision sees the alternates that really exist.
             if let Err(error) = self
                 .session_manager
                 .refresh_dynamic_credentials_for_provider(api_key, &active_provider.name)
@@ -2502,9 +3132,185 @@ impl LlmApiProxy {
                 );
             }
 
+            // Step 1 of the decision rule: when the agent refreshed the
+            // account's own token (the AH-managed home credential reloaded
+            // above), retry with it before waiting or switching accounts.
+            let refreshed = if self
+                .session_manager
+                .has_permitted_credential(api_key, &active_provider.name, SameAccount::Only)
+                .await
+            {
+                self.session_manager
+                    .switch_to_next_permitted_credential(
+                        api_key,
+                        &active_provider.name,
+                        SameAccount::TryFirst,
+                    )
+                    .await
+            } else {
+                None
+            };
+            if let Some((credential, _)) = refreshed {
+                timing.add_credential_wait(credential_switch_started.elapsed());
+                info!(
+                    provider = %active_provider.name,
+                    account = %credential.account_name,
+                    status,
+                    "Retrying with the account's refreshed credential"
+                );
+                active_account = credential.account_name.clone();
+                active_provider = provider_with_credential_set(&active_provider, &credential);
+                transient_retries = 0;
+                continue;
+            }
+            let has_permitted_alternate = self
+                .session_manager
+                .has_permitted_alternate(api_key, &active_provider.name)
+                .await;
+            let decision =
+                decide_rate_limit_action(&fault, now_ms, &wait_policy, has_permitted_alternate);
+            let limit_window = match &fault {
+                ah_credentials::UpstreamFault::TimeBoundedLimit(reset) => {
+                    reset.limiting_window().map(|window| window.label().to_string())
+                }
+                _ => None,
+            };
+            let provider_label = binding
+                .as_ref()
+                .and_then(|binding| binding.provider.clone())
+                .unwrap_or_else(|| active_provider.name.clone());
+
+            let reason = match decision {
+                RateLimitDecision::WaitOut {
+                    wait,
+                    reset_at_ms,
+                    mode,
+                    cause,
+                } => {
+                    timing.add_credential_wait(credential_switch_started.elapsed());
+                    let hold = mode == ah_domain_types::RateLimitWaitMode::HoldInFlight
+                        && holds < RATE_LIMIT_MAX_HOLDS_PER_REQUEST
+                        && total_held.saturating_add(wait) <= wait_policy.client_hold_limit;
+                    let mode = if hold {
+                        ah_domain_types::RateLimitWaitMode::HoldInFlight
+                    } else {
+                        ah_domain_types::RateLimitWaitMode::ParkDormant
+                    };
+                    let waiting =
+                        ah_domain_types::SessionAccountEvent::SessionWaitingForRateLimitReset {
+                            account: account_label.clone(),
+                            provider: Some(provider_label.clone()),
+                            limit_window: limit_window.clone(),
+                            reset_at_ms,
+                            wait_seconds: wait.as_secs(),
+                            mode,
+                        };
+                    if hold {
+                        info!(
+                            provider = %active_provider.name,
+                            account = %account_label,
+                            status,
+                            wait_ms = wait.as_millis(),
+                            ?cause,
+                            "Waiting out the account's rate/usage limit with the request held in flight"
+                        );
+                        if holding_on.is_none() {
+                            if let Some(ledger) = ledger.as_deref() {
+                                if let Err(error) = ledger.record_waiting(&waiting, now_ms).await {
+                                    warn!(error = %format!("{error:#}"), "Could not record SessionWaitingForRateLimitReset");
+                                }
+                            }
+                        }
+                        holding_on = Some(account_label.clone());
+                        holds += 1;
+                        total_held = total_held.saturating_add(wait);
+                        timing.add_rate_limit_wait(wait);
+                        tokio::time::sleep(wait).await;
+                        transient_retries = 0;
+                        continue;
+                    }
+                    // Park: the wait is longer than the agent's client would
+                    // keep this request open.
+                    let Some(ledger) = ledger.as_deref() else {
+                        warn!(
+                            provider = %active_provider.name,
+                            account = %account_label,
+                            wait_ms = wait.as_millis(),
+                            "The rate/usage-limit wait exceeds the agent's client timeout and this proxy session has no Agent Harbor session to park; surfacing the limit to the agent"
+                        );
+                        return Err(Error::Provider {
+                            provider: active_provider.name,
+                            status,
+                            message,
+                            retry_after,
+                            headers,
+                        });
+                    };
+                    match ledger.park(&waiting, now_ms).await {
+                        Ok(_) => {
+                            info!(
+                                provider = %active_provider.name,
+                                account = %account_label,
+                                session_id = %ledger.session_id(),
+                                reset_at_ms,
+                                ?cause,
+                                "Parked the session Dormant until its account's rate/usage limit resets"
+                            );
+                            return Err(Error::SessionParked {
+                                provider: active_provider.name,
+                                account: account_label,
+                                reset_at_ms,
+                                wait,
+                                status,
+                                message,
+                            });
+                        }
+                        Err(error) => {
+                            warn!(
+                                error = %format!("{error:#}"),
+                                "Could not park the session; surfacing the limit to the agent"
+                            );
+                            return Err(Error::Provider {
+                                provider: active_provider.name,
+                                status,
+                                message,
+                                retry_after,
+                                headers,
+                            });
+                        }
+                    }
+                }
+                RateLimitDecision::SwitchAccount { reason } => reason,
+                RateLimitDecision::FailClosed => {
+                    timing.add_credential_wait(credential_switch_started.elapsed());
+                    return Err(Error::CredentialsExhausted {
+                        provider: active_provider.name,
+                        message: format!(
+                            "HTTP {} credential fault with no remaining alternate credentials permitted by the session's repository LLM policy: {}",
+                            status, message
+                        ),
+                    });
+                }
+                RateLimitDecision::NotACredentialFault => {
+                    timing.add_credential_wait(credential_switch_started.elapsed());
+                    return Err(Error::Provider {
+                        provider: active_provider.name,
+                        status,
+                        message,
+                        retry_after,
+                        headers,
+                    });
+                }
+            };
+
+            let same_account = if reason == ah_domain_types::AccountLineageReason::RateLimit {
+                SameAccount::Exclude
+            } else {
+                SameAccount::TryFirst
+            };
             let switch_result = self
                 .session_manager
-                .switch_to_next_credential(api_key, &active_provider.name)
+                .switch_to_next_permitted_credential(api_key, &active_provider.name, same_account)
                 .await;
             timing.add_credential_wait(credential_switch_started.elapsed());
 
@@ -2517,6 +3323,38 @@ impl LlmApiProxy {
                     ),
                 });
             };
+
+            // A hold whose retry failed again ends here: the switcher moves on.
+            if let Some(account) = holding_on.take() {
+                self.record_wait_completed(
+                    ledger.as_deref(),
+                    &account,
+                    ah_domain_types::RateLimitWaitOutcome::SwitchedAfterRetryFailure,
+                )
+                .await;
+            }
+            // RAR5: re-bind the session's durable `associated_account` and
+            // record `SessionAccountSwitched` (a switch to another credential
+            // of the same account is not a re-binding).
+            if credential.account_name != account_label {
+                if let Some(ledger) = ledger.as_deref() {
+                    if let Err(error) = ledger
+                        .record_switch(
+                            &credential.account_name,
+                            Some(&provider_label),
+                            reason,
+                            unix_now_ms(),
+                        )
+                        .await
+                    {
+                        warn!(
+                            error = %format!("{error:#}"),
+                            to_account = %credential.account_name,
+                            "Could not persist the session's new associated_account"
+                        );
+                    }
+                }
+            }
 
             let event = CredentialSwitchEvent {
                 provider: active_provider.name.clone(),
@@ -2542,6 +3380,22 @@ impl LlmApiProxy {
             active_account = credential.account_name.clone();
             active_provider = provider_with_credential_set(&active_provider, &credential);
             transient_retries = 0;
+        }
+    }
+
+    /// Record `SessionRateLimitWaitCompleted` (best effort: the request goes
+    /// on whether or not the event could be written).
+    async fn record_wait_completed(
+        &self,
+        ledger: Option<&SessionAccountLedger>,
+        account: &str,
+        outcome: ah_domain_types::RateLimitWaitOutcome,
+    ) {
+        if let Some(ledger) = ledger {
+            if let Err(error) = ledger.record_wait_completed(account, outcome, unix_now_ms()).await
+            {
+                warn!(error = %format!("{error:#}"), "Could not record SessionRateLimitWaitCompleted");
+            }
         }
     }
 
@@ -2603,6 +3457,7 @@ impl LlmApiProxy {
                         status: status.as_u16(),
                         message: body,
                         retry_after,
+                        headers: captured_headers,
                     });
                 }
 
@@ -2661,6 +3516,7 @@ impl LlmApiProxy {
                         status: status.as_u16(),
                         message: body,
                         retry_after,
+                        headers: captured_headers,
                     });
                 }
 
@@ -2709,6 +3565,7 @@ impl LlmApiProxy {
                 status: status.as_u16(),
                 message: body,
                 retry_after,
+                headers: captured_headers,
             });
         }
 
@@ -2997,6 +3854,7 @@ impl LlmApiProxy {
                 status: status.as_u16(),
                 message: body,
                 retry_after,
+                headers: captured_headers,
             });
         }
 
@@ -3270,6 +4128,117 @@ impl PreventedHaltEvidence {
 // M9 Strategy 3: Credential Switching Helpers
 // ============================================================================
 
+/// Why a wait-out keeps the session's account (`RAR-AREQ8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutCause {
+    /// The reset is at most `wait-out-session-limit-up-to` away: waiting keeps
+    /// the account's warm prompt cache.
+    WithinThreshold,
+    /// The reset is further away, but no alternate the session's repository
+    /// LLM policy permits is available, so waiting is the only way to keep
+    /// working without leaking to a forbidden account.
+    NoPermittedAlternate,
+}
+
+/// What the automated credential switcher does about a credential fault
+/// (`specs/Credentials-Management.md` § "Decision Rule on Rate/Usage-Limit
+/// Faults").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RateLimitDecision {
+    /// Keep the session's `associated_account` and wait `wait` for the reset
+    /// at `reset_at_ms`: hold the in-flight request when the wait fits the
+    /// agent's client timeout, else park the session `Dormant` until then.
+    WaitOut {
+        /// $\Delta t = t_{\text{reset}} - t_{\text{now}}$.
+        wait: Duration,
+        /// $t_{\text{reset}}$, Unix milliseconds.
+        reset_at_ms: u64,
+        /// Hold in flight or park.
+        mode: ah_domain_types::RateLimitWaitMode,
+        /// Why the account is kept.
+        cause: WaitOutCause,
+    },
+    /// Rotate to the best permitted alternate now and re-bind the session to
+    /// it.
+    SwitchAccount {
+        /// The lineage reason the switch records.
+        reason: ah_domain_types::AccountLineageReason,
+    },
+    /// No reset time and no permitted alternate: fail closed rather than
+    /// leaking the request to a forbidden account.
+    FailClosed,
+    /// Not a rate/usage-limit or credential fault (an overload, a request
+    /// error): not the switcher's to decide.
+    NotACredentialFault,
+}
+
+/// Decide between waiting a fault out on the session's account and switching
+/// (`RAR-AREQ8`):
+///
+/// - a limit with a known reset $t_{\text{reset}}$ — whether a 5-hour session
+///   limit or a 7-day weekly limit, the check is the same
+///   $\Delta t = t_{\text{reset}} - t_{\text{now}} \le N$ — is waited out when
+///   $N > 0$ and $\Delta t \le N$, or when no permitted alternate exists;
+///   otherwise the session switches;
+/// - a wait-out holds the in-flight request when
+///   $\Delta t \le T_{\text{client\_max}}(\text{agent})$ and parks the session
+///   `Dormant` until $t_{\text{reset}}$ otherwise;
+/// - a fault without a reset time (a 429 without one, a 401/403
+///   authentication failure) switches when a permitted alternate exists and
+///   fails closed otherwise.
+pub fn decide_rate_limit_action(
+    fault: &ah_credentials::UpstreamFault,
+    now_ms: u64,
+    policy: &RateLimitWaitPolicy,
+    has_permitted_alternate: bool,
+) -> RateLimitDecision {
+    use ah_credentials::UpstreamFault;
+    use ah_domain_types::{AccountLineageReason, RateLimitWaitMode};
+    match fault {
+        UpstreamFault::TimeBoundedLimit(reset) => {
+            let wait = reset.wait_from(now_ms);
+            let within_threshold =
+                !policy.wait_out_up_to.is_zero() && wait <= policy.wait_out_up_to;
+            if within_threshold || !has_permitted_alternate {
+                RateLimitDecision::WaitOut {
+                    wait,
+                    reset_at_ms: reset.reset_at_ms,
+                    mode: if wait <= policy.client_hold_limit {
+                        RateLimitWaitMode::HoldInFlight
+                    } else {
+                        RateLimitWaitMode::ParkDormant
+                    },
+                    cause: if within_threshold {
+                        WaitOutCause::WithinThreshold
+                    } else {
+                        WaitOutCause::NoPermittedAlternate
+                    },
+                }
+            } else {
+                RateLimitDecision::SwitchAccount {
+                    reason: AccountLineageReason::RateLimit,
+                }
+            }
+        }
+        UpstreamFault::LimitWithoutReset if has_permitted_alternate => {
+            RateLimitDecision::SwitchAccount {
+                reason: AccountLineageReason::RateLimit,
+            }
+        }
+        UpstreamFault::AuthFailure { .. } if has_permitted_alternate => {
+            RateLimitDecision::SwitchAccount {
+                reason: AccountLineageReason::AuthFailure,
+            }
+        }
+        UpstreamFault::LimitWithoutReset | UpstreamFault::AuthFailure { .. } => {
+            RateLimitDecision::FailClosed
+        }
+        UpstreamFault::Overload { .. } | UpstreamFault::Other => {
+            RateLimitDecision::NotACredentialFault
+        }
+    }
+}
+
 /// Classification of provider errors for credential switching decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorClassification {
@@ -3443,6 +4412,276 @@ mod tests {
         assert_eq!(
             ids,
             vec![ah_domain_types::model_defaults::provider_model("xai")]
+        );
+    }
+
+    /// RAR5 verification: the wait-out decision over real 5h / 7d limit
+    /// headers. A session or weekly limit is waited out exactly when its reset
+    /// is at most `wait-out-session-limit-up-to` away (or no permitted
+    /// alternate exists), whichever window is exhausted; 401/403 and `N = 0`
+    /// switch at once.
+    #[test]
+    fn test_wait_out_session_limit_5h_vs_7d_and_no_alternate_decision() {
+        use crate::rate_limit_wait::{RateLimitWaitPolicy, client_hold_limit};
+        use ah_credentials::{UpstreamFault, classify_upstream_fault};
+        use ah_domain_types::{AccountLineageReason, RateLimitWaitMode};
+
+        // 2025-10-09T08:53:20Z, a whole second.
+        const NOW_MS: u64 = 1_760_000_000_000;
+        const MINUTE: u64 = 60;
+        let at = |offset_secs: u64| (NOW_MS / 1000 + offset_secs).to_string();
+        let headers = |pairs: &[(&str, String)]| -> HashMap<String, String> {
+            pairs.iter().map(|(name, value)| (name.to_string(), value.clone())).collect()
+        };
+        // Anthropic unified limit headers: `<window>-status` / `<window>-reset`.
+        let anthropic = |five_hour: (&str, u64), seven_day: (&str, u64)| {
+            classify_upstream_fault(
+                429,
+                &headers(&[
+                    (
+                        "anthropic-ratelimit-unified-5h-status",
+                        five_hour.0.to_string(),
+                    ),
+                    ("anthropic-ratelimit-unified-5h-reset", at(five_hour.1)),
+                    (
+                        "anthropic-ratelimit-unified-7d-status",
+                        seven_day.0.to_string(),
+                    ),
+                    ("anthropic-ratelimit-unified-7d-reset", at(seven_day.1)),
+                ]),
+                r#"{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}"#,
+                NOW_MS,
+                None,
+            )
+        };
+        // Codex primary (5h) / secondary (7d) windows.
+        let codex = |primary: (&str, u64), secondary: (&str, u64)| {
+            classify_upstream_fault(
+                429,
+                &headers(&[
+                    ("x-codex-primary-used-percent", primary.0.to_string()),
+                    ("x-codex-primary-reset-after-seconds", primary.1.to_string()),
+                    ("x-codex-secondary-used-percent", secondary.0.to_string()),
+                    (
+                        "x-codex-secondary-reset-after-seconds",
+                        secondary.1.to_string(),
+                    ),
+                ]),
+                r#"{"error":{"type":"usage_limit_reached","message":"usage limit"}}"#,
+                NOW_MS,
+                None,
+            )
+        };
+        // N = 15m; Codex's measured hold limit (it survives a 900 s hold), so
+        // waits up to 15m are held in flight and longer ones park.
+        let policy = RateLimitWaitPolicy {
+            wait_out_up_to: Duration::from_secs(15 * MINUTE),
+            client_hold_limit: client_hold_limit(AgentSoftware::Codex),
+        };
+        assert_eq!(policy.client_hold_limit, Duration::from_secs(900));
+        let wait_out =
+            |secs: u64, mode: RateLimitWaitMode, cause: WaitOutCause| RateLimitDecision::WaitOut {
+                wait: Duration::from_secs(secs),
+                reset_at_ms: NOW_MS + secs * 1000,
+                mode,
+                cause,
+            };
+        let switch = |reason: AccountLineageReason| RateLimitDecision::SwitchAccount { reason };
+        const WITH_ALTERNATE: bool = true;
+        const NO_ALTERNATE: bool = false;
+
+        // (a) 5h limit rejected, reset in 8m (the allowed 7d window resets in
+        // 3 days and must not be read): wait out 8m on the same account.
+        let five_hour_8m = anthropic(("rejected", 8 * MINUTE), ("allowed", 3 * 86_400));
+        assert_eq!(
+            decide_rate_limit_action(&five_hour_8m, NOW_MS, &policy, WITH_ALTERNATE),
+            wait_out(
+                8 * MINUTE,
+                RateLimitWaitMode::HoldInFlight,
+                WaitOutCause::WithinThreshold
+            )
+        );
+        assert_eq!(
+            decide_rate_limit_action(
+                &codex(("100", 8 * MINUTE), ("41", 3 * 86_400)),
+                NOW_MS,
+                &policy,
+                WITH_ALTERNATE
+            ),
+            wait_out(
+                8 * MINUTE,
+                RateLimitWaitMode::HoldInFlight,
+                WaitOutCause::WithinThreshold
+            )
+        );
+        // The same 8m wait outlasts Claude Code's measured client timeout, so
+        // for a Claude session it parks instead of holding.
+        let claude_policy = RateLimitWaitPolicy {
+            client_hold_limit: client_hold_limit(AgentSoftware::Claude),
+            ..policy
+        };
+        assert_eq!(
+            decide_rate_limit_action(&five_hour_8m, NOW_MS, &claude_policy, WITH_ALTERNATE),
+            wait_out(
+                8 * MINUTE,
+                RateLimitWaitMode::ParkDormant,
+                WaitOutCause::WithinThreshold
+            )
+        );
+
+        // (b) 7d weekly limit rejected, reset in 10m: waited out exactly like a
+        // session limit (the 5h window is allowed and resets later).
+        assert_eq!(
+            decide_rate_limit_action(
+                &anthropic(("allowed", 4 * 3600), ("rejected", 10 * MINUTE)),
+                NOW_MS,
+                &policy,
+                WITH_ALTERNATE
+            ),
+            wait_out(
+                10 * MINUTE,
+                RateLimitWaitMode::HoldInFlight,
+                WaitOutCause::WithinThreshold
+            )
+        );
+        assert_eq!(
+            decide_rate_limit_action(
+                &codex(("12", 4 * 3600), ("100", 10 * MINUTE)),
+                NOW_MS,
+                &policy,
+                WITH_ALTERNATE
+            ),
+            wait_out(
+                10 * MINUTE,
+                RateLimitWaitMode::HoldInFlight,
+                WaitOutCause::WithinThreshold
+            )
+        );
+
+        // (c) 5h reset in 42m, or 7d reset in 3d, with a permitted alternate:
+        // switch now.
+        let five_hour_42m = anthropic(("rejected", 42 * MINUTE), ("allowed", 3 * 86_400));
+        let seven_day_3d = anthropic(("allowed", 3600), ("rejected", 3 * 86_400));
+        for fault in [&five_hour_42m, &seven_day_3d] {
+            assert_eq!(
+                decide_rate_limit_action(fault, NOW_MS, &policy, WITH_ALTERNATE),
+                switch(AccountLineageReason::RateLimit)
+            );
+        }
+        assert_eq!(
+            decide_rate_limit_action(
+                &codex(("100", 42 * MINUTE), ("50", 3 * 86_400)),
+                NOW_MS,
+                &policy,
+                WITH_ALTERNATE
+            ),
+            switch(AccountLineageReason::RateLimit)
+        );
+
+        // (d) reset in 42m but no alternate the session's policy permits: wait
+        // (parked Dormant until the reset) on the same account rather than
+        // failing or leaking to a forbidden one.
+        assert_eq!(
+            decide_rate_limit_action(&five_hour_42m, NOW_MS, &policy, NO_ALTERNATE),
+            wait_out(
+                42 * MINUTE,
+                RateLimitWaitMode::ParkDormant,
+                WaitOutCause::NoPermittedAlternate
+            )
+        );
+
+        // (e) 401/403 authentication failures have no reset: switch at once.
+        let unauthorized = classify_upstream_fault(
+            401,
+            &HashMap::new(),
+            r#"{"error":{"message":"invalid x-api-key"}}"#,
+            NOW_MS,
+            None,
+        );
+        assert_eq!(unauthorized, UpstreamFault::AuthFailure { status: 401 });
+        assert_eq!(
+            decide_rate_limit_action(&unauthorized, NOW_MS, &policy, WITH_ALTERNATE),
+            switch(AccountLineageReason::AuthFailure)
+        );
+        let suspended = classify_upstream_fault(
+            403,
+            &HashMap::new(),
+            r#"{"error":{"message":"This account has been suspended"}}"#,
+            NOW_MS,
+            None,
+        );
+        assert_eq!(
+            decide_rate_limit_action(&suspended, NOW_MS, &policy, WITH_ALTERNATE),
+            switch(AccountLineageReason::AuthFailure)
+        );
+
+        // (f) N = 0 switches immediately, even for an 8m reset.
+        let switch_always = RateLimitWaitPolicy {
+            wait_out_up_to: Duration::ZERO,
+            ..policy
+        };
+        assert_eq!(
+            decide_rate_limit_action(&five_hour_8m, NOW_MS, &switch_always, WITH_ALTERNATE),
+            switch(AccountLineageReason::RateLimit)
+        );
+
+        // Boundary: a reset exactly 15m00s away is waited out, 15m01s away
+        // switches — for a 5h and for a 7d limit alike.
+        for (exactly, one_second_more) in [
+            (
+                anthropic(("rejected", 15 * MINUTE), ("allowed", 3 * 86_400)),
+                anthropic(("rejected", 15 * MINUTE + 1), ("allowed", 3 * 86_400)),
+            ),
+            (
+                anthropic(("allowed", 3600), ("rejected", 15 * MINUTE)),
+                anthropic(("allowed", 3600), ("rejected", 15 * MINUTE + 1)),
+            ),
+            (
+                codex(("100", 15 * MINUTE), ("10", 3 * 86_400)),
+                codex(("100", 15 * MINUTE + 1), ("10", 3 * 86_400)),
+            ),
+            (
+                codex(("10", 3600), ("100", 15 * MINUTE)),
+                codex(("10", 3600), ("100", 15 * MINUTE + 1)),
+            ),
+        ] {
+            assert_eq!(
+                decide_rate_limit_action(&exactly, NOW_MS, &policy, WITH_ALTERNATE),
+                wait_out(
+                    15 * MINUTE,
+                    RateLimitWaitMode::HoldInFlight,
+                    WaitOutCause::WithinThreshold
+                )
+            );
+            assert_eq!(
+                decide_rate_limit_action(&one_second_more, NOW_MS, &policy, WITH_ALTERNATE),
+                switch(AccountLineageReason::RateLimit)
+            );
+        }
+    }
+
+    /// RAR5: a runtime switch replaces every account-bound header (RAR1's
+    /// set) — a Codex subscription's `chatgpt-account-id` never outlives the
+    /// account it belongs to — and keeps the rest.
+    #[test]
+    fn test_credential_switch_rewrites_every_account_bound_header() {
+        let current = HashMap::from([
+            ("authorization".to_string(), "Bearer account-a".to_string()),
+            ("chatgpt-account-id".to_string(), "acct-a".to_string()),
+            ("OpenAI-Organization".to_string(), "org-a".to_string()),
+            ("x-request-source".to_string(), "agent-harbor".to_string()),
+        ]);
+        let next = CredentialSet {
+            account_name: "account-b".to_string(),
+            headers: HashMap::from([("authorization".to_string(), "Bearer account-b".to_string())]),
+            priority: 1,
+        };
+        assert_eq!(
+            headers_with_credential(&current, &next),
+            HashMap::from([
+                ("authorization".to_string(), "Bearer account-b".to_string()),
+                ("x-request-source".to_string(), "agent-harbor".to_string()),
+            ])
         );
     }
 
@@ -3994,6 +5233,8 @@ mod tests {
             auth_mode: AuthMode::ApiKey,
             credentials_storage_path: storage_path,
             primary_credential_path: None,
+            permitted_accounts: None,
+            preferred_accounts: Vec::new(),
         }
     }
 
@@ -4341,6 +5582,61 @@ mod tests {
         );
     }
 
+    /// Test (RAR3, `RAR-AREQ4`): a dynamic credential reload stays inside the
+    /// session's repository LLM policy. An account the governed repositories
+    /// exclude is never loaded as an alternate, even though it is active,
+    /// compatible and listed first in the registry.
+    #[tokio::test]
+    async fn test_dynamic_credentials_skip_accounts_outside_repo_policy() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let credentials_storage_path = temp_dir.path().join("credentials");
+        let credentials_config = ah_credentials::CredentialsConfig {
+            storage_path: Some(credentials_storage_path.clone()),
+            ..Default::default()
+        };
+        write_codex_account(&credentials_config, "personal-codex", "personal-token").await;
+        write_codex_account(&credentials_config, "corp-codex", "alt-token").await;
+
+        let mut dynamic_source = codex_dynamic_source(credentials_storage_path.clone());
+        dynamic_source.permitted_accounts = Some(vec!["corp-codex".to_string()]);
+        let names: Vec<String> = dynamic_source
+            .load_alternate_credentials()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|set| set.account_name)
+            .collect();
+        assert_eq!(names, vec!["corp-codex".to_string()]);
+
+        let (base_url, seen_authorizations) = spawn_switching_provider(false).await;
+        let (proxy, session_api_key) =
+            proxy_with_dynamic_source(base_url, dynamic_source, vec![]).await;
+        let response = proxy.proxy_request(switch_test_request(&session_api_key)).await.unwrap();
+        assert_eq!(response.status, 200);
+        let seen = seen_authorizations.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                "Bearer primary-token".to_string(),
+                "Bearer alt-token".to_string()
+            ]
+        );
+
+        // Negative control: without a policy the excluded account is a
+        // candidate again.
+        let unrestricted: Vec<String> = codex_dynamic_source(credentials_storage_path)
+            .load_alternate_credentials()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|set| set.account_name)
+            .collect();
+        assert!(
+            unrestricted.contains(&"personal-codex".to_string()),
+            "{unrestricted:?}"
+        );
+    }
+
     /// Test: dynamic credential refresh checks the primary account's AH-managed
     /// home before rotating to other accounts, so token refreshes performed by
     /// the third-party agent become usable by the proxy immediately.
@@ -4480,6 +5776,8 @@ mod tests {
                 m
             },
             auto_switch_enabled: true,
+            rate_limit_wait: RateLimitWaitPolicy::default(),
+            account_binding: None,
         };
 
         // First call gets alt1
@@ -4530,6 +5828,8 @@ mod tests {
                 m
             },
             auto_switch_enabled: true,
+            rate_limit_wait: RateLimitWaitPolicy::default(),
+            account_binding: None,
         };
 
         // Initially has more credentials
@@ -4577,6 +5877,8 @@ mod tests {
                 m
             },
             auto_switch_enabled: true,
+            rate_limit_wait: RateLimitWaitPolicy::default(),
+            account_binding: None,
         };
 
         // Should return None when exhausted

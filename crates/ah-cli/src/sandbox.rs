@@ -919,6 +919,33 @@ pub struct SandboxRunArgs {
     #[serde(skip)]
     pub command_status_file: Option<PathBuf>,
 
+    /// Run the workload as this Agent Harbor session: export it to the
+    /// workload as `AH_SESSION_ID` (a nested `ah agent start` takes it as its
+    /// own session), and host the session's notification drain endpoint
+    /// outside the sandbox, so a notification hook inside can drain its queue
+    /// even where the sandbox denies writes to the daemon database. Never
+    /// taken from an ambient `AH_SESSION_ID`, which names the enclosing
+    /// session.
+    #[arg(long = "session-id", value_name = "ID", env = "AH_SANDBOX_SESSION_ID")]
+    #[serde(skip)]
+    pub session_id: Option<String>,
+
+    /// The organization a notification drain endpoint for the workload's
+    /// session is scoped to (`crate::notification_drain::sandbox_drain_scope`).
+    /// Written by the daemon from the authenticated sandbox job, whose
+    /// environment is the REST caller's and is therefore never read for it.
+    /// An interactive launch defaults to `AH_TENANT_ID`.
+    #[arg(long = "notification-drain-org", value_name = "ORG", hide = true)]
+    #[serde(skip)]
+    pub notification_drain_org: Option<String>,
+
+    /// The daemon database a notification drain endpoint drains from, written
+    /// by the daemon for a sandbox job like `--notification-drain-org`. An
+    /// interactive launch defaults to the daemon database.
+    #[arg(long = "notification-drain-database", value_name = "PATH", hide = true)]
+    #[serde(skip)]
+    pub notification_drain_database: Option<PathBuf>,
+
     /// Command and arguments to run in the sandbox
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     #[serde(skip)]
@@ -1266,10 +1293,22 @@ impl SandboxRunArgs {
             branch_id,
             command,
             command_status_file,
+            session_id: workload_session_id,
+            notification_drain_org,
+            notification_drain_database,
             ..
         } = self;
         #[cfg(not(target_os = "linux"))]
         let _ = command_status_file;
+        // The notification drain endpoint is hosted by the Linux arm only;
+        // no other arm builds a sandbox that denies the hook's database write
+        // while carrying a socket directory in.
+        #[cfg(not(target_os = "linux"))]
+        let _ = (
+            workload_session_id,
+            notification_drain_org,
+            notification_drain_database,
+        );
 
         // Auto-detect branch ID from environment (set by `ah agent branch enter`)
         let branch_id = branch_id.or_else(|| std::env::var("AH_BRANCH_ID").ok());
@@ -1951,6 +1990,50 @@ impl SandboxRunArgs {
 
             set_child_pwd_to_working_dir(&mut env_vars, &sandbox_working_dir);
 
+            // The notification hook's drain endpoint, hosted HERE — outside
+            // the sandbox — when the workload runs as a known session
+            // (`crate::notification_drain`, "Hosted by the launcher that
+            // builds the sandbox"). A hook inside drains by advancing a cursor
+            // in the daemon database, which the static posture denies to
+            // everything in the sandbox, including a nested `ah agent start`
+            // that would otherwise host the endpoint itself. So this process
+            // binds one for the session, carries its directory in read-only,
+            // and hands it down; the nested launch binds its hook to it. It
+            // lives until the workload exits, when it is dropped with this
+            // scope.
+            let mut ipc_endpoint_dirs = ah_endpoint_dirs_from_env();
+            let notification_drain_endpoint = bind_sandbox_drain_endpoint(
+                workload_session_id.as_deref(),
+                notification_drain_org.as_deref(),
+                notification_drain_database.as_deref(),
+            );
+            // A hand-off this process did not make belongs to someone else,
+            // and the declaration has been consumed: the workload learns its
+            // session as `AH_SESSION_ID`, the variable a nested `ah agent
+            // start` reads as its own.
+            env_vars.retain(|(key, _)| {
+                key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET
+                    && key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID
+                    && key != crate::notification_drain::ENV_SANDBOX_SESSION_ID
+            });
+            if let Some(session) = workload_session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|session| !session.is_empty())
+            {
+                env_vars.retain(|(key, _)| key != "AH_SESSION_ID");
+                env_vars.push(("AH_SESSION_ID".to_string(), session.to_string()));
+            }
+            if let Some(endpoint) = notification_drain_endpoint.as_ref() {
+                ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
+                env_vars.extend(
+                    endpoint
+                        .handoff_environment()
+                        .into_iter()
+                        .map(|(key, value)| (key.to_string(), value)),
+                );
+            }
+
             // Use the new SandboxArgs struct instead of deprecated function
             let mut sandbox = create_sandbox(SandboxArgs {
                 allow_network,
@@ -1965,7 +2048,7 @@ impl SandboxRunArgs {
                 cgroup: cgroup_config,
                 static_mode: effective_config.effective_mode() == SandboxMode::Static,
                 blacklist: &blacklist,
-                ipc_endpoint_dirs: &ah_endpoint_dirs_from_env(),
+                ipc_endpoint_dirs: &ipc_endpoint_dirs,
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -4579,6 +4662,64 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
         .filter_map(|socket| PathBuf::from(socket).parent().map(Path::to_path_buf))
         .filter(|dir| dir.is_absolute())
         .collect()
+}
+
+/// Bind the notification drain endpoint for the sandboxed workload's session,
+/// when there is one (`crate::notification_drain::sandbox_drain_scope`).
+///
+/// Never fails the sandbox: no session means no endpoint (logged at `debug`),
+/// and a bind failure is logged at `warn` — the workload's hook then keeps the
+/// database route, which the static posture denies.
+#[cfg(target_os = "linux")]
+fn bind_sandbox_drain_endpoint(
+    session_flag: Option<&str>,
+    org_flag: Option<&str>,
+    database_flag: Option<&Path>,
+) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
+    let Some(scope) = crate::notification_drain::sandbox_drain_scope(
+        |name| std::env::var(name).ok(),
+        session_flag,
+        org_flag,
+        database_flag,
+        crate::agent::monitor::authenticated_org,
+        || {
+            crate::agent::monitor::session_database_path()
+                .ok()
+                .and_then(|path| std::path::absolute(path).ok())
+        },
+    ) else {
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "notification_drain",
+            "no session was declared for the sandboxed workload (--session-id), or a sandbox job \
+             carries no authenticated scope, so no notification drain endpoint is bound"
+        );
+        return None;
+    };
+    let session_id = scope.session_id.clone();
+    match crate::notification_drain::NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "notification_drain",
+                session_id = %session_id,
+                socket_dir = %endpoint.socket_dir().display(),
+                "hosting the session's notification drain endpoint outside the sandbox; its \
+                 directory is carried in read-only"
+            );
+            Some(endpoint)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "notification_drain",
+                session_id = %session_id,
+                "could not bind the notification drain endpoint; a hook inside keeps the \
+                 database route, which a static sandbox denies: {error:#}"
+            );
+            None
+        }
+    }
 }
 
 // New API with single config struct to reduce argument count
@@ -7834,6 +7975,9 @@ mod tests {
             job_name: None,
             labels: Vec::new(),
             command_status_file: None,
+            session_id: None,
+            notification_drain_org: None,
+            notification_drain_database: None,
             command: vec!["true".to_string()],
         }
     }

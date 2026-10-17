@@ -74,6 +74,7 @@ use utoipa::OpenApi;
         crate::handlers::extras_defaults::get_extra_defaults,
         crate::handlers::extras_defaults::set_extra_defaults,
         crate::handlers::config_reload::config_reload,
+        crate::handlers::sessions::get_session_delivery,
         crate::handlers::sessions::reconcile_session_delivery,
         crate::handlers::switch_os::switch_os_session,
         crate::handlers::workspaces::list_workspaces,
@@ -87,6 +88,12 @@ use utoipa::OpenApi;
         crate::handlers::execution_profiles::preview_execution_profile,
         crate::handlers::execution_profiles::publish_execution_profile,
         crate::handlers::execution_profiles::get_execution_profile_revision,
+        crate::handlers::execution_profiles::get_task_execution_contract,
+        crate::handlers::execution_profiles::get_session_execution_contract,
+        crate::handlers::inbound_email::receive_message,
+        crate::handlers::inbound_email::receive_mailgun,
+        crate::handlers::inbound_email::receive_sendgrid,
+        crate::handlers::inbound_email::receive_postmark,
     ),
     components(
         schemas(
@@ -118,6 +125,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::SessionDeliveryReconciliationOutcome,
             ah_rest_api_contract::SessionDeliveryReconciliationRequest,
             ah_rest_api_contract::SessionDeliveryReconciliationResponse,
+            ah_rest_api_contract::SessionDeliveryOperationResponse,
             ah_domain_types::OperatingSystem,
             ah_rest_api_contract::SwitchOsRequest,
             ah_rest_api_contract::SwitchOsFence,

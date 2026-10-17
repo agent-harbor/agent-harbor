@@ -167,6 +167,17 @@ pub const MIGRATION_0002_SQL: &str =
 pub const MIGRATION_0003_SQL: &str =
     include_str!("../migrations/0003_agent_session_events_retraction_events.sql");
 
+/// The third forward migration: `agent_session_reader_cursors`, the persisted
+/// per-reader position a hook-mediated reader drains the queue from (see
+/// `specs/Agent-Notification-Channel.md` § "The primitive: a session-scoped
+/// queue", milestone M4). A hook runs as a fresh process on every tool call,
+/// so the position it has delivered up to must outlive the process.
+///
+/// Applied by the runner below after 0003, on every route to the current
+/// schema.
+pub const MIGRATION_0004_SQL: &str =
+    include_str!("../migrations/0004_agent_session_reader_cursors.sql");
+
 const MIGRATION_STATE_SQL: &str = r#"
     SELECT
         EXISTS(
@@ -192,6 +203,10 @@ const MIGRATION_STATE_SQL: &str = r#"
         EXISTS(
             SELECT 1 FROM pragma_table_info('agent_session_events')
             WHERE name = 'supersedes'
+        ),
+        EXISTS(
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'agent_session_reader_cursors'
         )
 "#;
 
@@ -255,6 +270,10 @@ const AGENT_SESSION_EVENT_COLUMNS: &[&str] = &[
     // Appended by 0003, which rebuilds the table: the id this event retracts.
     "supersedes",
 ];
+/// Added by 0004: one persisted drain position per (organization, session,
+/// reader).
+const AGENT_SESSION_READER_CURSOR_COLUMNS: &[&str] =
+    &["org_id", "session_id", "reader", "last_id", "updated_at"];
 const DELIVERY_COLUMNS: &[&str] = &[
     "id",
     "notification_id",
@@ -418,6 +437,16 @@ async fn validate_notification_schema(
         // organization is in the key (0003) because a shared id space made a
         // session id from one organization usable against another's queue.
         &["org_id", "session_id", "id"],
+    )
+    .await?;
+    validate_table_columns(
+        transaction,
+        "agent_session_reader_cursors",
+        AGENT_SESSION_READER_CURSOR_COLUMNS,
+        // A cursor belongs to one reader of one session of one organization;
+        // the organization is in the key for the same reason it is on the
+        // queue (0003).
+        &["org_id", "session_id", "reader"],
     )
     .await?;
 
@@ -593,35 +622,43 @@ impl NotificationStore {
         // configured busy timeout. Keeping this write inside an ordinary SQLx
         // transaction also preserves cancellation-safe rollback.
         tx.execute(MIGRATION_LOCK_SQL).await?;
-        let state: (i64, i64, i64, i64, i64, i64) =
+        let state: (i64, i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
 
         match state {
             // Fresh database: create the genesis schema, then every
             // migration appended after it.
-            (0, 0, 0, 0, 0, 0) => {
+            (0, 0, 0, 0, 0, 0, 0) => {
                 tx.execute(MIGRATION_SQL).await?;
                 tx.execute(MIGRATION_0002_SQL).await?;
                 tx.execute(MIGRATION_0003_SQL).await?;
+                tx.execute(MIGRATION_0004_SQL).await?;
             }
             // Genesis-only database, written by a binary that predates
             // 0002: apply the pending forward migrations.  `ALTER TABLE ADD
             // COLUMN` is not idempotent, which is why the pending set is
             // decided by the schema probe above rather than by re-running
             // the files and ignoring errors.
-            (0, 1, 0, 1, 0, 0) => {
+            (0, 1, 0, 1, 0, 0, 0) => {
                 tx.execute(MIGRATION_0002_SQL).await?;
                 tx.execute(MIGRATION_0003_SQL).await?;
+                tx.execute(MIGRATION_0004_SQL).await?;
             }
             // Written by a binary that had 0002 but not 0003.
-            (0, 1, 0, 1, 1, 0) => {
+            (0, 1, 0, 1, 1, 0, 0) => {
                 tx.execute(MIGRATION_0003_SQL).await?;
+                tx.execute(MIGRATION_0004_SQL).await?;
+            }
+            // Written by a binary that had 0003 but not 0004 (the hook
+            // reader's cursor table).
+            (0, 1, 0, 1, 1, 1, 0) => {
+                tx.execute(MIGRATION_0004_SQL).await?;
             }
             // Current database: nothing to apply; the exact validation below
             // still refuses a catalog that drifted (a dropped index, say)
             // rather than quietly recreating parts of it.
-            (0, 1, 0, 1, 1, 1) => {}
-            (1, 0, 1, 0, _, _) => {
+            (0, 1, 0, 1, 1, 1, 1) => {}
+            (1, 0, 1, 0, _, _, _) => {
                 return Err(StoreError::Db(sqlx::Error::Protocol(
                     "legacy notification schema: the notification tables still use the \
                      pre-genesis `tenant_id` column. This database predates the genesis \
@@ -635,26 +672,29 @@ impl NotificationStore {
                     "inconsistent notification isolation schema: \
                      notifications(tenant_id={}, org_id={}, trust={}), \
                      notification_routes(tenant_id={}, org_id={}), \
-                     agent_session_events(supersedes={})",
-                    other.0, other.1, other.4, other.2, other.3, other.5
+                     agent_session_events(supersedes={}), \
+                     agent_session_reader_cursors(present={})",
+                    other.0, other.1, other.4, other.2, other.3, other.5, other.6
                 ))));
             }
         }
 
-        let migrated_state: (i64, i64, i64, i64, i64, i64) =
+        let migrated_state: (i64, i64, i64, i64, i64, i64, i64) =
             sqlx::query_as(MIGRATION_STATE_SQL).fetch_one(&mut *tx).await?;
-        if migrated_state != (0, 1, 0, 1, 1, 1) {
+        if migrated_state != (0, 1, 0, 1, 1, 1, 1) {
             return Err(StoreError::Db(sqlx::Error::Protocol(format!(
                 "notification schema finished in unexpected state: \
                  notifications(tenant_id={}, org_id={}, trust={}), \
                  notification_routes(tenant_id={}, org_id={}), \
-                 agent_session_events(supersedes={})",
+                 agent_session_events(supersedes={}), \
+                 agent_session_reader_cursors(present={})",
                 migrated_state.0,
                 migrated_state.1,
                 migrated_state.4,
                 migrated_state.2,
                 migrated_state.3,
-                migrated_state.5
+                migrated_state.5,
+                migrated_state.6
             ))));
         }
         validate_notification_schema(&mut tx).await?;

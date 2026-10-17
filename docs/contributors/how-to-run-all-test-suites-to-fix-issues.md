@@ -562,7 +562,13 @@ the parent's own required gate does not run integration binaries on a generic PR
 worker either, because tests needing plugin hosts, subprocess supervisors, or
 other host services fail there for environmental reasons and **read as product
 regressions**. Do not "fix" such a failure by changing the product — reproduce it
-on a host that actually has the capability first. Note also that
+on a host that actually has the capability first. The integration suites that
+do run in `ci.yml` are named one by one, next to the capability their runner
+provides: `just test-ah-cli-integration-linux` on the Linux shard (the `ah`
+binary and nothing else), `just test-sandboxed-session-suites-linux` on the
+sandbox-isolation guest (user namespaces, user bus, delegated cgroup), and the
+ZFS-only tests are listed as not run rather than skipped
+(`tests/agents_branch_ci_contract.py`). Note also that
 `platform_submodule_api_surface_stays_in_sync` can never pass inside platform CI,
 which overlays a platform commit different from the parent's pins by design.
 
@@ -612,8 +618,15 @@ In short:
   guide). Commit each confirmed fix there and push it. Pushes to it run no CI.
   Never rebase or force-push it.
 - **A fix outside a promotion** lands on `agents` by a fast-forward push, after
-  the local gates pass. `agents` has no CI, so the local gates are the only
-  gate.
+  the local gates pass. A push to `agents` runs the always-on set of `ci.yml`:
+  `lint`, the Rust test shard with the Linux integration step,
+  `sandbox-isolation` and the `Rust tests` gate over them. Everything else
+  (the platform Postgres leg, the TypeScript suites, WebUI, Windows, Linux
+  packages, benchmarks, and all of `nix-ci.yml` and `durable-ha-ci.yml`) runs
+  on the promotion PR, on a pull request into `agents` and in the merge
+  queue. Each push run is keyed by its commit and never cancelled, so a red
+  run on `agents` names the commit that caused it; fix it there rather than
+  leaving it for promotion day.
 - **Never push to `dev`, `stable` or `main`.** They are pull-request-only. `dev`
   receives the single promotion pull request from the stabilization branch,
   opened once the whole [Definition of Done](#definition-of-done) holds, and

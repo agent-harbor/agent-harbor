@@ -1,0 +1,60 @@
+#+TITLE: The AntiGravity recorder tails the lossy =transcript.jsonl=, not =transcript_full.jsonl=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor @ 2e9c99990 (code reading)
+  :area: crates/ah-agents/src/session_watchers/recorder_ingest.rs (=is_native_session_file=, =antigravity_session_identity=)
+  :END:
+
+* Observed
+
+  =agy= writes two transcripts per conversation under
+  =brain/<id>/.system_generated/logs/=: =transcript.jsonl= elides long fields and lists
+  them in =truncated_fields=, while =transcript_full.jsonl= keeps the complete content
+  with the same steps (17.7 MB against 8.1 MB for one conversation; see
+  [[file:../docs/research/AntiGravity-Session-File-Format.md][AntiGravity-Session-File-Format.md]] §"Which transcript is lossy").
+
+  The live recorder only ever accepts =transcript.jsonl=:
+
+  - =is_native_session_file= matches =AgentType::AntiGravity= on the file name
+    =transcript.jsonl= alone;
+  - =antigravity_session_identity= returns =None= for any other file name, so a
+    =transcript_full.jsonl= is never owned by a launch.
+
+  So AHR recordings of AH-launched =agy= sessions carry the elided tool output and
+  reasoning, and anything replayed or forked from them inherits the loss.
+
+* Expected
+
+  Not specified. Proposed: [[file:../specs/Native-Session-Migration.md][Native-Session-Migration.md]]
+  R1 makes =transcript_full.jsonl= the preferred source for =ah session-file= and
+  =ah session migrate=, with the lossy file only as a reported fallback, but R1 covers
+  those commands only, not the live recorder. A recording is the same history, so the
+  recorder should tail =transcript_full.jsonl= when it exists and report when it has to
+  fall back.
+
+* Evidence
+
+  Code reading of =recorder_ingest.rs= at 2e9c99990: =is_native_session_file= compares
+  the file name with ="transcript.jsonl"= for AntiGravity, and
+  =antigravity_session_identity= returns early unless the file name is
+  ="transcript.jsonl"=. Not measured against a live =agy= recording.
+
+* Suggested direction
+
+  Tail =transcript_full.jsonl= when present. The recorder's ownership chain (log
+  transition, project registry, stability checks) is keyed on the =transcript.jsonl=
+  path, and it is not established that =agy= appends both files at the same cadence
+  while a session is live, so the switch needs its own verification against a live
+  =agy=. The alternative, keeping =transcript.jsonl= and marking recordings lossy, is
+  cheaper but keeps the loss.
+
+  The recorder's session roots are not affected by the =antigravity= vs
+  =antigravity-cli= root question: AH launches =agy= without =--app_data_dir=, so its
+  sessions land in the default =antigravity-cli= root the recorder watches.
+
+* Related
+
+  - [[file:../milestones/Native-Session-Migration.milestones.org][Native-Session-Migration.milestones.org]] M1, which fixed the one-shot path and =infer_agent_type_from_path=.

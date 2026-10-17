@@ -414,6 +414,9 @@ pub fn execute_agent_request(
         fs_snapshots,
         credential_files: Vec::new(),
         credential_env,
+        // Filled in by the durable dispatch, which moves `credential_env`
+        // behind a single-use reference (`executor_routing`).
+        credential_reference: None,
         output_files: Vec::new(),
     }
 }
@@ -623,9 +626,12 @@ fn without_dispatch_minted_credentials(mut request: PullRpcRequest) -> PullRpcRe
 /// request, and a dispatch recovered after a restart carries a token the
 /// recovering replica issued rather than one a stopped process signed. The
 /// token expires with the dispatch it serves
-/// ([`crate::executor_routing::EXECUTE_AGENT_TIMEOUT`]); the durable command
-/// that carries it to the executor has its credential values removed once it
-/// finishes (`DurableExecutorPullClient`).
+/// ([`crate::executor_routing::EXECUTE_AGENT_TIMEOUT`]). It never enters the
+/// durable command either: the dispatch seals every credential of the request
+/// into a grant bound to the command and its executor, and the command carries
+/// only the grant's single-use reference, which the executor redeems over its
+/// SVID-authenticated connection when the run starts
+/// ([`crate::executor_routing::seal_execute_agent_credentials`]).
 async fn dispatch_request(
     state: &AppState,
     tenant: &TenantContext,
@@ -706,8 +712,11 @@ async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExe
         return false;
     }
 
+    // The command carries the run's credentials only as a single-use
+    // reference, sealed with the deployment's executor credential key.
     let background_router =
-        crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone());
+        crate::executor_routing::DurableExecutorRouter::new(state.background_db.pool().clone())
+            .with_credential_key(state.config.platform.executor_credential_key.clone());
     let result = match background_router.route_session(&job.session_id).await {
         Some(ExecutorRoute::Executor { client, .. }) => client.call(request).await,
         Some(_) | None => Err(crate::executor_routing::PullClientError::Transport(

@@ -47,6 +47,12 @@ export interface ExecutionResult {
 export interface ExecutorOptions {
   /** Hard timeout for the entire snippet (default: 5 minutes). */
   hardTimeoutMs?: number | undefined;
+  /**
+   * The global the snippet reaches the harness through (default: `h`). It
+   * must be the name the harness's system prompt teaches the model: the
+   * manager harness's prompt programs against `m`.
+   */
+  harnessGlobal?: string | undefined;
 }
 
 /** Default hard timeout: 5 minutes. */
@@ -134,8 +140,9 @@ export async function executeCode(
   };
 
   // Create the execution context
+  const harnessGlobal = opts?.harnessGlobal ?? 'h';
   const context = vm.createContext({
-    h: harness,
+    [harnessGlobal]: harness,
     console: sandboxConsole,
     // Basic JS globals that code might need
     JSON,

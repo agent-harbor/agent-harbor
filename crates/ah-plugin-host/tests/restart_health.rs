@@ -21,8 +21,23 @@ const INITIAL_MS: u64 = 100;
 const MAX_MS: u64 = 3000;
 const JITTER_PERCENT: u64 = 20;
 /// Long enough that reading the probe's status right after it became ready
-/// certainly happens inside the interval.
-const STABLE_MS: u64 = 3000;
+/// certainly happens inside the interval, and strictly longer than the
+/// longest backoff.
+///
+/// That second half is load-bearing. It used to equal `MAX_MS`, and a cool-down
+/// at the top of the backoff is then itself long enough to be credited as a
+/// stable recovery -- which clears the episode, resetting `attempt` and
+/// `restarts_in_episode` to zero, so the next crash starts numbering again at
+/// 1. The Linux runners produced exactly that:
+///
+///   [(1, 84.06ms), (1, 83ms), (2, 184.36ms), (3, 2.6904s), (4, 2.538s)]
+///
+/// two first attempts with two separate jitter draws of the 80-100 ms initial
+/// delay, and the sequence ending at 4 instead of 5. Nothing was wrong with
+/// the supervisor: it credited a stable run after `STABLE_MS` of readiness,
+/// exactly as asked. The schedule is only deterministic while the stable
+/// interval cannot be satisfied by one backoff wait.
+const STABLE_MS: u64 = MAX_MS + 1000;
 
 /// Crashes are restarted with bounded, jittered exponential backoff; a
 /// response carrying an id from an earlier generation can never complete a
@@ -313,9 +328,21 @@ fn rust_plugin_host_restart_generation_and_stable_recovery() {
                 .filter(|(_, _, probe)| *probe)
                 .map(|(_, delay, _)| *delay)
                 .collect();
+            // Two conditions, reported apart: a run that observed too few
+            // probe cool-downs says nothing about the jitter source, and
+            // conflating them reports "jitter varies between restarts" for a
+            // schedule whose delays plainly differ. On the Linux runners this
+            // failed with exactly two delays, 2.5308s and 2.7042s -- not
+            // constant jitter at all, just one probe short.
             check!(
                 log,
-                probe_delays.len() >= 3 && probe_delays.windows(2).any(|pair| pair[0] != pair[1]),
+                probe_delays.len() >= 3,
+                "a jitter judgement needs at least three probe cool-downs, got {}: {probe_delays:?}",
+                probe_delays.len()
+            );
+            check!(
+                log,
+                probe_delays.windows(2).any(|pair| pair[0] != pair[1]),
                 "jitter varies between restarts: {probe_delays:?}"
             );
             let episodes: std::collections::BTreeSet<u64> = sink

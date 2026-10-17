@@ -95,13 +95,7 @@ impl AcpGateway {
     /// Run the gateway. In Milestone 0 this serves a stub route that returns a
     /// 501 to make the binding observable without changing behavior.
     pub async fn run(self) -> AcpResult<()> {
-        let auth = AuthConfig {
-            api_key: self.state.config.api_key.clone(),
-            api_keys: self.state.config.api_keys.clone(),
-            jwt_secret: self.state.config.jwt_secret.clone(),
-            jwt_issuers: self.state.config.jwt_issuers.clone(),
-            jwt_audiences: self.state.config.jwt_audiences.clone(),
-        };
+        let auth = AuthConfig::from_server_config(&self.state.config);
         let permits =
             std::sync::Arc::new(tokio::sync::Semaphore::new(self._config.connection_limit));
         let idle = std::time::Duration::from_secs(self._config.idle_timeout_secs);

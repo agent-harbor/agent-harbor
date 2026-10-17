@@ -16,20 +16,55 @@ Re-run the extraction in
 ## On-disk layout
 
 `agy` stores nothing under `~/.antigravity`. Everything lives beneath
-`~/.gemini`:
+`~/.gemini` (or `$GEMINI_DIR`). Conversations live in a **data root**,
+`~/.gemini/<root>`, named by `agy`'s `--app_data_dir` flag:
 
-| Path                                                                                        | Role                                               |
-| ------------------------------------------------------------------------------------------- | -------------------------------------------------- |
-| `~/.gemini/antigravity-cli/antigravity-oauth-token`                                         | Credentials (see below)                            |
-| `~/.gemini/antigravity-cli/history.jsonl`                                                   | Cross-conversation prompt history                  |
-| `~/.gemini/antigravity-cli/cache/conversation_metadata.json`                                | Conversation-to-workspace metadata                 |
-| `~/.gemini/antigravity-cli/agy[-<AH-session-id>].log`                                       | CLI diagnostics and conversation/project binding   |
-| `~/.gemini/antigravity-cli/conversations/<conversation-id>.db`                              | SQLite trajectory store (authoritative)            |
-| `~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/transcript.jsonl` | Plain-text transcript mirror (what AH parses)      |
-| `~/.gemini/antigravity-cli/cache/onboarding.json`                                           | Onboarding completion flags                        |
-| `~/.gemini/config/config.json`                                                              | User settings (`{"userSettings": {...}}`)          |
-| `~/.gemini/config/mcp_config.json`                                                          | MCP server registrations                           |
-| `~/.gemini/config/projects/<project-uuid>.json`, `~/.gemini/projects.json`                  | Project registry (shared with the Antigravity GUI) |
+| Path                                                                                    | Role                                                |
+| --------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `~/.gemini/antigravity-cli/antigravity-oauth-token`                                     | Credentials (see below)                             |
+| `~/.gemini/antigravity-cli/history.jsonl`                                               | Cross-conversation prompt history                   |
+| `~/.gemini/antigravity-cli/cache/conversation_metadata.json`                            | Conversation-to-workspace metadata                  |
+| `~/.gemini/antigravity-cli/agy[-<AH-session-id>].log`                                   | CLI diagnostics and conversation/project binding    |
+| `~/.gemini/<root>/conversations/<conversation-id>.db`                                   | SQLite trajectory store (authoritative)             |
+| `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` | Complete transcript mirror (what conversion parses) |
+| `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`      | **Lossy** transcript mirror: long fields elided     |
+| `~/.gemini/<root>/presence/<conversation-id>.lock`                                      | Held while an `agy` process owns the conversation   |
+| `~/.gemini/antigravity-cli/cache/onboarding.json`                                       | Onboarding completion flags                         |
+| `~/.gemini/config/config.json`                                                          | User settings (`{"userSettings": {...}}`)           |
+| `~/.gemini/config/mcp_config.json`                                                      | MCP server registrations                            |
+| `~/.gemini/config/projects/<project-uuid>.json`, `~/.gemini/projects.json`              | Project registry (shared with the Antigravity GUI)  |
+
+### Data roots: `antigravity-cli` and `antigravity`
+
+Two layouts occur in practice (observed with `agy` 1.3.6 on macOS, 2026-10):
+
+- **Default** (no `--app_data_dir`): `<root>` is `antigravity-cli`, and
+  `~/.gemini/antigravity-cli/brain/<id>/` and `conversations/` are real
+  directories.
+- **`--app_data_dir=antigravity`**: `<root>` is `antigravity`, so the
+  conversation lives at `~/.gemini/antigravity/brain/<id>/` and
+  `~/.gemini/antigravity/conversations/<id>.db`, and
+  `~/.gemini/antigravity-cli/brain/<id>` is a **symlink** into it. Discovery
+  that skips symlinks and scans only `antigravity-cli` sees nothing.
+
+Any other `--app_data_dir` value names another root under `~/.gemini`
+(an absolute value is used as is). Agent Harbor's session-file tooling
+searches `antigravity`, `antigravity-cli`, every root given with
+`--agy-data-dir`, and the `--app_data_dir` of every running `agy` that shares
+the caller's Gemini home; directory discovery follows a symlink only when it
+points into one of those roots, and reports each conversation once
+(`specs/Native-Session-Migration.md` R1).
+
+### Which transcript is lossy
+
+Each `brain/<id>/.system_generated/logs/` holds two transcripts with the same
+steps (one line per step). `transcript.jsonl` **elides long fields** and lists
+the elided names in `truncated_fields`; `transcript_full.jsonl` keeps the
+complete content. For one real conversation they were 8.1 MB and 17.7 MB with
+the same 4,003 steps. Conversion and migration therefore read
+`transcript_full.jsonl` and fall back to `transcript.jsonl` only with a
+lossy-input warning (`--require-full` refuses the fallback). The live recorder
+(`session_watchers/recorder_ingest.rs`) still tails `transcript.jsonl`.
 
 `<conversation-id>` is a v4 UUID. It is _not_ derived from the working
 directory — unlike Claude Code or Grok, `agy` does not encode the cwd into the
@@ -107,16 +142,20 @@ TaskDetails {
 Field 15 of `TaskDetails` is how the mirror below was located: `agy` itself
 records the transcript path in the trajectory.
 
-**Agent Harbor does not parse this store.** The schema carries no version tag,
-so any `agy` release may silently renumber fields; and writing valid protobuf
-steps (needed for session forking) would require reproducing `GenerationInfo`
-and `StatusHistory` invariants we cannot verify. The mirror below is a
-supported, stable-enough surface and is what the watcher and writer target.
+**Agent Harbor does not parse the step payloads in this store.** The schema
+carries no version tag, so any `agy` release may silently renumber fields; and
+writing valid protobuf steps (needed for session forking) would require
+reproducing `GenerationInfo` and `StatusHistory` invariants we cannot verify.
+The transcript mirrors below are a supported, stable-enough surface and are
+what the watcher and writer target. Passing the `.db` itself to
+`ah session-file` resolves to the conversation's transcript; a SQLite file is
+never parsed as JSONL.
 
-### 2. `brain/<id>/.system_generated/logs/transcript.jsonl` (what AH parses)
+### 2. `brain/<id>/.system_generated/logs/transcript_full.jsonl` and `transcript.jsonl` (what AH parses)
 
-One JSON object per line, appended in step order. Full key set observed across
-44,481 entries:
+One JSON object per line, appended in step order; both files share the format,
+and only `transcript.jsonl` elides long fields (see "Which transcript is
+lossy" above). Full key set observed across 44,481 entries:
 
 | Key                | Presence        | Type    | Notes                                                       |
 | ------------------ | --------------- | ------- | ----------------------------------------------------------- |
@@ -128,7 +167,7 @@ One JSON object per line, appended in step order. Full key set observed across
 | `content`          | 39,768 / 44,481 | string  | Free text; shape varies by `type`                           |
 | `tool_calls`       | 7,909           | array   | Only on `PLANNER_RESPONSE`                                  |
 | `thinking`         | 1,001           | string  | Only on `PLANNER_RESPONSE`                                  |
-| `truncated_fields` | 1,903           | array   | Names of fields elided for length                           |
+| `truncated_fields` | 1,903           | array   | Names of fields elided for length (`transcript.jsonl` only) |
 | `error`            | 35              | string  | Only on `ERROR_MESSAGE`                                     |
 
 #### `type` values (observed frequency)
@@ -325,6 +364,6 @@ confined to one module and gated on a tested-version allowlist.
 - `has_subtrajectory` / `parent_references` model sub-agent trajectories. The
   transcript mirror flattens them into `INVOKE_SUBAGENT` entries, so AH sees the
   dispatch but not the sub-agent's own steps.
-- `truncated_fields` marks elided content. A forked session replayed from a
-  truncated transcript is lossy; the writer records this in the fork metadata
-  rather than pretending fidelity.
+- `truncated_fields` marks content elided in `transcript.jsonl`. A session
+  converted or forked from it is lossy; prefer `transcript_full.jsonl`, which
+  carries the same steps without elision.

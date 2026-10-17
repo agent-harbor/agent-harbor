@@ -384,11 +384,17 @@ pub async fn drop_executors_not_accepting_placements(
 ///
 /// A session whose agent was named DIRECTLY is untouched: the caller already
 /// knows what it asked for, and blanking it would tell no one anything.
+///
+/// An operation's EXECUTION session (`sdk.execution`) runs no agent at all, so
+/// the agent its record carries for shape is withheld the same way: showing it
+/// would claim an agent ran.
 pub fn redact_tier_backed_agent(
     labels: &std::collections::HashMap<String, String>,
     agent: Option<String>,
 ) -> Option<String> {
-    if labels.contains_key(TIER_LABEL) {
+    if labels.contains_key(TIER_LABEL)
+        || labels.contains_key(crate::task_operations::EXECUTION_LABEL)
+    {
         None
     } else {
         agent

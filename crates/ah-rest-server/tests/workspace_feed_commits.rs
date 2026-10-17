@@ -183,7 +183,7 @@ async fn sweep(
 
 async fn events_after(db: &Database, workspace: &str, after: i64) -> Vec<FeedEvent> {
     WorkspaceFeedStore::new(db.pool())
-        .read_after(workspace, after, 10_000)
+        .read_after(ORG, workspace, after, 10_000)
         .await
         .expect("read")
 }
@@ -451,7 +451,7 @@ async fn ref_updates_once_on(log: &mut FailureLog, fixture: &Fixture, backend: &
         RepositorySweep::default(),
         "a second sweep records nothing again"
     );
-    let before_restart = WorkspaceFeedStore::new(db.pool()).head(&workspace).await.unwrap();
+    let before_restart = WorkspaceFeedStore::new(db.pool()).head(ORG, &workspace).await.unwrap();
 
     // Restart: a new producer over a reopened database and the same cache.
     drop(producer);
@@ -672,7 +672,7 @@ async fn the_periodic_sweep_records_a_push() {
         std::time::Duration::from_millis(50),
     );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !store().is_baselined(&workspace, "product").await.expect("baseline state") {
+    while !store().is_baselined(ORG, &workspace, "product").await.expect("baseline state") {
         assert!(
             std::time::Instant::now() < deadline,
             "the sweep never took a baseline"
@@ -697,4 +697,397 @@ async fn the_periodic_sweep_records_a_push() {
     let _ = sweeper.await;
     log.record(format_args!("{events:#?}"));
     assert_eq!(count(&events, kinds::COMMIT, &late), 1);
+}
+
+/// Whether this host can run the session sandbox the sweep plans in
+/// (unprivileged user, mount, PID and network namespaces). Records a tracked
+/// skip when it cannot, as the materializer's own end-to-end tests do.
+#[cfg(target_os = "linux")]
+fn sandbox_available(log: &mut FailureLog) -> bool {
+    let probe = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--pid",
+            "--net",
+            "--fork",
+            "true",
+        ])
+        .output();
+    match probe {
+        Ok(output) if output.status.success() => true,
+        other => {
+            let reason = format!("host cannot create unprivileged user namespaces: {other:?}");
+            log.record(format_args!("{reason}"));
+            ci_skip_tracker::record_skipped_test(&ci_skip_tracker::current_test_name(), &reason);
+            false
+        }
+    }
+}
+
+/// EP17 deliverable 3: a real server started over an enrolled workspace
+/// sweeps the branches its plain Git membership tracks, without being asked.
+///
+/// The workspace (real bare remotes, `ah_repo::test_helpers::multi_repo`)
+/// declares three repositories in one project: `alpha` with
+/// `track = ["main"]`, `beta` at the branch `ref = "develop"` (tracked by
+/// default) and `gamma` pinned to the tag `v1` (tracked by nothing). It is
+/// enrolled in the server's catalog at the membership commit, and that commit
+/// is resolved into the server's project materializer directory, as
+/// `ah workspace materialize` or a launch records it. The server is the
+/// production one (`DefaultServerDependencies`, `Server::with_state`) with a
+/// short sweep interval; nothing in the test calls the producer.
+///
+/// After the baseline of the two tracked repositories, pushes to
+/// `alpha/main` and `beta/develop` appear in the log as their `commit` and
+/// `branch.advanced` events, while a push to `alpha`'s untracked `feature`
+/// branch and to `gamma` record nothing.
+///
+/// # Mocks
+///
+/// None. The task controller is never used (no task is created).
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_feed_server_sweeps_declared_branches() {
+    use ah_local_db::{
+        AcceptedSource, DEFAULT_TENANT_ID, Enrollment, EnrollmentState, SourceKind,
+        WorkspaceCatalog,
+    };
+    use ah_project_materializer::protocol::{PROTOCOL_VERSION, SourceSpec};
+    use ah_project_materializer::registry::{DescriptorOrigin, ProjectMaterializerDescriptor};
+    use ah_project_materializer::{
+        PreparerDirs, PreparerOptions, ProjectMaterializerClient, ProjectMaterializerPreparer,
+        capability,
+    };
+    use ah_repo::test_helpers::multi_repo::WorkspaceFixture;
+    use ah_rest_server::config::ServerConfig;
+    use ah_rest_server::dependencies::DefaultServerDependencies;
+    use ah_rest_server::server::Server;
+    use std::time::{Duration, Instant};
+
+    let mut log = FailureLog::new("workspace-feed", "e2e_feed_server_sweeps_declared_branches");
+    // The sweep reports why a workspace or repository is skipped through
+    // tracing; on failure nextest shows this stderr.
+    {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        use tracing_subscriber::util::SubscriberInitExt as _;
+        let targets = tracing_subscriber::filter::Targets::new()
+            .with_target("ah_rest_server::workspace_feed", tracing::Level::DEBUG)
+            .with_target(
+                "ah_rest_server::workspace_feed_sweep",
+                tracing::Level::DEBUG,
+            )
+            .with_target("ah_project_materializer", tracing::Level::DEBUG);
+        let _ = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .with(targets)
+            .try_init();
+    }
+    if !sandbox_available(&mut log) {
+        return;
+    }
+    let fixture = WorkspaceFixture::builder()
+        .member("alpha")
+        .member("beta")
+        .member("gamma")
+        .project("all", &["alpha", "beta", "gamma"])
+        .build()
+        .expect("workspace fixture");
+    let home = fixture.base.join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    // SAFETY: nextest runs each test in its own process; set before the
+    // server's threads read the environment.
+    unsafe {
+        std::env::set_var("HOME", &home);
+        std::env::set_var("GIT_CONFIG_GLOBAL", fixture.git_config());
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_TERMINAL_PROMPT", "0");
+    }
+    let member = |name: &str| fixture.member(name).expect("member");
+    let fx_git = |dir: &Path, args: &[&str]| fixture.git(dir, args).expect("git");
+    let url = |name: &str| fixture.remote(name).expect("remote").url.clone();
+    fx_git(
+        &member("beta"),
+        &["push", "--quiet", "origin", "HEAD:refs/heads/develop"],
+    );
+    fx_git(&member("gamma"), &["tag", "v1"]);
+    fx_git(
+        &member("gamma"),
+        &["push", "--quiet", "origin", "refs/tags/v1"],
+    );
+    let membership = format!(
+        "[repositories.alpha]\npath = \"alpha\"\nurl = \"{}\"\nref = \"main\"\n\
+         track = [\"main\"]\n\n\
+         [repositories.beta]\npath = \"beta\"\nurl = \"{}\"\nref = \"develop\"\n\n\
+         [repositories.gamma]\npath = \"gamma\"\nurl = \"{}\"\nref = \"v1\"\n\n\
+         [projects.all]\nrepositories = [\"alpha\", \"beta\", \"gamma\"]\n",
+        url("alpha"),
+        url("beta"),
+        url("gamma"),
+    );
+    let accepted = fixture
+        .commit_files(
+            &fixture.root,
+            &[(".agents/projects.toml", &membership)],
+            "membership",
+        )
+        .expect("commit the membership");
+    log.record(format_args!("membership at {accepted}:\n{membership}"));
+
+    // The server's project materializer directory, with the accepted commit
+    // resolved into it by the built-in plain Git materializer `ah` serves.
+    let server_dir = tempfile::tempdir().expect("server dir");
+    let materializer_dir = server_dir.path().join("project-materializer");
+    let dirs = PreparerDirs {
+        cache_dir: materializer_dir.join("cache"),
+        state_dir: materializer_dir.join("state"),
+    };
+    let ah = ah_test_paths::require_executable("ah");
+    let descriptor = ProjectMaterializerDescriptor {
+        id: "plain-git".to_string(),
+        argv: vec![
+            ah.display().to_string(),
+            "__project-materializer".to_string(),
+            "plain-git".to_string(),
+        ],
+        protocol_version: PROTOCOL_VERSION,
+        config: None,
+        required_capabilities: vec![
+            capability::NETWORK_FETCH.to_string(),
+            capability::CREDENTIALS_REPOSITORY.to_string(),
+        ],
+        origin: DescriptorOrigin::Builtin,
+    };
+    let snapshot = ProjectMaterializerPreparer::new(
+        ProjectMaterializerClient::new(descriptor).expect("client"),
+        dirs,
+        PreparerOptions::default(),
+    )
+    .resolve(&SourceSpec {
+        repository: fixture.root.display().to_string(),
+        revision: accepted.clone(),
+    })
+    .await
+    .expect("resolve the accepted commit");
+    assert_eq!(
+        snapshot.source.commit, accepted,
+        "the snapshot is of the accepted commit"
+    );
+
+    // A real server over a fresh database, with the workspace enrolled at
+    // the accepted commit (organization level, as a single-tenant server's
+    // callers are).
+    let mut config = ServerConfig {
+        database_path: server_dir.path().join("server.sqlite").display().to_string(),
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        workspace_feed_sweep_interval: Duration::from_millis(200),
+        ..Default::default()
+    };
+    config.execution.project_materializer_dir = Some(materializer_dir.clone());
+    let state = DefaultServerDependencies::new_read_only(config.clone())
+        .await
+        .expect("dependencies")
+        .into_state();
+    let workspace = ah_core::workspace::WorkspaceUid::generate().as_str().to_string();
+    {
+        let source = AcceptedSource {
+            kind: SourceKind::Root,
+            repository: Some(".".to_string()),
+            path: Some(".agents/workspace.toml".to_string()),
+            revision: Some(accepted.clone()),
+        };
+        let mut tx = state.db.begin_tenant_tx(DEFAULT_TENANT_ID).await.expect("tx");
+        WorkspaceCatalog::create(tx.as_mut(), DEFAULT_TENANT_ID, None, &workspace, "feed")
+            .await
+            .expect("catalog row");
+        WorkspaceCatalog::enroll(
+            tx.as_mut(),
+            DEFAULT_TENANT_ID,
+            None,
+            &workspace,
+            Enrollment {
+                name: "feed",
+                source: &source,
+                principal: "admin",
+                state: EnrollmentState::Enrolled,
+            },
+        )
+        .await
+        .expect("enroll");
+        tx.commit().await.expect("commit");
+    }
+    let db = Arc::clone(&state.db);
+    let server = Server::with_state(config, state).await.expect("server");
+    let bound = server.bind().await.expect("bind");
+    let serving = tokio::spawn(async move {
+        let _ = bound.serve().await;
+    });
+
+    // Vacuity guard: the server baselines both tracked repositories on its
+    // own, and only those.
+    let store = WorkspaceFeedStore::new(db.pool());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let alpha = store.is_baselined(DEFAULT_TENANT_ID, &workspace, "alpha").await.unwrap();
+        let beta = store.is_baselined(DEFAULT_TENANT_ID, &workspace, "beta").await.unwrap();
+        if alpha && beta {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server never baselined the tracked repositories (alpha={alpha}, beta={beta})"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let alpha_tips = store.ref_tips(DEFAULT_TENANT_ID, &workspace, "alpha").await.unwrap();
+    let beta_tips = store.ref_tips(DEFAULT_TENANT_ID, &workspace, "beta").await.unwrap();
+    log.record(format_args!(
+        "baseline alpha={alpha_tips:?} beta={beta_tips:?}"
+    ));
+    assert_eq!(
+        alpha_tips.keys().collect::<Vec<_>>(),
+        vec!["main"],
+        "alpha tracks main"
+    );
+    assert_eq!(
+        beta_tips.keys().collect::<Vec<_>>(),
+        vec!["develop"],
+        "beta tracks develop"
+    );
+    assert!(
+        !store.is_baselined(DEFAULT_TENANT_ID, &workspace, "gamma").await.unwrap(),
+        "a repository pinned to a tag is not followed"
+    );
+
+    // Pushes: two to tracked branches, two that nothing tracks.
+    let commit_push = |name: &str, file: &str, refspec: &str| {
+        let dir = member(name);
+        let commit = fixture
+            .commit_files(
+                &dir,
+                &[(file, &format!("{name} {file}\n"))],
+                &format!("{name} {file}"),
+            )
+            .expect("commit");
+        fx_git(&dir, &["push", "--quiet", "origin", refspec]);
+        commit
+    };
+    let untracked = commit_push("alpha", "feature.txt", "HEAD:refs/heads/feature");
+    fx_git(&member("alpha"), &["reset", "--quiet", "--hard", "HEAD~1"]);
+    let alpha_main = commit_push("alpha", "main.txt", "HEAD:refs/heads/main");
+    let beta_develop = commit_push("beta", "develop.txt", "HEAD:refs/heads/develop");
+    let gamma_main = commit_push("gamma", "main.txt", "HEAD:refs/heads/main");
+
+    let events = loop {
+        let events = events_after(&db, &workspace, 0).await;
+        let advanced = events
+            .iter()
+            .filter(|e| e.kind == kinds::BRANCH_ADVANCED)
+            .filter_map(|e| e.artifact.repository.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        if advanced.contains("alpha") && advanced.contains("beta") {
+            break events;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the server never recorded the tracked pushes: {events:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    // One more sweep interval, so an untracked push recorded late would show.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let events = {
+        let later = events_after(&db, &workspace, 0).await;
+        assert!(later.len() >= events.len());
+        later
+    };
+    serving.abort();
+    let _ = serving.await;
+    log.record(format_args!("{events:#?}"));
+
+    assert_eq!(
+        count(&events, kinds::COMMIT, &alpha_main),
+        1,
+        "alpha/main's commit"
+    );
+    assert_eq!(
+        count(&events, kinds::COMMIT, &beta_develop),
+        1,
+        "beta/develop's commit"
+    );
+    let mut advanced: Vec<(String, String)> = events
+        .iter()
+        .filter(|e| e.kind == kinds::BRANCH_ADVANCED)
+        .map(|e| {
+            (
+                e.artifact.repository.clone().unwrap_or_default(),
+                e.artifact.ref_name.clone().unwrap_or_default(),
+            )
+        })
+        .collect();
+    advanced.sort();
+    assert_eq!(
+        advanced,
+        vec![
+            ("alpha".to_string(), "main".to_string()),
+            ("beta".to_string(), "develop".to_string()),
+        ],
+        "exactly one advance per tracked push, and none of an untracked branch"
+    );
+    for (what, commit) in [("alpha/feature", &untracked), ("gamma/main", &gamma_main)] {
+        assert!(
+            events.iter().all(|e| e.artifact.commit_sha.as_deref() != Some(commit.as_str())),
+            "{what}'s commit is recorded although nothing tracks it"
+        );
+    }
+    assert!(
+        events.iter().all(|e| e.artifact.repository.as_deref() != Some("gamma")),
+        "gamma is not followed"
+    );
+    assert!(
+        events.iter().all(|e| e.artifact.ref_name.as_deref() != Some("feature")),
+        "alpha's feature branch is not followed"
+    );
+}
+
+/// A multi-tenant server's sweep (`RepositoryUrlPolicy::NetworkOnly`) never
+/// fetches a local repository: the same bare remote that a single-tenant
+/// sweep baselines, named by its path or a `file://` URL, is refused, and
+/// nothing is recorded for it.
+#[tokio::test]
+async fn a_network_only_sweep_refuses_local_repositories() {
+    use ah_rest_server::workspace_feed::RepositoryUrlPolicy;
+    let mut log = FailureLog::new("workspace-feed", "network_only_sweep");
+    let fixture = fixture().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Backend::Sqlite(dir.path().join("feed.sqlite")).open().await;
+    let workspace = workspace_uid();
+    let by_path = tracked(&fixture, &workspace, &["main"]);
+    let mut by_file_url = by_path.clone();
+    by_file_url.repository = "file-url".into();
+    by_file_url.url = format!("file://{}", fixture.remote.display());
+
+    let hosted = CommitProducer::new(db.clone(), fixture.cache.path())
+        .with_url_policy(RepositoryUrlPolicy::NetworkOnly);
+    let reports = hosted.sweep(&[by_path.clone(), by_file_url.clone()]).await;
+    log.record(format_args!("{reports:?}"));
+    for report in &reports {
+        let error = report.outcome.as_ref().expect_err("a local repository is refused");
+        assert!(
+            error.to_string().contains("is not fetched by this server"),
+            "{}: {error}",
+            report.repository
+        );
+    }
+    let store = WorkspaceFeedStore::new(db.pool());
+    for repository in ["product", "file-url"] {
+        assert!(
+            !store.is_baselined(ORG, &workspace, repository).await.unwrap(),
+            "{repository} was recorded"
+        );
+    }
+    // Control: the single-tenant policy sweeps the same repository.
+    let local = CommitProducer::new(db.clone(), fixture.cache.path());
+    assert!(sweep(&mut log, &local, &by_path).await.baselined);
 }

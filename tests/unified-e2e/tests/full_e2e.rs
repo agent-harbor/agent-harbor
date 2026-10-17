@@ -175,6 +175,7 @@ async fn create_task(
         .context("Failed to parse workspace as URL")?;
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -387,6 +388,7 @@ async fn create_task_with_parent(
         .context("Failed to parse workspace as URL")?;
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -1023,6 +1025,7 @@ async fn create_agent_harbor_task(
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

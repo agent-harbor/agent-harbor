@@ -670,6 +670,20 @@ POST   /api/v1/notifications/{id}/reassign       body: { recipient: Notification
 GET    /api/v1/notifications/{id}/deliveries
 ```
 
+**A response to a notification an agent raised is a message addressed to that agent.**
+When `/respond` records a response to a notification whose source names the raising
+agent session (`automation { session_id }` — what `ah agent command message` to a human
+records — or `delegated_agent { session_id }`), and no in-flight `publish_and_await` is
+blocked on it, the handler appends a `notification.responded` pointer to that session's
+agent notification queue: the authenticated responder (from the request's principal;
+"no authenticated identity" on a single-user daemon), the notification id, the
+correlation id the raising command printed, and `ah agent command reply <id>` as the
+retrieval command — never the response itself
+([Agent-Notification-Channel.md § 3](Agent-Notification-Channel.md#3-messages-addressed-to-this-agent)).
+When an awaiter consumed the response, the raising command hands the answer back
+itself, so no pointer is added. `manager_agent { session_id }` is excluded: the
+suggestion path records the _target_ session there, not a session that raised anything.
+
 ### Sink Registry
 
 ```

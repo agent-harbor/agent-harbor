@@ -260,10 +260,22 @@ confirmation mail during credential setup
 - Self-hosted (OSS): an address template in configuration, e.g.
   `"{slug}.{purpose}@ah.example.com"`; a single-user deployment may drop the
   slug (`"{purpose}@ah.example.com"`) or use plus-addressing on an existing
-  mailbox (`"agents+{slug}.{purpose}@example.com"`).
-- Slugs are `[a-z0-9-]`; `.` separates slug and purpose, so the local part
-  always parses unambiguously; comparison is case-insensitive; the local part
-  stays within 64 characters (RFC 5321).
+  mailbox (`"agents+{slug}.{purpose}@example.com"`; slug-less
+  `"agents+{purpose}@example.com"` combines both).
+- Configuration: exactly one of `inbound-email.mail-domain` (hosted shape) or
+  `inbound-email.address-template` (self-hosted); setting both is an error and
+  setting neither means the deployment has no inbound mailboxes — there is no
+  built-in default domain. The template grammar is
+  `[<mailbox>+]["{slug}."]"{purpose}"@<domain>`: `{purpose}` is required and ends
+  the local part, `{slug}` is optional and followed directly by `.`, the only
+  literal text is a plus-addressing mailbox prefix, and the domain carries no
+  placeholders. See [Configuration.md §`[inbound-email]` Section](Configuration.md#inbound-email-section).
+- Slugs and purpose names are `[a-z0-9-]`; `.` separates slug and purpose, so the
+  local part always parses unambiguously (under a slug-less template a `.` in the
+  local part is simply invalid); comparison is case-insensitive (addresses are
+  normalised to lowercase); the local part stays within 64 octets
+  ([RFC 5321 §4.5.3.1.1](https://www.rfc-editor.org/rfc/rfc5321#section-4.5.3.1.1)) —
+  an address that would exceed it is refused when minted, not truncated.
 - Per-user subdomains (`{purpose}@{slug}.{mail-domain}`) are deliberately not
   used: for receive-only mailboxes they are cosmetic, and mail providers cap or
   forbid per-subdomain/wildcard routing.
@@ -272,7 +284,15 @@ confirmation mail during credential setup
 are acceptable only where the handler also authenticates the sender (sender
 allowlist, DKIM/DMARC). Purposes that carry credentials embed a high-entropy,
 rotatable token — `alice.login-<token>@mail.agent-harbor.com` — and are
-handled by the single-use correlation engine (`email_link`).
+handled by the single-use correlation engine (`email_link`). The token is 128
+bits from a cryptographically secure random generator, encoded as lowercase
+base32hex without padding
+([RFC 4648 §7](https://www.rfc-editor.org/rfc/rfc4648#section-7)) — 26
+characters of `[0-9a-v]`, inside the purpose charset — which leaves 31 octets
+for the slug under the default template. The `login` purpose name is reserved:
+`login` without a valid token is refused rather than treated as a guessable
+purpose. Implementation: `ah_credentials::inbound_address` (format, template,
+parser) and `email_link::InboundAddress` (mint and rotate).
 
 **The routing key is the envelope recipient**, not the `To:` header: mail a
 user forwards with a mail-provider filter keeps the user's own address in
@@ -303,21 +323,478 @@ X-AH-Signature: keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>
   infrastructure state.
 - Responses: `202` accepted for processing; `400` malformed; `401` signature
   failure; `413` over the size limit; `5xx` retryable (adapters retry with
-  backoff; the nonce makes retries safe to deduplicate).
+  backoff; the nonce makes retries safe to deduplicate). A `429` from the
+  server's front-door rate limiting is retryable like a `5xx`.
+- **Rate limits.** A request whose `X-AH-Signature` names a configured,
+  unrevoked key with a timestamp inside the window (the checks of step 2
+  below, made before the body is read) is counted per adapter key against
+  `inbound-email.adapter-requests-per-minute` (default 3000): an adapter such
+  as an Email Worker or a Lambda function sends its requests from egress
+  addresses shared with other tenants of its platform, so a per-IP limit would
+  refuse legitimate bursts. Every other
+  request to the route, and every relay webhook request, is counted per client
+  IP (`X-Forwarded-For`) against the server's general limit (default 60 a
+  minute) — not under the synthetic default tenant the tenant middleware gives
+  tenant-exempt routes, which would pool all unauthenticated callers. The HMAC
+  covers the body and is checked later, so a party that knows a key id (key
+  ids are not secret) can spend that key's allowance with requests that are
+  then refused `401`; it cannot get a message accepted, and the adapter
+  retries the `429`. Implementation: `middleware::rate_limit`
+  (`RateLimitState::bucket_for`), `InboundEmailApi::rate_limit_key_id`.
+
+Implementation: `ah_rest_server::inbound_email` (request verification, keys,
+replay store, dispatch seam), `handlers::inbound_email` (the route),
+`ah_bot_manager::adapters::email::authentication` (DKIM / DMARC). The rest of
+this part is the precise contract an adapter implements.
+
+**Request headers.** Header values are UTF-8 without control characters;
+surrounding spaces and tabs are not part of a value.
+
+| Header               | Occurrence                | Value                                                                                                                                                                                                                                                                                                                    |
+| -------------------- | ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Content-Type`       | once                      | `message/rfc822` (parameters are ignored)                                                                                                                                                                                                                                                                                |
+| `X-AH-Envelope-To`   | 1 to 50, one address each | one envelope recipient (RCPT TO) per field, in the order the provider reported them; a field holds a single `local@domain` of at most 254 octets, not a list. More recipients go in several requests, each with its own nonce (HTTP servers cap header counts; an Email Worker sees one recipient per invocation anyway) |
+| `X-AH-Envelope-From` | at most once              | MAIL FROM; empty, `<>` or absent for the null reverse-path                                                                                                                                                                                                                                                               |
+| `X-AH-Received-At`   | once                      | when the provider received the message, [RFC 3339](https://www.rfc-editor.org/rfc/rfc3339)                                                                                                                                                                                                                               |
+| `X-AH-Signature`     | once                      | `keyid=<id>, ts=<unix>, nonce=<random>, sig=<hex>` — comma-separated, optional spaces, each parameter exactly once in any order, no other parameters                                                                                                                                                                     |
+
+- `keyid`: 1-64 characters of `[A-Za-z0-9._-]`.
+- `ts`: the signing time in Unix seconds, 1-12 decimal digits.
+- `nonce`: 16-128 characters of `[A-Za-z0-9_-]`, chosen randomly (at least 96
+  bits) **once per delivery** and kept for every retry of that delivery.
+- `sig`: the HMAC-SHA256 ([RFC 2104](https://www.rfc-editor.org/rfc/rfc2104))
+  of the canonical signing string under the adapter key, as 64 hex digits.
+
+**Canonical signing string.** These fields joined by a single LF (`0x0A`), with
+no trailing LF; header values as sent (trimmed of surrounding spaces and tabs):
+
+```
+AH-INBOUND-EMAIL-V1
+<method>               uppercase: POST
+<path>                 the request path as sent on the request line, without the query string
+<ts>                   the ts= value
+<nonce>                the nonce= value
+<envelope-from>        the X-AH-Envelope-From value as sent, "<>" included (an empty line when absent)
+<received-at>          the X-AH-Received-At value
+<n>                    the number of X-AH-Envelope-To fields, in decimal
+<envelope-to 1>        each X-AH-Envelope-To value, in the order sent
+...
+<envelope-to n>
+<body-sha256>          lowercase hex SHA-256 of the request body
+```
+
+No field can contain a LF, so the string is unambiguous. The adapter key is the
+UTF-8 bytes of the configured secret.
+
+**Test vector.** Key `ah-inbound-email-test-vector-key-0001`; body (CRLF line
+endings) `From: Alice <alice@example.com>\r\nTo: alice@example.com\r\nSubject: Test vector\r\n\r\nHello.\r\n`,
+whose SHA-256 is
+`379d259df14389ab11096caf74595f3f54c750a31e3395b5a88cb42a9cba2032`; `POST
+/api/v1/inbound-email/messages`; `ts=1792065600`;
+`nonce=6f0d3c1e9a8b4f27b5d1c0e2a3f49876`; envelope sender
+`forwarder@example.com`; received at `2026-10-15T12:00:00Z`; recipients
+`alice.login-0123456789abcdefghijklmnoo@mail.agent-harbor.com` then
+`alice.manager@mail.agent-harbor.com`. The canonical string is
+
+```
+AH-INBOUND-EMAIL-V1
+POST
+/api/v1/inbound-email/messages
+1792065600
+6f0d3c1e9a8b4f27b5d1c0e2a3f49876
+forwarder@example.com
+2026-10-15T12:00:00Z
+2
+alice.login-0123456789abcdefghijklmnoo@mail.agent-harbor.com
+alice.manager@mail.agent-harbor.com
+379d259df14389ab11096caf74595f3f54c750a31e3395b5a88cb42a9cba2032
+```
+
+and the signature is
+`sig=b06684f85e7f29c832f372c8160efbb0f6c2ecc8fc8331592c947cd8ebdc8bf1`. The
+request digest (below) is
+`e522e18c71e188b2848655963ecb4103ced9cee95fc07dab72289a85b8293bd5`.
+`test_inbound_message_api_signing_string_vector`
+(`crates/ah-rest-server/tests/inbound_email_api.rs`) asserts these values.
+
+**Verification order.** Nothing about the message is examined before the
+request is authenticated:
+
+1. `Content-Type`, `X-AH-Signature` and the envelope headers are checked for
+   form: `400` (a missing `X-AH-Signature` is `401`).
+2. The key must be configured and not revoked, and `ts` within the window of
+   the server clock (`inbound-email.signature-window-seconds`, default ±300 s):
+   otherwise `401`. The body has not been read yet.
+3. The body is read up to `inbound-email.max-message-bytes` (default 25 MiB,
+   Cloudflare Email Routing's maximum message size; the existing relay webhooks
+   inherit the 2 MiB default of the HTTP framework): `413` beyond it, whether
+   declared by `Content-Length` or discovered while a chunked body streams. An
+   empty body is `400`. The HMAC is then compared in constant time: `401` on
+   mismatch.
+4. The nonce is claimed (retry semantics below).
+5. The body must parse as an RFC 5322 message with a header section (`400`);
+   the sender is verified (below) and the recipients routed through the address
+   model.
+6. The message is handed to the dispatch seam: `202 {"status":"accepted"}`.
+
+Every `401` has the same body (`{"error":"unauthorized"}`); the reason is
+logged with the key id, never the secret. `400`, `413` and `503` bodies carry a
+diagnostic. `503` carries `Retry-After`.
+
+**Retries and replays.** The replay store holds one claim per `(keyid, nonce)`
+with the **request digest** — the lowercase hex SHA-256 of the canonical
+signing string without its `<ts>` line, which identifies a delivery regardless
+of when it was signed:
+
+- a fresh nonce is claimed and the request processed;
+- the same nonce with the same digest, after the delivery was accepted, is
+  answered `202 {"status":"duplicate"}` without reprocessing — an identical
+  retry, a retry re-signed with a fresh `ts`, and a replay of captured bytes
+  within the window all land here and have no effect;
+- the same nonce with a different digest (other body, recipients, sender or
+  receipt time) is a replayed nonce: `401`;
+- the same nonce and digest while the first request is still being processed
+  is `503` (retry later);
+- a request answered `5xx` releases its claim, so the retry is processed; one
+  refused `400`/`401`/`413` before the claim never consumes the nonce. A claimed
+  request is processed to completion even if the adapter disconnects, so its
+  claim is always settled.
+
+A claim expires `signature-window-seconds` after the later of `ts` and its
+arrival — past the last instant a request with that `ts` could pass step 2 —
+and expired claims are pruned on later claims, so the store stays bounded by
+the request rate times the window. A retry after expiry needs a fresh `ts` and
+is processed again; dispatch of credential-bearing purposes is single-use
+anyway. Claims live in the server database (`inbound_email_nonces`), so
+replicas that share the hosted PostgreSQL share replay protection, and a
+restart does not reopen the window.
+
+**Adapter keys.** Runtime secrets, never configuration or infrastructure
+state: `AH_INBOUND_EMAIL_KEYS` holds comma-separated `<keyid>=<secret>`
+entries (secrets of 32-512 printable ASCII characters without spaces or commas,
+e.g. `openssl rand -hex 32`); several entries let an adapter rotate without
+downtime. `AH_INBOUND_EMAIL_REVOKED_KEY_IDS` lists key ids that are refused even
+while still listed. On the hosted platform both are variables of the serving
+environment file (allowed by `ah-migrate preflight`). A malformed value stops
+the server from starting; no keys means every request is `401`.
+
+**Sender verification (shared with every raw-message backend).** Agent Harbor
+verifies DKIM ([RFC 6376](https://www.rfc-editor.org/rfc/rfc6376)) itself and
+applies DMARC identifier alignment
+([RFC 7489](https://www.rfc-editor.org/rfc/rfc7489)); SPF is not used, because
+the connecting IP and envelope sender belong to the forwarder or adapter, not
+the author.
+
+- A message is **authenticated** when it has exactly one `From:` field naming
+  exactly one mailbox, and a `DKIM-Signature` whose `d=` is aligned with that
+  domain verifies. The authenticated identity is the `From:` domain — the value
+  `email_link` allowlists check.
+- Alignment follows the domain's DMARC `adkim=`: relaxed when it publishes no
+  policy, strict when the policy lookup failed transiently. Relaxed alignment
+  is approximated without a public-suffix list, by the subset that cannot let
+  one party authenticate as another: the signing domain must equal the From
+  domain or be a parent of it with at least two labels (whoever controls a
+  parent zone controls the child anyway). A signature by a **subdomain** of the
+  From domain is not aligned, because below a public suffix the subdomain
+  belongs to someone else (`user.duckdns.org` must not authenticate
+  `duckdns.org`); sibling subdomains are not aligned either. So the
+  approximation never authenticates a message DMARC would not.
+- The policy is looked up at `_dmarc.<From domain>` and then, if absent, its
+  parents (the DMARCbis DNS tree walk, at most 8 queries); a parent's record
+  applies its `sp=` and its `adkim=`. A message with more than 8
+  `DKIM-Signature` fields is not evaluated (unauthenticated), so one message
+  cannot cost an unbounded number of key lookups and body hashes.
+- An unauthenticated message from a domain whose policy is `p=reject` is
+  dropped (and still answered `202`: a retry cannot change the verdict) —
+  unless DMARC might pass it where the approximation cannot tell: a signature
+  whose domain shares the From domain's last two labels without being aligned
+  here (a Mailgun-style `d=mg.example.com` for `From: …@example.com`), or more
+  signatures than are evaluated. Such a message is delivered with disposition
+  `quarantine` instead. Every other unauthenticated message is delivered
+  marked unauthenticated, with the policy's disposition (`quarantine` / none);
+  handlers that act on mail refuse unauthenticated messages.
+- A transient DNS failure while fetching an aligned signature's key, with no
+  aligned signature passing, is `503` so the adapter retries. A key record
+  that cannot be used (including the empty `p=` of a revoked key) is a
+  permanent failure, not a retry.
+- Signatures with a body-length tag (`l=`) are verified over the signed
+  prefix as RFC 6376 specifies, so content appended after that prefix is not
+  authenticated ([RFC 6376 §8.2](https://www.rfc-editor.org/rfc/rfc6376#section-8.2)).
+  A message whose passing signature domain carries `l=` (conservatively: any
+  evaluated signature of that domain) is still DKIM- and DMARC-authenticated —
+  never dropped on `p=reject` — but is flagged `body_length_limited`, and the
+  authenticated identity handlers trust (`authenticated_domain`) is empty for
+  it. Purpose dispatch therefore treats it as unauthenticated for every
+  purpose. Deciding whether `l=` happens to cover the whole body would take the
+  body canonicalization `cfdkim` keeps private; legitimate senders rarely use
+  `l=`, so the narrower rule costs little.
+- The verifier is `ah_bot_manager::InboundMailAuthenticator`, built on the same
+  `cfdkim` invocation and DMARC record parser the Email Channel uses. Every
+  source of agent-mailbox mail uses it — the inbound message API, the relay
+  webhooks for agent mailboxes and the IMAP source (below) — through one
+  function, `InboundEmailApi::ingest`, which runs this verification, the
+  `p=reject` drop and the hand-off to the dispatch seam. The Email Channel's
+  own transports for a tenant's bot mailbox on the tenant's domain (its
+  per-install IMAP poll loop and `POST /api/v1/chat/email/relay-webhook/{secret}`)
+  are not agent-mailbox sources: they keep that channel's per-install DMARC
+  override over its own DKIM verdict, under the Email Channel's rules.
+
+**The dispatch seam.** An accepted message — raw bytes, envelope recipients
+with their routes (`Mailbox` with slug and purpose, `Invalid` on the mail
+domain, `ForeignDomain`, `Unconfigured`, or `Missing` when an IMAP message
+names no original recipient), envelope sender, receipt time,
+adapter key id, nonce and the authentication result — is handed to an
+`InboundMessageSink`. The server's sink is a bounded in-process queue whose
+receiver purpose dispatch takes once at startup; a full queue is `503`. Purpose
+dispatch consumes the queue and is not part of ingestion. Logs carry recipient
+counts, never addresses, because login addresses are secrets.
+
+**Purpose dispatch.** The server (`ah-rest-server`, and the `ah` daemon,
+which runs the same server) starts the dispatcher when it starts; it drains the
+queue for the server's lifetime. Each envelope recipient of a message is
+dispatched **independently** — its own gate, handler and outcome; a handler
+that fails or panics costs only its own recipient:
+
+| Recipient route                                       | Handler                                                                                                                                                                                                                                                            |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `Mailbox` with `login-<token>`                        | the login mailboxes in front of `email_link`: the token (and slug) must belong to a registered login address, and the message must correlate to an open, unexpired pending login of that address's account — sender domain on its allowlist, subject shape, window |
+| `Mailbox` with a named purpose                        | the Email Channel: the active `email` install whose `bot_email_address` is the recipient, through that install's dispatcher (slash commands, sender bindings, thread replies)                                                                                      |
+| `Invalid`, `ForeignDomain`, `Unconfigured`, `Missing` | none: dropped                                                                                                                                                                                                                                                      |
+
+- **Authentication gate.** Every purpose acts on content, so a recipient
+  reaches a handler only when the message is authenticated over its whole body
+  (`authenticated_domain`): unauthenticated and `body_length_limited` messages
+  are dropped for every purpose. Handlers add their own sender checks — the
+  login purpose accepts only the sender domains the pending login expects (for
+  Claude, `mail.anthropic.com`), the Email Channel only bound senders.
+- **Unknown mailboxes.** A well-formed address with nothing behind it — an
+  unknown purpose or slug (no install claims it; two claiming one mailbox is
+  refused as ambiguous), a login token nobody registered — is dropped.
+- **Tenant boundary.** The recipient address is the only routing key, so the
+  install lookup for a named purpose spans tenants. Tenants therefore cannot
+  claim an agent mailbox of the deployment's mail domain: the IMAP install
+  endpoint (`POST /api/v1/chat/email/install`) refuses such a
+  `bot_email_address`. Provisioning named mailboxes for tenants is not
+  implemented; when it is, it must bind the slug to its tenant.
+- **Shared login state.** The login registry, the pending logins and the
+  login mail held for them live in the server database, not in a process, so
+  any replica sharing it can receive a login mail for a login another replica
+  opened, and a restart loses nothing. The hosted deployment runs several
+  access-point replicas behind one tunnel and an adapter request lands on any
+  of them. Two tables:
+  - `inbound_login_addresses` — one row per registered login address, keyed by
+    `token_sha256`, the lowercase hex SHA-256 of the canonical (lowercase)
+    login token; the token is 128 random bits, so an unsalted hash is not
+    invertible. The row carries the account, the slug (or none under a
+    slug-less template) and when it was registered. Neither the token nor the
+    address is stored. A registration lasts until it is unregistered (the
+    address rotated or the account opted out): the address sits in the user's
+    forwarding filter, so it has no expiry of its own.
+  - `inbound_login_requests` — one row per pending login, keyed by its nonce:
+    account, sender-domain allowlist, subject shape, issue and expiry times
+    (milliseconds of the server clock), and the held mail, if any
+    (`sealed_mail`, `held_at`). A login is consumed, closed or pruned by
+    deleting its row, which deletes its held mail with it.
+
+  Neither table has a tenant column: the receiving path runs before any
+  organization is known (adapters authenticate as the deployment), exactly
+  like the replay store. The token hash is the only key from mail to account,
+  and correlation and consumption are scoped to that account, so account
+  identifiers must be unique across the deployment.
+
+- **Single use.** At most one message is held per pending login: holding is
+  one conditional update of the login's row (`sealed_mail IS NULL`, unexpired),
+  so of two deliveries racing on two replicas one is held and the other is a
+  duplicate; a delivery after the login consumed it is uncorrelated. An
+  unsolicited login mail (no pending login) is never held. The authenticator
+  of the account — on whichever replica runs the login — takes the oldest held
+  mail of that account and consumes its login in one transaction whose
+  conditional delete only one taker can satisfy, so two replicas can never both
+  consume it.
+- **Held mail is encrypted.** The extracted text of a held mail (sender,
+  subject, body, receipt time) is sealed with the key-committing AEAD of
+  `ah-vault-crypto` (XChaCha20-Poly1305), the construction that seals executor
+  credential grants, under the deployment's login mail key, with the login's
+  nonce and account as associated data, so a sealed mail opens only for the row
+  it was sealed for. The key is a runtime secret, `AH_INBOUND_LOGIN_MAIL_KEY`
+  (exactly 32 bytes, hex or base64), shared by every replica and held by no
+  database; it is used for nothing else, so no other component holding a
+  deployment key can open held login mail. On the hosted platform it is a
+  variable of the serving environment file (allowed by `ah-migrate preflight`).
+  A malformed value stops the server.
+  When it is unset, a server whose database is PostgreSQL and that has inbound
+  mailboxes configured refuses to start (replicas could not open each other's
+  mail); any other server seals with a key of its own process, which suffices
+  for one process on SQLite (held mail then does not outlive a restart, and its
+  login expires); when inbound mailboxes are configured it logs a warning
+  naming the variable at startup. A held mail that does not open with the
+  server's key is left in place and expires with its login; until then the
+  account's authenticator reports the key mismatch instead of taking a later
+  held mail of the same account.
+- **Bounded growth.** Every delivery to a registered login address, every
+  login opened and every take deletes the logins whose window has passed,
+  with their held mail, so `inbound_login_requests` is bounded by the logins
+  opened per window. A held mail therefore lives at most until its
+  login is consumed or closed, or until the first login-mailbox operation on
+  any replica after its window ends. `inbound_login_addresses` has no window:
+  it holds one small row (a token hash, an account id, a slug, a time; no
+  content) per address currently registered, and is bounded by the addresses
+  the credential broker keeps registered. The broker therefore unregisters an
+  address when it rotates it, when the account opts out, and when the account
+  is deleted (Credential-Automation CM5); a registration it forgets is never
+  removed by the server, though it carries nothing but routing metadata and
+  accepts mail only while a pending login of that account is open.
+- **Audit.** Every recipient, delivered or dropped, writes one row to the
+  server's audit log (`audit_events`, `event_type` `inbound_email_dispatch`,
+  default tenant): adapter key id (or the source: `imap`, `relay:<provider>`),
+  nonce (or the source's delivery id), recipient position, route, slug and
+  purpose name (`login`, never the token), the sender verdict, the From domain,
+  the receipt time and the outcome (`delivered`, `handler_failed`, or a drop
+  reason such as `unknown_mailbox`, `unknown_login_address`, `uncorrelated`,
+  `duplicate`, `sender_not_allowed`, `unauthenticated`, `body_length_limited`,
+  `foreign_domain`, `invalid_address`, `no_original_recipient`). No row carries message content or a
+  recipient address.
+
+Implementation: `ah_rest_server::inbound_email::dispatch` (the dispatcher, the
+`PurposeHandler` interface, the gate and the audit record),
+`inbound_email::handlers` (login and Email Channel handlers),
+`inbound_email::audit` (the audit-log sink), `ah_credentials::login_mailboxes`
+(the registry of login addresses, pending logins and held login mail — the
+production `LoginLinkInbox` of the login-link authenticator), over
+`ah_local_db::inbound_login_mailboxes` (the two tables, sealing, the atomic
+hold and take).
 
 **Adapters and sources** (downstream processing — DKIM verification by Agent
-Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared, behind
-the `InboundEmailSource` seam):
+Harbor itself, DMARC alignment, parsing, purpose dispatch — is shared through
+`InboundEmailApi::ingest`; setup for self-hosted deployments:
+[docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)):
 
-| Adapter / source                             | How mail reaches Agent Harbor                                                                                                                                      | Fit                                                                                     |
-| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------- |
-| Cloudflare Email Worker                      | Email Routing catch-all on the mail domain → a Worker translates the Cloudflare message (`message.raw`, `message.to`, `message.from`) into the inbound message API | hosted platform (first adapter); self-hosted deployments on a Cloudflare-managed domain |
-| Other thin adapters                          | e.g. an SES receipt-rule Lambda or an MTA delivery hook calling the same API                                                                                       | added when a deployment needs them                                                      |
-| Relay webhooks (Mailgun, SendGrid, Postmark) | existing provider-specific endpoints with the providers' signature schemes; may later move to adapters of the inbound message API                                  | self-hosted deployments already on those providers                                      |
-| IMAP                                         | a dedicated or catch-all mailbox polled over IMAP (`email_imap_source`), inside Agent Harbor                                                                       | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                |
+| Adapter / source                             | How mail reaches Agent Harbor                                                                                                                                                                                               | Fit                                                                                              |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Amazon SES receipt rule + Lambda adapter     | an SES receipt rule whose recipient condition is the mail domain (it matches every address on it) stores the raw message in S3 and invokes a Lambda that posts it, with the envelope recipients, to the inbound message API | hosted platform; self-hosted deployments on AWS                                                  |
+| Cloudflare Email Worker                      | an Email Routing catch-all rule → a Worker translates the Cloudflare message (`message.raw`, `message.to`, `message.from`) into the inbound message API; the catch-all exists only on a zone apex                           | self-hosted deployments whose mail domain is a Cloudflare zone apex (or a plus-address template) |
+| Other thin adapters                          | e.g. an MTA delivery hook calling the same API                                                                                                                                                                              | added when a deployment needs them                                                               |
+| Relay webhooks (Mailgun, SendGrid, Postmark) | deployment-level endpoints `POST /api/v1/inbound-email/relay/{mailgun/mime,sendgrid,postmark}`, each provider's own webhook authentication; raw message required                                                            | self-hosted deployments already on those providers                                               |
+| IMAP                                         | a dedicated catch-all mailbox polled over IMAPS by the server (`[inbound-email.imap]`)                                                                                                                                      | simplest self-hosted setup; Google Workspace / Gmail catch-all mailboxes                         |
 
-**Retention.** Credential-bearing messages are processed and discarded;
-everything else follows the channel's normal retention.
+**The hosted receiver is Amazon SES.** The hosted address model,
+`{slug}.{purpose}@mail.agent-harbor.com`, needs a receiver that accepts every
+address on a subdomain of a zone whose apex mail stays with Google Workspace.
+An SES receipt rule does: a recipient condition naming a domain matches every
+address on that domain
+([Amazon SES: receipt rules](https://docs.aws.amazon.com/ses/latest/dg/receiving-email-receipt-rules-console-walkthrough.html)).
+The hosted rule names exactly `mail.agent-harbor.com`, requires TLS and runs
+the spam scan; it writes the raw message to a private, KMS-encrypted S3 bucket
+with a one-day expiry and invokes a Lambda adapter asynchronously. The adapter
+signs the message under its own adapter key, with a nonce derived from the
+message so that a retry or a replay deduplicates, and posts it to the inbound
+message API. It deletes the stored copy on `202` and keeps it on `401`, `403`,
+`404` or exhausted retries, which go to a failure queue for replay. The
+implementation lives in the `agent-harbor/infra` repository.
+
+Cloudflare Email Routing does not fit the hosted shape: its rules match either
+one literal address or, with the catch-all, every address of the zone, and the
+catch-all exists only for the zone apex
+([Cloudflare: Email Routing addresses](https://developers.cloudflare.com/email-routing/setup/email-routing-addresses/),
+[Cloudflare API: create routing rule](https://developers.cloudflare.com/api/resources/email_routing/subresources/rules/methods/create/));
+a separate zone for the subdomain needs an Enterprise plan
+([Cloudflare: subdomain setup](https://developers.cloudflare.com/dns/zone-setups/subdomain-setup/)).
+On a subdomain it can still serve a plus-address template — one literal rule
+`in@<domain>` and addresses `in+{slug}.{purpose}@<domain>` — which changes the
+address model, so the hosted platform does not use it. The Cloudflare Email
+Worker (`services/cloudflare/inbound-email-worker` in `agent-harbor/infra`)
+remains the reference adapter for self-hosted deployments whose mail domain is
+a Cloudflare apex.
+
+**Relay webhooks.** A deployment whose mail domain's MX points at Mailgun,
+SendGrid or Postmark routes all of the domain's mail to one endpoint per
+provider (`ah_rest_server::inbound_email::relay`). A request is processed as:
+(1) the provider's own webhook authentication with the deployment's secret —
+Mailgun's HMAC over `timestamp + token` within ±5 minutes
+(`AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`), SendGrid's ECDSA signature — which
+SendGrid sends only when a Parse webhook security policy with signature
+verification is attached to the Parse host
+([Securing your Inbound Parse Webhooks](https://www.twilio.com/docs/sendgrid/for-developers/parsing-email/securing-your-parse-webhooks)):
+`X-Twilio-Email-Event-Webhook-Signature` is base64 DER ECDSA P-256 / SHA-256
+over the `X-Twilio-Email-Event-Webhook-Timestamp` value followed by the raw
+body, verified with the policy's public key
+(`AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY`, base64 SubjectPublicKeyInfo),
+and the timestamp must be within ±5 minutes — Postmark's HTTP Basic
+credentials, checked before the body is read
+(`AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`, `<user>:<password>`) — `401`
+otherwise, `404` when the provider is not configured;
+(2) the **raw message**, required: Mailgun posts it as `body-mime` only to a
+route URL ending in `mime` (hence the path), SendGrid as `email` only with
+Inbound Parse's "POST the raw, full MIME message", Postmark as `RawEmail` only
+with the inbound stream's "Include raw email content in JSON payload". A
+payload with parsed fields only is `400`, naming the setting: a message
+rebuilt from parsed fields has no verifiable DKIM signature; (3) the
+**envelope recipients** from the provider's envelope fields — Mailgun
+`recipient`, SendGrid `envelope.to`, Postmark `OriginalRecipient` — never
+`To:`, at most 50, each a single plausible address, routed through the address
+template; (4) `InboundEmailApi::ingest`. Accepted (and DMARC-dropped) mail is
+`200`, as the providers expect; transient failures `503`, which they retry;
+the payload may be up to three times `max-message-bytes` plus 1 MiB (the
+providers add parsed copies), the raw message itself at most
+`max-message-bytes` (`413`). Audit records name the source
+(`adapter_key_id` `relay:mailgun` / `relay:sendgrid` / `relay:postmark`) and a
+random delivery id. Retries are not deduplicated at the door; login mail is
+single-use and the Email Channel deduplicates by `Message-ID`. These routes are
+separate from the Email Channel's per-install relay webhook.
+
+**IMAP source.** A self-hosted deployment can have the server poll one
+**dedicated catch-all mailbox** of its mail domain over IMAPS
+(`[inbound-email.imap]`; password `AH_INBOUND_EMAIL_IMAP_PASSWORD`;
+`ah_rest_server::inbound_email::imap`, `ah_credentials::email_imap_source`).
+IMAP has no envelope, so the routing key is a trace header the receiving
+provider's final delivery agent stamps when it files the message, configured
+as `inbound-email.imap.recipient-header`: `Delivered-To` (default; RFC 9228,
+Gmail / Google Workspace and most delivery agents), `X-Original-To` (Postfix,
+before alias or catch-all rewriting), `Envelope-To` (Exim) or
+`X-Forwarded-To`. A sender can write any of these headers too, and trace
+headers are prepended, so:
+
+- only the **topmost** occurrence of the configured header — the one the
+  final delivery agent added, above anything the sender or a forwarder wrote —
+  is read; a deeper one is never used;
+- there is **no fallback** to another header name: a header the provider does
+  not stamp is wholly sender-controlled;
+- `To:` and `Cc:` are **never** read;
+- a message without the header, or whose topmost one is not exactly one
+  address, gets the route `Missing` and is dropped and audited
+  (`no_original_recipient`, route `missing`).
+
+This is safe only on a dedicated catch-all whose provider stamps the header on
+every delivery; on a shared or personal mailbox, mail that arrived another way
+carries only sender-written headers. A routed address must still be a mailbox
+of the template, and every purpose still requires a DKIM-authenticated sender.
+Each poll opens one authenticated IMAP session and uses it for the whole
+cycle — providers throttle or lock out accounts that log in repeatedly. It
+fetches up to 100 unseen messages without marking them
+(`UID FETCH BODY.PEEK[]`), passes each through `InboundEmailApi::ingest` and marks it
+`\Seen` (`UID STORE`, on the same session) once ingestion decided (accepted,
+DMARC-dropped, or permanently unusable); a transient failure leaves it and the
+rest unseen for the next poll. A session failure mid-cycle (dropped
+connection, timeout) ends the cycle without reconnecting, leaving every
+message not yet marked unseen.
+A crash between dispatch and marking delivers a message twice at most. Audit
+records carry `adapter_key_id` `imap` and `nonce` `uid-<IMAP UID>`. The server
+refuses to start with an invalid `imap` table, without an address template or
+without the password. Login mail from IMAP reaches the same database-backed
+login mailboxes as every other source; there is no in-memory path.
+
+**Retention.** Credential-bearing messages are never kept beyond their use;
+everything else follows the channel's normal retention. The raw message is
+never written to disk by ingestion or dispatch; once every recipient is
+dispatched its buffer is wiped (when the dispatcher holds the only reference).
+For a login mailbox only the parsed text is kept, and only while a pending
+login waits for it: held encrypted in the server database (`sealed_mail`,
+see "Held mail is encrypted" above) until the login's authenticator consumes
+it, then deleted in the same transaction; deleted with its login when the login
+is closed; and deleted when its login's window has passed, at the first
+login-mailbox operation after that on any replica. In memory the text is wiped
+when dropped. Copies the MIME parser makes while extracting the text are freed,
+not wiped.
 
 ### Voice Channel
 

@@ -103,8 +103,10 @@ pub fn session_slow_kind() -> EventKind {
 /// accumulation the allowlist exists to make visible.
 ///
 /// `workflow.milestone_landed` is in the spec's class-2 table and is
-/// deliberately **not** registered: its detector is `ah implement`'s milestone
-/// boundary, which is a later milestone's work.
+/// deliberately **not** registered here: its detector is the milestone
+/// integrity gate, and it is armed by its own registrar,
+/// [`register_workflow_milestone_producer`](crate::agent_session_workflow::register_workflow_milestone_producer),
+/// in the processes that run that gate.
 pub fn register_m3_producers(allowlist: &mut AdmissionAllowlist) {
     allowlist.register(
         session_finished_kind(),
@@ -755,6 +757,24 @@ pub fn human_duration(duration: Duration) -> String {
 pub struct AgentSessionProgress {
     queue: AgentEventQueue,
     source: String,
+    rate_limit_wait_gate: Option<std::sync::Arc<dyn RateLimitWaitGate>>,
+}
+
+/// Whether a session is in a **planned rate/usage-limit wait-out**
+/// (`RAR-AREQ8`, milestone `RAR5`): the automated credential switcher is
+/// holding its turn, or has parked it `Dormant`, until its account's limit
+/// resets. While it waits, the session's watchdogs — the `session.slow`
+/// timer and the anti-halting stall publisher — are paused: a wait the
+/// switcher planned and announced (`SessionWaitingForRateLimitReset`) is not an
+/// unannounced hang.
+///
+/// The durable source of truth is the session's event log; the CLI provides
+/// the implementation that reads it.
+#[async_trait::async_trait]
+pub trait RateLimitWaitGate: Send + Sync {
+    /// The reset time (Unix milliseconds) of the wait-out `session_id` is in,
+    /// or `None` when it is not waiting.
+    async fn waiting_until(&self, org_id: &str, session_id: &str) -> Option<u64>;
 }
 
 impl AgentSessionProgress {
@@ -769,12 +789,39 @@ impl AgentSessionProgress {
         Self {
             queue,
             source: source.into(),
+            rate_limit_wait_gate: None,
+        }
+    }
+
+    /// Pause this publisher's watchdog notifications for sessions in a planned
+    /// rate/usage-limit wait-out ([`RateLimitWaitGate`]).
+    #[must_use]
+    pub fn with_rate_limit_wait_gate(
+        mut self,
+        gate: std::sync::Arc<dyn RateLimitWaitGate>,
+    ) -> Self {
+        self.rate_limit_wait_gate = Some(gate);
+        self
+    }
+
+    /// The reset time of the rate-limit wait-out `session_id` is in, if a
+    /// gate is installed and it is waiting.
+    pub async fn rate_limit_wait(&self, org_id: &str, session_id: &str) -> Option<u64> {
+        match &self.rate_limit_wait_gate {
+            Some(gate) => gate.waiting_until(org_id, session_id).await,
+            None => None,
         }
     }
 
     /// The queue this publisher appends to.
     pub fn queue(&self) -> &AgentEventQueue {
         &self.queue
+    }
+
+    /// The observation point every event this publisher composes names in
+    /// `source`.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// Publish **one** `session.finished` for `run` into `recipient_session`'s
@@ -895,6 +942,11 @@ impl AgentSessionProgress {
         threshold: Duration,
     ) -> Result<Option<NotificationEvent>, QueueError> {
         if elapsed < threshold {
+            return Ok(None);
+        }
+        // A planned rate-limit wait-out is not slowness: the timer is paused
+        // while the subject session waits for its account's reset.
+        if self.rate_limit_wait(org_id, subject_id).await.is_some() {
             return Ok(None);
         }
         let event = NewEvent::substrate(
@@ -1921,8 +1973,8 @@ mod tests {
         );
         assert!(allowlist.kinds_in(AdmissionClass::HaltingAndStalls).is_empty());
         assert!(allowlist.kinds_in(AdmissionClass::MessagesAddressedToThisAgent).is_empty());
-        // The spec's third class-2 kind has no detector in M3, so registering
-        // it would admit a kind nothing can publish.
+        // The spec's third class-2 kind has its own detector (the milestone
+        // integrity gate) and its own registrar, so M3's does not admit it.
         assert!(
             !allowlist.is_admitted(&EventKind::new("workflow.milestone_landed").expect("kind")),
         );

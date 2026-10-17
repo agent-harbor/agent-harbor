@@ -190,6 +190,24 @@ pub fn session_event_to_notification(
         // Click-to-open link spans are a client-side source map (M4); ACP has
         // no surface for them, so emit an empty agent chunk (no visible text).
         ApiSessionEvent::LinkSpans(_) => agent_chunk(""),
+        ApiSessionEvent::SessionWaitingForRateLimitReset(evt) => agent_chunk(&format!(
+            "[rate limit wait-out] {} until {} ({}, {} s)",
+            bytes_to_string(&evt.account),
+            evt.reset_at_ms,
+            bytes_to_string(&evt.mode),
+            evt.wait_seconds
+        )),
+        ApiSessionEvent::SessionRateLimitWaitCompleted(evt) => agent_chunk(&format!(
+            "[rate limit wait-out completed] {} ({})",
+            bytes_to_string(&evt.account),
+            bytes_to_string(&evt.outcome)
+        )),
+        ApiSessionEvent::SessionAccountSwitched(evt) => agent_chunk(&format!(
+            "[account switched] {} -> {} ({})",
+            evt.from_account.as_deref().map(bytes_to_string).unwrap_or_default(),
+            bytes_to_string(&evt.to_account),
+            bytes_to_string(&evt.reason)
+        )),
     };
 
     SessionNotification {
@@ -698,6 +716,19 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        // Account-bearing lifecycle events (`RAR-AREQ6`) travel as the REST
+        // contract's own JSON, so `notification_to_session_event` restores
+        // the exact contract event on the far side.
+        CoreSessionEvent::SessionAccount { event, ts } => {
+            let api = ApiSessionEvent::from_account_event(
+                event,
+                u64::try_from(ts.timestamp_millis()).unwrap_or_default(),
+            );
+            (
+                agent_chunk(&account_event_text(event)),
+                serde_json::to_value(&api).unwrap_or_else(|_| json!({ "type": event.kind() })),
+            )
+        }
     };
 
     SessionNotification {
@@ -1137,10 +1168,14 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "message": evt.message.as_ref().map(|m| bytes_to_string(m)),
             "timestamp": evt.timestamp,
         }),
-        ApiSessionEvent::SessionStarted(evt) => json!({
-            "type": "session_started",
-            "timestamp": evt.timestamp,
-        }),
+        // The account-bearing lifecycle events carry the contract's own JSON
+        // (`associatedAccount`, `llmPolicy`, ...), so the metadata round-trips.
+        ApiSessionEvent::SessionStarted(_)
+        | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
+        | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
+        | ApiSessionEvent::SessionAccountSwitched(_) => {
+            serde_json::to_value(event).unwrap_or_else(|_| json!({}))
+        }
         ApiSessionEvent::SessionAwaitingInput(evt) => json!({
             "type": "session_awaiting_input",
             "request": bytes_to_string(&evt.request),
@@ -1149,6 +1184,7 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
         ApiSessionEvent::SessionResumed(evt) => json!({
             "type": "session_resumed",
             "deliverer": evt.deliverer,
+            "associatedAccount": evt.associated_account.as_deref().map(bytes_to_string),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::SessionEnded(evt) => json!({
@@ -1189,6 +1225,7 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "targetExecutor": bytes_to_string(&evt.target_executor),
             "targetOs": bytes_to_string(&evt.target_os),
             "flushedSeq": evt.flushed_seq,
+            "associatedAccount": evt.associated_account.as_deref().map(bytes_to_string),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::AgentQuestion(evt) => json!({
@@ -1229,6 +1266,44 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "spanCount": evt.spans.len(),
             "timestamp": evt.timestamp,
         }),
+    }
+}
+
+/// The visible text of an account-bearing lifecycle event.
+fn account_event_text(event: &ah_domain_types::SessionAccountEvent) -> String {
+    use ah_domain_types::SessionAccountEvent as E;
+    match event {
+        E::SessionStarted { account, .. } => format!(
+            "[session started] account {}",
+            account.as_deref().unwrap_or("(ambient)")
+        ),
+        E::SessionResumed { account } => format!(
+            "[session resumed] account {}",
+            account.as_deref().unwrap_or("(ambient)")
+        ),
+        E::SessionWaitingForRateLimitReset {
+            account,
+            reset_at_ms,
+            mode,
+            wait_seconds,
+            ..
+        } => format!(
+            "[rate limit wait-out] {account} until {reset_at_ms} ({}, {wait_seconds} s)",
+            mode.as_str()
+        ),
+        E::SessionRateLimitWaitCompleted { account, outcome } => format!(
+            "[rate limit wait-out completed] {account} ({})",
+            outcome.as_str()
+        ),
+        E::SessionAccountSwitched {
+            from_account,
+            to_account,
+            reason,
+            ..
+        } => format!(
+            "[account switched] {} -> {to_account} ({reason})",
+            from_account.as_deref().unwrap_or("(none)")
+        ),
     }
 }
 
@@ -1603,5 +1678,65 @@ mod tests {
                 None => std::env::remove_var("AH_HOME"),
             }
         }
+    }
+}
+
+/// `RAR4`: the account-bearing lifecycle events cross the ACP bridge intact.
+#[cfg(test)]
+mod account_event_tests {
+    use super::*;
+    use ah_domain_types::{AccountLineageReason, SessionAccountEvent, SessionLlmPolicySummary};
+
+    #[test]
+    fn account_events_round_trip_through_acp_notifications() {
+        let policy = SessionLlmPolicySummary {
+            allowed_accounts: Some(vec!["corp-a".into()]),
+            ..Default::default()
+        };
+        let events = [
+            ApiSessionEvent::session_started_bound(
+                Some("corp-a"),
+                Some("anthropic"),
+                Some(&policy),
+                1,
+            ),
+            ApiSessionEvent::session_account_switched(
+                Some("corp-a"),
+                "corp-b",
+                Some("anthropic"),
+                AccountLineageReason::ExecutorMigration,
+                2,
+            ),
+        ];
+        for event in &events {
+            let notification = session_event_to_notification("s", event);
+            assert_eq!(
+                notification_to_session_event(&notification).as_ref(),
+                Some(event)
+            );
+        }
+
+        // The core (TUI / task-manager) projection carries the same event.
+        let core = CoreSessionEvent::SessionAccount {
+            event: SessionAccountEvent::SessionAccountSwitched {
+                from_account: Some("corp-a".into()),
+                to_account: "corp-b".into(),
+                provider: None,
+                reason: AccountLineageReason::ResumeAccountUnavailable,
+            },
+            ts: chrono::DateTime::from_timestamp_millis(3_000).expect("timestamp"),
+        };
+        let notification = task_event_to_notification("s", &core);
+        let restored = notification_to_session_event(&notification).expect("contract event");
+        assert_eq!(
+            restored.account_event(),
+            Some(SessionAccountEvent::SessionAccountSwitched {
+                from_account: Some("corp-a".into()),
+                to_account: "corp-b".into(),
+                provider: None,
+                reason: AccountLineageReason::ResumeAccountUnavailable,
+            })
+        );
+        assert_eq!(restored.timestamp(), 3_000);
     }
 }

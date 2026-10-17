@@ -11,14 +11,30 @@
 //! entries of request `base_seq`, followed by `appended`". The reader
 //! ([`ObservationDecoder`]) reverses it. `stream_id` scopes `seq`, so two
 //! capture processes recorded into one file never resolve each other's bases.
+//!
+//! # Account attribution (RAR1)
+//!
+//! Providers partition prompt caches by upstream account or organization
+//! (`specs/3rd-Party-Agents/Prompt-Caching.md` § "Per-Account Prompt-Cache
+//! Isolation"), so "is this prefix warm?" is only answerable per
+//! `(session_id, upstream_account_fingerprint)`. [`AccountCacheTracker`] keeps
+//! the expected warm-prefix state under exactly that key and produces an
+//! [`AccountCacheAttribution`] for every turn: which account served it, which
+//! one served the previous turn, whether the session switched accounts, and
+//! whether the switch crossed a cache boundary and therefore reset a warm
+//! prefix to cold. Two credentials that share a fingerprint (two API keys of
+//! one organization) are a switch but NOT a cold reset.
+//! [`account_switch_cost_delta`] prices what such a reset costs.
 
 use std::collections::{HashMap, VecDeque};
 
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::prices::PriceTable;
 use crate::prompt::{self, CacheDirectives, CachePoint};
-use crate::usage::UsageDialect;
+use crate::usage::{UsageBreakdown, UsageDialect};
 
 /// Version of the [`CacheObservation`] JSON. Readers refuse other versions.
 pub const OBSERVATION_SCHEMA_VERSION: u32 = 1;
@@ -63,6 +79,12 @@ pub struct CacheObservation {
     pub cache_points: Vec<CachePoint>,
     /// The prefix fingerprint chain.
     pub chain: EncodedChain,
+    /// Which upstream account served the request, and whether reaching it
+    /// crossed a prompt-cache boundary (RAR1). Absent on captures that did
+    /// not know the serving account; optional so observations written before
+    /// this field existed still parse under the same schema version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountCacheAttribution>,
 }
 
 impl CacheObservation {
@@ -152,6 +174,7 @@ impl ObservationEncoder {
             block_count: flat.blocks.len(),
             cache_points,
             chain: encoded,
+            account: None,
         })
     }
 }
@@ -202,6 +225,202 @@ impl ObservationDecoder {
     }
 }
 
+/// The cache-boundary key: one session's prefix as seen by one upstream
+/// account or organization.
+///
+/// `upstream_account_fingerprint` names the provider's cache partition, not
+/// the local credential: the organization / workspace ID where the provider
+/// exposes one, the account ID (`chatgpt-account-id`, Anthropic account UUID)
+/// otherwise, and only as a last resort a hash of the credential itself. Two
+/// local credentials with the same fingerprint share a warm cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCacheKey {
+    pub session_id: String,
+    pub upstream_account_fingerprint: String,
+}
+
+/// The account side of one turn's cache telemetry (RAR1, `RAR-AREQ6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCacheAttribution {
+    pub session_id: String,
+    /// The local credential / account label that served this turn.
+    pub account_id: String,
+    /// The provider cache partition `account_id` belongs to.
+    pub upstream_account_fingerprint: String,
+    /// The account that served the session's previous successful turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_account_id: Option<String>,
+    /// The previous account's cache partition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_upstream_account_fingerprint: Option<String>,
+    /// The serving account differs from the previous turn's.
+    pub account_switched: bool,
+    /// The switch crossed a cache partition while the previous partition held
+    /// a warm prefix for this session and the new one held none: the provider
+    /// must re-write the prefix from scratch.
+    pub cross_account_cache_cold_reset: bool,
+    /// Prefix tokens this session has warm under the SERVING account's
+    /// partition before the turn (what the turn can expect to read).
+    pub expected_warm_prefix_tokens: u64,
+    /// Prefix tokens left warm under the PREVIOUS partition when the session
+    /// moved away from it (zero without a partition change).
+    pub abandoned_warm_prefix_tokens: u64,
+}
+
+/// One turn as the [`AccountCacheTracker`] saw it: the attribution decided
+/// before the response, and the tokens the provider then billed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountCacheTurn {
+    pub attribution: AccountCacheAttribution,
+    pub tokens: UsageBreakdown,
+    /// `cache_read / prompt`, or `None` when the turn had no input tokens.
+    pub cache_hit_ratio: Option<f64>,
+}
+
+/// What the tracker remembers about one `(session, partition)` key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct WarmPrefix {
+    /// Tokens the provider read or wrote on the key's last successful turn:
+    /// the prefix that turn left in the cache.
+    tokens: u64,
+}
+
+/// The account a session last ran on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SessionAccount {
+    account_id: String,
+    upstream_account_fingerprint: String,
+}
+
+/// Expected warm-prefix state keyed by `(session_id,
+/// upstream_account_fingerprint)`, with the per-session account history
+/// needed to tell a switch from a cold reset.
+///
+/// Expiry is deliberately NOT modelled here: whether a same-account prefix
+/// outlived its lifetime is [`crate::CacheClassifier`]'s question (it knows
+/// each cache point's TTL). This type answers only the account question —
+/// would the serving partition have had the prefix at all?
+#[derive(Debug, Default)]
+pub struct AccountCacheTracker {
+    warm: HashMap<AccountCacheKey, WarmPrefix>,
+    current: HashMap<String, SessionAccount>,
+}
+
+impl AccountCacheTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The attribution a turn served by `account_id` / `fingerprint` would
+    /// get now, without recording it. Used for turns that never reached the
+    /// cache (a 403, a 429): they are attributed, but they neither move the
+    /// session to the account nor change any warm state.
+    pub fn attribute(
+        &self,
+        session_id: &str,
+        account_id: &str,
+        upstream_account_fingerprint: &str,
+    ) -> AccountCacheAttribution {
+        let warm_tokens = |fingerprint: &str| {
+            self.warm
+                .get(&AccountCacheKey {
+                    session_id: session_id.to_string(),
+                    upstream_account_fingerprint: fingerprint.to_string(),
+                })
+                .map_or(0, |warm| warm.tokens)
+        };
+        let previous = self.current.get(session_id);
+        let expected_warm_prefix_tokens = warm_tokens(upstream_account_fingerprint);
+        let partition_changed = previous.is_some_and(|previous| {
+            previous.upstream_account_fingerprint != upstream_account_fingerprint
+        });
+        let abandoned_warm_prefix_tokens = match previous {
+            Some(previous) if partition_changed => {
+                warm_tokens(&previous.upstream_account_fingerprint)
+            }
+            _ => 0,
+        };
+        AccountCacheAttribution {
+            session_id: session_id.to_string(),
+            account_id: account_id.to_string(),
+            upstream_account_fingerprint: upstream_account_fingerprint.to_string(),
+            previous_account_id: previous.map(|previous| previous.account_id.clone()),
+            previous_upstream_account_fingerprint: previous
+                .map(|previous| previous.upstream_account_fingerprint.clone()),
+            account_switched: previous.is_some_and(|previous| previous.account_id != account_id),
+            cross_account_cache_cold_reset: partition_changed
+                && abandoned_warm_prefix_tokens > 0
+                && expected_warm_prefix_tokens == 0,
+            expected_warm_prefix_tokens,
+            abandoned_warm_prefix_tokens,
+        }
+    }
+
+    /// Record a turn the provider served (and billed `tokens` for): attribute
+    /// it, then move the session to `account_id` and remember the prefix the
+    /// turn left warm under its partition.
+    pub fn observe_turn(
+        &mut self,
+        session_id: &str,
+        account_id: &str,
+        upstream_account_fingerprint: &str,
+        tokens: &UsageBreakdown,
+    ) -> AccountCacheTurn {
+        let attribution = self.attribute(session_id, account_id, upstream_account_fingerprint);
+        let cached_prefix = tokens.cache_read + tokens.cache_write();
+        if cached_prefix > 0 {
+            self.warm.insert(
+                AccountCacheKey {
+                    session_id: session_id.to_string(),
+                    upstream_account_fingerprint: upstream_account_fingerprint.to_string(),
+                },
+                WarmPrefix {
+                    tokens: cached_prefix,
+                },
+            );
+        }
+        self.current.insert(
+            session_id.to_string(),
+            SessionAccount {
+                account_id: account_id.to_string(),
+                upstream_account_fingerprint: upstream_account_fingerprint.to_string(),
+            },
+        );
+        AccountCacheTurn {
+            attribution,
+            tokens: *tokens,
+            cache_hit_ratio: tokens.cache_hit_rate(),
+        }
+    }
+}
+
+impl CacheObservation {
+    /// Stamp the serving account onto this observation.
+    pub fn attribute_account(&mut self, attribution: AccountCacheAttribution) {
+        self.account = Some(attribution);
+    }
+}
+
+/// USD a turn costs MORE when it is served by a switched account
+/// (`switched`) than it would have cost on the preserved one (`preserved`):
+/// `cost(switched) - cost(preserved)`, priced from `prices` for `model` on
+/// `on`. Positive when the switch turned cache reads into cache writes.
+/// `None` when either turn's prompt is not priced for `model`.
+pub fn account_switch_cost_delta(
+    prices: &PriceTable,
+    model: &str,
+    on: Option<NaiveDate>,
+    preserved: &UsageBreakdown,
+    switched: &UsageBreakdown,
+) -> Option<f64> {
+    let (_, preserved_cost) = prices.cost(model, preserved, on)?;
+    let (_, switched_cost) = prices.cost(model, switched, on)?;
+    Some(switched_cost.total() - preserved_cost.total())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,6 +450,140 @@ mod tests {
             messages.push(json!({"role": "assistant", "content": format!("a{turn}")}));
             messages.push(json!({"role": "user", "content": format!("q{}", turn + 1)}));
         }
+    }
+
+    /// RAR1: warm-prefix state is keyed by `(session_id,
+    /// upstream_account_fingerprint)`, so an A -> B switch across cache
+    /// partitions is a cold reset, while A -> A and a switch between two keys
+    /// of one organization are not; the cost of the reset is priced exactly.
+    #[test]
+    fn test_cross_account_cache_transition_telemetry_and_cold_reset_detection() {
+        use crate::prices::PriceTable;
+        use crate::usage::normalize_usage;
+        use ah_domain_types::TokenUsageSource;
+
+        const MODEL: &str = "claude-sonnet-4-5";
+        const PREFIX_TOKENS: u64 = 4200;
+        // Every turn is a real Anthropic usage object through the one shared
+        // normaliser: input_tokens excludes the cache buckets.
+        let anthropic = |read: u64, creation: u64| {
+            UsageBreakdown::from_usage(&normalize_usage(
+                UsageDialect::AnthropicMessages,
+                &json!({"input_tokens": 50, "output_tokens": 100,
+                        "cache_read_input_tokens": read,
+                        "cache_creation_input_tokens": creation}),
+                TokenUsageSource::ProxyResponse,
+            ))
+        };
+        let turn1 = anthropic(0, PREFIX_TOKENS);
+        let turn2_on_a = anthropic(PREFIX_TOKENS, 0);
+        let turn2_on_b = anthropic(0, PREFIX_TOKENS);
+        assert_eq!(turn1.cache_write_5m, PREFIX_TOKENS);
+        assert_eq!(turn2_on_a.cache_read, PREFIX_TOKENS);
+
+        // Turn 1 on account A (organization org-a): a cold write, no history.
+        let mut preserved = AccountCacheTracker::new();
+        let first = preserved.observe_turn("s1", "acct-a", "org-a", &turn1);
+        assert_eq!(first.attribution.previous_account_id, None);
+        assert!(!first.attribution.account_switched);
+        assert!(!first.attribution.cross_account_cache_cold_reset);
+        assert_eq!(first.attribution.expected_warm_prefix_tokens, 0);
+        assert_eq!(first.cache_hit_ratio, Some(0.0));
+
+        // Turn 2 stays on A: the 4200-token prefix is expected warm and read.
+        let mut switched = AccountCacheTracker::new();
+        switched.observe_turn("s1", "acct-a", "org-a", &turn1);
+        let stay = preserved.observe_turn("s1", "acct-a", "org-a", &turn2_on_a);
+        assert_eq!(
+            stay.attribution.previous_account_id.as_deref(),
+            Some("acct-a")
+        );
+        assert!(!stay.attribution.account_switched);
+        assert!(!stay.attribution.cross_account_cache_cold_reset);
+        assert_eq!(stay.attribution.expected_warm_prefix_tokens, PREFIX_TOKENS);
+        assert_eq!(stay.attribution.abandoned_warm_prefix_tokens, 0);
+        let hit_ratio = stay.cache_hit_ratio.expect("turn 2 has input");
+        assert!((hit_ratio - 4200.0 / 4250.0).abs() < 1e-12, "{hit_ratio}");
+
+        // Turn 2 moves to account B (organization org-b): a different cache
+        // partition with nothing warm, while A's partition holds 4200 tokens.
+        let moved = switched.observe_turn("s1", "acct-b", "org-b", &turn2_on_b);
+        let attribution = &moved.attribution;
+        assert_eq!(attribution.account_id, "acct-b");
+        assert_eq!(attribution.upstream_account_fingerprint, "org-b");
+        assert_eq!(attribution.previous_account_id.as_deref(), Some("acct-a"));
+        assert_eq!(
+            attribution.previous_upstream_account_fingerprint.as_deref(),
+            Some("org-a")
+        );
+        assert!(attribution.account_switched);
+        assert!(attribution.cross_account_cache_cold_reset);
+        assert_eq!(attribution.expected_warm_prefix_tokens, 0);
+        assert_eq!(attribution.abandoned_warm_prefix_tokens, PREFIX_TOKENS);
+        assert_eq!(moved.tokens.cache_read, 0);
+        assert_eq!(moved.tokens.cache_write(), PREFIX_TOKENS);
+        assert_eq!(moved.cache_hit_ratio, Some(0.0));
+
+        // The attribution survives on the request-side observation.
+        let mut encoder = ObservationEncoder::new("s");
+        let mut observation = encoder
+            .observe(
+                UsageDialect::AnthropicMessages,
+                MODEL,
+                &json!({"messages": [{"role": "user", "content": "q"}]}),
+            )
+            .expect("observation");
+        observation.attribute_account(attribution.clone());
+        let parsed = CacheObservation::from_json_slice(
+            &serde_json::to_vec(&observation).expect("serialize"),
+        )
+        .expect("parse");
+        assert_eq!(parsed.account.as_ref(), Some(attribution));
+        assert!(
+            serde_json::to_string(&parsed)
+                .expect("json")
+                .contains("crossAccountCacheColdReset")
+        );
+
+        // Cost of the switch, sonnet-4-5 ($3/M input; 5m write 1.25x = $3.75,
+        // read 0.1x = $0.30): the 4200 prefix tokens move from read to write.
+        // preserved: 50*3 + 4200*0.30 + 100*15 = $0.002910
+        // switched:  50*3 + 4200*3.75 + 100*15 = $0.017400
+        let prices = PriceTable::builtin().expect("price table");
+        let delta = account_switch_cost_delta(&prices, MODEL, None, &turn2_on_a, &turn2_on_b)
+            .expect("priced");
+        assert!(delta > 0.0);
+        assert!((delta - 0.014_49).abs() < 1e-12, "cost delta {delta}");
+        assert!(
+            account_switch_cost_delta(&prices, MODEL, None, &turn2_on_a, &turn2_on_a)
+                .expect("priced")
+                .abs()
+                < 1e-15
+        );
+
+        // Negative control: two keys that share organization org-a are a
+        // switch between local accounts but one cache partition, so the
+        // prefix stays warm and nothing resets.
+        let mut same_org = AccountCacheTracker::new();
+        same_org.observe_turn("s1", "acct-a", "org-a", &turn1);
+        let sibling = same_org.observe_turn("s1", "acct-a-key-2", "org-a", &turn2_on_a);
+        assert!(sibling.attribution.account_switched);
+        assert!(!sibling.attribution.cross_account_cache_cold_reset);
+        assert_eq!(
+            sibling.attribution.expected_warm_prefix_tokens,
+            PREFIX_TOKENS
+        );
+        assert_eq!(sibling.attribution.abandoned_warm_prefix_tokens, 0);
+
+        // Partitions are per session: a second session on B is not a switch,
+        // and session s1 returning to A finds A's prefix still warm.
+        let other = switched.attribute("s2", "acct-b", "org-b");
+        assert_eq!(other.previous_account_id, None);
+        assert!(!other.cross_account_cache_cold_reset);
+        let back = switched.attribute("s1", "acct-a", "org-a");
+        assert!(back.account_switched);
+        assert!(!back.cross_account_cache_cold_reset);
+        assert_eq!(back.expected_warm_prefix_tokens, PREFIX_TOKENS);
     }
 
     #[test]

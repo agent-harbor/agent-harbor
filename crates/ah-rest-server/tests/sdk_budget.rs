@@ -543,6 +543,7 @@ async fn settle_startup_sessions(server: &RunningServer, task_id: &str) -> anyho
 
 fn task_request(workspace: &Path, ceiling: Option<f64>) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: ceiling.map(|total| TaskBudget {
             unit: BudgetUnit::Tokens,
             total,

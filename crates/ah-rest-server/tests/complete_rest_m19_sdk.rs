@@ -205,6 +205,7 @@ fn create_workspace(temp: &Path, name: &str) -> anyhow::Result<PathBuf> {
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

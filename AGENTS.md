@@ -63,8 +63,27 @@ and update it before filing anything against `repro.nim`.
 > [!CAUTION]
 > **Do not run `just test-all` as a reflex on the host.** It chains broad
 > Rust, WebUI, Electron, and benchmark work and is rarely the right first
-> diagnostic command. Start Rust triage with `just test-rust`, then use
-> focused `just test-*` targets while iterating.
+> diagnostic command. Use focused `just test-*` targets while iterating.
+
+**Which tests to run while developing.** The complete suite is large: about
+24,500 tests, which took close to 4 hours on an M4 Mac in October 2026. Do not
+run it (`just test-rust`, `just test-all`) while implementing a feature,
+fixing an issue, or reviewing either. Complete runs happen when `agents` is
+promoted to `dev`, and failures found there are fixed forward (see
+metacraft-dev-guidelines/policies/branching-policy.md § Test Scope). Instead,
+run:
+
+- the tests your change adds, and any tests a milestone names as required;
+- the package tests of each crate you changed (`just test-rust-package
+<crate>`), plus the e2e or integration targets that drive the changed paths.
+
+A reviewer checks that this selection fits the change and that it passes; it
+does not rerun the complete suite or build a baseline tree. A failure in code
+the change does not touch is not a blocker. The tests here run through `cargo
+nextest`, not `repro test`, so no recorded history says whether a failure
+predates your change. If a failing test in the code you touched might already
+have been failing, run just that test on `origin/agents` with
+`just test-rust-package-focused <crate> <test_filter>`.
 
 - For the Rust workspace baseline: `just test-rust`. This runs **two**
   workspaces: this one, and the commercial platform workspace in the
@@ -76,8 +95,18 @@ and update it before filing anything against `repro.nim`.
   platform side with `just test-platform <args>` instead.
 - For a single crate: `just test-rust-package <name>`. Routes to whichever
   of the two workspaces owns `<name>`.
-- For a single test by name: `just test-rust-single test_name`. Falls through
-  to the platform workspace when the name matches nothing here.
+- For a single test whose crate you know (the normal case while iterating or
+  reviewing): `just test-rust-package-focused <crate> <test_filter>`
+  (equivalently `cargo nextest run -p <crate> --profile single <test_filter>`
+  inside the dev shell). It builds and runs only that crate, so it finishes in
+  seconds to minutes. It skips the global helper-binary pre-build; if the test
+  spawns repo helper binaries from `target/debug`, use
+  `just test-rust-package <crate> <test_filter>` instead.
+- `just test-rust-single test_name` searches by name across the whole
+  workspace (and falls through to the platform workspace when nothing here
+  matches). It passes `--workspace` to `cargo nextest`, which compiles and
+  enumerates every workspace test binary (~1,500; ~35 minutes per invocation
+  on macOS). Use it only when you do not know which crate owns the test.
 - Use `just test-in-vm` when specifically validating the VM isolation
   harness, reproducing VM-only behavior, or when a host-side run needs
   guest isolation for a known reason.
@@ -91,11 +120,11 @@ and update it before filing anything against `repro.nim`.
 ## 🧪 Testing Tips
 
 When the test suite fails and you want to test potential fixes, try running only the affected
-tests firsts, one by one:
+tests first, one by one, scoped to their crate:
 
-`just test-rust-single test_name`
+`just test-rust-package-focused <crate> test_name`
 
-ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts. Use `just test-rust` for the Rust workspace baseline, then narrow with `just test-rust-single` or `just test-rust-package`.
+ALWAYS use the `just test-*` targets which are configured to run the tests in the correct nix dev shell with proper timeouts. `just test-rust` is the complete Rust baseline, run at promotion; while developing, use `just test-rust-package-focused`, `just test-rust-package`, or (only when the owning crate is unknown) the much slower `just test-rust-single`.
 
 After test failures, use `just test-results-output <test_name>` to retrieve captured failure output from the JUnit XML report. Run `just test-results` for a summary, or `just test-results-failures` for all failure logs at once.
 

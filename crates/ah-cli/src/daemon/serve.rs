@@ -204,6 +204,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         // a router. The unified runtime mints its own private
         // `StaticExecutorRouter`.
         executor_session_router: None,
+        token_signing_key: None,
     };
 
     run_unified_server(config).await

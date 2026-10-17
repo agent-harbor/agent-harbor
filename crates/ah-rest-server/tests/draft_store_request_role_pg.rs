@@ -2135,6 +2135,7 @@ async fn fs_snapshot_and_image_gc_stores_use_signed_request_role_transactions() 
 
 fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some(org_id.to_string()),
         project_id: None,
@@ -3348,7 +3349,12 @@ async fn hosted_request_store_mirrors_session_lifecycle_into_workspace_feed() {
     store
         .add_session_event(
             &session_id,
-            SessionEvent::SessionStarted(SessionStartedEvent { timestamp: 1 }),
+            SessionEvent::SessionStarted(SessionStartedEvent {
+                associated_account: None,
+                associated_provider: None,
+                llm_policy: None,
+                timestamp: 1,
+            }),
         )
         .await
         .expect("push the lifecycle event through the request store");

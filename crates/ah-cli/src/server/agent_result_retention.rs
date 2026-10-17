@@ -832,6 +832,7 @@ mod tests {
             fs_snapshots: None,
             credential_files: Vec::new(),
             credential_env: Vec::new(),
+            credential_reference: None,
             output_files: vec!["target/ah-review/report.json".to_string()],
         }
     }

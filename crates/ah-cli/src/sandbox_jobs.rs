@@ -57,11 +57,22 @@ fn local_sandbox_isolation() -> Vec<String> {
 }
 
 /// The single translation from a job to the sandbox launcher argv.
-pub fn launcher_argv(ah_exe: &Path, spec: &SpawnSpec) -> Vec<OsString> {
+///
+/// `drain_database` is the daemon's own database. It and the job's
+/// authenticated tenant are written as the launcher's
+/// `--notification-drain-database` / `--notification-drain-org`: the only
+/// source a job's notification drain endpoint takes its scope from, because
+/// the launcher's environment is the REST caller's request and its argv is
+/// not (`crate::notification_drain::sandbox_drain_scope`).
+pub fn launcher_argv(ah_exe: &Path, spec: &SpawnSpec, drain_database: &Path) -> Vec<OsString> {
     let mut argv: Vec<OsString> = vec![ah_exe.into(), "sandbox".into()];
     argv.extend(spec.options.to_cli_args().into_iter().map(OsString::from));
     argv.push("--command-status-file".into());
     argv.push(spec.command_status_path.clone().into_os_string());
+    argv.push("--notification-drain-org".into());
+    argv.push(spec.tenant.clone().into());
+    argv.push("--notification-drain-database".into());
+    argv.push(drain_database.as_os_str().to_owned());
     argv.push("--".into());
     argv.extend(spec.command.iter().map(OsString::from));
     argv
@@ -81,7 +92,13 @@ pub fn local_sandbox_backend(ah_exe: PathBuf) -> Result<ProcessSubstrateBackend>
     ProcessSubstrateBackend::new(
         SandboxSubstrate::LocalSandbox,
         local_sandbox_isolation(),
-        Arc::new(move |spec: &SpawnSpec| Ok(launcher_argv(&ah_exe, spec))),
+        Arc::new(move |spec: &SpawnSpec| {
+            Ok(launcher_argv(
+                &ah_exe,
+                spec,
+                &ah_server::recorder::default_daemon_db_path(),
+            ))
+        }),
     )
 }
 
@@ -217,6 +234,12 @@ pub fn job_request_from_args(
     if args.agentharborfs_socket.is_some() || args.branch_id.is_some() {
         unsupported.push("--agentharborfs-socket/--branch");
     }
+    // The daemon writes these into the launcher's argv from the authenticated
+    // job (`launcher_argv`); a caller's own values would be silently replaced,
+    // so they are refused rather than dropped.
+    if args.notification_drain_org.is_some() || args.notification_drain_database.is_some() {
+        unsupported.push("--notification-drain-org/--notification-drain-database");
+    }
     if !unsupported.is_empty() {
         bail!(
             "{} cannot be combined with --via-daemon (sandbox jobs are non-interactive static-mode sandboxes)",
@@ -233,13 +256,22 @@ pub fn job_request_from_args(
             .with_context(|| format!("--label must be KEY=VALUE, got '{label}'"))?;
         labels.insert(k.to_string(), v.to_string());
     }
-    let env: BTreeMap<String, String> = env
+    let mut env: BTreeMap<String, String> = env
         .into_iter()
         .filter(|(k, _)| {
             ah_rest_api_contract::sandbox_jobs::is_valid_env_key(k)
                 && !matches!(k.as_str(), VIA_DAEMON_ENV | JOB_ID_ENV | JOB_NAME_ENV)
         })
         .collect();
+    // `--session-id` reaches the job's launcher as its environment form, the
+    // one a job's request declares the workload's session with
+    // (`crate::notification_drain::sandbox_drain_scope`).
+    if let Some(session) = args.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        env.insert(
+            crate::notification_drain::ENV_SANDBOX_SESSION_ID.to_string(),
+            session.to_string(),
+        );
+    }
     let request = CreateSandboxJobRequest {
         name: args.job_name.clone().unwrap_or_else(|| {
             format!(
@@ -462,10 +494,14 @@ mod tests {
             stderr_path: "/e".into(),
             command_status_path: "/s".into(),
         };
-        let argv: Vec<String> = launcher_argv(Path::new("/bin/ah"), &spec)
-            .into_iter()
-            .map(|s| s.into_string().unwrap())
-            .collect();
+        let argv: Vec<String> = launcher_argv(
+            Path::new("/bin/ah"),
+            &spec,
+            Path::new("/srv/ah/daemon.sqlite"),
+        )
+        .into_iter()
+        .map(|s| s.into_string().unwrap())
+        .collect();
         assert_eq!(
             argv,
             [
@@ -480,6 +516,10 @@ mod tests {
                 "64",
                 "--command-status-file",
                 "/s",
+                "--notification-drain-org",
+                "t",
+                "--notification-drain-database",
+                "/srv/ah/daemon.sqlite",
                 "--",
                 "sh",
                 "-c",
@@ -495,6 +535,8 @@ mod tests {
             &["--mount-rw", "/tmp"][..],
             &["--branch", "b1"][..],
             &["--debug", "yes"][..],
+            &["--notification-drain-org", "other-tenant"][..],
+            &["--notification-drain-database", "/elsewhere.sqlite"][..],
         ] {
             let mut argv = vec!["--via-daemon"];
             argv.extend_from_slice(extra);
@@ -506,5 +548,47 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    /// `ah sandbox --via-daemon --session-id` declares the job's session in
+    /// its request environment as `AH_SANDBOX_SESSION_ID`, the one form the
+    /// job's launcher reads it from.
+    ///
+    /// Fails if the flag is dropped on the daemon path (the job's statically
+    /// sandboxed hook then gets no drain endpoint and answers `{}`), or if a
+    /// blank flag declares a session.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn the_session_id_flag_reaches_the_job_as_its_declaration() {
+        let declared = job_request_from_args(
+            &parse(&["--via-daemon", "--session-id", " ses-1 ", "--", "true"]),
+            Path::new("/w"),
+            Vec::new(),
+            None,
+        )
+        .expect("a declared session is a valid job");
+        assert_eq!(
+            declared
+                .env
+                .get(crate::notification_drain::ENV_SANDBOX_SESSION_ID)
+                .map(String::as_str),
+            Some("ses-1")
+        );
+
+        let blank = job_request_from_args(
+            &parse(&["--via-daemon", "--session-id", "  ", "--", "true"]),
+            Path::new("/w"),
+            Vec::new(),
+            None,
+        )
+        .expect("a blank session is not an error");
+        assert!(
+            !blank.env.contains_key(crate::notification_drain::ENV_SANDBOX_SESSION_ID),
+            "a blank --session-id declares nothing: {:?}",
+            blank.env
+        );
     }
 }

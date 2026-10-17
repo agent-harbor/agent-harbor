@@ -19,7 +19,13 @@ test-support = []
 agent-browser-profiles = { workspace = true }
 ah-bot-manager = { workspace = true }
 ah-command-trace-proto = { workspace = true }
+# RAR4: a fork inherits its parent's account and cumulative history taint, so
+# `SessionForker` resolves the child's repository LLM policy over
+# RemainingRepos(child) ∪ GovernedRepos(parent) (`resolve_session_llm_policy`).
+# Neither crate depends on ah-core.
+ah-credentials = { workspace = true }
 ah-domain-types = { workspace = true }
+ah-execution-profiles = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
 ah-llm-cost = { workspace = true }
@@ -74,6 +80,8 @@ uuid = { version = "1.0", features = ["v4", "v7"] }
 which = "8.0"
 
 [dev-dependencies]
+# RAR4 fork-affinity verification builds real `[repo.llm-policy]` layers.
+ah-config-types = { workspace = true }
 ah-local-db = { workspace = true }
 ah-repo = { path = "../ah-repo" }
 ci-skip-tracker = { path = "../ci-skip-tracker" }

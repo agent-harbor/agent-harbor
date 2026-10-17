@@ -24,6 +24,7 @@
 //! identity. See the per-module docs for each verification contract.
 
 pub mod iid;
+pub mod persistent;
 pub mod pickup;
 pub mod svid;
 pub mod tokens;
@@ -179,6 +180,17 @@ impl EnrollmentService {
     /// handing the service to [`crate::state::AppState`].
     pub fn with_svid_issuer(mut self, svid_issuer: Arc<SvidIssuer>) -> Self {
         self.svid_issuer = svid_issuer;
+        self
+    }
+
+    /// Replace the bootstrap-token issuer with a caller-provided one.
+    ///
+    /// Self-Hosted-Fleet M3: `ah server start` installs an issuer keyed by
+    /// the hub's persistent token-signing key
+    /// ([`persistent::TokenSigningKey`]), so a token minted before a restart
+    /// still redeems after it.
+    pub fn with_token_issuer(mut self, token_issuer: Arc<BootstrapTokenIssuer>) -> Self {
+        self.token_issuer = token_issuer;
         self
     }
 

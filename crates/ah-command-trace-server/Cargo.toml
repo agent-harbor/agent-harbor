@@ -39,3 +39,8 @@ tokio = { version = "1.0", features = [
   "macros",
 ] }
 tracing = "0.1"
+
+[dev-dependencies]
+# The anti-halting monitor tests run the real diagnostic engine on these
+# stuck fixture binaries (built by `just build-rust-test-binaries`).
+ah-hang-diag-fixtures = { workspace = true }

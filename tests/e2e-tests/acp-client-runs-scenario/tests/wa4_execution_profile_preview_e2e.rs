@@ -557,6 +557,7 @@ async fn scenario(
     let request = launch_request(
         &fields,
         &TaskLaunchInput {
+            execution_profile: None,
             prompt: "triage the issue".to_string(),
             org_id: None,
             project_id: None,

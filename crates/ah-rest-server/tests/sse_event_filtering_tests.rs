@@ -203,6 +203,14 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         email_dispatcher: None,
         email_api_per_row: None,
         email_quarantine: std::sync::Arc::new(ah_rest_server::email_inbound::QuarantineStore::new()),
+        inbound_email: std::sync::Arc::new(
+            ah_rest_server::inbound_email::InboundEmailApi::unconfigured(),
+        ),
+        inbound_login_mailboxes: std::sync::Arc::new(
+            ah_credentials::login_mailboxes::LoginMailboxes::with_process_key(
+                std::sync::Arc::clone(&db),
+            ),
+        ),
         email_supervisor: None,
         whatsapp_dispatcher: None,
         whatsapp_api_per_row: None,
@@ -299,6 +307,7 @@ async fn wait_for_health(base_url: &str) {
 /// Create a sample task request for testing.
 fn sample_task_request(prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some("tenant-test".into()),
         project_id: Some("project-test".into()),
@@ -560,6 +569,9 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::ContextInjection(_) => "ContextInjection",
         SessionEvent::LoginRequired(_) => "LoginRequired",
         SessionEvent::LinkSpans(_) => "LinkSpans",
+        SessionEvent::SessionWaitingForRateLimitReset(_) => "SessionWaitingForRateLimitReset",
+        SessionEvent::SessionRateLimitWaitCompleted(_) => "SessionRateLimitWaitCompleted",
+        SessionEvent::SessionAccountSwitched(_) => "SessionAccountSwitched",
     }
 }
 

@@ -260,6 +260,25 @@ impl TcpState {
         }
     }
 
+    /// Converts a macOS `TSI_S_*` TCP state (`tcp_sockinfo::tcpsi_state`,
+    /// `<sys/proc_info.h>`, the BSD `TCPS_*` numbering) to a `TcpState`.
+    pub fn from_macos_state(state: i32) -> Self {
+        match state {
+            0 => TcpState::Close,
+            1 => TcpState::Listen,
+            2 => TcpState::SynSent,
+            3 => TcpState::SynRecv,
+            4 => TcpState::Established,
+            5 => TcpState::CloseWait,
+            6 => TcpState::FinWait1,
+            7 => TcpState::Closing,
+            8 => TcpState::LastAck,
+            9 => TcpState::FinWait2,
+            10 => TcpState::TimeWait,
+            _ => TcpState::Unknown,
+        }
+    }
+
     /// Converts this `TcpState` to the Linux numeric representation.
     ///
     /// Returns `None` for `Unknown` state since it has no standard numeric value.

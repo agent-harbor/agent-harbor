@@ -88,6 +88,9 @@ mod window;
 // Linux-specific progress signal collection
 #[cfg(target_os = "linux")]
 pub mod linux;
+// macOS-specific progress signal collection
+#[cfg(target_os = "macos")]
+pub mod macos;
 
 pub use decision::{TimeoutDecision, should_timeout};
 pub use monitor::{
@@ -103,6 +106,8 @@ pub use window::ProgressWindow;
 // Re-export Linux-specific types for convenience
 #[cfg(target_os = "linux")]
 pub use linux::{LinuxProgressSampler, LinuxSamplerConfig};
+#[cfg(target_os = "macos")]
+pub use macos::MacosProgressSampler;
 
 #[cfg(test)]
 mod tests {

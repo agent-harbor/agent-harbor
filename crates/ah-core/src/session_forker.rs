@@ -65,6 +65,10 @@
 use crate::AgentType;
 use crate::observed_events::ObservedEventTimeline;
 use crate::session_writer::{AgentSessionWriter, SessionFileContent};
+use ah_credentials::config::{DisjointRepoPolicyError, DisjointRepoPolicyKind};
+use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
+use ah_execution_profiles::ContractError;
+use ah_execution_profiles::session_policy::{RepoLlmPolicyInputs, resolve_session_llm_policy};
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, SnapshotProviderKind, SnapshotRef, WorkingCopyMode,
 };
@@ -556,6 +560,13 @@ pub struct ForkedSession {
     /// The content of the generated session file (for verification/debugging).
     /// Contains the trimmed session with injected message.
     pub session_content: SessionFileContent,
+
+    /// The child's account affinity, when the fork was made with
+    /// [`SessionForker::fork_session_with_affinity`]: the parent's account (when
+    /// permitted) and its cumulative history exposure (`RAR-AREQ6`). The caller
+    /// persists it on the child's session row and launches the child on
+    /// `associated_account`.
+    pub account_affinity: Option<SessionAccountAffinity>,
 }
 
 impl ForkedSession {
@@ -623,6 +634,185 @@ pub enum ForkError {
     /// An in-place fork was asked for with a relative directory.
     #[error("In-place fork paths must be absolute: {0}")]
     RelativeInPlacePath(PathBuf),
+
+    /// The fork's repository LLM policy refuses it (`RAR-AREQ3`): its
+    /// repositories are disjoint from the parent's governed repositories
+    /// (`ContractError::DisjointRepositoryLlmPolicy`), or the account it asked
+    /// for is not permitted. A transcript-carrying fork into an incompatible
+    /// repository must start fresh instead.
+    #[error("Fork refused by the repository LLM policy: {0}")]
+    RepositoryLlmPolicy(#[from] ContractError),
+}
+
+/// What a fork's account affinity is resolved from (`RAR-AREQ6`;
+/// `specs/Credentials-Management.md` § Durable Persistence and Lifecycle
+/// Preservation, item 1).
+#[derive(Clone, Debug, Default)]
+pub struct ForkAccountAffinityRequest {
+    /// The parent session's persisted affinity (`SessionRecord`'s
+    /// `associated_account`, policy and `history_exposed_repositories`).
+    pub parent: SessionAccountAffinity,
+    /// The child's own repository view, when it has one that differs from the
+    /// parent's (a seeded continuation into another workspace view, a fork
+    /// that parks or adds repositories). `None` when the child runs over the
+    /// parent's repositories (a timeline branch, an in-place reconstruction in
+    /// the parent's working directory): the parent's persisted policy then
+    /// governs it unchanged.
+    pub child: Option<ForkChildPolicy>,
+    /// Accounts that must not be inherited even when permitted — accounts in
+    /// `AuthFailed`, or deleted from the registry.
+    pub unavailable_accounts: Vec<String>,
+    /// When the fork happens, Unix milliseconds (dates the child's lineage).
+    pub at_ms: u64,
+}
+
+/// The child's own repository view for [`ForkAccountAffinityRequest::child`].
+#[derive(Clone, Debug, Default)]
+pub struct ForkChildPolicy {
+    /// The child's workspace members, parked set, routing layers and
+    /// configured accounts. Its `history_exposed` is extended with the
+    /// parent's governed repositories by the resolution.
+    pub inputs: RepoLlmPolicyInputs,
+    /// The child contract's `repositories` grant, when it has one.
+    pub grant: Option<Vec<String>>,
+    /// The child launch's agent spelling (`claude`, `codex`), when it names
+    /// one.
+    pub agent: Option<String>,
+}
+
+/// Resolve a fork's account affinity: the child inherits the parent's
+/// cumulative `history_exposed_repositories`
+/// ($\text{GovernedRepos}(S_{\text{child}}) = \text{RemainingRepos}(S_{\text{child}})
+/// \cup \text{GovernedRepos}(S_{\text{parent}})$) and the parent's
+/// `associated_account` when that combined set permits it and it is
+/// available, so the child's first turn hits the parent's warm prompt cache.
+///
+/// - Without a child view the child inherits the parent's affinity verbatim
+///   (its governed repositories are the parent's).
+/// - With one, the child's policy is resolved over its remaining repositories
+///   plus the parent's history and additionally narrowed by the parent's
+///   persisted allow-lists (which already encode every repository in the
+///   parent's transcript, including ones the child's workspace no longer
+///   lists). An empty result fails closed with
+///   [`ContractError::DisjointRepositoryLlmPolicy`]; a permitted parent
+///   account is bound as `fork_inherited`, otherwise the child's
+///   highest-ranked permitted account is bound as its `initial` binding.
+pub fn resolve_fork_account_affinity(
+    request: &ForkAccountAffinityRequest,
+) -> Result<SessionAccountAffinity, ForkError> {
+    let parent = &request.parent;
+    let available = |account: &str| !request.unavailable_accounts.iter().any(|a| a == account);
+    let Some(child) = &request.child else {
+        let mut inherited = parent.inherited_by_fork(request.at_ms);
+        if inherited
+            .associated_account
+            .as_deref()
+            .is_some_and(|account| !available(account))
+        {
+            // The parent's account cannot be used; the child keeps the policy
+            // and history and its launch binds a permitted account.
+            inherited.associated_account = None;
+            inherited.associated_provider = None;
+            inherited.account_lineage.clear();
+        }
+        return Ok(inherited);
+    };
+
+    // GovernedRepos(child) = RemainingRepos(child) ∪ GovernedRepos(parent).
+    let mut inputs = child.inputs.clone();
+    for repository in &parent.history_exposed_repositories {
+        if !inputs.history_exposed.contains(repository) {
+            inputs.history_exposed.push(repository.clone());
+        }
+    }
+    // The inherited account is chosen below, never requested unconstrained.
+    inputs.requested_account = None;
+    let resolved =
+        resolve_session_llm_policy(&inputs, child.grant.as_deref(), child.agent.as_deref())?;
+
+    // The parent's persisted policy narrows the child as well.
+    let permitted: Vec<&ah_credentials::routing::ConfiguredAccount> = resolved
+        .policy
+        .permitted_accounts
+        .iter()
+        .filter(|account| {
+            parent.permits(&account.name, account.provider.as_ref().map(|p| p.id()))
+                && child.agent.as_deref().is_none_or(|agent| account.agent == agent)
+        })
+        .collect();
+    if permitted.is_empty() {
+        return Err(ForkError::RepositoryLlmPolicy(
+            ContractError::DisjointRepositoryLlmPolicy(DisjointRepoPolicyError {
+                kind: DisjointRepoPolicyKind::NoPermittedAccount,
+                repositories: resolved.policy.repositories.clone(),
+            }),
+        ));
+    }
+
+    let mut history = resolved.history_exposed_repositories.clone();
+    for repository in &parent.history_exposed_repositories {
+        if !history.contains(repository) {
+            history.push(repository.clone());
+        }
+    }
+    let providers = if resolved.policy.providers_restricted {
+        let mut providers = resolved.policy.allowed_providers.clone();
+        if let Some(parent_providers) = &parent.effective_allowed_providers {
+            providers.retain(|p| parent_providers.iter().any(|q| q.eq_ignore_ascii_case(p)));
+        }
+        Some(providers)
+    } else {
+        parent.effective_allowed_providers.clone()
+    };
+    let accounts =
+        if resolved.policy.restricts_accounts() || parent.effective_allowed_accounts.is_some() {
+            let mut names: Vec<String> = Vec::new();
+            for account in &permitted {
+                if !names.contains(&account.name) {
+                    names.push(account.name.clone());
+                }
+            }
+            Some(names)
+        } else {
+            None
+        };
+    let mut affinity = SessionAccountAffinity {
+        associated_account: None,
+        associated_provider: None,
+        account_lineage: Vec::new(),
+        effective_allowed_providers: providers,
+        effective_allowed_accounts: accounts,
+        history_exposed_repositories: history,
+    };
+
+    let provider_of = |account: &ah_credentials::routing::ConfiguredAccount| {
+        account.provider.as_ref().map(|p| p.id().to_string())
+    };
+    let inherited = parent
+        .associated_account
+        .as_deref()
+        .and_then(|name| permitted.iter().find(|account| account.name == name && available(name)));
+    match inherited {
+        Some(account) => affinity.bind(
+            account.name.clone(),
+            provider_of(account).or_else(|| parent.associated_provider.clone()),
+            AccountLineageReason::ForkInherited,
+            request.at_ms,
+        ),
+        None => {
+            // The parent's account is not permitted for the child (or is
+            // unavailable): bind the child's highest-ranked permitted account.
+            if let Some(account) = permitted.iter().find(|account| available(&account.name)) {
+                affinity.bind(
+                    account.name.clone(),
+                    provider_of(account),
+                    AccountLineageReason::Initial,
+                    request.at_ms,
+                );
+            }
+        }
+    }
+    Ok(affinity)
 }
 
 /// Where an in-place reconstructed fork runs: the parent's own working
@@ -686,6 +876,9 @@ pub struct ReconstructedFork {
     pub fork_event_index: usize,
     /// The bytes written, for verification.
     pub session_content: SessionFileContent,
+    /// The fork's account affinity, when made with
+    /// [`SessionForker::fork_session_in_place_with_affinity`] (`RAR-AREQ6`).
+    pub account_affinity: Option<SessionAccountAffinity>,
 }
 
 /// Orchestrates the session forking workflow.
@@ -984,7 +1177,67 @@ impl SessionForker {
             launch_config,
             fork_event_index: up_to_event_index,
             session_content,
+            account_affinity: None,
         })
+    }
+
+    /// [`Self::fork_session_with_messages`] for a child that carries its
+    /// parent's transcript, preserving the parent's account and cumulative
+    /// history taint (`RAR-AREQ6`, `RAR-AREQ3`).
+    ///
+    /// The child's affinity is resolved **before** any workspace is branched
+    /// or any session file written ([`resolve_fork_account_affinity`]): a fork
+    /// whose repositories are disjoint from the parent's governed repositories
+    /// fails closed with [`ForkError::RepositoryLlmPolicy`] and leaves nothing
+    /// behind, so the parent's transcript never reaches an account forbidden
+    /// from seeing it.
+    pub async fn fork_session_with_affinity(
+        &self,
+        snapshot_ref: &SnapshotRef,
+        event_timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        injected_messages: &[String],
+        agent_type: AgentType,
+        affinity: &ForkAccountAffinityRequest,
+    ) -> Result<ForkedSession, ForkError> {
+        let account_affinity = resolve_fork_account_affinity(affinity)?;
+        let mut forked = self
+            .fork_session_with_messages(
+                snapshot_ref,
+                event_timeline,
+                up_to_event_index,
+                injected_messages,
+                agent_type,
+            )
+            .await?;
+        forked.account_affinity = Some(account_affinity);
+        Ok(forked)
+    }
+
+    /// [`Self::fork_session_in_place`] preserving the parent's account and
+    /// cumulative history taint — the reconstruction behind `--btw` and
+    /// fork-mode prompts (`RAR-AREQ6`). As with
+    /// [`Self::fork_session_with_affinity`], the affinity is resolved before
+    /// the session file is written, so a disjoint fork writes nothing.
+    pub fn fork_session_in_place_with_affinity(
+        &self,
+        event_timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+        injected_messages: &[String],
+        agent_type: AgentType,
+        target: &InPlaceForkTarget,
+        affinity: &ForkAccountAffinityRequest,
+    ) -> Result<ReconstructedFork, ForkError> {
+        let account_affinity = resolve_fork_account_affinity(affinity)?;
+        let mut fork = self.fork_session_in_place(
+            event_timeline,
+            up_to_event_index,
+            injected_messages,
+            agent_type,
+            target,
+        )?;
+        fork.account_affinity = Some(account_affinity);
+        Ok(fork)
     }
 
     /// Reconstruct a fork **without restoring a snapshot**, so the fork runs
@@ -1094,6 +1347,7 @@ impl SessionForker {
         .with_resume_identifier(fork_session_id.clone());
 
         Ok(ReconstructedFork {
+            account_affinity: None,
             fork_session_id,
             session_file_path,
             working_dir: target.working_dir.clone(),
@@ -2982,6 +3236,267 @@ mod tests {
         assert!(
             matches!(relative, ForkError::RelativeInPlacePath(_)),
             "{relative}"
+        );
+    }
+}
+
+/// `RAR4`: a fork inherits its parent's account and cumulative history taint.
+#[cfg(test)]
+mod account_affinity_tests {
+    use super::*;
+    use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+    use ah_credentials::config::{
+        ConfiguredAccount, GovernedRepo, RepoLlmPolicyConfig, UpstreamLlmProvider,
+    };
+    use ah_local_db::{Database, SessionRecord, SessionStore, TenantContext};
+    use std::collections::BTreeSet;
+
+    /// A workspace member with its trusted `[repositories.<id>.llm-policy]`.
+    fn member(id: &str, allowed_accounts: Option<&[&str]>) -> GovernedRepo {
+        let repo = GovernedRepo::new(id)
+            .with_remote(format!("https://github.com/example/{id}.git"))
+            .with_path(format!("/workspace/{id}"));
+        match allowed_accounts {
+            None => repo,
+            Some(accounts) => repo.with_layer(
+                ScopeRef::new("workspace-file", ConfigScopeTier::Configured),
+                RepoLlmPolicyConfig {
+                    allowed_accounts: Some(accounts.iter().map(|a| a.to_string()).collect()),
+                    ..RepoLlmPolicyConfig::default()
+                },
+            ),
+        }
+    }
+
+    /// The workspace: a corporate repository (corp accounts only), a shared
+    /// unconstrained one, and a personal one (personal account only), with the
+    /// given members parked.
+    fn workspace(parked: &[&str]) -> RepoLlmPolicyInputs {
+        RepoLlmPolicyInputs {
+            workspace_repositories: vec![
+                member(
+                    "repo-company-a",
+                    Some(&["corp-account-a", "corp-account-b"]),
+                ),
+                member("repo-shared", None),
+                member("repo-personal", Some(&["personal-account"])),
+            ],
+            parked: parked.iter().map(|id| id.to_string()).collect::<BTreeSet<_>>(),
+            configured_accounts: ["corp-account-a", "corp-account-b", "personal-account"]
+                .iter()
+                .map(|name| {
+                    ConfiguredAccount::new("claude", *name, Some(UpstreamLlmProvider::Anthropic))
+                })
+                .collect(),
+            ..RepoLlmPolicyInputs::default()
+        }
+    }
+
+    /// A Claude account with `remaining` of 100 requests left this week.
+    fn claude_account(name: &str, remaining: u64) -> ah_credentials::Account {
+        let mut account =
+            ah_credentials::Account::new(name.to_string(), ah_credentials::AgentSoftware::Claude);
+        account.telemetry.rate_limits = Some(ah_credentials::RateLimitInfo {
+            requests_used: Some(100 - remaining),
+            requests_limit: Some(100),
+            requests_remaining: Some(remaining),
+            reset_at: Some(Utc::now() + chrono::Duration::hours(2)),
+            window_seconds: Some(7 * 24 * 60 * 60),
+            observed_at: Utc::now(),
+            usage_percent: Some(u8::try_from(100 - remaining).unwrap_or(100)),
+            available_resets: 0,
+            reset_expiries: Vec::new(),
+        });
+        account
+    }
+
+    #[tokio::test]
+    async fn test_session_fork_inherits_associated_account_and_enforces_history_exposed_repo_taint()
+    {
+        // --- The parent: launched over repo-company-a + repo-shared, bound to
+        // corp-account-a, persisted in the real session store. -------------
+        let mut parent_inputs = workspace(&["repo-personal"]);
+        parent_inputs.requested_account = Some("corp-account-a".to_string());
+        let parent_policy = resolve_session_llm_policy(&parent_inputs, None, Some("claude"))
+            .expect("parent policy");
+        let mut parent_affinity = SessionAccountAffinity {
+            effective_allowed_providers: parent_policy
+                .policy
+                .providers_restricted
+                .then(|| parent_policy.policy.allowed_providers.clone()),
+            effective_allowed_accounts: Some(parent_policy.policy.allowed_accounts.clone()),
+            history_exposed_repositories: parent_policy.history_exposed_repositories.clone(),
+            ..Default::default()
+        };
+        parent_affinity.bind(
+            parent_policy.associated_account.clone().expect("bound"),
+            Some("anthropic".to_string()),
+            AccountLineageReason::Initial,
+            1_000,
+        );
+        let db = Database::open_in_memory().await.expect("sqlite");
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        let mut parent_row = SessionRecord::new("parent", "running", "2026-10-16T08:00:00Z");
+        parent_row.set_account_affinity(parent_affinity);
+        store.insert(&parent_row).await.expect("insert parent");
+        let parent = store.get("parent").await.expect("get").expect("parent row");
+        assert_eq!(parent.associated_account.as_deref(), Some("corp-account-a"));
+        assert!(parent.history_exposed_repositories.contains(&"repo-company-a".to_string()));
+
+        // Non-vacuity: corp-account-b has far more unused quota, so stateless
+        // selection would move the child off the parent's warm cache.
+        let accounts = [
+            claude_account("corp-account-a", 5),
+            claude_account("corp-account-b", 95),
+        ];
+        let unconstrained = ah_credentials::select_assignments(
+            &ah_credentials::candidates_with_live_counts(
+                &accounts,
+                &ah_credentials::LiveSessionCounts::new(),
+            ),
+            1,
+            &ah_credentials::PolicyWeights::default(),
+            &ah_credentials::RotationState::default(),
+            &ah_credentials::AgentSoftware::Claude,
+            Utc::now(),
+        );
+        assert_eq!(unconstrained[0].account_name, "corp-account-b");
+
+        // --- (1)+(2) The fork: repo-company-a was parked before the fork, so
+        // the child's own view has only repo-shared remaining. -------------
+        let child_view = workspace(&["repo-company-a", "repo-personal"]);
+        // Without the inherited taint, that view would permit the personal
+        // account (repo-shared restricts nothing).
+        let untainted =
+            resolve_session_llm_policy(&child_view, None, Some("claude")).expect("untainted");
+        assert!(untainted.policy.permits_token("personal-account"));
+
+        let request = ForkAccountAffinityRequest {
+            parent: parent.account_affinity(),
+            child: Some(ForkChildPolicy {
+                inputs: child_view.clone(),
+                grant: None,
+                agent: Some("claude".to_string()),
+            }),
+            unavailable_accounts: Vec::new(),
+            at_ms: 5_000,
+        };
+        let forked_child = resolve_fork_account_affinity(&request).expect("fork admitted");
+        assert_eq!(
+            forked_child.associated_account.as_deref(),
+            Some("corp-account-a")
+        );
+        assert_eq!(forked_child.account_lineage.len(), 1);
+        assert_eq!(
+            forked_child.account_lineage[0].reason,
+            AccountLineageReason::ForkInherited
+        );
+        assert!(
+            forked_child
+                .history_exposed_repositories
+                .contains(&"repo-company-a".to_string())
+        );
+        assert!(forked_child.history_exposed_repositories.contains(&"repo-shared".to_string()));
+        // The child can never switch to the account repo-company-a forbids.
+        assert_eq!(
+            forked_child.effective_allowed_accounts,
+            Some(vec![
+                "corp-account-a".to_string(),
+                "corp-account-b".to_string()
+            ])
+        );
+        assert!(!forked_child.permits("personal-account", Some("anthropic")));
+
+        // The inherited account is the parent's own, not whichever permitted
+        // account ranks first: a parent bound to corp-account-b forks onto
+        // corp-account-b.
+        let mut parent_on_b = parent.account_affinity();
+        parent_on_b.switch_to(
+            "corp-account-b",
+            None,
+            AccountLineageReason::RateLimit,
+            2_000,
+        );
+        let child_of_b = resolve_fork_account_affinity(&ForkAccountAffinityRequest {
+            parent: parent_on_b,
+            child: request.child.clone(),
+            unavailable_accounts: Vec::new(),
+            at_ms: 5_500,
+        })
+        .expect("fork admitted");
+        assert_eq!(
+            child_of_b.associated_account.as_deref(),
+            Some("corp-account-b")
+        );
+
+        // The child's binding is durable on its own row.
+        let mut child_row = SessionRecord::new("child", "queued", "2026-10-16T08:05:00Z");
+        child_row.forked_from_session_id = Some("parent".to_string());
+        store.insert(&child_row).await.expect("insert child");
+        assert!(store.record_account_affinity("child", &forked_child).await.expect("persist"));
+        let child = store.get("child").await.expect("get").expect("child row");
+        assert_eq!(child.associated_account.as_deref(), Some("corp-account-a"));
+        assert!(child.history_exposed_repositories.contains(&"repo-company-a".to_string()));
+
+        // A fork over the parent's own repositories (timeline branch, `--btw`
+        // in place) inherits the persisted affinity verbatim, and an
+        // unavailable (AuthFailed / deleted) parent account is not inherited.
+        let same_view = resolve_fork_account_affinity(&ForkAccountAffinityRequest {
+            parent: parent.account_affinity(),
+            at_ms: 6_000,
+            ..ForkAccountAffinityRequest::default()
+        })
+        .expect("same-view fork");
+        assert_eq!(
+            same_view.associated_account.as_deref(),
+            Some("corp-account-a")
+        );
+        assert_eq!(
+            same_view.history_exposed_repositories,
+            parent.history_exposed_repositories
+        );
+        let failed_parent_account = resolve_fork_account_affinity(&ForkAccountAffinityRequest {
+            parent: parent.account_affinity(),
+            child: request.child.clone(),
+            unavailable_accounts: vec!["corp-account-a".to_string()],
+            at_ms: 7_000,
+        })
+        .expect("permitted alternate");
+        assert_eq!(
+            failed_parent_account.associated_account.as_deref(),
+            Some("corp-account-b")
+        );
+
+        // --- Negative control: seeding the parent's transcript into
+        // repo-personal (which requires personal-account) is disjoint from the
+        // parent's history and fails closed, before any session file exists.
+        let personal_view = workspace(&["repo-company-a", "repo-shared"]);
+        let refused = resolve_fork_account_affinity(&ForkAccountAffinityRequest {
+            parent: parent.account_affinity(),
+            child: Some(ForkChildPolicy {
+                inputs: personal_view.clone(),
+                grant: None,
+                agent: Some("claude".to_string()),
+            }),
+            unavailable_accounts: Vec::new(),
+            at_ms: 8_000,
+        })
+        .expect_err("transcript must not reach personal-account");
+        assert!(
+            matches!(
+                refused,
+                ForkError::RepositoryLlmPolicy(ContractError::DisjointRepositoryLlmPolicy(_))
+            ),
+            "{refused:?}"
+        );
+        // The same repository view in a fresh session (no inherited
+        // transcript) is admitted on the personal account.
+        let fresh =
+            resolve_session_llm_policy(&personal_view, None, Some("claude")).expect("fresh");
+        assert_eq!(
+            fresh.associated_account.as_deref(),
+            Some("personal-account")
         );
     }
 }

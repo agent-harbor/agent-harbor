@@ -184,7 +184,7 @@ ah enroll daemon restart                   # forced restart (rare; hot-reload co
 # Operator token minting (on a machine with a server catalog entry)
 ah executors mint-token --server <name>    # wraps POST /api/v1/executors/bootstrap-token
                   [--executor-id <id>]     # defaults to the host's hostname
-                  [--ttl <dur>]            # seconds, or Ns/Nm/Nh; server clamps to ≤15m
+                  [--ttl <dur>]            # seconds, or Ns/Nm/Nh; 1-15m (default 10m)
                   [--project-id <id>]
                                            # prints the bootstrap token, fleet_url and the
                                            # server-namespaced executor id to feed into
@@ -228,9 +228,9 @@ Behaviour notes:
   and then connects with the returned SVID. The capability itself is produced
   by `ah executors mint-token --server <name>` (§3.7), which resolves a
   `[servers.<name>]` catalog entry and calls
-  `POST /api/v1/executors/bootstrap-token`, printing the token, the `fleet_url`
-  and the server-namespaced `executor_id` — exactly the three values `install`
-  consumes. This is the **operator** path for a shared fleet, gated on
+  `POST /api/v1/executors/bootstrap-token`, printing the token, the `fleet_url` and the server-namespaced
+  `executor_id`, together with a ready-to-paste `ah enroll install` line that
+  carries the server URL, `--fleet-url` and `--bootstrap-token`. This is the **operator** path for a shared fleet, gated on
   `executor.admin`/`ManageExecutors`; it is deliberately distinct from the
   daemon's automatic self-enrollment (§2.4), which mints its own token under
   `executor.self_enroll` and needs no `ah enroll install` at all.
@@ -341,6 +341,15 @@ ah enroll install --remote-server https://ap.example.com --name prod --default
 ah enroll install --remote-server https://ap-staging.example.com --name staging
 ah enroll list
 ```
+
+A headless host that nobody signs in to can instead enroll declaratively
+(Self-Hosted-Fleet.md §3.2): each
+`services.agent-harbor.enrollment-daemon.enrollments.<name>` entry names the
+server, the fleet URL and a `bootstrapTokenFile` (a token from
+`ah executors mint-token`, delivered as a systemd credential). Before the daemon
+starts, the unit runs
+`ah enroll install --bootstrap-token-file … --unless-enrolled`, so the first
+start redeems the token and later starts leave the enrolled identity alone.
 
 A second AH server added six months later involves zero NixOS
 configuration churn:
@@ -1733,6 +1742,20 @@ The enrollment daemon does not send these frames yet: it heartbeats with a
 short marker on a unidirectional stream and its `Hello` carries no
 features (the executor-side half of milestone M8.d in
 [Executor-Enrollment.plan.org](../milestones/Executor-Enrollment.plan.org)).
+
+The executor also opens a stream of its own to redeem the credentials of an
+`ExecuteAgent` it is starting: a durable command carries a single-use
+reference instead of credential values
+([Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways),
+"No long-lived secrets in durable payloads"). It writes a `RedeemCredentials`
+(`commandId`, `reference`) and the access point answers on the same stream
+with `CredentialsRedeemed` (the credential bundle) or
+`CredentialRedemptionRefused` (`credentials_refused`, the same answer for
+every refusal). The message names no executor or organization: the access
+point redeems only a grant bound to the executor id the connection's
+certificate proved and the organization its issued SVID authorizes
+(`redeem_executor_credentials` in `crates/ah-cli/src/agent/access_point.rs`),
+opening it with the deployment's `AH_EXECUTOR_CREDENTIAL_KEY`.
 
 #### Executor-side manifest
 

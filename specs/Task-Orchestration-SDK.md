@@ -199,7 +199,8 @@ Body:
     "workingCopy":      "in-place" | "isolated" | "worktree" | "cow-overlay"
                         | "inherit" ?,       // see Working copies of sub-sessions
     "workspace":        SubSessionWorkspace?, // see Where a sub-session works
-    "launchSlot":       string?              // see The task's launch envelope
+    "launchSlot":       string?,             // see The task's launch envelope
+    "execution":        ExecutionProfileBody? // see The sub-session's execution contract
   }
 ```
 
@@ -316,6 +317,24 @@ its environment keeps only its own agent's credential variables: every other
 provider key and token the daemon inherited from whoever started it
 (`GITHUB_TOKEN`, `OPENAI_API_KEY`, …) is removed
 (`ah_agents::llm_credentials::unrelated_credential_env_vars`).
+
+#### The sub-session's execution contract
+
+✓ (WA5) A task admitted under an [execution contract](Execution-Profiles.md#admission)
+admits each sub-session under its own contract, **narrowed from the
+task's** and persisted before the session is published to the executor:
+`execution` may narrow repositories, capabilities and credential references
+within the task's grants, carve a budget out of what remains of the task's,
+shorten `max-runtime`, and add executor requirements (as `requires` does);
+anything wider, or a change to an envelope field (`workspace`, `sandbox`,
+`sandbox-profile`, `sub-sessions`, …), is `422 admission_refused` with one
+field-level diagnostic per field (`widens-parent`, `exceeds-parent-budget`,
+`exceeds-parent-runtime`), and no session is created. Under a contract the
+launch envelope is the contract's `sub-sessions` field: `launchSlot` is
+resolved against it, and the slot's settings are recorded in the
+sub-session's contract (`launchSlot`). The contract is read back with
+`GET /api/v1/sessions/{id}/execution-contract`; a durable session operation
+records the contract its session launched under (`executionContract`).
 
 **`ah.launch.*` and `ah.workspace.*` are written only by the server.** The
 session record carries only `ah.launch.slot` — no launcher flag and no
@@ -802,7 +821,12 @@ is worse than no session, because someone has to work out which half.
 
 `reserved` exists because sub-session spend is only known when the
 session ends. The scheduler reserves a per-role estimate on admission
-and settles the difference on completion.
+and settles the difference on completion. An operation's execution
+session (the `script` and `workflow` roles of
+[Graph Workflows](Graph-Workflows.md)) runs a program, never a model: its
+estimate is zero in either unit and is never priced, so it is admitted
+while `remaining - reserved` is not negative and the task reports no
+`unpricedSessions`, and it is charged only what its own log measures.
 
 **A `usd` ceiling is enforced from the versioned price table** (EP14,
 `crates/ah-llm-cost/data/price-table.toml`; see
@@ -984,6 +1008,15 @@ already pinned by tests (five non-privileged roles get 403 and
 `supervisor` gets 200) so it cannot later be narrowed to `manager` alone
 without a test going red. Minting first, with no gate, would have been
 the unsafe order.
+
+Every server of a deployment signs and verifies `AhSdkToken` with the
+deployment's key (`AH_SDK_TOKEN_HMAC_KEY`, 32 bytes, required in a hosted
+deployment, which refuses to boot without it), so a token one replica mints
+verifies on every replica the front door routes to and after a restart. A
+local, single-user server signs with a key of its own. The key has no
+in-place rotation (as the organization-context key has none): changing it
+invalidates every outstanding token, and a token is refused anyway once its
+task ends (a dispatched manager's token also expires after 24 hours).
 
 Multi-tenant isolation is mandatory:
 `AhSdkToken` MUST embed the owning `org_id` as a signed claim at mint
@@ -1564,32 +1597,34 @@ Every SDK call lands on exactly one full-REST endpoint. The mapping
 is intentionally transparent — debugging the Manager is the same as
 debugging any REST client.
 
-| SDK call                           | Full REST endpoint                                           | Hidden knobs filled by server                                                                               |
-| ---------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `spawnSession`                     | `POST /api/v1/tasks/{tid}/sub-sessions`                      | `sandbox`, `runtime`, `output`, `llmProvider`, `delivery`; `agents`/`fleet` RESOLVED from `tier`/`requires` |
-| `pauseSession` etc.                | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                                                           |
-| `branchSession`                    | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                                                             |
-| `subscribeEvents`                  | `GET  /api/v1/sessions/{id}/events`                          | —                                                                                                           |
-| `readSession`                      | `GET  /api/v1/sessions/{id}`                                 | —                                                                                                           |
-| `readTask`                         | `GET  /api/v1/tasks/{tid}`                                   | —                                                                                                           |
-| `readTaskSessions`                 | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                                                           |
-| `readMilestones`                   | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                                                           |
-| `appendMilestoneEntry`             | `POST /api/v1/tasks/{tid}/milestones/append`                 | —                                                                                                           |
-| `readLoopState` / `writeLoopState` | `GET/PUT /api/v1/tasks/{tid}/loop-state`                     | —                                                                                                           |
-| `contextFiles.*`                   | `GET/PUT/POST/DELETE /api/v1/tasks/{tid}/context-files/*`    | —                                                                                                           |
-| `feedback.*`                       | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                                                           |
-| `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                                                           |
-| `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                                                                       |
-| `ask`                              | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint                                             |
-| `submitResult`                     | `POST /api/v1/sessions/{id}/result`                          | —                                                                                                           |
-| `readGraph` / `putGraph`           | `GET/PUT /api/v1/tasks/{tid}/graph`                          | same as `spawnSession`, per node                                                                            |
-| `budget`                           | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                                                           |
-| `pipeline` / `parallel`            | none — client-side constructors over `putGraph`              | —                                                                                                           |
-| `startOperation`                   | `POST /api/v1/tasks/{tid}/operations`                        | same as `spawnSession` for a `session` operation                                                            |
-| `readOperation` / `listOperations` | `GET  /api/v1/tasks/{tid}/operations[/{opId}]`               | —                                                                                                           |
-| `waitOperation`                    | `GET  /api/v1/tasks/{tid}/operations/{opId}/wait`            | —                                                                                                           |
-| `operationEvents`                  | `GET  /api/v1/tasks/{tid}/operations/{opId}/events`          | —                                                                                                           |
-| `cancelOperation` / `resume…`      | `POST /api/v1/tasks/{tid}/operations/{opId}/{cancel,resume}` | —                                                                                                           |
+| SDK call                              | Full REST endpoint                                           | Hidden knobs filled by server                                                                                       |
+| ------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- |
+| `spawnSession`                        | `POST /api/v1/tasks/{tid}/sub-sessions`                      | `sandbox`, `runtime`, `output`, `llmProvider`, `delivery`; `agents`/`fleet` RESOLVED from `tier`/`requires`         |
+| `pauseSession` etc.                   | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                                                                   |
+| `branchSession`                       | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                                                                     |
+| `subscribeEvents`                     | `GET  /api/v1/sessions/{id}/events`                          | —                                                                                                                   |
+| `readSession`                         | `GET  /api/v1/sessions/{id}`                                 | —                                                                                                                   |
+| `readTask`                            | `GET  /api/v1/tasks/{tid}`                                   | —                                                                                                                   |
+| `readTaskSessions`                    | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                                                                   |
+| `readMilestones`                      | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                                                                   |
+| `appendMilestoneEntry`                | `POST /api/v1/tasks/{tid}/milestones/append`                 | —                                                                                                                   |
+| `readLoopState` / `writeLoopState`    | `GET/PUT /api/v1/tasks/{tid}/loop-state`                     | —                                                                                                                   |
+| `contextFiles.*`                      | `GET/PUT/POST/DELETE /api/v1/tasks/{tid}/context-files/*`    | —                                                                                                                   |
+| `feedback.*`                          | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                                                                   |
+| `memory.*`                            | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                                                                   |
+| `channels.notify`                     | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                                                                               |
+| `ask`                                 | `POST /api/v1/ask`                                           | provider discovery, browser profiles, login, agent LLM endpoint                                                     |
+| `submitResult`                        | `POST /api/v1/sessions/{id}/result`                          | —                                                                                                                   |
+| `readGraph` / `putGraph`              | `GET/PUT /api/v1/tasks/{tid}/graph`                          | same as `spawnSession`, per node                                                                                    |
+| `budget`                              | `GET  /api/v1/tasks/{tid}/budget`                            | —                                                                                                                   |
+| `pipeline` / `parallel`               | none — client-side constructors over `putGraph`              | —                                                                                                                   |
+| `startOperation`                      | `POST /api/v1/tasks/{tid}/operations`                        | same as `spawnSession` for `session`/`script`/`workflow`; registered command or action for `workflow`/`integration` |
+| `readOperation` / `listOperations`    | `GET  /api/v1/tasks/{tid}/operations[/{opId}]`               | —                                                                                                                   |
+| `waitOperation`                       | `GET  /api/v1/tasks/{tid}/operations/{opId}/wait`            | —                                                                                                                   |
+| `operationEvents`                     | `GET  /api/v1/tasks/{tid}/operations/{opId}/events`          | —                                                                                                                   |
+| `cancelOperation` / `resume…`         | `POST /api/v1/tasks/{tid}/operations/{opId}/{cancel,resume}` | —                                                                                                                   |
+| `reconcileOperation`                  | `POST /api/v1/tasks/{tid}/operations/{opId}/reconcile`       | —                                                                                                                   |
+| `deliverWaitEvent` / `listWaitEvents` | `POST/GET /api/v1/tasks/{tid}/wait-events`                   | —                                                                                                                   |
 
 ## Capability discovery
 
@@ -1608,7 +1643,8 @@ convenience, not the boundary).
 The role filter is implemented in `handlers::sdk::capabilities_for_role`: a
 non-`{manager, supervisor}` token is not offered `spawnSession`,
 `channels.notify`, `writeLoopState`, `putGraph`, `startOperation`,
-`cancelOperation`, or `resumeOperation`.
+`cancelOperation`, `resumeOperation`, `reconcileOperation`, or
+`deliverWaitEvent`.
 
 `placement.requirements` is the one entry that is not a route. `requires`
 and `tier` are FIELDS on `spawnSession` and on graph nodes, and a server
@@ -1651,10 +1687,17 @@ difference.
     "waitOperation",
     "operationEvents",
     "cancelOperation",
-    "resumeOperation"
+    "resumeOperation",
+    "reconcileOperation",
+    "deliverWaitEvent",
+    "listWaitEvents"
   ],
   "contracts": {
-    "operations": { "versions": [1], "kinds": ["session"], "lifecycle": ["cancel", "resume"] },
+    "operations": {
+      "versions": [1],
+      "kinds": ["session", "script", "workflow", "integration", "wait"],
+      "lifecycle": ["cancel", "resume", "reconcile"]
+    },
     "workflowGraph": {
       "schemaVersions": [1],
       "nodeKinds": [
@@ -1696,7 +1739,11 @@ difference.
     "graphNodes": 512,
     "graphDepth": 32,
     "operations": 4096,
-    "operationWaitMs": 60000
+    "operationWaitMs": 60000,
+    "scriptAssetBytes": 131072,
+    "executionResultBytes": 262144,
+    "waitEventPayloadBytes": 65536,
+    "waitEventBuffer": 1024
   }
 }
 ```
@@ -1709,6 +1756,15 @@ request, and every request repeats its `contractVersion` so the server refuses
 one it would misread (`unsupported_contract_version`) instead of dropping
 fields it does not know. `kinds` lists what the server EXECUTES; the contract
 vocabulary is wider and the rest is refused before anything is recorded.
+`script` and `workflow` need a local executor, so a read-only replay server
+does not list them, and neither does a hosted deployment, whose sessions run
+on the organization's own executors, which can only be asked to run an agent
+([issue](../issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org));
+`integration` is listed only by single-tenant servers, because its registry
+and credentials are the operator's
+([Graph Workflows](Graph-Workflows.md#shared-operation-api)); `observation` is
+listed by no server yet. A hosted server therefore lists `session` and
+`wait`.
 
 `waitOperation` (TypeScript) and `wait_operation` (Python) loop over the
 server's long poll until the operation settles or the caller's deadline
@@ -1791,9 +1847,18 @@ implemented (Graph-Workflows GW1): they admit through the same
 `create_sub_session` path as `spawnSession`, so task authority, placement,
 budgets and result schemas are shared rather than re-implemented.
 
-☐ Add script/action/workflow/wait operations shared by program execution and
-graph constructors. Preserve task authority, operation identity, placement,
-result schemas, and completion gates. Structured loops materialize acyclic
-rounds through the existing task graph scheduler; free cycles remain invalid.
-Version non-session node kinds and advertise capabilities. See
-[Graph Workflows](Graph-Workflows.md#shared-operation-api).
+✓ `script`, `workflow`, `integration` and `wait` operations are implemented
+(Graph-Workflows GW2) and advertised under `contracts.operations.kinds`:
+scripts and registered workflow commands run as execution sessions admitted
+through `create_sub_session` — so task authority, placement and budgets are the
+same — with pinned bytes, typed results and executor leases; integration
+effects carry receipts and are reconciled, never blindly retried (on
+single-tenant servers only); waits use the wait-event buffer, served to the
+wait registered first, and the feedback subsystem. Every replica's operation
+progress driver advances unsettled operations with no client reading them.
+`reconcileOperation`, `deliverWaitEvent` and `listWaitEvents` join the SDK.
+
+☐ Graph constructors emit these operation specifications. Structured loops
+materialize acyclic rounds through the existing task graph scheduler; free
+cycles remain invalid. Version non-session node kinds and advertise
+capabilities. See [Graph Workflows](Graph-Workflows.md#shared-operation-api).

@@ -17,7 +17,13 @@
 //!   applies unchanged. A key that the server attributes to a specific user
 //!   (`api_keys`) yields a session for that user instead, so the exchange never
 //!   widens what the presented key could already do. The API key itself is
-//!   never embedded in either token.
+//!   never embedded in either token. A *named* per-client key
+//!   ([`crate::auth::NamedApiKeys`], Self-Hosted-Fleet M3) yields an owner
+//!   session that carries the key's name in the `ah_api_key` claim and a
+//!   binding to the key's value in `ah_api_key_binding`; once that key is
+//!   removed from the server or its value replaced, both the access token and
+//!   the refresh grant refuse the session, so revoking one client's key
+//!   revokes only that client.
 //! * `POST /api/v1/auth/token` implements the `grant_type=refresh_token` grant
 //!   for the sessions minted above, so a stored session can be renewed without
 //!   presenting the API key again.
@@ -51,7 +57,7 @@ use axum::{
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 
-use crate::auth::{AuthConfig, Claims};
+use crate::auth::{AuthConfig, Claims, KeyBoundClaims};
 use crate::state::AppState;
 
 /// Access-token lifetime handed back as `expires_in` (seconds). Matches the
@@ -111,6 +117,29 @@ struct RefreshClaims {
     sub: String,
     exp: usize,
     token_use: String,
+    /// Self-Hosted-Fleet M3: the named API key the session chain started
+    /// from, and its binding to that key's value. A refresh is refused once
+    /// the key is removed or its value replaced.
+    #[serde(
+        rename = "ah_api_key",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    api_key_name: Option<String>,
+    #[serde(
+        rename = "ah_api_key_binding",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    api_key_binding: Option<String>,
+}
+
+/// The named API key a session is bound to (Self-Hosted-Fleet M3): its client
+/// name and its binding to the key's value
+/// ([`crate::auth::NamedApiKeys::session_binding`]). Never the key itself.
+struct NamedKeySession {
+    name: String,
+    binding: String,
 }
 
 fn error(status: StatusCode, code: &str, message: &str) -> Response {
@@ -157,6 +186,7 @@ fn mint_session(
     state: &AppState,
     jwt_secret: &str,
     subject: &str,
+    named_key: Option<&NamedKeySession>,
 ) -> Result<SessionTokenResponse, Box<Response>> {
     let now = chrono::Utc::now().timestamp();
     let mint_failed = |_: jsonwebtoken::errors::Error| {
@@ -167,15 +197,19 @@ fn mint_session(
         ))
     };
 
-    let access_claims = Claims {
-        sub: subject.to_string(),
-        exp: (now + ACCESS_TOKEN_TTL_SECS) as usize,
-        iss: state.config.jwt_issuers.as_ref().and_then(|issuers| issuers.first().cloned()),
-        aud: state.config.jwt_audiences.as_ref().and_then(|auds| auds.first().cloned()),
-        org_id: None,
-        project_id: None,
-        roles: Vec::new(),
-        active_team_id: None,
+    let access_claims = KeyBoundClaims {
+        claims: Claims {
+            sub: subject.to_string(),
+            exp: (now + ACCESS_TOKEN_TTL_SECS) as usize,
+            iss: state.config.jwt_issuers.as_ref().and_then(|issuers| issuers.first().cloned()),
+            aud: state.config.jwt_audiences.as_ref().and_then(|auds| auds.first().cloned()),
+            org_id: None,
+            project_id: None,
+            roles: Vec::new(),
+            active_team_id: None,
+        },
+        api_key_name: named_key.map(|key| key.name.clone()),
+        api_key_binding: named_key.map(|key| key.binding.clone()),
     };
     let access_token = encode(
         &Header::new(Algorithm::HS256),
@@ -188,6 +222,8 @@ fn mint_session(
         sub: subject.to_string(),
         exp: (now + REFRESH_TOKEN_TTL_SECS) as usize,
         token_use: REFRESH_TOKEN_USE.to_string(),
+        api_key_name: named_key.map(|key| key.name.clone()),
+        api_key_binding: named_key.map(|key| key.binding.clone()),
     };
     let refresh_token = encode(
         &Header::new(Algorithm::HS256),
@@ -235,14 +271,13 @@ pub async fn api_key_session(
     // check it here against the deployment's configured key material. Only the
     // key material matters; JWT settings are irrelevant to an inbound ApiKey.
     let auth = AuthConfig {
-        api_key: state.config.api_key.clone(),
-        api_keys: state.config.api_keys.clone(),
         jwt_secret: None,
         jwt_issuers: None,
         jwt_audiences: None,
+        ..AuthConfig::from_server_config(&state.config)
     };
-    let attributed_user = match auth.validate_api_key(api_key) {
-        Ok(user) => user,
+    let identity = match auth.authenticate_api_key(api_key) {
+        Ok(identity) => identity,
         Err(_) => {
             return error(
                 StatusCode::UNAUTHORIZED,
@@ -260,16 +295,43 @@ pub async fn api_key_session(
     // The shared scalar key carries no attribution: the session belongs to the
     // deployment owner — the very principal single-user self-enrollment anchors
     // ownership to, so the two sides cannot disagree.
-    let subject = attributed_user.unwrap_or_else(|| {
+    let subject = identity.user_id.unwrap_or_else(|| {
         crate::handlers::executor_enrollment::SINGLE_USER_PRINCIPAL_ID.to_string()
     });
 
-    match mint_session(&state, &jwt_secret, &subject) {
+    // A named key binds its client name and its current value into the
+    // session (Self-Hosted-Fleet M3), so removing that key from the server, or
+    // replacing its value, revokes the session too.
+    let key_name = identity.key_name;
+    let named_key = match key_name.as_deref() {
+        None => None,
+        Some(name) => {
+            let binding = auth
+                .named_api_keys
+                .as_ref()
+                .and_then(|keys| keys.session_binding(name, jwt_secret.as_bytes()));
+            let Some(binding) = binding else {
+                // The key matched a moment ago, so this cannot happen; refuse
+                // rather than mint an unbound session.
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "session_mint_failed",
+                    "failed to bind the session to its API key",
+                );
+            };
+            Some(NamedKeySession {
+                name: name.to_string(),
+                binding,
+            })
+        }
+    };
+    match mint_session(&state, &jwt_secret, &subject, named_key.as_ref()) {
         Ok(session) => {
             tracing::info!(
                 target: "ah_audit",
                 event = "api_key_session_minted",
                 subject = %subject,
+                api_key_name = key_name.as_deref().unwrap_or("<shared>"),
                 device_name = request.device_name.as_deref().unwrap_or("<unset>"),
                 scopes = ?request.scopes,
                 "minted an OSS API-key session"
@@ -334,7 +396,29 @@ pub async fn token_grant(
         }
     };
 
-    match mint_session(&state, &jwt_secret, &claims.sub) {
+    // Self-Hosted-Fleet M3: a session chain started from a named API key ends
+    // when that key is removed or its value replaced — otherwise a revoked
+    // client could keep refreshing for the refresh token's whole lifetime.
+    let named_key = match claims.api_key_name {
+        None => None,
+        Some(name) => {
+            let binding = claims.api_key_binding.unwrap_or_default();
+            if !AuthConfig::from_server_config(&state.config).named_key_session_is_current(
+                &name,
+                Some(&binding),
+                &jwt_secret,
+            ) {
+                return error(
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_grant",
+                    "the API key this session was issued for has been revoked",
+                );
+            }
+            Some(NamedKeySession { name, binding })
+        }
+    };
+
+    match mint_session(&state, &jwt_secret, &claims.sub, named_key.as_ref()) {
         Ok(session) => (StatusCode::OK, Json(session)).into_response(),
         Err(response) => *response,
     }

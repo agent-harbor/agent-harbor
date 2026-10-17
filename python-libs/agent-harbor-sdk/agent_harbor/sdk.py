@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
 import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -62,33 +64,131 @@ class BudgetExhausted(SdkError):
 #: (`Graph-Workflows.md` §"Shared operation API").
 OPERATIONS_CONTRACT_VERSION = 1
 
-#: Every typed contract error code (`ContractErrorCode` in
-#: `crates/ah-rest-api-contract/src/workflow.rs`).
-CONTRACT_ERROR_CODES = frozenset(
-    {
-        "unsupported_contract_version",
-        "unsupported_operation_kind",
-        "invalid_operation",
-        "schema_invalid",
-        "input_schema_violation",
-        "output_schema_violation",
-        "output_missing",
-        "asset_unavailable",
-        "policy_violation",
-        "role_forbidden",
-        "operation_key_conflict",
-        "operation_not_found",
-        "precondition_failed",
-        "invalid_lifecycle_transition",
-        "session_not_adoptable",
-        "placement_unsatisfied",
-        "budget_exhausted",
-        "dispatch_failed",
-        "execution_failed",
-        "cancelled",
-        "operation_limit_exceeded",
-    }
+#: Every typed contract error code, in the order of `ContractErrorCode::ALL`
+#: in `crates/ah-rest-api-contract/src/workflow.rs`. A tuple rather than a set
+#: so the order is part of what the tests compare against the contract.
+CONTRACT_ERROR_CODES: tuple[str, ...] = (
+    "unsupported_contract_version",
+    "unsupported_operation_kind",
+    "invalid_operation",
+    "schema_invalid",
+    "input_schema_violation",
+    "output_schema_violation",
+    "output_missing",
+    "asset_unavailable",
+    "policy_violation",
+    "role_forbidden",
+    "operation_key_conflict",
+    "operation_not_found",
+    "precondition_failed",
+    "invalid_lifecycle_transition",
+    "session_not_adoptable",
+    "placement_unsatisfied",
+    "budget_exhausted",
+    "dispatch_failed",
+    "execution_failed",
+    "cancelled",
+    "operation_limit_exceeded",
+    "effect_ambiguous",
+    "wait_timed_out",
+    "event_buffer_full",
+    "not_registered",
 )
+
+#: The interpreters a script asset may name (`ScriptInterpreter` in the
+#: contract crate). The vocabulary is closed: a request names WHAT runs its
+#: script, never a program path.
+SCRIPT_INTERPRETERS: tuple[str, ...] = ("node", "python", "bash", "sh")
+
+#: Extension -> interpreter, the mirror of `ScriptInterpreter::infer`. `sh`
+#: has no extension of its own and must be named explicitly.
+_INTERPRETER_BY_EXTENSION = {
+    "mjs": "node",
+    "js": "node",
+    "cjs": "node",
+    "py": "python",
+    "sh": "bash",
+    "bash": "bash",
+}
+
+#: The outcomes the `reconcile` lifecycle action accepts
+#: (`ReconcileOperationRequest`).
+RECONCILE_OUTCOMES: tuple[str, ...] = ("performed", "notPerformed")
+
+def infer_script_interpreter(path: str) -> str | None:
+    """The interpreter an asset path's extension implies, if any
+    (``.mjs``/``.js``/``.cjs`` -> node, ``.py`` -> python, ``.sh``/``.bash``
+    -> bash), exactly as the Rust contract's ``ScriptInterpreter::infer``."""
+    _, dot, extension = path.rpartition(".")
+    if not dot:
+        return None
+    return _INTERPRETER_BY_EXTENSION.get(extension)
+
+
+def pin_script_asset(
+    path: str,
+    *,
+    asset_root: str | os.PathLike[str] | None = None,
+    interpreter: str | None = None,
+) -> dict[str, str]:
+    """Pin a script asset from a file: the ``ScriptAsset`` a ``script``
+    operation carries (``{path, digest, interpreter, content}``).
+
+    ``path`` is resolved against ``asset_root`` (default: the current
+    directory) for READING only; the asset records ``path`` exactly as given,
+    because the server treats it as descriptive identity and refuses anything
+    that is not a plain relative ``/``-separated path. ``interpreter``
+    overrides inference from the extension; a path that implies none raises
+    :class:`ValueError` naming it, before anything is sent.
+
+    The digest is ``sha256:<hex>`` of the file's bytes. The file must be valid
+    UTF-8 (strict decode, BOM kept): the server re-derives the digest from the
+    UTF-8 encoding of ``content``, so a lossy decode would produce an asset it
+    refuses (``asset_unavailable``).
+    """
+    chosen = interpreter if interpreter is not None else infer_script_interpreter(path)
+    if chosen is None:
+        raise ValueError(
+            f"cannot infer the interpreter of script asset {path!r} from its extension "
+            "(known: .mjs, .js, .cjs, .py, .sh, .bash); pass interpreter explicitly"
+        )
+    if chosen not in SCRIPT_INTERPRETERS:
+        raise ValueError(
+            f"script asset {path!r} names unknown interpreter {chosen!r} "
+            f"(known: {', '.join(SCRIPT_INTERPRETERS)})"
+        )
+    location = Path(asset_root if asset_root is not None else Path.cwd()) / path
+    try:
+        data = location.read_bytes()
+    except OSError as error:
+        raise ValueError(f"cannot read script asset {path!r} ({location}): {error}") from error
+    try:
+        content = data.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"script asset {path!r} ({location}) is not valid UTF-8") from error
+    return {
+        "path": path,
+        "digest": f"sha256:{hashlib.sha256(data).hexdigest()}",
+        "interpreter": chosen,
+        "content": content,
+    }
+
+
+def _resolve_operation_request(
+    request: dict[str, Any], asset_root: str | os.PathLike[str] | None
+) -> dict[str, Any]:
+    """The wire body for ``request``: a ``script`` request whose ``asset`` is
+    a path string gets the asset pinned (and loses the top-level
+    ``interpreter``, which only steered the pin); anything else is returned
+    unchanged."""
+    if request.get("kind") != "script" or not isinstance(request.get("asset"), str):
+        return request
+    body = {key: value for key, value in request.items() if key != "interpreter"}
+    body["asset"] = pin_script_asset(
+        request["asset"], asset_root=asset_root, interpreter=request.get("interpreter")
+    )
+    return body
+
 
 _SETTLED_OPERATION_STATUSES = frozenset(
     {"succeeded", "failed", "cancelled", "blocked", "deferred"}
@@ -374,7 +474,12 @@ class TaskOrchestrationSDK:
         self._contracts = contracts
         return contracts
 
-    def start_operation(self, request: dict[str, Any]) -> dict[str, Any]:
+    def start_operation(
+        self,
+        request: dict[str, Any],
+        *,
+        asset_root: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
         """Start a durable operation under a stable key, or get back the one
         that key already names (``disposition == 'existing'``).
 
@@ -384,7 +489,13 @@ class TaskOrchestrationSDK:
         :class:`OperationRejected` ``operation_key_conflict``. A placement or
         budget refusal does not raise: the operation is recorded
         ``blocked``/``deferred`` and :meth:`resume_operation` re-attempts it.
+
+        A ``script`` request may name its asset by path (``"asset":
+        "scripts/x.py"``, optionally with ``"interpreter"``); it is pinned with
+        :func:`pin_script_asset` against ``asset_root`` BEFORE anything is
+        sent, so an unreadable file or an unknown extension costs no request.
         """
+        request = _resolve_operation_request(request, asset_root)
         contracts = self.negotiate_contracts()
         kinds = list(contracts["operations"].get("kinds", []))
         kind = request.get("kind")
@@ -508,6 +619,78 @@ class TaskOrchestrationSDK:
             method="POST",
             headers={"If-Match": etag},
         )
+
+    def reconcile_operation(
+        self,
+        operation_id: str,
+        outcome: str,
+        *,
+        result: Any | None = None,
+        etag: str = "*",
+    ) -> dict[str, Any]:
+        """Resolve an operation ``blocked`` with ``effect_ambiguous``, after
+        establishing outside Agent Harbor whether its effect happened.
+
+        ``outcome="performed"`` settles it ``succeeded`` with ``result``;
+        ``outcome="notPerformed"`` returns it to ``pending`` so the effect is
+        attempted once more (``result`` must then be omitted). Anything else is
+        refused here with :class:`ValueError`, before a request is sent.
+        """
+        if outcome not in RECONCILE_OUTCOMES:
+            raise ValueError(
+                f"reconcile outcome must be one of {', '.join(RECONCILE_OUTCOMES)}, "
+                f"not {outcome!r}"
+            )
+        if outcome == "notPerformed" and result is not None:
+            raise ValueError("a 'notPerformed' reconciliation carries no result")
+        body: dict[str, Any] = {"outcome": outcome}
+        if result is not None:
+            body["result"] = result
+        return self.request(
+            f"{self._operation_path(operation_id)}/reconcile",
+            method="POST",
+            headers={"If-Match": etag},
+            body=body,
+        )
+
+    def deliver_wait_event(
+        self,
+        event: str,
+        event_id: str,
+        payload: Any | None = None,
+        *,
+        correlation: str | None = None,
+    ) -> dict[str, Any]:
+        """Deliver an event that ``wait`` operations correlate by name and
+        correlation key; returns ``{disposition, event}``.
+
+        Redelivering the same ``event_id`` is recognised (``disposition ==
+        'existing'``); the same id with different content raises
+        :class:`OperationRejected` ``operation_key_conflict``, and a full
+        buffer raises ``event_buffer_full`` (retryable; the server sends
+        ``Retry-After``). The contract is negotiated first, as for operations.
+        """
+        self.negotiate_contracts()
+        task_id = self.task_id()
+        body: dict[str, Any] = {
+            "contractVersion": OPERATIONS_CONTRACT_VERSION,
+            "event": event,
+            "eventId": event_id,
+            "payload": payload,
+        }
+        if correlation is not None:
+            body["correlation"] = correlation
+        return self.request(
+            f"/tasks/{quote(task_id, safe='')}/wait-events",
+            method="POST",
+            body=body,
+        )
+
+    def list_wait_events(self) -> list[dict[str, Any]]:
+        """The task's buffered and consumed wait events."""
+        task_id = self.task_id()
+        response = self.request(f"/tasks/{quote(task_id, safe='')}/wait-events")
+        return list(response.get("events", []))
 
     def task_id(self) -> str:
         if self._task_id is None:

@@ -56,6 +56,7 @@ pub fn short_lived_fork_record(
     details: &ShortLivedForkDetails,
 ) -> SessionRecord {
     let runtime_config = serde_json::json!({ SHORT_LIVED_FORK_RUNTIME_KEY: details });
+    let started_at = started_at.into();
     let mut record = SessionRecord {
         id: fork_session_id.into(),
         task_id: parent.task_id.clone(),
@@ -74,7 +75,7 @@ pub fn short_lived_fork_record(
         status: "running".to_string(),
         log_path: None,
         workspace_path: parent.workspace_path.clone(),
-        started_at: started_at.into(),
+        started_at: started_at.clone(),
         ended_at: None,
         agent_config: parent.agent_config.clone(),
         runtime_config: Some(runtime_config.to_string()),
@@ -89,9 +90,32 @@ pub fn short_lived_fork_record(
         starting_point_selection_kind: None,
         starting_point_artifact_identity: None,
         starting_point_fallback_reason: None,
+        associated_account: None,
+        associated_provider: None,
+        account_lineage: Vec::new(),
+        effective_allowed_providers: None,
+        effective_allowed_accounts: None,
+        history_exposed_repositories: Vec::new(),
     };
+    // The fork runs in the parent's working directory over the parent's
+    // repositories with the parent's transcript, so it inherits the parent's
+    // account (its first turn hits the parent's warm prompt cache), its
+    // repository LLM policy and its cumulative history exposure
+    // (`RAR-AREQ6`; `specs/Credentials-Management.md` § Durable Persistence
+    // and Lifecycle Preservation, item 1).
+    record.set_account_affinity(
+        parent.account_affinity().inherited_by_fork(unix_millis_of(&started_at)),
+    );
     SpawnParentage::of_spawner(parent.id.clone()).record_on(&mut record);
     record
+}
+
+/// The Unix-millisecond instant of an RFC 3339 `started_at`, or `0` when it
+/// does not parse (the lineage then orders by position alone).
+fn unix_millis_of(started_at: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc3339(started_at)
+        .map(|at| u64::try_from(at.timestamp_millis()).unwrap_or(0))
+        .unwrap_or(0)
 }
 
 /// Read [`ShortLivedForkDetails`] back from a session row, or `None` when the
@@ -141,6 +165,12 @@ mod tests {
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         }
     }
 
@@ -179,5 +209,54 @@ mod tests {
         assert_eq!(read.pid_agent, None);
         assert_eq!(read.mux_session, None);
         assert_eq!(short_lived_fork_details(&parent), None);
+    }
+
+    /// A short-lived fork (the row behind `--btw` and fork-mode prompts)
+    /// inherits its parent's account, policy and cumulative history exposure,
+    /// and the binding round-trips through the store.
+    #[tokio::test]
+    async fn a_short_lived_fork_inherits_its_parents_account_affinity() {
+        use ah_domain_types::AccountLineageReason;
+        let db = Database::open_in_memory().await.expect("open db");
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+        let mut parent = parent();
+        let mut affinity = parent.account_affinity();
+        affinity.effective_allowed_accounts = Some(vec!["corp-account-a".to_string()]);
+        affinity.history_exposed_repositories = vec!["repo-company-a".to_string()];
+        affinity.bind(
+            "corp-account-a",
+            Some("anthropic".to_string()),
+            AccountLineageReason::Initial,
+            1,
+        );
+        parent.set_account_affinity(affinity);
+        store.insert(&parent).await.expect("insert parent");
+
+        let details = ShortLivedForkDetails {
+            mechanism: "claude_resume_fork_session".to_string(),
+            native_session_id: None,
+            proxy_session_key: None,
+        };
+        let fork =
+            short_lived_fork_record(&parent, "fork-session", "2026-10-11T10:01:00Z", &details);
+        store.insert(&fork).await.expect("insert fork");
+        let read = store.get("fork-session").await.expect("get").expect("fork row");
+        assert_eq!(read.associated_account.as_deref(), Some("corp-account-a"));
+        assert_eq!(read.associated_provider.as_deref(), Some("anthropic"));
+        assert_eq!(
+            read.effective_allowed_accounts,
+            Some(vec!["corp-account-a".to_string()])
+        );
+        assert_eq!(
+            read.history_exposed_repositories,
+            vec!["repo-company-a".to_string()]
+        );
+        assert_eq!(read.account_lineage.len(), 1);
+        assert_eq!(
+            read.account_lineage[0].reason,
+            AccountLineageReason::ForkInherited
+        );
+        assert_eq!(read.account_lineage[0].at_ms, 1_791_712_860_000);
     }
 }

@@ -60,6 +60,7 @@
     ./ah-webui.nix
     ./ah-user-daemon.nix
     ./ah-enrollment-daemon.nix
+    ./ah-fleet-hub.nix
     ./agentharborfs-daemon.nix
     ./spire-server.nix
     ./spire-agent.nix

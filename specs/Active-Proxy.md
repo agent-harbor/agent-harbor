@@ -1149,6 +1149,29 @@ Audit retention, encryption, export, and redaction follow
 [LLM Request Capture](LLM-Request-Capture.md) and
 [AHR Event Fusion](AHR-Event-Fusion.md).
 
+### Synthesized turns
+
+A turn the proxy answers itself has no provider-original item, and its audit
+record says so rather than leaving the field absent. The one such turn today is
+the first-response `ah agent monitor` bootstrap
+([Agent-Notification-Channel.md](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
+It is recorded **before** delivery, in an append-only JSONL ledger, as an
+`agent-harbor.synthesized-turn.v1` record carrying:
+
+- `origin: agent_harbor_synthesized` and `provider_original: null`;
+- the session, agent, agent version, requesting `User-Agent`, wire format and
+  streaming flag;
+- the synthetic message id and tool-use id, the tool and its input;
+- the exact delivered bytes and their SHA-256.
+
+A separate record marks the first time the agent's next request carried the
+turn's result, and the proxy folded it into the request sent upstream. That
+record is the next-request convergence outcome. A turn the ledger cannot record
+is not delivered. The response carries `x-agent-harbor-synthesized`, and no
+synthesized turn is reported as provider output, as an LLM API call, or as model
+tool use. The ledger holds only what Agent Harbor wrote, never request content,
+so it is kept under every session trust class.
+
 ## Modes and failure behavior
 
 | Mode      | Behavior                                                                            |
