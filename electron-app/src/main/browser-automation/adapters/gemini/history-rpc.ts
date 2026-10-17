@@ -2,7 +2,7 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Gemini conversation-history timestamps via the web app's own RPCs.
+ * Gemini conversation history via the web app's own RPCs.
  *
  * Gemini's sidebar renders no dates, so DOM scraping cannot tell when a
  * conversation happened. The web app itself loads its history through the
@@ -17,7 +17,8 @@
  * - `hNvQHb` reads one conversation. Its response is `[exchanges,
  *   nextPageToken, …]`, exchanges newest first, each with its
  *   `[unixSeconds, nanos]` time at index 4. An exchange is one user prompt and
- *   the model's reply.
+ *   the model's reply. The same response carries each reply's Markdown and
+ *   grounding citations; `chat-history/gemini.ts` turns it into chat turns.
  *
  * These are undocumented internal endpoints, so every parser here is
  * defensive: an unexpected shape yields "no data", never an exception, and the
@@ -287,6 +288,45 @@ export async function listGeminiConversations(
 }
 
 /**
+ * Read a conversation through `hNvQHb`, following page tokens.
+ *
+ * @param conversationId - `c_…` or bare id
+ * @returns the decoded payload of every page, in fetch order (each page
+ *   lists exchanges newest first); empty when the RPC is unavailable
+ */
+export async function fetchGeminiConversationPages(
+  frame: Frame,
+  conversationId: string,
+): Promise<unknown[]> {
+  const cid = conversationId.startsWith('c_') ? conversationId : `c_${conversationId}`;
+  const pages: unknown[] = [];
+  let token: string | undefined;
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const payload = await callGeminiBatchExecute(frame, 'hNvQHb', [
+      cid,
+      READ_PAGE_SIZE,
+      token ?? null,
+      1,
+      [0],
+      [4],
+      null,
+      1,
+    ]);
+    const parsed = parseGeminiConversationExchangeTimes(payload);
+    if (parsed.items.length === 0) break;
+    pages.push(payload);
+    if (!parsed.nextPageToken || parsed.nextPageToken === token) break;
+    token = parsed.nextPageToken;
+  }
+  return pages;
+}
+
+/** Exchange times of already-fetched `hNvQHb` pages, oldest first. */
+export function exchangeTimesFromPages(pages: readonly unknown[]): (Date | undefined)[] {
+  return pages.flatMap(page => parseGeminiConversationExchangeTimes(page).items).reverse();
+}
+
+/**
  * Read a conversation's exchange times, oldest first.
  *
  * @param conversationId - `c_…` or bare id
@@ -297,27 +337,5 @@ export async function fetchGeminiExchangeTimes(
   frame: Frame,
   conversationId: string,
 ): Promise<(Date | undefined)[]> {
-  const cid = conversationId.startsWith('c_') ? conversationId : `c_${conversationId}`;
-  const newestFirst: (Date | undefined)[] = [];
-  let token: string | undefined;
-  for (let page = 0; page < MAX_PAGES; page++) {
-    const parsed = parseGeminiConversationExchangeTimes(
-      await callGeminiBatchExecute(frame, 'hNvQHb', [
-        cid,
-        READ_PAGE_SIZE,
-        token ?? null,
-        1,
-        [0],
-        [4],
-        null,
-        1,
-      ]),
-    );
-    newestFirst.push(...parsed.items);
-    if (!parsed.nextPageToken || parsed.items.length === 0 || parsed.nextPageToken === token) {
-      break;
-    }
-    token = parsed.nextPageToken;
-  }
-  return newestFirst.reverse();
+  return exchangeTimesFromPages(await fetchGeminiConversationPages(frame, conversationId));
 }

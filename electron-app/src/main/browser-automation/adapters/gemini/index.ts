@@ -33,6 +33,8 @@
  */
 
 import type { Frame } from 'playwright';
+import { extractGeminiDomTurns, normalizeGeminiDomTurns } from '../../chat-history/gemini-dom.js';
+import type { NormalizedTurn } from '../../chat-history/markdown.js';
 import { listGeminiConversations, mergeGeminiConversationTimes } from './history-rpc.js';
 import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
 import type { Selector, SelectorBuilder } from '../selector.js';
@@ -1563,17 +1565,21 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
   }
 
   /**
-   * Extract the full loaded Gemini conversation as Markdown.
+   * Extract the loaded conversation's turns as Markdown with their citations.
    *
-   * The current Gemini UI renders user turns as `<user-query>` (`.query-text`)
-   * and model turns as `<model-response>` (`.markdown-main-panel`) custom
-   * elements — the legacy `[data-message-role]` attributes that
-   * {@link enumerateMessages} relies on are gone — so the base extractor yields
-   * nothing. This walks both turn types in document order.
+   * Used by chat-history backfill when the `hNvQHb` read RPC is unavailable;
+   * {@link extractConversationMarkdown} formats the same turns as one
+   * document. Waits (briefly) for the opened conversation to render.
    *
    * @param frame - The Playwright Frame containing the loaded conversation
    */
-  async extractConversationMarkdown(frame: Frame): Promise<string> {
+  async extractConversationTurns(frame: Frame): Promise<NormalizedTurn[]> {
+    await this.waitForConversationRender(frame);
+    return normalizeGeminiDomTurns(await frame.evaluate(extractGeminiDomTurns));
+  }
+
+  /** Poll until the opened conversation shows turns and no visible spinner (max ~4.5 s). */
+  private async waitForConversationRender(frame: Frame): Promise<void> {
     // Poll for the conversation turns to render. Note that Gemini keeps a
     // hidden `<chat-loading-animation>` element attached inside each
     // `<model-response>`, so check visibility + rendered text rather than mere
@@ -1603,39 +1609,24 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       if (state.hasTurn && !state.loading) break;
       await new Promise(r => setTimeout(r, 250));
     }
+  }
 
-    // Walk the custom Gemini turn elements in the page and return STRUCTURED
-    // turns; the role-heading Markdown formatting is applied by the shared
-    // `formatConversationTurns` base helper (same output as the base extractor).
-    const turns = await frame.evaluate(() => {
-      const norm = (s: string | null | undefined) =>
-        (s || '')
-          .replace(/[ \t]+\n/g, '\n')
-          .replace(/\n{3,}/g, '\n\n')
-          .trim();
-      // Walk user + model turns in DOM order. Both custom elements share the
-      // conversation container, so a single ordered querySelectorAll preserves
-      // the turn sequence.
-      const turnEls = Array.from(
-        document.querySelectorAll('user-query, model-response, .model-response'),
-      );
-      const out: { role: 'user' | 'assistant'; content: string }[] = [];
-      for (const turn of turnEls) {
-        const tag = turn.tagName.toLowerCase();
-        if (tag === 'user-query') {
-          const q = turn.querySelector('.query-text') || turn;
-          out.push({ role: 'user', content: norm(q.textContent) });
-        } else {
-          const panel =
-            turn.querySelector('.markdown-main-panel') ||
-            turn.querySelector('[class*="markdown"]') ||
-            turn.querySelector('message-content') ||
-            turn;
-          out.push({ role: 'assistant', content: norm(panel.textContent) });
-        }
-      }
-      return out;
-    });
+  /**
+   * Extract the full loaded Gemini conversation as Markdown.
+   *
+   * The current Gemini UI renders user turns as `<user-query>` (`.query-text`)
+   * and model turns as `<model-response>` (`.markdown-main-panel`) custom
+   * elements — the legacy `[data-message-role]` attributes that
+   * {@link enumerateMessages} relies on are gone — so the base extractor yields
+   * nothing. This walks both turn types in document order.
+   *
+   * @param frame - The Playwright Frame containing the loaded conversation
+   */
+  async extractConversationMarkdown(frame: Frame): Promise<string> {
+    // Convert the rendered turns back to Markdown (paragraphs, lists,
+    // headings, tables and fenced code survive; see `gemini-dom.ts`). The
+    // role headings are applied by the shared `formatConversationTurns`.
+    const turns = await this.extractConversationTurns(frame);
 
     const result = this.formatConversationTurns(turns);
 
