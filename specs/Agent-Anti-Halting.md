@@ -132,6 +132,8 @@ The system leverages [Command Execution Tracing](Command-Execution-Tracing.md) t
 3. **Progress Stall Detection**: Identify processes producing no output over extended periods.
 4. **Resource Exhaustion**: Monitor for processes hitting memory or CPU limits.
 
+These mechanisms watch the commands an agent runs. A different halt comes from the agent itself: Claude Code's safety prompts, which survive `--dangerously-skip-permissions`. [Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) covers that halt: Agent Harbor accepts the prompt only when its exec-time veto and filesystem sandbox are live.
+
 ### Process Grouping Requirements
 
 Reliable hang detection and termination requires **race-free process grouping** to avoid incomplete process trees, PID reuse races, and cross-session interference.
