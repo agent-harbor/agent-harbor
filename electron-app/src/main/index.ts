@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import { join, dirname, resolve } from 'path';
 import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -52,6 +52,7 @@ import {
 // import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { routeWindowOpensToBrowser } from './external-links';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -359,6 +360,11 @@ function createMainWindow(): void {
     },
     show: false, // Don't show until ready-to-show
   });
+
+  // Links the WebUI opens in a new window (transcript citations, "Open in
+  // provider") go to the system browser. This replaces the deny-all handler
+  // the `web-contents-created` hook installed, for this window only.
+  routeWindowOpensToBrowser(mainWindow.webContents, url => shell.openExternal(url));
 
   // Restore maximized state
   if (windowState?.isMaximized) {
