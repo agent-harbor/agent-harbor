@@ -340,6 +340,23 @@ async fn drain(
                 );
                 return Ok(HookOutcome::noop());
             }
+            Ok(
+                other @ (DrainResponse::Peeked { .. }
+                | DrainResponse::Claimed { .. }
+                | DrainResponse::Released { .. }),
+            ) => {
+                // A single-shot drain is never answered with a phase of the
+                // two-phase protocol; an endpoint that does is not the hook's.
+                warn!(
+                    component = "ah-cli",
+                    operation = "agent_notification_hook",
+                    session_id,
+                    socket = %socket.display(),
+                    "the notification drain endpoint answered with a two-phase reply; \
+                     delivering nothing: {other:?}"
+                );
+                return Ok(HookOutcome::noop());
+            }
             Err(error @ DrainClientError::Exchange { .. }) => {
                 // The endpoint may already have drained a batch; taking the
                 // database route now could not duplicate it (one cursor), but

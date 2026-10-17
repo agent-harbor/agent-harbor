@@ -777,6 +777,7 @@ impl CommonAgentFlags {
             extra_mcp_servers: mcp_servers,
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
+            proxy_note: None,
             no_record: self.no_record,
             no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,

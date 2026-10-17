@@ -25,6 +25,7 @@ pub mod mitm;
 /// Agent Notification Channel M9: the first-response `ah agent monitor`
 /// bootstrap and the fold of its synthesized turn into upstream requests.
 pub mod monitor_bootstrap;
+pub mod notification_injection;
 pub mod notification_socket;
 pub mod openai_responses_types;
 pub mod pattern_backstop;

@@ -35,8 +35,12 @@
 //!     it, so a session id belonging to another organization drains nothing;
 //!   * the **database** is the one the launcher resolved before it scrubbed
 //!     `AH_HOME`/`AH_DAEMON_DB_PATH` from the agent;
-//!   * the **reader** is the hook's ([`HOOK_READER`]) and the batch bound is
-//!     [`MAX_EVENTS_PER_DELIVERY`].
+//!   * the **reader** is the one the endpoint was bound for ([`DrainReader`]):
+//!     the hook's ([`HOOK_READER`], at most [`MAX_EVENTS_PER_DELIVERY`] per
+//!     drain), or the `proxy-inject` reader of the Active Proxy note (M5), whose
+//!     transparent-capture proxy runs in the sandbox with the agent and is denied
+//!     the same write. `ah sandbox` hosts one endpoint of each for a declared
+//!     session; `ah agent start` binds the one its session's tier needs.
 //!
 //! A request ([`DrainRequest`]) carries only the protocol version, and
 //! `deny_unknown_fields` refuses any key that would try to name a session, an
@@ -88,83 +92,64 @@
 //! never writes the ledger from inside any sandbox.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use ah_agents::notification_capability::{
-    HOOK_READER, HookNotice, MAX_EVENTS_PER_DELIVERY, NoticeTrust,
-};
+use ah_agents::notification_capability::{HOOK_READER, HookNotice, MAX_EVENTS_PER_DELIVERY};
+use ah_domain_types::proxy_note::{MAX_EVENTS_PER_NOTE, PROXY_INJECT_READER};
+use ah_notification_routing::drain_endpoint::notice_of;
 use ah_notification_routing::{
-    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, NotificationEvent, NotificationStore,
-    SqliteAgentSessionRecords, Trust,
+    AdmissionAllowlist, AgentEventQueue, AgentSessionRecords, MONITOR_DELIVERED_READER,
+    NotificationStore, SqliteAgentSessionRecords,
 };
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 
-/// The wire version. A request that does not carry exactly this is refused
-/// rather than interpreted.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The wire protocol and its client, shared with every reader that drains
+/// through an endpoint — the hook here, and the transparent-capture proxy's
+/// response note in `llm-api-proxy` (`ah_notification_routing::drain_endpoint`).
+pub use ah_notification_routing::drain_endpoint::{
+    CLIENT_DEADLINE, ClaimAnswer, DrainClientError, DrainOp, DrainRequest, DrainResponse,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, PROTOCOL_VERSION, REQUEST_READ_DEADLINE, exchange,
+    request_drain,
+};
 
-/// The most a request may be. A request is one small JSON object, so anything
-/// larger is a mistake or an attempt to make the trusted side buffer for an
-/// untrusted peer.
-pub const MAX_REQUEST_BYTES: u64 = 4 * 1024;
-
-/// The most an answer may be, as read by the hook. Eight events with their
-/// summaries fit in a small fraction of this; the bound keeps a confused
-/// endpoint from making the hook buffer without limit.
-pub const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
-
-/// How long a peer that has connected has to send its request line. The hook
-/// writes its request immediately after connecting, so anything near this is
-/// a peer that is not going to send one.
-pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
-
-/// The longest the hook waits for the endpoint, end to end. The hook runs in
-/// the agent's tool loop and must never stall a tool call on a wedged
-/// endpoint; past this bound it delivers nothing and the events wait.
-pub const CLIENT_DEADLINE: Duration = Duration::from_secs(10);
-
-/// One request: "the next batch, please". Nothing in it can choose a queue.
-///
-/// `deny_unknown_fields` is load-bearing: the fields a holder of this endpoint
-/// may *not* set — session, organization, database, reader, limit — are absent
-/// by construction, and refusing an unknown key keeps a future addition from
-/// being silently accepted by an older endpoint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DrainRequest {
-    /// Must equal [`PROTOCOL_VERSION`].
-    pub protocol: u32,
+/// Which reader of the session's queue an endpoint drains for: fixed when the
+/// endpoint is bound, like the session, so a request can never choose it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainReader {
+    /// The `native-hook` reader (`ah agent notification-hook`, M4).
+    Hook,
+    /// The `proxy-inject` reader: the response note of a transparent-capture
+    /// proxy that runs inside the sandbox with its agent (M5).
+    ProxyInject,
 }
 
-impl DrainRequest {
-    /// The request this build speaks.
+impl DrainReader {
+    /// The reader name its cursor is kept under.
     #[must_use]
-    pub fn current() -> Self {
-        Self {
-            protocol: PROTOCOL_VERSION,
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hook => HOOK_READER,
+            Self::ProxyInject => PROXY_INJECT_READER,
         }
     }
-}
 
-/// What the endpoint answers. One JSON object, one line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum DrainResponse {
-    /// The batch handed to this request; it is already marked delivered.
-    Drained {
-        /// The session the endpoint is scoped to, for the hook's own log.
-        session_id: String,
-        /// The events, oldest first, at most [`MAX_EVENTS_PER_DELIVERY`].
-        notices: Vec<HookNotice>,
-        /// How many further events wait for the next drain.
-        remaining: usize,
-    },
-    /// The request was not served, and why. Nothing was drained.
-    Refused {
-        /// The substrate's reason, for the hook's log.
-        reason: String,
-    },
+    /// The most events one drain hands this reader.
+    #[must_use]
+    pub fn batch(self) -> usize {
+        match self {
+            Self::Hook => MAX_EVENTS_PER_DELIVERY,
+            Self::ProxyInject => MAX_EVENTS_PER_NOTE,
+        }
+    }
+
+    /// The variable that hands an endpoint of this reader to a nested launch.
+    #[must_use]
+    pub fn socket_env(self) -> &'static str {
+        match self {
+            Self::Hook => ENV_NOTIFICATION_DRAIN_SOCKET,
+            Self::ProxyInject => ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+        }
+    }
 }
 
 /// What one drain of a session's queue found.
@@ -204,8 +189,61 @@ pub async fn drain_session_queue(
     org_id: &str,
     session_id: &str,
 ) -> Result<QueueDrain> {
+    drain_session_queue_for(database, org_id, session_id, DrainReader::Hook).await
+}
+
+/// [`drain_session_queue`] for any [`DrainReader`]: the same resolution, the
+/// same transactional cursor, under that reader's name and batch bound.
+///
+/// # Errors
+///
+/// As [`drain_session_queue`].
+pub async fn drain_session_queue_for(
+    database: &Path,
+    org_id: &str,
+    session_id: &str,
+    reader: DrainReader,
+) -> Result<QueueDrain> {
+    let (queue, target) = match open_session_queue(database, org_id, session_id).await? {
+        SessionQueue::Found { queue, target } => (queue, target),
+        SessionQueue::NoDatabase => return Ok(QueueDrain::NoDatabase),
+        SessionQueue::NoSuchSession => return Ok(QueueDrain::NoSuchSession),
+    };
+    let drained = queue
+        .drain_for_reader(
+            &target.org_id,
+            &target.session_id,
+            reader.name(),
+            reader.batch(),
+        )
+        .await
+        .context("could not drain the session's notification queue")?;
+    Ok(QueueDrain::Drained {
+        session_id: target.session_id,
+        notices: drained.events.iter().map(notice_of).collect(),
+        remaining: drained.remaining,
+    })
+}
+
+/// A session's queue, resolved within its organization.
+enum SessionQueue {
+    NoDatabase,
+    NoSuchSession,
+    Found {
+        queue: AgentEventQueue,
+        target: ah_notification_routing::ResolvedAgentSession,
+    },
+}
+
+/// Open the store at `database` and resolve `session_id` within `org_id`:
+/// the one resolution every drain and every phase of a two-phase claim uses.
+async fn open_session_queue(
+    database: &Path,
+    org_id: &str,
+    session_id: &str,
+) -> Result<SessionQueue> {
     if !database.exists() {
-        return Ok(QueueDrain::NoDatabase);
+        return Ok(SessionQueue::NoDatabase);
     }
     // `open_at_url` migrates idempotently, as the producers' path does
     // (`session_progress`): the drain writes its cursor, so it may be the first
@@ -225,42 +263,13 @@ pub async fn drain_session_queue(
         .await
         .context("could not resolve the session record")?
     else {
-        return Ok(QueueDrain::NoSuchSession);
+        return Ok(SessionQueue::NoSuchSession);
     };
     // A reader appends nothing; an empty allowlist makes that structural.
-    let queue = AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new());
-    let drained = queue
-        .drain_for_reader(
-            &target.org_id,
-            &target.session_id,
-            HOOK_READER,
-            MAX_EVENTS_PER_DELIVERY,
-        )
-        .await
-        .context("could not drain the session's notification queue")?;
-    Ok(QueueDrain::Drained {
-        session_id: target.session_id,
-        notices: drained.events.iter().map(notice_of).collect(),
-        remaining: drained.remaining,
+    Ok(SessionQueue::Found {
+        queue: AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new()),
+        target,
     })
-}
-
-/// The hook's projection of one queued event.
-fn notice_of(event: &NotificationEvent) -> HookNotice {
-    HookNotice {
-        id: event.id,
-        kind: event.kind.as_str().to_string(),
-        severity: event.severity.as_str().to_string(),
-        source: event.source.clone(),
-        summary: event.summary.clone(),
-        follow_up: event.follow_up.clone(),
-        trust: match event.trust {
-            Trust::Substrate => NoticeTrust::Substrate,
-            Trust::External => NoticeTrust::External,
-        },
-        retracted: event.retracted,
-        supersedes: event.supersedes,
-    }
 }
 
 /// Everything one endpoint is scoped to, fixed when it is bound.
@@ -272,9 +281,55 @@ pub struct NotificationDrainScope {
     pub org_id: String,
     /// The daemon database holding the session record and its queue.
     pub database: PathBuf,
+    /// The reader whose cursor the endpoint advances.
+    pub reader: DrainReader,
+    /// The last claim this endpoint granted (`from`, `to`), the only one a
+    /// release may undo, once.
+    last_claim: Arc<Mutex<Option<(u64, u64)>>>,
+    /// The last batch this endpoint showed: the only one a claim may take.
+    last_peek: Arc<Mutex<Option<ShownBatch>>>,
+}
+
+/// A batch a peek showed: the reader's position it was read from, where it
+/// starts, and its events' ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ShownBatch {
+    cursor: u64,
+    start: u64,
+    events: Vec<u64>,
 }
 
 impl NotificationDrainScope {
+    /// The scope of an endpoint for `reader` of `session_id`'s queue, resolved
+    /// within `org_id`, in `database`.
+    #[must_use]
+    pub fn new(
+        session_id: impl Into<String>,
+        org_id: impl Into<String>,
+        database: impl Into<PathBuf>,
+        reader: DrainReader,
+    ) -> Self {
+        Self {
+            session_id: session_id.into(),
+            org_id: org_id.into(),
+            database: database.into(),
+            reader,
+            last_claim: Arc::default(),
+            last_peek: Arc::default(),
+        }
+    }
+
+    /// The same scope for another reader, with no claim of its own yet.
+    #[must_use]
+    pub fn with_reader(&self, reader: DrainReader) -> Self {
+        Self::new(
+            self.session_id.clone(),
+            self.org_id.clone(),
+            self.database.clone(),
+            reader,
+        )
+    }
+
     /// Answer one request line.
     ///
     /// Infallible by design: every failure is a [`DrainResponse::Refused`],
@@ -305,7 +360,37 @@ impl NotificationDrainScope {
                 request.protocol
             ));
         }
-        match drain_session_queue(&self.database, &self.org_id, &self.session_id).await {
+        match (self.reader, request.op, request.from, request.to) {
+            (DrainReader::Hook, None, None, None) if !request.after_monitor_bootstrap => {}
+            (DrainReader::Hook, ..) => {
+                return refuse(
+                    "the hook's endpoint drains in one shot; it admits `{\"protocol\":1}` only"
+                        .to_string(),
+                );
+            }
+            (DrainReader::ProxyInject, Some(DrainOp::Peek), None, None) => {
+                return self.peek().await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::ProxyInject, Some(DrainOp::Claim), Some(from), Some(to)) => {
+                return self
+                    .claim(from, to, request.after_monitor_bootstrap)
+                    .await
+                    .unwrap_or_else(&refuse);
+            }
+            (DrainReader::ProxyInject, Some(DrainOp::Release), Some(from), Some(to)) => {
+                return self.release(from, to).await.unwrap_or_else(&refuse);
+            }
+            (DrainReader::ProxyInject, ..) => {
+                return refuse(
+                    "the proxy note's endpoint admits a peek, or a claim or release naming both \
+                     positions"
+                        .to_string(),
+                );
+            }
+        }
+        match drain_session_queue_for(&self.database, &self.org_id, &self.session_id, self.reader)
+            .await
+        {
             Ok(QueueDrain::Drained {
                 session_id,
                 notices,
@@ -318,7 +403,8 @@ impl NotificationDrainScope {
                         session_id = %session_id,
                         delivered = ?notices.iter().map(|notice| notice.id).collect::<Vec<_>>(),
                         remaining,
-                        "drained a notification batch for the session's hook"
+                        reader = self.reader.name(),
+                        "drained a notification batch for the session's reader"
                     );
                 }
                 DrainResponse::Drained {
@@ -337,6 +423,171 @@ impl NotificationDrainScope {
             )),
             Err(error) => refuse(format!("the drain failed: {error:#}")),
         }
+    }
+}
+
+impl NotificationDrainScope {
+    /// The session's queue, or why the endpoint cannot reach it.
+    async fn queue(
+        &self,
+    ) -> Result<
+        (
+            AgentEventQueue,
+            ah_notification_routing::ResolvedAgentSession,
+        ),
+        String,
+    > {
+        match open_session_queue(&self.database, &self.org_id, &self.session_id).await {
+            Ok(SessionQueue::Found { queue, target }) => Ok((queue, target)),
+            Ok(SessionQueue::NoDatabase) => Err(format!(
+                "the session database at {} does not exist",
+                self.database.display()
+            )),
+            Ok(SessionQueue::NoSuchSession) => Err(format!(
+                "the session this endpoint is bound to is not recorded in organization {}",
+                self.org_id
+            )),
+            Err(error) => Err(format!("the session queue cannot be read: {error:#}")),
+        }
+    }
+
+    /// The next batch for this endpoint's reader, after what it and the
+    /// session's own monitor have delivered, not consumed.
+    async fn peek_batch(
+        &self,
+        queue: &AgentEventQueue,
+        target: &ah_notification_routing::ResolvedAgentSession,
+    ) -> Result<ah_notification_routing::ReaderPeek, String> {
+        queue
+            .peek_for_reader_above(
+                &target.org_id,
+                &target.session_id,
+                self.reader.name(),
+                &[MONITOR_DELIVERED_READER],
+                self.reader.batch(),
+            )
+            .await
+            .map_err(|error| format!("the session queue cannot be read: {error}"))
+    }
+
+    async fn peek(&self) -> Result<DrainResponse, String> {
+        let (queue, target) = self.queue().await?;
+        let peek = self.peek_batch(&queue, &target).await?;
+        if let Ok(mut last) = self.last_peek.lock() {
+            *last = Some(ShownBatch {
+                cursor: peek.cursor,
+                start: peek.start,
+                events: peek.events.iter().map(|event| event.id).collect(),
+            });
+        }
+        Ok(DrainResponse::Peeked {
+            session_id: target.session_id,
+            cursor: peek.cursor,
+            start: peek.start,
+            notices: peek.events.iter().map(notice_of).collect(),
+            remaining: peek.remaining,
+        })
+    }
+
+    /// Take the batch the last peek showed (read from `from`), up to the
+    /// event `to` in it.
+    ///
+    /// The claim is checked against what this endpoint actually showed, not
+    /// a fresh read: the batch's start goes into the claim's transaction,
+    /// which refuses it if the session's own monitor has delivered past that
+    /// start since (`AgentEventQueue::claim_unless_monitor_attached`).
+    async fn claim(
+        &self,
+        from: u64,
+        to: u64,
+        after_monitor_bootstrap: bool,
+    ) -> Result<DrainResponse, String> {
+        let shown = self.last_peek.lock().ok().and_then(|last| last.clone());
+        let Some(shown) = shown.filter(|shown| shown.events.contains(&to)) else {
+            return Err(format!(
+                "a claim may only take events of the batch a peek shows; event {to} is not in it"
+            ));
+        };
+        if shown.cursor != from {
+            return Ok(DrainResponse::Claimed {
+                outcome: ClaimAnswer::Lost,
+            });
+        }
+        let (queue, target) = self.queue().await?;
+        let outcome = queue
+            .claim_unless_monitor_attached(
+                &target.org_id,
+                &target.session_id,
+                self.reader.name(),
+                ah_notification_routing::BatchClaim {
+                    expected: from,
+                    start: shown.start,
+                    to,
+                    after_monitor_bootstrap,
+                },
+                chrono::Utc::now(),
+            )
+            .await
+            .map_err(|error| format!("the claim failed: {error}"))?;
+        let outcome = match outcome {
+            ah_notification_routing::ClaimOutcome::Claimed => {
+                if let Ok(mut last) = self.last_claim.lock() {
+                    *last = Some((from, to));
+                }
+                ClaimAnswer::Claimed
+            }
+            ah_notification_routing::ClaimOutcome::Lost => ClaimAnswer::Lost,
+            ah_notification_routing::ClaimOutcome::MonitorAttached => ClaimAnswer::MonitorAttached,
+        };
+        tracing::debug!(
+            component = "ah-cli",
+            operation = "notification_drain",
+            session_id = %target.session_id,
+            reader = self.reader.name(),
+            from,
+            to,
+            ?outcome,
+            "answered a claim"
+        );
+        Ok(DrainResponse::Claimed { outcome })
+    }
+
+    /// Give back the last claim this endpoint granted: move the position from
+    /// `from` (where that claim left it) back to `to` (where it found it).
+    async fn release(&self, from: u64, to: u64) -> Result<DrainResponse, String> {
+        let granted = self.last_claim.lock().ok().and_then(|mut last| {
+            if *last == Some((to, from)) {
+                last.take()
+            } else {
+                None
+            }
+        });
+        if granted.is_none() {
+            return Err(format!(
+                "a release may only undo the last claim this endpoint granted, once; \
+                 {from} -> {to} is not it"
+            ));
+        }
+        let (queue, target) = self.queue().await?;
+        let released = queue
+            .advance_reader_cursor(
+                &target.org_id,
+                &target.session_id,
+                self.reader.name(),
+                from,
+                to,
+            )
+            .await
+            .map_err(|error| format!("the release failed: {error}"))?;
+        tracing::info!(
+            component = "ah-cli",
+            operation = "notification_drain",
+            session_id = %target.session_id,
+            reader = self.reader.name(),
+            released,
+            "gave back a claim its holder could not deliver"
+        );
+        Ok(DrainResponse::Released { released })
     }
 }
 
@@ -362,6 +613,7 @@ impl crate::line_endpoint::LineAnswerer for NotificationDrainScope {
 pub struct NotificationDrainEndpoint {
     inner: crate::line_endpoint::LineEndpoint,
     session_id: String,
+    reader: DrainReader,
 }
 
 #[cfg(unix)]
@@ -377,6 +629,7 @@ impl NotificationDrainEndpoint {
         let session_id = scope.session_id.clone();
         let org_id = scope.org_id.clone();
         let database = scope.database.clone();
+        let reader = scope.reader;
         let inner = crate::line_endpoint::LineEndpoint::bind(
             crate::line_endpoint::LineEndpointNames {
                 operation: "notification_drain",
@@ -397,9 +650,14 @@ impl NotificationDrainEndpoint {
             session_id = %session_id,
             org_id = %org_id,
             database = %database.display(),
+            reader = reader.name(),
             "bound the session-scoped notification drain endpoint"
         );
-        Ok(Self { inner, session_id })
+        Ok(Self {
+            inner,
+            session_id,
+            reader,
+        })
     }
 
     /// The path a holder connects to.
@@ -415,13 +673,20 @@ impl NotificationDrainEndpoint {
         self.inner.socket_dir()
     }
 
+    /// The reader the endpoint drains for.
+    #[must_use]
+    pub fn reader(&self) -> DrainReader {
+        self.reader
+    }
+
     /// The variables that hand this endpoint to a nested Agent Harbor launch
-    /// ([`ENV_NOTIFICATION_DRAIN_SOCKET`], [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]).
+    /// (its reader's [`DrainReader::socket_env`] and
+    /// [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]).
     #[must_use]
     pub fn handoff_environment(&self) -> [(&'static str, String); 2] {
         [
             (
-                ENV_NOTIFICATION_DRAIN_SOCKET,
+                self.reader.socket_env(),
                 self.socket_path().to_string_lossy().into_owned(),
             ),
             (ENV_NOTIFICATION_DRAIN_SESSION_ID, self.session_id.clone()),
@@ -436,6 +701,13 @@ impl NotificationDrainEndpoint {
 /// for a session of that id instead of binding one it could not serve, and
 /// scrubs both names from the agent.
 pub const ENV_NOTIFICATION_DRAIN_SOCKET: &str = "AH_NOTIFICATION_DRAIN_SOCKET";
+
+/// The socket of a `proxy-inject` drain endpoint an enclosing launcher bound
+/// outside the sandbox (M5): the transparent-capture proxy of a nested
+/// `ah agent start` claims its response notes' events through it. Scoped by
+/// [`ENV_NOTIFICATION_DRAIN_SESSION_ID`] like the hook's, and scrubbed from the
+/// agent the same way.
+pub const ENV_NOTIFICATION_PROXY_DRAIN_SOCKET: &str = "AH_NOTIFICATION_PROXY_DRAIN_SOCKET";
 
 /// The environment form of `ah sandbox --session-id`: the session a sandbox's
 /// workload is declared to run as. A name nothing exports ambiently, so its
@@ -462,13 +734,22 @@ pub fn inherited_endpoint(
     session_id: &str,
     variable: impl Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
+    inherited_endpoint_for(DrainReader::Hook, session_id, variable)
+}
+
+/// [`inherited_endpoint`] for any [`DrainReader`]'s hand-off variable.
+pub fn inherited_endpoint_for(
+    reader: DrainReader,
+    session_id: &str,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
     let non_empty = |name: &str| {
         variable(name)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     };
     let scoped_to = non_empty(ENV_NOTIFICATION_DRAIN_SESSION_ID)?;
-    let socket = PathBuf::from(non_empty(ENV_NOTIFICATION_DRAIN_SOCKET)?);
+    let socket = PathBuf::from(non_empty(reader.socket_env())?);
     (scoped_to == session_id && socket.is_absolute()).then_some(socket)
 }
 
@@ -519,122 +800,12 @@ pub fn sandbox_drain_scope(
             database_flag.or_else(default_database)?,
         )
     };
-    Some(NotificationDrainScope {
+    Some(NotificationDrainScope::new(
         session_id,
         org_id,
         database,
-    })
-}
-
-/// Why the hook could not get an answer from its endpoint.
-#[derive(Debug, thiserror::Error)]
-pub enum DrainClientError {
-    /// Nothing is listening at the path (the launch that bound it is gone, or
-    /// the path is not reachable from here). Nothing was drained, so the
-    /// caller may take another route.
-    #[error("could not reach the notification drain endpoint at {socket}: {source}")]
-    Unreachable {
-        /// The endpoint's path.
-        socket: PathBuf,
-        /// The connect error.
-        source: std::io::Error,
-    },
-    /// The endpoint was reached but the exchange failed or timed out. The
-    /// endpoint may have drained a batch, so the caller must not retry by
-    /// another route in the same run.
-    #[error("the notification drain endpoint at {socket} did not answer: {reason}")]
-    Exchange {
-        /// The endpoint's path.
-        socket: PathBuf,
-        /// What went wrong.
-        reason: String,
-    },
-}
-
-/// Ask the endpoint at `socket` for the next batch, bounded by
-/// [`CLIENT_DEADLINE`].
-///
-/// # Errors
-///
-/// [`DrainClientError::Unreachable`] when the connect fails;
-/// [`DrainClientError::Exchange`] for anything after a successful connect. A
-/// [`DrainResponse::Refused`] is a response, not an error.
-#[cfg(unix)]
-pub async fn request_drain(socket: &Path) -> Result<DrainResponse, DrainClientError> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-    let exchange = |reason: String| DrainClientError::Exchange {
-        socket: socket.to_path_buf(),
-        reason,
-    };
-    let stream = match tokio::time::timeout(
-        CLIENT_DEADLINE,
-        tokio::net::UnixStream::connect(socket),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(source)) => {
-            return Err(DrainClientError::Unreachable {
-                socket: socket.to_path_buf(),
-                source,
-            });
-        }
-        Err(_) => {
-            return Err(DrainClientError::Unreachable {
-                socket: socket.to_path_buf(),
-                source: std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("connect did not complete within {CLIENT_DEADLINE:?}"),
-                ),
-            });
-        }
-    };
-    let conversation = async {
-        let (reader, mut writer) = stream.into_split();
-        let mut encoded = serde_json::to_string(&DrainRequest::current())
-            .map_err(|error| format!("encode the request: {error}"))?;
-        encoded.push('\n');
-        writer
-            .write_all(encoded.as_bytes())
-            .await
-            .map_err(|error| format!("send the request: {error}"))?;
-        writer
-            .shutdown()
-            .await
-            .map_err(|error| format!("close the request half: {error}"))?;
-        let mut line = String::new();
-        BufReader::new(reader.take(MAX_RESPONSE_BYTES))
-            .read_line(&mut line)
-            .await
-            .map_err(|error| format!("read the answer: {error}"))?;
-        // The answer may carry event text, which is never logged; the parse
-        // error names only the position and the expectation.
-        serde_json::from_str::<DrainResponse>(line.trim()).map_err(|error| {
-            format!(
-                "the answer ({} bytes) was not one drain response: {error}",
-                line.len()
-            )
-        })
-    };
-    match tokio::time::timeout(CLIENT_DEADLINE, conversation).await {
-        Ok(Ok(response)) => Ok(response),
-        Ok(Err(reason)) => Err(exchange(reason)),
-        Err(_) => Err(exchange(format!("no answer within {CLIENT_DEADLINE:?}"))),
-    }
-}
-
-/// The non-Unix stand-in: nothing binds an endpoint there, so a bound path can
-/// only be unreachable.
-#[cfg(not(unix))]
-pub async fn request_drain(socket: &Path) -> Result<DrainResponse, DrainClientError> {
-    Err(DrainClientError::Unreachable {
-        socket: socket.to_path_buf(),
-        source: std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "this platform has no Unix sockets, so no drain endpoint can be bound or reached",
-        ),
-    })
+        DrainReader::Hook,
+    ))
 }
 
 #[cfg(test)]
@@ -824,6 +995,38 @@ mod tests {
             ),
             None,
             "an endpoint that names no session is not reused"
+        );
+    }
+
+    /// Each reader's endpoint is handed down under its own variable: the
+    /// proxy note's (M5) is never mistaken for the hook's, or the reverse.
+    ///
+    /// Fails if the two readers share a hand-off variable, which would point a
+    /// nested hook at the note's reader or the note at the hook's.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn each_reader_is_handed_its_own_endpoint() {
+        let handed = [
+            (ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, "/run/x/proxy.sock"),
+            (ENV_NOTIFICATION_DRAIN_SESSION_ID, "ses-1"),
+        ];
+        assert_eq!(
+            inherited_endpoint_for(DrainReader::ProxyInject, "ses-1", lookup(&handed)),
+            Some(PathBuf::from("/run/x/proxy.sock"))
+        );
+        assert_eq!(
+            inherited_endpoint("ses-1", lookup(&handed)),
+            None,
+            "the note's endpoint is not the hook's"
+        );
+        assert_eq!(DrainReader::Hook.name(), HOOK_READER);
+        assert_eq!(DrainReader::ProxyInject.name(), PROXY_INJECT_READER);
+        assert_ne!(
+            DrainReader::Hook.socket_env(),
+            DrainReader::ProxyInject.socket_env()
         );
     }
 }

@@ -1755,6 +1755,30 @@ pub(crate) fn with_monitor_bootstrap_args(
     wrapper_args
 }
 
+/// Add the session's Active Proxy note (Agent Notification Channel M5) to a
+/// transparent-capture wrapper command line, as `--proxy-note <json>`, with
+/// the session it names as `--ah-session-id` unless the line already carries
+/// one (a wrapper accepts it once). Like [`with_monitor_bootstrap_args`], both
+/// go before the `--` that starts the child command, and a command line
+/// without one is returned unchanged.
+pub(crate) fn with_proxy_note_args(
+    mut wrapper_args: Vec<String>,
+    spec: &ah_domain_types::proxy_note::ProxyNoteSpec,
+) -> Vec<String> {
+    let Some(separator) = wrapper_args.iter().position(|arg| arg == "--") else {
+        return wrapper_args;
+    };
+    let Ok(json) = serde_json::to_string(spec) else {
+        return wrapper_args;
+    };
+    let mut inserted = vec!["--proxy-note".to_string(), json];
+    if !wrapper_args[..separator].iter().any(|arg| arg == "--ah-session-id") {
+        inserted.extend(["--ah-session-id".to_string(), spec.session_id.clone()]);
+    }
+    wrapper_args.splice(separator..separator, inserted);
+    wrapper_args
+}
+
 /// Detect the real agent binary nested in an ACP client command.
 ///
 /// `ah_agents::acp::prepare_launch` passes it as
@@ -2596,6 +2620,59 @@ mod tests {
             with_monitor_bootstrap_args(no_child.clone(), &spec),
             no_child
         );
+    }
+
+    #[test]
+    fn the_proxy_note_goes_to_the_wrapper_before_the_child_command() {
+        let spec = ah_domain_types::proxy_note::ProxyNoteSpec {
+            agent: "goose".into(),
+            agent_version: None,
+            session_id: "ses_m5".into(),
+            org_id: "00000000-0000-0000-0000-000000000000".into(),
+            database: "/var/lib/ah/daemon.sqlite".into(),
+            ledger: None,
+            endpoint: None,
+        };
+        let args: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/capture",
+            "--",
+            "goose",
+            "--",
+            "run",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_proxy_note_args(args.clone(), &spec);
+        assert_eq!(&spliced[..3], &args[..3]);
+        assert_eq!(spliced[3], "--proxy-note");
+        let parsed: ah_domain_types::proxy_note::ProxyNoteSpec =
+            serde_json::from_str(&spliced[4]).expect("the spec round-trips as JSON");
+        assert_eq!(parsed, spec);
+        assert_eq!(&spliced[5..7], ["--ah-session-id", "ses_m5"]);
+        assert_eq!(&spliced[7..], &args[3..], "the child command is untouched");
+
+        // A line that already names the session (the monitor bootstrap's
+        // splice) does not get a second `--ah-session-id`.
+        let named: Vec<String> = [
+            "raw-tls-mitm-launch",
+            "--ah-session-id",
+            "ses_m5",
+            "--",
+            "goose",
+        ]
+        .map(str::to_string)
+        .to_vec();
+        let spliced = with_proxy_note_args(named, &spec);
+        assert_eq!(
+            spliced.iter().filter(|arg| *arg == "--ah-session-id").count(),
+            1
+        );
+        assert_eq!(spliced[3], "--proxy-note");
+
+        let no_child = vec!["raw-tls-mitm-launch".to_string()];
+        assert_eq!(with_proxy_note_args(no_child.clone(), &spec), no_child);
     }
 
     /// `define_agent_launcher!` produces `--branch` and `--role` on **every**

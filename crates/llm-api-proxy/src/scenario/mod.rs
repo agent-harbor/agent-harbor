@@ -2812,6 +2812,7 @@ fn remote_compaction_response(
         headers: HashMap::new(),
         sse_data: None,
         serving_credential_account: None,
+        provider_original: None,
     };
     match (kind, streaming) {
         (RemoteCompaction::CompactEndpoint, _) => json_response(json!({"output": [item]})),
@@ -2859,6 +2860,7 @@ fn remote_compaction_response(
                 ]),
                 sse_data: Some(sse_data),
                 serving_credential_account: None,
+                provider_original: None,
             }
         }
     }
@@ -5518,6 +5520,7 @@ impl ScenarioSession {
                     headers: HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5547,6 +5550,7 @@ impl ScenarioSession {
                     headers: HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5576,6 +5580,7 @@ impl ScenarioSession {
                     headers: HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             }
         }
@@ -5622,6 +5627,7 @@ impl ScenarioSession {
                     headers: HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5651,6 +5657,7 @@ impl ScenarioSession {
                     headers: HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5680,6 +5687,7 @@ impl ScenarioSession {
                     headers: HashMap::new(),
                     sse_data: None,
                     serving_credential_account: None,
+                    provider_original: None,
                 })
             }
         }
@@ -6141,6 +6149,7 @@ impl ScenarioSession {
             headers: HashMap::new(),
             sse_data: None,
             serving_credential_account: None,
+            provider_original: None,
         })
     }
 
@@ -6206,6 +6215,7 @@ impl ScenarioSession {
             headers: HashMap::new(),
             sse_data: None,
             serving_credential_account: None,
+            provider_original: None,
         })
     }
 
@@ -6264,6 +6274,7 @@ impl ScenarioSession {
             headers: HashMap::new(),
             sse_data: None,
             serving_credential_account: None,
+            provider_original: None,
         })
     }
 
@@ -6349,6 +6360,7 @@ impl ScenarioSession {
             headers,
             sse_data: None,
             serving_credential_account: None,
+            provider_original: None,
         })
     }
 
@@ -7063,6 +7075,7 @@ impl ScenarioSession {
             ]),
             sse_data: Some(sse_data),
             serving_credential_account: None,
+            provider_original: None,
         })
     }
 

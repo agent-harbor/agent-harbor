@@ -326,6 +326,9 @@ pub struct MonitorBootstrap {
     spec: MonitorBootstrapSpec,
     ledger: SynthesizedTurnLedger,
     decided: AtomicBool,
+    /// The bootstrap turn was recorded and handed to the agent: a monitor
+    /// may be running.
+    synthesized: AtomicBool,
     recorded_folds: Mutex<HashSet<String>>,
     presence: OnceCell<Option<MonitorPresence>>,
 }
@@ -348,6 +351,7 @@ impl MonitorBootstrap {
             spec,
             ledger,
             decided: AtomicBool::new(false),
+            synthesized: AtomicBool::new(false),
             recorded_folds: Mutex::new(HashSet::new()),
             presence: OnceCell::new(),
         })
@@ -368,6 +372,14 @@ impl MonitorBootstrap {
     /// attached. Nothing is bootstrapped once this is true.
     pub fn settled(&self) -> bool {
         self.decided.load(Ordering::SeqCst)
+    }
+
+    /// Whether this proxy answered a request with the bootstrap turn, so the
+    /// session's agent may be running the monitor it starts. The Active Proxy
+    /// note defers to that monitor
+    /// (`NoteInjector::defer_to_bootstrap`).
+    pub fn bootstrapped(&self) -> bool {
+        self.synthesized.load(Ordering::SeqCst)
     }
 
     /// Decide what to do with one Anthropic Messages request, given its
@@ -525,6 +537,7 @@ impl MonitorBootstrap {
             );
             return None;
         }
+        self.synthesized.store(true, Ordering::SeqCst);
         tracing::info!(
             component = "llm-api-proxy",
             operation = "monitor_bootstrap",

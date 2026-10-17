@@ -843,6 +843,17 @@ pub struct ServerConfig {
     /// bounds how late a push reaches the workspace log.
     pub workspace_feed_sweep_interval: std::time::Duration,
 
+    /// The non-global hosts and networks a multi-tenant server's workspace
+    /// feed sweep may fetch from (`[workspace-feed] fetch-allow`,
+    /// `specs/Configuration.md`; `specs/Hosted-Tenant-Isolation.md` § "The
+    /// server's network position"). A multi-tenant sweep resolves every
+    /// tenant repository's host and refuses it when any address is not
+    /// globally routable (loopback, private, link-local and the cloud
+    /// metadata address, unique-local, CGNAT, …) unless it is listed here —
+    /// an operator's own internal forge. Empty by default. A single-tenant
+    /// server does not vet its operator's repositories, so it ignores this.
+    pub workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList,
+
     /// How often each replica's operation progress driver advances every
     /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
     /// API", GW2).
@@ -1127,6 +1138,7 @@ impl Default for ServerConfig {
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
+            workspace_feed_fetch_allow: crate::outbound_address::OutboundAllowList::none(),
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
@@ -1680,10 +1692,25 @@ pub struct TomlConfig {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// `[workspace-feed]`: the workspace feed sweep's outbound exceptions.
+    #[serde(default, rename = "workspace-feed")]
+    pub workspace_feed: TomlWorkspaceFeedConfig,
+
     /// `[operations]`: registered workflow commands and integration actions,
     /// and the operation execution and wait-event limits.
     #[serde(default)]
     pub operations: Option<crate::operation_registry::TomlOperationsConfig>,
+}
+
+/// `[workspace-feed]` section of the TOML config.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TomlWorkspaceFeedConfig {
+    /// `fetch-allow`: host names, IP addresses and CIDR networks a
+    /// multi-tenant sweep may fetch from although they are not globally
+    /// routable ([`ServerConfig::workspace_feed_fetch_allow`]).
+    #[serde(rename = "fetch-allow")]
+    pub fetch_allow: Option<Vec<String>>,
 }
 
 /// Server section of TOML config
@@ -2054,6 +2081,18 @@ impl ServerConfig {
                 config.operation_progress_interval = std::time::Duration::from_millis(millis);
             }
         }
+        // Outbound exceptions widen what tenants' URLs can reach, so a
+        // malformed entry stops the server rather than being skipped.
+        if let Some(entries) = &toml_config.workspace_feed.fetch_allow {
+            config.workspace_feed_fetch_allow =
+                crate::outbound_address::OutboundAllowList::parse(entries).map_err(|message| {
+                    ConfigError::InvalidValue {
+                        path: path.to_string(),
+                        key: "workspace-feed.fetch-allow".to_string(),
+                        message,
+                    }
+                })?;
+        }
         Ok(config)
     }
 
@@ -2262,6 +2301,13 @@ pub enum ConfigError {
         source: toml::de::Error,
     },
 
+    #[error("Invalid `{key}` in config file '{path}': {message}")]
+    InvalidValue {
+        path: String,
+        key: String,
+        message: String,
+    },
+
     #[error("Invalid configuration in '{path}': {message}")]
     Invalid { path: String, message: String },
 }
@@ -2413,6 +2459,39 @@ mod toml_tests {
         );
         assert!(!merged.execution.sandbox_enabled);
         assert!(!merged.execution.fs_snapshots_enabled);
+    }
+
+    /// `[workspace-feed] fetch-allow` loads into the sweep's allow-list; a
+    /// malformed entry fails the load and names the key; absent, the list is
+    /// empty.
+    #[test]
+    fn test_load_toml_workspace_feed_fetch_allow() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("server.toml");
+        std::fs::write(
+            &path,
+            "[workspace-feed]\nfetch-allow = [\"git.internal.example\", \"10.0.0.0/8\"]\n",
+        )
+        .unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        let allow = &loaded.workspace_feed_fetch_allow;
+        assert!(allow.permits_host("git.internal.example"));
+        assert!(allow.permits_addr("10.1.2.3".parse().unwrap()));
+        assert!(!allow.permits_addr("192.168.0.1".parse().unwrap()));
+
+        std::fs::write(&path, "[workspace-feed]\nfetch-allow = [\"10.0.0.0/40\"]\n").unwrap();
+        let error = ServerConfig::default()
+            .load_toml_file(path.to_str().unwrap())
+            .expect_err("a malformed entry fails the load");
+        assert!(
+            error.to_string().contains("workspace-feed.fetch-allow")
+                && error.to_string().contains("10.0.0.0/40"),
+            "{error}"
+        );
+
+        std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
+        let loaded = ServerConfig::default().load_toml_file(path.to_str().unwrap()).unwrap();
+        assert!(loaded.workspace_feed_fetch_allow.is_empty());
     }
 
     #[test]

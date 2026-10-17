@@ -6401,6 +6401,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         capture_attribution: Default::default(),
         account_cache: Default::default(),
         monitor_bootstrap: None,
+        notification_injector: None,
         task_tracker: Some(tracker.clone()),
     };
 

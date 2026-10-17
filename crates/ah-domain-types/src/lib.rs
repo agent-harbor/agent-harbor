@@ -34,6 +34,8 @@ pub mod mcp;
 pub mod model_defaults;
 pub mod monitor_bootstrap;
 pub mod multi_os;
+pub mod notification_notice;
+pub mod proxy_note;
 pub mod remote_view;
 pub mod repository;
 pub mod sandbox;

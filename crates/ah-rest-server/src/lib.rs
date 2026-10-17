@@ -81,6 +81,7 @@ pub mod oauth_token_crypto;
 pub mod operation_effects;
 pub mod operation_execution;
 pub mod operation_registry;
+pub mod outbound_address;
 pub mod output_schema;
 pub mod placement;
 pub mod plugin_frame_relay;

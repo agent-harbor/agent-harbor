@@ -178,6 +178,15 @@ The production-grade path is transparent capture:
    `<out-dir>/synthesized-turns.jsonl`, is not emitted as an LLM API call, and
    is folded out of every later request before it is forwarded
    ([Agent-Notification-Channel.md § Proxy first-response monitor bootstrap](Agent-Notification-Channel.md#proxy-first-response-monitor-bootstrap)).
+9. For a session whose capability-record tier is `proxy-inject`, the launcher
+   passes `--proxy-note <spec>`, and the MITM appends the session's queued
+   notification events to inference responses as an Agent Harbor note at a
+   structured-item boundary. The capture records the provider's bytes as
+   received. The note is recorded separately in
+   `<out-dir>/synthesized-turns.jsonl` with its insertion offset, is never part
+   of an emitted LLM API call or expected tool event, and is folded out of the
+   model's turn in every later request before it is forwarded
+   ([Agent-Notification-Channel.md § Active Proxy delivery](Agent-Notification-Channel.md#active-proxy-delivery-proxy-inject)).
 
 #### Egress capture guard
 

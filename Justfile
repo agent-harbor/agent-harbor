@@ -989,16 +989,33 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries build-lo
 
 # Run tests for a single package in either workspace. `build-loop-driver` for the
 # same reason as `test-rust-single`: `ah review` runs the compiled ah-lib loop.
+#
+# `*args` reach nextest one-for-one with their quoting intact, so a multi-term
+# filter works: `just test-rust-package ah-rest-server -E 'test(a) | test(b)'`.
+# Splicing `{{args}}` into the script did not: `just` joins the arguments with
+# spaces, so the filter's `|` and parentheses were re-parsed by the shell (a
+# pipe, a syntax error) instead of reaching nextest. `[positional-arguments]`
+# hands the script its arguments as `"$@"`, which it re-quotes into the
+# `bash -c` command rather than splicing them in as text.
+[positional-arguments]
 test-rust-package pkg *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
     #!/usr/bin/env bash
     set -euo pipefail
+    # "$1" is `pkg`; what remains is the caller's `*args`.
+    shift
     if [ -f "{{commercial-manifest}}" ] && \
        cargo metadata --no-deps --format-version 1 --manifest-path "{{commercial-manifest}}" 2>/dev/null \
          | python3 -c 'import json,sys; sys.exit(0 if "{{pkg}}" in [p["name"] for p in json.load(sys.stdin)["packages"]] else 1)'; then
       echo "{{pkg}} is a commercial platform crate — running it there."
-      exec just test-platform-package "{{pkg}}" {{args}}
+      exec just test-platform-package "{{pkg}}" "$@"
     fi
-    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
+    # Re-quoted for the `bash -c` string (`%q` output is valid bash input), and
+    # not passed as that shell's "$@": `run-test-suite.sh` extracts this string
+    # and `eval`s it with `--no-run` to pre-build outside the memory cgroup,
+    # where "$@" would mean its own arguments. No arguments, no `''`.
+    quoted_args=""
+    if [ "$#" -gt 0 ]; then quoted_args=$(printf ' %q' "$@"); fi
+    exec "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT=\"{{root-dir}}\" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single${quoted_args}"
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
@@ -4162,6 +4179,10 @@ test-release-shell-tools:
 # Validate that collecting the Windows installers needs nothing beyond pwsh.
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
+
+# Validate that CI collects Nix store garbage only when the runner is short of space.
+test-ci-reclaim-nix-store:
+    @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
 
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
