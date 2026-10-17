@@ -555,6 +555,47 @@ silently ignored.
 a launch) and =history_exposed= comes from the fork/resume spec when there is one.
 
 
+*** Scope correction (2026-10-17): three =None=s, not one
+
+  =ea5eab6817= resolved the policy on the *launch admission* path
+  (=ah-rest-server/src/admission.rs=, at the =resolve_contract= call). That is one of three
+  places, and *not* the one this deliverable names. The other two are the handlers:
+
+  - =crates/ah-rest-server/src/handlers/execution_profiles.rs:245= -- =POST
+    /api/v1/execution-profiles/preview=
+  - =crates/ah-rest-server/src/handlers/execution_profiles.rs:324= -- the publish path
+
+  both building =PreviewContext { ..., repo_llm_policy: None }= under the same comment about
+  the server not seeing the requester's checkout. Until those two are done this deliverable is
+  not met, whatever the admission path now does.
+
+  They are *not* a copy of the admission fix, because the ordering differs. In =admit= the
+  closure is planned in the same function, so the policy can be applied to the contract after
+  planning and before =seal=. In =preview= the closure is planned *inside*
+  =ah_execution_profiles::preview::preview()=, while =PreviewContext::repo_llm_policy= is
+  consumed by the contract resolution that happens first (=preview.rs:215= hands it to
+  =LaunchSettings::repo_llm_policy=). A caller therefore cannot hand in inputs derived from a
+  closure that does not exist yet: the circularity that defeated =RAR3= applies one level up.
+
+  Two ways out, and the choice belongs with whoever owns =ah-execution-profiles=:
+
+  1. =preview()= applies the policy itself once it has planned the closure -- the shape
+     =ea5eab6817= used -- taking an account inventory from the context instead of whole
+     =RepoLlmPolicyInputs=. One code path for both callers, and
+     =PreviewContext::repo_llm_policy= narrows to =configured_accounts=.
+  2. The caller supplies complete =RepoLlmPolicyInputs=, including repositories it already
+     knows, accepting that they are the requester's view rather than the planned closure's.
+     Cheaper, but then preview answers a different question than a launch does, which is
+     exactly how a preview stops being one.
+
+  Option 1 keeps =ah execution-profile preview= and a real launch answering the same thing.
+
+  The wire type is owed either way: =ah-rest-api-contract= does not depend on
+  =ah-credentials=, so =ExecutionProfilePreviewRequest= needs its own serialisable account DTO
+  -- =camelCase=, and the struct is =deny_unknown_fields=, so an older server refuses a new
+  client's field rather than ignoring it -- mapped to =ConfiguredAccount= in the handler.
+
+
 *** Modules to Study & Entry Points
 
 - =crates/ah-execution-profiles/src/preview.rs= & =crates/ah-execution-profiles/src/contract.rs=
