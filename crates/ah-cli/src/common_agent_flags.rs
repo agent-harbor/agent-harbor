@@ -682,6 +682,18 @@ impl CommonAgentFlags {
         );
     }
 
+    /// How a launch with these flags would reach its agent, for
+    /// [`passthrough_args_refusal`]. Read after any empty-start ACP selection,
+    /// since that changes the answer.
+    #[must_use]
+    pub fn passthrough_route(&self) -> PassthroughRoute {
+        PassthroughRoute {
+            acp: self.acp,
+            cloud: self.cloud,
+            remote: rest_base_url_is_configured(),
+        }
+    }
+
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         // 1. Resolve --cloud first: map to cloud variant of the agent
         let agent_after_cloud = if self.cloud {
@@ -794,6 +806,8 @@ impl CommonAgentFlags {
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            // The launcher sets these from its own arguments after `--`.
+            passthrough_args: Vec::new(),
             no_record: self.no_record,
             no_monitoring: self.no_monitoring,
             no_viewer: self.no_viewer,
@@ -1096,6 +1110,56 @@ pub fn empty_start_refusal(start: EmptyStart) -> Option<String> {
         );
     }
     None
+}
+
+/// How a launch that was given arguments after `--` would reach its agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PassthroughRoute {
+    /// The launch runs the agent's ACP flavour — asked for with `--acp`, or
+    /// selected because this is an empty start.
+    pub acp: bool,
+    /// `--cloud`: the vendor's hosted agent, driven through browser automation.
+    pub cloud: bool,
+    /// A REST base URL is in effect, so the launch creates a task on a server.
+    pub remote: bool,
+}
+
+/// Why a launch cannot forward its arguments after `--` to the agent CLI, or
+/// `None` if it can (or was given none).
+///
+/// `specs/CLI/direct-launchers.md` promises those arguments reach "the
+/// underlying agent CLI" verbatim. Three routes have no such argv: an ACP
+/// launch runs a bridge that Agent Harbor drives over the protocol, `--cloud`
+/// drives a hosted product through a browser, and a Direct API launch hands a
+/// task request to a server whose contract has no field for them. Each is
+/// refused rather than run without the arguments, because silently dropping
+/// them is the defect this rule exists to end: the operator would get a
+/// session that ignored flags they explicitly gave.
+#[must_use]
+pub fn passthrough_args_refusal(passthrough: &[String], route: PassthroughRoute) -> Option<String> {
+    if passthrough.is_empty() {
+        return None;
+    }
+    let reason = if route.cloud {
+        "--cloud runs the vendor's hosted agent through browser automation, where there is no \
+         agent command line to receive them"
+    } else if route.remote {
+        "a REST base URL makes this a remote task creation, and the task request has no field \
+         that carries agent arguments"
+    } else if route.acp {
+        "this launch runs the agent's ACP flavour (requested with --acp, or selected because \
+         --non-interactive was given no prompt), which Agent Harbor drives over the protocol \
+         rather than through the agent's command line"
+    } else {
+        return None;
+    };
+    // The arguments themselves are not echoed: an operator may pass a
+    // credential after `--`, and this message reaches terminals and logs.
+    Some(format!(
+        "the {} argument(s) after `--` are passed to the agent's command line, but {reason}. \
+         Drop them, or launch the agent's native CLI.",
+        passthrough.len()
+    ))
 }
 
 /// Why an **empty start**'s `auto` is the agent shell even though a prompted
@@ -1416,6 +1480,60 @@ fn follow_up_commands(session_id: &str) -> [(&'static str, String); 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // Arguments after `--` (Host-Home Launch Composition HL2)
+    // -----------------------------------------------------------------------
+
+    /// Arguments after `--` are refused, by name of the route, exactly where
+    /// the launch has no agent command line to put them on, and the refusal
+    /// never echoes them (they may hold a credential).
+    #[test]
+    fn passthrough_args_are_refused_only_without_an_agent_command_line() {
+        let args = vec!["--api-key".to_string(), "test-secret-value".to_string()];
+        let local = PassthroughRoute::default();
+
+        assert_eq!(passthrough_args_refusal(&args, local), None);
+        assert_eq!(
+            passthrough_args_refusal(
+                &[],
+                PassthroughRoute {
+                    acp: true,
+                    cloud: true,
+                    remote: true
+                }
+            ),
+            None,
+            "a launch given no arguments after `--` has nothing to refuse"
+        );
+
+        for (route, names) in [
+            (PassthroughRoute { acp: true, ..local }, "ACP"),
+            (
+                PassthroughRoute {
+                    cloud: true,
+                    ..local
+                },
+                "--cloud",
+            ),
+            (
+                PassthroughRoute {
+                    remote: true,
+                    ..local
+                },
+                "REST base URL",
+            ),
+        ] {
+            let refusal = passthrough_args_refusal(&args, route)
+                .unwrap_or_else(|| panic!("{route:?} must be refused"));
+            assert!(refusal.contains(names), "{route:?}: {refusal}");
+            assert!(refusal.contains("2 argument(s)"), "{route:?}: {refusal}");
+            assert!(
+                !refusal.contains("test-secret-value"),
+                "the refusal must not echo the arguments: {refusal}"
+            );
+        }
+    }
 
     // -----------------------------------------------------------------------
     // The one detach decision (`specs/Auto-Daemonization.md` item 3)

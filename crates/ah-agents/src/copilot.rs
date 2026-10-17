@@ -592,6 +592,10 @@ impl AgentExecutor for CopilotAgent {
             );
         }
 
+        // The operator's arguments after `--`, verbatim. The prompt travels as
+        // an option value, so their relative order is immaterial.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         debug!("Copilot CLI command prepared successfully");
 
         Ok(cmd)
@@ -836,6 +840,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 
@@ -1710,6 +1715,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1835,6 +1841,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let result = agent.prepare_launch(config).await;
@@ -1889,6 +1896,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let result = agent.prepare_launch(config).await;

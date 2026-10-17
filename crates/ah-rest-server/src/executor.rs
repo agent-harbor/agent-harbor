@@ -1222,11 +1222,28 @@ fn resolve_shared_fskit_mount() -> Option<PathBuf> {
     )
 }
 
-fn append_direct_launcher_agent_flag(extra_cli_args: &mut Vec<String>, flag: String) {
-    if !extra_cli_args.iter().any(|arg| arg == "--") {
-        extra_cli_args.push("--".to_string());
-    }
-    extra_cli_args.push(flag);
+/// The environment variable the Grok adapter reads its non-interactive turn
+/// limit from (`ah-agents` `grok.rs`).
+const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
+
+/// Hand a Grok session's `max_turns` agent setting to the launched agent as
+/// [`GROK_MAX_TURNS_ENV`] in its environment, replacing any inherited value.
+/// Returns the applied value, or `None` when the session sets none.
+///
+/// The value travels in the environment, which the `ah grok` launcher carries
+/// to the adapter (Grok's forwarded variables in `ah-cli`'s
+/// `agent_launchers.rs`). It must not be a `KEY=VALUE` argument after `--`:
+/// those arguments are handed to the Grok CLI verbatim
+/// (`specs/CLI/direct-launchers.md` §"Arguments after `--`"), so the setting
+/// would become a stray Grok argument and never reach the adapter.
+fn apply_grok_max_turns_env(
+    session: &Session,
+    env_vars: &mut Vec<(String, String)>,
+) -> Option<u64> {
+    let max_turns = grok_max_turns_setting(session)?;
+    env_vars.retain(|(key, _)| key != GROK_MAX_TURNS_ENV);
+    env_vars.push((GROK_MAX_TURNS_ENV.to_string(), max_turns.to_string()));
+    Some(max_turns)
 }
 
 fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
@@ -4814,11 +4831,8 @@ impl TaskExecutor {
         // execution significantly, but clap rejects duplicate --fs-snapshots flags.
         ensure_fs_snapshots_arg(&mut extra_cli_args, "disable");
 
-        if let Some(max_turns) = grok_max_turns_setting(&internal_session.session) {
-            append_direct_launcher_agent_flag(
-                &mut extra_cli_args,
-                format!("AH_GROK_MAX_TURNS={max_turns}"),
-            );
+        if let Some(max_turns) = apply_grok_max_turns_env(&internal_session.session, &mut env_vars)
+        {
             info!(
                 session_id = %session_id,
                 max_turns,
@@ -14406,6 +14420,57 @@ mod tests {
             "ordinary AgentHarborFS base snapshots are not starting-point records"
         );
 
+        Ok(())
+    }
+
+    /// A Grok session's `max_turns` reaches the agent through its environment.
+    ///
+    /// It used to ride after the launcher's `--` as `AH_GROK_MAX_TURNS=<n>`,
+    /// which only worked while the launcher re-read `KEY=VALUE` tokens there
+    /// as environment variables. Since arguments after `--` reach the Grok CLI
+    /// verbatim (Host-Home Launch Composition HL2), that token would be a
+    /// stray Grok argument and the limit would be lost.
+    #[tokio::test]
+    async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::Result<()> {
+        let store = InMemorySessionStore::new();
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Grok;
+        request.agents[0]
+            .settings
+            .insert("max_turns".to_string(), serde_json::json!(12));
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let grok = store.get_session(&session_id).await?.expect("cached session");
+
+        // An inherited value is replaced, not duplicated.
+        let mut env_vars = vec![
+            ("OTHER".to_string(), "kept".to_string()),
+            (GROK_MAX_TURNS_ENV.to_string(), "3".to_string()),
+        ];
+        assert_eq!(
+            apply_grok_max_turns_env(&grok.session, &mut env_vars),
+            Some(12)
+        );
+        assert_eq!(
+            env_vars,
+            vec![
+                ("OTHER".to_string(), "kept".to_string()),
+                (GROK_MAX_TURNS_ENV.to_string(), "12".to_string()),
+            ]
+        );
+
+        // The setting means nothing to any other agent: its environment is untouched.
+        let mut other_request = make_request();
+        other_request.agents[0]
+            .settings
+            .insert("max_turns".to_string(), serde_json::json!(12));
+        let other_id = store.create_session(&other_request).await?.pop().expect("session id");
+        let other = store.get_session(&other_id).await?.expect("cached session");
+        let mut env_vars = Vec::new();
+        assert_eq!(
+            apply_grok_max_turns_env(&other.session, &mut env_vars),
+            None
+        );
+        assert!(env_vars.is_empty(), "{env_vars:?}");
         Ok(())
     }
 

@@ -591,6 +591,10 @@ impl AgentExecutor for GooseAgent {
             cmd.arg("session");
         }
 
+        // The operator's arguments after `--`, verbatim, as options of the
+        // `run` / `session` subcommand chosen above.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         if non_interactive {
             cmd.stdin(Stdio::null());
             cmd.stdout(Stdio::piped());
@@ -727,6 +731,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 

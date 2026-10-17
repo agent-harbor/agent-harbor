@@ -329,6 +329,10 @@ impl AgentExecutor for AntiGravityAgent {
             cmd.env(key, value);
         }
 
+        // The operator's arguments after `--`, verbatim. The prompt below
+        // travels as an option value, so their relative order is immaterial.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         if non_interactive {
             let prompt = config.prompt.clone().unwrap_or_default();
             if !prompt.trim().is_empty() {

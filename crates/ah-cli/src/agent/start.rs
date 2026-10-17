@@ -2662,6 +2662,17 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
 
+    /// The arguments a direct launcher received after `--`
+    /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
+    /// and in order (`specs/CLI/direct-launchers.md`).
+    ///
+    /// Set programmatically by the launchers, not a CLI flag: `ah agent start`
+    /// keeps its own `--agent-flags`, whose `KEY=VALUE` tokens become agent
+    /// environment variables. A list rather than a joined string so that no
+    /// argument is ever re-split on whitespace or read as `KEY=VALUE`.
+    #[arg(skip)]
+    pub passthrough_args: Vec<String>,
+
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
     /// When set, the agent runs directly without being wrapped in an `ah agent record`
@@ -9492,6 +9503,12 @@ impl AgentStartArgs {
             .env("AH_MONITORING", if self.no_monitoring { "0" } else { "1" })
             .env("AH_MONITORING_CAPABILITIES", monitoring_capabilities);
 
+        // A direct launcher's arguments after `--` reach the agent's argv as
+        // given. They are deliberately NOT scanned for `KEY=VALUE` below: that
+        // convention belongs to `--agent-flags` alone, and a launcher token such
+        // as `--flag=value` used to be exported as a variable named `--flag`.
+        config = config.passthrough_args(self.passthrough_args.clone());
+
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {
             for flag in flags.split_whitespace() {
@@ -9842,9 +9859,23 @@ impl AgentStartArgs {
             _ => self.model.clone(),
         };
 
-        if let Some(model) = model
-            .filter(|model| !model.trim().is_empty() && model != "default")
-            .or_else(|| ah_agents::native_policy_model(agent_software, &config))
+        let explicit_model = model.filter(|model| !model.trim().is_empty() && model != "default");
+        if config.passthrough_selects_model(agent_software) {
+            // A model chosen after `--` is the operator's word to the agent
+            // itself, so Agent Harbor adds no `--model` of its own: neither the
+            // policy default (`specs/Configuration.md` §"Quality-first model
+            // defaults" — native choices are not displaced) nor an explicit one,
+            // which would put two conflicting model arguments on one argv.
+            if let Some(explicit) = explicit_model {
+                tracing::warn!(
+                    agent = ?agent_software,
+                    ignored_model = %explicit,
+                    "the arguments after `--` choose the model; not passing Agent Harbor's \
+                     --model to the agent"
+                );
+            }
+        } else if let Some(model) =
+            explicit_model.or_else(|| ah_agents::native_policy_model(agent_software, &config))
         {
             config = config.model(model);
         }

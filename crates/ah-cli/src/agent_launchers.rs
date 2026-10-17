@@ -1962,6 +1962,15 @@ impl AgentLaunch {
             // for an agent that would then fail.
             self.common.acp = true;
         }
+        // Arguments after `--` go to the agent's own command line. Refuse,
+        // before anything is provisioned or detached, a route that has none —
+        // after the empty-start ACP selection above, which is one of them.
+        if let Some(refusal) = crate::common_agent_flags::passthrough_args_refusal(
+            &self.extra_args,
+            self.common.passthrough_route(),
+        ) {
+            anyhow::bail!(refusal);
+        }
         // Agentic-UX M9: on a Direct-API dispatch the command's own output IS
         // its output — there is no local agent process whose format
         // `--output-format` would govern — and the global `--json` documents
@@ -2119,13 +2128,10 @@ impl AgentLaunch {
         if let Some(p) = prompt {
             args.prompt = Some(p);
         }
-        if !self.extra_args.is_empty() {
-            let extra = self.extra_args.join(" ");
-            args.agent_flags = Some(match args.agent_flags {
-                Some(existing) => format!("{existing} {extra}"),
-                None => extra,
-            });
-        }
+        // Handed over as the list clap parsed, never joined: a joined string
+        // was re-split on whitespace and only its `KEY=VALUE` tokens survived
+        // (as environment variables), so nothing after `--` reached the agent.
+        args.passthrough_args = self.extra_args;
         args.run().await
     }
 

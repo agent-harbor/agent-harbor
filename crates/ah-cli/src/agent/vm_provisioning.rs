@@ -318,6 +318,7 @@ impl AgentStartArgs {
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            passthrough_args: Vec::new(),
             no_record: true,
             no_monitoring: false,
             no_viewer: true,
