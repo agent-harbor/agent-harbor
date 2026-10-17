@@ -103,7 +103,7 @@ fn tool_input() -> impl Strategy<Value = Value> {
             "[a-z_]{1,8}",
             prop_oneof![
                 text().prop_map(Value::String),
-                any::<i32>().prop_map(|n| Value::from(n)),
+                any::<i32>().prop_map(Value::from),
                 any::<bool>().prop_map(Value::Bool),
             ],
         ),
