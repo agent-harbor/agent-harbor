@@ -170,6 +170,16 @@ pub enum CredentialCommands {
         /// Also report where each repository's constraints come from.
         #[arg(long)]
         explain: bool,
+        /// Emit JSON instead of human output.
+        ///
+        /// `CredentialsArgs::json` is not `global`, so it only parses before
+        /// the subcommand (`ah credentials --json resolve`). The documented
+        /// spelling is `ah credentials resolve --json`, so accept it here and
+        /// take either. Making the parent flag global would be the uniform
+        /// fix, and is left alone deliberately: it would change how every
+        /// other `credentials` subcommand parses.
+        #[arg(long)]
+        json: bool,
     },
     /// List stored credential accounts, or (with `--services`) the named service
     /// credentials sealed in the vault.
@@ -836,6 +846,7 @@ impl CredentialsArgs {
                 repos,
                 profile,
                 explain,
+                json,
             } => {
                 resolve_repo_llm_policy(
                     &credentials_config,
@@ -843,7 +854,7 @@ impl CredentialsArgs {
                     &repos,
                     profile.as_deref(),
                     explain,
-                    self.json,
+                    json || self.json,
                 )
                 .await
             }
