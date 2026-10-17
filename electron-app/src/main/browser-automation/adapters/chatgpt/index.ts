@@ -421,6 +421,91 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   }
 
   /**
+   * How long to keep trying to send before reporting that the message is
+   * stuck in the composer. ChatGPT keeps the send button disabled while a
+   * pasted attachment is still being processed, which can take minutes for a
+   * multi-megabyte buffer; without this check a click on the disabled button
+   * went unnoticed and the poll then waited out the whole `--timeout`.
+   */
+  private static readonly SEND_CONFIRM_TIMEOUT_MS = 180000;
+
+  /** Interval between send attempts while the message is still unsent. */
+  private static readonly SEND_RETRY_INTERVAL_MS = 10000;
+
+  /**
+   * Click send (Enter as fallback) and wait until the message has left the
+   * composer or a response has started, retrying the send meanwhile.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param text - The message that was entered
+   * @throws ChatError StreamingError when the message is still unsent at the deadline
+   */
+  private async sendAndConfirm(frame: Frame, text: string): Promise<void> {
+    const builder = this.inputSelector() as import('../selector.js').SelectorBuilder;
+    const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
+    const expected = normalize(text).slice(0, 64);
+    const send = async () => {
+      try {
+        await this.clickSubmit(frame);
+      } catch {
+        await frame
+          .page()
+          .keyboard.press('Enter')
+          .catch(() => undefined);
+      }
+    };
+    const stillInComposer = async () => {
+      const input = await builder.findOn(frame).catch(() => null);
+      if (!input) return false;
+      const current = await input
+        .evaluate(el => (el as HTMLElement).innerText ?? el.textContent ?? '')
+        .catch(() => '');
+      return expected.length > 0 && normalize(current).includes(expected);
+    };
+
+    await send();
+    const deadline = Date.now() + ChatGptAdapter.SEND_CONFIRM_TIMEOUT_MS;
+    let nextAttempt = Date.now() + ChatGptAdapter.SEND_RETRY_INTERVAL_MS;
+    while (Date.now() < deadline) {
+      if (!(await stillInComposer()) || (await this.isStreaming(frame))) return;
+      if (Date.now() >= nextAttempt) {
+        nextAttempt = Date.now() + ChatGptAdapter.SEND_RETRY_INTERVAL_MS;
+        await send();
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    throw ChatError.streamingError(
+      `The message was not sent: it is still in the ChatGPT composer after ${Math.round(
+        ChatGptAdapter.SEND_CONFIRM_TIMEOUT_MS / 1000,
+      )}s of send attempts (the send button stays disabled while an attachment is processed).`,
+      true,
+    );
+  }
+
+  /**
+   * The part of a new answer snapshot to print as a `text_delta`.
+   *
+   * Snapshots are Markdown converted from the DOM, and the conversion closes a
+   * code block that is still streaming, so a later snapshot is not a prefix of
+   * an earlier one and naive deltas reprinted the whole answer each time a
+   * code block grew. A trailing closing fence is therefore held back until
+   * more follows it. When a snapshot does not continue what was printed (the
+   * page re-rendered), nothing is printed for it; the final answer is
+   * authoritative either way.
+   *
+   * @param streamed - What has been printed so far
+   * @param content - The new snapshot
+   * @returns the text to print and the new printed total
+   */
+  static streamDelta(streamed: string, content: string): { text: string; streamed: string } {
+    const printable = content.replace(/\n`{3,}\s*$/, '');
+    if (printable.startsWith(streamed)) {
+      return { text: printable.slice(streamed.length), streamed: printable };
+    }
+    return { text: '', streamed: printable };
+  }
+
+  /**
    * Read the final answer once the turn has settled: ChatGPT's own Copy output
    * when it is plausible, otherwise the DOM-to-Markdown conversion.
    *
@@ -566,6 +651,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // the message textarea (and would blow the context if it did), so paste it —
     // ChatGPT converts a large pasted buffer into a file attachment. A short
     // instruction is then typed as the actual message referencing it.
+    let sentText = prompt;
     if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
       // `ah ask -f <file> "<question>"` (and `--attach-bundle`) joins sections
       // with "\n\n---\n\n", placing the question at the end. Also support
@@ -595,6 +681,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
           : 'Please review the attached content thoroughly and report your findings in detail.';
       await this.pasteAsAttachment(frame, attachmentText);
       await this.enterComposerText(frame, messageText);
+      sentText = messageText;
     } else {
       await this.enterComposerText(frame, prompt);
     }
@@ -605,12 +692,9 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       .evaluate(markChatGptPriorAnswers, ChatGptAdapter.PRIOR_ANSWER_MARKER)
       .catch(() => 0);
 
-    // Step 2: Click the send button, fall back to pressing Enter
-    try {
-      await this.clickSubmit(frame);
-    } catch {
-      await frame.page().keyboard.press('Enter');
-    }
+    // Step 2: Click the send button, fall back to pressing Enter, and make sure
+    // the message actually left the composer.
+    await this.sendAndConfirm(frame, sentText);
 
     // Step 3: Yield 'started' event
     yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
@@ -618,6 +702,8 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // Step 4: Poll the DOM directly for response content.
     // This is more resilient to UI changes than MutationObserver.
     let lastContent = '';
+    // What the `text_delta` events have printed so far (see `streamDelta`).
+    let streamed = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
     // Tracks the most recent moment we observed an in-progress ("streaming")
@@ -665,17 +751,14 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
       if (content && content !== prompt && !prompt.startsWith(content)) {
         if (content !== lastContent) {
-          const delta =
-            lastContent && content.startsWith(lastContent)
-              ? content.substring(lastContent.length)
-              : content;
-
           if (!responseAppeared) {
             responseAppeared = true;
           }
 
-          if (delta.trim()) {
-            yield { event: 'text_delta', content: delta } as ChatStreamEvent;
+          const delta = ChatGptAdapter.streamDelta(streamed, content);
+          streamed = delta.streamed;
+          if (delta.text.trim()) {
+            yield { event: 'text_delta', content: delta.text } as ChatStreamEvent;
           }
 
           lastContent = content;
@@ -730,6 +813,14 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       if (answer && answer !== prompt) {
         finalContent = answer;
       }
+    }
+    // Print the rest of the answer (e.g. a code block's closing fence that
+    // `streamDelta` held back) when it continues what was streamed.
+    if (finalContent.startsWith(streamed) && finalContent.length > streamed.length) {
+      yield {
+        event: 'text_delta',
+        content: finalContent.slice(streamed.length),
+      } as ChatStreamEvent;
     }
     const durationMs = Date.now() - startTime;
     yield { event: 'completed', durationMs, content: finalContent } as ChatStreamEvent;

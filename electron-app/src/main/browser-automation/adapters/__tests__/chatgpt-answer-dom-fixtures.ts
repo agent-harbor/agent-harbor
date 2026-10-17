@@ -253,6 +253,8 @@ export interface InteractiveChatPageOptions {
   copyMode?: 'write' | 'writeText' | 'event' | 'none';
   /** How long the stop button stays visible after sending. */
   streamMs?: number;
+  /** Ignore clicks on the send button for this long (an attachment uploading). */
+  sendDisabledMs?: number;
 }
 
 /**
@@ -273,6 +275,8 @@ export function interactiveChatPage(options: InteractiveChatPageOptions): string
   const NEXT_TURN = ${JSON.stringify(nextTurn)};
   const SLOW_KEYDOWN_MS = ${options.slowKeydownMs ?? 0};
   const STREAM_MS = ${options.streamMs ?? 600};
+  const SEND_ENABLED_AT = Date.now() + ${options.sendDisabledMs ?? 0};
+  window.__sendClicks = 0;
   window.__attached = 0;
   const install = () => {
     const slot = document.getElementById('composer');
@@ -296,6 +300,8 @@ export function interactiveChatPage(options: InteractiveChatPageOptions): string
       }
     });
     slot.querySelector('[data-testid="send-button"]').addEventListener('click', () => {
+      window.__sendClicks += 1;
+      if (Date.now() < SEND_ENABLED_AT) return;
       const prompt = (box.innerText || box.textContent || '').trim();
       if (!prompt) return;
       window.__sent = { prompt, attached: window.__attached };

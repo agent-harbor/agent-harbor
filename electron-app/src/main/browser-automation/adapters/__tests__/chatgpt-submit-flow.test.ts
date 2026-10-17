@@ -147,4 +147,39 @@ test.describe('ChatGptAdapter.submitPrompt on the current chatgpt.com structure'
     expect(sent.prompt).toBe(question);
     expect(sent.attached).toBeGreaterThan(12000);
   });
+
+  test('keeps trying to send while the send button ignores clicks', async () => {
+    // ChatGPT disables send while a pasted attachment is processed; a single
+    // click then went unnoticed and the poll waited out the whole timeout.
+    test.setTimeout(90000);
+    await open(page, { answerHtml: '<p><span>Sent at last.</span></p>', sendDisabledMs: 12000 });
+    const events = await submit(page, 'Review the attachment.');
+    expect(completedContent(events)).toBe('Sent at last.');
+    const clicks = await page.evaluate(
+      () => (window as unknown as { __sendClicks: number }).__sendClicks,
+    );
+    expect(clicks).toBeGreaterThan(1);
+  });
+});
+
+test.describe('ChatGptAdapter.streamDelta', () => {
+  test('holds back the closing fence of a code block that is still growing', () => {
+    let state = ChatGptAdapter.streamDelta('', '## Code\n\n```python\nprin\n```');
+    expect(state).toEqual({
+      text: '## Code\n\n```python\nprin',
+      streamed: '## Code\n\n```python\nprin',
+    });
+    state = ChatGptAdapter.streamDelta(state.streamed, '## Code\n\n```python\nprint(1)\n```');
+    expect(state.text).toBe('t(1)');
+    state = ChatGptAdapter.streamDelta(
+      state.streamed,
+      '## Code\n\n```python\nprint(1)\n```\n\nDone.',
+    );
+    expect(state.text).toBe('\n```\n\nDone.');
+  });
+
+  test('prints nothing for a snapshot that rewrites what was printed', () => {
+    const state = ChatGptAdapter.streamDelta('Old text', 'New text');
+    expect(state).toEqual({ text: '', streamed: 'New text' });
+  });
 });
