@@ -1,0 +1,81 @@
+#+TITLE: The =ah-rest-server= package suite fails twelve tests on macOS, in three unrelated families
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ f72b57268a (agents), macOS aarch64, `just test-rust-package ah-rest-server`
+  :area: crates/ah-rest-server (snapshots, session diff routing, sharing redaction, legacy metadata)
+  :END:
+
+* Observed
+
+  #+begin_example
+  Summary [2264.139s] 2466 tests run: 2452 passed (1 slow), 14 failed, 9 skipped
+  #+end_example
+
+  Twelve distinct tests, and they are not one bug. Grouped by the reason they actually give:
+
+** 1. AgentHarborFS store creation (3 tests) -- and the Windows issue is not Windows-only
+
+  | test | reason |
+  |------+--------|
+  | =agentharborfs_snapshots::tests::an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried= | =org A imports its own content: Internal("failed to create A…")= |
+  | =agentharborfs_snapshots::tests::static_import_materialization_never_follows_a_link_on_disk= | =the manifest is a valid tree: Internal("failed to create A…")= |
+  | =tenant_isolation::test_agentharborfs_rest_resources_are_isolated_by_authenticated_tenant= | =tenant A should create a…= |
+
+  All three fail at *creating* a server-side AgentHarborFS store. That is the subject of
+  =issues/2026-10-14-server-agentharborfs-snapshots-fail-on-windows-with-persistent-stores.org=,
+  which is scoped =:observed_in: agent-harbor @ 13b884838 (native Windows)= and whose list of
+  28 tests includes the =tenant_isolation= one. It reproduces on macOS, so that issue's root
+  cause is not a Windows peculiarity and its title understates it.
+
+** 2. Session diff/files routing answers 404 where the test wants 503 (4 tests)
+
+  =session_diff_executor_routing=:
+  =session_diff_returns_503_for_unrouted_vm_workspace=,
+  =session_diff_returns_503_for_unrouted_remote_vm_workspace=,
+  =session_files_returns_503_for_unrouted_vm_workspace=,
+  =session_files_returns_503_for_unrouted_remote_vm_workspace=.
+
+  #+begin_example
+  assertion `left == right` failed
+    left: 404
+   right: 503
+  #+end_example
+
+  A behavioural disagreement, not a timeout: an unrouted VM workspace is being reported as
+  absent rather than as unroutable. Either the handler stopped distinguishing the two or the
+  tests encode an older contract; whichever it is, four tests agree on it.
+
+** 3. Two more behavioural assertions, each its own
+
+  - =session_sharing_redaction_honesty::external_grant_redacts_diff_files_and_content= --
+    =assertion `left == right` failed=. A redaction test, so worth looking at before the
+    routing ones.
+  - =rest_sessions_legacy_metadata::rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation=
+    -- =assertion `left == right` failed: a malformed non-null con…=.
+
+** Not a failure: one load artefact, measured
+
+  =executor::tests::legacy_terminal_event_publishes_status_without_ack_or_duplicate_event=
+  failed with =legacy connection cleanup timeout: Elapsed(())= -- a
+  =timeout(Duration::from_secs(1), …)= at =executor.rs:15959=, during a 2264-second suite run
+  on a host whose load average was above 50. Re-run alone it passes in 4.165 s
+  (=1 test run: 1 passed=). A one-second bound inside a full-suite run is not a result; it is
+  the host. Counted here only so the next reader does not chase it.
+
+* Not caused by the RAR5 work on this branch
+
+  =f72b57268a feat(rar): wake a terminal-owned parked session in place, not twice= added
+  =AgentProcessOwnership=, =TaskController::agent_process_ownership= (a *default* trait
+  method, so no existing implementor changed behaviour) and the =External= branch of the
+  rate-limit wake-up worker. None of the twelve is in that path -- no failure names
+  =rate_limit=, ownership or parking -- and the only one in a file it touched
+  (=executor.rs=) is the load artefact above, which passes alone.
+
+* Expected
+
+  Each family tracked and fixed on its own. The first one should be folded into the
+  2026-10-14 issue with its scope widened beyond Windows, since the same creation failure is
+  what both see.

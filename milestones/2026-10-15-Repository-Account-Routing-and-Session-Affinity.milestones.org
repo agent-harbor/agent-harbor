@@ -505,6 +505,43 @@ Surface repository LLM policy resolution, session =associated_account= lineage, 
   falsifying_mutation: Ignoring SessionWaitingForRateLimitReset or SessionAccountSwitched in the TUI view model causes the rendered frame assertions to fail.
   allowed_mocks: none
 
+*** Implementation Notes (surveyed 2026-10-17, before implementation)
+
+Where the server-side repository LLM policy can enter, and where it cannot.
+
+- *Not at =resolve_contract=.* =admission.rs= resolves the contract at
+  =crates/ah-rest-server/src/admission.rs:557= and passes =repo_llm_policy: None=
+  there. It cannot pass anything else: the inputs would have to come from the dependency
+  closure, the closure is planned from =body.projects=, and =body= *is* the resolved
+  contract's body. The dependency is circular, which is why =RAR3= left the =None= and
+  deferred it rather than threading one more argument.
+- *At =seal=.* The closure is planned a few lines further down (=admission.rs:622=, through
+  =ServerPlanner=) and reaches =seal= as =SealInputs::closure=. =seal= is already the place a
+  disjoint policy becomes a refusal (the comment at =admission.rs:550= says so), so
+  =SealInputs<'a>= is where =repo_llm_policy: Option<&'a RepoLlmPolicyInputs>= belongs,
+  beside the closure it is derived from.
+
+What the closure already carries, so nothing new has to be fetched for it:
+=ClosureRepository= (=crates/ah-rest-api-contract/src/execution_profiles.rs:350=) is
+={ id, path, url, commit, reasons, in_grant }=, which maps onto =GovernedRepo=
+(=crates/ah-credentials/src/routing.rs:147=) ={ id, remote_url, path, policy_layers }=:
+=url= drives =remote-glob= / =remote-regex=, =path= drives =path-glob= (relative to the
+materialization root -- worth confirming against the rule's own semantics), and =in_grant=
+is the contract's repositories grant, i.e. membership of $\text{RemainingRepos}(S)$.
+
+The one input the server genuinely does not hold is =configured_accounts=. =ConfiguredAccount=
+(=crates/ah-credentials/src/routing.rs:66=) is ={ agent, name, provider }= -- labels and a
+provider, *no secret material* -- so the executor can report its inventory without the server
+ever holding a credential. For =POST /api/v1/execution-profiles/preview= that means a new
+optional field on =ExecutionProfilePreviewRequest=
+(=crates/ah-rest-api-contract/src/execution_profiles.rs:286=); note it is
+=deny_unknown_fields=, so a new client sending it to an older server is refused rather than
+silently ignored.
+
+=parked= is empty for a preview (the server has no session root, and nothing is parked before
+a launch) and =history_exposed= comes from the fork/resume spec when there is one.
+
+
 *** Modules to Study & Entry Points
 
 - =crates/ah-execution-profiles/src/preview.rs= & =crates/ah-execution-profiles/src/contract.rs=
