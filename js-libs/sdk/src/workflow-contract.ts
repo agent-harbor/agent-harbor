@@ -6,7 +6,7 @@
 /**
  * Versioned wire contracts for durable operations, workflow graphs and the
  * workflow registry — `specs/Graph-Workflows.md` §"Shared operation API" and
- * §"Graph definition and builder" (milestone GW1).
+ * §"Graph definition and builder" (milestones GW1 and GW2).
  *
  * The authoritative definition is the Rust contract crate
  * (`crates/ah-rest-api-contract/src/workflow.rs`); these types mirror it field
@@ -45,6 +45,7 @@ export type OperationKind =
  * advertise is refused before anything is recorded.
  */
 export interface SdkContracts {
+  /** `lifecycle` lists the explicit actions: `cancel`, `resume`, `reconcile`. */
   operations: { versions: number[]; kinds: OperationKind[]; lifecycle: string[] };
   workflowGraph: { schemaVersions: number[]; nodeKinds: string[]; expressionOperators: string[] };
   workflowRegistry: { versions: number[] };
@@ -89,8 +90,198 @@ export interface SessionOperationRequest<S extends JsonSchema = JsonSchema> {
   adoptSessionId?: string;
 }
 
+/** The interpreter a script asset is run with. The vocabulary is closed. */
+export type ScriptInterpreter = 'node' | 'python' | 'bash' | 'sh';
+
+export const SCRIPT_INTERPRETERS: readonly ScriptInterpreter[] = ['node', 'python', 'bash', 'sh'];
+
+/**
+ * The interpreter an asset path's extension implies, if any — the mirror of
+ * Rust `ScriptInterpreter::infer`: `.mjs`/`.js`/`.cjs` → node, `.py` →
+ * python, `.sh`/`.bash` → bash. Anything else (including `sh`, which no
+ * extension implies) must be named explicitly.
+ */
+export function inferScriptInterpreter(path: string): ScriptInterpreter | undefined {
+  const dot = path.lastIndexOf('.');
+  if (dot < 0) return undefined;
+  switch (path.slice(dot + 1)) {
+    case 'mjs':
+    case 'js':
+    case 'cjs':
+      return 'node';
+    case 'py':
+      return 'python';
+    case 'sh':
+    case 'bash':
+      return 'bash';
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * A script asset, PINNED: the request carries the exact bytes that will run
+ * and their digest. The executor runs these bytes from the operation's
+ * durable record — never from the task workspace — and the content is part of
+ * the operation's identity, so the same key with different bytes is a key
+ * conflict.
+ */
+export interface ScriptAsset {
+  /** Relative `/`-separated path. Descriptive identity only: the server reads nothing from it. */
+  path: string;
+  /** `sha256:<hex>` of `content`'s UTF-8 bytes. */
+  digest: string;
+  interpreter: ScriptInterpreter;
+  content: string;
+}
+
+/**
+ * A `script` operation: run a pinned script asset as an execution session of
+ * the task. The script reads its input from the file `AH_OPERATION_INPUT`
+ * names and writes its JSON result to the file `AH_OPERATION_OUTPUT` names;
+ * its stdout/stderr are log data only.
+ */
+export interface ScriptOperationRequest<S extends JsonSchema = JsonSchema> {
+  kind: 'script';
+  key: string;
+  scope?: OperationScope;
+  asset: ScriptAsset;
+  description?: string;
+  input?: unknown;
+  inputSchema?: JsonSchema;
+  outputSchema?: S;
+  requires?: RequiredFeature[];
+  timeoutSeconds?: number;
+  /**
+   * Declares that running the script again is safe even after a partial run.
+   * Without it, a run interrupted by an executor crash leaves the operation
+   * `blocked` with `effect_ambiguous` until it is reconciled.
+   */
+  idempotent?: boolean;
+  parentSessionIds?: string[];
+}
+
+/** A `workflow` operation: invoke a workflow command registered in the server configuration. */
+export interface WorkflowOperationRequest<S extends JsonSchema = JsonSchema> {
+  kind: 'workflow';
+  key: string;
+  scope?: OperationScope;
+  /** The registered command's name. */
+  command: string;
+  /** Appended after the registration's own fixed arguments. */
+  args?: string[];
+  input?: unknown;
+  inputSchema?: JsonSchema;
+  outputSchema?: S;
+  requires?: RequiredFeature[];
+  timeoutSeconds?: number;
+  parentSessionIds?: string[];
+}
+
+/**
+ * An `integration` operation: perform a registered integration action. Its
+ * target, method and credential are fixed by the registration; the request
+ * supplies only the payload (`input`).
+ */
+export interface IntegrationOperationRequest<S extends JsonSchema = JsonSchema> {
+  kind: 'integration';
+  key: string;
+  scope?: OperationScope;
+  /** The registered action's name. */
+  action: string;
+  input?: unknown;
+  inputSchema?: JsonSchema;
+  outputSchema?: S;
+}
+
+/** What a `wait` operation suspends on, durably. Internally tagged on `on`. */
+export type WaitUntil =
+  | { on: 'deadline'; at: string }
+  | { on: 'event'; event: string; correlation?: string }
+  | { on: 'operation'; operationId: string }
+  | { on: 'humanResponse'; question: string; options?: string[] };
+
+/** A `wait` operation. Registering the wait is creating the operation. */
+export interface WaitOperationRequest<S extends JsonSchema = JsonSchema> {
+  kind: 'wait';
+  key: string;
+  scope?: OperationScope;
+  until: WaitUntil;
+  timeoutSeconds?: number;
+  outputSchema?: S;
+}
+
+/**
+ * Every executable operation request body as it goes on the wire, minus
+ * `contractVersion`, which the SDK fills in.
+ */
+export type CreateOperationRequest<S extends JsonSchema = JsonSchema> =
+  | SessionOperationRequest<S>
+  | ScriptOperationRequest<S>
+  | WorkflowOperationRequest<S>
+  | IntegrationOperationRequest<S>
+  | WaitOperationRequest<S>;
+
+/**
+ * A `script` request whose asset is named by path instead of pinned inline:
+ * the SDK reads the file, digests it and settles the interpreter (from
+ * `interpreter`, or the extension) before sending a full {@link ScriptAsset}.
+ */
+export interface ScriptPathOperationRequest<S extends JsonSchema = JsonSchema>
+  extends Omit<ScriptOperationRequest<S>, 'asset'> {
+  /** Resolved against `assetRoot` (default: the current directory) and sent as given. */
+  asset: string;
+  /** Overrides extension inference. Not sent itself: it becomes `asset.interpreter`. */
+  interpreter?: ScriptInterpreter;
+}
+
 /** The body of `startOperation`; `contractVersion` is filled in by the SDK. */
-export type StartOperationRequest<S extends JsonSchema = JsonSchema> = SessionOperationRequest<S>;
+export type StartOperationRequest<S extends JsonSchema = JsonSchema> =
+  | CreateOperationRequest<S>
+  | ScriptPathOperationRequest<S>;
+
+/**
+ * `POST /tasks/{taskId}/operations/{operationId}/reconcile` — resolve an
+ * operation `blocked` with `effect_ambiguous`. `performed` settles it
+ * `succeeded` with `result` (validated against its `outputSchema`);
+ * `notPerformed` returns it to `pending` so the effect is attempted once more.
+ */
+export type ReconcileOperationRequest =
+  | { outcome: 'performed'; result?: unknown }
+  | { outcome: 'notPerformed' };
+
+/** `POST /tasks/{taskId}/wait-events` body. */
+export interface DeliverWaitEventRequest {
+  contractVersion: number;
+  event: string;
+  /** The producer's stable identity for the event: redelivery is recognised, not buffered twice. */
+  eventId: string;
+  correlation?: string;
+  payload: unknown;
+}
+
+/** One buffered (or consumed) wait event, as the server holds it. */
+export interface WaitEventRecord {
+  eventId: string;
+  event: string;
+  correlation?: string;
+  payload: unknown;
+  receivedAt: string;
+  /** The wait operation that consumed the event, once one has. */
+  consumedBy?: string;
+  consumedAt?: string;
+}
+
+export interface DeliverWaitEventResponse {
+  /** `created` (201) when this call buffered the event; `existing` (200) for a duplicate. */
+  disposition: 'created' | 'existing';
+  event: WaitEventRecord;
+}
+
+/** `GET /tasks/{taskId}/wait-events`. */
+export interface WaitEventList {
+  events: WaitEventRecord[];
+}
 
 /**
  * `succeeded`, `failed` and `cancelled` are terminal. `blocked` (placement)
@@ -122,7 +313,15 @@ export function isSettledOperationStatus(status: OperationStatus): boolean {
   return SETTLED_OPERATION_STATUSES.includes(status);
 }
 
-export type OperationReceiptKind = 'session_dispatched' | 'session_adopted' | 'session_recovered';
+export type OperationReceiptKind =
+  | 'session_dispatched'
+  | 'session_adopted'
+  | 'session_recovered'
+  | 'execution_reported'
+  | 'effect_performed'
+  | 'effect_reconciled'
+  | 'event_consumed'
+  | 'feedback_requested';
 
 /** Durable evidence that an effect happened, and what it is called. */
 export interface OperationReceipt {
@@ -151,10 +350,25 @@ export interface OperationRecord<R = unknown> {
   result?: R;
   error?: ContractErrorBody;
   receipts: OperationReceipt[];
+  /** What this operation runs, pinned when it was created. */
+  pinned?: PinnedExecution;
   createdBy: { role: string; subject: string };
   createdAt: string;
   updatedAt: string;
   settledAt?: string;
+}
+
+/**
+ * The pinned identity of what an operation executes: the script asset's
+ * path, or the registered command's or action's name, with its digest.
+ * Recovery and retries run exactly this.
+ */
+export interface PinnedExecution {
+  name: string;
+  digest: string;
+  interpreter?: string;
+  idempotent: boolean;
+  outputSchema?: JsonSchema;
 }
 
 export interface StartedOperation<R = unknown> {
@@ -175,7 +389,18 @@ export type OperationEventKind =
   | 'failed'
   | 'cancel_requested'
   | 'cancelled'
-  | 'resumed';
+  | 'resumed'
+  | 'execution_reported'
+  | 'execution_interrupted'
+  | 'retry_scheduled'
+  | 'effect_performed'
+  | 'effect_ambiguous'
+  | 'effect_reconciled'
+  | 'wait_registered'
+  | 'event_consumed'
+  | 'feedback_requested'
+  | 'feedback_withdrawn'
+  | 'wait_timed_out';
 
 export interface OperationEvent {
   seq: number;
@@ -190,6 +415,7 @@ export interface OperationEvent {
 // Typed errors
 // ---------------------------------------------------------------------------
 
+/** Every typed contract error code, in Rust `ContractErrorCode::ALL` order. */
 export const CONTRACT_ERROR_CODES = [
   'unsupported_contract_version',
   'unsupported_operation_kind',
@@ -212,6 +438,10 @@ export const CONTRACT_ERROR_CODES = [
   'execution_failed',
   'cancelled',
   'operation_limit_exceeded',
+  'effect_ambiguous',
+  'wait_timed_out',
+  'event_buffer_full',
+  'not_registered',
 ] as const;
 
 export type ContractErrorCode = (typeof CONTRACT_ERROR_CODES)[number];

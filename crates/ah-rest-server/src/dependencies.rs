@@ -90,8 +90,12 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// the request role only reads it (a tenant request must not lift its own
 /// org's revocation). `policy_decision_log` is an append-only audit chain:
 /// SELECT and INSERT only, never UPDATE or DELETE. `task_operations` is not
-/// here: the orphan sweep's background read puts it outside this class
-/// ([`validate_real_hosted_task_operations_posture`]). The execution profile
+/// here: the background login's orphan sweep and progress-driver scan read it
+/// through SELECT-only policies scoped to that login, which puts it outside
+/// this class ([`validate_real_hosted_task_operations_posture`]).
+/// `task_wait_events` has this class's posture but is converged and checked
+/// beside `task_operations`, whose operations it serves
+/// ([`validate_real_hosted_task_wait_events_posture`]). The execution profile
 /// relations (published revisions, bindings, binding revisions) are immutable
 /// history: SELECT and INSERT only, and their text keys have no sequence; so
 /// are the execution contracts admission persists before dispatch.
@@ -767,135 +771,354 @@ async fn validate_real_hosted_delivery_worker_role(
     Ok(())
 }
 
-/// Assert `task_operations` (Graph-Workflows GW1) carries exactly the posture
-/// `ah-migrate` converges: forced RLS; exactly the tenant floor's two policies
-/// plus the orphan sweep's SELECT-only policy for the product background login
-/// with its exact predicate (operations past `pending`); request
-/// SELECT/INSERT/UPDATE and nothing else; the background login SELECT and
-/// nothing else; maintenance SELECT; the platform worker nothing; no other
-/// grantee and no grant option. A wider sweep policy, or any write authority
-/// for a worker, refuses startup: the background login would then reach
-/// operations or writes the sweep has no reason to.
+/// One SELECT-only policy scoped to the product background login, as the
+/// catalog must hold it.
+struct WorkerPolicy<'a> {
+    name: &'a str,
+    /// The `USING` expression as PostgreSQL deparses it.
+    using: &'a str,
+}
+
+/// The exact hosted posture of a relation that request traffic owns in signed
+/// tenant transactions and whose cross-organization background reads, if
+/// any, go through SELECT-only policies scoped to the product background
+/// login: `task_operations` and `task_wait_events` (Graph-Workflows).
+struct WorkerReachedRelation<'a> {
+    table: &'a str,
+    /// The request role's exact effective table privileges, sorted.
+    request_privileges: &'a str,
+    /// The policies scoped to the background login, beyond the tenant floor.
+    /// Empty when no background pass reads the relation.
+    worker_policies: &'a [WorkerPolicy<'a>],
+    /// The only columns the background login may SELECT, by a column-level
+    /// grant (it holds no table-wide privilege). Empty when no background pass
+    /// reads the relation.
+    worker_columns: &'a [&'a str],
+}
+
+/// `task_operations` (Graph-Workflows GW1/GW2): the orphan sweep reads
+/// operations past `pending`; the progress driver's scan lists unsettled
+/// operations. Both only read; every write the driver makes runs on the
+/// request login, signed for the operation's organization.
+const TASK_OPERATIONS_WORKER_POLICIES: [WorkerPolicy<'static>; 2] = [
+    WorkerPolicy {
+        name: ah_local_db::HOSTED_SWEEP_POLICY,
+        using: "status <> 'pending'::text",
+    },
+    WorkerPolicy {
+        name: ah_local_db::HOSTED_PROGRESS_POLICY,
+        using: "status = ANY (ARRAY['pending'::text, 'running'::text])",
+    },
+];
+
+/// Every table privilege `has_table_privilege` knows, in sorted order.
+const TABLE_PRIVILEGES: &str = "'DELETE', 'INSERT', 'REFERENCES', 'SELECT', 'TRIGGER', 'TRUNCATE', \
+     'UPDATE'";
+
+/// Assert `task_operations` carries exactly the posture `ah-migrate`
+/// converges ([`TASK_OPERATIONS_WORKER_POLICIES`]).
 async fn validate_real_hosted_task_operations_posture(
     pool: &sqlx::AnyPool,
     names: &ah_platform_api::schema::PgNames,
     delivery_worker_role: &str,
 ) -> Result<()> {
-    let expected_sweep_predicate = ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE.replace(' ', "");
-    // The same eight checks, in the same order, as the delivery journal's.
-    let posture: Option<HostedSessionDeliveryPosture> = sqlx::query_as(
+    validate_real_hosted_worker_reached_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        &WorkerReachedRelation {
+            table: "task_operations",
+            request_privileges: "INSERT,SELECT,UPDATE",
+            worker_policies: &TASK_OPERATIONS_WORKER_POLICIES,
+            worker_columns: &ah_local_db::HOSTED_BACKGROUND_OPERATION_COLUMNS,
+        },
+    )
+    .await
+}
+
+/// Assert `task_wait_events` (Graph-Workflows GW2) carries exactly the
+/// posture `ah-migrate` converges: request traffic — the progress driver's
+/// consumes included, which run signed for the wait's organization — holds
+/// SELECT/INSERT/UPDATE/DELETE, and no worker holds anything.
+async fn validate_real_hosted_task_wait_events_posture(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+) -> Result<()> {
+    validate_real_hosted_worker_reached_relation(
+        pool,
+        names,
+        delivery_worker_role,
+        &WorkerReachedRelation {
+            table: "task_wait_events",
+            request_privileges: "DELETE,INSERT,SELECT,UPDATE",
+            worker_policies: &[],
+            worker_columns: &[],
+        },
+    )
+    .await
+}
+
+/// Assert a [`WorkerReachedRelation`] carries exactly the posture `ah-migrate`
+/// converges, and refuse production startup otherwise:
+///
+/// - ENABLE and FORCE row-level security, and an owner that is no serving
+///   principal;
+/// - exactly the tenant floor's two policies (the PUBLIC signed-org
+///   `ah_tenant_isolation`, the gated SELECT-only `ah_maintenance_read`) plus
+///   exactly the listed background-login policies, each permissive,
+///   SELECT-only, scoped to that login alone, with its exact expression;
+/// - the request role's exact effective table privileges; the background
+///   login no table-wide privilege at all, a SELECT of exactly the listed
+///   columns (none when it has no policies), and no column privilege to
+///   write; maintenance SELECT only; the platform worker nothing;
+/// - in the direct ACLs (table and column), no grantee beyond those, no grant
+///   option, and no column grant but the background login's SELECT of the
+///   listed columns.
+///
+/// A wider policy, a write policy, or any write authority for a worker
+/// refuses startup: the background login would then reach rows or writes the
+/// progress driver's scan and the orphan sweep have no reason to.
+async fn validate_real_hosted_worker_reached_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    relation: &WorkerReachedRelation<'_>,
+) -> Result<()> {
+    let table = relation.table;
+    let refuse = |detail: String| -> anyhow::Error {
+        anyhow::anyhow!(
+            "real-hosted `{table}` posture is unsafe ({detail}); refusing production startup"
+        )
+    };
+    let flags: Option<(bool, bool, String)> = sqlx::query_as(
         "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
-           relation_owner.rolname NOT IN ($2, $3, $5, $6), \
-           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
-             WHERE policy.polrelid = relation.oid \
-               AND policy.polname = 'ah_tenant_isolation' \
-               AND policy.polcmd = '*' AND policy.polpermissive \
-               AND policy.polroles = '{0}'::oid[] \
-               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                   IN (format('org_id::text=%s.current_org_id', $4), \
-                       format('org_id=%s.current_org_id', $4)) \
-               AND translate(pg_get_expr(policy.polwithcheck, policy.polrelid), ' ()', '') \
-                   IN (format('org_id::text=%s.current_org_id', $4), \
-                       format('org_id=%s.current_org_id', $4))), \
-           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
-             WHERE policy.polrelid = relation.oid \
-               AND policy.polname = $7 \
-               AND policy.polcmd = 'r' AND policy.polpermissive \
-               AND policy.polroles = ARRAY[($3::name)::regrole::oid] \
-               AND policy.polwithcheck IS NULL \
-               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                   IN ($8, $8 || '::text')), \
-           EXISTS (SELECT 1 FROM pg_catalog.pg_policy policy \
-             WHERE policy.polrelid = relation.oid \
-               AND policy.polname = 'ah_maintenance_read' \
-               AND policy.polcmd = 'r' AND policy.polpermissive \
-               AND policy.polroles = ARRAY[($5::name)::regrole::oid] \
-               AND translate(pg_get_expr(policy.polqual, policy.polrelid), ' ()', '') \
-                   = 'current_setting''ah.maintenance''::text,true=''on''::text'), \
-           (SELECT COUNT(*) = 3 FROM pg_catalog.pg_policy policy \
-             WHERE policy.polrelid = relation.oid), \
-           has_table_privilege($2, relation.oid, 'SELECT') \
-             AND has_table_privilege($2, relation.oid, 'INSERT') \
-             AND has_table_privilege($2, relation.oid, 'UPDATE') \
-             AND NOT has_table_privilege($2, relation.oid, 'DELETE') \
-             AND NOT has_table_privilege($2, relation.oid, 'TRUNCATE') \
-             AND NOT has_table_privilege($2, relation.oid, 'REFERENCES') \
-             AND NOT has_table_privilege($2, relation.oid, 'TRIGGER') \
-             AND has_table_privilege($3, relation.oid, 'SELECT') \
-             AND NOT has_table_privilege($3, relation.oid, 'INSERT') \
-             AND NOT has_table_privilege($3, relation.oid, 'UPDATE') \
-             AND NOT has_table_privilege($3, relation.oid, 'DELETE') \
-             AND NOT has_table_privilege($3, relation.oid, 'TRUNCATE') \
-             AND NOT has_table_privilege($3, relation.oid, 'REFERENCES') \
-             AND NOT has_table_privilege($3, relation.oid, 'TRIGGER') \
-             AND has_table_privilege($5, relation.oid, 'SELECT') \
-             AND NOT has_table_privilege($5, relation.oid, 'INSERT') \
-             AND NOT has_table_privilege($5, relation.oid, 'UPDATE') \
-             AND NOT has_table_privilege($5, relation.oid, 'DELETE') \
-             AND NOT has_table_privilege($5, relation.oid, 'TRUNCATE') \
-             AND NOT has_table_privilege($5, relation.oid, 'REFERENCES') \
-             AND NOT has_table_privilege($5, relation.oid, 'TRIGGER') \
-             AND NOT has_table_privilege($6, relation.oid, 'SELECT') \
-             AND NOT has_table_privilege($6, relation.oid, 'INSERT') \
-             AND NOT has_table_privilege($6, relation.oid, 'UPDATE') \
-             AND NOT has_table_privilege($6, relation.oid, 'DELETE') \
-             AND NOT has_table_privilege($6, relation.oid, 'TRUNCATE') \
-             AND NOT EXISTS ( \
-               SELECT 1 FROM aclexplode(COALESCE( \
-                 relation.relacl, acldefault('r', relation.relowner))) privilege \
-               WHERE privilege.grantee <> relation.relowner \
-                 AND (privilege.grantee NOT IN ( \
-                        ($2::name)::regrole::oid, \
-                        ($3::name)::regrole::oid, \
-                        ($5::name)::regrole::oid) \
-                      OR privilege.is_grantable)) \
+                relation_owner.rolname::text \
          FROM pg_catalog.pg_class relation \
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
-         WHERE namespace.nspname = $1 AND relation.relname = 'task_operations' \
+         WHERE namespace.nspname = 'public' AND relation.relname = $1 \
            AND relation.relkind IN ('r', 'p')",
     )
-    .bind("public")
-    .bind(&names.request)
-    .bind(delivery_worker_role)
-    .bind(&names.sec_schema)
-    .bind(&names.maintenance)
-    .bind(&names.worker)
-    .bind(ah_local_db::HOSTED_SWEEP_POLICY)
-    .bind(&expected_sweep_predicate)
+    .bind(table)
     .fetch_optional(pool)
     .await
-    .context("inspect task_operations hosted posture")?;
-    let Some((
-        rls,
-        forced,
-        owner_safe,
-        tenant_policy,
-        sweep_policy,
-        maintenance_policy,
-        exact_policy_set,
-        grants,
-    )) = posture
-    else {
-        anyhow::bail!("real-hosted `task_operations` is absent; refusing production startup");
+    .with_context(|| format!("inspect {table} hosted posture"))?;
+    let Some((rls, forced, owner)) = flags else {
+        anyhow::bail!("real-hosted `{table}` is absent; refusing production startup");
     };
-    if !(rls
-        && forced
-        && owner_safe
-        && tenant_policy
-        && sweep_policy
-        && maintenance_policy
-        && exact_policy_set
-        && grants)
+    if !(rls && forced) {
+        return Err(refuse(format!("rls={rls}, forced={forced}")));
+    }
+    let serving = [
+        names.request.as_str(),
+        delivery_worker_role,
+        names.maintenance.as_str(),
+        names.worker.as_str(),
+    ];
+    if serving.contains(&owner.as_str()) {
+        return Err(refuse(format!("owned by serving principal {owner}")));
+    }
+
+    // Policies.
+    let policies: Vec<(String, String, bool, String, String, Option<String>)> = sqlx::query_as(
+        "SELECT policy.polname::text, policy.polcmd::text, policy.polpermissive, \
+                COALESCE((SELECT string_agg(CASE WHEN member = 0 THEN 'PUBLIC' \
+                                            ELSE pg_catalog.pg_get_userbyid(member)::text END, \
+                                            ',' ORDER BY 1) \
+                          FROM unnest(policy.polroles) member), ''), \
+                COALESCE(pg_get_expr(policy.polqual, policy.polrelid), ''), \
+                pg_get_expr(policy.polwithcheck, policy.polrelid) \
+         FROM pg_catalog.pg_policy policy \
+         WHERE policy.polrelid = ('public.' || $1)::regclass \
+         ORDER BY policy.polname",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("inspect {table} policies"))?;
+    let tenant_qual = [
+        format!("org_id::text={}.current_org_id", names.sec_schema),
+        format!("org_id={}.current_org_id", names.sec_schema),
+    ];
+    let mut expected: Vec<(String, String, String, String, Option<String>)> = vec![
+        (
+            "ah_tenant_isolation".to_string(),
+            "*".to_string(),
+            "PUBLIC".to_string(),
+            String::new(),
+            None,
+        ),
+        (
+            "ah_maintenance_read".to_string(),
+            "r".to_string(),
+            names.maintenance.clone(),
+            normalize_owner_policy_expression(
+                "current_setting('ah.maintenance'::text, true) = 'on'::text",
+            ),
+            None,
+        ),
+    ];
+    for policy in relation.worker_policies {
+        expected.push((
+            policy.name.to_string(),
+            "r".to_string(),
+            delivery_worker_role.to_string(),
+            normalize_owner_policy_expression(policy.using),
+            None,
+        ));
+    }
+    if policies.len() != expected.len() {
+        return Err(refuse(format!(
+            "{} policies, expected exactly {}",
+            policies.len(),
+            expected.len()
+        )));
+    }
+    for (name, command, roles, using, with_check) in &expected {
+        let Some((_, held_command, permissive, held_roles, held_using, held_with_check)) =
+            policies.iter().find(|policy| &policy.0 == name)
+        else {
+            return Err(refuse(format!("policy {name} is missing")));
+        };
+        let held_using = normalize_owner_policy_expression(held_using);
+        let held_with_check = held_with_check.as_deref().map(normalize_owner_policy_expression);
+        let expressions_match = if name == "ah_tenant_isolation" {
+            tenant_qual.contains(&held_using)
+                && held_with_check.as_ref().is_some_and(|check| tenant_qual.contains(check))
+        } else {
+            &held_using == using && &held_with_check == with_check
+        };
+        if held_command != command || !permissive || held_roles != roles || !expressions_match {
+            return Err(refuse(format!(
+                "policy {name} is {held_command} for {held_roles} using {held_using} with check \
+                 {held_with_check:?}"
+            )));
+        }
+    }
+
+    // Effective privileges.
+    let effective = |role: &str| {
+        let role = role.to_string();
+        async move {
+            let held: String = sqlx::query_scalar(&format!(
+                "SELECT COALESCE((SELECT string_agg(privilege, ',' ORDER BY privilege) \
+                   FROM unnest(ARRAY[{TABLE_PRIVILEGES}]) privilege \
+                   WHERE has_table_privilege($1, ('public.' || $2)::regclass, privilege)), '')"
+            ))
+            .bind(&role)
+            .bind(table)
+            .fetch_one(pool)
+            .await
+            .with_context(|| format!("inspect {role}'s privileges on {table}"))?;
+            anyhow::Ok(held)
+        }
+    };
+    for (role, wanted) in [
+        (names.request.as_str(), relation.request_privileges),
+        (delivery_worker_role, ""),
+        (names.maintenance.as_str(), "SELECT"),
+        (names.worker.as_str(), ""),
+    ] {
+        let held = effective(role).await?;
+        if held != wanted {
+            return Err(refuse(format!(
+                "{role} holds [{held}], expected [{wanted}]"
+            )));
+        }
+    }
+    let worker_columns: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(attribute.attname::text, ',' ORDER BY attribute.attname), '') \
+         FROM pg_catalog.pg_attribute attribute \
+         WHERE attribute.attrelid = ('public.' || $2)::regclass \
+           AND attribute.attnum > 0 AND NOT attribute.attisdropped \
+           AND (has_column_privilege($1, attribute.attrelid, attribute.attnum, 'UPDATE') \
+                OR has_column_privilege($1, attribute.attrelid, attribute.attnum, 'INSERT'))",
+    )
+    .bind(delivery_worker_role)
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .with_context(|| format!("inspect the background login's column grants on {table}"))?;
+    if !worker_columns.is_empty() {
+        return Err(refuse(format!(
+            "{delivery_worker_role} may write [{worker_columns}], expected no column"
+        )));
+    }
+    let worker_readable: String = sqlx::query_scalar(
+        "SELECT COALESCE(string_agg(attribute.attname::text, ',' ORDER BY attribute.attname), '') \
+         FROM pg_catalog.pg_attribute attribute \
+         WHERE attribute.attrelid = ('public.' || $2)::regclass \
+           AND attribute.attnum > 0 AND NOT attribute.attisdropped \
+           AND has_column_privilege($1, attribute.attrelid, attribute.attnum, 'SELECT')",
+    )
+    .bind(delivery_worker_role)
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .with_context(|| format!("inspect the background login's readable columns of {table}"))?;
+    let mut wanted_readable: Vec<&str> = relation.worker_columns.to_vec();
+    wanted_readable.sort_unstable();
+    let wanted_readable = wanted_readable.join(",");
+    if worker_readable != wanted_readable {
+        return Err(refuse(format!(
+            "{delivery_worker_role} may read [{worker_readable}], expected [{wanted_readable}]"
+        )));
+    }
+
+    // Direct ACLs: table, then columns.
+    let table_acl: Vec<(String, String, bool)> = sqlx::query_as(
+        "SELECT COALESCE(pg_catalog.pg_get_userbyid(NULLIF(privilege.grantee, 0))::text, \
+                         'PUBLIC'), \
+                privilege.privilege_type::text, privilege.is_grantable \
+         FROM pg_catalog.pg_class relation \
+         CROSS JOIN LATERAL aclexplode(COALESCE( \
+           relation.relacl, acldefault('r', relation.relowner))) privilege \
+         WHERE relation.oid = ('public.' || $1)::regclass \
+           AND privilege.grantee <> relation.relowner",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("inspect {table} table ACL"))?;
+    for (grantee, privilege, grantable) in &table_acl {
+        let allowed = (grantee == &names.request
+            && relation.request_privileges.split(',').any(|wanted| wanted == privilege))
+            || (grantee == &names.maintenance && privilege == "SELECT");
+        if *grantable || !allowed {
+            return Err(refuse(format!(
+                "direct grant of {privilege} to {grantee} (grantable={grantable})"
+            )));
+        }
+    }
+    let column_acl: Vec<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT attribute.attname::text, \
+                COALESCE(pg_catalog.pg_get_userbyid(NULLIF(privilege.grantee, 0))::text, \
+                         'PUBLIC'), \
+                privilege.privilege_type::text, privilege.is_grantable \
+         FROM pg_catalog.pg_attribute attribute \
+         JOIN pg_catalog.pg_class relation ON relation.oid = attribute.attrelid \
+         CROSS JOIN LATERAL aclexplode(attribute.attacl) privilege \
+         WHERE attribute.attrelid = ('public.' || $1)::regclass \
+           AND privilege.grantee <> relation.relowner",
+    )
+    .bind(table)
+    .fetch_all(pool)
+    .await
+    .with_context(|| format!("inspect {table} column ACL"))?;
+    // Only the background login's SELECT of its listed columns; that each
+    // listed column is readable was checked above.
+    if let Some((column, grantee, privilege, grantable)) =
+        column_acl.iter().find(|(column, grantee, privilege, grantable)| {
+            !(grantee == delivery_worker_role
+                && privilege == "SELECT"
+                && !*grantable
+                && relation.worker_columns.contains(&column.as_str()))
+        })
     {
-        anyhow::bail!(
-            "real-hosted `task_operations` posture is unsafe \
-             (rls={rls}, forced={forced}, owner_safe={owner_safe}, \
-              tenant_policy={tenant_policy}, sweep_policy={sweep_policy}, \
-              maintenance_policy={maintenance_policy}, \
-              exact_policy_set={exact_policy_set}, grants={grants}); \
-             refusing production startup"
-        );
+        return Err(refuse(format!(
+            "direct column grant of {privilege}({column}) to {grantee} (grantable={grantable})"
+        )));
     }
     Ok(())
 }
@@ -3596,6 +3819,8 @@ impl DefaultServerDependencies {
                 &delivery_worker_role,
             )
             .await?;
+            validate_real_hosted_task_wait_events_posture(db.pool(), &names, &delivery_worker_role)
+                .await?;
         }
         let background_db = if real_hosted {
             let worker_url = config.platform.worker_database_url.as_deref().ok_or_else(|| {
@@ -4494,7 +4719,11 @@ fn build_default_task_executor(
         config.starting_point.as_ref(),
     ))
     .with_source_only_delta_applier(Arc::new(crate::executor::RestSourceOnlyDeltaApplier::new()))
-    .with_local_execution_allowed(crate::hosted_placement::local_execution_allowed(config));
+    .with_local_execution_allowed(crate::hosted_placement::local_execution_allowed(config))
+    .with_operation_execution(
+        Arc::new(config.operations.clone()),
+        config.operation_execution_lease,
+    );
     let executor = match config.execution.max_concurrent_sessions {
         Some(max) => executor.with_max_concurrent_tasks(max),
         None => executor,

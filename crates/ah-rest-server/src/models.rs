@@ -468,7 +468,7 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
     }
 }
 
-fn parse_task_labels(raw: Option<&str>) -> HashMap<String, String> {
+pub(crate) fn parse_task_labels(raw: Option<&str>) -> HashMap<String, String> {
     let Some(raw) = raw else {
         return HashMap::new();
     };
@@ -1684,9 +1684,43 @@ pub struct DatabaseSessionStore {
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
     /// events a finalized delivery would publish; nothing else changes.
     inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
+    /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
+    #[cfg(feature = "test-support")]
+    insert_probe: Option<Arc<dyn SessionInsertProbe>>,
+}
+
+/// Test-support seam into the window between writing a session's row and
+/// writing its launch parameters.
+///
+/// A `queued` session is runnable by every executor polling the shared
+/// database, and its launch parameters carry the labels that decide HOW it
+/// runs (an operation's execution session runs its pinned program, never an
+/// agent). Both are written in one transaction, so no other replica can see
+/// the row without them; the probe is awaited between the two writes, inside
+/// that transaction, so a test can look from another replica at exactly that
+/// moment instead of hoping a sleep lands there.
+///
+/// Only code can install it ([`DatabaseSessionStore::with_insert_probe`]): no
+/// configuration file or request reaches it, so although the `test-support`
+/// feature is on by default it is `None` in every server that is not such a
+/// test.
+#[cfg(feature = "test-support")]
+#[async_trait::async_trait]
+pub trait SessionInsertProbe: Send + Sync + std::fmt::Debug {
+    /// `session_id`'s row is written (uncommitted); its launch parameters are
+    /// not.
+    async fn row_written(&self, session_id: &str);
 }
 
 impl DatabaseSessionStore {
+    /// Install a [`SessionInsertProbe`] (tests of the insert window only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_insert_probe(mut self, probe: Arc<dyn SessionInsertProbe>) -> Self {
+        self.insert_probe = Some(probe);
+        self
+    }
+
     /// The task `session_id` was created under, as the live cache records it.
     ///
     /// `insert_session_for_team` publishes the cache — this binding first — and
@@ -1734,6 +1768,8 @@ impl DatabaseSessionStore {
             event_storage_policy: EventStoragePolicy::default(),
             server_workspace_inspection: true,
             inbound_messages: None,
+            #[cfg(feature = "test-support")]
+            insert_probe: None,
         }
     }
 
@@ -1787,6 +1823,8 @@ impl DatabaseSessionStore {
             event_storage_policy,
             server_workspace_inspection: true,
             inbound_messages: None,
+            #[cfg(feature = "test-support")]
+            insert_probe: None,
         }
     }
 
@@ -1817,6 +1855,8 @@ impl DatabaseSessionStore {
             event_storage_policy: self.event_storage_policy,
             server_workspace_inspection: self.server_workspace_inspection,
             inbound_messages: self.inbound_messages.clone(),
+            #[cfg(feature = "test-support")]
+            insert_probe: self.insert_probe.clone(),
         }
     }
 
@@ -2321,8 +2361,11 @@ impl DatabaseSessionStore {
         for record in records {
             let session_id = record.id.clone();
             let task_record = task_records.get(&session_id).cloned();
+            let has_launch_params = task_record.is_some();
             let persisted = Self::record_to_internal_session(record, task_record);
-            let mut internal = if let Some(cached) = cached_sessions.get(&session_id).cloned() {
+            let cached = cached_sessions.get(&session_id).cloned();
+            let was_cached = cached.is_some();
+            let mut internal = if let Some(cached) = cached {
                 Self::merge_cached_session_with_persisted(cached, persisted)
             } else {
                 persisted
@@ -2333,7 +2376,14 @@ impl DatabaseSessionStore {
             }
 
             sessions_map.insert(session_id.clone(), internal.session.clone());
-            refreshed_cache.insert(session_id, internal);
+            // A row read without its launch parameters has no prompt and no
+            // labels yet. Caching it would pin that empty task: a later merge
+            // keeps the cached task info, so every later read on this replica
+            // — the executor's included — would keep seeing the session
+            // unlabelled after its parameters became visible.
+            if was_cached || has_launch_params {
+                refreshed_cache.insert(session_id, internal);
+            }
         }
 
         if !refreshed_cache.is_empty() {
@@ -2341,6 +2391,41 @@ impl DatabaseSessionStore {
         }
 
         Ok(sessions_map)
+    }
+
+    /// Claim a queued session for this executor: move its durable status from
+    /// `queued` to `provisioning`, only if it is still queued. Returns whether
+    /// this call claimed it.
+    ///
+    /// The compare-and-swap on the session row is what makes "this executor
+    /// runs it" exclusive: of two executors over one database, exactly one
+    /// claims it. The executor claims operation execution sessions this way,
+    /// whose program must run at most once per attempt
+    /// (`specs/Graph-Workflows.md` §"Shared operation API").
+    pub async fn claim_queued_session(&self, session_id: &str) -> anyhow::Result<bool> {
+        let cached = self.sessions.read().await.get(session_id).cloned();
+        let tenant = self.tenant_context_for_session_record(session_id, cached.as_ref()).await?;
+        Ok(self
+            .db_session_store(&tenant)
+            .transition_status(session_id, "queued", "provisioning")
+            .await?)
+    }
+
+    /// `session_id`'s launch parameters as the DATABASE holds them — never the
+    /// cache — or `None` while they are not durable.
+    ///
+    /// A queued session is runnable only once these exist: they carry the
+    /// prompt and the labels that decide how it runs (an operation's execution
+    /// session runs its pinned program, never an agent). Every create path
+    /// writes them last, or in the same transaction as the row, so an executor
+    /// that waits for them never launches a session from a partial view of it.
+    pub async fn durable_launch_params(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<Option<TaskLaunchParamsRecord>> {
+        let cached = self.sessions.read().await.get(session_id).cloned();
+        let tenant = self.tenant_context_for_session_record(session_id, cached.as_ref()).await?;
+        Ok(self.db_task_store(&tenant).get_by_session(session_id).await?)
     }
 
     /// Whether `session_id` was placed on a hosted executor, so that the
@@ -3254,7 +3339,6 @@ impl SessionStore for DatabaseSessionStore {
                         Self::tenant_context_for_optional_tenant_id(request.org_id.as_deref())?;
                     let session_store =
                         self.db_session_store(&tenant).with_team(owning_team.clone());
-                    let task_store = self.db_task_store(&tenant);
 
                     let session_record = SessionRecord {
                         id: session_id.clone(),
@@ -3302,9 +3386,6 @@ impl SessionStore for DatabaseSessionStore {
                         effective_allowed_accounts: None,
                         history_exposed_repositories: Vec::new(),
                     };
-                    session_store.insert(&session_record).await?;
-                    self.record_session_git(&internal_session.session).await;
-
                     let task_launch_params = TaskLaunchParamsRecord {
                         id: 0, // Will be set by database
                         session_id: session_id.clone(),
@@ -3331,7 +3412,12 @@ impl SessionStore for DatabaseSessionStore {
                         chatgpt_username: None,
                         codex_workspace: None,
                     };
-                    task_store.insert(&task_launch_params).await?;
+                    // One transaction: an executor polling for queued
+                    // sessions must never see this one without its labels.
+                    session_store
+                        .insert_with_launch_params(&session_record, &task_launch_params)
+                        .await?;
+                    self.record_session_git(&internal_session.session).await;
                 }
 
                 session_ids.push(session_id.clone());
@@ -3385,14 +3471,25 @@ impl SessionStore for DatabaseSessionStore {
         let tenant =
             Self::tenant_context_for_optional_tenant_id(session.session.org_id.as_deref())?;
         let session_store = self.db_session_store(&tenant).with_team(team.cloned());
-        let task_store = self.db_task_store(&tenant);
-        session_store.insert(&record).await?;
-        self.record_session_git(&session.session).await;
-
-        if let Some(mut launch_params) = launch_params {
-            launch_params.session_id = session_id;
-            task_store.insert(&launch_params).await?;
+        // The row and its launch parameters commit TOGETHER. A `queued` row is
+        // runnable by every executor polling the shared database, and the
+        // labels that decide how it runs live in the launch parameters:
+        // committed separately, an executor on another replica listed the
+        // session in between as an unlabelled "Unknown task" and launched an
+        // operation's execution session as an agent.
+        match launch_params {
+            Some(mut launch_params) => {
+                launch_params.session_id = session_id.clone();
+                let pending = session_store.insert_pending(&record).await?;
+                #[cfg(feature = "test-support")]
+                if let Some(probe) = self.insert_probe.as_ref() {
+                    probe.row_written(&session_id).await;
+                }
+                pending.commit_with_launch_params(&launch_params).await?;
+            }
+            None => session_store.insert(&record).await?,
         }
+        self.record_session_git(&session.session).await;
 
         Ok(())
     }

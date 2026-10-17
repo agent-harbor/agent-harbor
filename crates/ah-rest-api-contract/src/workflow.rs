@@ -252,30 +252,84 @@ pub struct OperationScope {
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CreateOperationRequest {
     Session(SessionOperationRequest),
+    Script(ScriptOperationRequest),
+    Workflow(WorkflowOperationRequest),
+    Integration(IntegrationOperationRequest),
+    Wait(WaitOperationRequest),
 }
 
 impl CreateOperationRequest {
     pub fn kind(&self) -> OperationKind {
         match self {
             Self::Session(_) => OperationKind::Session,
+            Self::Script(_) => OperationKind::Script,
+            Self::Workflow(_) => OperationKind::Workflow,
+            Self::Integration(_) => OperationKind::Integration,
+            Self::Wait(_) => OperationKind::Wait,
         }
     }
 
     pub fn key(&self) -> &str {
         match self {
             Self::Session(request) => &request.key,
+            Self::Script(request) => &request.key,
+            Self::Workflow(request) => &request.key,
+            Self::Integration(request) => &request.key,
+            Self::Wait(request) => &request.key,
         }
     }
 
     pub fn scope(&self) -> &OperationScope {
         match self {
             Self::Session(request) => &request.scope,
+            Self::Script(request) => &request.scope,
+            Self::Workflow(request) => &request.scope,
+            Self::Integration(request) => &request.scope,
+            Self::Wait(request) => &request.scope,
         }
     }
 
     pub fn contract_version(&self) -> u32 {
         match self {
             Self::Session(request) => request.contract_version,
+            Self::Script(request) => request.contract_version,
+            Self::Workflow(request) => request.contract_version,
+            Self::Integration(request) => request.contract_version,
+            Self::Wait(request) => request.contract_version,
+        }
+    }
+
+    /// The typed input the operation was started with, if its kind takes one.
+    pub fn input(&self) -> Option<&Value> {
+        match self {
+            Self::Session(request) => request.input.as_ref(),
+            Self::Script(request) => request.input.as_ref(),
+            Self::Workflow(request) => request.input.as_ref(),
+            Self::Integration(request) => request.input.as_ref(),
+            Self::Wait(_) => None,
+        }
+    }
+
+    /// The schema the operation's input must satisfy, if one is declared.
+    pub fn input_schema(&self) -> Option<&Value> {
+        match self {
+            Self::Session(request) => request.input_schema.as_ref(),
+            Self::Script(request) => request.input_schema.as_ref(),
+            Self::Workflow(request) => request.input_schema.as_ref(),
+            Self::Integration(request) => request.input_schema.as_ref(),
+            Self::Wait(_) => None,
+        }
+    }
+
+    /// The schema the operation's result must satisfy at the operation
+    /// boundary, if one is declared.
+    pub fn output_schema(&self) -> Option<&Value> {
+        match self {
+            Self::Session(request) => request.output_schema.as_ref(),
+            Self::Script(request) => request.output_schema.as_ref(),
+            Self::Workflow(request) => request.output_schema.as_ref(),
+            Self::Integration(request) => request.output_schema.as_ref(),
+            Self::Wait(request) => request.output_schema.as_ref(),
         }
     }
 }
@@ -329,6 +383,423 @@ pub struct SessionOperationRequest {
     /// Adopt this existing session of the task instead of launching one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adopt_session_id: Option<String>,
+}
+
+/// The largest script asset an operation may carry, in bytes of its UTF-8
+/// text. A script is pinned by carrying its bytes in the request (and so in
+/// the operation's identity), so it must fit comfortably inside the request
+/// limit the server enforces on the whole normalized request.
+pub const MAX_SCRIPT_ASSET_BYTES: usize = 128 * 1024;
+
+/// The longest asset path, command name or action name accepted.
+pub const MAX_ASSET_PATH_LEN: usize = 512;
+
+/// The interpreter a script asset is run with.
+///
+/// The vocabulary is closed on purpose: an operation names WHAT runs its
+/// script, never a program path, so a request cannot point the executor at an
+/// arbitrary binary. The executor resolves each name to the interpreter it
+/// knows ([`ScriptInterpreter::program`]).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum ScriptInterpreter {
+    /// Node.js (`.mjs`, `.js`, `.cjs`).
+    Node,
+    /// Python 3 (`.py`).
+    Python,
+    /// GNU Bash (`.sh`, `.bash`).
+    Bash,
+    /// A POSIX shell.
+    Sh,
+}
+
+impl ScriptInterpreter {
+    pub const ALL: [ScriptInterpreter; 4] = [Self::Node, Self::Python, Self::Bash, Self::Sh];
+
+    /// The wire spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Python => "python",
+            Self::Bash => "bash",
+            Self::Sh => "sh",
+        }
+    }
+
+    /// The program the executor runs the script with, looked up on `PATH`.
+    pub fn program(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Python => "python3",
+            Self::Bash => "bash",
+            Self::Sh => "sh",
+        }
+    }
+
+    /// The interpreter an asset path's extension implies, if any. SDKs use it
+    /// to fill in `interpreter` when the caller names only a path.
+    pub fn infer(path: &str) -> Option<Self> {
+        let extension = path.rsplit_once('.').map(|(_, extension)| extension)?;
+        match extension {
+            "mjs" | "js" | "cjs" => Some(Self::Node),
+            "py" => Some(Self::Python),
+            "sh" | "bash" => Some(Self::Bash),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for ScriptInterpreter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A script asset, PINNED: the request carries the exact bytes that will run
+/// and their digest.
+///
+/// Carrying the bytes is what makes the pin real. The executor runs these
+/// bytes — from the operation's durable record, never from the task
+/// workspace, which the task's own agents can rewrite between the request and
+/// the execution — and checks them against `digest` again before it does.
+/// Because the content is part of the normalized request, it is part of the
+/// operation's identity: the same key with different script bytes is a key
+/// conflict, and a retry or a recovery runs exactly what was first recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScriptAsset {
+    /// The asset's path relative to the definition's (or program's) asset
+    /// root. Descriptive identity only: nothing is read from it.
+    pub path: String,
+    /// `sha256:<hex>` of `content`'s UTF-8 bytes ([`bytes_digest`]).
+    pub digest: String,
+    pub interpreter: ScriptInterpreter,
+    /// The script's text.
+    pub content: String,
+}
+
+impl ScriptAsset {
+    /// Refuse an asset whose path is not a plain relative path, whose size
+    /// exceeds [`MAX_SCRIPT_ASSET_BYTES`], or whose digest does not match its
+    /// content (`asset_unavailable`: the bytes that would run are not the ones
+    /// the caller pinned).
+    pub fn verify(&self) -> Result<(), ContractError> {
+        validate_asset_path("asset.path", &self.path)?;
+        if self.content.len() > MAX_SCRIPT_ASSET_BYTES {
+            return Err(ContractError::new(
+                ContractErrorCode::InvalidOperation,
+                format!(
+                    "script asset '{}' is {} bytes; the limit is {MAX_SCRIPT_ASSET_BYTES}",
+                    self.path,
+                    self.content.len()
+                ),
+            )
+            .with_field("asset.content"));
+        }
+        let actual = bytes_digest(self.content.as_bytes());
+        if actual != self.digest {
+            return Err(ContractError::new(
+                ContractErrorCode::AssetUnavailable,
+                format!(
+                    "script asset '{}' declares digest {} but its content hashes to {actual}",
+                    self.path, self.digest
+                ),
+            )
+            .with_field("asset.digest"));
+        }
+        Ok(())
+    }
+}
+
+/// Check an asset path: relative, `/`-separated, no empty, `.` or `..`
+/// segment, no backslash or control character, at most
+/// [`MAX_ASSET_PATH_LEN`] bytes.
+pub fn validate_asset_path(field: &str, path: &str) -> Result<(), ContractError> {
+    let segments_ok = path
+        .split('/')
+        .all(|segment| !segment.is_empty() && segment != "." && segment != "..");
+    let characters_ok = path.chars().all(|c| !c.is_control() && c != '\\');
+    if path.is_empty() || path.len() > MAX_ASSET_PATH_LEN || !segments_ok || !characters_ok {
+        return Err(ContractError::new(
+            ContractErrorCode::InvalidOperation,
+            format!(
+                "{field} must be a relative '/'-separated path of at most {MAX_ASSET_PATH_LEN} \
+                 bytes with no empty, '.' or '..' segment"
+            ),
+        )
+        .with_field(field));
+    }
+    Ok(())
+}
+
+/// `sha256:<hex>` of raw bytes — the digest of a script asset or of a
+/// registered command's program file.
+pub fn bytes_digest(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex_lower(&Sha256::digest(bytes)))
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// A `script` operation: run a pinned script asset as an execution session of
+/// the task, on an executor inside the task's envelope.
+///
+/// The script receives `input` as JSON (`AH_OPERATION_INPUT` names the file)
+/// and returns its result by writing JSON to the file `AH_OPERATION_OUTPUT`
+/// names. Its stdout and stderr are LOG DATA: nothing it prints is ever read
+/// as an engine directive or as its result. Exiting 0 is not success on its
+/// own: with an `outputSchema`, the script must also produce a result that
+/// satisfies it.
+///
+/// As on a session operation, nothing here names an executor, sandbox, agent
+/// or credential; the script runs with the task's authority and none beyond.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ScriptOperationRequest {
+    pub contract_version: u32,
+    pub key: String,
+    #[serde(default)]
+    pub scope: OperationScope,
+    pub asset: ScriptAsset,
+    /// What the script does, for people reading the operation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    /// Placement requirements, matched inside the task's envelope.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub requires: Vec<RequiredFeature>,
+    /// The longest the script may run before it is stopped and the operation
+    /// fails (`execution_timed_out`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// The caller's declaration that running the script again is safe even if
+    /// an earlier run performed some or all of its effects. Without it, a run
+    /// interrupted by an executor crash is an AMBIGUOUS effect: the operation
+    /// is `blocked` with `effect_ambiguous` until it is reconciled, never
+    /// retried automatically.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub idempotent: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_session_ids: Vec<String>,
+}
+
+/// A `workflow` operation: invoke a workflow command REGISTERED in the
+/// server's configuration, by name, with typed input.
+///
+/// Registration is ordinary configuration authority — an operator lists the
+/// command, its program and its contract in the server configuration — so a
+/// request can only choose among what was registered, and a file in the task's
+/// repository grants nothing. The server pins the registered program's digest
+/// when the operation is created ([`OperationRecord::pinned`]); the executor
+/// refuses to run a program whose bytes no longer match it.
+///
+/// The command runs exactly like a script operation: as an execution session
+/// of the task, with `AH_OPERATION_INPUT`/`AH_OPERATION_OUTPUT`, its output
+/// as log data, and the registration's `idempotent` declaration deciding what
+/// an interrupted run means.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowOperationRequest {
+    pub contract_version: u32,
+    pub key: String,
+    #[serde(default)]
+    pub scope: OperationScope,
+    /// The registered command's name.
+    pub command: String,
+    /// Arguments appended after the registration's own fixed arguments.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(with = "Vec<Value>")]
+    pub requires: Vec<RequiredFeature>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_session_ids: Vec<String>,
+}
+
+/// An `integration` operation: perform a registered integration action — an
+/// outward effect such as an HTTP call to an n8n or IFTTT webhook.
+///
+/// The action's target, method, credential and recovery declarations are all
+/// fixed by its registration in the server configuration; the request
+/// supplies only `input` (the payload). A payload can therefore never choose
+/// where an effect goes or with which credential.
+///
+/// Outward actions are not retried automatically. An effect whose outcome is
+/// unknown — the server stopped after sending, or the response never came —
+/// is recovered only through what the registration declares: an idempotency
+/// key the receiver honours (the effect is re-sent under the same key), or a
+/// reconciliation lookup (the server asks whether the effect happened). With
+/// neither, the operation is `blocked` with `effect_ambiguous` until it is
+/// reconciled through the `reconcile` lifecycle action.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct IntegrationOperationRequest {
+    pub contract_version: u32,
+    pub key: String,
+    #[serde(default)]
+    pub scope: OperationScope,
+    /// The registered action's name.
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+}
+
+/// What a `wait` operation suspends on — durably, holding no agent process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "on", rename_all = "camelCase", deny_unknown_fields)]
+pub enum WaitUntil {
+    /// An instant (RFC 3339). The result is `{ "at", "reachedAt" }`.
+    Deadline { at: String },
+    /// A delivered wait event named `event`, optionally only one carrying
+    /// `correlation`. Events delivered before the wait exists are buffered and
+    /// consumed by it; each event is consumed by at most one wait. The result
+    /// is the event's payload.
+    Event {
+        event: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        correlation: Option<String>,
+    },
+    /// Another operation of the same task settling. The result is that
+    /// operation's result when it succeeded; when it fails or is cancelled the
+    /// wait fails.
+    Operation {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+    },
+    /// A person's answer: the server raises a feedback request on the task's
+    /// own channel and the result is the answer. With `options`, the answer is
+    /// one of them.
+    HumanResponse {
+        question: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+    },
+}
+
+impl WaitUntil {
+    /// The wire spelling of the condition (`on`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deadline { .. } => "deadline",
+            Self::Event { .. } => "event",
+            Self::Operation { .. } => "operation",
+            Self::HumanResponse { .. } => "humanResponse",
+        }
+    }
+}
+
+/// A `wait` operation. Registering the wait is creating the operation: the
+/// intent is durable before any buffered event is examined, so an event
+/// delivered at any moment is either buffered for the wait or consumed by it,
+/// never lost between the two.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WaitOperationRequest {
+    pub contract_version: u32,
+    pub key: String,
+    #[serde(default)]
+    pub scope: OperationScope,
+    pub until: WaitUntil,
+    /// How long after the wait was registered it gives up (`wait_timed_out`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// The shape the wait's result must have (an event's payload, the awaited
+    /// operation's result, a person's answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
+}
+
+/// `POST /api/v1/tasks/{taskId}/operations/{operationId}/reconcile` — the
+/// lifecycle action that resolves an `effect_ambiguous` operation.
+///
+/// Whoever reconciles has established, outside Agent Harbor, whether the
+/// effect happened: `performed` settles the operation `succeeded` with
+/// `result` (validated against its `outputSchema`), `notPerformed` returns it
+/// to `pending` so the effect is attempted once more. Either way the decision
+/// is recorded as a receipt naming the role that made it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "outcome", rename_all = "camelCase", deny_unknown_fields)]
+pub enum ReconcileOperationRequest {
+    Performed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<Value>,
+    },
+    NotPerformed,
+}
+
+/// The largest wait-event payload accepted, in bytes of canonical JSON.
+pub const MAX_WAIT_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// `POST /api/v1/tasks/{taskId}/wait-events` — deliver an event that `wait`
+/// operations correlate by name and correlation key.
+///
+/// `eventId` is the producer's stable identity for the event: delivering the
+/// same id again is a duplicate (recognised, not buffered twice), which is
+/// what makes a producer's redelivery safe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeliverWaitEventRequest {
+    pub contract_version: u32,
+    pub event: String,
+    pub event_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
+/// One buffered (or consumed) wait event, as the server holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitEventRecord {
+    pub event_id: String,
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<String>,
+    pub payload: Value,
+    pub received_at: String,
+    /// The wait operation that consumed the event, once one has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consumed_at: Option<String>,
+}
+
+/// The delivery response: whether this call buffered the event or it was a
+/// duplicate of one already held, and the event as held.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DeliverWaitEventResponse {
+    pub disposition: OperationDisposition,
+    pub event: WaitEventRecord,
+}
+
+/// `GET /api/v1/tasks/{taskId}/wait-events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WaitEventList {
+    pub events: Vec<WaitEventRecord>,
 }
 
 /// The two fields a server reads before it knows which body it is parsing.
@@ -462,6 +933,22 @@ pub enum OperationReceiptKind {
     /// creating the session and recording it) was reconciled by finding the
     /// session it created.
     SessionRecovered,
+    /// An execution session (script or workflow command) reported how its
+    /// run ended; the reference is the session id.
+    ExecutionReported,
+    /// An integration action's effect was performed and answered; the
+    /// reference names the response (`HTTP 202`).
+    EffectPerformed,
+    /// An effect whose outcome was in doubt was resolved: by re-sending under
+    /// its idempotency key, by the registered reconciliation lookup, or by a
+    /// person through the `reconcile` lifecycle action. The reference says
+    /// which (`idempotency-key`, `lookup`, `manual:<role>`).
+    EffectReconciled,
+    /// A wait consumed a delivered event; the reference is the event id.
+    EventConsumed,
+    /// A human-response wait raised its feedback request; the reference is
+    /// the feedback request id.
+    FeedbackRequested,
 }
 
 /// Durable evidence that an effect happened and what it is called.
@@ -516,11 +1003,42 @@ pub struct OperationRecord {
     pub error: Option<ContractError>,
     #[serde(default)]
     pub receipts: Vec<OperationReceipt>,
+    /// What this operation runs, pinned when it was created: the script
+    /// asset's or registered program's digest, or the registered integration
+    /// action's configuration digest. Recovery and retries run exactly this;
+    /// an execution whose bytes no longer match is refused
+    /// (`asset_unavailable`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<PinnedExecution>,
     pub created_by: OperationCaller,
     pub created_at: String,
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settled_at: Option<String>,
+}
+
+/// The pinned identity of what an operation executes
+/// ([`OperationRecord::pinned`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedExecution {
+    /// The script asset's path, the registered command's name, or the
+    /// registered action's name.
+    pub name: String,
+    /// `sha256:<hex>` of the script bytes, of the registered program file, or
+    /// of the registered action's canonical configuration.
+    pub digest: String,
+    /// The interpreter the script or command runs with, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
+    /// Whether repeating the execution is declared safe (by the caller for a
+    /// script, by the registration for a command or action).
+    #[serde(default)]
+    pub idempotent: bool,
+    /// The registration's own result contract, pinned with it: the result
+    /// is checked against it when the request declares no `outputSchema`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<Value>,
 }
 
 /// Whether a create call made a new operation or replayed an existing one.
@@ -563,6 +1081,33 @@ pub enum OperationEventKind {
     CancelRequested,
     Cancelled,
     Resumed,
+    /// An execution session reported how its run ended.
+    ExecutionReported,
+    /// An execution's executor stopped renewing its lease before the run
+    /// reported an outcome (the executor crashed or was cut off).
+    ExecutionInterrupted,
+    /// An execution or effect is attempted again because repeating it is
+    /// known to be safe (nothing ran, or it is declared idempotent).
+    RetryScheduled,
+    /// An integration action's effect was performed and answered.
+    EffectPerformed,
+    /// An effect's outcome is unknown and nothing declared lets the server
+    /// resolve it; the operation is blocked pending reconciliation.
+    EffectAmbiguous,
+    /// An effect whose outcome was in doubt was resolved.
+    EffectReconciled,
+    /// The wait is registered and examining its condition.
+    WaitRegistered,
+    /// A wait consumed a delivered event.
+    EventConsumed,
+    /// A human-response wait raised its feedback request.
+    FeedbackRequested,
+    /// A human-response wait withdrew the feedback request it raised, because
+    /// the wait timed out unanswered: the question is taken off its channel
+    /// and an answer to it is refused from then on.
+    FeedbackWithdrawn,
+    /// A wait gave up at its timeout.
+    WaitTimedOut,
 }
 
 /// One entry of an operation's durable event log.
@@ -622,7 +1167,9 @@ pub enum ContractErrorCode {
     PolicyViolation,
     /// The caller's role may not perform this capability.
     RoleForbidden,
-    /// The key already names an operation created from different input.
+    /// The key already names an operation created from different input (or a
+    /// wait event's id already names an event delivered with different
+    /// content; `field` says which).
     OperationKeyConflict,
     OperationNotFound,
     /// The `If-Match` ETag does not match the operation's current revision.
@@ -648,6 +1195,18 @@ pub enum ContractErrorCode {
     Cancelled,
     /// The task already holds the most operations it may.
     OperationLimitExceeded,
+    /// An outward effect's outcome is unknown and nothing the operation
+    /// declares can resolve it; the operation is blocked until it is
+    /// reconciled.
+    EffectAmbiguous,
+    /// A wait reached its timeout before its condition was met.
+    WaitTimedOut,
+    /// The task's wait-event buffer is full. Retryable: nothing was accepted,
+    /// and a later delivery succeeds once waits consume buffered events.
+    EventBufferFull,
+    /// The workflow command or integration action is not registered in this
+    /// server's configuration; `field` names which.
+    NotRegistered,
 }
 
 impl ContractErrorCode {
@@ -675,8 +1234,41 @@ impl ContractErrorCode {
             Self::ExecutionFailed => "execution_failed",
             Self::Cancelled => "cancelled",
             Self::OperationLimitExceeded => "operation_limit_exceeded",
+            Self::EffectAmbiguous => "effect_ambiguous",
+            Self::WaitTimedOut => "wait_timed_out",
+            Self::EventBufferFull => "event_buffer_full",
+            Self::NotRegistered => "not_registered",
         }
     }
+
+    /// Every code, in declaration order.
+    pub const ALL: [ContractErrorCode; 25] = [
+        Self::UnsupportedContractVersion,
+        Self::UnsupportedOperationKind,
+        Self::InvalidOperation,
+        Self::SchemaInvalid,
+        Self::InputSchemaViolation,
+        Self::OutputSchemaViolation,
+        Self::OutputMissing,
+        Self::AssetUnavailable,
+        Self::PolicyViolation,
+        Self::RoleForbidden,
+        Self::OperationKeyConflict,
+        Self::OperationNotFound,
+        Self::PreconditionFailed,
+        Self::InvalidLifecycleTransition,
+        Self::SessionNotAdoptable,
+        Self::PlacementUnsatisfied,
+        Self::BudgetExhausted,
+        Self::DispatchFailed,
+        Self::ExecutionFailed,
+        Self::Cancelled,
+        Self::OperationLimitExceeded,
+        Self::EffectAmbiguous,
+        Self::WaitTimedOut,
+        Self::EventBufferFull,
+        Self::NotRegistered,
+    ];
 
     /// The HTTP status a request refused with this code answers with.
     ///
@@ -689,19 +1281,22 @@ impl ContractErrorCode {
             | Self::UnsupportedOperationKind
             | Self::InvalidOperation
             | Self::SchemaInvalid
-            | Self::PolicyViolation => 400,
+            | Self::PolicyViolation
+            | Self::NotRegistered => 400,
             Self::RoleForbidden => 403,
             Self::OperationNotFound => 404,
+            Self::WaitTimedOut => 408,
             Self::OperationKeyConflict
             | Self::InvalidLifecycleTransition
             | Self::SessionNotAdoptable
             | Self::PlacementUnsatisfied
             | Self::OperationLimitExceeded
+            | Self::EffectAmbiguous
             | Self::Cancelled => 409,
             Self::PreconditionFailed => 412,
             Self::InputSchemaViolation | Self::OutputSchemaViolation | Self::OutputMissing => 422,
             Self::AssetUnavailable => 424,
-            Self::BudgetExhausted => 429,
+            Self::BudgetExhausted | Self::EventBufferFull => 429,
             Self::DispatchFailed | Self::ExecutionFailed => 500,
         }
     }
@@ -1467,6 +2062,10 @@ impl WorkflowRevision {
     }
 }
 
+/// The explicit lifecycle actions of the operations contract, as advertised
+/// under `contracts.operations.lifecycle`.
+pub const OPERATION_LIFECYCLE_ACTIONS: [&str; 3] = ["cancel", "resume", "reconcile"];
+
 /// The contracts this build speaks, for `GET /api/v1/sdk`.
 ///
 /// `executable_kinds` is supplied by the server because it is a property of
@@ -1476,7 +2075,10 @@ pub fn sdk_contracts(executable_kinds: &[OperationKind]) -> SdkContracts {
         operations: OperationsContract {
             versions: SUPPORTED_OPERATIONS_CONTRACT_VERSIONS.to_vec(),
             kinds: executable_kinds.to_vec(),
-            lifecycle: vec!["cancel".to_string(), "resume".to_string()],
+            lifecycle: OPERATION_LIFECYCLE_ACTIONS
+                .iter()
+                .map(|action| action.to_string())
+                .collect(),
         },
         workflow_graph: WorkflowGraphContract {
             schema_versions: SUPPORTED_WORKFLOW_GRAPH_SCHEMA_VERSIONS.to_vec(),
@@ -1610,7 +2212,9 @@ mod tests {
         let parsed: CreateOperationRequest = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.kind(), OperationKind::Session);
         assert_eq!(parsed.key(), "impl/M2");
-        let CreateOperationRequest::Session(session) = &parsed;
+        let CreateOperationRequest::Session(session) = &parsed else {
+            panic!("expected a session request, got {parsed:?}");
+        };
         assert_eq!(session.requires.len(), 1);
         let back = serde_json::to_value(&parsed).unwrap();
         assert_eq!(back["kind"], "session");
@@ -1663,33 +2267,32 @@ mod tests {
 
     #[test]
     fn error_codes_serialize_as_their_wire_spelling() {
-        let codes = [
-            ContractErrorCode::UnsupportedContractVersion,
-            ContractErrorCode::UnsupportedOperationKind,
-            ContractErrorCode::InvalidOperation,
-            ContractErrorCode::SchemaInvalid,
-            ContractErrorCode::InputSchemaViolation,
-            ContractErrorCode::OutputSchemaViolation,
-            ContractErrorCode::OutputMissing,
-            ContractErrorCode::AssetUnavailable,
-            ContractErrorCode::PolicyViolation,
-            ContractErrorCode::RoleForbidden,
-            ContractErrorCode::OperationKeyConflict,
-            ContractErrorCode::OperationNotFound,
-            ContractErrorCode::PreconditionFailed,
-            ContractErrorCode::InvalidLifecycleTransition,
-            ContractErrorCode::SessionNotAdoptable,
-            ContractErrorCode::PlacementUnsatisfied,
-            ContractErrorCode::BudgetExhausted,
-            ContractErrorCode::DispatchFailed,
-            ContractErrorCode::ExecutionFailed,
-            ContractErrorCode::Cancelled,
-            ContractErrorCode::OperationLimitExceeded,
-        ];
-        for code in codes {
+        use std::collections::HashSet;
+        let mut spellings = HashSet::new();
+        for code in ContractErrorCode::ALL {
             assert_eq!(serde_json::to_value(code).unwrap(), json!(code.as_str()));
             assert!((400..600).contains(&code.http_status()));
+            assert!(spellings.insert(code.as_str()), "{code} is spelled twice");
         }
+        // `ALL` really is every code: a code missing from it would have no
+        // TypeScript or Python mirror either.
+        let schema = serde_json::to_value(schemars::schema_for!(ContractErrorCode)).unwrap();
+        // Documented variants are published as `oneOf` single-value enums.
+        let declared: HashSet<&str> = schema["oneOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(schema["enum"].as_array().into_iter().flatten())
+            .flat_map(|entry| {
+                entry["enum"]
+                    .as_array()
+                    .map(|values| values.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+                    .unwrap_or_else(|| entry.as_str().into_iter().collect())
+            })
+            .collect();
+        assert_eq!(declared, spellings, "{schema}");
+        assert_eq!(ContractErrorCode::EventBufferFull.http_status(), 429);
+        assert_eq!(ContractErrorCode::EffectAmbiguous.http_status(), 409);
     }
 
     fn example_definition() -> WorkflowDefinition {
@@ -1835,5 +2438,183 @@ mod tests {
         ] {
             assert!(!node.contains(snake), "{snake}: {node}");
         }
+    }
+
+    fn script_asset(content: &str) -> ScriptAsset {
+        ScriptAsset {
+            path: "scripts/verify.mjs".into(),
+            digest: bytes_digest(content.as_bytes()),
+            interpreter: ScriptInterpreter::Node,
+            content: content.into(),
+        }
+    }
+
+    #[test]
+    fn script_assets_are_pinned_by_the_digest_of_their_bytes() {
+        let asset = script_asset("console.log('hi')\n");
+        asset.verify().unwrap();
+        assert!(asset.digest.starts_with("sha256:"));
+
+        // The bytes that would run are not the bytes the caller pinned.
+        let mut tampered = asset.clone();
+        tampered.content.push_str("process.exit(1)\n");
+        let err = tampered.verify().unwrap_err();
+        assert_eq!(err.error, ContractErrorCode::AssetUnavailable);
+        assert_eq!(err.context.field.as_deref(), Some("asset.digest"));
+
+        let oversized = script_asset(&"x".repeat(MAX_SCRIPT_ASSET_BYTES + 1));
+        let err = oversized.verify().unwrap_err();
+        assert_eq!(err.error, ContractErrorCode::InvalidOperation);
+        assert_eq!(err.context.field.as_deref(), Some("asset.content"));
+
+        for bad in ["", "/etc/passwd", "a/../b", "./a", "a//b", "a\\b", "a\nb"] {
+            let mut path = asset.clone();
+            path.path = bad.into();
+            let err = path.verify().unwrap_err();
+            assert_eq!(err.context.field.as_deref(), Some("asset.path"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn interpreters_are_a_closed_vocabulary_inferred_from_extensions() {
+        assert_eq!(
+            ScriptInterpreter::infer("scripts/a.mjs"),
+            Some(ScriptInterpreter::Node)
+        );
+        assert_eq!(
+            ScriptInterpreter::infer("a.py"),
+            Some(ScriptInterpreter::Python)
+        );
+        assert_eq!(
+            ScriptInterpreter::infer("a.sh"),
+            Some(ScriptInterpreter::Bash)
+        );
+        assert_eq!(ScriptInterpreter::infer("Makefile"), None);
+        assert_eq!(ScriptInterpreter::Python.program(), "python3");
+        for interpreter in ScriptInterpreter::ALL {
+            assert_eq!(
+                serde_json::to_value(interpreter).unwrap(),
+                json!(interpreter.as_str())
+            );
+        }
+        // A program path is not an interpreter.
+        assert!(serde_json::from_value::<ScriptInterpreter>(json!("/bin/evil")).is_err());
+    }
+
+    #[test]
+    fn every_executable_kind_round_trips_and_refuses_unknown_fields() {
+        let asset = script_asset("print(1)");
+        let requests = [
+            json!({
+                "kind": "script", "contractVersion": 1, "key": "verify/1",
+                "asset": serde_json::to_value(&asset).unwrap(),
+                "input": {"revision": "abc"}, "idempotent": true, "timeoutSeconds": 30
+            }),
+            json!({
+                "kind": "workflow", "contractVersion": 1, "key": "lint/1",
+                "command": "lint-report", "args": ["--strict"], "input": {"paths": ["a"]}
+            }),
+            json!({
+                "kind": "integration", "contractVersion": 1, "key": "notify/1",
+                "action": "n8n-notify", "input": {"text": "done"}
+            }),
+            json!({
+                "kind": "wait", "contractVersion": 1, "key": "wait/approval",
+                "until": {"on": "event", "event": "approval", "correlation": "pr-7"},
+                "timeoutSeconds": 3600
+            }),
+            json!({
+                "kind": "wait", "contractVersion": 1, "key": "wait/deadline",
+                "until": {"on": "deadline", "at": "2026-10-10T00:00:00Z"}
+            }),
+            json!({
+                "kind": "wait", "contractVersion": 1, "key": "wait/op",
+                "until": {"on": "operation", "operationId": "op_0123456789abcdef0123456789abcdef"}
+            }),
+            json!({
+                "kind": "wait", "contractVersion": 1, "key": "wait/human",
+                "until": {"on": "humanResponse", "question": "Ship it?", "options": ["yes", "no"]}
+            }),
+        ];
+        for raw in requests {
+            let parsed: CreateOperationRequest =
+                serde_json::from_value(raw.clone()).unwrap_or_else(|err| panic!("{raw}: {err}"));
+            assert_eq!(parsed.kind().as_str(), raw["kind"], "{raw}");
+            assert_eq!(parsed.key(), raw["key"], "{raw}");
+            let back = serde_json::to_value(&parsed).unwrap();
+            let reparsed: CreateOperationRequest = serde_json::from_value(back).unwrap();
+            assert_eq!(reparsed, parsed);
+
+            let mut unknown = raw.clone();
+            unknown["executor"] = json!("windows-box");
+            assert!(
+                serde_json::from_value::<CreateOperationRequest>(unknown).is_err(),
+                "{raw}: an unknown field must be refused, never ignored"
+            );
+        }
+        let wait: CreateOperationRequest = serde_json::from_value(json!({
+            "kind": "wait", "contractVersion": 1, "key": "w",
+            "until": {"on": "operation", "operationId": "op_0123456789abcdef0123456789abcdef"}
+        }))
+        .unwrap();
+        assert!(wait.input().is_none() && wait.input_schema().is_none());
+    }
+
+    #[test]
+    fn reconcile_and_event_delivery_bodies_round_trip() {
+        let performed: ReconcileOperationRequest =
+            serde_json::from_value(json!({"outcome": "performed", "result": {"ok": true}}))
+                .unwrap();
+        assert_eq!(
+            performed,
+            ReconcileOperationRequest::Performed {
+                result: Some(json!({"ok": true}))
+            }
+        );
+        let not: ReconcileOperationRequest =
+            serde_json::from_value(json!({"outcome": "notPerformed"})).unwrap();
+        assert_eq!(not, ReconcileOperationRequest::NotPerformed);
+        assert!(
+            serde_json::from_value::<ReconcileOperationRequest>(json!({"outcome": "maybe"}))
+                .is_err()
+        );
+
+        let delivery: DeliverWaitEventRequest = serde_json::from_value(json!({
+            "contractVersion": 1, "event": "approval", "eventId": "evt-1",
+            "correlation": "pr-7", "payload": {"approved": true}
+        }))
+        .unwrap();
+        assert_eq!(delivery.event_id, "evt-1");
+        assert!(
+            serde_json::from_value::<DeliverWaitEventRequest>(json!({
+                "contractVersion": 1, "event": "a", "eventId": "e", "route": "elsewhere"
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn records_carry_their_pin_and_new_receipts_and_events_spell_snake_case() {
+        let pinned = PinnedExecution {
+            name: "scripts/verify.mjs".into(),
+            digest: "sha256:ab".into(),
+            interpreter: Some("node".into()),
+            idempotent: false,
+            output_schema: None,
+        };
+        let value = serde_json::to_value(&pinned).unwrap();
+        assert_eq!(value["digest"], "sha256:ab");
+        assert_eq!(
+            serde_json::to_value(OperationReceiptKind::EffectReconciled).unwrap(),
+            json!("effect_reconciled")
+        );
+        assert_eq!(
+            serde_json::to_value(OperationEventKind::ExecutionInterrupted).unwrap(),
+            json!("execution_interrupted")
+        );
+        assert_eq!(
+            sdk_contracts(&[OperationKind::Session]).operations.lifecycle,
+            vec!["cancel", "resume", "reconcile"]
+        );
     }
 }

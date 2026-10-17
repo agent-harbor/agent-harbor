@@ -42,9 +42,14 @@
 //! carries the signed org context, so the forced `ah_tenant_isolation` policy
 //! on `task_operations` binds each statement to the organization in the
 //! database, not only in the `WHERE` clause; local SQLite gets an ordinary
-//! transaction. The one read outside it is the orphan sweep's
-//! ([`TaskOperationSweepReader`]), which runs as the product background login
-//! and sees only what its own named policy admits.
+//! transaction. The operation progress driver writes through this same store,
+//! signed for each operation's own organization. The only reads outside it
+//! are the background passes' ([`TaskOperationSweepReader`]): on hosted they
+//! run as the product background login and see only what their own named
+//! SELECT policies admit — operations past `pending` for the orphan sweep
+//! ([`HOSTED_SWEEP_POLICY`]), unsettled operations for the progress driver's
+//! scan ([`HOSTED_PROGRESS_POLICY`]) — and of those rows only the columns of
+//! [`HOSTED_BACKGROUND_OPERATION_COLUMNS`], never the operation document.
 
 use sqlx::{Any, Row};
 
@@ -54,7 +59,8 @@ use crate::dialect::portable_conn;
 /// reads them.
 const SELECT_COLUMNS: &str = "task_id, operation_id, run_id, definition_revision, \
      operation_key, status, revision, claim_attempt, claim_owner, claim_deadline, \
-     bound_session_id, document, created_at, updated_at";
+     bound_session_id, document, created_at, updated_at, wait_event_name, wait_correlation, \
+     wait_registered_at, wait_received_before";
 
 /// The advisory-lock namespace that serializes one task's operation inserts on
 /// PostgreSQL (see [`TaskOperationStore::insert`]). Distinct from every other
@@ -77,6 +83,27 @@ pub struct DispatchClaim {
     pub owner: String,
     /// RFC 3339 instant after which the claim may be taken over.
     pub deadline: String,
+}
+
+/// The registration of an event `wait` (`20261016900001_gw2_operations`):
+/// what it matches, when it registered, and the horizon after which it takes
+/// no event. Written by the operation's insert and never changed, so the
+/// database can serve each event to the earliest-registered wait able to take
+/// it ([`crate::TaskWaitEventStore::consume`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitRegistration {
+    /// The event name the wait consumes.
+    pub event_name: String,
+    /// When `Some`, only events carrying exactly this correlation key; `None`
+    /// takes any event of the name.
+    pub correlation: Option<String>,
+    /// When the wait registered, in the fixed form of
+    /// [`crate::wait_event_timestamp`] (lexical order is instant order).
+    /// Registrations at the same instant are ordered by operation id.
+    pub registered_at: String,
+    /// The wait's timeout horizon in the same form: it takes only events
+    /// received strictly before it. `None` when the wait has no timeout.
+    pub received_before: Option<String>,
 }
 
 /// One stored operation.
@@ -105,6 +132,9 @@ pub struct TaskOperationRow {
     pub document: String,
     pub created_at: String,
     pub updated_at: String,
+    /// The wait registration of an event `wait`; `None` for every other
+    /// operation.
+    pub wait: Option<WaitRegistration>,
 }
 
 /// What [`TaskOperationStore::insert`] did.
@@ -138,7 +168,9 @@ pub struct TaskOperationStore<'a> {
 }
 
 impl<'a> TaskOperationStore<'a> {
-    /// A store scoped to `tenant`'s organization.
+    /// A store scoped to `tenant`'s organization: every statement runs in
+    /// the organization's tenant transaction (signed on hosted PostgreSQL,
+    /// which refuses it without an org-context provider).
     pub fn new(database: &'a crate::Database, tenant: &'a crate::tenant::TenantContext) -> Self {
         Self { database, tenant }
     }
@@ -200,7 +232,30 @@ impl<'a> TaskOperationStore<'a> {
             document: row.try_get("document")?,
             created_at: row.try_get("created_at")?,
             updated_at: row.try_get("updated_at")?,
+            wait: Self::map_wait(row)?,
         })
+    }
+
+    /// The wait registration columns: all of name and registration instant,
+    /// or none of the four. A row with only some of them was not written by
+    /// this store.
+    fn map_wait(row: &sqlx::any::AnyRow) -> crate::Result<Option<WaitRegistration>> {
+        let event_name: Option<String> = row.try_get("wait_event_name")?;
+        let correlation: Option<String> = row.try_get("wait_correlation")?;
+        let registered_at: Option<String> = row.try_get("wait_registered_at")?;
+        let received_before: Option<String> = row.try_get("wait_received_before")?;
+        match (event_name, registered_at) {
+            (Some(event_name), Some(registered_at)) => Ok(Some(WaitRegistration {
+                event_name,
+                correlation,
+                registered_at,
+                received_before,
+            })),
+            (None, None) if correlation.is_none() && received_before.is_none() => Ok(None),
+            _ => Err(crate::Error::generic(
+                "task operation row carries a partial wait registration",
+            )),
+        }
     }
 
     async fn get_on(
@@ -344,14 +399,16 @@ impl<'a> TaskOperationStore<'a> {
                 "INSERT INTO task_operations (\
                      org_id, task_id, operation_id, run_id, definition_revision, operation_key, \
                      status, revision, claim_attempt, claim_owner, claim_deadline, \
-                     bound_session_id, document, created_at, updated_at) \
-                 SELECT {org}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
+                     bound_session_id, document, created_at, updated_at, wait_event_name, \
+                     wait_correlation, wait_registered_at, wait_received_before) \
+                 SELECT {org}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? \
                  WHERE (SELECT COUNT(*) FROM task_operations \
                         WHERE org_id = {org} AND task_id = ?) < ? \
                  ON CONFLICT DO NOTHING"
             ),
         );
         let claim = row.claim.as_ref();
+        let wait = row.wait.as_ref();
         let inserted = sqlx::query(&sql)
             .bind(self.org())
             .bind(&row.task_id)
@@ -368,6 +425,10 @@ impl<'a> TaskOperationStore<'a> {
             .bind(&row.document)
             .bind(&row.created_at)
             .bind(&row.updated_at)
+            .bind(wait.map(|wait| wait.event_name.as_str()))
+            .bind(wait.and_then(|wait| wait.correlation.as_deref()))
+            .bind(wait.map(|wait| wait.registered_at.as_str()))
+            .bind(wait.and_then(|wait| wait.received_before.as_deref()))
             .bind(self.org())
             .bind(&row.task_id)
             .bind(limit)
@@ -404,6 +465,18 @@ impl<'a> TaskOperationStore<'a> {
     ) -> crate::Result<Option<TaskOperationRow>> {
         let mut tx = self.begin().await?;
         let row = self.get_on(tx.as_mut(), task_id, operation_id).await?;
+        tx.commit().await?;
+        Ok(row)
+    }
+
+    /// The operation of this organization bound to `session_id` as its
+    /// execution, if any (at most one: the binding is unique).
+    pub async fn get_by_session(
+        &self,
+        session_id: &str,
+    ) -> crate::Result<Option<TaskOperationRow>> {
+        let mut tx = self.begin().await?;
+        let row = self.get_by_session_on(tx.as_mut(), session_id).await?;
         tx.commit().await?;
         Ok(row)
     }
@@ -494,9 +567,127 @@ impl<'a> TaskOperationStore<'a> {
     }
 }
 
+/// The lease an executor holds on a running `script`/`workflow` operation's
+/// execution (`20261010000002_task_operation_execution_lease`).
+///
+/// It lives in its own columns, outside the compare-and-swap document:
+/// renewing it does not advance the operation's revision, and no writer that
+/// read the row before a renewal can roll the deadline back by writing its
+/// copy, because [`TaskOperationStore::compare_and_swap`] never writes these
+/// columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionLease {
+    /// The execution session the lease is for. A lease naming any session
+    /// other than the operation's bound one speaks for nothing.
+    pub session_id: String,
+    /// The executor instance renewing it.
+    pub owner: String,
+    /// RFC 3339 instant after which the run is presumed interrupted.
+    pub deadline: String,
+    /// When the run's process was started; `None` while it has not been.
+    pub started_at: Option<String>,
+}
+
+impl<'a> TaskOperationStore<'a> {
+    /// The execution lease recorded on an operation, if any.
+    pub async fn execution_lease(
+        &self,
+        task_id: &str,
+        operation_id: &str,
+    ) -> crate::Result<Option<ExecutionLease>> {
+        let mut tx = self.begin().await?;
+        let org = Self::org_param(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT execution_session_id, execution_owner, execution_deadline, \
+                        execution_started_at \
+                 FROM task_operations \
+                 WHERE org_id = {org} AND task_id = ? AND operation_id = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(self.org())
+            .bind(task_id)
+            .bind(operation_id)
+            .fetch_optional(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let session_id: Option<String> = row.try_get("execution_session_id")?;
+        let owner: Option<String> = row.try_get("execution_owner")?;
+        let deadline: Option<String> = row.try_get("execution_deadline")?;
+        let started_at: Option<String> = row.try_get("execution_started_at")?;
+        // The three identity columns are written together by
+        // `renew_execution_lease`; a partial lease is not one it wrote.
+        match (session_id, owner, deadline) {
+            (Some(session_id), Some(owner), Some(deadline)) => Ok(Some(ExecutionLease {
+                session_id,
+                owner,
+                deadline,
+                started_at,
+            })),
+            (None, None, None) => Ok(None),
+            _ => Err(crate::Error::generic(
+                "task operation row carries a partial execution lease",
+            )),
+        }
+    }
+
+    /// Record (or renew) the execution lease of `session_id` on its operation.
+    ///
+    /// Only an operation that is `running` with `session_id` bound as its
+    /// execution takes the lease: an executor whose session lost the race to
+    /// be recorded, or whose operation already settled, renews nothing and
+    /// learns so from `false`. `started_at`, once given, stays recorded for
+    /// the same session; a renewal for a different session (a retry's new
+    /// execution) clears it unless it supplies its own.
+    pub async fn renew_execution_lease(
+        &self,
+        task_id: &str,
+        operation_id: &str,
+        session_id: &str,
+        owner: &str,
+        deadline: &str,
+        started_at: Option<&str>,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin().await?;
+        let org = Self::org_param(tx.as_mut());
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE task_operations \
+                 SET execution_started_at = COALESCE(?, CASE WHEN execution_session_id = ? \
+                         THEN execution_started_at ELSE NULL END), \
+                     execution_session_id = ?, execution_owner = ?, execution_deadline = ? \
+                 WHERE org_id = {org} AND task_id = ? AND operation_id = ? \
+                   AND bound_session_id = ? AND status = 'running'"
+            ),
+        );
+        let updated = sqlx::query(&sql)
+            .bind(started_at)
+            .bind(session_id)
+            .bind(session_id)
+            .bind(owner)
+            .bind(deadline)
+            .bind(self.org())
+            .bind(task_id)
+            .bind(operation_id)
+            .bind(session_id)
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(updated == 1)
+    }
+}
+
 /// The policy through which the hosted product background login
-/// (`ah_session_delivery_worker`) reads `task_operations`: SELECT only, and
-/// only rows matching [`HOSTED_SWEEP_POLICY_PREDICATE`]. `ah-migrate` creates
+/// (`ah_session_delivery_worker`) reads `task_operations`: SELECT only, only
+/// rows matching [`HOSTED_SWEEP_POLICY_PREDICATE`], and of them only the
+/// columns of [`HOSTED_BACKGROUND_OPERATION_COLUMNS`]. `ah-migrate` creates
 /// it and the real-hosted boot refuses to start unless it is exactly this.
 pub const HOSTED_SWEEP_POLICY: &str = "ah_session_delivery_worker";
 
@@ -506,17 +697,78 @@ pub const HOSTED_SWEEP_POLICY: &str = "ah_session_delivery_worker";
 /// login sees nothing else.
 pub const HOSTED_SWEEP_POLICY_PREDICATE: &str = "status <> 'pending'";
 
-/// The orphan sweep's read of `task_operations`, through the product
-/// background login rather than a signed tenant transaction.
+/// The SELECT policy through which the hosted product background login lists
+/// the operations the progress driver brings forward: those matching
+/// [`HOSTED_PROGRESS_POLICY_PREDICATE`]. It is the login's only authority for
+/// the driver: the scan is read-only, and every write the driver then makes
+/// runs on the request login, signed for the operation's organization.
+/// `ah-migrate` creates it and the real-hosted boot refuses to start unless
+/// it is exactly this.
+pub const HOSTED_PROGRESS_POLICY: &str = "ah_operation_progress_worker";
+
+/// Unsettled operations: the ones the progress driver has anything to do
+/// with.
+pub const HOSTED_PROGRESS_POLICY_PREDICATE: &str = "status IN ('pending', 'running')";
+
+/// The only `task_operations` columns the hosted product background login may
+/// read (a column-level SELECT grant `ah-migrate` converges and the real-hosted
+/// boot checks): what the orphan sweep and the progress driver's scan decide
+/// on — which operation, of which task and organization, in which status,
+/// bound to which session, created when. Never the operation `document` (its
+/// request, result and event log), its dispatch claim, execution lease or wait
+/// registration: those are read only inside a transaction signed for the
+/// operation's own organization. Every [`TaskOperationSweepReader`] statement
+/// names no other column, so it reads the same on every backend.
+pub const HOSTED_BACKGROUND_OPERATION_COLUMNS: [&str; 6] = [
+    "org_id",
+    "task_id",
+    "operation_id",
+    "status",
+    "bound_session_id",
+    "created_at",
+];
+
+/// What the orphan sweep reads of an operation past `pending`
+/// ([`TaskOperationSweepReader::find_past_pending`]): its identity, status and
+/// bound session — all it needs to tell an orphan from the operation's own
+/// execution — and nothing of its document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SweptOperation {
+    pub task_id: String,
+    pub operation_id: String,
+    /// The operation status as stored (`status` column).
+    pub status: String,
+    /// The session bound as the operation's execution, if any.
+    pub session_id: Option<String>,
+}
+
+/// An operation the progress driver has to look at, as the background reader
+/// lists it ([`TaskOperationSweepReader::unsettled_after`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsettledOperation {
+    pub org_id: String,
+    pub task_id: String,
+    /// The operation's `created_at`: within a task, operations are listed in
+    /// creation (for waits: registration) order.
+    pub created_at: String,
+    pub operation_id: String,
+}
+
+/// The background passes' reads of `task_operations` — the orphan sweep's and
+/// the progress driver's — through the product background login rather than
+/// a signed tenant transaction.
 ///
-/// The sweep is tenant-global background work: it starts from every live
-/// session carrying an operation label, across organizations, so it cannot
-/// sign as any one organization the way request handlers do. On hosted
-/// PostgreSQL it reads as `ah_session_delivery_worker`, which may SELECT only
-/// settled-or-running operations ([`HOSTED_SWEEP_POLICY`]); every query still
-/// names the organization the session belongs to, so a session resolves only
-/// to an operation of its own organization. On local SQLite the background
-/// database is the server's own.
+/// Both passes are tenant-global background work, so neither can sign as any
+/// one organization the way request handlers do. The orphan sweep starts from
+/// every live session carrying an operation label; on hosted PostgreSQL it
+/// reads as `ah_session_delivery_worker` through [`HOSTED_SWEEP_POLICY`]
+/// (operations past `pending`), and every query names the organization the
+/// session belongs to, so a session resolves only to an operation of its own
+/// organization. The progress driver lists unsettled operations of every
+/// organization through [`HOSTED_PROGRESS_POLICY`] and then acts on each with
+/// request authority signed for that operation's organization
+/// ([`TaskOperationStore::new`] on the request database). On local SQLite the
+/// background database is the server's own.
 pub struct TaskOperationSweepReader<'a> {
     database: &'a crate::Database,
 }
@@ -609,8 +861,9 @@ impl<'a> TaskOperationSweepReader<'a> {
     }
 
     /// Operation `operation_id` of organization `org_id`, if it has moved
-    /// past `pending`. A pending operation, like a missing one, is `None`:
-    /// the sweep has nothing to decide about either.
+    /// past `pending` — its [`SweptOperation`] columns only. A pending
+    /// operation, like a missing one, is `None`: the sweep has nothing to
+    /// decide about either.
     ///
     /// Operation ids are derived from their task, so at most one task holds
     /// one; two rows mean the store was written by something else, and are an
@@ -619,13 +872,13 @@ impl<'a> TaskOperationSweepReader<'a> {
         &self,
         org_id: &str,
         operation_id: &str,
-    ) -> crate::Result<Option<TaskOperationRow>> {
+    ) -> crate::Result<Option<SweptOperation>> {
         let mut conn = self.database.pool().acquire().await?;
         let org = TaskOperationStore::org_param(&mut conn);
         let sql = portable_conn(
             &mut conn,
             &format!(
-                "SELECT {SELECT_COLUMNS} FROM task_operations \
+                "SELECT task_id, operation_id, status, bound_session_id FROM task_operations \
                  WHERE org_id = {org} AND operation_id = ? \
                    AND {HOSTED_SWEEP_POLICY_PREDICATE} \
                  ORDER BY task_id LIMIT 2"
@@ -634,18 +887,113 @@ impl<'a> TaskOperationSweepReader<'a> {
         let rows = sqlx::query(&sql).bind(org_id).bind(operation_id).fetch_all(&mut *conn).await?;
         match rows.as_slice() {
             [] => Ok(None),
-            [row] => TaskOperationStore::map_row(row).map(Some),
+            [row] => Ok(Some(SweptOperation {
+                task_id: row.try_get("task_id")?,
+                operation_id: row.try_get("operation_id")?,
+                status: row.try_get("status")?,
+                session_id: row.try_get("bound_session_id")?,
+            })),
             _ => Err(crate::Error::generic(format!(
                 "task operation id {operation_id} names operations of more than one task"
             ))),
         }
     }
+
+    /// Up to `limit` unsettled operations (`pending` or `running`) of every
+    /// organization, in (organization, task, creation, id) order, starting
+    /// after `after` — one page of the progress driver's pass.
+    ///
+    /// Keyset pagination rather than an offset, so operations settling (and
+    /// leaving the set) while a pass pages through it shift nothing. The
+    /// organization is compared as text on both backends (a `uuid` column on
+    /// PostgreSQL) so the order is the same everywhere. On hosted PostgreSQL
+    /// this reads as the product background login, through
+    /// [`HOSTED_PROGRESS_POLICY`].
+    pub async fn unsettled_after(
+        &self,
+        after: Option<&UnsettledOperation>,
+        limit: usize,
+    ) -> crate::Result<Vec<UnsettledOperation>> {
+        let limit = i64::try_from(limit)
+            .map_err(|_| crate::Error::generic("unsettled page size is out of range"))?;
+        let mut conn = self.database.pool().acquire().await?;
+        let sql = portable_conn(&mut conn, &unsettled_scan_sql(after.is_some()));
+        let mut query = sqlx::query(&sql);
+        if let Some(after) = after {
+            query = query
+                .bind(&after.org_id)
+                .bind(&after.task_id)
+                .bind(&after.created_at)
+                .bind(&after.operation_id);
+        }
+        let rows = query.bind(limit).fetch_all(&mut *conn).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(UnsettledOperation {
+                    org_id: row.try_get("org_id")?,
+                    task_id: row.try_get("task_id")?,
+                    created_at: row.try_get("created_at")?,
+                    operation_id: row.try_get("operation_id")?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// One page of the progress driver's scan ([`TaskOperationSweepReader::unsettled_after`]),
+/// after a keyset position when `keyset`. Its filter, order and keyset are
+/// exactly the key of `idx_task_operations_unsettled`, so a page is a range
+/// read of that index on both backends.
+fn unsettled_scan_sql(keyset: bool) -> String {
+    let keyset = if keyset {
+        " AND (CAST(org_id AS TEXT), task_id, created_at, operation_id) > (?, ?, ?, ?)"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT CAST(org_id AS TEXT) AS org_id, task_id, created_at, operation_id \
+         FROM task_operations \
+         WHERE {HOSTED_PROGRESS_POLICY_PREDICATE}{keyset} \
+         ORDER BY CAST(org_id AS TEXT), task_id, created_at, operation_id \
+         LIMIT ?"
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tenant::{TenantContext, TenantId};
+
+    /// The scan's pages are served by `idx_task_operations_unsettled` in its
+    /// own order: no full scan and no sort of every unsettled operation on
+    /// each page (SQLite's plan; the PostgreSQL index has the same key).
+    #[tokio::test]
+    async fn the_unsettled_scan_is_a_range_read_of_its_index() {
+        let db = seeded(&["t1"]).await;
+        for keyset in [false, true] {
+            let sql = format!("EXPLAIN QUERY PLAN {}", unsettled_scan_sql(keyset));
+            let mut query = sqlx::query(&sql);
+            if keyset {
+                query = query.bind("o").bind("t").bind("c").bind("op");
+            }
+            let plan: Vec<String> = query
+                .bind(10_i64)
+                .fetch_all(db.pool())
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.try_get::<String, _>("detail").unwrap())
+                .collect();
+            assert!(
+                plan.iter().any(|step| step.contains("idx_task_operations_unsettled")),
+                "keyset={keyset}: the scan does not use its index: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+                "keyset={keyset}: the scan sorts instead of reading the index in order: {plan:?}"
+            );
+        }
+    }
 
     async fn seeded(task_ids: &[&str]) -> crate::Database {
         let db = crate::Database::open_in_memory().await.expect("open db");
@@ -673,6 +1021,7 @@ mod tests {
             document: "{}".into(),
             created_at: "t0".into(),
             updated_at: "t0".into(),
+            wait: None,
         }
     }
 
@@ -889,6 +1238,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execution_leases_bind_to_the_running_session_and_survive_swaps() {
+        let db = seeded(&["t1"]).await;
+        let tenant = TenantContext::default();
+        let store = TaskOperationStore::new(&db, &tenant);
+        let pending = row("t1", "op_a", "k", None);
+        store.insert(&pending, 10).await.unwrap();
+        // A pending operation binds no execution yet: nothing to lease.
+        assert!(
+            !store
+                .renew_execution_lease("t1", "op_a", "s-1", "exec-a", "2026-10-10T00:01:00Z", None)
+                .await
+                .unwrap()
+        );
+        assert!(store.execution_lease("t1", "op_a").await.unwrap().is_none());
+
+        let mut running = pending.clone();
+        running.revision = 2;
+        running.status = "running".into();
+        running.session_id = Some("s-1".into());
+        assert!(store.compare_and_swap(&running, 1).await.unwrap());
+        // A session the operation does not bind takes no lease.
+        assert!(
+            !store
+                .renew_execution_lease(
+                    "t1",
+                    "op_a",
+                    "s-other",
+                    "exec-a",
+                    "2026-10-10T00:01:00Z",
+                    None
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .renew_execution_lease("t1", "op_a", "s-1", "exec-a", "2026-10-10T00:01:00Z", None)
+                .await
+                .unwrap()
+        );
+        assert!(
+            store
+                .renew_execution_lease(
+                    "t1",
+                    "op_a",
+                    "s-1",
+                    "exec-a",
+                    "2026-10-10T00:02:00Z",
+                    Some("2026-10-10T00:00:30Z")
+                )
+                .await
+                .unwrap()
+        );
+        // A later renewal without a start time keeps the recorded one.
+        assert!(
+            store
+                .renew_execution_lease("t1", "op_a", "s-1", "exec-a", "2026-10-10T00:03:00Z", None)
+                .await
+                .unwrap()
+        );
+        let lease = store.execution_lease("t1", "op_a").await.unwrap().unwrap();
+        assert_eq!(
+            lease,
+            ExecutionLease {
+                session_id: "s-1".into(),
+                owner: "exec-a".into(),
+                deadline: "2026-10-10T00:03:00Z".into(),
+                started_at: Some("2026-10-10T00:00:30Z".into()),
+            }
+        );
+        // Renewing changed no revision, and a swap from an older read leaves
+        // the lease where the renewal put it.
+        assert_eq!(store.get("t1", "op_a").await.unwrap().unwrap().revision, 2);
+        let mut settled = running.clone();
+        settled.revision = 3;
+        settled.status = "succeeded".into();
+        assert!(store.compare_and_swap(&settled, 2).await.unwrap());
+        assert_eq!(
+            store.execution_lease("t1", "op_a").await.unwrap(),
+            Some(lease)
+        );
+        // A settled operation is renewed no more.
+        assert!(
+            !store
+                .renew_execution_lease("t1", "op_a", "s-1", "exec-a", "2026-10-10T00:04:00Z", None)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn the_sweep_reader_sees_only_operations_past_pending_of_the_named_org() {
         let db = seeded(&["t1", "t2"]).await;
         let tenant = TenantContext::default();
@@ -903,7 +1343,12 @@ mod tests {
 
         assert_eq!(
             reader.find_past_pending(&org, "op_a").await.unwrap(),
-            Some(running.clone())
+            Some(SweptOperation {
+                task_id: "t2".into(),
+                operation_id: "op_a".into(),
+                status: "running".into(),
+                session_id: Some("session-1".into()),
+            })
         );
         // A pending operation is nothing the sweep may decide about.
         assert!(reader.find_past_pending(&org, "op_pending").await.unwrap().is_none());
@@ -1037,5 +1482,120 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_wait_registration_is_written_by_the_insert_and_kept_by_swaps() {
+        let db = seeded(&["t1"]).await;
+        let tenant = TenantContext::default();
+        let store = TaskOperationStore::new(&db, &tenant);
+        let registration = WaitRegistration {
+            event_name: "approval".into(),
+            correlation: Some("pr-7".into()),
+            registered_at: "2026-10-10T00:00:01.000000Z".into(),
+            received_before: Some("2026-10-10T01:00:01.000000Z".into()),
+        };
+        let mut waiting = row("t1", "op_w", "w", None);
+        waiting.wait = Some(registration.clone());
+        store.insert(&waiting, 10).await.unwrap();
+        assert_eq!(
+            store.get("t1", "op_w").await.unwrap(),
+            Some(waiting.clone())
+        );
+        // A swap carrying no registration changes nothing about it: the
+        // registration is immutable once recorded.
+        let mut moved = waiting.clone();
+        moved.revision = 2;
+        moved.status = "running".into();
+        moved.wait = None;
+        assert!(store.compare_and_swap(&moved, 1).await.unwrap());
+        let stored = store.get("t1", "op_w").await.unwrap().unwrap();
+        assert_eq!(stored.wait, Some(registration));
+        assert_eq!(stored.status, "running");
+        // A partial registration was not written by this store.
+        sqlx::query("UPDATE task_operations SET wait_registered_at = NULL")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(store.get("t1", "op_w").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_progress_reader_pages_through_unsettled_operations_of_every_org() {
+        let db = seeded(&["t1"]).await;
+        let other_org = "11111111-1111-1111-1111-111111111111";
+        sqlx::query("INSERT INTO tasks (id, prompt, org_id) VALUES ('t2', 'p', ?)")
+            .bind(other_org)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        let tenant = TenantContext::default();
+        let other = TenantContext::new(TenantId::new(other_org).expect("tenant id"));
+        let store = TaskOperationStore::new(&db, &tenant);
+        let foreign = TaskOperationStore::new(&db, &other);
+        for (id, status, created) in [
+            ("op_c", "pending", "t3"),
+            ("op_a", "running", "t1"),
+            ("op_b", "succeeded", "t2"),
+            ("op_d", "blocked", "t4"),
+            ("op_e", "running", "t5"),
+        ] {
+            let mut operation = row("t1", id, id, None);
+            operation.status = status.into();
+            operation.created_at = created.into();
+            store.insert(&operation, 10).await.unwrap();
+        }
+        let mut foreign_operation = row("t2", "op_z", "z", None);
+        foreign_operation.status = "running".into();
+        foreign.insert(&foreign_operation, 10).await.unwrap();
+
+        let reader = TaskOperationSweepReader::new(&db);
+        let first = reader.unsettled_after(None, 2).await.unwrap();
+        let second = reader.unsettled_after(first.last(), 2).await.unwrap();
+        let third = reader.unsettled_after(second.last(), 2).await.unwrap();
+        let listed: Vec<(String, String)> = first
+            .iter()
+            .chain(&second)
+            .chain(&third)
+            .map(|operation| (operation.org_id.clone(), operation.operation_id.clone()))
+            .collect();
+        let default_org = crate::tenant::DEFAULT_TENANT_ID.to_string();
+        // Settled and blocked operations are not listed; within a task,
+        // creation order; organizations in text order.
+        assert_eq!(
+            listed,
+            vec![
+                (default_org.clone(), "op_a".to_string()),
+                (default_org.clone(), "op_c".to_string()),
+                (default_org, "op_e".to_string()),
+                (other_org.to_string(), "op_z".to_string()),
+            ]
+        );
+        assert!(third.len() < 2, "the last page is short");
+    }
+
+    /// Every statement names the organization, so a store of another
+    /// organization neither reads nor rewrites the row even where no signed
+    /// tenant floor backs it (local SQLite) — the progress driver acts on each
+    /// operation through a store of that operation's own organization.
+    #[tokio::test]
+    async fn a_store_of_another_organization_neither_reads_nor_swaps_the_row() {
+        let db = seeded(&["t1"]).await;
+        let tenant = TenantContext::default();
+        let other = TenantContext::new(
+            TenantId::new("11111111-1111-1111-1111-111111111111").expect("tenant id"),
+        );
+        let mut running = row("t1", "op_a", "k", None);
+        running.status = "running".into();
+        let own = TaskOperationStore::new(&db, &tenant);
+        own.insert(&running, 10).await.unwrap();
+        assert_eq!(own.get("t1", "op_a").await.unwrap(), Some(running.clone()));
+        let foreign = TaskOperationStore::new(&db, &other);
+        assert!(foreign.get("t1", "op_a").await.unwrap().is_none());
+        let mut settled = running.clone();
+        settled.revision = 2;
+        settled.status = "succeeded".into();
+        assert!(!foreign.compare_and_swap(&settled, 1).await.unwrap());
+        assert!(own.compare_and_swap(&settled, 1).await.unwrap());
     }
 }

@@ -190,7 +190,7 @@ const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_ONLY_SELECTORS: &[&str] = &[
     "package(ah-admin-api) & binary(hosted_portal_pg)",
 ];
 const SHARED_PGCRYPTO_AUTHORITY_PLATFORM_BINARIES: &[&str] = &[
-    // The one-shot migrator's 23 database fixtures. They live in
+    // The one-shot migrator's 24 database fixtures. They live in
     // `ah-migrate-hosted` rather than `ah-platform-api`, which is why
     // `discover_platform_pgcrypto_mutation_targets` scans more than one
     // directory.
@@ -289,6 +289,14 @@ const ROOT_PGCRYPTO_MUTATION_TARGETS: &[PgcryptoMutationTarget] = &[
         // Support module with no nextest target of its own, like the one
         // above: hosted_rls_boot is its sole includer.
         source: "crates/ah-rest-server/tests/support/task_operations_signed_request.rs",
+        package: "ah-rest-server",
+        cargo_target_args: &["--test", "hosted_rls_boot"],
+        nextest_target: "ah-rest-server::hosted_rls_boot",
+    },
+    PgcryptoMutationTarget {
+        // Support module for the hosted `task_wait_events` request-login
+        // fixture (Graph-Workflows GW2): included only by hosted_rls_boot.
+        source: "crates/ah-rest-server/tests/support/task_wait_events_signed_request.rs",
         package: "ah-rest-server",
         cargo_target_args: &["--test", "hosted_rls_boot"],
         nextest_target: "ah-rest-server::hosted_rls_boot",

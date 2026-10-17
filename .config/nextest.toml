@@ -627,6 +627,21 @@ filter = 'package(=ah-plugin-host)'
 slow-timeout = { period = "60s", terminate-after = 8, grace-period = "10s" }
 
 [[profile.default.overrides]]
+# Graph-Workflows GW2's verification is one sequential scenario over three
+# read-only REST replicas and three executor replicas sharing a database. It
+# runs real scripts, the TypeScript and Python SDKs as separate processes
+# (`yarn tsx`, `python3`), and waits out dispatch and execution leases by
+# design: abandoned dispatches and a crashed executor are only taken over once
+# their leases lapse. Its companion, the no-polling scenario, runs the same
+# kinds of replicas, effects, questions and executor crash with the progress
+# driver doing the recovery, and waits out the same leases; the race scenario
+# repeats four of those recoveries with every replica driving every 100 ms
+# while clients read and wait on the recovering operations. Every wait inside
+# each carries its own bounded deadline, so a genuine hang still fails.
+filter = 'package(=ah-rest-server) & binary(=gw_script_action_wait) & (test(=e2e_gw_script_action_and_wait_recovery) | test(=e2e_gw_operation_progress_without_polling) | test(=e2e_gw_progress_driver_races_reads_during_recovery))'
+slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
+
+[[profile.default.overrides]]
 # Fleet-Connect M5's onboarding e2e runs. Two of the four stand up a real
 # platform server, an auth proxy and a per-user daemon, then drive the wizard
 # through the device grant on a pty and wait for the machine to appear in the

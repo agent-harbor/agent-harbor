@@ -41,8 +41,8 @@ use ah_fs_snapshots_traits::{
 };
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, FsSnapshotRecord,
-    FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskLaunchParamsStore,
-    TaskStore, TenantContext,
+    FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskStore,
+    TenantContext,
 };
 use ah_rest_api_contract::redaction::{RedactionPolicy, redact_value};
 use ah_rest_api_contract::*;
@@ -3263,16 +3263,8 @@ pub async fn create_session(
         history_exposed_repositories: Vec::new(),
     };
 
-    if !hosted {
-        session_store.insert(&session_record).await.map_err(|e| {
-            tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
-            ServerError::Internal(format!("Failed to create session: {}", e))
-        })?;
-    }
-
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
     // This record is required by the TaskExecutor to get the prompt and other launch params.
-    let task_store = TaskLaunchParamsStore::for_database(state.db.as_ref(), &tenant_ctx);
     let task_launch_params = TaskLaunchParamsRecord {
         id: 0, // Will be set by database
         session_id: session_id.clone(),
@@ -3293,11 +3285,18 @@ pub async fn create_session(
         codex_workspace: None,
     };
 
+    // One transaction: a queued row is runnable by every executor polling the
+    // shared database, so it must never be visible without the prompt and
+    // labels it is launched with. A hosted session is written by its
+    // placement instead, in the transaction that also assigns its executor.
     if !hosted {
-        task_store.insert(&task_launch_params).await.map_err(|e| {
-            tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
-            ServerError::Internal(format!("Failed to create task launch params: {}", e))
-        })?;
+        session_store
+            .insert_with_launch_params(&session_record, &task_launch_params)
+            .await
+            .map_err(|e| {
+                tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
+                ServerError::Internal(format!("Failed to create session: {}", e))
+            })?;
     }
 
     let now = chrono::Utc::now();

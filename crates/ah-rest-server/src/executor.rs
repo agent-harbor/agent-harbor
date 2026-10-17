@@ -1874,6 +1874,11 @@ pub struct TaskExecutor {
     /// there every session runs on its organization's executor, and this one
     /// claims nothing — the defence in depth behind per-path placement.
     local_execution_allowed: bool,
+    /// How this executor runs durable operations' EXECUTION sessions — pinned
+    /// scripts and registered workflow commands (`crate::operation_execution`):
+    /// the command registry, the execution lease and this executor's identity
+    /// in the leases it renews.
+    execution_settings: crate::operation_execution::ExecutionSettings,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
@@ -2010,9 +2015,27 @@ impl TaskExecutor {
             // the real platform HTTP client via `with_entitlement_source`.
             entitlement_source: Arc::new(ah_extras::InMemoryEntitlementSource::new()),
             local_execution_allowed: true,
+            execution_settings: crate::operation_execution::ExecutionSettings::new(
+                Arc::new(crate::operation_registry::OperationsConfig::default()),
+                crate::config::DEFAULT_OPERATION_EXECUTION_LEASE,
+            ),
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
+    }
+
+    /// Configure how this executor runs operation execution sessions: the
+    /// registered workflow commands it may run and the lease it renews on a
+    /// running execution (`ServerConfig::operations`,
+    /// `ServerConfig::operation_execution_lease`).
+    pub fn with_operation_execution(
+        mut self,
+        operations: Arc<crate::operation_registry::OperationsConfig>,
+        lease: Duration,
+    ) -> Self {
+        self.execution_settings =
+            crate::operation_execution::ExecutionSettings::new(operations, lease);
+        self
     }
 
     /// Inject the paid-Extra entitlement source consulted during server-side
@@ -2231,6 +2254,7 @@ impl TaskExecutor {
             proxy_tool_event_buffers: Arc::clone(&self.proxy_tool_event_buffers),
             entitlement_source: Arc::clone(&self.entitlement_source),
             local_execution_allowed: self.local_execution_allowed,
+            execution_settings: self.execution_settings.clone(),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -3818,11 +3842,357 @@ impl TaskExecutor {
         })
     }
 
+    /// The task a session belongs to: its durable row's binding, or — in the
+    /// window between a session being cached and its row being written — the
+    /// store's cache binding (see [`Self::task_launch_context`]).
+    async fn session_task_id(&self, session: &Session) -> Result<Option<String>> {
+        let tenant = tenant_context_for_launch(session)?;
+        let record = DbSessionStore::for_database(self.db.as_ref(), &tenant)
+            .get(&session.id)
+            .await
+            .with_context(|| format!("read session {}'s task", session.id))?;
+        Ok(match record.and_then(|record| record.task_id) {
+            Some(task_id) => Some(task_id),
+            None => self.session_store.cached_task_binding(&session.id).await,
+        })
+    }
+
+    /// The script/workflow operation the database binds `session` to as its
+    /// execution, if any. Label-independent: read from the operation's own
+    /// `bound_session_id` column.
+    ///
+    /// A PostgreSQL database this executor cannot open a tenant transaction on
+    /// is the real-hosted worker login, which holds no signed tenant authority.
+    /// No session there is an execution session: the control plane does not
+    /// offer `script`/`workflow` operations on real-hosted
+    /// (`handlers::operations::executes_locally`), so nothing can be bound.
+    async fn execution_binding(&self, session: &Session) -> Result<Option<String>> {
+        if self.db.backend() == ah_local_db::DatabaseBackend::Postgres
+            && !self.db.has_tenant_transaction_context()
+        {
+            return Ok(None);
+        }
+        let tenant = tenant_context_for_launch(session)?;
+        let Some(row) = ah_local_db::TaskOperationStore::new(self.db.as_ref(), &tenant)
+            .get_by_session(&session.id)
+            .await
+            .with_context(|| format!("read the operation bound to session {}", session.id))?
+        else {
+            return Ok(None);
+        };
+        let operation_id = row.operation_id.clone();
+        let stored =
+            crate::task_operations::StoredOperation::from_row(row).map_err(anyhow::Error::msg)?;
+        Ok(crate::task_operations::is_execution_kind(stored.record.kind).then_some(operation_id))
+    }
+
+    /// Run a durable operation's EXECUTION session (`script`/`workflow`),
+    /// which the caller has claimed exclusively: plan from the operation's durable record, run the
+    /// pinned program contained — leasing the operation while it runs — and
+    /// report its outcome on the operation. See `crate::operation_execution`.
+    async fn start_execution_session(
+        &self,
+        session_id: &str,
+        mut internal_session: InternalSession,
+    ) -> Result<()> {
+        use crate::operation_execution::{
+            ExecutionTarget, LeaseState, Planned, build_command, outcome_of, plan,
+            prepare_run_files, record_report, renew_lease, sandbox_for,
+        };
+        use crate::task_operations::ExecutionOutcome;
+
+        // The caller (`start_task_inner`) has claimed the queued session.
+        internal_session.session.status = SessionStatus::Provisioning;
+        self.session_store.update_session(session_id, &internal_session).await?;
+
+        let task_id = self.session_task_id(&internal_session.session).await?;
+        let target = match ExecutionTarget::from_session(&internal_session.session, task_id) {
+            Some(Ok(target)) => target,
+            Some(Err(reason)) => anyhow::bail!("refusing execution session {session_id}: {reason}"),
+            None => anyhow::bail!("session {session_id} is not an execution session"),
+        };
+        let settings = self.execution_settings.clone();
+
+        // A run nobody is waiting for any more (its operation settled, or
+        // moved to another attempt) starts nothing.
+        if renew_lease(self.db.as_ref(), &target, &settings, None).await? == LeaseState::Lost {
+            info!(%session_id, operation_id = %target.operation_id, "execution session fenced out before it started");
+            self.transition_session_status(
+                session_id,
+                SessionStatus::Cancelled,
+                Some(chrono::Utc::now()),
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let refuse = |outcome: ExecutionOutcome| {
+            let db = Arc::clone(&self.db);
+            let target = target.clone();
+            async move { record_report(db.as_ref(), &target, outcome).await }
+        };
+        let operation = match ah_local_db::TaskOperationStore::new(self.db.as_ref(), &target.tenant)
+            .get(&target.task_id, &target.operation_id)
+            .await?
+        {
+            Some(row) => crate::task_operations::StoredOperation::from_row(row)
+                .map_err(anyhow::Error::msg)?,
+            None => anyhow::bail!(
+                "execution session {session_id} names operation {} which does not exist",
+                target.operation_id
+            ),
+        };
+        let planned = plan(&operation, &settings.operations).map_err(anyhow::Error::msg)?;
+        let execution_plan = match planned {
+            Planned::Run(execution_plan) => execution_plan,
+            Planned::Refused(outcome) => {
+                warn!(%session_id, ?outcome, "execution refused before it started");
+                refuse(outcome).await?;
+                self.transition_session_status(
+                    session_id,
+                    SessionStatus::Failed,
+                    Some(chrono::Utc::now()),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let envelope = crate::sub_session_workspace::stored_launch_envelope(
+            self.db.as_ref(),
+            &target.tenant,
+            &target.task_id,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        let sandbox = match sandbox_for(&internal_session.session, envelope.as_ref()) {
+            Ok(sandbox) => sandbox,
+            Err(reason) => {
+                warn!(%session_id, %reason, "execution refused: no sandbox for a sandboxed task");
+                refuse(ExecutionOutcome::NotStarted { detail: reason }).await?;
+                self.transition_session_status(
+                    session_id,
+                    SessionStatus::Failed,
+                    Some(chrono::Utc::now()),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+        let cwd = PathBuf::from(&internal_session.session.workspace.mount_path);
+        if !cwd.is_dir() {
+            let detail = format!("the task workspace {} does not exist", cwd.display());
+            refuse(ExecutionOutcome::NotStarted { detail }).await?;
+            self.transition_session_status(
+                session_id,
+                SessionStatus::Failed,
+                Some(chrono::Utc::now()),
+            )
+            .await?;
+            return Ok(());
+        }
+        let run_root =
+            std::env::temp_dir().join(format!("ah-operation-runs-{}", std::process::id()));
+        ensure_private_dir(&run_root)?;
+        let files = prepare_run_files(&run_root, &execution_plan).with_context(|| {
+            format!("prepare the run directory of execution session {session_id}")
+        })?;
+        let command = build_command(
+            &execution_plan,
+            &files,
+            &target,
+            Some(&cwd),
+            sandbox.as_ref(),
+        );
+
+        internal_session.session.status = SessionStatus::Running;
+        internal_session.session.started_at = Some(chrono::Utc::now());
+        self.session_store.update_session(session_id, &internal_session).await?;
+        // The lease records that the program is about to start: an
+        // interruption from here on may have performed effects.
+        let started_at = chrono::Utc::now().to_rfc3339();
+        if renew_lease(self.db.as_ref(), &target, &settings, Some(&started_at)).await?
+            == LeaseState::Lost
+        {
+            info!(%session_id, "execution session fenced out before its program started");
+            let _ = std::fs::remove_dir_all(&files.dir);
+            self.transition_session_status(
+                session_id,
+                SessionStatus::Cancelled,
+                Some(chrono::Utc::now()),
+            )
+            .await?;
+            return Ok(());
+        }
+        let _ = self
+            .session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    format!(
+                        "running {} for operation {} (attempt {}); its output is recorded as log \
+                         data only",
+                        command.program, target.operation_id, target.attempt
+                    ),
+                    None,
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await;
+
+        let finish_store = Arc::clone(&self.session_store);
+        let finish_db = Arc::clone(&self.db);
+        let finish_target = target.clone();
+        let timeout = execution_plan.timeout;
+        let finish_session = session_id.to_string();
+        let handle = AgentProcessHandle::spawn_contained(command, move |contained| async move {
+            let now_ms = || chrono::Utc::now().timestamp_millis() as u64;
+            // What the program printed is DATA: recorded as log events, never
+            // read as its result, never as an engine directive.
+            for (level, label, tail) in [
+                (
+                    SessionLogLevel::Info,
+                    "stdout",
+                    contained.process.stdout_tail.as_deref(),
+                ),
+                (
+                    SessionLogLevel::Warn,
+                    "stderr",
+                    contained.process.stderr_tail.as_deref(),
+                ),
+            ] {
+                if let Some(tail) = tail {
+                    let _ = finish_store
+                        .add_session_event(
+                            &finish_session,
+                            SessionEvent::log(level, format!("{label}:\n{tail}"), None, now_ms()),
+                        )
+                        .await;
+                }
+            }
+            let outcome = outcome_of(&contained, &files, timeout);
+            let succeeded = matches!(outcome, Some(ExecutionOutcome::Exited { .. }));
+            if let Some(outcome) = outcome.clone() {
+                if let Err(error) =
+                    record_report(finish_db.as_ref(), &finish_target, outcome.clone()).await
+                {
+                    error!(session_id = %finish_session, %error, "could not record the execution report");
+                }
+                // The session's own record mirrors the outcome for views of
+                // the session; the operation's report is the authority.
+                if let Ok(Some(mut session)) = finish_store.get_session(&finish_session).await {
+                    let labels = &mut session.session.task.labels;
+                    if let ExecutionOutcome::Exited {
+                        result: Some(result),
+                    } = &outcome
+                    {
+                        labels.insert(
+                            crate::output_schema::RESULT_LABEL.to_string(),
+                            result.to_string(),
+                        );
+                    }
+                    if let Some(reason) = crate::operation_execution::failure_reason(&outcome) {
+                        labels.insert(
+                            crate::output_schema::FAILURE_REASON_LABEL.to_string(),
+                            reason.to_string(),
+                        );
+                    }
+                    let _ = finish_store.update_session(&finish_session, &session).await;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&files.dir);
+            if succeeded {
+                ah_core::agent_executor::AgentProcessOutcome::success(contained.process.exit_code)
+            } else {
+                contained.process
+            }
+        });
+        self.running_tasks.write().await.insert(session_id.to_string(), handle.clone());
+
+        // Renew the lease while the program runs; a lost lease fences the run
+        // out — its operation settled or moved on — and stops it.
+        let executor = self.clone_for_background_task();
+        let heartbeat_session = session_id.to_string();
+        let period = (settings.lease / 3).max(Duration::from_millis(200));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if handle.is_finished() || handle.is_stop_requested() {
+                    break;
+                }
+                match renew_lease(executor.db.as_ref(), &target, &settings, None).await {
+                    Ok(LeaseState::Held | LeaseState::Unbound) => {}
+                    Ok(LeaseState::Lost) => {
+                        warn!(session_id = %heartbeat_session, "execution fenced out: its operation no longer binds this run; stopping it");
+                        if let Err(error) = executor.cancel_task(&heartbeat_session).await {
+                            error!(session_id = %heartbeat_session, %error, "could not stop a fenced-out execution");
+                        }
+                        break;
+                    }
+                    Err(error) => {
+                        // A failed renewal is retried on the next tick; the
+                        // lease period is three of them.
+                        warn!(session_id = %heartbeat_session, %error, "execution lease renewal failed");
+                    }
+                }
+            }
+        });
+        Ok(())
+    }
+
     async fn start_task_inner(&self, session_id: &str) -> Result<()> {
-        // Get the session
+        // RUNNABLE only once its launch parameters are durable. They carry the
+        // prompt and the labels that decide HOW the session runs, and a replica
+        // other than the one that created it learns them only from the
+        // database. Until then the session stays queued for a later poll.
+        let Some(launch_params) = self.session_store.durable_launch_params(session_id).await?
+        else {
+            debug!(%session_id, "queued session has no durable launch parameters yet; not runnable");
+            return Ok(());
+        };
+
+        // EXCLUSIVE: of two executors over one database, exactly one claims
+        // the queued session (a compare-and-swap of its durable status) and
+        // starts it — whichever way it runs.
+        if !self.session_store.claim_queued_session(session_id).await? {
+            debug!(%session_id, "queued session already claimed by another executor");
+            return Ok(());
+        }
+
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
             return Ok(()); // Session not found
         };
+        // The durable launch labels are the authority on how the session runs.
+        // A view of the session that lacks one (read before its parameters were
+        // visible) takes it from them, so the decision below never rests on a
+        // partial view.
+        for (key, value) in crate::models::parse_task_labels(launch_params.labels.as_deref()) {
+            internal_session.session.task.labels.entry(key).or_insert(value);
+        }
+
+        // A durable operation's EXECUTION session runs the operation's pinned
+        // program, never an agent (`crate::operation_execution`).
+        if internal_session
+            .session
+            .task
+            .labels
+            .contains_key(crate::task_operations::EXECUTION_LABEL)
+        {
+            return self.start_execution_session(session_id, internal_session).await;
+        }
+
+        // Defence in depth: whatever its labels say, a session the database
+        // binds as a script/workflow operation's execution never runs an
+        // agent.
+        if let Some(operation_id) = self.execution_binding(&internal_session.session).await? {
+            anyhow::bail!(
+                "refusing to launch session {session_id} as an agent: it is the execution \
+                 session of operation {operation_id}, which runs a program, not an agent"
+            );
+        }
 
         // Transition to provisioning
         internal_session.session.status = SessionStatus::Provisioning;
@@ -13322,6 +13692,388 @@ mod tests {
         assert!(
             message.contains("grant-revoked") && message.contains(&workspace.uid),
             "{message}"
+        );
+        Ok(())
+    }
+
+    /// Holds a session insert at [`crate::models::SessionInsertProbe`]'s point
+    /// — its row written, its launch parameters not — until released.
+    #[derive(Debug, Default)]
+    struct HeldSessionInsert {
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        held: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl crate::models::SessionInsertProbe for HeldSessionInsert {
+        async fn row_written(&self, session_id: &str) {
+            self.held.lock().expect("held sessions").push(session_id.to_string());
+            self.reached.notify_one();
+            self.release.notified().await;
+        }
+    }
+
+    /// The labels an operation's execution session is created with.
+    fn execution_labels(operation_id: &str) -> HashMap<String, String> {
+        HashMap::from([
+            (
+                crate::task_operations::EXECUTION_LABEL.to_string(),
+                "script".to_string(),
+            ),
+            (
+                crate::task_operations::OPERATION_LABEL.to_string(),
+                operation_id.to_string(),
+            ),
+            (
+                crate::task_operations::OPERATION_ATTEMPT_LABEL.to_string(),
+                "1".to_string(),
+            ),
+        ])
+    }
+
+    fn launch_params_for(
+        session_id: &str,
+        prompt: &str,
+        labels: &HashMap<String, String>,
+    ) -> ah_local_db::TaskLaunchParamsRecord {
+        ah_local_db::TaskLaunchParamsRecord {
+            id: 0,
+            session_id: session_id.to_string(),
+            prompt: prompt.to_string(),
+            repo_url: None,
+            branch: None,
+            commit: None,
+            delivery: None,
+            instances: None,
+            labels: Some(serde_json::to_string(labels).expect("labels serialize")),
+            browser_automation: 1,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        }
+    }
+
+    /// GW2 regression (`specs/Graph-Workflows.md` §"Shared operation API"):
+    /// an operation's execution session is NEVER visible to another replica
+    /// without the labels that make it run its program.
+    ///
+    /// The defect: a sub-session's row and its launch parameters were
+    /// committed separately, so an executor on a replica whose cache did not
+    /// hold the session listed it from the database in between — queued, as
+    /// an unlabelled "Unknown task" — took the agent path and launched
+    /// `ah agent record` for a script operation. The probe holds the creating
+    /// replica exactly between writing the row and writing the parameters
+    /// (no sleep can land there); the other replica looks at that moment.
+    #[tokio::test]
+    async fn an_execution_session_is_never_visible_to_another_replica_without_its_labels()
+    -> anyhow::Result<()> {
+        let mut log =
+            crate::sub_session_workspace::tests::TestLog::new("execution-session-insert-window");
+        // Two replicas over one FILE database, each with its own session
+        // cache, as an active-active fleet runs: the creating replica's write
+        // transaction and the other replica's reads use separate connections.
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("state.sqlite"), &PoolConfig::default())
+                .await?,
+        );
+        let probe = Arc::new(HeldSessionInsert::default());
+        let creator =
+            Arc::new(
+                DatabaseSessionStore::new(Arc::clone(&db)).with_insert_probe(
+                    Arc::clone(&probe) as Arc<dyn crate::models::SessionInsertProbe>
+                ),
+            );
+        let other_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let other = TaskExecutor::new(Arc::clone(&db), Arc::clone(&other_store), None);
+
+        let tenant = TenantContext::default();
+        let task = TaskId("execution-window-task".to_string());
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a workflow task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        // A template session shape, created on the OTHER replica so the probe
+        // holds only the execution session below.
+        let template = other_store.create_session(&make_request()).await?.pop().expect("template");
+        let mut execution = other_store.get_session(&template).await?.expect("template session");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let operation_id = "op_0123456789abcdef0123456789abcdef";
+        execution.session.id = session_id.clone();
+        execution.session.status = SessionStatus::Queued;
+        execution.session.task.prompt = "run the operation's pinned script".to_string();
+        execution.session.task.labels = execution_labels(operation_id);
+        let params = launch_params_for(
+            &session_id,
+            &execution.session.task.prompt,
+            &execution.session.task.labels,
+        );
+
+        let insert = {
+            let creator = Arc::clone(&creator);
+            let task = task.0.clone();
+            tokio::spawn(async move {
+                creator.insert_session_for_team(execution, Some(task), Some(params), None).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), probe.reached.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("the insert never reached the probe"))?;
+        assert_eq!(
+            *probe.held.lock().expect("held sessions"),
+            vec![session_id.clone()]
+        );
+
+        // HELD: the row is written, its launch parameters are not. The other
+        // replica's executor poll, its reads and a direct start must all see
+        // nothing — not a queued session without labels.
+        let claimable = other.claimable_queued_sessions(64).await?;
+        log.record(format!(
+            "held: claimable {:?}",
+            claimable.iter().map(|session| &session.id).collect::<Vec<_>>()
+        ));
+        assert!(
+            claimable.iter().all(|session| session.id != session_id),
+            "another replica listed the execution session before its labels were durable"
+        );
+        let seen = other_store.get_session(&session_id).await?;
+        log.record(format!(
+            "held: get_session -> {:?}",
+            seen.as_ref().map(|s| &s.session.task)
+        ));
+        assert!(
+            seen.is_none(),
+            "another replica read the session before its labels"
+        );
+        other.start_task(&session_id).await?;
+        assert!(
+            other.running_tasks.read().await.is_empty(),
+            "nothing may start in the window"
+        );
+
+        probe.release.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), insert).await???;
+
+        // Committed: the other replica now sees the session WITH the labels
+        // that route it to its program.
+        let claimable = other.claimable_queued_sessions(64).await?;
+        let listed = claimable
+            .iter()
+            .find(|session| session.id == session_id)
+            .expect("the committed execution session is claimable");
+        log.record(format!("committed: listed {:?}", listed.task));
+        assert_eq!(
+            listed
+                .task
+                .labels
+                .get(crate::task_operations::EXECUTION_LABEL)
+                .map(String::as_str),
+            Some("script")
+        );
+        assert_eq!(listed.task.prompt, "run the operation's pinned script");
+        let seen = other_store.get_session(&session_id).await?.expect("committed session");
+        assert_eq!(
+            seen.session
+                .task
+                .labels
+                .get(crate::task_operations::OPERATION_LABEL)
+                .map(String::as_str),
+            Some(operation_id)
+        );
+        Ok(())
+    }
+
+    /// A queued session whose launch parameters are not durable yet (the
+    /// task-creation path writes them after the row) is not runnable: no
+    /// executor claims or starts it, and reading it does not pin its empty
+    /// task in the reader's cache — once the parameters land, the same
+    /// replica sees their labels and routes the session by them.
+    #[tokio::test]
+    async fn a_queued_session_runs_only_once_its_launch_parameters_are_durable()
+    -> anyhow::Result<()> {
+        let mut log =
+            crate::sub_session_workspace::tests::TestLog::new("queued-session-launch-params-gate");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let creator = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let other_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let other = TaskExecutor::new(Arc::clone(&db), Arc::clone(&other_store), None);
+        let tenant = TenantContext::default();
+        let task = TaskId("params-gate-task".to_string());
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a workflow task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        let template = creator.create_session(&make_request()).await?.pop().expect("template");
+        let mut session = creator.get_session(&template).await?.expect("template session");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let operation_id = "op_fedcba9876543210fedcba9876543210";
+        session.session.id = session_id.clone();
+        session.session.status = SessionStatus::Queued;
+        session.session.task.labels = execution_labels(operation_id);
+        // The row alone, as a create path that writes its parameters later
+        // leaves it.
+        creator.insert_session(session.clone(), Some(task.0.clone()), None).await?;
+
+        // The other replica lists it (this listing is what used to cache the
+        // unlabelled view) and is asked to start it.
+        let listed =
+            other_store.list_sessions(&ah_rest_api_contract::FilterQuery::default()).await?;
+        log.record(format!(
+            "before params: listed {:?}",
+            listed.iter().find(|s| s.id == session_id).map(|s| &s.task)
+        ));
+        other.start_task(&session_id).await?;
+        let row = DbSessionStore::for_database(db.as_ref(), &tenant)
+            .get(&session_id)
+            .await?
+            .expect("session row");
+        assert_eq!(
+            row.status, "queued",
+            "a session without durable parameters was claimed"
+        );
+        assert!(other.running_tasks.read().await.is_empty());
+
+        ah_local_db::TaskLaunchParamsStore::for_database(db.as_ref(), &tenant)
+            .insert(&launch_params_for(
+                &session_id,
+                "run the operation's pinned script",
+                &session.session.task.labels,
+            ))
+            .await?;
+        let seen = other_store.get_session(&session_id).await?.expect("session");
+        log.record(format!("after params: {:?}", seen.session.task));
+        assert_eq!(
+            seen.session
+                .task
+                .labels
+                .get(crate::task_operations::EXECUTION_LABEL)
+                .map(String::as_str),
+            Some("script"),
+            "the reader's cache pinned the unlabelled view"
+        );
+
+        // Now runnable, and routed to the EXECUTION path: it claims the
+        // session and reads its operation (which this fixture never created)
+        // — an agent launch would never ask for one.
+        let started = other.start_task(&session_id).await;
+        log.record(format!("start after params -> {started:?}"));
+        let error = started.expect_err("the fixture's operation does not exist");
+        assert!(
+            format!("{error:#}").contains(operation_id),
+            "the session was not routed to its operation: {error:#}"
+        );
+        let row = DbSessionStore::for_database(db.as_ref(), &tenant)
+            .get(&session_id)
+            .await?
+            .expect("session row");
+        assert_eq!(
+            row.status, "provisioning",
+            "the execution path claims the session"
+        );
+        assert!(
+            other.running_tasks.read().await.is_empty(),
+            "no agent was launched"
+        );
+        Ok(())
+    }
+
+    /// The AGENT path is exclusive too, and refuses a session the database
+    /// binds as a script/workflow operation's execution whatever its labels
+    /// say (defence in depth behind the atomic insert above).
+    #[tokio::test]
+    async fn the_agent_path_claims_exclusively_and_refuses_an_operations_execution_session()
+    -> anyhow::Result<()> {
+        let mut log = crate::sub_session_workspace::tests::TestLog::new("agent-path-claim");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let tenant = TenantContext::default();
+
+        // Claimed by another executor first: this one starts nothing.
+        let claimed = store.create_session(&make_request()).await?.pop().expect("session");
+        assert!(
+            store.claim_queued_session(&claimed).await?,
+            "the first claim wins"
+        );
+        let outcome = executor.start_task(&claimed).await;
+        log.record(format!("claimed elsewhere -> {outcome:?}"));
+        outcome?;
+        assert!(
+            executor.running_tasks.read().await.is_empty(),
+            "an agent started for a session another executor claimed"
+        );
+
+        // A queued agent-labelled session that a script operation binds as
+        // its execution.
+        let task = TaskId("bound-execution-task".to_string());
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a workflow task".to_string(),
+                workspace_path: None,
+                created_by_user_id: None,
+            })
+            .await?;
+        let bound = store.create_session(&make_request()).await?.pop().expect("session");
+        let operation_id = "op_00112233445566778899aabbccddeeff";
+        let operation = crate::task_operations::StoredOperation {
+            store_version: crate::task_operations::STORE_VERSION,
+            record: ah_rest_api_contract::workflow::OperationRecord {
+                contract_version: 1,
+                id: operation_id.to_string(),
+                task_id: task.0.clone(),
+                key: "build".to_string(),
+                scope: ah_rest_api_contract::workflow::OperationScope::default(),
+                kind: ah_rest_api_contract::workflow::OperationKind::Script,
+                status: ah_rest_api_contract::workflow::OperationStatus::Running,
+                input_digest: "sha256:x".to_string(),
+                request: serde_json::json!({}),
+                revision: 1,
+                attempts: 1,
+                session_id: Some(bound.clone()),
+                execution_contract: None,
+                result: None,
+                error: None,
+                receipts: Vec::new(),
+                pinned: None,
+                created_by: ah_rest_api_contract::workflow::OperationCaller {
+                    role: "manager".to_string(),
+                    subject: "manager:t".to_string(),
+                },
+                created_at: "2026-10-10T00:00:00+00:00".to_string(),
+                updated_at: "2026-10-10T00:00:00+00:00".to_string(),
+                settled_at: None,
+            },
+            events: Vec::new(),
+            dispatch_claim: None,
+            next_event_seq: 0,
+            stored_revision: None,
+            execution_report: None,
+            effect_nonce: None,
+        };
+        ah_local_db::TaskOperationStore::new(db.as_ref(), &tenant)
+            .insert(&operation.to_row().map_err(anyhow::Error::msg)?, 16)
+            .await?;
+        let refused = executor.start_task(&bound).await;
+        log.record(format!("bound execution session -> {refused:?}"));
+        let error = refused.expect_err("an operation's execution session never runs an agent");
+        assert!(
+            format!("{error:#}").contains(operation_id)
+                && format!("{error:#}").contains("as an agent"),
+            "unexpected refusal: {error:#}"
+        );
+        assert!(
+            executor.running_tasks.read().await.is_empty(),
+            "no agent was launched"
         );
         Ok(())
     }

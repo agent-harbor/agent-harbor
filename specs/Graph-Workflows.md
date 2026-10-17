@@ -3,8 +3,10 @@
 <!-- cspell:words fixpoint -->
 
 > **Status:** ◐ Versioned contracts and the shared durable operation API are
-> implemented (GW1, `session` operations); script/workflow/integration/wait
-> operations, graph authoring, execution, and the WebUI are proposed.
+> implemented (GW1, `session` operations), and so are `script`, `workflow`,
+> `integration` and `wait` operations with their receipts, reconciliation and
+> wait-event buffer (GW2); graph authoring, execution, and the WebUI are
+> proposed.
 
 ## Overview
 
@@ -66,21 +68,42 @@ and materialized round/instance state in the WebUI.
 Extend `@agent-harbor/sdk` with durable operations for sessions, scripts, workflow
 invocations, integration actions, observations, and waits. `startOperation`,
 `readOperation`, `listOperations`, `waitOperation`, `operationEvents`,
-`cancelOperation`, and `resumeOperation` are exported by `@agent-harbor/sdk`
-and the Python `agent_harbor` wrapper; the server executes the `session` kind
-today and refuses the other kinds before recording anything
-(`unsupported_operation_kind`). [status:implemented] The script example below
-is the GW2 shape:
+`cancelOperation`, `resumeOperation` and `reconcileOperation`, with
+`deliverWaitEvent` and `listWaitEvents` for the wait-event buffer, are exported
+by `@agent-harbor/sdk` and the Python `agent_harbor` wrapper. The server
+executes `session`, `script`, `workflow`, `integration` and `wait`
+operations, and advertises in `contracts.operations.kinds` the ones it can
+run:
+
+- `script` and `workflow` need a local executor, so a read-only replay server
+  does not advertise them. A hosted deployment does not either: it runs every
+  session on one of the organization's own executors, never on the server
+  ([Hosted session placement](Hosted-Tenant-Isolation.md#hosted-session-placement)),
+  and the executor protocol can only ask an executor to run an agent, not an
+  operation's pinned program
+  ([hosted operations cannot run scripts or workflows on an executor](../issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org)).
+  The sub-session path refuses an execution session there (`501`) before
+  anything is recorded, so none is ever placed on an executor as an agent.
+- `integration` is offered only by single-tenant (local, single-operator)
+  servers; see the `integration` bullet below for why multi-tenant
+  deployments refuse it.
+- Any kind a server does not advertise — `observation` everywhere, until
+  custom observation workflows arrive with trigger bindings — is refused
+  before anything is recorded (`unsupported_operation_kind`).
+
+[status:implemented] A script
+operation, as both SDKs accept it (the SDK reads `scripts/verify.mjs`, pins
+its bytes by digest and sends them):
 
 ```typescript
-const operation = await sdk.startOperation({
+const { operation } = await sdk.startOperation({
   key: 'verify/round-2',
   kind: 'script',
   asset: 'scripts/verify.mjs',
   input: { revision: cutSha },
   outputSchema: VerificationResult,
 });
-const result = await sdk.waitOperation(operation.id);
+const result = await sdk.waitOperation(operation);
 ```
 
 - Resolve `key` within the task/run and pinned definition revision. A retry returns
@@ -106,8 +129,9 @@ const result = await sdk.waitOperation(operation.id);
   after creating it is stopped whichever replicas survive. The sweep is
   background work on every plane: on hosted PostgreSQL it runs as the product
   background login, which reads `task_operations` through one SELECT-only
-  policy admitting operations past `pending`, always for the session's own
-  organization ([Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)). `blocked`
+  policy admitting operations past `pending` — only their identifying, status
+  and bound-session columns, never the document — always for the session's
+  own organization ([Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)). `blocked`
   (placement) and `deferred` (budget) operations are settled but resumable;
   only `succeeded` carries a result. [status:implemented]
 - Share existing session supervision, parentage, resource cleanup, placement,
@@ -115,6 +139,155 @@ const result = await sdk.waitOperation(operation.id);
   envelope or acquire broader credentials.
 - Validate input/output schemas at operation boundaries. Failed, skipped,
   deferred, or blocked operations supply no successful result.
+- A `script` operation carries its asset's bytes, interpreter (`node`,
+  `python`, `bash`, `sh`) and `sha256:` digest; a digest that does not match
+  the bytes is `asset_unavailable` before anything is recorded, and the bytes
+  are part of the operation's identity. A `workflow` operation names a
+  command registered in the server configuration
+  (`[operations.workflow-commands]`: program, interpreter, fixed arguments,
+  input/output schemas, `idempotent`); the program's digest is pinned when the
+  operation is created (`OperationRecord.pinned`), and a program changed since
+  is `asset_unavailable` at execution. Both run as EXECUTION sessions of the
+  task (server-owned `sdk.execution` label, roles `script`/`workflow` that no
+  SDK route can mint, no model-token reservation), admitted through
+  `create_sub_session` like any sub-session and claimed by the task executor
+  with a compare-and-swap on the session row, so two executors over one
+  database run each attempt once. A session's row and its launch parameters
+  (the prompt and labels that decide how it runs) commit in one transaction,
+  and an executor treats a queued session as runnable only once its launch
+  parameters are durable and routes it by them, so no replica — whatever its
+  cache holds — can see an execution session without its label and start an
+  agent for it; the agent path claims by the same compare-and-swap and refuses
+  a session the database binds as a `script`/`workflow` operation's
+  execution. The executor plans from the operation's
+  durable record, never from the workspace; runs the program contained in the
+  task's workspace with an environment built from nothing (no provider key,
+  SDK token or server variable), sandboxed through `ah sandbox` whenever the
+  task's sessions are and refused when that is impossible; passes input as
+  `AH_OPERATION_INPUT` and takes the result only from the JSON file
+  `AH_OPERATION_OUTPUT` names; and enforces `timeoutSeconds`. Exiting 0 is not
+  success on its own: the result is checked at the boundary (missing:
+  `output_missing`, invalid: `output_schema_violation`). While the program
+  runs the executor renews a lease on the operation's row
+  (`operation_execution_lease`); a run whose lease lapses before it reports was
+  interrupted. One that never started, or is declared `idempotent`, is
+  attempted again (at most three times); any other is `blocked` with
+  `effect_ambiguous`. An executor that finds its lease taken stops its program.
+  [status:implemented]
+- An `integration` operation names an action registered in the server
+  configuration (`[operations.integration-actions]`: HTTP URL and method,
+  static headers, the environment variable holding its bearer token, the
+  header carrying the operation's idempotency key, whether the receiver is
+  `idempotent`, a `reconcile-url` lookup, timeout and response limit); the
+  request supplies only `input`, so a payload cannot choose a target or a
+  credential. Each send is claimed first; a received answer is recorded as an
+  `effect_performed` receipt (non-2xx is `execution_failed`, never retried);
+  a request that never connected is `dispatch_failed`. An effect whose answer
+  was lost — the sender timed out, or stopped holding the claim — is
+  recovered only as the registration declares: re-sent under the same key to
+  an idempotent receiver, or looked up (`200` performed, `404` not performed
+  and sent once more); otherwise the operation is `blocked` with
+  `effect_ambiguous`. `POST /{operationId}/reconcile` (`performed` with a
+  validated result, or `notPerformed` to attempt again) resolves it and is
+  recorded as a receipt naming the role; `resume` refuses it. Redirects are
+  never followed. [status:implemented]
+
+  The registry is the OPERATOR's: its actions are the operator's endpoints and
+  its bearer tokens come from the server's environment. That is sound only
+  where every task belongs to that operator, so only single-tenant servers
+  perform integrations. A multi-tenant deployment neither advertises nor
+  accepts the kind, and refuses to start with
+  `[operations.integration-actions]` configured: per-organization actions need
+  organization-scoped credentials released through the credential system
+  ([Trigger Bindings](Trigger-Bindings.md#authority-revisions-and-replay):
+  "Resolve source credentials through the credential system"), and the
+  execution-profile `credential-refs` that release them are owned by
+  [Execution Profiles](Execution-Profiles.md) and delivered by milestones WA4
+  and WA5 of
+  [Workspace and Execution Profiles](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org),
+  which have not landed. The hosted vault cannot stand in for them: it is
+  zero-knowledge ([Platform Login and Credential Sync](Platform-Login-and-Credential-Sync.md)),
+  so the server cannot read an organization's secrets to send them.
+  [status:implemented]
+
+- A `wait` operation suspends on a deadline, a wait event, another
+  operation of the task (which must already exist, so waits form no cycle), or
+  a person's answer, holding no agent process. Events are delivered to
+  `POST /api/v1/tasks/{taskId}/wait-events` (`event`, `eventId`, optional
+  `correlation`, `payload`) and buffered in `task_wait_events`: the same
+  `eventId` is recognised (`200`), with other content refused (`409`), a full
+  buffer (`[operations] wait-event-buffer`) is a retryable `429
+event_buffer_full`, and events older than `wait-event-retention-seconds` are
+  purged. An event wait's registration — the event it matches, when it
+  registered, its timeout horizon — is written by the operation's insert, so
+  it is durable before any buffered event is examined. Every event goes to the
+  EARLIEST-registered wait that can take it, enforced by the consuming
+  statement itself: a wait consumes the oldest matching event only when no
+  wait registered before it (unsettled, holding no event, matching that
+  event's name and correlation, and whose horizon admits it) could take it
+  instead, so which replica evaluates which wait first changes nothing. A
+  wait consumes at most one event and an event serves at most one wait (a
+  unique index), and a consumed-but-unrecorded event is the one recovery
+  records. `timeoutSeconds` (at most a year) fails a wait with
+  `wait_timed_out` and ignores events received after it. A human-response
+  wait raises a feedback request on the task's channel, stamped with a nonce
+  recorded with its claim so a takeover finds it rather than raising another;
+  with a timeout, the request carries the wait's expiry (`expiresAt`, and the
+  timeout as its `timeout`), so the person sees how long the question is open
+  and an answer after it is refused as an answer to an expired request
+  (`409`, decided by the feedback store's own write, so an answer whose
+  request expires, is withdrawn or is answered after the endpoint's checks is
+  still a `409` — or a `200` replay when the identical answer is the one
+  recorded — never a server error). A wait that times out
+  withdraws its open question BEFORE it gives up: the withdrawal is
+  conditional on the request still being pending, so either it lands first
+  (the question leaves its channel, a later answer is a `409`, the wait times
+  out) or the answer did (and is the wait's result, by the request's own
+  `answered_at`, never `updated_at`). A cancelled wait withdraws its question
+  too. [status:implemented]
+- Operations progress whether or not anyone reads them. Reading an operation
+  brings it up to date, and so does the **operation progress driver** every
+  replica runs: a startup pass and then one every
+  `operation_progress_interval` (default 5 s; `[operations]
+progress-interval-millis`) that brings every unsettled operation of every
+  organization as far forward as a read would. Deadlines and timeouts fire,
+  buffered events reach the wait registered first, timed-out questions are
+  withdrawn, a dispatch claim a stopped replica left is taken over (its
+  session found by label, or the attempt dispatched again once its lease
+  lapsed), an unraised question is raised, an execution whose executor
+  stopped renewing its lease is retried or blocked, and an effect whose
+  answer was lost is reconciled as its registration declares — within one
+  interval of becoming due, with no client polling. There is no leader: every
+  write a pass makes is the compare-and-swap a request makes, every effect it
+  performs is claimed first with a lease, an event is consumed by one
+  conditional update and a question is withdrawn only while pending, so
+  passes on several replicas (and requests racing them) converge and never
+  act twice. A pass has two halves with two authorities, as the hosted
+  organization-deletion sweeper does
+  ([Hosted Tenant Isolation](Hosted-Tenant-Isolation.md), `org_deletion_jobs`):
+  a read-only scan lists the unsettled operations of every organization on
+  the background database — on a real-hosted deployment the product
+  background login (`ah_session_delivery_worker`), through one SELECT-only
+  policy over unsettled `task_operations` rows that `ah-migrate` converges,
+  reading only their organization, task, id, status and creation time —
+  and then each operation is advanced with request authority, on the request
+  database in transactions signed for that operation's own organization,
+  exactly as a request of that organization reading it would advance it. The
+  background login therefore holds no write authority on operations and none
+  at all on wait events, and the driver's writes stay under the forced tenant
+  floor. [status:implemented]
+- An event goes to the earliest-registered wait that can take it, so a later
+  wait can find the event it waits for held back for an earlier wait nobody
+  has evaluated since the event arrived. Reading the later wait still brings
+  it up to date: the read first brings forward the earlier wait holding the
+  event (the earliest-registered one that could take it; a bounded number per
+  read, to a bounded depth), which takes its event or settles, and then
+  consumes the next one for the wait being read — whichever wait is read, and
+  in whatever order the waits were registered. A wait that has claimed a
+  matching event but not yet recorded it (another replica is between the
+  claim and the record, or stopped there) is brought forward the same way —
+  a read-back of its own claim, never a second consumption — so a read that
+  returns has seen the event served. [status:implemented]
 - A program may invoke operations imperatively; graph constructors emit operation
   specifications. Both paths reach one admission and execution implementation.
 - Keep existing `spawnSession`, `putGraph`, CLI routers, and directive protocols
@@ -132,12 +305,14 @@ REST operations under `/api/v1/tasks/{taskId}/operations` support create
 (`POST`), list (`GET`, `?runId=`/`?status=`), read (`GET /{operationId}`),
 wait (`GET /{operationId}/wait?timeoutMs=`, at most 60 s per call, returning
 once the operation is settled), events (`GET /{operationId}/events`), and the
-explicit lifecycle actions `POST /{operationId}/cancel` and
-`POST /{operationId}/resume`. Creation carries the stable operation key and the
-`contractVersion` it was written against; a replay returns `200` with
-`disposition: "existing"`, conflicting requests return `409`. Creation,
-cancel, and resume are gated to `{manager, supervisor}` like `putGraph`; reads
-are open to every session of the task. Lifecycle mutations require the
+explicit lifecycle actions `POST /{operationId}/cancel`,
+`POST /{operationId}/resume` and `POST /{operationId}/reconcile`. Creation
+carries the stable operation key and the `contractVersion` it was written
+against; a replay returns `200` with `disposition: "existing"`, conflicting
+requests return `409`. Creation, cancel, resume, reconcile and wait-event
+delivery are gated to `{manager, supervisor}` like `putGraph`; reads (and the
+wait-event list, `GET /api/v1/tasks/{taskId}/wait-events`) are open to every
+session of the task. Lifecycle mutations require the
 operation's ETag in `If-Match`. Operations are rows of the `task_operations`
 relation in the server database ([State Persistence](State-Persistence.md)),
 never files in the task workspace, which the task's own agents can write:
@@ -149,8 +324,14 @@ and on PostgreSQL the inserts of one task serialize on a transaction-scoped
 advisory lock, so concurrent creates under READ COMMITTED cannot overshoot it
 ([Durable Execution State and HA](Durable-Execution-State-and-HA.md)). Hosted
 PostgreSQL holds the relation under the forced tenant floor with request
-SELECT/INSERT/UPDATE, and the product background login reads settled and
-running operations for the orphan sweep and nothing else
+SELECT/INSERT/UPDATE. The product background login reads, across
+organizations, only what the orphan sweep (operations past `pending`) and the
+progress driver's scan (unsettled operations) decide on: a column-level
+SELECT of the identifying, status and timestamp columns
+(`HOSTED_BACKGROUND_OPERATION_COLUMNS`: organization, task, operation id,
+status, bound session, creation time), never the operation document, its
+claims, leases or wait registration. Everything else about an operation is
+read and written only inside a transaction signed for its own organization
 ([Hosted Tenant Isolation](Hosted-Tenant-Isolation.md)).
 [status:implemented]
 
@@ -164,7 +345,8 @@ SDKs negotiate against it before sending a request. Errors are typed
 `policy_violation`, `role_forbidden`, `operation_key_conflict`,
 `operation_not_found`, `precondition_failed`, `invalid_lifecycle_transition`,
 `session_not_adoptable`, `placement_unsatisfied`, `budget_exhausted`,
-`dispatch_failed`, `execution_failed`, `cancelled`, `operation_limit_exceeded`)
+`dispatch_failed`, `execution_failed`, `cancelled`, `operation_limit_exceeded`,
+`effect_ambiguous`, `wait_timed_out`, `event_buffer_full`, `not_registered`)
 and carry `field`, `supported`, `violations`, `unmet`, `budget`, or the
 conflicting digests as data. [status:implemented]
 
@@ -262,6 +444,7 @@ Preserve completed rounds and their evidence when submitting the next round.
 - Default outward actions to no automatic retry. Declare idempotency or a
   reconciliation operation for safe recovery; ambiguous effects block pending
   reconciliation. Script exit alone cannot certify an external effect.
+  [status:implemented] for operations (GW2, above); graph nodes reuse them.
 - Preserve command-specific completion gates. Milestone closure still uses its
   integrity checks; review gates count only successful distinct reviewers.
   General automations complete on their declared validated output predicate;
@@ -271,6 +454,11 @@ Preserve completed rounds and their evidence when submitting the next round.
   repeat nodes never claim convergence because their budget ran out.
 - Script stdout is data/log output. Engine directives are interpreted only on
   explicitly trusted router channels, not arbitrary node output or trigger data.
+  [status:implemented] for operations: an execution's stdout and stderr are
+  recorded as session log events, its result is the schema-checked JSON of its
+  output file, and integration answers and event payloads are results — all
+  reach callers only as typed data over the operation API, never on a
+  directive channel.
 
 ### Graph authoring lifecycle
 
@@ -405,6 +593,61 @@ GW1 (versioned contracts and the shared durable operation API):
   and the operation methods in [index.ts](../js-libs/sdk/src/index.ts).
   Python SDK: [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
 
+GW2 (script, workflow, integration and wait operations):
+
+- Contracts — the four request kinds, `ScriptAsset`/`ScriptInterpreter` and
+  `bytes_digest`, `WaitUntil`, `PinnedExecution`, `ReconcileOperationRequest`,
+  the wait-event types, the new receipts, events and error codes:
+  [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs).
+- Pure rules — execution reports and interruption, retry and ambiguity,
+  reconcile, waits:
+  [task_operations.rs](../crates/ah-rest-server/src/task_operations.rs).
+- Dispatch of every kind, effect recovery, waits, `reconcile`, the
+  wait-event routes, and the operation progress driver
+  (`drive_unsettled_operations`, `spawn_progress_driver`, the request and
+  background `OperationBackend`s; the kinds a deployment advertises,
+  `executable_kinds`):
+  [handlers/operations.rs](../crates/ah-rest-server/src/handlers/operations.rs);
+  the refusal of an integration registry on a multi-tenant boot,
+  `validate_security_config` in
+  [server.rs](../crates/ah-rest-server/src/server.rs); the expiry a
+  question's answer is held to, `respond_to_feedback` in
+  [handlers/feedback.rs](../crates/ah-rest-server/src/handlers/feedback.rs);
+  outbound HTTP effects:
+  [operation_effects.rs](../crates/ah-rest-server/src/operation_effects.rs);
+  the configuration registry of commands and actions:
+  [operation_registry.rs](../crates/ah-rest-server/src/operation_registry.rs).
+- The executor's half — plan, contained run, lease, report:
+  [operation_execution.rs](../crates/ah-rest-server/src/operation_execution.rs),
+  wired into the task executor's `start_execution_session` in
+  [executor.rs](../crates/ah-rest-server/src/executor.rs); the contained
+  process runner `AgentProcessHandle::spawn_contained` in
+  [process.rs](../crates/ah-core/src/agent_executor/process.rs); execution
+  sessions admitted by `SpawnSubSessionRequest::for_execution` in
+  [handlers/sdk.rs](../crates/ah-rest-server/src/handlers/sdk.rs).
+- Storage — migration `20261016900001_gw2_operations` (SQLite and
+  PostgreSQL): the execution lease columns and the immutable wait
+  registration on `task_operations`
+  ([task_operations.rs](../crates/ah-local-db/src/task_operations.rs):
+  `WaitRegistration`, `for_background`, the progress reader
+  `unsettled_after`), the wait-event buffer with its
+  first-registered-first-served consumption
+  ([task_wait_events.rs](../crates/ah-local-db/src/task_wait_events.rs)), and
+  `feedback_requests.answered_at` with the store's refusal of an answer past
+  `expires_at` ([models.rs](../crates/ah-local-db/src/models.rs)). Their
+  hosted posture — the request authority and the background login's progress
+  policies and column grants — is converged in
+  [ah-migrate](../crates/ah-migrate/src/lib.rs)
+  (`TASK_OPERATIONS_REQUEST_PRIVILEGES`, `TASK_WAIT_EVENTS_REQUEST_PRIVILEGES`)
+  and checked at the real-hosted boot
+  (`validate_real_hosted_task_operations_posture`,
+  `validate_real_hosted_task_wait_events_posture` in
+  [dependencies.rs](../crates/ah-rest-server/src/dependencies.rs)).
+- SDKs: [workflow-contract.ts](../js-libs/sdk/src/workflow-contract.ts),
+  [index.ts](../js-libs/sdk/src/index.ts) (`pinScriptAsset`,
+  `reconcileOperation`, `deliverWaitEvent`, `listWaitEvents`) and
+  [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
+
 ## Key Integration Tests
 
 - [`e2e_gw_operation_contract_and_idempotency`](../crates/ah-rest-server/tests/gw_operations.rs)
@@ -448,6 +691,72 @@ GW1 (versioned contracts and the shared durable operation API):
   login, stops exactly the orphan of a settled operation — not the
   execution, not the session of a pending operation, not another
   organization's session naming the same operation id.
+- [`e2e_gw_script_action_and_wait_recovery`](../crates/ah-rest-server/tests/gw_script_action_wait.rs)
+  (GW2) runs read-only and executor replicas over one database, real task
+  executors running pinned programs, n8n- and IFTTT-shaped local HTTP
+  endpoints, the real feedback API and both SDKs as processes. It verifies
+  role-filtered discovery; typed script results, replay without a second run,
+  digest and size refusals, failures, schema violations, missing and
+  unparsable results, timeouts and cancel; directive-shaped stdout and results
+  executing nothing and returning as data; the execution environment
+  (workspace, private home, nothing inherited); registered workflow commands
+  with their schemas, refusal when unregistered, and refusal of a program
+  changed after it was pinned; integration effects with their credential and
+  idempotency key, typed non-2xx, unreachable and oversized answers, in-line
+  ambiguity, and crash windows recovered by idempotent re-send (by exactly one
+  of two racing replicas), by lookup (performed, and not performed then sent)
+  or blocked until reconciled (performed, and not performed); deadlines,
+  buffered and late events, (conflicting) redelivery, concurrent deliveries
+  and waits across replicas consuming each event once, a consumed-but-unrecorded
+  event recovered, schema-refused payloads, timeouts, the buffer limit,
+  operation waits, and human-response waits including their crash windows,
+  cancel and timeout; an executor crash mid-run leaving a non-idempotent
+  script blocked until reconciled and an idempotent one retried on a new
+  executor; and two executors over one database running each execution once.
+  It checks the recoveries a READ performs, with the progress driver turned
+  down.
+- [`e2e_gw_operation_progress_without_polling`](../crates/ah-rest-server/tests/gw_script_action_wait.rs)
+  (GW2) runs the same kinds of replicas with the progress driver on and reads
+  no operation, observing each outcome in the database: a deadline fires; an
+  event goes to the wait registered first even when a client reads the later
+  wait first, and the next event to the later wait; effects a replica left in
+  doubt are re-sent under the idempotency key (deduplicated), looked up and
+  found performed (not re-sent), or blocked as ambiguous; a timed-out question
+  — which carried the wait's expiry — is withdrawn and its late answer refused
+  with `409`, while one answered in time succeeds; and an executor crash
+  leaves the non-idempotent script blocked and the idempotent one retried to
+  success on another executor.
+- [`hosted_operation_progress_driver_acts_under_rls_and_refuses_integrations`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  boots the real hosted server over the converged forced-RLS catalog: a
+  configuration registering integration actions is refused at boot, `GET /sdk`
+  offers only `session` and `wait`, an `integration` request is refused
+  before anything is recorded; `session` operations' sub-sessions are placed
+  on the organization's connected executor; and, with no operation read, the
+  background login's driver fires a deadline, serves two events to two waits in
+  registration order, times out an event wait in another organization, and
+  withdraws a timed-out question (whose late answer is then refused).
+- [`test_task_wait_events_signed_request_role_pg`](../crates/ah-rest-server/tests/support/task_wait_events_signed_request.rs)
+  drives the wait-event buffer and the execution lease through the real
+  hosted request login on PostgreSQL under forced RLS: racing redeliveries
+  buffer one event, the quota holds under a burst, racing waits consume each
+  event once and one wait consumes one event, the database serves an event to
+  the earliest-registered wait whichever asks first, the purge deletes as the
+  request login, a lease renewal survives an older compare-and-swap, and
+  another organization reads, consumes, renews and plants nothing.
+- `migrator_forces_tenant_isolation_on_task_operations` and
+  `migrator_forces_tenant_isolation_on_task_wait_events`
+  ([platform ah-migrate-hosted migration_pg.rs](../platform/crates/ah-migrate-hosted/tests/migration_pg.rs))
+  prove `ah-migrate` converges both relations to the forced tenant floor with
+  their exact request authority and exactly the background login's progress
+  policies and column-level SELECT, repairs seeded RLS, policy, column and ACL
+  drift, that the real request login cannot reach another organization's
+  rows, and that the real background login reads only the scan's columns of
+  the rows its policies admit (never an operation document) and writes
+  nothing on either relation.
+  `hosted_server_refuses_drifted_task_operations` and
+  `hosted_server_refuses_drifted_task_wait_events`
+  ([hosted_rls_boot.rs](../crates/ah-rest-server/tests/hosted_rls_boot.rs))
+  prove the real-hosted boot refuses each drift of that posture.
 - Unit tests in [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs),
   [task_operations.rs](../crates/ah-rest-server/src/task_operations.rs),
   [the store](../crates/ah-local-db/src/task_operations.rs),

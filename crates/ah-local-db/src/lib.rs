@@ -61,6 +61,7 @@ pub mod shards;
 pub mod share_grants;
 pub mod starting_point_selection;
 pub mod task_operations;
+pub mod task_wait_events;
 pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
@@ -90,6 +91,14 @@ pub enum Error {
 
     #[error("Generic database error: {0}")]
     Generic(String),
+
+    /// The row's current state refuses this write — decided by the write's own
+    /// predicate, so it holds even when the caller checked the row first and
+    /// the state changed in between (for example an answer to a feedback
+    /// request that expired, was withdrawn or was answered meanwhile). The
+    /// write changed nothing; callers map it to a conflict, not a failure.
+    #[error("Conflict: {0}")]
+    Conflict(String),
 }
 
 impl Error {
@@ -243,9 +252,16 @@ pub use share_grants::{
 /// compare-and-swap on its revision, so every replica of a fleet agrees on
 /// which one owns a dispatch.
 pub use task_operations::{
-    DispatchClaim, HOSTED_SWEEP_POLICY, HOSTED_SWEEP_POLICY_PREDICATE, InsertOutcome,
-    LabelledSession, TaskOperationFilter, TaskOperationRow, TaskOperationStore,
-    TaskOperationSweepReader,
+    DispatchClaim, ExecutionLease, HOSTED_BACKGROUND_OPERATION_COLUMNS, HOSTED_PROGRESS_POLICY,
+    HOSTED_PROGRESS_POLICY_PREDICATE, HOSTED_SWEEP_POLICY, HOSTED_SWEEP_POLICY_PREDICATE,
+    InsertOutcome, LabelledSession, SweptOperation, TaskOperationFilter, TaskOperationRow,
+    TaskOperationStore, TaskOperationSweepReader, UnsettledOperation, WaitRegistration,
+};
+/// Buffered wait events (Graph-Workflows GW2): delivered once per (task,
+/// event id), consumed once per event and at most once per wait, by
+/// conditional writes the database decides.
+pub use task_wait_events::{
+    DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
@@ -569,6 +585,7 @@ pub use models::{
     LoginRequestStore,
     LoginStatus,
     MAX_PERSISTED_RECIPE_TOML_BYTES,
+    PendingSessionInsert,
     PersistedStartingPointBacking,
     PublishZfsStartingPointClosure,
     RecordLayer3ProjectImageArtifactParams,

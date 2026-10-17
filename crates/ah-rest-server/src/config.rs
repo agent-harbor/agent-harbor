@@ -843,6 +843,39 @@ pub struct ServerConfig {
     /// bounds how late a push reaches the workspace log.
     pub workspace_feed_sweep_interval: std::time::Duration,
 
+    /// How often each replica's operation progress driver advances every
+    /// unsettled operation (`specs/Graph-Workflows.md` §"Shared operation
+    /// API", GW2).
+    ///
+    /// Reading an operation advances it, but nothing may depend on a client
+    /// reading: a wait's deadline or timeout, the takeover of a claim a
+    /// stopped replica left, the recovery of an interrupted execution or an
+    /// ambiguous effect, and the delivery of a buffered event to the wait
+    /// registered first all happen within one interval of becoming due, on
+    /// whichever replica's pass gets there first
+    /// ([`crate::handlers::operations::drive_unsettled_operations`]). Every
+    /// action a pass takes is the same compare-and-swap (and, for effects,
+    /// the same leased claim) a request takes, so concurrent passes never act
+    /// twice.
+    pub operation_progress_interval: std::time::Duration,
+
+    /// How long an executor's lease on a running `script`/`workflow`
+    /// operation is honoured without renewal (`specs/Graph-Workflows.md`
+    /// §"Shared operation API", GW2).
+    ///
+    /// The executor running the operation's execution session renews the
+    /// lease on the operation's row every third of this period. An execution
+    /// whose lease lapsed before it reported an outcome was interrupted — its
+    /// executor crashed or was cut off — and every replica can see it from
+    /// the database: the operation is retried if repeating it is safe, and
+    /// blocked as an ambiguous effect otherwise.
+    pub operation_execution_lease: std::time::Duration,
+
+    /// The workflow commands and integration actions operations may invoke,
+    /// and the wait-event buffer's limits (`[operations]`; see
+    /// [`crate::operation_registry`]).
+    pub operations: crate::operation_registry::OperationsConfig,
+
     /// Test-support seam into the operation dispatch's in-doubt windows
     /// ([`crate::task_operations::OperationDispatchProbe`]). `None` outside
     /// the tests of those races.
@@ -850,9 +883,30 @@ pub struct ServerConfig {
     #[doc(hidden)]
     pub operation_dispatch_probe:
         Option<std::sync::Arc<dyn crate::task_operations::OperationDispatchProbe>>,
+
+    /// Test-support seam into a feedback answer's window between the
+    /// handler's checks and the store's write
+    /// ([`crate::handlers::feedback::FeedbackRespondProbe`]). `None` outside
+    /// the tests of that race.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub feedback_respond_probe:
+        Option<std::sync::Arc<dyn crate::handlers::feedback::FeedbackRespondProbe>>,
 }
 
 impl ServerConfig {
+    /// Whether this configuration selects the REAL-HOSTED platform surface:
+    /// a multi-tenant deployment serving the DB-backed platform router over a
+    /// forced-RLS PostgreSQL request pool, whose background work runs on the
+    /// separate restricted worker login (`AH_WORKER_DATABASE_URL`). Topology
+    /// only; fail-closed security validation separately rejects a
+    /// non-PostgreSQL backend.
+    pub fn is_real_hosted(&self) -> bool {
+        self.platform.enabled
+            && self.deployment_mode == DeploymentMode::MultiTenant
+            && !self.platform.local_identity_fixtures_enabled
+    }
+
     /// Compose the canonical webhook URL Telegram will call when M4's
     /// transport-switch handler flips a row to `webhook`.  Returns
     /// `None` when [`Self::public_base_url`] is unset; callers in that
@@ -1073,8 +1127,13 @@ impl Default for ServerConfig {
             operation_dispatch_lease: DEFAULT_OPERATION_DISPATCH_LEASE,
             operation_orphan_sweep_interval: DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL,
             workspace_feed_sweep_interval: DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL,
+            operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
+            operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
+            operations: crate::operation_registry::OperationsConfig::default(),
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
+            #[cfg(feature = "test-support")]
+            feedback_respond_probe: None,
         }
     }
 }
@@ -1093,6 +1152,18 @@ pub const DEFAULT_OPERATION_ORPHAN_SWEEP_INTERVAL: std::time::Duration =
 /// reaches the workspace log within a minute, and an idle repository costs
 /// one `git ls-remote` a minute.
 pub const DEFAULT_WORKSPACE_FEED_SWEEP_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// Default value for [`ServerConfig::operation_progress_interval`]: a wait's
+/// deadline or timeout fires, and an interrupted run or abandoned dispatch is
+/// recovered, within a few seconds of becoming due.
+pub const DEFAULT_OPERATION_PROGRESS_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Default value for [`ServerConfig::operation_execution_lease`]: an executor
+/// renews it every 20 s, so a crashed executor's run is recognised as
+/// interrupted within a minute.
+pub const DEFAULT_OPERATION_EXECUTION_LEASE: std::time::Duration =
     std::time::Duration::from_secs(60);
 
 /// Default value for [`ServerConfig::max_branded_bots_per_tenant`].
@@ -1608,6 +1679,11 @@ pub struct TomlConfig {
     /// `[inbound-email]`: inbound address model and inbound message API limits.
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
+
+    /// `[operations]`: registered workflow commands and integration actions,
+    /// and the operation execution and wait-event limits.
+    #[serde(default)]
+    pub operations: Option<crate::operation_registry::TomlOperationsConfig>,
 }
 
 /// Server section of TOML config
@@ -1949,7 +2025,36 @@ impl ServerConfig {
                 source: e,
             })?;
 
-        Ok(self.merge_toml(&toml_config))
+        let mut config = self.merge_toml(&toml_config);
+        // The operations registry is validated as a whole, and an invalid one
+        // refuses the configuration: registering part of it would grant
+        // authority nobody wrote down.
+        if let Some(operations) = toml_config.operations.as_ref() {
+            config.operations = crate::operation_registry::OperationsConfig::from_toml(operations)
+                .map_err(|message| ConfigError::Invalid {
+                    path: path.to_string(),
+                    message,
+                })?;
+            if let Some(seconds) = operations.execution_lease_seconds {
+                if seconds == 0 {
+                    return Err(ConfigError::Invalid {
+                        path: path.to_string(),
+                        message: "operations.execution-lease-seconds must be positive".to_string(),
+                    });
+                }
+                config.operation_execution_lease = std::time::Duration::from_secs(seconds);
+            }
+            if let Some(millis) = operations.progress_interval_millis {
+                if millis == 0 {
+                    return Err(ConfigError::Invalid {
+                        path: path.to_string(),
+                        message: "operations.progress-interval-millis must be positive".to_string(),
+                    });
+                }
+                config.operation_progress_interval = std::time::Duration::from_millis(millis);
+            }
+        }
+        Ok(config)
     }
 
     /// Merge TOML configuration into this config, returning a new config.
@@ -2156,6 +2261,9 @@ pub enum ConfigError {
         #[source]
         source: toml::de::Error,
     },
+
+    #[error("Invalid configuration in '{path}': {message}")]
+    Invalid { path: String, message: String },
 }
 
 #[cfg(test)]

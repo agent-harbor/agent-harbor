@@ -866,16 +866,54 @@ pub async fn create_feedback_for_task(
     Path(task_id): Path<String>,
     Json(request): Json<CreateFeedbackRequest>,
 ) -> ServerResult<Json<CreateFeedbackResponse>> {
+    let (record, origin) = create_task_feedback(&state, &tenant_ctx, &task_id, &request).await?;
+    let id_str = record.id.0.to_string();
+    let attachments = request.attachments.as_deref();
+    let links = build_feedback_links(
+        &task_id,
+        &id_str,
+        &record.content_dir,
+        request.feedback_type,
+        attachments,
+    );
+
+    Ok(Json(CreateFeedbackResponse {
+        id: id_str,
+        task_id,
+        status: db_to_contract_status(&record.status),
+        links,
+        origin: Some(origin),
+        delivery: crate::feedback_channels::recorded_delivery(&record),
+    }))
+}
+
+/// Create a feedback request on `task_id` and deliver it on the task's origin
+/// channel — the whole of `POST /tasks/{id}/feedback` short of the response.
+///
+/// Shared with the human-response `wait` operation
+/// (`handlers::operations`), so a wait raises exactly the request a Manager
+/// would: the same validation, the same recorded origin (refused, never
+/// defaulted, when the task has none), the same channel delivery.
+pub(crate) async fn create_task_feedback(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &CreateFeedbackRequest,
+) -> ServerResult<(
+    FeedbackRequestRecord,
+    ah_rest_api_contract::channels::ChannelOrigin,
+)> {
     request.validate_contract().map_err(ServerError::BadRequest)?;
+    let task_id = task_id.to_string();
 
     // The request returns on the channel its task arrived on. The origin is
     // resolved now and stored on the request, so delivery and retraction read
     // a recorded fact; a task with no recorded origin is refused rather than
     // given one (specs/Communication-Channels.md § "Channel Symmetry").
-    let delivery_ctx = crate::feedback_channels::FeedbackDeliveryContext::from_state(&state);
+    let delivery_ctx = crate::feedback_channels::FeedbackDeliveryContext::from_state(state);
     let origin = crate::feedback_channels::resolve_feedback_origin(
         &delivery_ctx,
-        &tenant_ctx,
+        tenant_ctx,
         &task_id,
         request.origin.as_ref(),
     )
@@ -901,35 +939,17 @@ pub async fn create_feedback_for_task(
         origin: Some(origin_json),
     };
 
-    let store = FeedbackRequestStore::for_database(state.db.as_ref(), &tenant_ctx);
+    let store = FeedbackRequestStore::for_database(state.db.as_ref(), tenant_ctx);
     let record = store.create(&params).await?;
     let record = crate::feedback_channels::deliver(
         &delivery_ctx,
-        &tenant_ctx,
+        tenant_ctx,
         &record,
         &origin,
         request.surface_needs(),
     )
     .await?;
-
-    let id_str = record.id.0.to_string();
-    let attachments = request.attachments.as_deref();
-    let links = build_feedback_links(
-        &task_id,
-        &id_str,
-        &record.content_dir,
-        request.feedback_type,
-        attachments,
-    );
-
-    Ok(Json(CreateFeedbackResponse {
-        id: id_str,
-        task_id,
-        status: db_to_contract_status(&record.status),
-        links,
-        origin: Some(origin),
-        delivery: crate::feedback_channels::recorded_delivery(&record),
-    }))
+    Ok((record, origin))
 }
 
 /// List feedback requests for a task.
@@ -999,6 +1019,98 @@ pub async fn get_feedback(
     Ok(Json(record_to_response(&record)))
 }
 
+/// Test-support seam into an answer's window between [`respond_to_feedback`]'s
+/// checks (pending, not past its expiry) and the feedback store's write.
+///
+/// The race the endpoint must survive — the request expiring, being withdrawn
+/// or being answered by someone else in between — happens between two awaits
+/// of one request; a sleep cannot place it there deterministically, a probe
+/// awaited at the window can. Only code can install it
+/// ([`crate::config::ServerConfig::feedback_respond_probe`] is not read from
+/// any configuration file), so although the `test-support` feature is on by
+/// default it is `None` in every server that is not a test of this race.
+#[cfg(feature = "test-support")]
+#[async_trait::async_trait]
+pub trait FeedbackRespondProbe: Send + Sync + std::fmt::Debug {
+    /// The answer to `feedback_id` passed the handler's checks; the store has
+    /// not written it.
+    async fn checked(&self, feedback_id: &str);
+}
+
+/// Whether `current` already records exactly this answer — the same response,
+/// comment and responder — so a retry of it is a replay, not a conflict.
+fn records_identical_answer(
+    current: &FeedbackRequestRecord,
+    response: &serde_json::Value,
+    comment: &Option<String>,
+    responder_user_id: &Option<String>,
+) -> bool {
+    current.status == ah_local_db::FeedbackStatus::Answered
+        && current.response.as_ref() == Some(response)
+        && current.response_comment == *comment
+        && current.responder_user_id == *responder_user_id
+}
+
+/// The answer to a feedback request, written by the store's own conditional
+/// write, or — when that write is refused because the request stopped being
+/// answerable after the handler checked it — the outcome the refusal stands
+/// for: a request `is_replay` accepts (the identical answer already recorded)
+/// is reported as the recorded row, anything else is a `409` naming the
+/// request's state. A refusal is never a `500`: the store decided it
+/// (`specs/Graph-Workflows.md` §"Shared operation API", human-response waits).
+async fn record_answer(
+    store: &FeedbackRequestStore<'_>,
+    fid: FeedbackRequestId,
+    response: &serde_json::Value,
+    comment: &Option<String>,
+    responder_user_id: &Option<String>,
+    is_replay: impl Fn(&FeedbackRequestRecord) -> bool,
+) -> ServerResult<FeedbackRequestRecord> {
+    match store
+        .respond(
+            fid,
+            response.clone(),
+            comment.clone(),
+            responder_user_id.clone(),
+        )
+        .await
+    {
+        Ok(record) => Ok(record),
+        Err(ah_local_db::Error::Conflict(refusal)) => {
+            let current = store
+                .get(fid)
+                .await?
+                .ok_or_else(|| ServerError::FeedbackNotFound(fid.0.to_string()))?;
+            if is_replay(&current) {
+                return Ok(current);
+            }
+            Err(ServerError::Conflict(
+                if current.is_pending() && crate::feedback_channels::is_past_expiry(&current) {
+                    format!(
+                        "Cannot respond to feedback request {}: it expired at {}",
+                        current.id,
+                        current.expires_at.as_deref().unwrap_or_default()
+                    )
+                } else if current.is_pending() {
+                    refusal
+                } else if current.status == ah_local_db::FeedbackStatus::Answered {
+                    format!(
+                        "Cannot respond to feedback request {}: it was answered with a \
+                         different response",
+                        current.id
+                    )
+                } else {
+                    format!(
+                        "Cannot respond to feedback request {}: it is {}",
+                        current.id, current.status
+                    )
+                },
+            ))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Respond to a feedback request.
 ///
 /// POST /api/v1/tasks/{id}/feedback/{fid}/respond
@@ -1061,12 +1173,20 @@ pub async fn respond_to_feedback(
     // A lost success response is safe to retry, but only with the exact
     // source decision that was atomically finalized. A different answer,
     // comment, or authenticated responder is a real conflict.
+    // A request past its `expiresAt` is expired whether or not anything has
+    // recorded that yet (specs/REST-Service/API.md: "After expiry the server
+    // moves the request to `expired`"), and responding to an expired request
+    // is a conflict. The store refuses the write on the same predicate, so an
+    // answer racing the expiry cannot slip in after this check either.
+    if existing.is_pending() && crate::feedback_channels::is_past_expiry(&existing) {
+        return Err(ServerError::Conflict(format!(
+            "Cannot respond to feedback request {}: it expired at {}",
+            existing.id,
+            existing.expires_at.as_deref().unwrap_or_default()
+        )));
+    }
     if !existing.is_pending() {
-        if existing.status == ah_local_db::FeedbackStatus::Answered
-            && existing.response.as_ref() == Some(&response_payload)
-            && existing.response_comment == comment
-            && existing.responder_user_id == responder_user_id
-        {
+        if records_identical_answer(&existing, &response_payload, &comment, &responder_user_id) {
             return Ok(Json(RespondToFeedbackResponse {
                 id: existing.id.0.to_string(),
                 task_id: existing.task_id,
@@ -1082,6 +1202,14 @@ pub async fn respond_to_feedback(
             "Cannot respond to feedback request in '{}' status with different input",
             existing.status
         )));
+    }
+
+    // Everything above is a CHECK; the request can still expire, be withdrawn
+    // or be answered before the write below. The store's conditional write
+    // decides that race (`record_answer`).
+    #[cfg(feature = "test-support")]
+    if let Some(probe) = state.config.feedback_respond_probe.as_ref() {
+        probe.checked(&feedback_id).await;
     }
 
     // A relayed request mirrors one raised on the server the task was handed
@@ -1100,24 +1228,19 @@ pub async fn respond_to_feedback(
             .respond_to_relayed_feedback(&relayed, &request)
             .await
             .map_err(crate::feedback_relay::RemoteFeedbackError::into_server_error)?;
-        let record = match store
-            .respond(
-                fid,
-                response_payload.clone(),
-                comment.clone(),
-                responder_user_id.clone(),
-            )
-            .await
-        {
-            Ok(record) => record,
-            // The relay may have settled the mirror with this very answer
-            // between the forward and this write; that is success, not a
-            // conflict.
-            Err(error) => match store.get(fid).await? {
-                Some(current) if current.status == ah_local_db::FeedbackStatus::Answered => current,
-                _ => return Err(error.into()),
-            },
-        };
+        // The relay may have settled the mirror between the forward and this
+        // write. The server running the task accepted THIS answer, so an
+        // answered mirror (which the relay records without a responder) is
+        // this answer, not a conflict.
+        let record = record_answer(
+            &store,
+            fid,
+            &response_payload,
+            &comment,
+            &responder_user_id,
+            |current| current.status == ah_local_db::FeedbackStatus::Answered,
+        )
+        .await?;
         return Ok(Json(RespondToFeedbackResponse {
             id: record.id.0.to_string(),
             task_id: record.task_id,
@@ -1134,14 +1257,17 @@ pub async fn respond_to_feedback(
     }
 
     let Some(session_id) = existing.session_id.as_deref() else {
-        let record = store
-            .respond(
-                fid,
-                response_payload.clone(),
-                comment.clone(),
-                responder_user_id,
-            )
-            .await?;
+        let record = record_answer(
+            &store,
+            fid,
+            &response_payload,
+            &comment,
+            &responder_user_id,
+            |current| {
+                records_identical_answer(current, &response_payload, &comment, &responder_user_id)
+            },
+        )
+        .await?;
         return Ok(Json(RespondToFeedbackResponse {
             id: record.id.0.to_string(),
             task_id: record.task_id,
@@ -1302,14 +1428,7 @@ pub async fn withdraw_feedback(
         )));
     }
 
-    // A stale announcement sends the user to a request that no longer exists:
-    // take it off whichever channel carried it, recorded with the withdrawal.
-    let record = crate::feedback_channels::withdraw(
-        &crate::feedback_channels::FeedbackDeliveryContext::from_state(&state),
-        &tenant_ctx,
-        existing,
-    )
-    .await?;
+    let record = withdraw_task_feedback(&state, &tenant_ctx, existing).await?;
 
     Ok(Json(WithdrawFeedbackResponse {
         id: record.id.0.to_string(),
@@ -1317,6 +1436,25 @@ pub async fn withdraw_feedback(
         status: db_to_contract_status(&record.status),
         message: Some("Feedback request withdrawn successfully".to_string()),
     }))
+}
+
+/// Withdraw a pending feedback request and take its announcement off
+/// whichever channel carried it (a stale announcement sends the user to a
+/// request that no longer exists), recorded with the withdrawal.
+///
+/// Shared with the human-response `wait` operation, which withdraws the
+/// request it raised when the wait is cancelled or times out.
+pub(crate) async fn withdraw_task_feedback(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    existing: FeedbackRequestRecord,
+) -> ServerResult<FeedbackRequestRecord> {
+    crate::feedback_channels::withdraw(
+        &crate::feedback_channels::FeedbackDeliveryContext::from_state(state),
+        tenant_ctx,
+        existing,
+    )
+    .await
 }
 
 /// Record the speculative exploration of a request's candidate answers.

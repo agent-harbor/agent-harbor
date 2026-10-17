@@ -1620,6 +1620,34 @@ impl crate::session_git_state::Store for SessionStore {
     }
 }
 
+/// A session row written inside an open transaction, waiting for its launch
+/// parameters (see [`SessionStore::insert_pending`]). Committing is the only
+/// way to publish the row; dropping it rolls the row back.
+pub struct PendingSessionInsert<'a> {
+    org_id: String,
+    session_id: String,
+    tx: sqlx::Transaction<'a, Any>,
+}
+
+impl PendingSessionInsert<'_> {
+    /// Write `launch_params` in the session row's transaction and commit both,
+    /// returning the launch-parameters row id.
+    pub async fn commit_with_launch_params(
+        mut self,
+        launch_params: &TaskLaunchParamsRecord,
+    ) -> crate::Result<i64> {
+        if launch_params.session_id != self.session_id {
+            return Err(crate::Error::generic(format!(
+                "launch parameters for session {} cannot be recorded with session {}",
+                launch_params.session_id, self.session_id
+            )));
+        }
+        let id = insert_launch_params_on(self.tx.as_mut(), &self.org_id, launch_params).await?;
+        self.tx.commit().await?;
+        Ok(id)
+    }
+}
+
 /// Database-native filters for the bounded session-list monitoring path.
 ///
 /// The REST contract owns pagination, while this type keeps the persistence
@@ -1944,6 +1972,54 @@ impl SessionStore {
         self.insert_on(tx.as_mut(), record).await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Insert a new session record together with its launch parameters, in
+    /// ONE transaction.
+    ///
+    /// A `queued` session is visible to every executor polling the shared
+    /// database the moment its row commits, and its labels — what decides how
+    /// it is launched (an operation's execution session runs its pinned
+    /// program, never an agent) — live in its launch parameters. Committed
+    /// separately, an executor could claim the session between the two and
+    /// launch it without its labels.
+    pub async fn insert_with_launch_params(
+        &self,
+        record: &SessionRecord,
+        launch_params: &TaskLaunchParamsRecord,
+    ) -> crate::Result<i64> {
+        if launch_params.session_id != record.id {
+            return Err(crate::Error::generic(format!(
+                "launch parameters for session {} cannot be recorded with session {}",
+                launch_params.session_id, record.id
+            )));
+        }
+        self.insert_pending(record)
+            .await?
+            .commit_with_launch_params(launch_params)
+            .await
+    }
+
+    /// The first half of [`Self::insert_with_launch_params`]: write the
+    /// session row inside a transaction that is NOT committed yet, so nothing
+    /// outside it can see the row until [`PendingSessionInsert::commit_with_launch_params`]
+    /// writes the launch parameters in the same transaction and commits both.
+    ///
+    /// Split only so a caller can observe the moment between the two writes
+    /// (the REST server's test-support insert probe, which proves that no
+    /// other replica can see the session there). Dropping the pending insert
+    /// rolls the row back.
+    pub async fn insert_pending(
+        &self,
+        record: &SessionRecord,
+    ) -> crate::Result<PendingSessionInsert<'_>> {
+        let mut tx = self.begin_operation().await?;
+        self.insert_on(tx.as_mut(), record).await?;
+        Ok(PendingSessionInsert {
+            org_id: self.tenant.org_id().as_str().to_string(),
+            session_id: record.id.clone(),
+            tx,
+        })
     }
 
     /// [`Self::insert`] on a caller-owned connection, normally the session
@@ -2301,6 +2377,23 @@ impl SessionStore {
         let result = query.execute(tx.as_mut()).await?;
         tx.commit().await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// Move a session from status `from` to `to`, only if it is still in
+    /// `from`. Returns whether this call made the change.
+    ///
+    /// A compare-and-swap on the status column
+    /// ([`Self::compare_and_set_status`]): of two executors claiming the same
+    /// queued session — two daemons over one database — exactly one sees
+    /// `true` and starts it (Graph-Workflows GW2: an execution session runs
+    /// its program at most once per attempt).
+    pub async fn transition_status(
+        &self,
+        session_id: &str,
+        from: &str,
+        to: &str,
+    ) -> crate::Result<bool> {
+        self.compare_and_set_status(session_id, &[from], to).await
     }
 
     /// Mark persisted `running` sessions for this tenant as stopped.
@@ -3070,6 +3163,45 @@ impl<'a> RecordingsIndexStore<'a> {
     }
 }
 
+/// Insert one launch-parameters row for `org_id` on `conn` (inside the
+/// caller's tenant transaction). Shared by [`TaskLaunchParamsStore::insert`]
+/// and [`SessionStore::insert_with_launch_params`].
+async fn insert_launch_params_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    record: &TaskLaunchParamsRecord,
+) -> crate::Result<i64> {
+    let tenant_id_expression = if crate::db_time::conn_is_postgres(conn) {
+        "CAST(? AS UUID)"
+    } else {
+        "?"
+    };
+    let template = format!(
+        r#"
+        INSERT INTO task_launch_params (org_id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
+        VALUES ({tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+        "#
+    );
+    let sql = portable_conn(conn, &template);
+    let row = sqlx::query(&sql)
+        .bind(org_id)
+        .bind(&record.session_id)
+        .bind(&record.prompt)
+        .bind(&record.repo_url)
+        .bind(&record.branch)
+        .bind(&record.commit)
+        .bind(&record.delivery)
+        .bind(record.instances)
+        .bind(&record.labels)
+        .bind(record.browser_automation)
+        .bind(&record.browser_profile)
+        .bind(&record.chatgpt_username)
+        .bind(&record.codex_workspace)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
 /// Database operations for task launch parameters (legacy).
 pub struct TaskLaunchParamsStore<'a> {
     pool: &'a AnyPool,
@@ -3126,36 +3258,7 @@ impl<'a> TaskLaunchParamsStore<'a> {
         conn: &mut sqlx::AnyConnection,
         record: &TaskLaunchParamsRecord,
     ) -> crate::Result<i64> {
-        let tenant_id_expression = if crate::db_time::conn_is_postgres(&mut *conn) {
-            "CAST(? AS UUID)"
-        } else {
-            "?"
-        };
-        let template = format!(
-            r#"
-            INSERT INTO task_launch_params (org_id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
-            VALUES ({tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-            "#
-        );
-        let sql = portable_conn(&mut *conn, &template);
-        let row = sqlx::query(&sql)
-            .bind(self.tenant.org_id().as_str())
-            .bind(&record.session_id)
-            .bind(&record.prompt)
-            .bind(&record.repo_url)
-            .bind(&record.branch)
-            .bind(&record.commit)
-            .bind(&record.delivery)
-            .bind(record.instances)
-            .bind(&record.labels)
-            .bind(record.browser_automation)
-            .bind(&record.browser_profile)
-            .bind(&record.chatgpt_username)
-            .bind(&record.codex_workspace)
-            .fetch_one(&mut *conn)
-            .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+        insert_launch_params_on(conn, self.tenant.org_id().as_str(), record).await
     }
 
     /// Get task launch parameters by session ID.
@@ -3921,6 +4024,11 @@ pub struct FeedbackRequestRecord {
     /// human answered. Platform-Analytics PM0 attributes human-response latency
     /// to the RESPONDER via this column (not the task owner).
     pub responder_user_id: Option<String>,
+    /// When the request was answered (ISO 8601). Set by the transition to
+    /// `answered` and never afterwards, so — unlike `updated_at`, which
+    /// delivery bookkeeping rewrites — it says when the answer was given.
+    /// `None` until answered.
+    pub answered_at: Option<String>,
     /// The channel the request is delivered on: the JSON `ChannelOrigin` its
     /// task arrived on, copied when the request was created. `None` only on
     /// requests created before origins were recorded.
@@ -4196,12 +4304,13 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(origin AS TEXT) AS origin, \
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
              CAST(relayed_from AS TEXT) AS relayed_from, \
-             CAST(exploration AS TEXT) AS exploration"
+             CAST(exploration AS TEXT) AS exploration, \
+             CAST(answered_at AS TEXT) AS answered_at"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration"
+             origin, channel_delivery, relayed_from, exploration, answered_at"
         }
     }
 
@@ -4455,7 +4564,9 @@ impl<'a> FeedbackRequestStore<'a> {
                 r#"
             UPDATE feedback_requests
             SET status = ?, response = {json_expression}, response_comment = ?,
-                updated_at = {timestamp_expression}, responder_user_id = ?
+                updated_at = {timestamp_expression}, responder_user_id = ?,
+                answered_at = CASE WHEN ? = 'answered' AND status <> 'answered'
+                                   THEN {timestamp_expression} ELSE answered_at END
             WHERE id = ? AND org_id = {org_expression}
               AND delivery_operation_id IS NULL
             "#,
@@ -4467,6 +4578,8 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&response_comment)
             .bind(&now)
             .bind(&responder_user_id)
+            .bind(status.to_string())
+            .bind(&now)
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
@@ -5353,9 +5466,10 @@ impl<'a> FeedbackRequestStore<'a> {
             &format!(
                 "UPDATE feedback_requests SET status = 'answered', \
                  response = {json_expression}, response_comment = ?, responder_user_id = ?, \
-                 updated_at = {timestamp_expression} \
+                 updated_at = {timestamp_expression}, answered_at = {timestamp_expression} \
                  WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
-                   AND delivery_operation_id IS NULL"
+                   AND delivery_operation_id IS NULL \
+                   AND (expires_at IS NULL OR expires_at > {timestamp_expression})"
             ),
         );
         let affected = sqlx::query(&sql)
@@ -5363,15 +5477,18 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(response_comment)
             .bind(responder_user_id)
             .bind(&now)
+            .bind(&now)
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
+            .bind(&now)
             .execute(tx.as_mut())
             .await?
             .rows_affected();
         if affected != 1 {
             let _ = tx.rollback().await;
-            return Err(crate::Error::generic(format!(
-                "Cannot respond to feedback request {id}: it is not pending or has a durable delivery reservation"
+            return Err(crate::Error::Conflict(format!(
+                "Cannot respond to feedback request {id}: it is not pending, has expired, or has a \
+                 durable delivery reservation"
             )));
         }
         let record = self
@@ -5462,7 +5579,8 @@ impl<'a> FeedbackRequestStore<'a> {
             channel_delivery: channel_delivery_str.and_then(|s| serde_json::from_str(&s).ok()),
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
-            delivery_operation_state: row.try_get(22)?,
+            answered_at: row.try_get(22)?,
+            delivery_operation_state: row.try_get(23)?,
         })
     }
 }
@@ -7190,6 +7308,66 @@ mod tests {
         assert!(!grouped.contains_key("session-unrequested"));
     }
 
+    /// A session and its launch parameters (which carry its labels) are
+    /// recorded together or not at all: an executor polling for queued
+    /// sessions must never find one without its labels.
+    #[tokio::test]
+    async fn a_session_is_recorded_together_with_its_launch_parameters() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        let params_store = TaskLaunchParamsStore::new(db.pool(), &tenant_ctx);
+        test_insert_minimal_session_row(
+            db.pool(),
+            "template-session",
+            tenant_ctx.org_id().as_str(),
+        )
+        .await
+        .expect("insert template session");
+        let mut record = session_store
+            .get("template-session")
+            .await
+            .expect("read template session")
+            .expect("template session exists");
+        record.id = "labelled-session".to_string();
+        let params = TaskLaunchParamsRecord {
+            id: 0,
+            session_id: "labelled-session".to_string(),
+            prompt: "run the operation".to_string(),
+            repo_url: None,
+            branch: None,
+            commit: None,
+            delivery: None,
+            instances: None,
+            labels: Some(r#"{"sdk.execution":"script"}"#.to_string()),
+            browser_automation: 0,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        };
+
+        // Parameters naming another session are refused, and nothing is
+        // recorded.
+        let mismatched = TaskLaunchParamsRecord {
+            session_id: "some-other-session".to_string(),
+            ..params.clone()
+        };
+        assert!(session_store.insert_with_launch_params(&record, &mismatched).await.is_err());
+        assert!(session_store.get("labelled-session").await.unwrap().is_none());
+
+        session_store
+            .insert_with_launch_params(&record, &params)
+            .await
+            .expect("record the session with its launch parameters");
+        assert!(session_store.get("labelled-session").await.unwrap().is_some());
+        let stored = params_store
+            .get_by_session("labelled-session")
+            .await
+            .unwrap()
+            .expect("the launch parameters are recorded with the session");
+        assert_eq!(stored.labels, params.labels);
+    }
+
     #[tokio::test]
     async fn mark_running_sessions_stopped_reconciles_only_running_rows() {
         let db = setup_test_db().await;
@@ -8475,6 +8653,83 @@ mod tests {
         assert_eq!(updated.response_comment, Some("approved".to_string()));
     }
 
+    /// `answered_at` records when an answer was given, and an answer to a
+    /// request whose `expires_at` has passed is refused by the store itself.
+    #[tokio::test]
+    async fn test_feedback_request_records_answered_at_and_refuses_an_expired_answer() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        let tenant_ctx = TenantContext::default();
+        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let create = |expires_at: Option<String>| CreateFeedbackRequestParams {
+            task_id: "test-task".to_string(),
+            feedback_type: FeedbackType::Question,
+            question: "Ship it?".to_string(),
+            options: None,
+            attachments: None,
+            context: None,
+            session_id: None,
+            content_dir: None,
+            timeout: Some("60s".to_string()),
+            expires_at,
+            origin: None,
+        };
+        let in_time = feedback_store
+            .create(&create(Some(
+                (chrono::Utc::now() + chrono::Duration::minutes(5))
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(in_time.answered_at, None);
+        let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let answered = feedback_store
+            .respond(in_time.id, serde_json::json!("yes"), None, None)
+            .await
+            .unwrap();
+        let answered_at = chrono::DateTime::parse_from_rfc3339(
+            answered.answered_at.as_deref().expect("answered_at is recorded"),
+        )
+        .unwrap();
+        assert!(answered_at >= before && answered_at <= chrono::Utc::now());
+        // Later bookkeeping moves `updated_at`, never `answered_at`.
+        let touched = feedback_store
+            .update(
+                in_time.id,
+                &UpdateFeedbackRequestParams {
+                    status: None,
+                    response: None,
+                    response_comment: Some("noted".to_string()),
+                    responder_user_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(touched.answered_at, answered.answered_at);
+
+        let expired = feedback_store
+            .create(&create(Some(
+                (chrono::Utc::now() - chrono::Duration::seconds(1))
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string(),
+            )))
+            .await
+            .unwrap();
+        let refused = feedback_store
+            .respond(expired.id, serde_json::json!("too late"), None, None)
+            .await;
+        // Refused as a CONFLICT (typed), not a generic failure: callers map
+        // it to 409.
+        assert!(
+            matches!(&refused, Err(crate::Error::Conflict(detail)) if detail.contains("has expired")),
+            "an answer after expires_at is refused as a conflict: {refused:?}"
+        );
+        let still = feedback_store.get(expired.id).await.unwrap().unwrap();
+        assert_eq!(still.status, FeedbackStatus::Pending);
+        assert_eq!(still.answered_at, None);
+    }
+
     #[tokio::test]
     async fn test_feedback_request_cannot_respond_twice() {
         let db = setup_test_db().await;
@@ -9512,6 +9767,7 @@ mod tests {
             updated_at: "2025-01-01".to_string(),
             expires_at: None,
             responder_user_id: None,
+            answered_at: None,
             delivery_operation_id: None,
             delivery_operation_state: None,
             origin: None,

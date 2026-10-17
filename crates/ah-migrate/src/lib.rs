@@ -391,14 +391,27 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 12] = [
 /// foreign key's cascade), so the request role gets no DELETE; the text key
 /// has no sequence.
 ///
-/// Unlike the class R relations above, one worker has a consumer: the
-/// operation orphan sweep, which runs on the product background login
-/// (`ah_session_delivery_worker`) across organizations. It gets SELECT and
-/// nothing else, through the one named policy
-/// [`ah_local_db::HOSTED_SWEEP_POLICY`] whose predicate
-/// ([`ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE`]) admits only operations
-/// past `pending` — the only ones the sweep acts on. The platform worker it
-/// inherits from gets nothing. The real-hosted boot check
+/// Unlike the class R relations above, the product background login
+/// (`ah_session_delivery_worker`) has two consumers across organizations, and
+/// both only READ, each through one SELECT-only policy scoped to that login:
+///
+/// * the operation orphan sweep reads operations past `pending`
+///   ([`ah_local_db::HOSTED_SWEEP_POLICY`],
+///   [`ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE`]);
+/// * the operation progress driver's scan lists unsettled operations
+///   ([`ah_local_db::HOSTED_PROGRESS_POLICY`],
+///   [`ah_local_db::HOSTED_PROGRESS_POLICY_PREDICATE`]). Every write the
+///   driver then makes runs on the request login, in a transaction signed for
+///   the operation's own organization, as the hosted organization-deletion
+///   sweeper does — so the background login needs no write authority here.
+///
+/// The login holds a column-level SELECT of exactly
+/// [`ah_local_db::HOSTED_BACKGROUND_OPERATION_COLUMNS`] — the identifying,
+/// status, bound-session and creation columns both passes decide on — and
+/// nothing else: no table-wide SELECT, so the cross-organization read never
+/// reaches an operation's document, claim, lease or wait registration, which
+/// only a transaction signed for the operation's organization reads. The
+/// platform worker it inherits from gets nothing. The real-hosted boot check
 /// (`validate_real_hosted_task_operations_posture`) asserts the same.
 const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 
@@ -432,6 +445,22 @@ const TASK_OPERATIONS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE";
 /// boot check (`validate_real_hosted_workspace_feed_events_posture`)
 /// asserts the same posture.
 const WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT";
+
+/// `task_wait_events`: the events delivered to a task for its `wait`
+/// operations (Graph-Workflows.md, "Shared operation API").
+/// `TaskWaitEventStore` (the REST wait-event and operation handlers, and the
+/// operation progress driver acting for one organization) buffers a delivery,
+/// consumes an event for a wait by conditional UPDATE, lists a task's events,
+/// and purges events past the retention horizon by DELETE inside delivery,
+/// each statement in the owning org's signed tenant transaction, so the
+/// request role gets all four privileges. The text key has no sequence.
+///
+/// No worker principal has a consumer — the progress driver consumes events
+/// with request authority signed for the wait's organization — so neither
+/// worker receives any authority, as for the class R relations above.
+/// Maintenance keeps its gated SELECT. The real-hosted boot check
+/// (`validate_real_hosted_task_wait_events_posture`) asserts the same.
+const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELETE";
 
 /// Product genesis tenant relations that no hosted serving path reads or
 /// writes, so no serving principal gets any authority on them. Each takes the
@@ -1868,9 +1897,11 @@ async fn converge_session_delivery_policy(
                 }
 
                 // Task operations: request traffic owns them in signed org
-                // transactions; the orphan sweep reads settled operations on
-                // the background login, SELECT only, through one named policy.
-                // See `TASK_OPERATIONS_REQUEST_PRIVILEGES`.
+                // transactions — the progress driver's writes included; on the
+                // background login the orphan sweep reads operations past
+                // `pending` and the progress driver's scan lists unsettled
+                // ones, SELECT only, each through one named policy. See
+                // `TASK_OPERATIONS_REQUEST_PRIVILEGES`.
                 let task_operations = format!("{schema}.\"task_operations\"");
                 converge_forced_tenant_isolation(
                     transaction.as_mut(),
@@ -1883,12 +1914,40 @@ async fn converge_session_delivery_policy(
                 sqlx::raw_sql(&format!(
                     "CREATE POLICY {sweep_policy} ON {task_operations} \
                        FOR SELECT TO {delivery_worker} USING ({sweep_predicate}); \
+                     CREATE POLICY {progress_policy} ON {task_operations} \
+                       FOR SELECT TO {delivery_worker} USING ({progress_predicate}); \
                      GRANT {TASK_OPERATIONS_REQUEST_PRIVILEGES} ON TABLE {task_operations} \
                        TO {request}; \
-                     GRANT SELECT ON TABLE {task_operations} TO {delivery_worker}; \
+                     GRANT SELECT ({background_columns}) ON TABLE {task_operations} \
+                       TO {delivery_worker}; \
                      GRANT SELECT ON TABLE {task_operations} TO {maintenance}",
+                    background_columns =
+                        ah_local_db::HOSTED_BACKGROUND_OPERATION_COLUMNS.join(", "),
                     sweep_policy = ah_local_db::HOSTED_SWEEP_POLICY,
                     sweep_predicate = ah_local_db::HOSTED_SWEEP_POLICY_PREDICATE,
+                    progress_policy = ah_local_db::HOSTED_PROGRESS_POLICY,
+                    progress_predicate = ah_local_db::HOSTED_PROGRESS_POLICY_PREDICATE,
+                ))
+                .execute(transaction.as_mut())
+                .await?;
+
+                // Wait events: request traffic owns them in signed org
+                // transactions — the progress driver's consumes included — and
+                // no worker reaches them. See
+                // `TASK_WAIT_EVENTS_REQUEST_PRIVILEGES`.
+                let task_wait_events = format!("{schema}.\"task_wait_events\"");
+                converge_forced_tenant_isolation(
+                    transaction.as_mut(),
+                    &task_wait_events,
+                    "org_id",
+                    &security_schema,
+                    &maintenance,
+                )
+                .await?;
+                sqlx::raw_sql(&format!(
+                    "GRANT {TASK_WAIT_EVENTS_REQUEST_PRIVILEGES} ON TABLE {task_wait_events} \
+                       TO {request}; \
+                     GRANT SELECT ON TABLE {task_wait_events} TO {maintenance}"
                 ))
                 .execute(transaction.as_mut())
                 .await?;

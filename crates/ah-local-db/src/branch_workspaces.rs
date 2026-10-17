@@ -147,7 +147,7 @@ fn row_to_workspace(row: &sqlx::any::AnyRow) -> Result<BranchWorkspace> {
 /// violates unique constraint" on PostgreSQL). This mirrors
 /// [`crate::scheduled_tasks`]'s helper, which exists for the same reason.
 /// Shared with the other stores whose correctness rests on a unique index
-/// (`session_events`).
+/// (`task_wait_events`, `session_events`).
 pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
     match error {
         sqlx::Error::Database(db) => {

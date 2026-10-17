@@ -95,6 +95,11 @@ const SDK_CAPABILITIES: &[&str] = &[
     "operationEvents",
     "cancelOperation",
     "resumeOperation",
+    // Graph-Workflows GW2: resolving an operation blocked on an ambiguous
+    // external effect, and the wait-event buffer `wait` operations consume.
+    "reconcileOperation",
+    "deliverWaitEvent",
+    "listWaitEvents",
 ];
 
 /// Capabilities only `{manager, supervisor}` may call
@@ -111,6 +116,8 @@ const ROLE_GATED_CAPABILITIES: &[&str] = &[
     "startOperation",
     "cancelOperation",
     "resumeOperation",
+    "reconcileOperation",
+    "deliverWaitEvent",
 ];
 
 /// The roles the gated capabilities are open to.
@@ -156,6 +163,14 @@ pub struct SdkLimits {
     operations: usize,
     /// The longest one `waitOperation` call holds the request open.
     operation_wait_ms: u64,
+    /// The largest script asset a `script` operation may carry, in bytes.
+    script_asset_bytes: usize,
+    /// The largest result an execution may write, in bytes.
+    execution_result_bytes: usize,
+    /// The largest wait-event payload accepted, in bytes.
+    wait_event_payload_bytes: usize,
+    /// How many unconsumed wait events this task may buffer.
+    wait_event_buffer: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -274,7 +289,20 @@ pub struct SpawnSubSessionRequest {
     /// callers — the operation dispatcher — set it directly.
     #[serde(skip)]
     pub(crate) server_labels: HashMap<String, String>,
+    /// Set (by the operation dispatcher only) for an operation's EXECUTION
+    /// session: one that runs a pinned script or a registered workflow command
+    /// instead of an agent. The value is the execution role
+    /// ([`EXECUTION_ROLES`]); like `server_labels`, nothing on the wire can
+    /// write it.
+    #[serde(skip)]
+    pub(crate) execution_role: Option<&'static str>,
 }
+
+/// The roles of execution sessions (`script`, `workflow`). They are not
+/// sub-session roles: no SDK route can mint one ([`validate_sub_session_role`]
+/// refuses them), they spend no model tokens, and an execution session cannot
+/// be adopted, branched or reviewed as agent work.
+pub(crate) const EXECUTION_ROLES: &[&str] = &["script", "workflow"];
 
 /// The server-owned label naming the session whose workspace a continuation
 /// inherited (`workingCopy: "inherit"`).
@@ -374,6 +402,52 @@ impl SpawnSubSessionRequest {
             launch_slot: None,
             execution: None,
             server_labels,
+            execution_role: None,
+        }
+    }
+
+    /// The request a `script` or `workflow` operation dispatches: an
+    /// EXECUTION session, admitted through the same envelope as any
+    /// sub-session — placement inside the task's fleet, the spend lock, the
+    /// parentage checks — and run by the executor from the operation's
+    /// durable record rather than by an agent.
+    ///
+    /// It works in the task's own workspace, in place: the executor provisions
+    /// no copy for it, and the program sees the files the task's sessions see.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_execution(
+        role: &'static str,
+        description: String,
+        parent_session_ids: Vec<String>,
+        metadata: Value,
+        output_schema: Option<Value>,
+        requires: Vec<RequiredFeature>,
+        server_labels: HashMap<String, String>,
+    ) -> Self {
+        Self {
+            role: role.to_string(),
+            prompt: description,
+            agent: None,
+            parent_session_ids,
+            continues_from: None,
+            prompt_prefix: None,
+            labels: HashMap::new(),
+            metadata,
+            timeout_minutes: None,
+            output_schema,
+            // Nobody repairs a program's output: it is validated once, at the
+            // end of the run, by the executor and again at the boundary.
+            output_repair_attempts: None,
+            requires,
+            tier: None,
+            working_copy: Some(SubSessionWorkingCopy::InPlace),
+            workspace: None,
+            launch_slot: None,
+            // An execution session narrows nothing: it runs under its task's
+            // contract as admitted.
+            execution: None,
+            server_labels,
+            execution_role: Some(role),
         }
     }
 
@@ -513,13 +587,14 @@ pub struct SendNotificationResponse {
 
 pub async fn discover_sdk(
     Extension(sdk): Extension<SdkAuthContext>,
+    State(state): State<AppState>,
 ) -> ServerResult<Json<SdkCapabilitiesResponse>> {
     Ok(Json(SdkCapabilitiesResponse {
         version: SDK_VERSION,
         capabilities: capabilities_for_role(&sdk.role),
         task_id: sdk.task_id,
         contracts: ah_rest_api_contract::workflow::sdk_contracts(
-            crate::handlers::operations::EXECUTABLE_KINDS,
+            &crate::handlers::operations::executable_kinds(&state),
         ),
         limits: SdkLimits {
             memory_per_file_bytes: MEMORY_FILE_LIMIT_BYTES,
@@ -528,6 +603,10 @@ pub async fn discover_sdk(
             graph_depth: crate::task_graph::MAX_GRAPH_DEPTH,
             operations: crate::task_operations::MAX_OPERATIONS_PER_TASK,
             operation_wait_ms: crate::task_operations::MAX_WAIT_MILLIS,
+            script_asset_bytes: ah_rest_api_contract::workflow::MAX_SCRIPT_ASSET_BYTES,
+            execution_result_bytes: crate::task_operations::MAX_EXECUTION_RESULT_BYTES,
+            wait_event_payload_bytes: ah_rest_api_contract::workflow::MAX_WAIT_EVENT_PAYLOAD_BYTES,
+            wait_event_buffer: state.config.operations.wait_event_buffer,
         },
     }))
 }
@@ -819,7 +898,28 @@ pub(crate) async fn create_sub_session_admitted(
     // placement"); one with no executor gateway runs nothing.
     let hosted = crate::hosted_placement::refuse_unavailable_execution(&state.config)?
         == crate::hosted_placement::SessionExecution::OrgExecutor;
-    validate_sub_session_role(&request.role)?;
+    match request.execution_role {
+        // An execution session's role is set by the dispatcher, never the
+        // wire, and must be the execution role it names.
+        Some(role) if EXECUTION_ROLES.contains(&role) && request.role == role => {}
+        Some(role) => {
+            return Err(ServerError::Internal(format!(
+                "execution session requested with role '{}' for execution '{role}'",
+                request.role
+            )));
+        }
+        None => validate_sub_session_role(&request.role)?,
+    }
+    if let Some(execution) = request.execution_role.filter(|_| hosted) {
+        // An execution session runs an operation's pinned program, and an
+        // organization's executor can only be asked to run an agent: placed
+        // there, it would run as one. The operation API does not offer these
+        // kinds on a hosted deployment (`executable_kinds`); this refuses any
+        // other way in, before anything is recorded.
+        return Err(ServerError::NotImplemented(format!(
+            "'{execution}' execution sessions on an organization's executor"
+        )));
+    }
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
             "sub-session prompt cannot be empty".to_string(),
@@ -882,25 +982,59 @@ pub(crate) async fn create_sub_session_admitted(
     // what the branch should run. That difference is the `inherit` argument
     // and nothing else. The task's FIRST session is what it inherits, and no
     // admission changes which session is first, so this read needs no lock.
+    //
+    // An execution session runs no agent at all. Its record still carries an
+    // agent choice (the session shape requires one): the task's own, or the
+    // deployment default for a task that names none — a task an `ah exec`
+    // program opened — under a display name saying it runs none. Nothing reads
+    // it to launch anything, and the SDK's session views withhold it
+    // (`crate::placement::redact_tier_backed_agent`).
     let envelope_template = task_sessions(&state, &tenant_ctx, &task_id).await?;
-    let AgentResolution { agent, tier } = resolve_envelope_agent(
-        &state,
-        &task_id,
-        request.agent.as_ref(),
-        request.tier.as_deref(),
-        envelope_template.first().map(|session| &session.agent),
-        "sub-session",
-        "spawnSession",
-    )?;
-    let admitted = admit_into_task_envelope(
-        &state,
-        &tenant_ctx,
-        &task_id,
-        &request.role,
-        &agent.model,
-        "sub-session",
-    )
-    .await?;
+    let AgentResolution { agent, tier } = match request.execution_role {
+        Some(role) => {
+            let mut agent = envelope_template
+                .first()
+                .map(|session| session.agent.clone())
+                .unwrap_or_else(|| configured_default_agent(&state.config.execution));
+            agent.display_name = Some(format!("{role} execution (runs no agent)"));
+            AgentResolution { agent, tier: None }
+        }
+        None => resolve_envelope_agent(
+            &state,
+            &task_id,
+            request.agent.as_ref(),
+            request.tier.as_deref(),
+            envelope_template.first().map(|session| &session.agent),
+            "sub-session",
+            "spawnSession",
+        )?,
+    };
+    let admitted = match request.execution_role {
+        // An execution session runs a script or a registered command, never a
+        // model: its role reserves nothing in either unit, so the placeholder
+        // agent's model is never priced (see `crate::budget::role_estimate`).
+        Some(role) => {
+            admit_with_estimate(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                |unit| crate::budget::role_estimate(unit, role, &agent.model),
+                &format!("a '{role}' execution"),
+            )
+            .await?
+        }
+        None => {
+            admit_into_task_envelope(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                &request.role,
+                &agent.model,
+                "sub-session",
+            )
+            .await?
+        }
+    };
     let existing = &admitted.existing;
 
     // A continuation that inherits its predecessor's workspace. Resolved
@@ -2085,6 +2219,7 @@ async fn advance_graph(
                 launch_slot: None,
                 execution: None,
                 server_labels: HashMap::new(),
+                execution_role: None,
             };
             match create_sub_session(state, tenant_ctx, task_id, request).await {
                 Ok(info) => {
@@ -2159,12 +2294,19 @@ pub(crate) async fn observe_task_sessions(
     state: &AppState,
     sessions: &[Session],
 ) -> HashMap<String, crate::task_operations::ObservedExecution> {
+    observe_task_sessions_in(state.session_store.as_ref(), sessions).await
+}
+
+/// [`observe_task_sessions`] over an explicit session store — the request
+/// store, or the background store the operation progress driver reads
+/// through.
+pub(crate) async fn observe_task_sessions_in(
+    session_store: &dyn crate::models::SessionStore,
+    sessions: &[Session],
+) -> HashMap<String, crate::task_operations::ObservedExecution> {
     let observed_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
-    let mut observed_events = state
-        .session_store
-        .get_session_events_batch(&observed_ids)
-        .await
-        .unwrap_or_default();
+    let mut observed_events =
+        session_store.get_session_events_batch(&observed_ids).await.unwrap_or_default();
     let mut observed = HashMap::with_capacity(sessions.len());
     for session in sessions {
         let mut status = session.status.clone();
@@ -3178,8 +3320,17 @@ pub(crate) async fn task_sessions(
     tenant_ctx: &TenantContext,
     task_id: &str,
 ) -> ServerResult<Vec<Session>> {
-    state
-        .session_store
+    task_sessions_in(state.session_store.as_ref(), tenant_ctx, task_id).await
+}
+
+/// [`task_sessions`] over an explicit session store (see
+/// [`observe_task_sessions_in`]).
+pub(crate) async fn task_sessions_in(
+    session_store: &dyn crate::models::SessionStore,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<Vec<Session>> {
+    session_store
         .list_sessions_for_tenant(
             &FilterQuery {
                 status: None,
@@ -3404,7 +3555,34 @@ pub(crate) async fn admit_into_task_envelope(
     what: &str,
 ) -> ServerResult<TaskAdmission> {
     validate_sub_session_role(role)?;
+    // The reservation in the ceiling's unit. Under a usd ceiling it is priced
+    // at the session's model, and a model the price table does not price is
+    // REFUSED (EP14): its spend could not be bounded, and a blended rate
+    // invented to admit it would report a figure nobody could reconcile.
+    admit_with_estimate(
+        state,
+        tenant_ctx,
+        task_id,
+        |unit| crate::budget::role_estimate(unit, role, model),
+        &format!("a '{role}' {what}"),
+    )
+    .await
+}
 
+/// [`admit_into_task_envelope`] for work whose reservation the caller decides —
+/// an operation's execution session, which spends no model tokens. The lock
+/// and the ceiling check are the same ones.
+///
+/// `estimate` maps the ceiling's unit (known only once the snapshot is read
+/// under the lock) to the reservation in that unit, or to the refusal text for
+/// work whose spend cannot be bounded in it.
+pub(crate) async fn admit_with_estimate(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    estimate: impl FnOnce(crate::budget::BudgetUnit) -> Result<f64, String>,
+    what: &str,
+) -> ServerResult<TaskAdmission> {
     // Admission is SERIALIZED PER TASK, and by a lock the budget owns (M27).
     //
     // The unsafe interleaving is read-snapshot / create-session: two concurrent
@@ -3421,16 +3599,11 @@ pub(crate) async fn admit_into_task_envelope(
 
     let existing = task_sessions(state, tenant_ctx, task_id).await?;
     let budget = task_budget_snapshot_for(state, &existing).await?;
-    // The reservation in the ceiling's unit. Under a usd ceiling it is priced
-    // at the session's model, and a model the price table does not price is
-    // REFUSED here (EP14): its spend could not be bounded, and a blended rate
-    // invented to admit it would report a figure nobody could reconcile.
-    let required =
-        crate::budget::role_estimate(budget.unit, role, model).map_err(ServerError::BadRequest)?;
+    // The reservation in the ceiling's unit, decided by the caller (see
+    // `estimate`).
+    let required = estimate(budget.unit).map_err(ServerError::BadRequest)?;
     if !budget.admits(required) {
-        return Err(ServerError::BudgetExhausted(
-            budget.refuse(required, &format!("a '{role}' {what}")),
-        ));
+        return Err(ServerError::BudgetExhausted(budget.refuse(required, what)));
     }
 
     Ok(TaskAdmission {
@@ -4123,6 +4296,7 @@ mod tests {
             launch_slot: None,
             execution: None,
             server_labels: HashMap::new(),
+            execution_role: None,
         };
 
         let error = spawn_sub_session(
@@ -4242,6 +4416,7 @@ mod tests {
             launch_slot: None,
             execution: None,
             server_labels: HashMap::new(),
+            execution_role: None,
         }
     }
 
@@ -4944,6 +5119,68 @@ mod tests {
         // that trusts the response is not told a different story from the one
         // a supervising agent reads out of the ledger.
         assert_eq!(grandchild.parent_session_ids, vec![child.id.clone()]);
+    }
+
+    /// A hosted deployment that places sessions on the organization's own
+    /// executors refuses an operation's EXECUTION session (`script`/`workflow`)
+    /// with `501`, before anything is recorded: the executor protocol can only
+    /// run an agent, so a placed execution session would run as one
+    /// (`issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org`).
+    /// The operation API does not offer these kinds there; this pins the
+    /// refusal in `create_sub_session` itself, which every admission path —
+    /// the operation dispatcher included — goes through.
+    ///
+    /// @tag ah-rest-server
+    /// @spec specs/Graph-Workflows.md
+    #[tokio::test]
+    async fn a_hosted_org_executor_deployment_refuses_execution_sessions_before_recording() {
+        let task_id = "sdk-hosted-execution-refused";
+        let (mut state, tenant) = structured_result_fixture(task_id).await;
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        state.config.platform.enabled = true;
+        state.config.platform.byo_executor_enabled = true;
+        assert_eq!(
+            crate::hosted_placement::session_execution(&state.config),
+            crate::hosted_placement::SessionExecution::OrgExecutor,
+            "the premise: sessions are placed on the organization's executors"
+        );
+        // Every session row and every launch-parameter row: a refusal that
+        // recorded either half of a session would show up here.
+        let count = |table: &'static str| {
+            let pool = state.db.pool();
+            async move {
+                sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                    .fetch_one(pool)
+                    .await
+                    .unwrap_or_else(|error| panic!("count {table}: {error}"))
+            }
+        };
+        let recorded = || async { (count("sessions").await, count("task_launch_params").await) };
+        let before = recorded().await;
+
+        for role in EXECUTION_ROLES {
+            let mut request = spawn_request(None, &format!("run the pinned {role}"));
+            request.role = (*role).to_string();
+            request.execution_role = Some(*role);
+            let error = create_sub_session(&state, &tenant, task_id, request)
+                .await
+                .expect_err("a hosted execution session must be refused");
+            assert!(
+                matches!(error, ServerError::NotImplemented(_)),
+                "a '{role}' execution session must be refused as not implemented, got {error:?}"
+            );
+            assert_eq!(
+                error.into_response().status(),
+                StatusCode::NOT_IMPLEMENTED,
+                "the '{role}' refusal must be served as 501"
+            );
+        }
+
+        assert_eq!(
+            recorded().await,
+            before,
+            "a refused execution session must record no session row and no launch parameters"
+        );
     }
 
     /// A sub-session may ask for a workspace of its own, and a continuation may

@@ -496,6 +496,10 @@ pub fn role_estimate_tokens(role: &str) -> f64 {
         "research" => 80_000.0,
         "reviewer" | "auditor" => 40_000.0,
         "synthesizer" | "supervisor" | "manager" => 30_000.0,
+        // An operation's execution session runs a script or a registered
+        // command, never a model: it reserves nothing and is charged only what
+        // its own event log measures (nothing).
+        "script" | "workflow" => 0.0,
         ASK_ROLE => DEFAULT_ASK_ESTIMATE_TOKENS,
         // An unknown role is charged the widest estimate rather than the
         // narrowest: a role this table has not met is a role nobody has
@@ -554,8 +558,17 @@ pub fn unpriced_model_refusal(model: &str, what: &str) -> String {
 /// `Err` (with the refusal text) when the ceiling is in `usd` and the table
 /// does not price `model`: work whose cost cannot be bounded is not admitted
 /// under a dollar ceiling.
+///
+/// A role that reserves no tokens (an operation's execution session, which
+/// runs no model) reserves nothing in either unit without consulting the price
+/// table: zero tokens cost zero at any rate, and the placeholder agent such a
+/// session records names a model it never runs, so pricing it would refuse —
+/// or mark unpriced — work that spends nothing.
 pub fn role_estimate(unit: BudgetUnit, role: &str, model: &str) -> Result<f64, String> {
     let tokens = role_estimate_tokens(role);
+    if tokens == 0.0 {
+        return Ok(0.0);
+    }
     match unit {
         BudgetUnit::Tokens => Ok(tokens),
         BudgetUnit::Usd => {
@@ -1138,6 +1151,24 @@ mod tests {
         let refusal = role_estimate(BudgetUnit::Usd, "reviewer", "sonnet").expect_err("unpriced");
         assert!(refusal.contains("'sonnet'"), "{refusal}");
         assert!(refusal.contains("price table"), "{refusal}");
+    }
+
+    #[test]
+    fn an_execution_role_reserves_nothing_in_either_unit_on_any_model() {
+        // An operation's execution session records a placeholder agent whose
+        // model it never runs. Under a usd ceiling that model may be unpriced;
+        // the zero reservation must not consult the table, or a running script
+        // would refuse admission (and mark the task's spend unpriced) for a
+        // model nothing runs.
+        for role in ["script", "workflow"] {
+            for unit in [BudgetUnit::Tokens, BudgetUnit::Usd] {
+                assert_eq!(
+                    role_estimate(unit, role, "sonnet"),
+                    Ok(0.0),
+                    "{role} {unit:?}"
+                );
+            }
+        }
     }
 
     #[test]
