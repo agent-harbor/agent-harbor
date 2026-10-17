@@ -521,13 +521,26 @@ Where the server-side repository LLM policy can enter, and where it cannot.
   =SealInputs<'a>= is where =repo_llm_policy: Option<&'a RepoLlmPolicyInputs>= belongs,
   beside the closure it is derived from.
 
-What the closure already carries, so nothing new has to be fetched for it:
-=ClosureRepository= (=crates/ah-rest-api-contract/src/execution_profiles.rs:350=) is
-={ id, path, url, commit, reasons, in_grant }=, which maps onto =GovernedRepo=
-(=crates/ah-credentials/src/routing.rs:147=) ={ id, remote_url, path, policy_layers }=:
-=url= drives =remote-glob= / =remote-regex=, =path= drives =path-glob= (relative to the
-materialization root -- worth confirming against the rule's own semantics), and =in_grant=
-is the contract's repositories grant, i.e. membership of $\text{RemainingRepos}(S)$.
+What the closure already carries, so nothing new has to be fetched for it. Mind which type:
+=ClosureRepository= (=ah-rest-api-contract/src/execution_profiles.rs:350=, with =in_grant=) is
+the *serialized* form, built after admission. At =admit= the closure is a
+=PlannedClosure= whose =plan= is =ah_project_materializer::protocol::Plan=, so the elements are
+=PlannedRepository= (=crates/ah-project-materializer/src/protocol.rs:211=)
+={ id, path, url, git_ref, commit, depends_on, … }=. That still maps onto =GovernedRepo=
+(=crates/ah-credentials/src/routing.rs:147=) ={ id, remote_url, path, policy_layers }=: =url=
+drives =remote-glob= / =remote-regex= and =path= drives =path-glob=.
+
+The missing =in_grant= is not needed. =apply_repo_llm_policy= already passes the contract's
+grant separately -- =resolve_session_llm_policy(inputs, body.repositories.as_deref(),
+agent.as_deref())= -- so the grant intersection that yields $\text{RemainingRepos}(S)$ happens
+inside, not in the caller.
+
+The three layer readers the server needs all exist, and =config_core::Resolved::layers= is a
+public field: =ah_credentials::routing::routing_layers_from_resolved= (=routing.rs:450=) for
+=[credentials.routing]=, and =repo_policy_layers_from_resolved= (=routing.rs:398=) per
+repository -- it takes =repo_id: Option<&str>= and contributes both that layer's
+=repo.llm-policy= and its =repositories.<id>.llm-policy= membership entry, which is exactly the
+pair this milestone's deliverable names.
 
 The one input the server genuinely does not hold is =configured_accounts=. =ConfiguredAccount=
 (=crates/ah-credentials/src/routing.rs:66=) is ={ agent, name, provider }= -- labels and a
