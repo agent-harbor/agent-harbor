@@ -218,6 +218,29 @@ async fn scope(
 }
 
 /// Preview a launch's execution contract. Pure.
+/// The wire account inventory (`RAR6`) as the policy resolver wants it.
+///
+/// `ConfiguredAccount::provider` is a typed upstream provider, so an unknown
+/// spelling is dropped rather than guessed: a wrong provider would route a
+/// repository to the wrong account, where a missing one only leaves the
+/// `provider` unknown and the account matched by name.
+fn configured_accounts_of(
+    reported: Option<&[ah_rest_api_contract::PreviewConfiguredAccount]>,
+) -> Vec<ah_credentials::routing::ConfiguredAccount> {
+    reported
+        .unwrap_or_default()
+        .iter()
+        .map(|account| ah_credentials::routing::ConfiguredAccount {
+            agent: account.agent.clone(),
+            name: account.name.clone(),
+            provider: account
+                .provider
+                .as_deref()
+                .and_then(ah_config_types::llm_policy::UpstreamLlmProvider::from_id),
+        })
+        .collect()
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/execution-profiles/preview",
@@ -242,12 +265,14 @@ pub async fn preview_execution_profile(
     let workspaces = CatalogWorkspaces::new(&state.db, &caller.org_id, caller.team.as_deref());
     let revisions = StoredRevisions::new(&state.db, &caller.org_id, caller.team.as_deref());
     let planner = ServerPlanner::new(&state, &resolved);
+    let accounts = configured_accounts_of(request.configured_accounts.as_deref());
     let context = PreviewContext {
         config: &config,
         workspaces: &workspaces,
         planner: &planner,
         revisions: Some(&revisions),
         tenancy: tenancy(&state),
+        configured_accounts: &accounts,
         // The server does not see the requester's checkout: which workspace
         // members are parked in its session root, which accounts it holds.
         // A local `ah execution-profile preview` resolves the repository LLM
@@ -321,12 +346,14 @@ pub async fn publish_execution_profile(
         inner: None,
         unavailable: String::new(),
     };
+    let accounts = configured_accounts_of(request.configured_accounts.as_deref());
     let context = PreviewContext {
         config: &config,
         workspaces: &workspaces,
         planner: &planner,
         revisions: None,
         tenancy: tenancy(&state),
+        configured_accounts: &accounts,
         // The server does not see the requester's checkout: which workspace
         // members are parked in its session root, which accounts it holds.
         // A local `ah execution-profile preview` resolves the repository LLM
