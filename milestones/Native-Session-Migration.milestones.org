@@ -286,9 +286,25 @@ sections and a =<root>=-parameterized layout table; the agy watcher module docs
 and the =session_watchers= location table describe both roots and both
 transcripts; =infer_agent_type_from_path= recognizes the structural
 =brain/<id>/.system_generated/logs/transcript{,_full}.jsonl= tail under any
-root. The live recorder still tails the lossy =transcript.jsonl=; recorded as
-[[file:../issues/2026-10-16-the-agy-recorder-tails-the-lossy-transcript.org][the-agy-recorder-tails-the-lossy-transcript]]
-rather than changed here (its ownership chain is keyed on that path).
+root. The live recorder was left tailing the lossy =transcript.jsonl= here (its
+ownership chain was keyed on that path) and recorded as the issue
+=issues/2026-10-16-the-agy-recorder-tails-the-lossy-transcript.org=.
+
+Resolved on 2026-10-17 (issue deleted): =recorder_ingest.rs= accepts both
+transcripts for classification and ownership, and
+=collapse_antigravity_transcripts= keeps one per conversation per scan: the
+file already being tailed, else =transcript_full.jsonl=, else
+=transcript.jsonl= with a lossy-recording warning. The precedence is
+=agy_session::source::preferred_transcript_in_logs_dir=, which
+=transcript_in_logs_dir= now uses too. A conversation with either transcript in
+the pre-spawn baseline stays ineligible. A =transcript_full.jsonl= that appears
+after recording started on =transcript.jsonl= is reported and ignored, so no
+step is duplicated or lost. Write-pacing evidence (structure only) is in the
+research doc §"Which transcript is lossy". Tests:
+=antigravity_classification_and_ownership_accept_either_transcript=,
+=antigravity_discovery_keeps_one_transcript_per_conversation=,
+=antigravity_recorder_tails_the_full_transcript_once=,
+=antigravity_recorder_falls_back_and_ignores_a_late_full_transcript=.
 
 Suite state on 2026-10-16 (=just test-rust-package-focused ah-cli --test
 session_migration_cli=): 17 run, 13 passed; T4, T5, T6 and T10 still failed then
@@ -306,6 +322,7 @@ for AntiGravity and resolved by its ID.
 - crates/ah-cli/src/session_file_cmd.rs - resolve_session_inputs, discovery, JSONL sniffing, parse-failure summary, tool-result pairing
 - crates/ah-agents/src/session_watchers/mod.rs - EntryParseFailures, entry_parse_failures trait method, AntiGravity path inference
 - crates/ah-agents/src/session_watchers/agy.rs - Watcher docs for both roots and both transcripts
+- crates/ah-agents/src/session_watchers/recorder_ingest.rs - Live recorder: both transcripts, one per conversation, full preferred
 - crates/ah-cli/tests/common/agy_fixture.rs - AgyLayout (CLI-root-only and custom-root layouts)
 - crates/ah-cli/tests/session_migration_cli.rs - R1/R2 integration tests
 - docs/research/AntiGravity-Session-File-Format.md - Data roots and lossy-transcript corrections

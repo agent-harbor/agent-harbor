@@ -607,6 +607,29 @@ pub fn resolve_agy_source(
     Err(AgySourceError::NotAReference(reference.to_path_buf()))
 }
 
+/// The transcript of a logs directory that every AntiGravity reader uses:
+/// `transcript_full.jsonl` when `exists` accepts it, else the lossy
+/// `transcript.jsonl` when `exists` accepts that, else `None`.
+///
+/// This is the one place the precedence lives. `exists` decides what counts
+/// as present: [`transcript_in_logs_dir`] passes [`Path::is_file`], and the
+/// live recorder passes membership in its symlink-free discovery scan. The
+/// returned path is `logs_dir` joined with the file name, not canonicalized.
+pub fn preferred_transcript_in_logs_dir(
+    logs_dir: &Path,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    [TRANSCRIPT_FULL_FILE_NAME, TRANSCRIPT_FILE_NAME]
+        .into_iter()
+        .map(|name| logs_dir.join(name))
+        .find(|candidate| exists(candidate))
+}
+
+/// Is `path` the lossy `transcript.jsonl` (by file name)?
+pub fn is_lossy_transcript_path(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == TRANSCRIPT_FILE_NAME)
+}
+
 /// Resolve the transcript in a logs directory: `transcript_full.jsonl`, else
 /// the lossy `transcript.jsonl`, else `None`. Shared with directory discovery
 /// so that both report the same file for a conversation.
@@ -614,29 +637,27 @@ pub fn transcript_in_logs_dir(
     logs_dir: &Path,
     options: AgyResolveOptions,
 ) -> Result<Option<FoundTranscript>, AgySourceError> {
-    let full = logs_dir.join(TRANSCRIPT_FULL_FILE_NAME);
-    if full.is_file() {
+    let Some(found) = preferred_transcript_in_logs_dir(logs_dir, Path::is_file) else {
+        return Ok(None);
+    };
+    if !is_lossy_transcript_path(&found) {
         return Ok(Some(FoundTranscript {
-            transcript: canonical_or_self(&full),
+            transcript: canonical_or_self(&found),
             lossy: None,
         }));
     }
-    let lossy = logs_dir.join(TRANSCRIPT_FILE_NAME);
-    if lossy.is_file() {
-        let missing_full = canonical_or_self(logs_dir).join(TRANSCRIPT_FULL_FILE_NAME);
-        let transcript = canonical_or_self(&lossy);
-        if options.require_full {
-            return Err(AgySourceError::FullTranscriptRequired {
-                missing_full,
-                fallback: transcript,
-            });
-        }
-        return Ok(Some(FoundTranscript {
-            transcript,
-            lossy: Some(LossyFallback { missing_full }),
-        }));
+    let missing_full = canonical_or_self(logs_dir).join(TRANSCRIPT_FULL_FILE_NAME);
+    let transcript = canonical_or_self(&found);
+    if options.require_full {
+        return Err(AgySourceError::FullTranscriptRequired {
+            missing_full,
+            fallback: transcript,
+        });
     }
-    Ok(None)
+    Ok(Some(FoundTranscript {
+        transcript,
+        lossy: Some(LossyFallback { missing_full }),
+    }))
 }
 
 /// A transcript found in a logs directory.
@@ -1003,6 +1024,25 @@ mod tests {
             );
             assert!(err.to_string().contains(TRANSCRIPT_FULL_FILE_NAME), "{err}");
         }
+    }
+
+    /// The one precedence rule, independent of what counts as present: the
+    /// live recorder passes its scan, `transcript_in_logs_dir` the filesystem.
+    #[test]
+    fn preferred_transcript_prefers_full_under_any_presence_test() {
+        let logs = Path::new("/r/brain/c/.system_generated/logs");
+        let full = logs.join(TRANSCRIPT_FULL_FILE_NAME);
+        let lossy = logs.join(TRANSCRIPT_FILE_NAME);
+        let pick = |present: &[&PathBuf]| {
+            preferred_transcript_in_logs_dir(logs, |candidate| {
+                present.iter().any(|path| path.as_path() == candidate)
+            })
+        };
+        assert_eq!(pick(&[&full, &lossy]), Some(full.clone()));
+        assert_eq!(pick(&[&lossy]), Some(lossy.clone()));
+        assert_eq!(pick(&[&full]), Some(full.clone()));
+        assert_eq!(pick(&[]), None);
+        assert!(is_lossy_transcript_path(&lossy) && !is_lossy_transcript_path(&full));
     }
 
     #[test]

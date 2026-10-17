@@ -646,17 +646,93 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
             path.file_name().is_some_and(|name| name == "events.jsonl")
                 && crate::session_watchers::copilot::copilot_session_id_from_path(path).is_some()
         }
-        AgentType::AntiGravity => {
-            path.file_name().is_some_and(|name| name == "transcript.jsonl")
-                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
-                && path
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == ".system_generated")
-        }
+        // Both transcripts of a conversation qualify; discovery then keeps one
+        // per conversation (`collapse_antigravity_transcripts`).
+        AgentType::AntiGravity => crate::agy_session::source::is_agy_transcript_path(path),
         _ => false,
     }
+}
+
+/// Keep one AntiGravity transcript per conversation from a discovery scan.
+///
+/// `agy` writes `transcript_full.jsonl` and the lossy `transcript.jsonl` (long
+/// fields elided) with the same steps into the same logs directory, so a scan
+/// can find two files that declare one session ID. Treating both as
+/// candidates would make ownership ambiguous before pinning and fail the
+/// recording closed after it. Per logs directory this keeps:
+///
+/// 1. the transcript already being tailed. A pinned source is never switched:
+///    the other file's watcher would start from its first line and re-emit
+///    every step already forwarded, and a cut-over by step index could not
+///    tell whether the old watcher had forwarded all events of the last step.
+///    A `transcript_full.jsonl` that appears after the recorder pinned
+///    `transcript.jsonl` is reported once and the lossy file is tailed to the
+///    end, so the recording neither duplicates nor loses steps;
+/// 2. otherwise `transcript_full.jsonl` when the scan found it, else
+///    `transcript.jsonl` (the precedence of
+///    [`crate::agy_session::source::preferred_transcript_in_logs_dir`]).
+///    A lossy candidate still waiting for its stability proof is replaced as
+///    soon as the full file appears; nothing was forwarded from it yet.
+///
+/// A conversation with either transcript in the pre-spawn baseline predates
+/// the launch and is dropped, so a resumed old conversation cannot become
+/// eligible through its newer sibling file.
+fn collapse_antigravity_transcripts(
+    found: Vec<PathBuf>,
+    watched_sources: &HashMap<PathBuf, NativeSessionSourceProof>,
+    baseline_files: &HashSet<PathBuf>,
+    reported_late_full: &mut HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    use crate::agy_session::source::{
+        TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME, is_lossy_transcript_path,
+        preferred_transcript_in_logs_dir,
+    };
+
+    let found_set = found.iter().cloned().collect::<HashSet<_>>();
+    let mut logs_dirs = std::collections::BTreeSet::new();
+    let mut collapsed = Vec::with_capacity(found.len());
+    for path in found {
+        match path.parent() {
+            Some(logs_dir) => {
+                logs_dirs.insert(logs_dir.to_path_buf());
+            }
+            None => collapsed.push(path),
+        }
+    }
+    for logs_dir in logs_dirs {
+        let siblings = [
+            logs_dir.join(TRANSCRIPT_FULL_FILE_NAME),
+            logs_dir.join(TRANSCRIPT_FILE_NAME),
+        ];
+        if siblings.iter().any(|sibling| baseline_files.contains(sibling)) {
+            continue;
+        }
+        if let Some(watched) =
+            siblings.iter().find(|sibling| watched_sources.contains_key(*sibling))
+        {
+            if is_lossy_transcript_path(watched)
+                && found_set.contains(&siblings[0])
+                && reported_late_full.insert(watched.clone())
+            {
+                warn!(
+                    session_file = %watched.display(),
+                    full_transcript = %siblings[0].display(),
+                    "recorder session watcher: transcript_full.jsonl appeared after recording \
+                     started on the lossy transcript.jsonl; continuing on the lossy file so no \
+                     step is duplicated or lost (long fields stay elided in this recording)"
+                );
+            }
+            collapsed.push(watched.clone());
+            continue;
+        }
+        if let Some(preferred) =
+            preferred_transcript_in_logs_dir(&logs_dir, |candidate| found_set.contains(candidate))
+        {
+            collapsed.push(preferred);
+        }
+    }
+    collapsed.sort();
+    collapsed
 }
 
 fn collect_native_session_files(
@@ -1576,8 +1652,11 @@ fn antigravity_user_request(content: &str) -> Option<&str> {
     (!request.is_empty()).then_some(request)
 }
 
+/// The conversation ID and data root of either AntiGravity transcript
+/// (`transcript_full.jsonl` or the lossy `transcript.jsonl`). Both declare the
+/// same conversation, so ownership is proved the same way for either file.
 fn antigravity_session_identity(path: &Path) -> Option<(String, PathBuf)> {
-    if path.file_name()?.to_str()? != "transcript.jsonl" {
+    if !crate::agy_session::source::is_transcript_file_name(path.file_name()?.to_str()?) {
         return None;
     }
     let logs = path.parent()?;
@@ -2660,6 +2739,7 @@ async fn run_watch_loop(
     let fail_closed = Arc::new(AtomicBool::new(false));
     let mut forwarders = Vec::new();
     let mut drain_discovery_started_at = None;
+    let mut reported_late_antigravity_full = HashSet::new();
 
     'discovery: loop {
         if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
@@ -2697,6 +2777,14 @@ async fn run_watch_loop(
             }
         }
         found.sort();
+        if agent == AgentType::AntiGravity {
+            found = collapse_antigravity_transcripts(
+                found,
+                &watched_sources,
+                &plan.baseline.files,
+                &mut reported_late_antigravity_full,
+            );
+        }
 
         // Revalidate already-selected sources on every discovery pass. Shared
         // SQLite stores can gain another launch-valid row without changing path
@@ -2872,6 +2960,16 @@ async fn run_watch_loop(
                 session_file = %session_file.display(),
                 "recorder session watcher: found native session file, starting watcher"
             );
+            if agent == AgentType::AntiGravity
+                && crate::agy_session::source::is_lossy_transcript_path(&session_file)
+            {
+                warn!(
+                    session_file = %session_file.display(),
+                    "recorder session watcher: discovery found no regular transcript_full.jsonl \
+                     (absent, or a symlink the scan refuses), so the recording uses the lossy \
+                     transcript.jsonl; it elides long fields (listed in truncated_fields)"
+                );
+            }
             // `start_from_end = false`: also process entries already written
             // before we discovered the file (the agent may finish a short turn
             // before the recorder's poll notices the file).
@@ -4811,6 +4909,424 @@ mod tests {
             "conflicting conversation/project mappings must fail closed: {conflicting:?}; {}",
             log.failure_hint()
         );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// One synthetic AntiGravity conversation under an isolated `GEMINI_DIR`,
+    /// correlated to `workspace` through `history.jsonl`.
+    struct AgyRecorderFixture {
+        _temp: tempfile::TempDir,
+        gemini_dir: PathBuf,
+        workspace: PathBuf,
+        logs_dir: PathBuf,
+        session_id: String,
+        prompt: String,
+    }
+
+    impl AgyRecorderFixture {
+        fn new(prompt: &str) -> Result<Self> {
+            let temp = tempfile::tempdir().context("create AntiGravity recorder fixture")?;
+            let root = temp.path().canonicalize().context("canonicalize fixture root")?;
+            let workspace = root.join("workspace");
+            std::fs::create_dir(&workspace).context("create AntiGravity workspace")?;
+            let gemini_dir = root.join("home/.gemini");
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let logs_dir = gemini_dir
+                .join("antigravity-cli/brain")
+                .join(&session_id)
+                .join(".system_generated/logs");
+            Ok(Self {
+                _temp: temp,
+                gemini_dir,
+                workspace,
+                logs_dir,
+                session_id,
+                prompt: prompt.to_owned(),
+            })
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            self.gemini_dir.join("antigravity-cli")
+        }
+
+        fn full(&self) -> PathBuf {
+            self.logs_dir.join(crate::agy_session::source::TRANSCRIPT_FULL_FILE_NAME)
+        }
+
+        fn lossy(&self) -> PathBuf {
+            self.logs_dir.join(crate::agy_session::source::TRANSCRIPT_FILE_NAME)
+        }
+
+        fn env(&self) -> Result<Vec<(String, String)>> {
+            Ok(env(&[(
+                "GEMINI_DIR",
+                self.gemini_dir.to_str().context("UTF-8 GEMINI_DIR")?,
+            )]))
+        }
+
+        /// The USER_INPUT step plus the prompt-history row that proves
+        /// ownership, both stamped `started_at`.
+        fn user_input_line(&self, started_at: SystemTime) -> Result<String> {
+            std::fs::create_dir_all(&self.logs_dir).context("create AntiGravity logs dir")?;
+            let history_timestamp = started_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .context("history timestamp before epoch")?
+                .as_millis() as u64;
+            let history_line = serde_json::json!({
+                "display": self.prompt,
+                "timestamp": history_timestamp,
+                "workspace": self.workspace.display().to_string(),
+            });
+            std::fs::write(
+                self.state_dir().join("history.jsonl"),
+                format!("{history_line}\n"),
+            )
+            .context("write AntiGravity history")?;
+            Ok(serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::DateTime::<chrono::Utc>::from(started_at).to_rfc3339(),
+                "content": format!("<USER_REQUEST>\n{}\n</USER_REQUEST>", self.prompt),
+            })
+            .to_string())
+        }
+    }
+
+    /// A PLANNER_RESPONSE step whose prose names the transcript it came from.
+    fn agy_planner_line(step_index: u64, content: &str, lossy: bool) -> String {
+        let mut line = serde_json::json!({
+            "step_index": step_index,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": content,
+        });
+        if lossy {
+            line["truncated_fields"] = serde_json::json!(["content"]);
+        }
+        line.to_string()
+    }
+
+    fn append_line(path: &Path, line: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open {} for append", path.display()))?;
+        writeln!(file, "{line}").with_context(|| format!("append to {}", path.display()))
+    }
+
+    fn agent_message_text(event: &SessionFileEvent) -> Option<&str> {
+        match &event.entry_type {
+            SessionEntryType::AgentMessage { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Receive events until one carries `marker`, or time out.
+    async fn recv_until_marker(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        seen: &mut Vec<String>,
+        marker: &str,
+    ) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                let text = agent_message_text(&event).unwrap_or_default().to_owned();
+                seen.push(format!("{:?}", event.entry_type));
+                if text.contains(marker) {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("recorder event stream closed before {marker}: {seen:?}")
+        })
+        .await
+        .with_context(|| format!("timed out waiting for {marker}: {seen:?}"))?
+    }
+
+    /// Stop the recorder and collect whatever it still drains.
+    async fn stop_and_drain(
+        stop: &AtomicBool,
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        seen: &mut Vec<String>,
+    ) -> Result<()> {
+        stop.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = events.recv().await {
+                seen.push(format!("{:?}", event.entry_type));
+            }
+        })
+        .await
+        .context("recorder did not drain after stop")
+    }
+
+    fn occurrences(seen: &[String], marker: &str) -> usize {
+        seen.iter().filter(|event| event.contains(marker)).count()
+    }
+
+    #[test]
+    fn antigravity_classification_and_ownership_accept_either_transcript() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-either-transcript-ownership")?;
+        let fixture = AgyRecorderFixture::new("either transcript prompt")?;
+        let launch_started_at = SystemTime::now();
+        let user = fixture.user_input_line(launch_started_at + Duration::from_millis(200))?;
+        std::fs::write(fixture.full(), format!("{user}\n")).context("write full transcript")?;
+        std::fs::write(fixture.lossy(), format!("{user}\n")).context("write lossy transcript")?;
+
+        for transcript in [fixture.full(), fixture.lossy()] {
+            anyhow::ensure!(
+                is_native_session_file(&transcript, &AgentType::AntiGravity),
+                "{} was not classified as an AntiGravity session file; {}",
+                transcript.display(),
+                log.failure_hint()
+            );
+            let metadata = native_session_file_matching_metadata(
+                &transcript,
+                &AgentType::AntiGravity,
+                &fixture.workspace,
+                launch_started_at,
+            );
+            log.append(format!("{} -> {metadata:?}", transcript.display()))?;
+            anyhow::ensure!(
+                metadata.as_ref().and_then(|value| value.session_id.as_deref())
+                    == Some(fixture.session_id.as_str()),
+                "{} was not matched to its launch: {metadata:?}; {}",
+                transcript.display(),
+                log.failure_hint()
+            );
+        }
+        let other = fixture.logs_dir.join("transcript_other.jsonl");
+        anyhow::ensure!(
+            !is_native_session_file(&other, &AgentType::AntiGravity)
+                && antigravity_session_identity(&other).is_none(),
+            "a third file name in the logs directory was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_discovery_keeps_one_transcript_per_conversation() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-collapse-transcripts")?;
+        let logs = |id: &str| {
+            PathBuf::from("/g/antigravity-cli/brain")
+                .join(id)
+                .join(".system_generated/logs")
+        };
+        let (a, b, c) = (logs("a"), logs("b"), logs("c"));
+        let full = |dir: &Path| dir.join("transcript_full.jsonl");
+        let lossy = |dir: &Path| dir.join("transcript.jsonl");
+        let proof = NativeSessionSourceProof {
+            session_id: "a".to_owned(),
+            parent_session_id: None,
+            identity: NativeSessionFileIdentity::default(),
+        };
+        let none_watched = HashMap::new();
+        let no_baseline = HashSet::new();
+        let mut reported = HashSet::new();
+
+        // Both files: the full one only. Lossy only: the fallback.
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a), lossy(&b)],
+            &none_watched,
+            &no_baseline,
+            &mut reported,
+        );
+        log.append(format!("both_and_fallback={collapsed:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![full(&a), lossy(&b)],
+            "discovery did not prefer the full transcript or fall back: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A pinned lossy source stays pinned when its full sibling appears,
+        // and the late appearance is reported once.
+        let watched_lossy = HashMap::from([(lossy(&a), proof.clone())]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a)],
+            &watched_lossy,
+            &no_baseline,
+            &mut reported,
+        );
+        log.append(format!("late_full={collapsed:?} reported={reported:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![lossy(&a)] && reported.contains(&lossy(&a)),
+            "a pinned lossy transcript was switched or the late full file went unreported: \
+             {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A pinned full source keeps its lossy sibling out.
+        let watched_full = HashMap::from([(full(&a), proof)]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a)],
+            &watched_full,
+            &no_baseline,
+            &mut reported,
+        );
+        anyhow::ensure!(
+            collapsed == vec![full(&a)],
+            "a pinned full transcript admitted its lossy sibling: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A conversation with a pre-spawn transcript is dropped even when the
+        // other file is new.
+        let baseline = HashSet::from([lossy(&c)]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&b), full(&c)],
+            &none_watched,
+            &baseline,
+            &mut reported,
+        );
+        log.append(format!("baseline_sibling={collapsed:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![full(&b)],
+            "a pre-spawn conversation became eligible through its new sibling: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Both transcripts exist from the start: the recording carries the full
+    /// content, each step exactly once, and the second file is not a second
+    /// session (no ambiguity, no fail-closed).
+    #[tokio::test]
+    async fn antigravity_recorder_tails_the_full_transcript_once() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-recorder-tails-full")?;
+        let fixture = AgyRecorderFixture::new("record the full transcript")?;
+        let plan = prepare_recorder_session_watcher(
+            &AgentType::AntiGravity,
+            &fixture.env()?,
+            &fixture.workspace,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::AntiGravity, plan, Arc::clone(&stop))
+                .context("AntiGravity recorder watcher unavailable")?;
+
+        let user = fixture.user_input_line(SystemTime::now())?;
+        let full_step = agy_planner_line(1, "FULL_STEP_ONE complete output", false);
+        let lossy_step = agy_planner_line(1, "LOSSY_STEP_ONE", true);
+        std::fs::write(fixture.lossy(), format!("{user}\n{lossy_step}\n"))
+            .context("write lossy transcript")?;
+        std::fs::write(fixture.full(), format!("{user}\n{full_step}\n"))
+            .context("write full transcript")?;
+
+        let mut seen = Vec::new();
+        recv_until_marker(&mut events, &mut seen, "FULL_STEP_ONE").await?;
+        let full_step_two = agy_planner_line(2, "FULL_STEP_TWO", false);
+        append_line(
+            &fixture.lossy(),
+            &agy_planner_line(2, "LOSSY_STEP_TWO", true),
+        )?;
+        append_line(&fixture.full(), &full_step_two)?;
+        recv_until_marker(&mut events, &mut seen, "FULL_STEP_TWO").await?;
+        let failed_closed = stop.load(Ordering::Relaxed);
+        stop_and_drain(&stop, &mut events, &mut seen).await?;
+        log.append(format!("failed_closed={failed_closed} events={seen:?}"))?;
+
+        anyhow::ensure!(
+            !failed_closed,
+            "the second transcript of one conversation failed the recording closed; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            occurrences(&seen, "LOSSY_STEP") == 0,
+            "the lossy transcript was recorded next to the full one: {seen:?}; {}",
+            log.failure_hint()
+        );
+        for marker in [
+            "FULL_STEP_ONE",
+            "FULL_STEP_TWO",
+            "record the full transcript",
+        ] {
+            anyhow::ensure!(
+                occurrences(&seen, marker) == 1,
+                "{marker} was not recorded exactly once: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Only `transcript.jsonl` exists when recording starts, so the recorder
+    /// falls back to it. When `transcript_full.jsonl` appears later, the
+    /// recorder keeps tailing the lossy file: every step is recorded exactly
+    /// once, nothing from the full file is replayed, and the recording is not
+    /// failed closed as a second session.
+    #[tokio::test]
+    async fn antigravity_recorder_falls_back_and_ignores_a_late_full_transcript() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-recorder-late-full")?;
+        let fixture = AgyRecorderFixture::new("record the lossy fallback")?;
+        let plan = prepare_recorder_session_watcher(
+            &AgentType::AntiGravity,
+            &fixture.env()?,
+            &fixture.workspace,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::AntiGravity, plan, Arc::clone(&stop))
+                .context("AntiGravity recorder watcher unavailable")?;
+
+        let user = fixture.user_input_line(SystemTime::now())?;
+        let lossy_step_one = agy_planner_line(1, "LOSSY_STEP_ONE", true);
+        std::fs::write(fixture.lossy(), format!("{user}\n{lossy_step_one}\n"))
+            .context("write lossy transcript")?;
+
+        let mut seen = Vec::new();
+        recv_until_marker(&mut events, &mut seen, "LOSSY_STEP_ONE").await?;
+
+        // The full transcript appears mid-recording with the same steps, then
+        // both files gain step 2.
+        std::fs::write(
+            fixture.full(),
+            format!("{user}\n{}\n", agy_planner_line(1, "FULL_STEP_ONE", false)),
+        )
+        .context("write late full transcript")?;
+        // Let at least two discovery passes see both files before the next
+        // step, so a switch or a fail-closed would have happened by now.
+        tokio::time::sleep(DISCOVERY_POLL_INTERVAL * 3).await;
+        append_line(
+            &fixture.full(),
+            &agy_planner_line(2, "FULL_STEP_TWO", false),
+        )?;
+        append_line(
+            &fixture.lossy(),
+            &agy_planner_line(2, "LOSSY_STEP_TWO", true),
+        )?;
+        recv_until_marker(&mut events, &mut seen, "LOSSY_STEP_TWO").await?;
+        let failed_closed = stop.load(Ordering::Relaxed);
+        stop_and_drain(&stop, &mut events, &mut seen).await?;
+        log.append(format!("failed_closed={failed_closed} events={seen:?}"))?;
+
+        anyhow::ensure!(
+            !failed_closed,
+            "a late transcript_full.jsonl failed the recording closed; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            occurrences(&seen, "FULL_STEP") == 0,
+            "the recorder replayed steps from the late full transcript: {seen:?}; {}",
+            log.failure_hint()
+        );
+        for marker in [
+            "LOSSY_STEP_ONE",
+            "LOSSY_STEP_TWO",
+            "record the lossy fallback",
+        ] {
+            anyhow::ensure!(
+                occurrences(&seen, marker) == 1,
+                "{marker} was not recorded exactly once: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
         log.append("result=ok")?;
         Ok(())
     }

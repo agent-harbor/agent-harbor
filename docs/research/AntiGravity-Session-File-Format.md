@@ -63,8 +63,30 @@ the elided names in `truncated_fields`; `transcript_full.jsonl` keeps the
 complete content. For one real conversation they were 8.1 MB and 17.7 MB with
 the same 4,003 steps. Conversion and migration therefore read
 `transcript_full.jsonl` and fall back to `transcript.jsonl` only with a
-lossy-input warning (`--require-full` refuses the fallback). The live recorder
-(`session_watchers/recorder_ingest.rs`) still tails `transcript.jsonl`.
+lossy-input warning (`--require-full` refuses the fallback).
+
+The live recorder (`session_watchers/recorder_ingest.rs`) applies the same
+precedence when it picks the file to tail: `transcript_full.jsonl` when its
+discovery scan finds it, else `transcript.jsonl` with a lossy-recording
+warning. Ownership is proved the same way for either file, and a scan keeps
+one transcript per conversation, so the second file is never a second session.
+A `transcript_full.jsonl` that appears only after the recorder started tailing
+`transcript.jsonl` is reported and ignored: the recorder finishes on the lossy
+file rather than switch, because the other file's watcher would replay every
+step already recorded.
+
+Write pacing was observed structurally (file metadata and line counts only)
+on 2026-10-17, on the only conversation with transcripts in a local macOS
+`agy` installation (a two-step conversation written 2026-10-15):
+`transcript.jsonl` was created 0.4 ms before `transcript_full.jsonl`, the two
+were last modified 1.3 ms apart (lossy first), and they held the same number
+of lines. That is consistent with `agy` writing each step to the lossy file
+and then to the full one. The recorder polls every 150 ms and needs two
+consecutive scans with the same file identity before it tails a file, so with
+that pacing it sees both files and tails the full one. The late-appearance
+path covers a release that does not keep the two in step. A live session with
+a long tool output, where the full line is much larger than the elided one,
+has not been measured.
 
 `<conversation-id>` is a v4 UUID. It is _not_ derived from the working
 directory — unlike Claude Code or Grok, `agy` does not encode the cwd into the
