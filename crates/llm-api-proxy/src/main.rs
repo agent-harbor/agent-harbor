@@ -2108,6 +2108,13 @@ async fn run_raw_tls_mitm_launch(
         .and_then(|json| build_monitor_bootstrap(json, &out_dir));
     let notification_injector =
         proxy_note_json.as_deref().and_then(|json| build_note_injector(json, &out_dir));
+    // Without a note spec this proxy injects nothing, but an earlier launch of
+    // the same session may have: its notes are recorded in the session's
+    // ledger, in this capture directory, and only those are folded out of a
+    // replayed model turn (Agent Notification Channel M5).
+    let recorded_note_ledger = notification_injector
+        .is_none()
+        .then(|| out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
 
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
@@ -2133,6 +2140,10 @@ async fn run_raw_tls_mitm_launch(
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
+    let proxy = match recorded_note_ledger {
+        Some(ledger) => proxy.fold_notes_recorded_in(ledger),
+        None => proxy,
+    };
     let mitm_addr = proxy.local_addr()?;
     let proxy_task = tokio::spawn(proxy.run());
 

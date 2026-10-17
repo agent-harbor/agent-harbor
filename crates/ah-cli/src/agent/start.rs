@@ -381,6 +381,62 @@ pub(crate) fn bind_proxy_note_drain_endpoint(
     }
 }
 
+/// Bind a monitor drain endpoint (Agent Notification Channel M5) for
+/// `binding`'s session: the session's own `ah agent monitor`, inside the
+/// agent's sandbox, records its presence and its deliveries through it, so
+/// the Active Proxy note and the monitor bootstrap see it
+/// (`crate::notification_drain`, `DrainReader::Monitor`). The scope —
+/// session, organization, database — is taken from the binding, as the note's
+/// spec takes it, so the note and the monitor's record cannot disagree about
+/// the queue. A failure to bind is logged and answered with `None`.
+#[cfg(target_os = "linux")]
+pub(crate) fn bind_monitor_drain_endpoint(
+    binding: &ah_agents::notification_capability::HookBinding,
+) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
+    use crate::notification_drain::{
+        DrainReader, NotificationDrainEndpoint, NotificationDrainScope,
+    };
+    let scope = NotificationDrainScope::new(
+        binding.session_id(),
+        binding.tenant().map_or_else(super::monitor::authenticated_org, str::to_string),
+        binding.database(),
+        DrainReader::Monitor,
+    );
+    match NotificationDrainEndpoint::bind(scope) {
+        Ok(endpoint) => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                session_id = binding.session_id(),
+                socket = %endpoint.socket_path().display(),
+                "bound the session's monitor endpoint; its own ah agent monitor records its \
+                 presence and deliveries through it"
+            );
+            Some(endpoint)
+        }
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "proxy_note",
+                session_id = binding.session_id(),
+                "could not bind the session's monitor endpoint: {error:#}"
+            );
+            None
+        }
+    }
+}
+
+/// Whether the session's own `ah agent monitor` can record its presence and
+/// deliveries in `database` without a monitor endpoint: never inside this
+/// launch's own Linux local sandbox (`agent_in_local_sandbox`), which may deny
+/// the write, and otherwise only when this process — whose privileges the agent
+/// and its monitor inherit — can write the database
+/// ([`crate::notification_drain::database_accepts_writes`]): inside an
+/// enclosing sandbox that declared no session it cannot.
+pub(crate) async fn own_monitor_can_record(agent_in_local_sandbox: bool, database: &Path) -> bool {
+    !agent_in_local_sandbox && crate::notification_drain::database_accepts_writes(database).await
+}
+
 /// The longest `ah agent start` waits for an agent's `--version` probe. A
 /// native binary answers in milliseconds and a Node-based one (Gemini CLI) in
 /// one or two seconds on a cold cache; past this bound the binary is treated
@@ -2800,6 +2856,10 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     // reaches it only through its hook binding.
     crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
     crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+    // The monitor's: read before the scrub too; the launch sets its own on the
+    // agent (`AgentLaunchConfig::env`), together with the session it is scoped
+    // to, so an inherited one never reaches a nested agent's monitor.
+    crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
     crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
     // A session declaration for `ah sandbox`: inherited by the agent, it would
     // make every `ah sandbox` the agent runs host a drain endpoint for that
@@ -6386,6 +6446,15 @@ impl AgentStartArgs {
                 |name| std::env::var(name).ok(),
             )
         });
+        // And the session's own monitor's endpoint (M5), which an enclosing
+        // `ah sandbox` hosts beside them for a monitor in its sandbox.
+        let inherited_monitor_socket = session_binding.as_ref().and_then(|binding| {
+            crate::notification_drain::inherited_endpoint_for(
+                crate::notification_drain::DrainReader::Monitor,
+                binding.session_id(),
+                |name| std::env::var(name).ok(),
+            )
+        });
         let session_binding = match inherited_drain_socket.as_deref() {
             Some(socket) => reuse_inherited_drain_endpoint(session_binding, socket),
             None => session_binding,
@@ -6479,6 +6548,74 @@ impl AgentStartArgs {
                 #[cfg(target_os = "linux")]
                 if proxy_runs_in_local_sandbox {
                     proxy_note_drain_endpoint = bind_proxy_note_drain_endpoint(spec);
+                }
+            }
+        }
+
+        // The session's own `ah agent monitor` runs inside the agent's
+        // sandbox, which may deny it the database write, and the note and the
+        // monitor bootstrap rely on the rows it writes (presence, and before
+        // every write how far it is about to deliver) to never deliver one
+        // event twice or start a second monitor. So it records them through a
+        // monitor drain endpoint bound outside the sandbox: the one an
+        // enclosing `ah sandbox` hands down, else, for this arm's own Linux
+        // local sandbox, one bound here. It reaches the monitor through the
+        // agent's environment. A session whose monitor would have neither
+        // that route nor the database write gets no note: delivering it would
+        // duplicate every event the monitor streams.
+        #[cfg(target_os = "linux")]
+        let mut monitor_drain_endpoint = None;
+        let monitor_socket = if self.proxy_note.is_some() || self.monitor_bootstrap.is_some() {
+            match inherited_monitor_socket.clone() {
+                Some(socket) => Some(socket),
+                #[cfg(target_os = "linux")]
+                None if self.sandbox && self.sandbox_type == "local" => {
+                    monitor_drain_endpoint =
+                        session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
+                    monitor_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        match (monitor_socket.as_ref(), session_binding.as_ref()) {
+            (Some(socket), Some(binding)) => {
+                config = config
+                    .env(
+                        crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+                        socket.to_string_lossy().into_owned(),
+                    )
+                    .env(
+                        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+                        binding.session_id(),
+                    );
+            }
+            _ => {
+                // Only Linux's local sandbox is one this arm builds around
+                // the agent with the write denied; the other arms leave the
+                // agent this process's own access (`own_monitor_can_record`).
+                let agent_in_local_sandbox =
+                    cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+                if let Some(spec) = self.proxy_note.as_ref() {
+                    if !own_monitor_can_record(agent_in_local_sandbox, &spec.database).await {
+                        tracing::warn!(
+                            component = "ah-cli",
+                            operation = "proxy_note",
+                            session_id = %spec.session_id,
+                            "the session's own ah agent monitor could record neither its \
+                             presence nor its deliveries (no monitor endpoint, and the daemon \
+                             database is not writable here), so the Active Proxy note is \
+                             withheld: it would deliver every event the monitor streams"
+                        );
+                        self.proxy_note = None;
+                        #[cfg(target_os = "linux")]
+                        {
+                            proxy_note_drain_endpoint = None;
+                        }
+                    }
                 }
             }
         }
@@ -7177,6 +7314,23 @@ impl AgentStartArgs {
                          read-only"
                     );
                     ipc_endpoint_dirs.push(proxy_drain_dir);
+                }
+                // The session's own monitor's endpoint (M5): without its
+                // directory the monitor inside cannot record, and the note
+                // would deliver what it streams.
+                let monitor_dir = monitor_drain_endpoint
+                    .as_ref()
+                    .map(|endpoint| endpoint.socket_dir().to_path_buf())
+                    .or_else(|| {
+                        monitor_socket.as_deref().and_then(Path::parent).map(Path::to_path_buf)
+                    });
+                if let Some(monitor_dir) = monitor_dir {
+                    tracing::info!(
+                        socket_dir = %monitor_dir.display(),
+                        "Linux sandbox: carrying the session monitor endpoint's directory \
+                         read-only"
+                    );
+                    ipc_endpoint_dirs.push(monitor_dir);
                 }
                 if let Some(socket) = session_fork_socket.as_ref() {
                     if let Some(dir) = socket.parent() {

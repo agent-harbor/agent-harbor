@@ -68,7 +68,7 @@ use crate::account_cache::{
 use crate::monitor_bootstrap::{self, Interception, MonitorBootstrap, SyntheticResponse};
 use crate::notification_injection::response::WebSocketNoter;
 use crate::notification_injection::{
-    self as notes, NoteInjector, NoteWire, ResponseNoteStage, StageOutput,
+    self as notes, LedgerNotes, NoteInjector, NoteWire, ResponseNoteStage, StageOutput,
 };
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
@@ -692,15 +692,20 @@ impl MitmInterceptor {
                 request_record_tee: config.request_record_tee,
                 cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
                 account_cache: config.account_cache,
-                notification_injector: link_note_to_bootstrap(
-                    config.notification_injector,
-                    config.monitor_bootstrap.as_ref(),
-                ),
+                notification_injector: config.notification_injector,
+                recorded_notes: None,
                 monitor_bootstrap: config.monitor_bootstrap,
                 pin_upstream_origin: false,
                 tunnel_host: None,
             },
         })
+    }
+
+    /// See [`TlsMitmProxy::fold_notes_recorded_in`].
+    #[must_use]
+    pub(crate) fn fold_notes_recorded_in(mut self, ledger: impl Into<std::path::PathBuf>) -> Self {
+        self.context.recorded_notes = Some(Arc::new(LedgerNotes::read_only(ledger)));
+        self
     }
 
     /// Refuse, without dialing, every request whose upstream URL is not on
@@ -767,6 +772,18 @@ impl TlsMitmProxy {
     /// Return the actual local address. This is useful when binding port 0.
     pub fn local_addr(&self) -> Result<SocketAddr> {
         Ok(self.listener.local_addr()?)
+    }
+
+    /// Fold out of replayed model turns the Agent Harbor notes the session's
+    /// ledger at `ledger` records (read-only), for a proxy handed no note spec
+    /// (Agent Notification Channel M5): an earlier launch of the session may
+    /// have delivered notes its agent now replays. Note-shaped text the ledger
+    /// does not record stays the model's own. A proxy with a note spec folds
+    /// by its injector's own ledger, and this is not consulted.
+    #[must_use]
+    pub fn fold_notes_recorded_in(mut self, ledger: impl Into<std::path::PathBuf>) -> Self {
+        self.interceptor = self.interceptor.fold_notes_recorded_in(ledger);
+        self
     }
 
     /// Run the listener until its task is cancelled or the listener errors.
@@ -1036,6 +1053,11 @@ struct MitmProxyContext {
     /// its own `Host`, as before.
     tunnel_host: Option<String>,
     notification_injector: Option<Arc<NoteInjector>>,
+    /// The session's ledger, read-only, for a proxy handed no note spec: the
+    /// notes it records are folded out of a replayed model turn, and nothing
+    /// else is (`notification_injection::prepare_request`). `None` folds
+    /// nothing.
+    recorded_notes: Option<Arc<LedgerNotes>>,
 }
 
 /// Whether a request for `origin_host` may be served on this connection
@@ -3719,26 +3741,13 @@ fn reencode_request_body(
     }
 }
 
-/// The session's note, deferring to the session's monitor bootstrap when the
-/// proxy has both (`NoteInjector::defer_to_bootstrap`): once the bootstrap
-/// starts a monitor, the note claims nothing until a monitor has recorded a
-/// delivery, because one in a sandbox may stream without being able to.
-fn link_note_to_bootstrap(
-    injector: Option<Arc<NoteInjector>>,
-    bootstrap: Option<&Arc<MonitorBootstrap>>,
-) -> Option<Arc<NoteInjector>> {
-    if let (Some(injector), Some(bootstrap)) = (injector.as_ref(), bootstrap) {
-        injector.defer_to_bootstrap(bootstrap.clone());
-    }
-    injector
-}
-
 /// The note stage of the request path (Agent Notification Channel M5,
-/// [`crate::notification_injection`]): fold every delivered note out of the
-/// history before it is forwarded (with or without an injector, so every
-/// proxy sends the provider the same history), and decide whether the
-/// response may carry a note. A body this stage cannot read is forwarded
-/// untouched and its response is not noted.
+/// [`crate::notification_injection`]): fold the delivered notes the session's
+/// ledger records out of the history before it is forwarded (the injector's
+/// ledger, else the one [`TlsMitmProxy::fold_notes_recorded_in`] named; with
+/// neither, nothing is folded), and decide whether the response may carry a
+/// note. A body this stage cannot read is forwarded untouched and its
+/// response is not noted.
 fn apply_note_stage(
     context: &MitmProxyContext,
     method: &str,
@@ -3754,7 +3763,9 @@ fn apply_note_stage(
     };
     // Parsing every inference body only to look for a note would tax every
     // exchange of every session; the ASCII begin marker is a cheap test.
-    if context.notification_injector.is_none() && !notes::may_carry_note(&decoded) {
+    if context.notification_injector.is_none()
+        && (context.recorded_notes.is_none() || !notes::may_carry_note(&decoded))
+    {
         return (body, None);
     }
     let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
@@ -3762,6 +3773,7 @@ fn apply_note_stage(
     };
     let decided = notes::prepare_request(
         context.notification_injector.as_deref(),
+        context.recorded_notes.as_deref(),
         endpoint,
         &mut payload,
     );
@@ -3791,6 +3803,7 @@ fn apply_websocket_note_stage(
     };
     let decided = notes::prepare_request(
         context.notification_injector.as_deref(),
+        context.recorded_notes.as_deref(),
         notes::NoteEndpoint::Inference(NoteWire::OpenAiResponses),
         &mut payload,
     );
@@ -6052,6 +6065,7 @@ mod tests {
             pin_upstream_origin: false,
             tunnel_host: None,
             notification_injector: None,
+            recorded_notes: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -6287,6 +6301,7 @@ mod tests {
             pin_upstream_origin: false,
             tunnel_host: None,
             notification_injector: None,
+            recorded_notes: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8725,6 +8740,7 @@ data: [DONE]
             pin_upstream_origin: false,
             tunnel_host: None,
             notification_injector: None,
+            recorded_notes: None,
         }
     }
 

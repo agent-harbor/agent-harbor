@@ -2014,6 +2014,7 @@ impl SandboxRunArgs {
             env_vars.retain(|(key, _)| {
                 key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
+                    && key != crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID
                     && key != crate::notification_drain::ENV_SANDBOX_SESSION_ID
             });
@@ -2028,7 +2029,7 @@ impl SandboxRunArgs {
             for endpoint in &notification_drain_endpoints {
                 ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
                 for (key, value) in endpoint.handoff_environment() {
-                    // Both endpoints name the same session; it is set once.
+                    // Every endpoint names the same session; it is set once.
                     if !env_vars.iter().any(|(existing, _)| existing == key) {
                         env_vars.push((key.to_string(), value));
                     }
@@ -4667,13 +4668,15 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
 
 /// Bind the notification drain endpoints for the sandboxed workload's
 /// session, when there is one (`crate::notification_drain::sandbox_drain_scope`):
-/// the hook's (`native-hook`, M4) and the Active Proxy note's
-/// (`proxy-inject`, M5), each scoped to the session and its own reader. A
-/// nested `ah agent start` uses whichever its session's tier needs — the
-/// hook's for an agent with a verified hook, the note's for a
-/// transparent-capture proxy running in here with an agent of the
-/// `proxy-inject` tier — and the other stays idle; neither can drain another
-/// session's queue or the other's reader.
+/// the hook's (`native-hook`, M4), the Active Proxy note's (`proxy-inject`,
+/// M5) and the session's own monitor's (`monitor`, M5), each scoped to the
+/// session and its own reader. A nested `ah agent start` uses whichever its
+/// session needs — the hook's for an agent with a verified hook, the note's for
+/// a transparent-capture proxy running in here with an agent of the
+/// `proxy-inject` tier, the monitor's for the agent's own `ah agent monitor`,
+/// which records its presence and deliveries through it so the note never
+/// delivers what it streams — and the others stay idle; none can drain another
+/// session's queue or act as another reader.
 ///
 /// Never fails the sandbox: no session means no endpoint (logged at `debug`),
 /// and a bind failure is logged at `warn` — the reader inside then keeps the
@@ -4706,7 +4709,11 @@ fn bind_sandbox_drain_endpoints(
         return Vec::new();
     };
     let mut endpoints = Vec::new();
-    for reader in [DrainReader::Hook, DrainReader::ProxyInject] {
+    for reader in [
+        DrainReader::Hook,
+        DrainReader::ProxyInject,
+        DrainReader::Monitor,
+    ] {
         let scope = scope.with_reader(reader);
         let session_id = scope.session_id.clone();
         match NotificationDrainEndpoint::bind(scope) {
@@ -9259,13 +9266,16 @@ mod tests {
     }
 
     /// Agent Notification Channel M5: for a declared session, `ah sandbox`
-    /// hosts one drain endpoint per reader — the hook's and the Active Proxy
-    /// note's — each handed down under its own variable, so a nested launch
-    /// can use the one its session's tier needs. No declared session, none.
+    /// hosts one drain endpoint per reader — the hook's, the Active Proxy
+    /// note's and the session's own monitor's — each handed down under its own
+    /// variable, so a nested launch can use the ones its session needs. No
+    /// declared session, none.
     ///
     /// Fails if the note's endpoint is not hosted (a statically sandboxed
-    /// proxy is left with only the denied database write) or shares the
-    /// hook's hand-off variable.
+    /// proxy is left with only the denied database write), if the monitor's is
+    /// not (a statically sandboxed monitor could not record what it streams,
+    /// and the note would deliver it again), or if two share a hand-off
+    /// variable.
     ///
     /// @tag notifications
     /// @tag agent-notification-channel
@@ -9274,24 +9284,35 @@ mod tests {
     #[tokio::test]
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
         use crate::notification_drain::{
-            DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+            DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_MONITOR_SOCKET,
+            ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
         };
         let scratch = tempfile::tempdir().expect("tempdir");
         let database = scratch.path().join("daemon.sqlite");
         let endpoints =
             bind_sandbox_drain_endpoints(Some("ses_m5"), Some("org_a"), Some(&database));
         let readers: Vec<_> = endpoints.iter().map(|endpoint| endpoint.reader()).collect();
-        assert_eq!(readers, [DrainReader::Hook, DrainReader::ProxyInject]);
+        assert_eq!(
+            readers,
+            [
+                DrainReader::Hook,
+                DrainReader::ProxyInject,
+                DrainReader::Monitor
+            ]
+        );
         let variables: Vec<_> =
             endpoints.iter().map(|endpoint| endpoint.handoff_environment()[0].0).collect();
         assert_eq!(
             variables,
             [
                 ENV_NOTIFICATION_DRAIN_SOCKET,
-                ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
+                ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+                ENV_NOTIFICATION_MONITOR_SOCKET
             ]
         );
-        assert_ne!(endpoints[0].socket_path(), endpoints[1].socket_path());
+        let sockets: std::collections::BTreeSet<_> =
+            endpoints.iter().map(|endpoint| endpoint.socket_path().to_path_buf()).collect();
+        assert_eq!(sockets.len(), 3, "each reader has its own socket");
         assert!(
             bind_sandbox_drain_endpoints(None, Some("org_a"), Some(&database)).is_empty(),
             "no declared session, no endpoint"

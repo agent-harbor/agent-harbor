@@ -1204,7 +1204,10 @@ non-goal.
   bytes as received. The record holds the note as delivered, including the
   event text it quotes from the session's own queue; like the rest of the ledger it
   holds no request or response content. A note the ledger cannot record is not
-  delivered.
+  delivered. A proxy path that holds the whole response (the managed proxy)
+  checks that the noted body is still one its agent can read **before** it
+  claims the note's events and records the note, so a body that would fail
+  that check consumes nothing and the provider's body is delivered instead.
 - **Next-request convergence.** When the agent replays the note, the proxy folds
   it out of the model's turn into the following turn before the request goes
   upstream. So the provider is sent its own turn back, and the model is shown
@@ -1212,9 +1215,12 @@ non-goal.
   the noted response by `previous_response_id` (OpenAI Responses, including
   over a WebSocket) and so never replays it, the proxy carries the note into
   that request as a user message instead. The record keeps the note's text, so
-  a restarted proxy can still carry and fold it. The proxy folds only notes
-  whose id and text match a record: note-shaped text the model wrote stays its
-  own. A `notification_note_folded` record marks the first such request.
+  a restarted proxy can still carry and fold it. Every proxy path folds only
+  notes whose id and text match a record in the session's ledger: note-shaped
+  text the model wrote stays its own. A path handed no note spec folds by the
+  session's ledger when it knows where it is (the transparent-capture proxy's
+  capture directory), and otherwise folds nothing. A
+  `notification_note_folded` record marks the first such request.
 - **Never reported as provider output.** Expected tool events and LLM API call
   records are taken from the provider's response. The managed proxy keeps the
   provider's response beside the noted one for exactly those consumers.

@@ -673,8 +673,13 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
   following another session — a supervisor watching a session it launched —
   records nothing: its stream reaches the supervisor, not that session's agent,
   and counting it would keep the child's own proxy from ever bootstrapping the
-  child's monitor. Presence is best effort; a database the monitor cannot write
-  costs a log line, never the stream.
+  child's monitor. The own monitor runs inside its agent's sandbox, which may
+  deny it the database write, so a launch that sandboxes the agent hands it a
+  **monitor endpoint** bound outside (`AH_NOTIFICATION_MONITOR_SOCKET`, with
+  `AH_NOTIFICATION_DRAIN_SESSION_ID` naming the session it is scoped to; § "The
+  drain endpoint"), and the monitor records its presence and its deliveries
+  through it. Without one it records in the database directly. A presence
+  failure costs a log line, never the stream.
 
 ### Event shape
 
@@ -1415,12 +1420,17 @@ start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
   hands the endpoint down as `AH_NOTIFICATION_DRAIN_SOCKET` and
   `AH_NOTIFICATION_DRAIN_SESSION_ID`. Beside it, it hosts the Active Proxy note's
   `proxy-inject` endpoint for the same session and hands that down as
-  `AH_NOTIFICATION_PROXY_DRAIN_SOCKET` (§ "Active Proxy delivery"). The nested `ah agent start` is itself
+  `AH_NOTIFICATION_PROXY_DRAIN_SOCKET` (§ "Active Proxy delivery"), and the
+  session's own monitor's `monitor` endpoint, handed down as
+  `AH_NOTIFICATION_MONITOR_SOCKET`. The nested `ah agent start` is itself
   inside the sandbox, so an endpoint of its own would be denied the same write.
   It binds the hook to the handed-down endpoint when that is scoped to its own
-  session, and scrubs both names, and `AH_SANDBOX_SESSION_ID`, from the agent.
+  session, and scrubs the names, and `AH_SANDBOX_SESSION_ID`, from the agent;
+  the monitor's endpoint it sets back on the agent, with the session it is
+  scoped to, for the agent's own `ah agent monitor`.
 - **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
-  installing the hook, when no enclosing launcher handed it one.
+  installing the hook, when no enclosing launcher handed it one, and a monitor
+  endpoint for a session with a note or a monitor bootstrap.
 
 The endpoint is dropped, closing the socket and removing its directory, when
 its host's launch returns.
@@ -1461,11 +1471,13 @@ trusted side, and cannot be named in a request:
   for a sandbox job);
 - the **reader** and the batch bound (eight) are the endpoint's: `native-hook`
   for the hook's endpoint, `proxy-inject` for the Active Proxy note's
-  (§ "Active Proxy delivery"). The wire protocol and its client are shared by
-  both readers (`ah_notification_routing::drain_endpoint`). The hook's endpoint
-  answers only the single-shot `{"protocol":1}`. The note's endpoint answers only
-  its peek, claim and release phases, whose positions it checks against what it
-  has shown and granted.
+  (§ "Active Proxy delivery"), `monitor` for the session's own monitor's, which
+  hands out no events. The wire protocol and its client are shared by all three
+  (`ah_notification_routing::drain_endpoint`). The hook's endpoint answers only
+  the single-shot `{"protocol":1}`. The note's endpoint answers only its peek,
+  claim and release phases, whose positions it checks against what it has shown
+  and granted. The monitor's answers only its heartbeat, delivery record and
+  withdrawal, with the position bounded by the session's newest event.
 
 A request is `{"protocol":1}` and nothing else. An unknown key, such as a session,
 organization, database, reader or limit, is refused rather than ignored, and the
@@ -1568,19 +1580,35 @@ the same agent, so they share positions in `agent_session_reader_cursors`:
   monitor, and a record that won makes the claim lose. This holds however long
   either side stalls; it does not depend on the heartbeat being fresh;
 - the session's own monitor, started without `--since`, starts after the note's
-  position, read the same way;
-- once the session's monitor bootstrap (§ "Proxy first-response monitor
-  bootstrap") has started a monitor in the same proxy, the note claims nothing
-  until some monitor of the session has recorded a delivery. A monitor in a
-  sandbox that denies it the database write streams every event but can record
-  neither its presence nor its deliveries, so without this the note would deliver
-  every event beside it. A recorded monitor that has since withdrawn lets the note
-  resume.
+  position, read the same way.
 
-The same rules apply to a `proxy-inject` session whose agent started a monitor
-itself. One residual case remains: an own monitor that the agent starts itself, in
-a sandbox, without the bootstrap. It cannot record anything, so the note cannot
-see it.
+All of it rests on the monitor being able to write its rows, and the monitor
+runs inside the agent's sandbox, which may deny it the database write. So the
+monitor records them through a **monitor endpoint** bound outside the sandbox
+when its launch hands it one (§ "The drain endpoint"), and the endpoint runs the
+same heartbeat, delivery record (writes first, then the note's position, in one
+write transaction) and withdrawal on the trusted side:
+
+- `ah agent start`'s Linux local-sandbox arm binds one for a session with a note
+  or a monitor bootstrap, carries its directory in read-only, and sets it on the
+  agent as `AH_NOTIFICATION_MONITOR_SOCKET` with
+  `AH_NOTIFICATION_DRAIN_SESSION_ID`;
+- `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
+  nested `ah agent start` sets it on the agent the same way;
+- the monitor uses it only when it is the session's own and the endpoint is
+  scoped to exactly that session, and falls back to the database only when the
+  endpoint is unreachable.
+
+A session whose monitor would have neither that endpoint nor the database write
+gets **no note**: `ah agent start` withholds the spec, with a `warn`, when no
+monitor endpoint is available and either the agent runs in its own Linux local
+sandbox (the endpoint failed to bind) or this process — whose privileges the
+agent inherits — cannot take SQLite's write lock on the database (a nested launch
+inside a sandbox that declared no session). So the rules above hold for every
+own monitor, whether the bootstrap started it or the agent did, sandboxed or
+not, and the note needs no special case for the bootstrap: until a bootstrapped
+monitor records itself the note remains the fallback, and the monitor starts
+after what the note delivered.
 
 **Where in the response.** Only at a structured-item boundary, after everything
 the model produced. The note is never inside a streamed item and never in place
@@ -1663,7 +1691,11 @@ events, and claims within one proxy are serialized. A note the audit ledger
 cannot record is not delivered, and its claim is given back by the same
 compare-and-set, so the batch stays queued. On the endpoint route, a claim whose
 answer is lost is given back too. A release undoes nothing if the claim was
-never granted.
+never granted. The managed proxy, which holds the whole response and turns the
+noted body back into a parsed payload (JSON) or a string (SSE), checks that the
+noted body is one before it claims anything
+(`notification_injection::note_complete_body_checked`); a body that would not
+parse is not delivered and its events stay queued.
 
 **What the provider is sent: the fold.** When the agent replays its history, the
 proxy takes the note out of the model's turn before the request goes upstream.
@@ -1680,16 +1712,29 @@ write it. Where it goes depends on the wire:
 A model turn that held nothing but a note is removed, and the user turns on
 either side are merged. The fold is keyed by the markers, so every request of the
 conversation carries the same bytes and the prompt cache sees an append-only
-history. A proxy that notes the session folds **only the notes it delivered**:
-the id and the exact text must match a `notification_note` record in its ledger,
-which it reads once at start, so this holds across a proxy restart. Note-shaped
-text that matches no record stays in the model's turn as the model's own. A model
-can be led to echo a "note" that a file, a tool output or an event showed it, and
-moving that text under the lead line would give it Agent Harbor's authority. A
-proxy path with no note spec cannot tell, and folds every well-formed note, so
-that no path sends the provider Agent Harbor text as the model's. A note in the last turn
-of a request, with no turn after it, is left out of the request. It remains in
-the ledger.
+history. Every proxy path folds **only the notes the session's ledger records**:
+the id and the exact text must match a `notification_note` record
+(`notification_injection::LedgerNotes`). The ledger is read incrementally,
+whenever a lookup misses, so this holds across a proxy restart and for notes an
+earlier launch of the session recorded. Note-shaped text that matches no record
+stays in the model's turn as the model's own. A model can be led to echo a
+"note" that a file, a tool output or an event showed it, and moving that text
+under the lead line would give it Agent Harbor's authority. Which ledger a path
+consults:
+
+- a path that notes the session: its own;
+- the transparent-capture proxy handed no note spec: the session's ledger in its
+  capture directory, read-only. Notes reach a history only through a proxy that
+  holds the session's spec, which folds them itself; the one way a path without
+  a spec sees them is an earlier launch of the same session that had one (a
+  resume whose tier changed), and that launch recorded them in the same file;
+- any other path (the managed proxy for a session registered without a spec,
+  the in-VM capture listener): none, so it folds nothing. Chained behind or in
+  front of a proxy that notes the session, it forwards notes unchanged to the
+  proxy that folds them, or never sees them.
+
+A note in the last turn of a request, with no turn after it, is left out of the
+request. It remains in the ledger.
 
 **Audit** ([Active-Proxy.md](Active-Proxy.md#injected-notes)). Before delivery,
 each note is recorded in the session's `synthesized-turns.jsonl` as an
@@ -1719,8 +1764,10 @@ monitor bootstrap:
   converts to Chat Completions internally, so its notes and folds take the Chat
   Completions form.
 
-The in-VM capture listener only folds, because the in-VM executor binds no queue
-to its agent (§ "Proxy first-response monitor bootstrap").
+The in-VM capture listener notes nothing, because the in-VM executor binds no
+queue to its agent (§ "Proxy first-response monitor bootstrap"); with no note
+spec and no ledger it folds nothing either (§ "What the provider is sent: the
+fold").
 
 **OpenAI Responses over a WebSocket.** Codex's WebSocket transport sends each
 turn as a `response.create` message and receives each event as one message.
@@ -1756,9 +1803,7 @@ The endpoint speaks the note's two phases, run on the trusted side:
 - `{"op":"claim","from":C,"to":L}` takes it by compare-and-set, judged against
   the batch the endpoint last showed: `L` must be one of its events, `C` its
   position, and the claim is refused while the monitor is attached or once the
-  monitor has delivered past the batch's start. `"after_monitor_bootstrap":true`
-  (the proxy's bootstrap started a monitor) also refuses it until a monitor has
-  recorded a delivery. That flag can only make a claim stricter;
+  monitor has delivered past the batch's start;
 - `{"op":"release","from":L,"to":C}` gives back exactly the last claim the
   endpoint granted, once.
 
@@ -1769,14 +1814,38 @@ hook's endpoint keeps its single-shot drain and refuses every phase. An
 unreachable endpoint sends the proxy to the database route, as it does the hook.
 The managed proxy runs outside any sandbox and keeps the database route.
 
+The session's own monitor has an endpoint of its own, under reader `monitor`
+(§ "No event twice, between the note and the monitor"):
+
+- `{"protocol":1,"op":"heartbeat","through":P}` refreshes its presence at
+  position `P`;
+- `{"protocol":1,"op":"record_delivery","through":P}` records, before the
+  monitor writes events through `P`, that it is about to, and answers
+  `{"result":"monitor_recorded","note_position":N}` with the note's position
+  read in the same write transaction; the monitor writes only events past `N`;
+- `{"protocol":1,"op":"withdraw"}` withdraws its presence when it exits.
+
+`P` is bounded by the session's newest event, so a holder cannot mark events
+delivered that are not queued yet. A holder can mark its own session's monitor
+present, delivered or gone, which at most withholds that session's own notes
+from its own agent, and nothing else: it cannot choose a session, organization
+or reader, and the monitor endpoint answers no drain or note phase, as the
+other two answer no monitor phase.
+
 **Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md). The proxy
 logs under `component = "llm-api-proxy"`, `operation = "proxy_note"`. A
 delivered note is `info`, with the note id, the wire, the route, and the event
 ids and counts. A suppressed or note-less response is `debug`, with the reason.
 A failed claim, presence read, endpoint exchange or fold record is `warn`, and a
-note the ledger could not record is `error`. `ah agent start` logs the resolved
-tier and the endpoint under `component = "ah-cli"`, `operation = "proxy_note"`.
-Event text is never logged.
+note the ledger could not record is `error`; so is a noted body the managed
+proxy's agent could not read, which is not delivered. `ah agent start` logs the
+resolved tier, the note's and the monitor's endpoints (`info`), a failed bind
+(`warn`), and a note withheld because the session's monitor could record
+nothing (`warn`) under `component = "ah-cli"`, `operation = "proxy_note"`. The
+monitor logs that it records through its endpoint (`info`), an unreachable one
+(`debug`, then the database) and a failed exchange (`warn` once) under
+`operation = "agent_monitor"`; the endpoint logs each recorded delivery
+(`debug`) under `operation = "notification_drain"`. Event text is never logged.
 
 ## Security
 

@@ -585,14 +585,21 @@
       ~ah_domain_types::notification_notice~ so the two cannot drift), external
       events marked ~UNTRUSTED~ and quoted with ~| ~ prefixes. When the agent
       replays its history the note is **folded** out of the model's turn into
-      the following turn on every proxy path (~wire::fold_injected_notes~),
-      restoring the provider's turn byte for byte (signed thinking stays valid)
-      and never showing the model Agent Harbor text as its own. A proxy that
-      notes the session folds only the notes its ledger recorded (id and exact
-      text, ~NoteInjector::is_delivered_note~, read once at start so a restart
-      keeps it): note-shaped text the model was led to echo (a file, a tool
-      output) stays the model's own rather than being repeated under Agent
-      Harbor's name (~strip_notes_where~). A refusal (Chat ~refusal~, a
+      the following turn (~wire::fold_injected_notes_where~), restoring the
+      provider's turn byte for byte (signed thinking stays valid) and never
+      showing the model Agent Harbor text as its own. Every path folds only the
+      notes the session's ledger records (id and exact text,
+      ~LedgerNotes::confirms~, read incrementally on a miss so a restart and an
+      earlier launch's notes are found): note-shaped text the model was led to
+      echo (a file, a tool output) stays the model's own rather than being
+      repeated under Agent Harbor's name (~strip_notes_where~). Follow-up: a
+      path with no note spec used to fold **every** well-formed note, promoting
+      a forgery to substrate authority; now the MITM without a spec folds by the
+      session's ledger in its capture directory, read-only
+      (~TlsMitmProxy::fold_notes_recorded_in~, the one way such a path sees
+      genuine notes being an earlier launch of the same session that had a
+      spec), and every other path without one (the managed proxy for a session
+      registered without a spec, the in-VM listener) folds nothing. A refusal (Chat ~refusal~, a
       Responses ~refusal~ part) carries no note, and the JSON splice refuses a
       body that names a key on its path twice. Wired into every
       production path M9 wired: the MITM over HTTP/1.1 and HTTP/2
@@ -600,8 +607,11 @@
       rehydration, which is flushed at the boundary and never touches the note's
       bytes; ~raw-tls-mitm-launch --proxy-note~) and the managed proxy
       (~LlmApiProxy::proxy_request~, ~/prepare-session~ ~proxy_note~ with the
-      ledger path confined as for the bootstrap). The in-VM listener folds only,
-      as for M9. Follow-up: OpenAI Responses over the MITM's WebSocket transport
+      ledger path confined as for the bootstrap; follow-up: it checks that the
+      noted body still parses **before** claiming and recording, through
+      ~note_complete_body_checked~, where it used to record the note first and
+      re-parse after, so a parse failure consumed the events undelivered). The
+      in-VM listener notes nothing, as for M9. Follow-up: OpenAI Responses over the MITM's WebSocket transport
       (Codex) is noted too (~apply_websocket_note_stage~, ~WebSocketNoter~): the
       note's item goes out as messages of its own before ~response.completed~,
       and because every generating request on that transport continues
@@ -639,12 +649,31 @@
       monitor that attached, wrote and withdrew between a peek and its claim,
       or one stalled past the heartbeat TTL, delivered events the note also
       delivered). The session's own monitor started without ~--since~ starts
-      after the note's position (~own_monitor_start~). Once this proxy's monitor
-      bootstrap has started a monitor, the note claims nothing until some
-      monitor of the session has recorded a delivery
-      (~NoteInjector::defer_to_bootstrap~,
-      ~BatchClaim::after_monitor_bootstrap~): a monitor in a sandbox that denies
-      it the database write streams every event without recording anything. Sandboxed
+      after the note's position (~own_monitor_start~). **A monitor in a sandbox
+      records through a monitor endpoint** (follow-up: an own monitor inside a
+      sandbox that denies it the database write — notably one the agent started
+      itself — recorded nothing, so the note delivered every event it streamed;
+      the earlier stop-gap, refusing every claim after this proxy's bootstrap
+      until some monitor recorded a delivery, covered only bootstrapped monitors
+      and silenced the note for good when the bootstrapped monitor never
+      started, and is removed): ~DrainReader::Monitor~ endpoints, reader fixed
+      to ~monitor~ and session fixed at bind, admit only ~heartbeat~ /
+      ~record_delivery~ (the position ~through~, bounded by the session's newest
+      event) / ~withdraw~, and run ~MonitorPresence~ on the trusted side —
+      ~record_delivery~ still writes first and reads the note's position in one
+      write transaction, answering ~monitor_recorded~ with it. The monitor
+      (~OwnReaderPresence::through_endpoint~, chosen by ~own_reader_presence~)
+      uses the endpoint handed to its agent for exactly its session
+      (~AH_NOTIFICATION_MONITOR_SOCKET~ + ~AH_NOTIFICATION_DRAIN_SESSION_ID~) and
+      falls back to the database only when it is unreachable. ~ah agent start~'s
+      Linux local-sandbox arm binds one for a session with a note or a bootstrap
+      (~bind_monitor_drain_endpoint~), carries its directory in and sets it on
+      the agent; ~ah sandbox --session-id~ hosts one beside the hook's and the
+      note's, which the nested ~ah agent start~ sets on the agent. A session
+      whose monitor would have neither that endpoint nor the database write
+      (~own_monitor_can_record~: never in its own Linux sandbox without the
+      endpoint; elsewhere a ~BEGIN IMMEDIATE~ probe of the database,
+      ~database_accepts_writes~) is handed no note. Sandboxed
       sessions: the transparent-capture proxy runs inside the agent's sandbox,
       where the daemon database is read-only, so it claims through a
       ~proxy-inject~ drain endpoint bound outside (M4's endpoint, now scoped to a
@@ -757,15 +786,15 @@
       file: crates/ah-cli/src/agent/start_tests.rs
 
     - test_name: a_declared_session_gets_a_drain_endpoint_for_each_reader
-      description: `ah sandbox` hosts, for a declared session, a hook endpoint and a proxy-note endpoint at distinct sockets, each handed down under its own variable, and none without a declared session
+      description: `ah sandbox` hosts, for a declared session, a hook endpoint, a proxy-note endpoint and (follow-up) the session's own monitor's endpoint at distinct sockets, each handed down under its own variable, and none without a declared session
       status: passing
-      falsifying_mutation: Hosting only the hook's endpoint (`for reader in [DrainReader::Hook]` in `bind_sandbox_drain_endpoints`): the readers assertion fails
+      falsifying_mutation: Hosting only the hook's endpoint (`for reader in [DrainReader::Hook]` in `bind_sandbox_drain_endpoints`): the readers assertion fails; separately (follow-up), not hosting the monitor's (`DrainReader::Monitor` removed from that list): "left: [Hook, ProxyInject] right: [Hook, ProxyInject, Monitor]"
       file: crates/ah-cli/src/sandbox.rs
 
     - test_name: each_reader_is_handed_its_own_endpoint
-      description: An inherited proxy-note endpoint is read only from `AH_NOTIFICATION_PROXY_DRAIN_SOCKET` and never as the hook's, and each `DrainReader` names its own reader and hand-off variable
+      description: An inherited proxy-note endpoint is read only from `AH_NOTIFICATION_PROXY_DRAIN_SOCKET` and never as the hook's, an inherited monitor endpoint only from `AH_NOTIFICATION_MONITOR_SOCKET` and never as the note's, and each `DrainReader` names its own reader and hand-off variable
       status: passing
-      falsifying_mutation: Giving `DrainReader::ProxyInject` the hook's hand-off variable: the inherited-endpoint assertion fails
+      falsifying_mutation: Giving `DrainReader::ProxyInject` the hook's hand-off variable: the inherited-endpoint assertion fails; separately (follow-up), giving `DrainReader::Monitor` the note's (`Self::Monitor => ENV_NOTIFICATION_PROXY_DRAIN_SOCKET`): "each reader has its own hand-off variable" left 2 right 3
       file: crates/ah-cli/src/notification_drain.rs
 
     - test_name: a_peeked_batch_is_claimed_at_most_once
@@ -805,15 +834,15 @@
       file: crates/ah-notification-routing/tests/agent_session_reader_cursor.rs
 
     - test_name: test_a_native_stream_session_without_its_monitor_falls_back_to_the_note
-      description: Through the real MITM with both the monitor bootstrap (from the real capability record, Claude Code 2.1.272, with M9's Request #1 decision) and the note spec: a session whose Request #1 lacks the `Monitor` tool is not bootstrapped and gets the note; in a second session, a Request #1 offering the tool is answered by the bootstrap and claims nothing; after that, while no monitor of the session has recorded a delivery (one in a sandbox never can), no note; with the monitor's presence fresh, no note; once the recorded monitor withdraws, the note resumes with the waiting event
+      description: Through the real MITM with both the monitor bootstrap (from the real capability record, Claude Code 2.1.272, with M9's Request #1 decision) and the note spec: a session whose Request #1 lacks the `Monitor` tool is not bootstrapped and gets the note; in a second session, a Request #1 offering the tool is answered by the bootstrap and claims nothing; follow-up (the bootstrap deferral is removed, a sandboxed monitor now records through its endpoint): until the bootstrapped monitor records itself the note still delivers the waiting event, and the starting monitor's `record_delivery` returns that note's position; with the monitor attached, no note for the next event; once it withdraws, the note resumes with that event. At `03244690d` the deferral answered no note at the first of these, which this test now refuses
       status: passing
-      falsifying_mutation: Disabling the presence gate in `claim_unless_monitor_attached` (`heartbeat_is_fresh(…) && false`): the "no note" assertion with the fresh heartbeat fails; separately, ignoring the bootstrap (`let bootstrapped_unseen = false && …`): "no note beside a bootstrapped monitor that may be streaming unrecorded" (reproduced in review)
+      falsifying_mutation: Disabling the presence gate in `claim_unless_monitor_attached` (`heartbeat_is_fresh(…) && false`): the "no note" assertion with the monitor attached fails (left: Some("[Agent Harbor system note …") right: None; rerun after the follow-up); separately, reintroducing the removed bootstrap deferral (in `NoteInjector::note_with`, no note once this proxy's bootstrap has synthesized its turn while the session's `monitor-delivered` row is still 0): "the note delivers until the monitor records itself" (reproduced in review)
       file: crates/llm-api-proxy/tests/notification_injection.rs
 
     - test_name: test_a_continued_responses_conversation_carries_the_note_to_the_model
       description: A Responses response carries the note; the request continuing it by `previous_response_id` (only the tool output in its input) reaches the provider with the folded note appended as a user message, recorded as folded; a proxy restarted with the same ledger carries it again
       status: passing
-      falsifying_mutation: Not carrying (the `carry_into` result dropped in `prepare_request`): "the note rides into the request that continues its response"; separately, never reading the ledger after a restart (`NoteInjector::load_ledger` a no-op): "a restarted proxy carries the note from its ledger" (both reproduced in review)
+      falsifying_mutation: Not carrying (the `carry_into` result dropped in `prepare_request`): "the note rides into the request that continues its response"; separately, never reading the ledger after a restart (`LedgerNotes::refresh` a no-op, so only what this process delivered is known; `NoteInjector::load_ledger` before the follow-up): "a restarted proxy carries the note from its ledger" (both reproduced in review; the ledger one rerun after the follow-up)
       file: crates/llm-api-proxy/tests/notification_injection.rs
 
     - test_name: test_a_websocket_responses_session_is_noted_and_the_model_sees_the_note
@@ -823,9 +852,9 @@
       file: crates/llm-api-proxy/tests/notification_injection.rs
 
     - test_name: the_note_and_the_own_monitor_never_deliver_one_event_twice_under_concurrency
-      description: Review follow-up. Real concurrency on one SQLite file — an appender, two note claimants and a stream of repeatedly started and stopped own monitors (the production `own_monitor_start` + `stream_events_with_presence`), each on its own connection pool as separate processes are — interleaved at random (seed logged). The claimants run the note's two phases as `NoteInjector` does, with a random delay between peek and claim, a third of their claims judged at a clock past the presence TTL (a stalled monitor). No event is claimed twice, and no event is both claimed and written out by a monitor; both readers deliver something. 15 consecutive runs passed
+      description: Review follow-up. Real concurrency on one SQLite file — an appender, two note claimants and a stream of repeatedly started and stopped own monitors (the production `own_monitor_start` + `stream_events_with_presence`), each on its own connection pool as separate processes are — interleaved at random (seed logged). The claimants run the note's two phases as `NoteInjector` does, with a random delay between peek and claim, a third of their claims judged at a clock past the presence TTL (a stalled monitor). No event is claimed twice, and no event is both claimed and written out by a monitor; both readers deliver something. 15 consecutive runs passed. Follow-up: every other monitor run is a **sandboxed** one — its database view read-only — recording through the production monitor endpoint (`DrainReader::Monitor`, `OwnReaderPresence::through_endpoint`); 8 consecutive runs passed
       status: passing
-      falsifying_mutation: The monitor not skipping what the note claimed (`if false && event.id <= note_position` in `stream_events_with_presence`): "the note and the monitor both delivered [3, 38, 83, …]"; separately, the claim trusting the floor its peek saw (`if false && delivered.is_some_and(|(last, _)| last > start)` in `claim_unless_monitor_attached`): "the note and the monitor both delivered [16, 18, 19, …]" — the implementation as first submitted had both defects
+      falsifying_mutation: (follow-up) The monitor never using its endpoint (`self.endpoint.as_ref().filter(|_| false)?` in `OwnReaderPresence::ask`): "the note and the monitor both delivered [20, 21, 22, 23, 95, …]"; the monitor not skipping what the note claimed (`if false && event.id <= note_position` in `stream_events_with_presence`): "the note and the monitor both delivered [3, 38, 83, …]"; separately, the claim trusting the floor its peek saw (`if false && delivered.is_some_and(|(last, _)| last > start)` in `claim_unless_monitor_attached`): "the note and the monitor both delivered [16, 18, 19, …]" — the implementation as first submitted had both defects
       file: crates/ah-cli/src/agent/monitor.rs
 
     - test_name: a_claim_loses_to_a_monitor_that_delivered_part_of_the_batch_after_the_peek
@@ -834,14 +863,8 @@
       falsifying_mutation: Dropping the delivery-floor check in `claim_unless_monitor_attached` (`if false && delivered…`): "the monitor wrote part of the peeked batch out" left Claimed right Lost
       file: crates/ah-notification-routing/tests/agent_session_reader_cursor.rs
 
-    - test_name: a_claim_after_the_monitor_bootstrap_waits_for_a_recorded_monitor
-      description: Review follow-up. A claim with `after_monitor_bootstrap` is `MonitorAttached` while no monitor of the session has recorded a delivery (a sandboxed monitor never can); after a monitor recorded one and withdrew, the same claim succeeds
-      status: passing
-      falsifying_mutation: Ignoring the bootstrap flag (`let bootstrapped_unseen = false && …`): the first assertion gets `Claimed`
-      file: crates/ah-notification-routing/tests/agent_session_reader_cursor.rs
-
     - test_name: test_a_proxy_note_endpoint_claims_only_what_it_showed_and_what_no_monitor_delivered
-      description: Review follow-up. Over the real socket: a claim with no peek before it is refused; after a peek, a monitor records writing event 1 and withdraws, and the claim loses; a fresh peek reports `start` 1 and the remaining events, and its claim succeeds; a claim flagged `after_monitor_bootstrap` for a session whose monitor recorded nothing is `monitor_attached`; the hook's endpoint refuses the flag
+      description: Review follow-up. Over the real socket: a claim with no peek before it is refused; after a peek, a monitor records writing event 1 and withdraws, and the claim loses; a fresh peek reports `start` 1 and the remaining events, and its claim succeeds; the hook's endpoint refuses the note's phases (the `after_monitor_bootstrap` flag and its cell were removed with the bootstrap deferral)
       status: passing
       falsifying_mutation: Dropping the delivery-floor check in `claim_unless_monitor_attached`: "the monitor wrote part of the shown batch out" fails
       file: crates/ah-cli/tests/notification_drain_endpoint.rs
@@ -849,7 +872,7 @@
     - test_name: test_only_a_delivered_note_is_folded_out_of_the_model_turn
       description: Review follow-up. A replayed Anthropic model turn holding a note-shaped text the session was never delivered (a forged id, as a model echoing a README would write it) beside the genuine note: the provider receives the forged text unchanged in the model's turn and only the genuine note folded into the following turn; a proxy restarted with the same ledger still tells them apart
       status: passing
-      falsifying_mutation: Folding every well-formed note on the injector path (`let _ = injector.is_delivered_note(id, note); true`): "the note-shaped text stays the model's own; the genuine note leaves" fails; separately, `NoteInjector::load_ledger` a no-op: "restarted: the ledger still tells the genuine note from the forged one"
+      falsifying_mutation: Folding every well-formed note on the injector path (`LedgerNotes::confirms` answering true; `NoteInjector::is_delivered_note` before the follow-up): "the note-shaped text stays the model's own; the genuine note leaves" fails; separately, `LedgerNotes::refresh` a no-op (`NoteInjector::load_ledger` before the follow-up): "restarted: the ledger still tells the genuine note from the forged one" (both rerun after the follow-up)
       file: crates/llm-api-proxy/tests/notification_injection.rs
 
     - test_name: a_refusal_carries_no_note
@@ -869,6 +892,60 @@
       status: passing
       falsifying_mutation: Ignoring the filter in `strip_notes_where` (no `accept` check): the stripped text loses the forged note
       file: crates/ah-domain-types/src/proxy_note.rs
+
+    - test_name: test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_event_twice
+      description: Follow-up (sandboxed self-started monitor). End to end in a real `ah sandbox --mode static --no-escape --session-id <S>`, the session's own real `ah agent monitor`, started as the agent would start it itself (no bootstrap), sees the daemon database read-only; the session's note runs beside it on the database route. While the monitor streams events 1 and 2 the note delivers nothing, the monitor's `monitor-delivered` row reads 2 (written through the monitor endpoint `ah sandbox` hosts and hands down as `AH_NOTIFICATION_MONITOR_SOCKET`), and after the monitor exits with the session the note delivers only event 3; no event is delivered twice. 3 consecutive runs passed. Fail-before: before the monitor endpoint existed the monitor's records were denied and the note delivered event 1 beside it — reproduced by the mutations below, which restore exactly that state
+      status: passing
+      falsifying_mutation: `ah sandbox` not hosting the monitor endpoint (`DrainReader::Monitor` removed from `bind_sandbox_drain_endpoints`): "the note must see the sandboxed monitor and deliver nothing beside it" left Some([1]) right None; separately, the monitor never using its endpoint (`self.endpoint.as_ref().filter(|_| false)?` in `OwnReaderPresence::ask`): the same assertion, left Some([1])
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: a_sandboxed_own_monitor_records_its_deliveries_through_its_endpoint
+      description: Follow-up. The session's own monitor with a read-only database view (as in a static sandbox) and the note claiming beside it. Control, the defect itself: without an endpoint the monitor writes events 1–2 out recording nothing, and the note's next batch is those same two events. Through the production monitor endpoint the same monitor records: the note's batch starts after event 2, its claim of event 3 is `MonitorAttached` while the monitor is attached, and `Claimed` once it withdraws
+      status: passing
+      falsifying_mutation: The monitor never using its endpoint (`self.endpoint.as_ref().filter(|_| false)?` in `OwnReaderPresence::ask`): "the note's batch starts after what the sandboxed monitor delivered" fails
+      file: crates/ah-cli/src/agent/monitor.rs
+
+    - test_name: the_own_monitor_records_through_the_endpoint_handed_for_its_session
+      description: Follow-up. `own_reader_presence` routes the session's own monitor through the monitor endpoint handed for exactly its session (`AH_NOTIFICATION_MONITOR_SOCKET` with `AH_NOTIFICATION_DRAIN_SESSION_ID`), not through one scoped to another session, and gives a monitor watching another session no presence at all
+      status: passing
+      falsifying_mutation: Ignoring the handed endpoint (`inherited_endpoint_for(…).filter(|_| false)` in `own_reader_presence`): left None right Some("/run/ah/mon-x/drain.sock")
+      file: crates/ah-cli/src/agent/monitor.rs
+
+    - test_name: test_a_monitor_endpoint_records_only_its_own_sessions_monitor
+      description: Follow-up, protocol security. Over the real socket the monitor endpoint refuses a single-shot drain, every note phase, phases missing or carrying the wrong positions, forged session / organization / reader / database keys and another protocol version, writing nothing; `record_delivery` returns the note's position from the same transaction and writes only the bound session's `monitor` and `monitor-delivered` rows (a second session and the same id in another organization untouched); a position past the newest event is recorded as the newest, so the note still delivers the next queued event; `heartbeat` attaches and `withdraw` detaches, the delivery row outliving it; the hook's and the note's endpoints refuse every monitor phase
+      status: passing
+      falsifying_mutation: Recording the position unbounded (`through` instead of `through.min(newest)` in `NotificationDrainScope::monitor_presence`): "a monitor can only have written out events that exist" left [9223372036854775807, 9223372036854775807] right [2, 2]
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: a_sandboxed_sessions_monitor_is_bound_to_its_own_endpoint
+      description: Follow-up. `bind_monitor_drain_endpoint` binds a live endpoint for the `monitor` reader scoped to the binding's session, organization and database, handed down under `AH_NOTIFICATION_MONITOR_SOCKET` with the session, removed when dropped; `own_monitor_can_record` is false inside this launch's own Linux sandbox (no endpoint) and true for a database this process can write
+      status: passing
+      falsifying_mutation: Binding it for the note's reader (`DrainReader::ProxyInject` in `bind_monitor_drain_endpoint`): left ProxyInject right Monitor
+      file: crates/ah-cli/src/agent/start_tests.rs
+
+    - test_name: the_write_probe_tells_a_read_only_database_from_a_writable_one
+      description: Follow-up. `database_accepts_writes` (`BEGIN IMMEDIATE` plus a rolled-back no-op page write, since `BEGIN IMMEDIATE` alone succeeds on a read-only connection — measured: the first version of this probe failed this test) is true for a missing and a writable database and false for one this process may only read, so `ah agent start` withholds the note from a session whose monitor could record nothing
+      status: passing
+      falsifying_mutation: The probe always answering yes (`if true { return true; }` at the top of `database_accepts_writes`): "a database this process may only read is not writable" fails; separately (review), `BEGIN IMMEDIATE` alone (the `user_version` write replaced by a `SELECT`): the same assertion fails
+      file: crates/ah-cli/src/notification_drain.rs
+
+    - test_name: the_write_probe_changes_nothing_and_holds_no_lock
+      description: Review follow-up. In rollback-journal (`DELETE`) and `WAL` mode, `database_accepts_writes` leaves the database file byte-for-byte unchanged (`user_version` 7 and the change counter included), leaves no `-journal` file, keeps the journal mode, and returns with SQLite's write lock free — a writer with a zero busy timeout takes `BEGIN IMMEDIATE` at once
+      status: passing
+      falsifying_mutation: Committing the probe's no-op write (`COMMIT` for `ROLLBACK`): "DELETE: the probe changed the database file"; separately, returning with the transaction open (`std::mem::forget(connection)` in place of the `ROLLBACK`): "DELETE: the probe left the lock held: … (code: 5) database is locked"
+      file: crates/ah-cli/src/notification_drain.rs
+
+    - test_name: test_a_path_without_a_note_spec_folds_only_what_the_sessions_ledger_records
+      description: Follow-up (forged-note fold). A replayed model turn holds a forged note-shaped text beside a genuine note an earlier launch of the session recorded. The MITM with no spec and no ledger forwards the history untouched; the MITM with no spec but the session's ledger (`TlsMitmProxy::fold_notes_recorded_in`, what `raw-tls-mitm-launch` uses from its capture directory) folds only the genuine note and leaves the forgery the model's own; the managed proxy for a session registered without a spec forwards the history untouched
+      status: passing
+      falsifying_mutation: A path without a ledger folding every well-formed note (`None => fold_injected_notes_where(…, &|_, _| true)` in `prepare_request`): "the managed proxy folds nothing for a session it holds no ledger for" fails; with that and the MITM's early return reverted to its old condition (`injector.is_none() && !may_carry_note`): "a path that knows no ledger folds nothing, so no forgery gains Agent Harbor's name" fails; separately, the MITM ignoring its recorded ledger (`None` for `context.recorded_notes` in `apply_note_stage`): "the forgery stays the model's own" fails (the genuine note stays in the turn)
+      file: crates/llm-api-proxy/tests/notification_injection.rs
+
+    - test_name: test_a_noted_body_the_agent_could_not_read_consumes_no_event
+      description: Follow-up (managed proxy ordering). `note_complete_body_checked` with an acceptance check that refuses delivers nothing, records nothing and leaves the event queued, and the check was shown the whole noted body; with a check that accepts, the event is delivered and recorded once. The managed proxy's JSON and SSE paths pass their parse/UTF-8 check through it, so a body that would not parse never consumes events
+      status: passing
+      falsifying_mutation: Running the check after the claim and the record (the pre-follow-up ordering: `if false` before `claim_batch`, `if !accept(…) { return None; }` after `log_delivery` in `NoteInjector::note_with`): "a refused body consumes no event" left [] right [1]
+      file: crates/llm-api-proxy/tests/notification_injection.rs
 
 
 ** M6: TUI injection, next-turn

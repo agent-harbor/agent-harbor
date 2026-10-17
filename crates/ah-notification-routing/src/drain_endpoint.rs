@@ -5,25 +5,27 @@
 //! (`specs/Agent-Notification-Channel.md` § "The drain endpoint").
 //!
 //! A reader of a session's queue that runs **inside** the agent's sandbox —
-//! the `native-hook` reader (`ah agent notification-hook`, milestone M4), and
-//! the Active Proxy's `proxy-inject` reader when the transparent-capture proxy
-//! runs in the sandbox with the agent (milestone M5) — cannot advance its
-//! reader cursor, because the sandbox denies it the daemon database write. So
-//! the launcher that builds the sandbox binds a Unix socket **outside** it,
+//! the `native-hook` reader (`ah agent notification-hook`, milestone M4), the
+//! Active Proxy's `proxy-inject` reader when the transparent-capture proxy
+//! runs in the sandbox with the agent (milestone M5), and the session's own
+//! `ah agent monitor`, which records its presence and deliveries — cannot
+//! write its rows, because the sandbox denies it the daemon database write.
+//! So the launcher that builds the sandbox binds a Unix socket **outside** it,
 //! scoped to one session and one reader, and the reader asks it for the next
-//! batch. The endpoint itself lives in `ah-cli` (`notification_drain`); this
+//! batch, or to record what it is about to deliver. The endpoint itself lives in `ah-cli` (`notification_drain`); this
 //! module is what both sides of the socket agree on, so every reader speaks
 //! the same protocol and decodes the same answer:
 //!
 //! - [`DrainRequest`] carries the protocol version and, for a two-phase
 //!   reader, which phase it asks for ([`DrainOp`]) and the positions a claim
-//!   or release moves between. `deny_unknown_fields` refuses any key that
+//!   or release moves between, or a monitor's position. `deny_unknown_fields`
+//!   refuses any key that
 //!   would try to choose a session, an organization, a database, a reader or a
 //!   batch size: those are fixed when the endpoint is bound.
 //! - [`DrainResponse`] is the batch, already marked delivered on the trusted
 //!   side (the hook's single-shot drain), a batch read but not yet claimed
-//!   (`peek`), the outcome of a claim or release, or the reason nothing was
-//!   done.
+//!   (`peek`), the outcome of a claim or release, a monitor's recorded
+//!   presence, or the reason nothing was done.
 //!
 //! ## Two phases for the Active Proxy note
 //!
@@ -39,6 +41,20 @@
 //! A holder can therefore take its own session's batch, or give back the one
 //! it just took, and nothing else: it cannot skip ahead past events it was not
 //! shown, rewind past its own claim, or touch another reader.
+//!
+//! ## The monitor's presence
+//!
+//! The Active Proxy note and the session's own `ah agent monitor` deliver
+//! into the same agent, and they keep each other from delivering one event
+//! twice through rows the monitor writes (`MonitorPresence`): a heartbeat, and
+//! before every write the furthest event it is about to write out, recorded
+//! in the same write transaction that reads the note's position. A monitor in
+//! a sandbox records them through an endpoint bound for the reader `monitor`:
+//! `heartbeat` and `record_delivery` carry the position `through`,
+//! `withdraw` carries nothing, and `record_delivery` answers with the note's
+//! position from that transaction ([`DrainResponse::MonitorRecorded`]). The
+//! trusted side bounds the position by the session's newest event, so a
+//! holder cannot mark events delivered that do not exist yet.
 //! - [`request_drain`] is the bounded client exchange.
 //! - [`notice_of`] is the one projection of a queued event into the
 //!   [`AgentNotice`] every reader renders.
@@ -72,9 +88,9 @@ pub const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 pub const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(10);
 
 /// The longest a client waits for the endpoint, end to end. A hook runs in the
-/// agent's tool loop and the proxy holds a response open while it asks, so
-/// neither may stall on a wedged endpoint; past this bound the client
-/// delivers nothing and the events wait.
+/// agent's tool loop, the proxy holds a response open while it asks, and a
+/// monitor asks before it writes, so none may stall on a wedged endpoint; past
+/// this bound the client delivers nothing and the events wait.
 pub const CLIENT_DEADLINE: Duration = Duration::from_secs(10);
 
 /// One request: "the next batch, please". Nothing in it can choose a queue.
@@ -98,15 +114,15 @@ pub struct DrainRequest {
     /// The position a claim or release moves to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<u64>,
-    /// A claim made after the session's monitor bootstrap started a monitor:
-    /// refused until a monitor of the session has recorded a delivery
-    /// (`AgentEventQueue::claim_unless_monitor_attached`). It can only make a
-    /// claim stricter, so the holder may set it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub after_monitor_bootstrap: bool,
+    /// For a monitor's [`DrainOp::Heartbeat`] and [`DrainOp::RecordDelivery`]:
+    /// the furthest event the monitor has written out, or is about to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through: Option<u64>,
 }
 
-/// The phases of a two-phase drain (module docs, "Two phases").
+/// The phases of a two-phase drain (module docs, "Two phases"), and the
+/// presence phases of a session's own monitor (module docs, "The monitor's
+/// presence").
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DrainOp {
@@ -116,6 +132,15 @@ pub enum DrainOp {
     Claim,
     /// Give back the last claim: move the position `from` → `to` (back).
     Release,
+    /// The session's own monitor is alive, having written out events
+    /// `through` (`MonitorPresence::heartbeat`).
+    Heartbeat,
+    /// The session's own monitor is about to write out events `through`;
+    /// answered with how far the Active Proxy note has delivered, read in the
+    /// same write transaction (`MonitorPresence::record_delivery`).
+    RecordDelivery,
+    /// The session's own monitor exits (`MonitorPresence::withdraw`).
+    Withdraw,
 }
 
 impl DrainRequest {
@@ -127,7 +152,7 @@ impl DrainRequest {
             op: None,
             from: None,
             to: None,
-            after_monitor_bootstrap: false,
+            through: None,
         }
     }
 
@@ -139,7 +164,21 @@ impl DrainRequest {
             op: Some(op),
             from,
             to,
-            after_monitor_bootstrap: false,
+            through: None,
+        }
+    }
+
+    /// A monitor-presence request: [`DrainOp::Heartbeat`] or
+    /// [`DrainOp::RecordDelivery`] with the position `through`, or
+    /// [`DrainOp::Withdraw`] with none.
+    #[must_use]
+    pub fn monitor(op: DrainOp, through: Option<u64>) -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            op: Some(op),
+            from: None,
+            to: None,
+            through,
         }
     }
 }
@@ -195,6 +234,15 @@ pub enum DrainResponse {
         /// `true` when the last claim was given back.
         released: bool,
     },
+    /// A monitor's delivery was recorded; how far the session's Active Proxy
+    /// note (`proxy-inject`) had delivered when it was, read in the same
+    /// write transaction. The monitor writes only events past it.
+    MonitorRecorded {
+        /// The `proxy-inject` reader's position.
+        note_position: u64,
+    },
+    /// A monitor's heartbeat or withdrawal was recorded.
+    Acknowledged,
     /// The request was not served, and why. Nothing was drained.
     Refused {
         /// The substrate's reason, for the client's log.

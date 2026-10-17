@@ -375,9 +375,10 @@ impl MonitorBootstrap {
     }
 
     /// Whether this proxy answered a request with the bootstrap turn, so the
-    /// session's agent may be running the monitor it starts. The Active Proxy
-    /// note defers to that monitor
-    /// (`NoteInjector::defer_to_bootstrap`).
+    /// session's agent may be running the monitor it starts. (The Active
+    /// Proxy note needs no special case for it: the monitor records its
+    /// presence and deliveries — through its session's monitor endpoint when
+    /// it is sandboxed — like any own monitor.)
     pub fn bootstrapped(&self) -> bool {
         self.synthesized.load(Ordering::SeqCst)
     }
