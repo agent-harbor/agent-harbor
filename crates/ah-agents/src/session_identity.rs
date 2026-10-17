@@ -642,18 +642,9 @@ pub const TOOL_NAMES_NOTE: &str = "tool calls keep the source agent's tool names
 /// How many distinct source tool names a report lists.
 const TOOL_NAME_SAMPLE: usize = 8;
 
-/// One item of still-active scheduled or background work in the source (R7).
-///
-/// No extractor fills these yet (milestone M4); see
-/// [`FidelityReport::live_state`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LiveStateItem {
-    pub kind: String,
-    pub schedule: Option<String>,
-    pub prompt: Option<String>,
-    pub source_task_id: Option<String>,
-    pub disposition: String,
-}
+/// One item of still-active scheduled or background work in the source (R7);
+/// see [`crate::session_live_state`].
+pub use crate::session_live_state::LiveStateItem;
 
 /// What a conversion's text and JSON results always say about its fidelity
 /// (R8).
@@ -676,16 +667,18 @@ pub struct FidelityReport {
     /// Distinct tool names in the session, as the source wrote them (sorted,
     /// at most a few).
     pub source_tool_names: Vec<String>,
-    /// Still-active scheduled and background work (R7). `None` means it was
-    /// **not checked**: the extraction lands with milestone M4. It is never an
-    /// empty list standing in for "not checked"; an empty list will mean
-    /// "checked, nothing live".
+    /// Still-active scheduled and background work (R7), with each item's
+    /// disposition for the target. `None` means it was **not checked** (no
+    /// extractor exists for the source agent, or extraction failed with a
+    /// warning); an empty list means "checked, nothing live". The caller
+    /// fills it: [`FidelityReport::new`] leaves it `None`.
     pub live_state: Option<Vec<LiveStateItem>>,
 }
 
 impl FidelityReport {
     /// A report for `identity`, with the counts and tool names of the
-    /// session. `live_state` stays `None` (not checked).
+    /// session. `live_state` starts as `None` (not checked); a caller with a
+    /// live-state extractor for the source sets it.
     pub fn new<'a>(
         identity: &ResolvedIdentity,
         parsed_entry_count: usize,
@@ -767,14 +760,12 @@ pub fn format_identity_report(identity: &ResolvedIdentity, fidelity: &FidelityRe
         format!(" ({})", fidelity.source_tool_names.join(", "))
     };
     line("Tool names:", format!("{TOOL_NAMES_NOTE}{names}"));
-    line(
-        "Live state:",
-        match &fidelity.live_state {
-            None => "not checked (scheduled and background work is not extracted yet)".to_string(),
-            Some(items) if items.is_empty() => "none".to_string(),
-            Some(items) => format!("{} item(s)", items.len()),
-        },
-    );
+    let (summary, items) =
+        crate::session_live_state::format_live_state(fidelity.live_state.as_deref());
+    line("Live state:", summary);
+    for item in items {
+        out.push_str(&format!("    {item}\n"));
+    }
     out
 }
 

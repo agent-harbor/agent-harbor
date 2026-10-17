@@ -328,7 +328,7 @@ pub fn data_root_for_app_data_dir(gemini_dir: &Path, value: &str) -> PathBuf {
 /// Is this process an `agy` CLI? Matches the executable name or the basename
 /// of `argv[0]` (a process may be started through a launcher that keeps
 /// `argv[0]` but not the executable name).
-fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
+pub(crate) fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
     let is_agy = |value: &std::ffi::OsStr| {
         Path::new(value)
             .file_name()
@@ -340,7 +340,7 @@ fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
 /// Does a process with real user ID `uid` belong to the caller? A process
 /// whose owner is unknown is not the caller's.
 #[cfg(unix)]
-fn is_caller_process(uid: Option<&sysinfo::Uid>) -> bool {
+pub(crate) fn is_caller_process(uid: Option<&sysinfo::Uid>) -> bool {
     // SAFETY: getuid() takes no arguments, cannot fail and has no side effects.
     let caller = unsafe { libc::getuid() };
     uid.is_some_and(|uid| **uid == caller)
@@ -349,7 +349,7 @@ fn is_caller_process(uid: Option<&sysinfo::Uid>) -> bool {
 /// Off Unix the scan does not filter by owner (sysinfo reports a SID there,
 /// not a comparable user ID); the Gemini-home check still applies.
 #[cfg(not(unix))]
-fn is_caller_process(_uid: Option<&sysinfo::Uid>) -> bool {
+pub(crate) fn is_caller_process(_uid: Option<&sysinfo::Uid>) -> bool {
     true
 }
 

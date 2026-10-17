@@ -203,6 +203,10 @@ pub mod session_watchers;
 // (specs/Native-Session-Migration.md R3, R4, R8)
 pub mod session_identity;
 
+// Live scheduled and background work of migrated sessions
+// (specs/Native-Session-Migration.md R6, R7)
+pub mod session_live_state;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;

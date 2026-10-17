@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M4 — live state (R6, R7): extract AntiGravity schedules/background work into FidelityReport.live_state, build the re-arm prompt and pass it to InstallTarget::resume_command in crates/ah-cli/src/session_migrate_cmd.rs, fill live_source, and replace the --rearm-prompt-file refusal with the real write
+:next_steps: M5 — real Claude Code resume end to end: the E2E test against the scenario mock LLM, --verify on the same mechanism (replacing the refusal in crates/ah-cli/src/session_migrate_cmd.rs), the "Migrating a session to another agent" user doc, and the Federated-Session-Search.md status row
 :last_updated: 2026-10-17
-:current_milestone: M4
-:executive_summary: M0–M3 done: agy refs resolve to transcript_full.jsonl; ID/cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version and prints the resume command. --verify (M5) and --rearm-prompt-file (M4) are refused until implemented.
+:current_milestone: M5
+:executive_summary: M0–M4 done: agy refs resolve to transcript_full.jsonl; ID/cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped) and warns when the agy source is still live. --verify (M5) is refused until implemented.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -361,8 +361,8 @@ for AntiGravity and resolved by its ID.
   vacuity_guard: Asserts the fixture's recorded URI really contains %20, %25, %23 and %C3%A9
 - test_name: test_r8_fidelity_fields_in_text_and_json
   file: crates/ah-cli/tests/session_migration_cli.rs
-  description: A lossy (transcript.jsonl-only) conversion reports parsed entry/event counts, skipped lines, lossy_input, session_id_source and cwd_source, tool_names "source" with the note and the source names (run_command, schedule), and live_state null (not checked); the text output carries the same facts
-  status: passing 2026-10-17
+  description: A lossy (transcript.jsonl-only) conversion reports parsed entry/event counts, skipped lines, lossy_input, session_id_source and cwd_source, tool_names "source" with the note and the source names (run_command, schedule), and the live-state report; the text output carries the same facts. Until M4 live_state was null ("not checked"); M4 changed that assertion by design to the three live items
+  status: passing 2026-10-17; re-run after M4 2026-10-17 (live_state now checked)
 - test_name: test_r2_refusal_hint_honors_agy_data_dir
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: A conversation database copied as <id>.jsonl is refused as SQLite; with --agy-data-dir naming the conversation's root the hint names its transcript
@@ -434,8 +434,9 @@ same functions:
   =skipped_line_count=, =lossy_input=, both sources, =tool_names: "source"=
   with =TOOL_NAMES_NOTE= and up to eight distinct =source_tool_names=, and
   =live_state: Option<Vec<LiveStateItem>>=. =LiveStateItem= has the fields R7
-  names. =None= means not checked: M4 fills the list, and an empty list
-  will mean "checked, nothing live". Nothing pretends to have checked.
+  names. =None= means not checked; an empty list means "checked, nothing
+  live". Nothing pretends to have checked. (M4 fills it for AntiGravity
+  sources; it stays =None= for source agents without an extractor.)
   =format_identity_report= renders the text lines.
 
 AntiGravity metadata (=crates/ah-agents/src/agy_session/metadata.rs=):
@@ -587,12 +588,12 @@ fails only on the dead code already recorded in
   status: passing 2026-10-17
 - test_name: test_r5_migrate_json_result
   file: crates/ah-cli/tests/session_migration_cli.rs
-  description: The JSON result has installed_path (= output), resume_command, from/to, session_id/cwd with metadata sources, target_version (installed, the stand-in's path), the R8 fidelity fields, and null live_state, rearm_prompt and live_source; the text result carries the same facts
-  status: passing 2026-10-17
-- test_name: test_r5_unimplemented_verify_and_rearm_are_refused
+  description: The JSON result has installed_path (= output), resume_command, from/to, session_id/cwd with metadata sources, target_version (installed, the stand-in's path), the R8 fidelity fields, and the live-state seams; the text result carries the same facts. Until M4 live_state, rearm_prompt and live_source were null (not checked); since M4 the test uses a conversation without live work and asserts live_state [], rearm_prompt null and live_source.live false
+  status: passing 2026-10-17; re-run after M4 2026-10-17
+- test_name: test_r5_unimplemented_verify_is_refused
   file: crates/ah-cli/tests/session_migration_cli.rs
-  description: --verify and --rearm-prompt-file fail with "not implemented yet" naming the flag, before anything is installed or written
-  status: passing 2026-10-17
+  description: --verify fails with "not implemented yet" naming the flag, before anything is installed. Named test_r5_unimplemented_verify_and_rearm_are_refused until M4, which implemented --rearm-prompt-file and removed that half of the test by design
+  status: passing 2026-10-17; renamed and re-run after M4 2026-10-17
 - test_name: test_r5_help_texts
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: session-file convert --help names `ah session migrate`; session migrate --help lists every flag and says --verify may cost model tokens
@@ -748,7 +749,8 @@ CLI (=ah-cli=):
   written (M5 and M4 remove the refusals). =rearm_prompt= and =live_source=
   are =null= (not checked); M4 sets them, passes the prompt to
   =InstallTarget::resume_command=, and writes the file. The help says
-  =--verify= may cost model tokens.
+  =--verify= may cost model tokens. (M4 has since done so; only the
+  =--verify= refusal remains.)
 - Docs: =specs/CLI/session.md= gains =ah session migrate= (an OPTIONS block
   pinned by a new =cli_doc_flag_parity= row) and the convert note; the
   Claude writer's module docs describe the slug and the version source.
@@ -840,31 +842,291 @@ and the migration, conversion and doc-parity test binaries.
 
 ** M4: Live state — schedules, background work, live source (R6, R7)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M3
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] Extract AntiGravity live state using the liveness rules in R7, preferring
+- [x] Extract AntiGravity live state using the liveness rules in R7, preferring
   =steps.status= from the database over the transcript.
-- [ ] =live_state[]= in the JSON result and a readable report in text output.
-- [ ] For Claude Code targets, a re-arm prompt (CronCreate with the same
+- [x] =live_state[]= in the JSON result and a readable report in text output.
+- [x] For Claude Code targets, a re-arm prompt (CronCreate with the same
   expression and prompt, the 7-day expiry noted; dropped items listed),
   printed as part of the resume command and written to =--rearm-prompt-file=
   (replacing the "not implemented yet" refusal M3 ships).
   It is never injected into the session file.
-- [ ] Live-source detection (an =agy= process naming the conversation, or a
+- [x] Live-source detection (an =agy= process naming the conversation, or a
   held presence lock) with the fork warning from R6.
 
 *** Verification
 - test_name: test_t8_running_cron_rearmed_killed_cron_ignored
-  description: Exactly the running cron appears with disposition rearm; the killed cron and the finished one-shot are absent; the running one-shot and background command are dropped
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Exactly the running cron appears with disposition rearm; the killed cron and the finished one-shot are absent; the running one-shot and background command are dropped. Checked through convert, migrate (whose re-arm prompt names the cron, its prompt, CronCreate, the 7-day expiry and both dropped items, and neither absent one) and inspect (same items, null disposition); the text result lists each item with its disposition
+  status: passing 2026-10-17
 - test_name: test_t9_live_agy_source_warns_fork
-  description: With a fake agy process (a child process whose argv names the conversation) the migrate output carries the fork warning
-  status: pending
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: With a fake agy process (a child process whose argv names the conversation) the migrate output carries the fork warning (JSON live_source with the stand-in's pid, and the text WARNING); the re-arm prompt then says the background command may still be alive; the stand-in is still running afterwards
+  status: passing 2026-10-17
   allowed_mocks: A stand-in process with agy-shaped argv; launching the real agy needs a signed-in account
+  negative_control: Before the stand-in starts, the same migration reports live false and no warning
+- test_name: test_r6_held_presence_lock_warns_and_stale_lock_does_not
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A presence lock file nobody holds is reported as stale and not live; the same file under an exclusive flock held by the test process makes the source live with the fork warning; checked under the conversation's root and under antigravity-cli
+  status: passing 2026-10-17
+- test_name: test_r7_database_status_preferred_over_stale_transcript
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: With with_stale_transcript_statuses the finished one-shot (RUNNING in the transcript, DONE in steps.status) is absent and every item says status_from database
+  status: passing 2026-10-17
+  vacuity_guard: Asserts the transcript line of the finished one-shot really says RUNNING
+- test_name: test_r7_transcript_statuses_without_database
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: Without a database the transcript statuses are used (status_from transcript): 3 items for a fresh transcript, 4 for a stale one (the finished one-shot then counts)
+  status: passing 2026-10-17
+- test_name: test_r7_rearm_prompt_file_written_but_not_on_dry_run
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A missing directory for --rearm-prompt-file refuses the migration before anything is installed; --dry-run reports the prompt but writes no file (written false); the real run writes exactly the reported prompt
+  status: passing 2026-10-17
+- test_name: test_r7_resume_command_carries_the_quoted_rearm_prompt
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: For a workspace with a single quote and $HOME, the resume command with the multi-line prompt passes sh -n, splits into cd <cwd> && claude --resume <id> <prompt>, and run by /bin/sh with a stub claude hands it exactly the prompt; the text output prints the same command
+  status: passing 2026-10-17
+  allowed_mocks: A stub claude that records its third argument; only the shell quoting is under test
+  vacuity_guard: Asserts the prompt is multi-line and contains double quotes
+- test_name: test_r7_prompt_not_injected_and_no_scheduled_tasks_json
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The installed session holds neither the prompt nor CronCreate, does not end with a user turn, and no scheduled_tasks.json exists anywhere under the test root
+  status: passing 2026-10-17
+- test_name: test_r7_no_live_state_means_no_rearm_prompt
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A conversation without live work gives live_state [], no re-arm prompt, the bare resume command, no --rearm-prompt-file, and "none (checked" / "nothing to re-arm or drop" in text
+  status: passing 2026-10-17
+- test_name: transcript_liveness_rules
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: Extractor unit test over the five liveness states: running cron, background command and running one-shot are live with their schedule, prompt, command, TimerCondition and call step; the killed cron and finished one-shot are not
+  status: passing 2026-10-17
+- test_name: database_status_wins_over_the_transcript
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: Database statuses override the transcript in both directions; a step without a database row falls back to the transcript and says so
+  status: passing 2026-10-17
+- test_name: a_kill_before_the_schedule_does_not_end_it_and_multi_call_steps_pair_by_position
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: Only a kill after the call counts; two schedule calls in one planner step pair with their announcements in call order, skipping a system step
+  status: passing 2026-10-17
+- test_name: a_failed_parallel_schedule_does_not_borrow_the_next_announcement
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: Of two schedule calls in one planner step, the one answered by an error does not take the other's announcement; only the successful one is live, with its own prompt (added in the M4 review: the first pairing took the first announcement in the window and reported the failed cron too)
+  status: passing 2026-10-17
+- test_name: an_extra_step_between_results_does_not_shift_the_pairing
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: A planner step with schedule, run_command, schedule and an unrelated GENERIC step before the results still pairs each call with its own announcement or RUN_COMMAND step
+  status: passing 2026-10-17
+- test_name: kills_count_only_for_their_own_task_and_only_after_the_call
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: A kill of another ID ends nothing; a kill with differently-cased keys and action ends its task; a manage_task that is not a kill ends nothing
+  status: passing 2026-10-17
+- test_name: malformed_calls_and_results_are_handled
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: A nameless call keeps its position; a cron that is not double-encoded is still read; schedule args that are not an object give no item; a run_command answered by an error step, or finished, is not live
+  status: passing 2026-10-17
+- test_name: unannounced_or_unparseable_steps_are_not_live
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: A schedule without a task announcement is not live; a non-JSON line is skipped
+  status: passing 2026-10-17
+- test_name: extraction_reads_the_database_and_falls_back_with_a_warning
+  file: crates/ah-agents/src/agy_session/live_state.rs
+  description: A real SQLite steps table decides; no database or an unreadable one falls back to the transcript (the latter with a warning); a missing transcript is an error
+  status: passing 2026-10-17
+- test_name: presence_lock_is_live_only_while_another_holder_has_it
+  file: crates/ah-agents/src/agy_session/live_source.rs
+  description: The probe never creates or writes the lock file; an existing unheld file is stale; under another descriptor's exclusive or shared flock it is held (a root listed twice is probed once); after unlock it is stale again; while probes run back to back on another thread, 2000 exclusive non-blocking flocks (what agy takes) all succeed
+  status: passing 2026-10-17
+  vacuity_guard: With the first implementation's probe (a shared try-lock) the concurrent part fails (attempt 151 in the review), so it detects a probe that can make agy see the lock held
+- test_name: proc_locks_text_is_matched_by_device_and_inode
+  file: crates/ah-agents/src/agy_session/live_source.rs
+  description: The Linux /proc/locks parser finds a FLOCK or POSIX holder by hex device and decimal inode, ignores waiter (->) lines, and counts the same inode under another device as held
+  status: passing 2026-10-17
+- test_name: data_root_comes_from_the_brain_layout
+  file: crates/ah-agents/src/agy_session/live_source.rs
+  description: The data root of a brain/<id>/.system_generated/logs transcript, and none for another path
+  status: passing 2026-10-17
+- test_name: claude_rearms_only_recurring_crons
+  file: crates/ah-agents/src/session_live_state.rs
+  description: Claude Code re-arms recurring crons only; another target drops everything; JSON names are snake_case
+  status: passing 2026-10-17
+- test_name: rearm_prompt_lists_crons_and_drops
+  file: crates/ah-agents/src/session_live_state.rs
+  description: The prompt names the source agent, CronCreate, the JSON-quoted cron and prompt, the 7-day expiry and each dropped item; "may still be alive" only when the source is live; no CronCreate section when nothing is re-armed; no prompt for no items; no single quote in the fixed text
+  status: passing 2026-10-17
+- test_name: text_report_says_not_checked_none_or_lists_items
+  file: crates/ah-agents/src/session_live_state.rs
+  description: The Live state text says not checked, none (checked), or lists the items with their dispositions and the status source
+  status: passing 2026-10-17
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: The whole migration suite is green after M4
+  status: passing 2026-10-17; 40 run, 40 passed
+
+*** Implementation Details
+Library code (=ah-agents=):
+
+- =agy_session/live_state.rs= (=extract_agy_live_state(transcript, database)=):
+  parses the transcript lines itself (=parse_transcript_steps=: =step_index=,
+  =type=, =source=, =status=, =content=, =tool_calls= with each double-encoded
+  argument decoded; a nameless call keeps its position), independent of the
+  conversion watcher, and applies R7 in =live_items(steps, statuses)=. A
+  =PLANNER_RESPONSE='s calls are answered by the non-system steps after it
+  up to the next planner or user step (=agy= has no call IDs).
+  =ResultPairing=: a =schedule= pairs with a =GENERIC= step carrying
+  =background task with task id: <id>=, a =run_command= with a
+  =RUN_COMMAND= step; when the window holds as many such results as calls
+  of that tool, the n-th call takes the n-th result, otherwise a call takes
+  only the result at its own position, if it matches, so no result is
+  shared by two calls. =CronExpression= makes a =recurring_cron=,
+  =DurationSeconds= a =one_shot_wait= (schedule =<N>s=, =TimerCondition=
+  kept), a =run_command= whose result step is running a
+  =background_command= (task ID from =… task id: <id>=, command from
+  =CommandLine=). An item is live when its announcing/result step is
+  =RUNNING= and no =manage_task= call with =Action= =kill= (any case) and
+  its =TaskId= comes after the call. The status is =steps.status= (=2=) via
+  =metadata::read_step_statuses= (new; read-only open with the immutable
+  retry), per step: a step without a database row falls back to the
+  transcript; an unreadable database is a warning and the whole extraction
+  falls back. Each item records =status_from= (=database=/=transcript=).
+- =session_live_state.rs= (new module): =LiveStateItem= (moved from
+  =session_identity=, which re-exports it) with =kind=, =schedule=, =prompt=,
+  =source_task_id=, =disposition= (=Option=: =inspect= has no target) plus
+  =command=, =timer_condition=, =source_step_index=, =status_from=;
+  =disposition_for= / =with_dispositions= (Claude Code re-arms recurring
+  crons, everything else and every other target is =dropped=);
+  =claude_rearm_prompt(source_agent, items, source_live)=, the one prompt R7
+  describes (strings JSON-quoted so quotes and newlines in a prompt stay
+  unambiguous; no apostrophes in the fixed text so the shell-quoted word
+  stays readable); =format_live_state= for the text report, which
+  =format_identity_report= now uses (one line per item).
+- =agy_session/live_source.rs=: =detect_live_agy_source(id, roots)= scans
+  the caller's processes (same UID rule as M1, reusing =is_agy_process= and
+  =is_caller_process=, now =pub(crate)=) for an =agy= with an argument
+  containing the conversation ID, and probes =<root>/presence/<id>.lock=
+  under the conversation's own data root and every known root
+  (=AgyDataRoots::for_current_user= plus =--agy-data-dir=). Presence
+  semantics, from the =agy= 1.3.6 binary (structure only): package
+  =jetski/presence= (=Acquire=, =HeldElsewhere=, =tryLockExclusive=,
+  =unlockFile=, =Release=, =LockPath=) vendors =gofrs/flock= and prints
+  =presence: held by another process= and =presence: cannot remove %q=; so
+  =agy= holds an exclusive non-blocking =flock= while it owns the
+  conversation and deletes the file on release. The local data root had an
+  empty 0600 lock from two days earlier that no process held (=lsof=), so
+  stale files are real: "held" means another process holds the =flock=.
+  The probe opens the existing file read-only (never creating it) and asks
+  without taking a lock: =fcntl(F_GETLK)= on macOS, where it reports
+  =flock= locks (checked on this machine: =l_type= =F_WRLCK=, =l_pid= -1
+  for a =flock= held by another process or another descriptor), and
+  =/proc/locks= by device and inode on Linux, where =F_GETLK= does not see
+  =flock=. Elsewhere (Windows, the BSDs) it falls back to a shared try-lock
+  released at once. A lock that cannot be probed counts as held (with a
+  note). Unheld files are reported as =stale_presence_locks=.
+  =LIVE_SOURCE_FORK_WARNING= is R6's text. Nothing signals a process.
+
+CLI (=ah-cli=):
+
+- =session_file_cmd.rs=: =NativeSessionRead= keeps =agy_database=;
+  =read_live_state= runs the extractor for AntiGravity sources (=None=, not
+  checked, for other agents or on failure, with a warning).
+  =prepare_native_conversion= sets =fidelity.live_state= with the target's
+  dispositions (so =convert= and =migrate= report it), and
+  =PreparedConversion.source_session_id= carries the source's own ID for R6
+  (=--session-id= may replace the installed one). =inspect= gains
+  =live_state= (null dispositions) in JSON and a =Live state:= block in text.
+- =session_migrate_cmd.rs=: the =--rearm-prompt-file= refusal is gone.
+  The flag is validated first (a directory, or a missing parent, refuses the
+  migration before anything is read). Before installing, an AntiGravity
+  source gets the live-source check; for a Claude Code target the re-arm
+  prompt is built from =fidelity.live_state= (and whether the source is
+  live) and passed to =InstallTarget::resume_command=, which appends it as
+  one POSIX-quoted word. After installing, the prompt is written to
+  =--rearm-prompt-file= (not on =--dry-run=, and not when there is no
+  prompt). JSON: =rearm_prompt=, =rearm_prompt_file {path, written}=,
+  =live_source {live, holders[{kind: process, pid, command} | {kind:
+  presence_lock, path}], stale_presence_locks, warning}=. Text: the item
+  lines, =Live source:= (LIVE with holders, or not live with any stale
+  locks), =Re-arm:=, a =WARNING:= line with R6's text, then the resume
+  command with the prompt. The prompt never reaches the session writer
+  (=message: None=), and nothing writes =scheduled_tasks.json=.
+- Fixture: =AgyConversationSpec::without_live_state()= leaves out steps 4-15
+  (every schedule and the background command).
+
+Existing tests changed by design (no assertion weakened otherwise):
+- =test_r8_fidelity_fields_in_text_and_json= asserted =live_state= null and
+  "not checked"; it now asserts the three live items and "3 item(s)".
+- =test_r5_migrate_json_result= asserted null =live_state=, =rearm_prompt=
+  and =live_source=; it now uses a conversation without live work and
+  asserts =[]=, null and =live: false= (its exact resume-command assertion is
+  unchanged).
+- =test_r5_resume_command_is_shell_quoted= and
+  =test_migrate_refuses_existing_id_anywhere_and_session_id_escapes= assert
+  the exact bare resume command; they now build their conversation with
+  =without_live_state()= (assertions unchanged).
+- =test_r5_unimplemented_verify_and_rearm_are_refused= became
+  =test_r5_unimplemented_verify_is_refused= (the =--verify= half, unchanged).
+- =session_identity='s unit test still asserts "not checked" for a report
+  nobody filled.
+
+Spec interpretation:
+- "arguments name the conversation": any argument (after =argv[0]=) that
+  contains the conversation ID; UUIDs make a substring match safe. A
+  =--hub= =agy= names no conversation, so only the presence lock reveals it.
+  Unlike R1's root scan, a process with another Gemini home still counts:
+  it names this exact conversation.
+- "a held presence lock": an =flock= held by another process, not the file
+  existing (see above). Both the conversation's root and every known root
+  are probed.
+- A =DurationSeconds= schedule without =TimerCondition= is also a
+  =one_shot_wait= (dropped): R7 defines only the conditioned form, and the
+  remaining delay cannot be re-armed faithfully.
+- A schedule whose announcement is missing is not live (no task to check).
+- Dispositions for targets other than Claude Code are all =dropped=;
+  =inspect= reports items with a null disposition. =convert= reports
+  =live_state= but no prompt and no live-source check (R6 and the prompt are
+  =migrate='s, per R5–R7).
+- =--rearm-prompt-file= with nothing to re-arm or drop writes no file
+  (=written: false=), matching "no re-arm prompt"; with =--dry-run= it is not
+  written ("writes nothing").
+- Presence-lock probing without locking (M4 review): the implementation
+  first probed with a shared non-blocking =flock=, released at once. The
+  review measured that this can make =agy='s own exclusive non-blocking
+  acquire fail (=presence: held by another process=): a thread probing in
+  a loop made an exclusive try-lock fail at attempt 151. A migration run
+  while the user starts =agy= on that conversation must not break the
+  start, so the probe now only queries (=F_GETLK= / =/proc/locks=).
+- R6 says "before installing": the check runs after conversion (which writes
+  nothing) and before the install, so a live source is a warning, never a
+  refusal.
+
+Suite state on 2026-10-17 (after the M4 review): =session_migration_cli=
+40 run, 40 passed; =ah-agents= package 1377 passed (2 skipped); the full
+=ah-cli= package 4080 run, 4040 passed, 40 failed, every failure on the
+machine's known pre-existing list (remote agent matrix, desktop, daemon,
+sub-session notification and similar environment-bound tests); =cli_doc_flag_parity=,
+=cli_help_snapshots= and =session_local_conversion_cli= 9 passed; =ah-cli=
+lib tests matching =session_= 336 passed. Clippy =-D warnings= is clean on
+=ah-agents= (all targets) and the =ah-cli= lib, bins and the migration,
+conversion and doc-parity test binaries. The unrelated rustfmt drift in
+=crates/ah-cli/src/credentials/commands.rs= is recorded as
+[[file:../issues/2026-10-17-ah-cli-credentials-commands-is-not-rustfmt-clean.org][ah-cli-credentials-commands-is-not-rustfmt-clean]].
+
+*** Key Source Files
+- crates/ah-agents/src/agy_session/live_state.rs - R7 extractor: transcript steps, call/result pairing, kill rule, database-first statuses
+- crates/ah-agents/src/agy_session/live_source.rs - R6: agy processes naming the conversation, presence-lock flock probe, fork warning
+- crates/ah-agents/src/session_live_state.rs - LiveStateItem, dispositions per target, Claude Code re-arm prompt, text report
+- crates/ah-agents/src/agy_session/metadata.rs - read_step_statuses and the CortexStepStatus constants
+- crates/ah-agents/src/session_identity.rs - FidelityReport.live_state semantics and its text lines
+- crates/ah-cli/src/session_file_cmd.rs - live_state in convert, migrate and inspect results
+- crates/ah-cli/src/session_migrate_cmd.rs - live-source check, re-arm prompt in the resume command, --rearm-prompt-file
+- crates/ah-cli/tests/common/agy_fixture.rs - without_live_state
+- crates/ah-cli/tests/session_migration_cli.rs - T8, T9 and the R6/R7 tests
+- specs/CLI/session.md - live state, live source and --rearm-prompt-file reference
+- docs/research/AntiGravity-Session-File-Format.md - schedules, step statuses and presence-lock semantics
 
 ** M5: Real Claude Code resume end to end, and docs (R5 --verify, T10)
 :PROPERTIES:

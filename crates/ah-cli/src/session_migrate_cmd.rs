@@ -13,25 +13,33 @@
 //! version, and then, instead of writing to `--output`, installs the result
 //! into the target agent's own store and prints the command that resumes it.
 //!
-//! Seams for later milestones of the plan
-//! (`milestones/Native-Session-Migration.milestones.org`):
+//! Live state (R6, R7). Before installing, the command checks whether the
+//! source is still held by a running agent
+//! ([`ah_agents::agy_session::live_source`]) and reports the source's
+//! still-active scheduled and background work (`fidelity.live_state`, from
+//! [`ah_agents::agy_session::live_state`]). For a Claude Code target, the
+//! items that can be re-created and the ones that were dropped are assembled
+//! into one re-arm prompt ([`session_live_state::claude_rearm_prompt`]),
+//! which is appended to the printed resume command
+//! (`claude --resume <id> '<prompt>'`) and written to `--rearm-prompt-file`.
+//! It is never injected into the session file, and Claude Code's
+//! `scheduled_tasks.json` is never written. With `--dry-run` the prompt file
+//! is not written either: a dry run writes nothing.
 //!
-//! - M4 (R6, R7): [`SessionMigrateResult::live_source`] and
-//!   [`SessionMigrateResult::rearm_prompt`] are `null` (not checked) until
-//!   live-state extraction lands; the re-arm prompt is then appended to the
-//!   resume command ([`InstallTarget::resume_command`] already takes it) and
-//!   written to `--rearm-prompt-file`. Until then `--rearm-prompt-file` is
-//!   refused rather than accepted and ignored.
-//! - M5 (R5 `--verify`): `--verify` is refused with a "not implemented yet"
-//!   error until it runs `claude -p --resume <id> --fork-session
-//!   --no-session-persistence <probe>` against the installed file.
-//!
-//! Both refusals happen before anything is read or written.
+//! Seam for the last milestone of the plan
+//! (`milestones/Native-Session-Migration.milestones.org`): M5 (R5
+//! `--verify`). `--verify` is refused with a "not implemented yet" error,
+//! before anything is read or written, until it runs `claude -p --resume
+//! <id> --fork-session --no-session-persistence <probe>` against the
+//! installed file.
 
 use std::path::{Path, PathBuf};
 
+use ah_agents::agy_session::live_source::{self as agy_live_source, AgyLiveHolder};
+use ah_agents::agy_session::source::AgyDataRoots;
 use ah_agents::claude_code::session_store::{self, ClaudeSessionStore};
 use ah_agents::session_identity::{self, ResolvedIdentity};
+use ah_agents::session_live_state;
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::Serialize;
@@ -74,9 +82,10 @@ pub struct SessionMigrateArgs {
     /// large session. Not implemented yet: the command refuses it.
     #[arg(long = "verify")]
     pub verify: bool,
-    /// Write the prompt that re-arms the source's scheduled work in the
-    /// target agent to this file. Not implemented yet: the command refuses
-    /// it.
+    /// Also write the re-arm prompt (what to re-create of the source's
+    /// scheduled work, and what was dropped) to this file. The file is not
+    /// written when there is nothing to re-arm or drop, nor with --dry-run.
+    /// The prompt is never put into the session file.
     #[arg(long = "rearm-prompt-file", value_name = "PATH")]
     pub rearm_prompt_file: Option<PathBuf>,
     /// Agent version to stamp in the installed session. Defaults to the
@@ -86,14 +95,26 @@ pub struct SessionMigrateArgs {
     pub target_version: Option<String>,
 }
 
-/// R6's live-source report (M4). `None` in [`SessionMigrateResult`] means
-/// not checked.
+/// R6's live-source report. `None` in [`SessionMigrateResult`] means not
+/// checked (a source agent without a detector).
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveSourceReport {
     /// The source conversation is still held by a running agent.
     pub live: bool,
-    /// What holds it (an `agy` process, a presence lock).
-    pub holders: Vec<String>,
+    /// What holds it: `agy` processes naming it, held presence locks.
+    pub holders: Vec<AgyLiveHolder>,
+    /// Presence lock files no process holds (they do not make it live).
+    pub stale_presence_locks: Vec<PathBuf>,
+    /// R6's fork warning, when live.
+    pub warning: Option<String>,
+}
+
+/// What happened to `--rearm-prompt-file`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RearmPromptFileReport {
+    pub path: PathBuf,
+    /// `false` for a dry run, or when there is no re-arm prompt.
+    pub written: bool,
 }
 
 /// The result of `ah session migrate`, in text and JSON.
@@ -108,9 +129,12 @@ pub struct SessionMigrateResult {
     /// The copy-pasteable command that resumes the installed session.
     pub resume_command: String,
     /// R7's re-arm prompt, also part of `resume_command` when present.
-    /// `None` until live-state extraction lands (M4).
+    /// `None` when there is nothing to re-arm or drop (or live state was not
+    /// checked; see `fidelity.live_state`).
     pub rearm_prompt: Option<String>,
-    /// R6: whether the source is still live. `None` means not checked (M4).
+    /// `--rearm-prompt-file`, when given.
+    pub rearm_prompt_file: Option<RearmPromptFileReport>,
+    /// R6: whether the source is still live. `None` means not checked.
     pub live_source: Option<LiveSourceReport>,
     /// The conversion: session ID, cwd, identity sources, fidelity (R8),
     /// target version, checksum. `output` equals `installed_path`.
@@ -201,6 +225,7 @@ impl SessionMigrateArgs {
     pub async fn migrate(&self) -> Result<SessionMigrateResult> {
         self.refuse_unimplemented_flags()?;
         let target = InstallTarget::for_agent(self.to)?;
+        self.check_rearm_prompt_file()?;
 
         let mut inputs = resolve_session_inputs(
             &self.source,
@@ -238,6 +263,23 @@ impl SessionMigrateArgs {
         )
         .await?;
 
+        // R6: checked before installing. Never stops the source.
+        let live_source = match prepared.from {
+            SessionFileAgent::AntiGravity => Some(
+                self.detect_live_agy_source(&input.path, prepared.source_session_id.as_deref()),
+            ),
+            _ => None,
+        };
+        // R7: the re-arm prompt, for a target that has one.
+        let rearm_prompt = match (&target, &prepared.fidelity.live_state) {
+            (InstallTarget::ClaudeCode(_), Some(items)) => session_live_state::claude_rearm_prompt(
+                source_agent_name(prepared.from),
+                items,
+                live_source.as_ref().is_some_and(|report| report.live),
+            ),
+            _ => None,
+        };
+
         let installed_path = if self.dry_run {
             planned_path
         } else {
@@ -245,9 +287,29 @@ impl SessionMigrateArgs {
         };
         print_identity_warnings(&prepared.identity);
 
-        // M4 fills these from the live-state extraction.
-        let rearm_prompt: Option<String> = None;
-        let live_source: Option<LiveSourceReport> = None;
+        let rearm_prompt_file = match &self.rearm_prompt_file {
+            None => None,
+            Some(path) => {
+                let written = match (&rearm_prompt, self.dry_run) {
+                    (Some(prompt), false) => {
+                        std::fs::write(path, format!("{prompt}\n")).with_context(|| {
+                            format!(
+                                "the session was installed at {}, but writing the re-arm prompt \
+                                 to {} failed",
+                                installed_path.display(),
+                                path.display()
+                            )
+                        })?;
+                        true
+                    }
+                    _ => false,
+                };
+                Some(RearmPromptFileReport {
+                    path: path.clone(),
+                    written,
+                })
+            }
+        };
         let resume_command = target.resume_command(&prepared.identity, rearm_prompt.as_deref())?;
         Ok(SessionMigrateResult {
             dry_run: self.dry_run,
@@ -255,14 +317,77 @@ impl SessionMigrateArgs {
             installed_path: installed_path.clone(),
             resume_command,
             rearm_prompt,
+            rearm_prompt_file,
             live_source,
             conversion: prepared.into_result(installed_path),
         })
     }
 
-    /// `--verify` (M5) and `--rearm-prompt-file` (M4) are part of the
-    /// interface but not implemented yet. Accepting and ignoring them would
-    /// tell the operator something was checked or written when it was not.
+    /// `--rearm-prompt-file` must name a file in an existing directory.
+    /// Checked first, so a bad path refuses the migration before anything is
+    /// installed (and a dry run predicts the real run).
+    fn check_rearm_prompt_file(&self) -> Result<()> {
+        let Some(path) = &self.rearm_prompt_file else {
+            return Ok(());
+        };
+        if path.is_dir() {
+            bail!(
+                "--rearm-prompt-file {} is a directory; name a file",
+                path.display()
+            );
+        }
+        let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
+        if let Some(parent) = parent {
+            if !parent.is_dir() {
+                bail!(
+                    "--rearm-prompt-file {}: directory {} does not exist; nothing was migrated",
+                    path.display(),
+                    parent.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// R6 for an AntiGravity source: an `agy` process naming the
+    /// conversation, or a held presence lock under its data root or any
+    /// known root.
+    fn detect_live_agy_source(
+        &self,
+        transcript: &Path,
+        conversation_id: Option<&str>,
+    ) -> LiveSourceReport {
+        let conversation_id = conversation_id
+            .map(str::to_string)
+            .or_else(|| ah_agents::agy_session::source::conversation_id_from_path(transcript));
+        let Some(conversation_id) = conversation_id else {
+            return LiveSourceReport {
+                live: false,
+                holders: Vec::new(),
+                stale_presence_locks: Vec::new(),
+                warning: None,
+            };
+        };
+        let mut roots: Vec<PathBuf> =
+            agy_live_source::data_root_of_transcript(transcript).into_iter().collect();
+        roots.extend(
+            AgyDataRoots::for_current_user(&self.source_args.agy_data_dirs)
+                .roots()
+                .iter()
+                .map(|root| root.path.clone()),
+        );
+        let report = agy_live_source::detect_live_agy_source(&conversation_id, &roots);
+        LiveSourceReport {
+            live: report.live,
+            holders: report.holders,
+            stale_presence_locks: report.stale_presence_locks,
+            warning: report.warning,
+        }
+    }
+
+    /// `--verify` (M5) is part of the interface but not implemented yet.
+    /// Accepting and ignoring it would tell the operator something was
+    /// checked when it was not.
     fn refuse_unimplemented_flags(&self) -> Result<()> {
         if self.verify {
             bail!(
@@ -272,20 +397,22 @@ impl SessionMigrateArgs {
                  '<probe>'` run in the session's working directory (this may cost model tokens)"
             );
         }
-        if let Some(path) = &self.rearm_prompt_file {
-            bail!(
-                "--rearm-prompt-file {} is not implemented yet: live-state extraction (scheduled \
-                 and background work) lands with Native-Session-Migration milestone M4; nothing \
-                 was migrated. Migrate without it; the report says live state was not checked",
-                path.display()
-            );
-        }
         Ok(())
     }
 }
 
-/// The text result: where the session went, how to resume it, then the
-/// identity and fidelity report (R8).
+/// How the re-arm prompt names the source agent.
+fn source_agent_name(agent: SessionFileAgent) -> &'static str {
+    match agent {
+        SessionFileAgent::AntiGravity => "AntiGravity (agy)",
+        other => other.as_str(),
+    }
+}
+
+/// The text result: where the session went, the identity and fidelity
+/// report (R8) with the live-state items (R7), the live-source check and its
+/// fork warning (R6), the re-arm prompt file, and the resume command with
+/// the re-arm prompt.
 pub fn format_migrate_result(result: &SessionMigrateResult) -> String {
     let conversion = &result.conversion;
     let mut out = format!(
@@ -326,16 +453,57 @@ pub fn format_migrate_result(result: &SessionMigrateResult) -> String {
     line(
         "Live source:",
         match &result.live_source {
-            None => "not checked (whether a running agent still holds the source is not detected \
-                     yet)"
-                .to_string(),
-            Some(report) if !report.live => "not live".to_string(),
+            None => "not checked (no live-source detector for this source agent)".to_string(),
+            Some(report) if !report.live => {
+                let mut text =
+                    "not live (no agy process names it, no held presence lock)".to_string();
+                if !report.stale_presence_locks.is_empty() {
+                    text.push_str(&format!(
+                        "; stale presence lock(s) nobody holds: {}",
+                        report
+                            .stale_presence_locks
+                            .iter()
+                            .map(|path| path.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                text
+            }
             Some(report) => format!(
-                "LIVE ({}): the copy is a fork; stop the source before using it",
-                report.holders.join(", ")
+                "LIVE: {}",
+                report.holders.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
             ),
         },
     );
+    line(
+        "Re-arm:",
+        match (&result.rearm_prompt, &result.rearm_prompt_file) {
+            (None, file) => {
+                let why = if result.conversion.fidelity.live_state.is_none() {
+                    "live state not checked"
+                } else {
+                    "nothing to re-arm or drop"
+                };
+                match file {
+                    None => format!("none ({why})"),
+                    Some(file) => format!("none ({why}); {} not written", file.path.display()),
+                }
+            }
+            (Some(_), None) => "prompt appended to the resume command below".to_string(),
+            (Some(_), Some(file)) if file.written => format!(
+                "prompt appended to the resume command below and written to {}",
+                file.path.display()
+            ),
+            (Some(_), Some(file)) => format!(
+                "prompt appended to the resume command below; {} not written (dry run)",
+                file.path.display()
+            ),
+        },
+    );
+    if let Some(warning) = result.live_source.as_ref().and_then(|report| report.warning.as_ref()) {
+        out.push_str(&format!("WARNING: {warning}\n"));
+    }
     out.push_str(if result.dry_run {
         "Resume with (after migrating without --dry-run):\n"
     } else {

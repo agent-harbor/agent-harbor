@@ -21,13 +21,22 @@
 //! | `test_t5_*`          | T5   | R4          | M2             |
 //! | `test_t6_*`          | T6   | R5          | M3             |
 //! | `test_t10_*`         | T10  | R5          | M3             |
+//! | `test_t8_*`          | T8   | R7          | M4             |
+//! | `test_t9_*`          | T9   | R6          | M4             |
 //!
 //! The `test_migrate_*` and `test_r5_*` tests (M3) cover the rest of R5:
 //! `--dry-run` writes nothing, an ID taken anywhere in the store is refused
 //! and `--session-id` escapes it, `--target-version` and a missing or failing
 //! `claude`, the resume command's shell quoting, a symlinked `--cwd`, the
-//! JSON result, the refused not-yet-implemented `--verify` and
-//! `--rearm-prompt-file`, and the help texts.
+//! JSON result, the refused not-yet-implemented `--verify`, and the help
+//! texts.
+//!
+//! The `test_r6_*` and `test_r7_*` tests (M4) cover the rest of R6 and R7: a
+//! held presence lock warns while a stale one does not, `steps.status` beats
+//! a stale transcript and the transcript is the fallback without a database,
+//! `--rearm-prompt-file` (not written on `--dry-run`), the shell-quoted
+//! multi-line prompt in the resume command, no prompt in the session file
+//! and no `scheduled_tasks.json`, and no prompt when nothing is live.
 //!
 //! The `test_r1_*` and `test_r2_*` tests (M1) cover the parts of R1 and R2
 //! that no trap exercises: bare-ID search and its errors, `--agy-data-dir`,
@@ -43,7 +52,7 @@
 //! covers the M1-review leftover: the hint of a refused input searches
 //! `--agy-data-dir` too.
 //!
-//! T8 and T9 land with M4. `test_agy_fixture_matches_documented_layout` checks
+//! `test_agy_fixture_matches_documented_layout` checks
 //! the fixture itself and passes from M0 on: it is the guard that the trap
 //! tests fail because of the code under test, not because of a broken fixture.
 //!
@@ -65,6 +74,15 @@
 //! process whose `argv[0]` is `agy` and whose arguments carry
 //! `--app_data_dir`: launching the real `agy` needs a signed-in account, and
 //! what R1 reads from a running `agy` is only its argument vector.
+//! `test_t9_live_agy_source_warns_fork` uses the same kind of stand-in with
+//! `--conversation <id>` in its arguments, for the same reason: R6's process
+//! check reads only the caller's processes' argument vectors, so the stand-in
+//! exercises it completely (and it is never signalled by `ah`; the test
+//! asserts it is still running). `test_r7_resume_command_carries_the_quoted_rearm_prompt`
+//! runs the printed resume command with a stub `claude` that records its
+//! arguments, so the shell quoting is checked end to end without the real
+//! binary. The presence-lock test holds a real `flock` on a real lock file:
+//! no mock.
 //!
 //! The suite is Unix-only: the fixture's `antigravity-cli/brain/<id>` symlink
 //! and the stand-in `claude` script need Unix symlinks and shebang scripts.
@@ -1773,8 +1791,8 @@ fn test_r4_percent_encoded_workspace_uri_is_decoded() {
 
 /// The R8 fidelity fields are in the JSON and the text results: event
 /// counts, lossy input, ID and cwd sources, the tool-name note with the
-/// source's own tool names, and a live-state report that says it was not
-/// checked rather than pretending nothing is live.
+/// source's own tool names, and the live-state report (checked since M4;
+/// before, it said "not checked" rather than pretending nothing is live).
 #[test]
 fn test_r8_fidelity_fields_in_text_and_json() {
     let env = MigrationEnv::new();
@@ -1809,9 +1827,13 @@ fn test_r8_fidelity_fields_in_text_and_json() {
             "{name} listed as a source tool name"
         );
     }
-    assert!(
-        fidelity["live_state"].is_null(),
-        "live state is not checked yet (M4)"
+    // M4: live state is checked for an AntiGravity source (it was null,
+    // "not checked", until then); the lossy transcript is enough for it.
+    let live = fidelity["live_state"].as_array().expect("live state is checked");
+    assert_eq!(
+        live.len(),
+        3,
+        "the running cron, one-shot and command: {live:?}"
     );
 
     let out = env.out_dir("r8-text");
@@ -1842,7 +1864,7 @@ fn test_r8_fidelity_fields_in_text_and_json() {
         "source agent's tool names",
         "run_command",
         "Live state:",
-        "not checked",
+        "3 item(s)",
     ] {
         assert!(text.contains(needle), "text output lacks {needle:?}");
     }
@@ -2001,7 +2023,8 @@ fn test_migrate_dry_run_writes_nothing() {
 #[test]
 fn test_migrate_refuses_existing_id_anywhere_and_session_id_escapes() {
     let env = MigrationEnv::new();
-    let conv = env.conversation(AgyConversationSpec::new());
+    // No live state, so the resume command carries no re-arm prompt.
+    let conv = env.conversation(AgyConversationSpec::new().without_live_state());
     let mut log = FailureLog::new(SUITE, "migrate-existing-id");
     let id = conv.id();
     let projects = env.claude_config_dir.join("projects");
@@ -2181,8 +2204,13 @@ fn test_r5_resume_command_is_shell_quoted() {
     let workspace = env.root.join("it's a $HOME dir").join("with  spaces");
     std::fs::create_dir_all(&workspace).expect("create workspace");
     let workspace = canonical(&workspace);
-    let conv =
-        env.conversation(AgyConversationSpec::new().with_workspace_paths(vec![workspace.clone()]));
+    // No live state, so the resume command carries no re-arm prompt
+    // (`test_r7_resume_command_carries_the_quoted_rearm_prompt` covers it).
+    let conv = env.conversation(
+        AgyConversationSpec::new()
+            .with_workspace_paths(vec![workspace.clone()])
+            .without_live_state(),
+    );
     let id = conv.id();
 
     let output = migrate(&env, &mut log, "migrate", true, &id, &[]);
@@ -2278,12 +2306,13 @@ fn test_r5_symlinked_cwd_is_canonicalized() {
 
 /// The JSON result carries what the text result prints: the installed path
 /// (also as `output`), the resume command, the stamped version and where it
-/// came from, the identity and R8 fidelity fields, and the M4 seams as
-/// explicit nulls (not checked).
+/// came from, the identity and R8 fidelity fields, and (since M4) the
+/// checked live state and live source of a conversation with no live work:
+/// an empty list, no re-arm prompt, not live.
 #[test]
 fn test_r5_migrate_json_result() {
     let env = MigrationEnv::new();
-    let conv = env.conversation(AgyConversationSpec::new());
+    let conv = env.conversation(AgyConversationSpec::new().without_live_state());
     let mut log = FailureLog::new(SUITE, "r5-json");
     let id = conv.id();
     let workspace = &conv.workspaces[0];
@@ -2320,9 +2349,13 @@ fn test_r5_migrate_json_result() {
     assert!(fidelity["parsed_event_count"].as_u64().unwrap() > 0);
     assert_eq!(fidelity["lossy_input"], false);
     assert_eq!(fidelity["tool_names"], "source");
-    assert!(fidelity["live_state"].is_null(), "live state: not checked");
-    assert!(json["rearm_prompt"].is_null(), "no re-arm prompt before M4");
-    assert!(json["live_source"].is_null(), "live source: not checked");
+    assert_eq!(
+        fidelity["live_state"],
+        serde_json::json!([]),
+        "live state: checked, nothing live"
+    );
+    assert!(json["rearm_prompt"].is_null(), "nothing to re-arm or drop");
+    assert_eq!(json["live_source"]["live"], false, "live source: checked");
     assert!(installed.is_file());
 
     // The text result prints the same facts.
@@ -2354,31 +2387,26 @@ fn test_r5_migrate_json_result() {
     }
 }
 
-/// `--verify` (M5) and `--rearm-prompt-file` (M4) are refused with a "not
-/// implemented yet" error instead of being accepted and ignored, before
-/// anything is installed.
+/// `--verify` (M5) is refused with a "not implemented yet" error instead of
+/// being accepted and ignored, before anything is installed. (Until M4 this
+/// test also asserted the refusal of `--rearm-prompt-file`, which M4
+/// implements; `test_r7_rearm_prompt_file_written_but_not_on_dry_run`
+/// covers it now.)
 #[test]
-fn test_r5_unimplemented_verify_and_rearm_are_refused() {
+fn test_r5_unimplemented_verify_is_refused() {
     let env = MigrationEnv::new();
     let conv = env.conversation(AgyConversationSpec::new());
     let mut log = FailureLog::new(SUITE, "r5-unimplemented");
     let id = conv.id();
-    let rearm = env.root.join("rearm.txt");
-    for (label, extra) in [
-        ("verify", vec!["--verify"]),
-        ("rearm", vec!["--rearm-prompt-file", path_str(&rearm)]),
-    ] {
-        let output = migrate(&env, &mut log, label, false, &id, &extra);
-        let text = combined(&output);
-        assert!(!output.status.success(), "{label}: refused");
-        assert!(text.contains("not implemented yet"), "{label}: says why");
-        assert!(text.contains(extra[0]), "{label}: names the flag");
-        assert!(
-            !env.claude_config_dir.join("projects").exists(),
-            "{label}: nothing installed"
-        );
-    }
-    assert!(!rearm.exists());
+    let output = migrate(&env, &mut log, "verify", false, &id, &["--verify"]);
+    let text = combined(&output);
+    assert!(!output.status.success(), "verify: refused");
+    assert!(text.contains("not implemented yet"), "verify: says why");
+    assert!(text.contains("--verify"), "verify: names the flag");
+    assert!(
+        !env.claude_config_dir.join("projects").exists(),
+        "verify: nothing installed"
+    );
 }
 
 /// `session-file convert --help` points to `ah session migrate` for
@@ -2422,4 +2450,587 @@ fn test_r5_help_texts() {
         help.contains("may cost model tokens"),
         "migrate --help says --verify may cost model tokens"
     );
+}
+
+// ---------------------------------------------------------------------------
+// T8, T9 — live state and live source (R6, R7), M4
+// ---------------------------------------------------------------------------
+
+/// The `live_state` entries of a JSON result, keyed by source task ID.
+fn live_items_by_task(live_state: &Value) -> std::collections::BTreeMap<String, Value> {
+    live_state
+        .as_array()
+        .unwrap_or_else(|| panic!("live_state is a list (checked); got {live_state}"))
+        .iter()
+        .map(|item| {
+            (
+                item["source_task_id"].as_str().unwrap_or_default().to_string(),
+                item.clone(),
+            )
+        })
+        .collect()
+}
+
+/// Exactly the running cron is re-armed; the killed cron and the finished
+/// one-shot are absent; the running one-shot and the background command are
+/// dropped. Checked through `convert`, `migrate` (whose re-arm prompt says
+/// all of it) and `inspect` (no target, so no disposition).
+#[test]
+fn test_t8_running_cron_rearmed_killed_cron_ignored() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "t8-live-state");
+    let ls = &conv.live_state;
+    let id = conv.id();
+
+    let check = |label: &str, live_state: &Value| {
+        let items = live_items_by_task(live_state);
+        assert_eq!(
+            items.len(),
+            3,
+            "{label}: exactly three live items: {live_state}"
+        );
+        let cron = &items[&ls.running_cron.task_id];
+        assert_eq!(cron["kind"], "recurring_cron", "{label}");
+        assert_eq!(cron["disposition"], "rearm", "{label}");
+        assert_eq!(
+            cron["schedule"],
+            ls.running_cron.cron_expression.as_deref().unwrap(),
+            "{label}"
+        );
+        assert_eq!(cron["prompt"], ls.running_cron.prompt_or_command, "{label}");
+        assert_eq!(
+            cron["source_step_index"], ls.running_cron.call_step_index,
+            "{label}"
+        );
+        assert_eq!(cron["status_from"], "database", "{label}");
+        assert!(
+            !items.contains_key(&ls.killed_cron.task_id),
+            "{label}: killed cron absent"
+        );
+        assert!(
+            !items.contains_key(&ls.finished_one_shot.task_id),
+            "{label}: finished one-shot absent"
+        );
+        let wait = &items[&ls.running_one_shot.task_id];
+        assert_eq!(wait["kind"], "one_shot_wait", "{label}");
+        assert_eq!(wait["disposition"], "dropped", "{label}");
+        assert_eq!(
+            wait["prompt"], ls.running_one_shot.prompt_or_command,
+            "{label}"
+        );
+        assert_eq!(
+            wait["timer_condition"],
+            ls.running_one_shot.timer_condition.as_deref().unwrap(),
+            "{label}"
+        );
+        assert_eq!(wait["schedule"], "600s", "{label}");
+        let command = &items[&ls.background_command.task_id];
+        assert_eq!(command["kind"], "background_command", "{label}");
+        assert_eq!(command["disposition"], "dropped", "{label}");
+        assert_eq!(
+            command["command"], ls.background_command.prompt_or_command,
+            "{label}"
+        );
+    };
+
+    let out = env.out_dir("t8");
+    let output = convert_to_claude(&env, &mut log, "convert", &id, &out, &[]);
+    assert!(output.status.success(), "convert succeeds");
+    check(
+        "convert",
+        &stdout_json(&output)[0]["fidelity"]["live_state"],
+    );
+
+    let output = migrate(&env, &mut log, "migrate", true, &id, &["--dry-run"]);
+    assert!(output.status.success(), "migrate --dry-run succeeds");
+    let json = stdout_json(&output);
+    check("migrate", &json["fidelity"]["live_state"]);
+    let prompt = json["rearm_prompt"].as_str().expect("a re-arm prompt");
+    for needle in [
+        "migrated from AntiGravity (agy)",
+        "CronCreate",
+        ls.running_cron.cron_expression.as_deref().unwrap(),
+        ls.running_cron.prompt_or_command.as_str(),
+        "7 days",
+        "Dropped",
+        ls.running_one_shot.prompt_or_command.as_str(),
+        ls.background_command.prompt_or_command.as_str(),
+    ] {
+        assert!(
+            prompt.contains(needle),
+            "the re-arm prompt has {needle:?}:\n{prompt}"
+        );
+    }
+    for absent in [
+        &ls.killed_cron.prompt_or_command,
+        &ls.finished_one_shot.prompt_or_command,
+    ] {
+        assert!(
+            !prompt.contains(absent.as_str()),
+            "{absent:?} is not live:\n{prompt}"
+        );
+    }
+    assert!(
+        !prompt.contains("may still be alive"),
+        "no agy runs, so the command is not said to be alive under it"
+    );
+
+    // The text result lists each item with its disposition.
+    let output = migrate(&env, &mut log, "migrate-text", false, &id, &["--dry-run"]);
+    let text = combined(&output);
+    assert!(output.status.success());
+    assert!(text.contains("3 item(s)"), "text: {text}");
+    let cron_line = text
+        .lines()
+        .find(|line| line.contains(&ls.running_cron.task_id))
+        .expect("a line for the running cron");
+    assert!(cron_line.trim_start().starts_with("rearm"), "{cron_line}");
+    let command_line = text
+        .lines()
+        .find(|line| line.contains("cargo build --release") && line.contains("dropped"))
+        .expect("a dropped line for the background command");
+    assert!(command_line.contains(&ls.background_command.task_id));
+    assert!(!text.contains(&ls.killed_cron.task_id));
+
+    // inspect reports the same items, with no target to decide for.
+    let output = env.ah(
+        &mut log,
+        "inspect",
+        &[
+            "--json",
+            "session-file",
+            "inspect",
+            "--agent",
+            "anti-gravity",
+            &id,
+        ],
+    );
+    assert!(output.status.success(), "inspect succeeds");
+    let items = live_items_by_task(&stdout_json(&output)["live_state"]);
+    assert_eq!(items.len(), 3);
+    assert!(items.values().all(|item| item["disposition"].is_null()));
+}
+
+/// R7 reads the authoritative `steps.status`: when the transcript still says
+/// the finished one-shot is `RUNNING`, the database's `DONE` wins.
+#[test]
+fn test_r7_database_status_preferred_over_stale_transcript() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new().with_stale_transcript_statuses());
+    let mut log = FailureLog::new(SUITE, "r7-db-status");
+    let full = std::fs::read_to_string(&conv.transcript_full_path).expect("transcript");
+    let finished = &conv.live_state.finished_one_shot.task_id;
+    let stale_line = full.lines().find(|line| line.contains(finished.as_str())).unwrap();
+    assert!(
+        stale_line.contains("\"RUNNING\""),
+        "vacuity guard: the transcript says RUNNING"
+    );
+
+    let output = migrate(&env, &mut log, "migrate", true, &conv.id(), &["--dry-run"]);
+    assert!(output.status.success());
+    let items = live_items_by_task(&stdout_json(&output)["fidelity"]["live_state"]);
+    assert!(!items.contains_key(finished), "the database says DONE");
+    assert_eq!(items.len(), 3);
+    assert!(items.values().all(|item| item["status_from"] == "database"));
+}
+
+/// Without a database, R7 falls back to the transcript's statuses: the
+/// stale `RUNNING` then counts, and each item says where its status came
+/// from.
+#[test]
+fn test_r7_transcript_statuses_without_database() {
+    let env = MigrationEnv::new();
+    let mut log = FailureLog::new(SUITE, "r7-transcript-fallback");
+    for (label, stale, expected) in [("fresh", false, 3), ("stale", true, 4)] {
+        let mut spec = AgyConversationSpec::new().without_database();
+        if stale {
+            spec = spec.with_stale_transcript_statuses();
+        }
+        let conv = env.conversation(spec);
+        assert!(!conv.db_path.exists(), "vacuity guard: no database");
+        let output = migrate(
+            &env,
+            &mut log,
+            label,
+            true,
+            &conv.id(),
+            &["--dry-run", "--cwd", path_str(&conv.workspaces[0])],
+        );
+        assert!(output.status.success(), "{label}: migrate succeeds");
+        let items = live_items_by_task(&stdout_json(&output)["fidelity"]["live_state"]);
+        assert_eq!(items.len(), expected, "{label}: {items:?}");
+        assert!(items.values().all(|item| item["status_from"] == "transcript"));
+        assert_eq!(
+            items.contains_key(&conv.live_state.finished_one_shot.task_id),
+            stale,
+            "{label}: the finished one-shot is live only by the stale transcript"
+        );
+        assert!(items.contains_key(&conv.live_state.running_cron.task_id));
+        assert!(!items.contains_key(&conv.live_state.killed_cron.task_id));
+    }
+}
+
+/// With a stand-in `agy` whose arguments name the conversation, migrate
+/// warns that the copy is a fork of a live conversation, and never stops
+/// the source.
+#[test]
+fn test_t9_live_agy_source_warns_fork() {
+    use std::os::unix::process::CommandExt;
+
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "t9-live-source");
+    let id = conv.id();
+
+    // Negative control: nothing names the conversation yet.
+    let output = migrate(&env, &mut log, "before-agy", true, &id, &["--dry-run"]);
+    assert!(output.status.success());
+    let json = stdout_json(&output);
+    assert_eq!(json["live_source"]["live"], false);
+    assert!(json["live_source"]["warning"].is_null());
+
+    // A stand-in agy: /bin/sh with argv[0] = agy and `--conversation <id>`,
+    // kept alive by the `read` builtin on a pipe that is never written.
+    let mut agy = KillOnDrop(
+        Command::new("/bin/sh")
+            .arg0("agy")
+            .args(["-c", "read _; exit 0", "agy", "--conversation", &id])
+            .stdin(std::process::Stdio::piped())
+            .env("HOME", &env.agy.home)
+            .spawn()
+            .expect("start the stand-in agy"),
+    );
+    let pid = agy.0.id();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let json = loop {
+        let output = migrate(&env, &mut log, "with-agy", true, &id, &["--dry-run"]);
+        assert!(output.status.success());
+        let json = stdout_json(&output);
+        if json["live_source"]["live"] == true || std::time::Instant::now() > deadline {
+            break json;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    let live_source = &json["live_source"];
+    assert_eq!(
+        live_source["live"], true,
+        "the agy naming {id} makes it live"
+    );
+    let holders = live_source["holders"].as_array().expect("holders");
+    assert!(
+        holders.iter().any(|holder| holder["kind"] == "process" && holder["pid"] == pid),
+        "the stand-in (pid {pid}) is named: {holders:?}"
+    );
+    let warning = live_source["warning"].as_str().expect("the fork warning");
+    for needle in [
+        "fork of a live conversation",
+        "will not reach the copy",
+        "Stop the source",
+    ] {
+        assert!(
+            warning.contains(needle),
+            "warning has {needle:?}: {warning}"
+        );
+    }
+    // The background command may still be alive under the running source.
+    assert!(
+        json["rearm_prompt"].as_str().unwrap_or_default().contains("may still be alive"),
+        "{}",
+        json["rearm_prompt"]
+    );
+
+    // A real (non-dry) migration in text mode prints the warning too.
+    let output = migrate(&env, &mut log, "with-agy-text", false, &id, &[]);
+    let text = combined(&output);
+    assert!(
+        output.status.success(),
+        "a live source is a warning, not an error"
+    );
+    assert!(
+        text.contains("LIVE:") && text.contains(&format!("agy pid {pid}")),
+        "{text}"
+    );
+    assert!(text.contains("WARNING:") && text.contains("fork of a live conversation"));
+
+    assert!(
+        agy.0.try_wait().expect("poll the stand-in").is_none(),
+        "the source is never stopped"
+    );
+}
+
+/// A presence lock makes the source live only while another process holds
+/// it: a lock file nobody holds (left by a crashed agy) is reported as
+/// stale, not live. The lock is found under the CLI root as well as the
+/// conversation's own root.
+#[test]
+fn test_r6_held_presence_lock_warns_and_stale_lock_does_not() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r6-presence-lock");
+    let id = conv.id();
+
+    for root in [&conv.data_root, &env.agy.cli_root] {
+        let lock = root.join("presence").join(format!("{id}.lock"));
+        std::fs::create_dir_all(lock.parent().unwrap()).expect("create presence dir");
+        std::fs::write(&lock, b"").expect("create lock file");
+
+        let output = migrate(&env, &mut log, "stale-lock", true, &id, &["--dry-run"]);
+        assert!(output.status.success());
+        let live_source = &stdout_json(&output)["live_source"];
+        assert_eq!(
+            live_source["live"], false,
+            "an unheld lock is stale: {live_source}"
+        );
+        assert!(
+            live_source["stale_presence_locks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path == path_str(&lock)),
+            "{live_source}"
+        );
+
+        // Hold it as agy does (an exclusive flock); `ah` is another process.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock)
+            .expect("open lock");
+        holder.try_lock().expect("take the lock");
+        let output = migrate(&env, &mut log, "held-lock", false, &id, &["--dry-run"]);
+        let text = combined(&output);
+        assert!(output.status.success());
+        assert!(
+            text.contains("LIVE:") && text.contains(path_str(&lock)),
+            "{text}"
+        );
+        assert!(text.contains("fork of a live conversation"), "{text}");
+        holder.unlock().expect("release the lock");
+        drop(holder);
+        std::fs::remove_file(&lock).expect("remove lock");
+    }
+}
+
+/// `--rearm-prompt-file` receives exactly the prompt the JSON reports; a
+/// dry run writes no file; a missing directory refuses the migration before
+/// anything is installed.
+#[test]
+fn test_r7_rearm_prompt_file_written_but_not_on_dry_run() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r7-rearm-file");
+    let id = conv.id();
+    let file = env.root.join("rearm.txt");
+
+    let bad = env.root.join("no-such-dir").join("rearm.txt");
+    let output = migrate(
+        &env,
+        &mut log,
+        "missing-dir",
+        false,
+        &id,
+        &["--rearm-prompt-file", path_str(&bad)],
+    );
+    assert!(!output.status.success(), "a missing directory is refused");
+    assert!(combined(&output).contains("does not exist"));
+    assert!(
+        !env.claude_config_dir.join("projects").exists(),
+        "nothing installed"
+    );
+
+    let output = migrate(
+        &env,
+        &mut log,
+        "dry-run",
+        true,
+        &id,
+        &["--dry-run", "--rearm-prompt-file", path_str(&file)],
+    );
+    assert!(output.status.success());
+    let json = stdout_json(&output);
+    assert!(json["rearm_prompt"].is_string(), "the prompt is reported");
+    assert_eq!(json["rearm_prompt_file"]["written"], false);
+    assert!(!file.exists(), "a dry run writes nothing");
+
+    let output = migrate(
+        &env,
+        &mut log,
+        "real",
+        true,
+        &id,
+        &["--rearm-prompt-file", path_str(&file)],
+    );
+    assert!(output.status.success());
+    let json = stdout_json(&output);
+    assert_eq!(json["rearm_prompt_file"]["path"], path_str(&file));
+    assert_eq!(json["rearm_prompt_file"]["written"], true);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("prompt file"),
+        format!("{}\n", json["rearm_prompt"].as_str().unwrap())
+    );
+}
+
+/// The resume command carries the multi-line re-arm prompt as one quoted
+/// word: `sh -n` parses it, and run by a shell it hands `claude` exactly the
+/// prompt as its argument after `--resume <id>`.
+#[test]
+fn test_r7_resume_command_carries_the_quoted_rearm_prompt() {
+    let env = MigrationEnv::new();
+    let workspace = env.root.join("it's a $HOME dir");
+    std::fs::create_dir_all(&workspace).expect("create workspace");
+    let workspace = canonical(&workspace);
+    let conv =
+        env.conversation(AgyConversationSpec::new().with_workspace_paths(vec![workspace.clone()]));
+    let mut log = FailureLog::new(SUITE, "r7-resume-prompt");
+    let id = conv.id();
+
+    let output = migrate(&env, &mut log, "migrate", true, &id, &["--dry-run"]);
+    assert!(output.status.success());
+    let json = stdout_json(&output);
+    let prompt = json["rearm_prompt"].as_str().expect("a re-arm prompt").to_string();
+    assert!(
+        prompt.contains('\n'),
+        "vacuity guard: the prompt is multi-line"
+    );
+    assert!(prompt.contains('"'), "vacuity guard: the prompt has quotes");
+    let command = json["resume_command"].as_str().expect("resume_command").to_string();
+    log.note(&format!("resume command: {command}"));
+
+    let syntax = Command::new("/bin/sh").args(["-n", "-c", &command]).output().expect("sh -n");
+    log.output("sh-n", &syntax);
+    assert!(syntax.status.success(), "sh -n parses the resume command");
+    assert_eq!(
+        shell_words::split(&command).expect("shell words"),
+        vec![
+            "cd".to_string(),
+            path_str(&workspace).to_string(),
+            "&&".to_string(),
+            "claude".to_string(),
+            "--resume".to_string(),
+            id.clone(),
+            prompt.clone(),
+        ]
+    );
+
+    // Run it with a `claude` that records its third argument.
+    let stub_dir = env.root.join("stub-claude");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let received = env.root.join("received-prompt.txt");
+    let stub = stub_dir.join("claude");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/sh\nprintf '%s' \"$3\" > '{}'\n",
+            path_str(&received)
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = Command::new("/bin/sh")
+        .args(["-c", &command])
+        .current_dir(&env.unrelated_cwd)
+        .env("PATH", format!("{}:/usr/bin:/bin", stub_dir.display()))
+        .output()
+        .expect("run the resume command");
+    log.output("sh-run", &run);
+    assert!(run.status.success());
+    assert_eq!(std::fs::read_to_string(&received).unwrap(), prompt);
+
+    // The text output prints the same command.
+    let output = migrate(&env, &mut log, "text", false, &id, &["--dry-run"]);
+    assert!(combined(&output).contains(&command));
+}
+
+/// The re-arm prompt is never injected into the installed session, and
+/// Claude Code's `scheduled_tasks.json` is never written.
+#[test]
+fn test_r7_prompt_not_injected_and_no_scheduled_tasks_json() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r7-not-injected");
+    let output = migrate(&env, &mut log, "migrate", true, &conv.id(), &[]);
+    assert!(output.status.success());
+    let json = stdout_json(&output);
+    let prompt = json["rearm_prompt"].as_str().expect("a re-arm prompt");
+    let installed = PathBuf::from(json["installed_path"].as_str().unwrap());
+    let content = std::fs::read_to_string(&installed).expect("installed session");
+    let first_line = prompt.lines().next().unwrap();
+    assert!(
+        !content.contains(first_line),
+        "the prompt is not in the session file"
+    );
+    assert!(
+        !content.contains("CronCreate"),
+        "no re-arm instruction in the session file"
+    );
+    // The last record is the source's last step, not a queued user turn.
+    let records = claude_records(&installed);
+    let last = records.last().unwrap();
+    assert_ne!(last["type"], "user", "no injected user turn: {last}");
+
+    let scheduled: Vec<PathBuf> = files_under(&env.root)
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "scheduled_tasks.json"))
+        .collect();
+    assert!(
+        scheduled.is_empty(),
+        "scheduled_tasks.json written: {scheduled:?}"
+    );
+}
+
+/// A conversation with no live work: `live_state` is an empty list (checked),
+/// there is no re-arm prompt, the resume command is the bare one, and
+/// `--rearm-prompt-file` is not written.
+#[test]
+fn test_r7_no_live_state_means_no_rearm_prompt() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new().without_live_state());
+    let mut log = FailureLog::new(SUITE, "r7-no-live-state");
+    let id = conv.id();
+    let file = env.root.join("rearm.txt");
+    let output = migrate(
+        &env,
+        &mut log,
+        "migrate",
+        true,
+        &id,
+        &["--rearm-prompt-file", path_str(&file)],
+    );
+    assert!(output.status.success());
+    let json = stdout_json(&output);
+    assert_eq!(json["fidelity"]["live_state"], serde_json::json!([]));
+    assert!(json["rearm_prompt"].is_null());
+    assert_eq!(json["rearm_prompt_file"]["written"], false);
+    assert!(!file.exists());
+    assert_eq!(
+        json["resume_command"],
+        format!(
+            "cd '{}' && claude --resume {id}",
+            path_str(&conv.workspaces[0])
+        )
+    );
+
+    let output = migrate(
+        &env,
+        &mut log,
+        "text",
+        false,
+        &id,
+        &[
+            "--dry-run",
+            "--session-id",
+            "3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f",
+        ],
+    );
+    let text = combined(&output);
+    assert!(output.status.success());
+    assert!(
+        text.contains("Live state:") && text.contains("none (checked"),
+        "{text}"
+    );
+    assert!(text.contains("nothing to re-arm or drop"), "{text}");
 }

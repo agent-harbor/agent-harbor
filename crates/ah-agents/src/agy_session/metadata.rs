@@ -206,6 +206,37 @@ fn open_read_only(database: &Path) -> Result<rusqlite::Connection, AgyMetadataEr
     }
 }
 
+/// `CortexStepStatus` values stored in the `steps.status` column, from the
+/// descriptor embedded in the `agy` 1.3.6 binary.
+pub mod step_status {
+    pub const PENDING: i64 = 1;
+    pub const RUNNING: i64 = 2;
+    pub const DONE: i64 = 3;
+    pub const CANCELED: i64 = 6;
+    pub const ERROR: i64 = 7;
+}
+
+/// The authoritative status of every step: `steps.idx` to `steps.status`
+/// (a [`step_status`] value). The transcripts mirror these statuses as
+/// `"RUNNING"`/`"DONE"` strings, but the mirror can lag the database, so
+/// R7's liveness rules read them from here when the database is available.
+pub fn read_step_statuses(
+    database: &Path,
+) -> Result<std::collections::BTreeMap<u64, i64>, AgyMetadataError> {
+    let conn = open_read_only(database)?;
+    let mut stmt = conn
+        .prepare("SELECT idx, status FROM steps WHERE idx IS NOT NULL")
+        .map_err(|source| query_error(database, "steps", source))?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .and_then(|rows| rows.collect::<Result<Vec<_>, _>>())
+        .map_err(|source| query_error(database, "steps", source))?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(idx, status)| Some((u64::try_from(idx).ok()?, status)))
+        .collect())
+}
+
 fn query_error(path: &Path, table: &'static str, source: rusqlite::Error) -> AgyMetadataError {
     AgyMetadataError::Query {
         path: path.to_path_buf(),

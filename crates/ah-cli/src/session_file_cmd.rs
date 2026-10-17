@@ -27,14 +27,16 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ah_agents::agy_session::live_state as agy_live_state;
 use ah_agents::agy_session::source::{
     self as agy_source, AgyDataRoots, AgyResolveOptions, AgySourceError, LossyFallback,
 };
 use ah_agents::claude_code::installed_version as claude_installed_version;
 use ah_agents::session_identity::{
-    self, CwdSource, FidelityReport, IdentityOverrides, ResolvedIdentity, SessionIdSource,
-    SourceIdentity, TargetIdentityRules,
+    self, CwdSource, FidelityReport, IdentityOverrides, LiveStateItem, ResolvedIdentity,
+    SessionIdSource, SourceIdentity, TargetIdentityRules,
 };
+use ah_agents::session_live_state;
 use ah_agents::session_watchers::{
     AntiGravitySessionWatcher, ClaudeCodeSessionWatcher, CodexSessionWatcher,
     CopilotSessionWatcher, GeminiSessionWatcher, GooseSessionWatcher, GrokSessionWatcher,
@@ -315,6 +317,9 @@ struct NativeSessionSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     lossy_fallback: Option<LossyFallback>,
     entry_type_counts: BTreeMap<String, usize>,
+    /// Still-active scheduled and background work (R7), without
+    /// dispositions (there is no target). `null`: not checked.
+    live_state: Option<Vec<LiveStateItem>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -475,6 +480,8 @@ struct NativeSessionRead {
     skipped_lines: usize,
     /// What the source says about its own ID and working directory.
     identity: SourceIdentity,
+    /// The AntiGravity conversation database, when there is one.
+    agy_database: Option<PathBuf>,
 }
 
 /// How [`read_native_session`] reads one input.
@@ -569,6 +576,9 @@ pub(crate) struct PreparedConversion {
     pub(crate) skipped_line_count: usize,
     pub(crate) lossy_fallback: Option<LossyFallback>,
     pub(crate) target_version: Option<TargetVersion>,
+    /// The source's own session ID (before `--session-id`), e.g. the
+    /// AntiGravity conversation ID, for live-source detection (R6).
+    pub(crate) source_session_id: Option<String>,
 }
 
 impl PreparedConversion {
@@ -829,7 +839,7 @@ pub(crate) async fn prepare_native_conversion<T>(
     if let Some(message) = options.message {
         writer.inject_message(&mut content, message)?;
     }
-    let fidelity = FidelityReport::new(
+    let mut fidelity = FidelityReport::new(
         &identity,
         session.events.len(),
         session.timeline.events.len(),
@@ -837,7 +847,11 @@ pub(crate) async fn prepare_native_conversion<T>(
         options.lossy_fallback.is_some(),
         timeline_tool_names(&session.timeline),
     );
+    // R7: still-active work, with what the target does with each item.
+    fidelity.live_state = read_live_state(&session)
+        .map(|items| session_live_state::with_dispositions(items, &target.to_agent_type()));
     let prepared = PreparedConversion {
+        source_session_id: session.source_session_id(),
         input: session.path,
         from: session.source_agent,
         to: target,
@@ -1023,6 +1037,7 @@ pub async fn export_ahr_to_native_session_file(
         skipped_line_count: 0,
         lossy_fallback: None,
         target_version,
+        source_session_id: None,
     };
     Ok(prepared.into_result(output))
 }
@@ -1438,13 +1453,14 @@ async fn read_native_session(
     // that is the conversation database next to the transcript.
     let agent_type = source_agent.to_agent_type();
     let mut identity = SourceIdentity::from_session_events(&agent_type, path, &events);
+    let mut agy_database = None;
     if source_agent == SessionFileAgent::AntiGravity {
-        let database = options
+        agy_database = options
             .agy_database
             .map(Path::to_path_buf)
             .or_else(|| agy_source::database_of_transcript(path));
-        if let Some(database) = database {
-            identity = identity.with_agy_database(&database);
+        if let Some(database) = &agy_database {
+            identity = identity.with_agy_database(database);
         }
     }
     if let Some(id) = identity.metadata_session_id.as_ref().or(identity.path_session_id.as_ref()) {
@@ -1460,7 +1476,40 @@ async fn read_native_session(
         timeline,
         skipped_lines,
         identity,
+        agy_database,
     })
+}
+
+/// The source's still-active scheduled and background work (R7), without
+/// dispositions. `None` (not checked) for a source agent without an
+/// extractor, or when extraction fails; failures and fallbacks are warned
+/// about on stderr.
+fn read_live_state(session: &NativeSessionRead) -> Option<Vec<LiveStateItem>> {
+    if session.source_agent != SessionFileAgent::AntiGravity {
+        return None;
+    }
+    match agy_live_state::extract_agy_live_state(&session.path, session.agy_database.as_deref()) {
+        Ok(extraction) => {
+            for warning in &extraction.warnings {
+                let _ = write_stderr_line(format!("warning: {warning}"));
+            }
+            Some(extraction.items)
+        }
+        Err(err) => {
+            let _ = write_stderr_line(format!("warning: live state not checked: {err}"));
+            None
+        }
+    }
+}
+
+impl NativeSessionRead {
+    /// The source's own session ID: its metadata, else its path rule.
+    fn source_session_id(&self) -> Option<String> {
+        self.identity
+            .metadata_session_id
+            .clone()
+            .or_else(|| self.identity.path_session_id.clone())
+    }
 }
 
 /// Report skipped lines once (R2), instead of one warning per line.
@@ -2124,6 +2173,7 @@ fn native_session_summary(session: &NativeSessionRead) -> NativeSessionSummary {
         skipped_line_count: session.skipped_lines,
         lossy_fallback: None,
         entry_type_counts,
+        live_state: read_live_state(session),
     }
 }
 
@@ -2180,6 +2230,11 @@ fn format_native_session_summary(summary: &NativeSessionSummary) -> String {
         for (name, count) in &summary.entry_type_counts {
             out.push_str(&format!("  {name}: {count}\n"));
         }
+    }
+    let (live, items) = session_live_state::format_live_state(summary.live_state.as_deref());
+    out.push_str(&format!("Live state:    {live}\n"));
+    for item in items {
+        out.push_str(&format!("  {item}\n"));
     }
     out
 }
