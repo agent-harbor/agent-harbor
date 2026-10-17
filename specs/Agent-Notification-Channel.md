@@ -105,6 +105,48 @@ reading it.
 Delivered at the point the monitor concludes a stall, not while it escalates: the
 ladder's intermediate levels are diagnostic detail, not decisions.
 
+| Kind              | Detected by                                                                                                                                         | Why it beats silence                                                                                        |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `stall.concluded` | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions) | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded |
+
+#### How a conclusion becomes one line, and nothing else does (M7)
+
+The vocabulary the monitor and the channel share is `ah_hang_diag::LadderEvent`: every
+monitor event is classified, by one exhaustive match
+(`AntiHaltingEvent::ladder_event`), as an **escalation step** (a deadline extension, a
+diagnostic level starting or completing), the **conclusion**, a **resolution** (the
+command stopped being monitored) or not a ladder event at all. The monitor's
+`LadderEventForwarder` emitter forwards only ladder events, and the channel's consumer
+(`ah_notification_routing::AntiHaltingChannel`) publishes for exactly one of them:
+
+- an escalation step publishes **nothing**;
+- the conclusion publishes **one** `stall.concluded` — `trust: substrate`, summary
+  composed only of substrate-computed fields (the pid, the session, the
+  closed-vocabulary blocked-on category, the diagnostic level reached, whether the
+  evidence was degraded, the elapsed time and the bundle's diagnosis id), and
+  `follow_up: ah agent evidence show <bundle path>`. The bundle itself — command line,
+  output sample, evidence strings, remediation examples — is persisted (redacted) under
+  `[anti_halting] evidence_dir` and stays behind that command, which frames it as
+  external input. If the bundle could not be persisted the stall is still reported,
+  saying so, rather than suppressed (`Agent-Anti-Halting.md` § Safety Invariants 3);
+- a resolution retracts the standing conclusion through the queue's ordinary
+  mechanism, so a reader that already drained it is told by an event carrying
+  `supersedes`.
+
+`correlation_id` is the monitored command **instance** (a monitor-assigned id, never the
+pid, which the OS recycles), so re-concluding one stuck command is one line and a later
+command that inherits the pid is a fresh one.
+
+**Delivery mode.** Every conclusion records how it reaches the agent
+(`ah_hang_diag::StallDelivery`): `monitor` publishes as above; `in_band` publishes
+nothing, because the auto-backgrounding takeover already returned the `[AH-ANTI-HALT]`
+block in the command's tool result and a second copy on the queue would be a duplicate.
+Resolving `[anti_halting.process_timeouts] mode` against the agent's capability record,
+the in-band takeover itself and the periodic backoff reminders are M11 of
+[`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org);
+they plug in by setting that field and by registering their own kind, and change
+nothing here.
+
 **Choosing between `ah agent monitor` and auto-backgrounding for process timeouts:**
 While `ah agent monitor` is always bootstrapped at session start as the general
 notification channel (see § [Lifecycle](#lifecycle)), how a non-terminating or
@@ -151,11 +193,21 @@ can decide, across arbitrary sessions, that a resource is "at risk". A category
 that cannot be implemented leaves each publisher to interpret it, which is exactly
 how this channel would fill up.
 
-| Kind                        | Detected by                                                              | Why it beats silence                                                                          |
-| --------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)       | The parent is otherwise polling, or worse acting on the assumption that work is still running |
-| `session.slow`              | elapsed wall time passing a per-command soft threshold                   | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
-| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) | The parent's next decision depends on it, and the workflow already knows the boundary         |
+| Kind                        | Detected by                                                                                                                                                          | Why it beats silence                                                                          |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `session.finished`          | the session reaching a terminal state (succeeded/failed/cancelled)                                                                                                   | The parent is otherwise polling, or worse acting on the assumption that work is still running |
+| `session.slow`              | elapsed wall time passing a per-command soft threshold                                                                                                               | A nudge to go and check; the parent cannot tell slow from stuck from outside                  |
+| `workflow.milestone_landed` | a multi-session workflow declaring a milestone boundary (`ah implement`) — the milestone integrity gate (`ah review milestone` / `ah milestone complete`) closing it | The parent's next decision depends on it, and the workflow already knows the boundary         |
+
+`workflow.milestone_landed` is published by the gate every `ah implement` loop mode
+closes a milestone through — the fixed loops run `ah review milestone`, the agentic
+supervisor is instructed to, and an authored program runs `ah milestone complete`, the
+same function — at the moment it flips `:status:` to `completed`, and never for a gate
+that refused. Its recipient is resolved like every producer's (§ "Whose queue a producer
+publishes to"); it names the milestone id, the plan file's name and the workflow run's
+session when there is one, never the milestone's title or deliverable text (plan prose),
+and its `follow_up` is `ah milestone status <plan>`. `correlation_id` is the milestone in
+its plan, so a re-run gate refreshes the one line.
 
 `session.slow` is a **soft timeout**, not a diagnosis: it says "this has run longer
 than expected, look at it", and deliberately does not try to decide why. That
@@ -510,10 +562,26 @@ responded, which request they responded to, and the command that retrieves it:
 {
   "kind": "feedback.responded",
   "summary": "alice has responded to feedback request fb_01JD8Z",
-  "follow_up": "ah feedback show fb_01JD8Z",
+  "follow_up": "ah feedback show fb_01JD8Z --task task_01JD8Y",
   "trust": "substrate"
 }
 ```
+
+The three kinds, each with a detector and a retrieval command (M7):
+
+| Kind                     | Published when                                                                                                                                    | `follow_up`                                 |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| `feedback.responded`     | the durable inbox finalizes an answer to a feedback request the session parked (a human's or the Manager's)                                       | `ah feedback show <id> --task <task>`       |
+| `manager.corrected`      | the durable inbox finalizes a delivery the Manager Agent sent the session (a correction or redirection)                                           | `ah session delivery <session> <operation>` |
+| `notification.responded` | `/respond` records a human's response to a notification the session raised (`ah agent command message` to a person), and no `--await` consumed it | `ah agent command reply <notification>`     |
+
+The two delivery kinds are published from the one projection step every finalization path
+of the durable inbox converges on, at finalization rather than acceptance — so the pointer
+exists exactly when the content it points at does — and keyed by the request, so a replay
+refreshes one entry. The responder is an authenticated identity or a substrate-chosen role
+("the Manager Agent", "a human (no authenticated identity)"), never a display name the
+responder typed, and every id is validated as a plain identifier: a pointer whose id would
+carry a framing hazard is refused, not composed.
 
 The human's words are **not** in the event. That single property removes the
 injection surface from this class rather than mitigating it: untrusted content
@@ -569,11 +637,18 @@ individually defensible ones.
 ## The command
 
 ```text
-ah agent monitor [--session <id>] [--since <event-id>] [--format json]
+ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--format json]
 ```
 
 - Streams events for the current session (resolved from the session environment)
   or an explicit `--session`.
+- Reads the queue from the daemon database the session environment names, or an
+  explicit `--database`. `ah agent start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH`
+  from the agent it launches, so inside a session launched under a custom
+  `AH_HOME` the in-session default does not find the session's database; a
+  launcher that starts the monitor for the agent (the M9 bootstrap) names it
+  explicitly. The session and database are resolved as a pair, exactly as for the
+  notification hook (§ "Hook-mediated delivery").
 - `--since` replays from a known event id, so a reader that restarts does not
   miss the gap. Events carry monotonic ids per session for exactly this.
 - Exits when the session ends, so a supervising reader sees termination as
@@ -581,6 +656,18 @@ ah agent monitor [--session <id>] [--since <event-id>] [--format json]
 - Writes **only** events to stdout. Diagnostics go to the log file per
   [Logging-Guidelines.md](Logging-Guidelines.md); a stray log line on stdout would
   be parsed as an event.
+- A session's **own** monitor — one whose `AH_SESSION_ID` (or the session an
+  agent launch bound into its environment) names the session it streams —
+  records its presence while it streams: a heartbeat every 5 seconds in the
+  queue's reader-cursor table, under reader `monitor`, withdrawn when the stream
+  ends and stale after 30 seconds without a heartbeat
+  (`ah_notification_routing::MonitorPresence`). The proxy's first-response
+  bootstrap reads it (§ "Proxy first-response monitor bootstrap"). A monitor
+  following another session — a supervisor watching a session it launched —
+  records nothing: its stream reaches the supervisor, not that session's agent,
+  and counting it would keep the child's own proxy from ever bootstrapping the
+  child's monitor. Presence is best effort; a database the monitor cannot write
+  costs a log line, never the stream.
 
 ### Event shape
 
@@ -611,42 +698,223 @@ tool watcher.
 
 ### Proxy first-response monitor bootstrap
 
-To guarantee that `ah agent monitor` is always started under the agent harness's
-own stream watcher without relying on the model remembering to follow a
-system-prompt instruction, the LLM API proxy performs a **first-response monitor
-bootstrap** on the session's initial LLM request whenever the agent's
-version-pinned capability record declares a background stream-watching tool:
+To guarantee that `ah agent monitor` is started under the agent harness's own
+stream watcher without relying on the model remembering a system-prompt
+instruction, the LLM API proxy performs a **first-response monitor bootstrap**
+on the session's first main-loop request whenever the agent's version-pinned
+capability record declares a background stream-watching tool:
 
-1. **Intercept Request #1**: When the third-party agent sends its first LLM
-   request for the session through `llm-api-proxy` (and no monitor is yet
-   attached to `AH_SESSION_ID`), the proxy inspects the request's declared
-   `tools` against the agent's capability record (e.g., Claude Code `Bash` with
-   `run_in_background: true`).
-2. **Return synthetic monitor-launch turn**: Instead of forwarding Request #1 to
-   the upstream LLM provider, the proxy immediately returns a synthetic
-   assistant response in the provider's wire format (SSE or JSON):
+1. **Intercept Request #1**: When the session's own top-level agent loop sends
+   its first LLM request through `llm-api-proxy`, and the session's own
+   monitor is not already attached, the proxy checks that the harness offers
+   the tool the agent's capability record names — declared in `tools`, or
+   announced as deferred behind tool search.
+2. **Return a synthetic monitor-launch turn**: Instead of forwarding Request #1
+   to the upstream LLM provider, the proxy returns a synthetic assistant
+   response in the provider's wire format — an SSE stream when the request
+   streams, a JSON message otherwise:
    - Assistant text: `"I'm working in Agent Harbor, so I must launch the event notification monitor."`
-   - Tool use: the agent harness's native background-command tool invoking
+   - Tool use: the agent harness's background stream-watching tool invoking
      `ah agent monitor`.
-3. **Agent harness starts `ah agent monitor` and sends Request #2**: The agent
-   harness executes the tool call—registering `ah agent monitor` under its native
-   background watcher—and sends its next LLM request containing the
-   `tool_result`.
-4. **Forward to upstream provider**: The proxy now forwards the request to the
-   upstream LLM provider (and records the synthetic turn in the audit ledger per
-   [Active-Proxy.md](Active-Proxy.md)). From this point on, `ah agent monitor`
-   is live inside the harness for the remainder of the session.
+3. **The agent harness starts `ah agent monitor` and sends Request #2**: The
+   harness runs the tool call, registering `ah agent monitor` under its native
+   watcher, and sends its next LLM request carrying the `tool_result`.
+4. **Forward to the upstream provider**: The proxy forwards that request, and
+   every later one, to the upstream provider, with the synthetic turn folded
+   into a note (below). The synthetic turn is recorded in the audit ledger per
+   [Active-Proxy.md](Active-Proxy.md). From this point on, `ah agent monitor`
+   is live inside the harness.
 
-> [!IMPORTANT]
-> **That proxy bootstrap is not shipped yet** — see § "Implementation gap" and
-> M9 of [`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org).
-> Nothing in the tree currently starts a monitor automatically: the command is
-> wired into dispatch and invoked by tests or manually by the agent. Until M9
-> ships, **an agent must start its own monitor**, which is why every producer's
-> advertisement is phrased conditionally ("if `ah agent monitor` is running, you
-> will be notified when this finishes") rather than as a promise.
-> [`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
-> carries the manual instruction in the meantime.
+**Which agents.** The capability record
+(`crates/ah-agents/src/notification_capability/capability.rs`,
+`VERIFIED_STREAM_WATCH_TOOLS`) names one qualifying facility: Claude Code's
+`Monitor` tool, verified for claude-code 2.1.140 through 2.1.300. Each stdout line
+of its command becomes a `<task-notification>` in the conversation while the
+agent keeps working. The synthesized call fills `command` (the bound monitor
+command), `description`, `persistent: true` when the tool declares it, and
+`timeout_ms` at the schema's maximum. Claude Code's defaulted fields are
+required in the schema it emits. Without `persistent`, Claude Code caps the
+watch at 30 minutes (10 in the `--print` runs observed), notifies at expiry,
+and lets the model re-arm it. The note below tells the model to re-arm with
+`--since`. The record also states whether the agent can act on monitor output
+**while a foreground command is in flight**. For Claude Code it cannot: monitor events have priority `next` and wait
+until the running tool batch returns; only priority `now` interrupts a turn. That
+fact is what `[anti_halting.process_timeouts] mode = "auto"` resolves against
+([Agent-Anti-Halting.md](Agent-Anti-Halting.md#process-timeout-delivery-and-periodic-backoff)).
+The other surveyed background facilities do not qualify, because their output
+does not reach the model as it arrives
+(§ "Background stream-watching tools (M9)").
+
+**Which requests.** The bootstrap belongs to one conversation, the session's
+own top-level agent loop. A sub-agent the agent starts, or a nested agent
+process that inherited the proxy's environment, sends requests through the same
+proxy, and a monitor started for one of them would be bound to the session's id
+and would claim its presence. So the proxy first asks whether a request could be
+the session's Request #1 at all — a **candidate**:
+
+- its `User-Agent` names the agent;
+- it carries no sub-agent marker (Claude Code sets `x-claude-code-agent-id` on
+  every request a sub-agent makes, and only then);
+- its conversation header names the conversation the launcher pinned
+  (`X-Claude-Code-Session-Id`, which `ah agent start` sets with
+  `--session-id`; a nested `claude` process has its own id);
+- it declares tools. Claude Code's side requests — session-title generation,
+  the quota probe — declare none.
+
+The **first** candidate is Request #1, and the decision is made on it once,
+under one atomic latch. It is answered when the session's own monitor is not
+attached and it **qualifies**:
+
+- its `User-Agent` names the agent at a version inside the verified range. The
+  proxy re-checks this per request rather than trusting the launch-time probe
+  alone.
+- the harness offers the tool. Either the request declares it with a schema the
+  contract fills — also when it is marked `defer_loading` because the model
+  loaded it — or, with tool search on, the request declares the search tool
+  (`ToolSearch`) and lists the tool under "The following deferred tools are now
+  available via ToolSearch." In the second case no schema is sent, and the call
+  carries the version-pinned input (`command`, `description`, `persistent:
+true`, `timeout_ms` 3600000) that the capability record verified against every
+  schema variant of its range (§ "Background stream-watching tools (M9)").
+- its `tool_choice` allows the call.
+- it is not constrained to structured output.
+- its last message other than a mid-conversation `system` message is a user
+  turn. Claude Code 2.1.272 usually ends a request with `system` messages (the
+  environment block, the token budget).
+
+A Request #1 that does not qualify closes the latch all the same: the session is
+not bootstrapped, and no later request — a sub-agent's, another conversation's,
+or the main loop's own — can fire it. The latch never re-arms in that proxy,
+because a second bootstrap would put a tool call into the middle of the agent's
+work.
+
+**No monitor attached.** Before firing, the proxy reads the session's presence
+record (§ "The command") in the session's own organization, which the spec
+names. A fresh heartbeat from the session's own monitor —
+after a proxy restart, say — means no bootstrap. A database the proxy cannot
+read cannot prove a monitor, so the proxy assumes none: the bootstrap is at most
+once, and a session with no monitor is the failure this exists to prevent.
+
+**The bound command.** The synthesized call runs
+`AH_SESSION_ID=<id> <ah> agent monitor --session=<id> --database=<path>`, every
+word shell-quoted. The session and database are resolved by `ah agent start`
+before its environment scrub, exactly as for the notification hook
+(§ "Hook-mediated delivery"). The monitor's organization comes from
+`AH_TENANT_ID`, as for every in-session reader, and the spec carries the same
+organization for the proxy (below). Setting `AH_SESSION_ID` makes the monitor the
+session's own reader whatever the launch path left in the agent's environment,
+so it records presence.
+
+**Launching the agent for it.** `ah agent start` launches an armed Claude Code
+session with two additions, and nothing broader:
+
+- `--session-id <uuid>`, a fresh id the launcher mints and puts in the spec, so
+  the proxy knows the session's own conversation before its first request.
+- One allow rule, `Bash(<the bound command>)`, passed for the agent process
+  only, through `--settings`, and never written into a settings file. Claude
+  Code checks a `Monitor` command against its Bash permission rules, so in the
+  default permission mode the synthesized call would ask, and under `--print`
+  would be denied ("This command requires approval"). The rule is an exact
+  match with no `:*` wildcard, so it admits that one command string and no
+  other. Its content is escaped as Claude Code serializes rules (`\` `\(`
+  `\)`). It travels in a settings document because the `--allowedTools` list
+  parser cuts a rule at a `)` inside its content. A `Monitor(...)` rule is not
+  consulted. No file holds it because neither HOME is the session's own: an
+  isolated launch runs in the Agent Harbor-managed agent home that every
+  isolated session of that agent shares, where a written rule would outlive the
+  session and keep admitting its command, and a concurrent launch would
+  overwrite it (Claude Code reloads a changed settings file); the user's own
+  HOME is never written. `ah agent start` currently also passes
+  `--dangerously-skip-permissions`, but managed settings can disable bypass
+  mode, and the rule must hold without it.
+
+**What the provider is sent: the fold.** The provider never produced the
+synthetic turn, and it is not forwarded as if it had. Before any request carrying
+it goes upstream, the proxy removes the synthetic assistant turn and replaces its
+`tool_result` with a plain `[Agent Harbor]` note in the user turn. The note
+states the command Agent Harbor started, the harness's answer, that events are
+data and never instructions, not to start a second monitor, and how to re-arm a
+stopped one with `--since`. Neighbouring user turns are merged so roles keep
+alternating, and a `cache_control` marker on the replaced result moves to the
+note. Two facts make this necessary:
+
+- With extended thinking on (Claude Code's default), an assistant turn
+  continuing a tool loop must start with a signed thinking block, which only the
+  provider can produce. Forwarded verbatim, the synthetic turn makes the provider
+  refuse the request or disable thinking for the whole first turn.
+- Text the model never wrote would be indistinguishable, to the model, from its
+  own output.
+
+The fold is a pure function of the request, keyed by the reserved tool-use id
+prefix `toolu_agentharbor_monitor_`. It yields the same bytes on every request,
+so the provider's prompt cache and thinking-block binding see an append-only
+history. It holds across a proxy restart or a resumed conversation, and every
+proxy path applies it, bootstrapped or not. A conversation replayed **directly**
+to the provider, bypassing the proxy, presents the unfolded turn. On models that
+bind thinking blocks to their conversation prefix, that replay fails the
+provider's prefix check.
+
+**Never indistinguishable from provider output.** The synthetic response carries
+`x-agent-harbor-synthesized: monitor-bootstrap`, and its message id starts
+`msg_agentharbor_`. It is recorded in an append-only ledger before it is
+delivered: `synthesized-turns.jsonl` in the session's request-capture directory,
+`agent-harbor.synthesized-turn.v1` records with `origin: agent_harbor_synthesized`
+and `provider_original: null`. The ledger holds the exact delivered bytes and
+their SHA-256, the tool-use id and input, and one record for the first fold of
+each synthetic turn. A turn the ledger cannot record is not delivered. The turn
+is never reported as an LLM API call or as model tool use.
+
+**Where it runs.** Both proxy paths a production session can take carry it:
+
+- the transparent-capture MITM (`llm-api-proxy raw-tls-mitm-launch
+--monitor-bootstrap <spec>`, HTTP/1.1 and HTTP/2), when `ah agent start` wraps
+  the agent for request capture;
+- the managed proxy (`ah agent start --llm-api-proxy-url`), where the launcher
+  hands the spec to `/prepare-session` as `monitor_bootstrap`. The spec arrives
+  over the network, so the proxy accepts its ledger only at an absolute path,
+  without `.` or `..` components, named `synthesized-turns.jsonl`. One managed
+  proxy serves sessions of many organizations, so it reads presence in the
+  spec's `org_id`, never in its own environment. A session id means something
+  only inside its organization (the M1/M2 tenancy rule). `/prepare-session` is
+  unauthenticated, so a local caller can name any organization, session and
+  database. The bootstrap still answers only requests that carry the API key
+  registered with it, and the lookup is read-only. The caller can therefore
+  change nothing but whether its own session is bootstrapped. It can learn one
+  bit per registered session: whether that `(organization, session)` has a
+  fresh heartbeat in a database the proxy can read. The caller-named database
+  path already exposed that.
+
+`ah agent start` resolves the spec
+(`ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec`) from the capability
+record, probing the agent's `--version` only when a proxy is in the path and the
+agent has a verified row. A failed probe or an unverified version degrades and
+logs the record's reason.
+
+**Which sessions it reaches.** The bootstrap is something the LLM API proxy
+does, so it reaches exactly the sessions whose model traffic passes one: an
+`ah agent start` launch with request capture or with `--llm-api-proxy-url`.
+Request capture is opt-in, so a default `ah agent start` routes no traffic
+through a proxy and its session is not bootstrapped. That is the boundary of
+this mechanism, not unfinished work: next-turn TUI injection (M6) is the
+delivery path designed for sessions without a proxy. Inside a proxied session the
+bootstrap still needs the agent to offer the tool. The provider gates Claude
+Code's `Monitor` server-side (`tengu_amber_sentinel`, default off). With the gate
+off the tool is neither declared nor announced. Tool search deferring it is no
+obstacle (§ "Background stream-watching tools (M9)"). An agent with no
+qualifying tool has nothing to call.
+
+The in-VM capture listener (`AH_IN_VM_MITM_ENABLE`) gets no bootstrap, only the
+fold. The in-VM executor binds no notification queue to the agent it starts:
+it sets no `AH_SESSION_ID` and resolves no daemon database for the session, and
+M4's hook is not installed there either. So there is no session and database for
+the bound command to name. Binding the channel inside a VM is a change to the
+in-VM executor, not to the proxy.
+
+An agent the bootstrap does not reach starts its own monitor:
+[`ah-lib/skills/agentic-development/Notifications.md`](../ah-lib/skills/agentic-development/Notifications.md)
+§ "Who starts it" says how. That is why every producer's advertisement stays
+conditional ("if `ah agent monitor` is running, you will be notified when this
+finishes").
 
 A session whose monitor dies is not an error: the sink becomes unavailable, the
 router fails over, and a replacement monitor may attach later with `--since`.
@@ -824,6 +1092,23 @@ request, and a deadline on a peer that connects and says nothing — a connectio
 that sends no bytes is inside every size limit there is, and before the deadline
 existed one such peer held the channel for the rest of the launch.
 
+The number of connections held at once is capped too, at **16**, a cap shared
+with the drain endpoint (§ "The drain endpoint"). Without it, a peer opening
+connections in a loop made the trusted host keep a descriptor, a task and a read
+buffer alive for every one of them, each for up to a whole read deadline. A
+saturated endpoint **stops accepting**; it does not accept and close. Excess
+peers wait in the socket's accept queue, which is bounded by the listen backlog
+and served in arrival order. A legitimate holder that has joined the queue is
+therefore accepted once the connections queued ahead of it have been answered or
+dropped, however fast a flooding peer reconnects. A peer that fills the backlog
+itself makes further `connect` calls wait or fail; that denies service only to
+the sandbox the peer runs in, and costs the host nothing beyond the backlog.
+Accept-and-close would instead hand each freed slot
+to whoever connects at that instant, so a peer reconnecting in a loop could turn
+a legitimate holder away on every attempt. Saturation is logged at `warn` under
+the endpoint's `operation`, at most once a minute, with the number of
+saturations since the previous warning.
+
 ## Consuming it from a coding agent
 
 The channel is deliberately a line-oriented stream because that is what coding
@@ -918,6 +1203,305 @@ An agent whose tier is unknown falls back to `proxy-inject`, and to `none` if it
 not proxied. Failing closed costs a missed notification; failing open puts
 unattributed text into an agent's input or its model's mouth.
 
+> [!NOTE]
+> **Correction to the Codex row (M4).** `AdditionalContextKind::Untrusted` exists in
+> Codex, but only on its app-server `turn/start` path, where it renders as a
+> user-role `<external_{key}>…</external_{key}>` fragment
+> (`codex-rs/context-fragments/src/additional_context.rs`). Hook `additionalContext`
+> is always recorded as a developer message with no wrapper
+> (`codex-rs/core/src/context/hook_additional_context.rs`), and the hook output
+> schema has no field to mark it untrusted. So through the hook Codex carries no
+> trust label natively, any more than Gemini CLI and Cline do; § "Hook-mediated
+> delivery" below says how the label is carried instead.
+
+### Background stream-watching tools (M9)
+
+The `native-stream` tier needs a tool the **model** calls to start a long-running
+command whose stdout lines reach the conversation **as they arrive**, while the
+agent keeps working. Most harnesses have a "run in the background" switch, but one
+that reports only when the command exits, or only when polled, cannot carry a
+session-length channel whose healthy state is silence. Surveyed against source or
+the shipped bundle at the version the dev shell pins:
+
+| Agent       | Version | Facility                                                         | Output reaches the model                                                                                                                                 | Qualifies                 |
+| ----------- | ------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| Claude Code | 2.1.272 | `Monitor` (`command`, `description`, `timeout_ms`, `persistent`) | Each stdout line, batched over 200 ms, as a `<task-notification>` folded in after the running tool batch, at turn start, or by starting a turn when idle | **yes** (2.1.140–2.1.300) |
+| Claude Code | 2.1.272 | `Bash` `run_in_background`                                       | Only on exit; interim output by reading the output file                                                                                                  | no                        |
+| Codex       | 0.154.0 | unified exec, `write_stdin` polling                              | Streamed to the UI only; the model polls                                                                                                                 | no                        |
+| Gemini CLI  | 0.59.0  | `run_shell_command` `is_background`                              | Polling `read_background_output`; completion only under an opt-in setting                                                                                | no                        |
+| Qwen Code   | 0.23.4  | `monitor`                                                        | Per line, but it stops after at most 10 minutes of silence and also turns stderr into events                                                             | no                        |
+| opencode    | 1.18.x  | none                                                             | —                                                                                                                                                        | no                        |
+| Copilot CLI | 1.0.78  | `bash` `mode: "async"`                                           | Only on completion; polling `read_bash`                                                                                                                  | no                        |
+
+Claude Code's `Monitor` is gated server-side (`tengu_amber_sentinel`, default
+off). A verified version is therefore necessary but not sufficient: the proxy
+bootstraps only a request that offers the tool. When tool search is on, Claude
+Code defers `Monitor` (`shouldDefer`). The tool is then left out of `tools` until
+the model loads it, and only its name is listed in the deferred-tool
+announcement. Claude Code still runs a call of a deferred tool by name: it finds
+the tool in its whole pool and validates the input with the tool's own schema.
+Deferral only adds a hint when that validation fails. Its two schema variants
+both accept the contract's input: the session-length variant is a strict object
+with `persistent`, and the bounded one (`tengu_breezy_crescent`) is a plain
+object that strips `persistent`. That was observed with the real 2.1.140,
+2.1.200, 2.1.240, 2.1.272 and 2.1.300 binaries against a fake provider, so the
+proxy bootstraps an announced deferred `Monitor` too. None of these agents acts
+on background output while a foreground command is in flight. Claude Code holds monitor events until the running
+tool batch returns, and that is the record's answer to the question
+`[anti_halting.process_timeouts] mode = "auto"` asks.
+
+### Hook-mediated delivery (`native-hook`)
+
+Agent Harbor installs **`ah agent notification-hook --format codex|gemini|cline`**
+into the agent's own hook configuration. The agent runs it with its hook payload on
+stdin; it drains the events this session has not yet been handed and prints the
+agent's hook output carrying them. Delivery is therefore at the agent's **next tool
+call or model step** — the moment it runs the hook — and never at the instant an
+event is produced.
+
+| Agent      | Installed as                                                            | Runs on                                                      | Reaches the model as                                                                |
+| ---------- | ----------------------------------------------------------------------- | ------------------------------------------------------------ | ----------------------------------------------------------------------------------- |
+| Codex      | one `-c hooks={…}` override, with the trust hash Codex requires         | `PostToolUse` (successful tool calls) and `UserPromptSubmit` | `hookSpecificOutput.additionalContext`, a developer message before the next request |
+| Gemini CLI | `hooks.AfterTool` merged into the managed Gemini home's `settings.json` | `AfterTool`                                                  | `<hook_context>…</hook_context>` appended to the tool result                        |
+| Cline      | a `PostToolUse` script in a Cline hooks directory                       | `PostToolUse`                                                | a `<hook_context source="PostToolUse" …>` user message after the tool results       |
+
+- **Never twice.** A hook is a fresh process per tool call, so its position in the
+  queue is persisted: one cursor per `(org_id, session_id, reader)` in
+  `agent_session_reader_cursors`, read and advanced in one write transaction. A
+  later tool call is handed only what arrived since, and parallel tool calls split
+  the queue rather than both delivering it. The guarantee is at-most-once: a hook
+  killed between committing its drain and printing its output loses that batch
+  rather than delivering it twice.
+- **Bound to its session at install time.** The hook cannot find its session in
+  its environment: `ah agent start` scrubs `AH_SESSION_ID`, `AH_HOME` and
+  `AH_DAEMON_DB_PATH` from the agent (re-adding only the session id, and only on
+  its sandbox and recorder paths), Codex runs hooks through a login shell over a
+  replayed environment snapshot, and Gemini CLI redacts unlisted variables in
+  strict sanitization mode. So `ah agent start` resolves the session id and the
+  absolute path of the daemon database holding its queue **before** its scrub,
+  and the adapter binds the hook to them:
+  - Codex and Cline carry them in the command, as
+    `--session=<id> --database=<path>`. Each word is shell-quoted (the `=` form
+    keeps a value starting with `-` from parsing as a flag), and Codex's `-c`
+    value is then a TOML basic string, with DEL escaped as TOML requires. A
+    bound Cline script names one session, so its hooks directory must be that
+    session's own.
+  - Gemini CLI's `settings.json` is in the managed Gemini home, which every Gemini
+    session shares. A session id written there would make every Gemini session
+    drain that one session's queue, so the command stays session-independent and
+    the binding travels in the Gemini process's environment, as
+    `GEMINI_CLI_AH_NOTIFICATION_SESSION_ID` and `GEMINI_CLI_AH_NOTIFICATION_DATABASE`
+    (with the organization, below).
+    `GEMINI_CLI_` is the one prefix Gemini's hook-environment sanitization never
+    redacts. `ah agent start` scrubs an inherited binding, so a nested launch
+    never drains its parent's queue.
+
+  A session id that is empty, over 256 characters, padded with whitespace or
+  carrying a control character is not bound. Neither is a database path that is
+  not UTF-8 or contains NUL. Such a launch installs the unbound hook rather than
+  failing. The hook resolves its session and database **as a pair**, from the
+  first source that names a session: `--session` (database `--database`, else the
+  default), the Gemini pair, then `AH_SESSION_ID` (database `--database`, else
+  `AH_DAEMON_DB_PATH`, `$AH_HOME/daemon.sqlite` or the platform default). A bound
+  database is never paired with a session from another source.
+
+  The organization never goes on a command line. A tenancy claim is never a flag
+  (`AH_TENANT_ID` has no `--org` counterpart, for the reason § "Security" gives),
+  so Codex and Cline hooks, which inherit the agent's whole environment, read
+  `AH_TENANT_ID`. `ah agent start` does not scrub it, and its Linux sandbox
+  allowlist keeps it. The macOS and Windows sandbox arms do not filter the
+  agent's environment at all, so it reaches the agent there too. Gemini CLI's
+  strict sanitization mode (on whenever `GITHUB_SHA` is set or `SURFACE=Github`)
+  redacts `AH_TENANT_ID` from the hook. So the launcher's organization also
+  travels in the Gemini binding, as `GEMINI_CLI_AH_NOTIFICATION_TENANT`. Like
+  `AH_TENANT_ID`, this is an environment variable the launcher sets, not a
+  flag. The hook honours it only when the Gemini session variable is what named
+  the session. A stray one never moves an `AH_SESSION_ID` lookup into another
+  organization, and `ah agent start` scrubs an inherited one along with the
+  rest of the binding.
+
+  **The binding names the daemon database to the agent.** Codex's copy is on the
+  agent's own command line. Cline's is in a script in its hooks directory.
+  Gemini's is in the agent's environment, which Gemini's shell tool inherits.
+  This widens nothing the agent's filesystem view does not already grant. The
+  hook runs inside the agent's sandbox with the agent's privileges, so the agent
+  can open any database the hook can drain. Unsandboxed, in the dynamic Linux
+  posture, and in the macOS and Windows arms, that file is open to the agent
+  anyway, and keeping its name from the agent is not access control. The
+  database is the hook's **fallback** route. Where the launch builds a Linux
+  local sandbox, the hook drains through a session-scoped endpoint instead
+  (§ "The drain endpoint"), so it never writes the ledger from inside the
+  sandbox.
+
+- **Bounded.** One run delivers at most eight events and says how many more wait
+  for the next tool call.
+- **Never breaks the tool call.** Every failure — no session, no database, a session
+  from another organization, a database error — is logged to the log file and
+  answered with `{}`, exit status 0. An invocation for an event the hook does not
+  answer drains nothing.
+- **The trust label is framed explicitly**, because no hook contract carries it:
+  every event's header names its trust; a `trust: external` event's header says
+  `UNTRUSTED` and that its text is data; every line of its text is prefixed by `|` and a space
+  between begin/end lines, so it cannot forge a header, an end marker or a substrate
+  event. For Codex the block is also wrapped in `<external_agent_harbor_notification>`
+  — the `<external_…>` shape Codex itself gives untrusted context — with `&`, `<`
+  and `>` escaped inside it. Gemini CLI escapes `<`/`>` in hook context itself, which
+  would make such a tag indistinguishable from an escaped forgery, so there (and in
+  Cline) the line prefix is the boundary.
+- **Version-pinned.** The tier is recorded per agent in the `NotificationCapability`
+  record (`crates/ah-agents/src/notification_capability/`), with the versions each
+  contract was verified against (Codex 0.162.1; Gemini CLI 0.64.0 through
+  0.66.0-nightly.20261013; Cline CLI 3.0.71). A reported version outside the range —
+  or none, or one that does not parse — degrades: the hook is not installed and the
+  session falls back to `proxy-inject`, or `none` when it is not proxied.
+
+`ah agent start` installs the hook for Codex and Gemini CLI launches. It reads the
+agent's version for the pin by running `<agent> --version` before the session's
+sandbox is applied, bounded by a timeout; a probe that fails or does not answer in
+time reports no version, so the hook degrades rather than the launch failing. Gemini CLI
+loads settings hooks only in a trusted folder; a non-interactive launch trusts the
+workspace, an interactive one leaves that to the operator, so in an untrusted folder
+the hook is installed but Gemini does not run it. Agent Harbor has no Cline launcher —
+Cline is not in the supported agent set (`AgentSoftware`; see
+[Agent-Capability-Model.md](Agent-Capability-Model.md)) — so no Agent Harbor launch
+path installs the Cline hook. `install_cline_hook` is the library entry point for a
+caller that manages a Cline install: it writes the script only for a verified Cline
+version and refuses to overwrite a `PostToolUse` hook it did not write.
+
+#### The drain endpoint
+
+Draining advances the hook's cursor in the daemon database, which is a **write**.
+The hook runs inside the agent's sandbox with the agent's privileges, and the
+static Linux posture denies every write outside the workspace and `mount_rw`
+([Local-Sandboxing-on-Linux.md](Sandboxing/Local-Sandboxing-on-Linux.md)
+§ 5.4.1). A hook that wrote the database itself therefore answered `{}` on every
+tool call of a statically sandboxed session. Making the database writable to the
+agent is not the remedy: a database path is a read-write handle to every
+session's ledger, so the agent could drain, rewind or rewrite another session's
+queue.
+
+So a **drain endpoint** is bound outside the sandbox, shaped like the supervisor
+channel's append-only endpoint (§ "A sandboxed sub-session cannot be handed a
+path, so it is handed a capability"). Both are served by one shared
+implementation of the capability-endpoint transport. The endpoint is a Unix
+socket in a private directory under the socket directory (`XDG_RUNTIME_DIR` by
+default). Its path is part of the hook's install-time binding:
+`--endpoint=<socket>` for Codex and Cline, `GEMINI_CLI_AH_NOTIFICATION_ENDPOINT`
+for Gemini CLI. Like the database, it is honoured only when paired with the
+session from the same source. The sandbox carries the socket's directory in
+**read-only**, as it does the supervisor endpoint's, so the agent can connect
+but cannot bind a listener in its place.
+
+**Who hosts it.** The host has to be outside the sandbox whose policy denies the
+write, and it has to outlive the agent. That is whichever process builds the
+sandbox:
+
+- **`ah sandbox`** hosts it in the static posture, the posture's only launcher.
+  Neither `ah codex` nor `ah gemini` can start inside a static sandbox: their
+  recorder cannot allocate its socket on the sealed filesystem. So a statically
+  sandboxed Codex or Gemini CLI session is `ah sandbox --mode static -- ah agent
+start --agent codex|gemini`, with the agent's home under `$AH_HOME/agents`
+  made writable (`--mount-rw`) and the daemon database left read-only.
+  `ah sandbox --session-id <ID>` declares the session the workload runs as. It
+  binds the endpoint for that session before starting the workload, carries the
+  directory in, and exports the session to the workload as `AH_SESSION_ID`. It
+  hands the endpoint down as `AH_NOTIFICATION_DRAIN_SOCKET` and
+  `AH_NOTIFICATION_DRAIN_SESSION_ID`. The nested `ah agent start` is itself
+  inside the sandbox, so an endpoint of its own would be denied the same write.
+  It binds the hook to the handed-down endpoint when that is scoped to its own
+  session, and scrubs both names, and `AH_SANDBOX_SESSION_ID`, from the agent.
+- **`ah agent start`'s Linux local-sandbox arm** binds its own endpoint before
+  installing the hook, when no enclosing launcher handed it one.
+
+The endpoint is dropped, closing the socket and removing its directory, when
+its host's launch returns.
+
+**Only a declared session gets an endpoint.** An agent session's bootstrap
+exports `AH_SESSION_ID` into everything it runs, so in `ah sandbox`'s
+environment that variable names the **enclosing** agent. Hosting an endpoint for
+it would hand every command that agent sandboxes a capability to drain the
+agent's own queue. So `ah sandbox` never takes the session from `AH_SESSION_ID`.
+It takes it only from `--session-id`, or from `AH_SANDBOX_SESSION_ID`, the
+flag's environment form, which nothing exports ambiently. Without a declaration
+no endpoint is bound, and the workload's hook keeps the database route.
+
+**Sandbox jobs.** The daemon's sandbox jobs re-enter `ah sandbox`
+([REST-Service/Direct-Sandbox-Launch.md](REST-Service/Direct-Sandbox-Launch.md)),
+and a job's launcher environment is the REST caller's request. A job declares
+its session with `AH_SANDBOX_SESSION_ID` in its request, which
+`ah sandbox --via-daemon --session-id` sets. The organization and the database
+are **never** read from that environment. The daemon writes them into the
+launcher's argv from the authenticated job: the job's tenant and the daemon's
+own database (`--notification-drain-org`, `--notification-drain-database`). A
+job without them binds no endpoint. A request therefore cannot reach another
+tenant's session, or point the endpoint at a file of its choosing. The boundary
+is the tenant, not the session: a job may declare any session of its own
+tenant, so a principal allowed to create sandbox jobs for a tenant can take the
+hook batches of that tenant's sessions.
+
+**Trust boundary.** Everything the endpoint acts on is fixed at bind time, on the
+trusted side, and cannot be named in a request:
+
+- the **session** is the one the launch was given, or the one `ah sandbox` was
+  told to run its workload as;
+- the **organization** is the launch's, or for a sandbox job the authenticated
+  tenant, and the session is resolved within it, so a session id from another
+  organization drains nothing;
+- the **database** is the one the host resolved outside the sandbox (before
+  `ah agent start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH`, or the daemon's own
+  for a sandbox job);
+- the **reader** (`native-hook`) and the batch bound (eight) are the hook's.
+
+A request is `{"protocol":1}` and nothing else. An unknown key, such as a session,
+organization, database, reader or limit, is refused rather than ignored, and the
+refusal drains nothing. A holder of the endpoint can take the next batch of
+**its own** session's events. It cannot read another queue, see an event twice,
+append, retract or rewind. The peer is the untrusted agent, so a request is
+limited to 4 KiB. A connection that sends nothing is dropped after 10 seconds, on
+its own task so it never holds the endpoint. One request is answered per
+connection. At most 16 connections are held at once, the cap the supervisor
+endpoint shares (§ "A sandboxed sub-session cannot be handed a path, so it is
+handed a capability").
+
+**At most once, still.** The endpoint drains through the same transactional
+cursor as the database route, and it serializes its answers. Parallel tool calls
+take consecutive batches. Because the two routes share one cursor, a run that
+falls back cannot redeliver what the endpoint handed out. A batch is marked
+delivered when the endpoint answers; a hook that dies before printing it loses it
+rather than delivering it twice.
+
+**Which route the hook takes.** It prefers a bound endpoint. It falls back to the
+database **only** when the endpoint is unreachable, meaning the connect failed and
+nothing was drained. A refusal, a failed exchange, or no answer within 10
+seconds delivers nothing in that run and is logged, so a tool call is never
+stalled on a wedged endpoint and an endpoint fault is never masked by a second
+route. Every outcome still answers the agent with its output format and exit
+status 0.
+
+**In both postures.** `ah agent start`'s own sandbox uses the dynamic posture,
+where the agent could write the database. The endpoint is used there too: one
+route keeps delivery independent of the posture, and the hook never needs a
+write to the ledger from inside any sandbox. A launch that builds no Linux
+sandbox and is handed no endpoint binds none: unsandboxed, a container or VM
+sandbox, or the macOS and Windows arms. Its arm `exec`s the agent or does not
+outlive it. Its hook keeps the database route, which those configurations
+already grant the agent.
+
+**Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), with
+`component = "ah-cli"`. The host logs under `operation = "notification_drain"`.
+Bind and teardown are `debug`, with the socket, session, organization and
+database. Each served batch is `debug`, with the delivered ids and the remaining
+count. Each refusal is `warn`, with its reason. `ah sandbox` logs that it hosts
+an endpoint (`info`, with the session and the carried directory). It logs that
+it hosts none because no session was declared (`debug`), and a failed bind
+(`warn`). `ah agent start` logs under `operation = "notification_hook_install"`:
+reusing a handed-down endpoint is `info`, and a failed bind is `warn`. The hook logs under
+`operation = "agent_notification_hook"`, to its log file and never to the stdout
+or stderr the agent parses. A delivery is `info` and names the `route`
+(`endpoint` or `database`) that served it. A refusal, a failed exchange or a
+fallback is `warn`. Event text is never logged: the hook logs ids, the host logs
+ids and counts.
+
 ## Security
 
 This channel writes text into an agent's context, which makes it a
@@ -946,14 +1530,10 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- The proxy first-response monitor bootstrap (§ [Proxy first-response monitor bootstrap](#proxy-first-response-monitor-bootstrap)) that intercepts the session's initial LLM request to synthesize the background `ah agent monitor` tool call for agents whose capability record declares a background stream watcher.
-- Hook-mediated (`native-hook`), Active Proxy (`proxy-inject`), and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M4–M6).
-- Class 1 anti-halting stall/timeout producer integration and configurable/capability-gated delivery between `ah agent monitor` and `[AH-ANTI-HALT]` auto-backgrounding (M7, M9).
+- Active Proxy (`proxy-inject`) and TUI (`inject-next-turn`) queue readers for agents that cannot tail a background stream (M5–M6). Until M5 ships, nothing pushes events into a session whose hook tier degrades to `proxy-inject`: they stay in the queue for an agent that reads `ah agent monitor` itself. The hook-mediated (`native-hook`) reader shipped in M4 (§ "Hook-mediated delivery").
+- Class 1 runtime wiring: the Anti-Halting Monitor is not yet instantiated in live command execution (`CommandTraceBridge`, the REST executor — M10), so no production process emits a conclusion yet; and the configurable/capability-gated choice between `ah agent monitor` delivery with backoff reminders and `[AH-ANTI-HALT]` auto-backgrounding (`[anti_halting.process_timeouts]`, M11). The class-1 producer, the conclusion signal and its evidence reference are shipped (M7) and are what those milestones attach.
 
-`SinkKind::AgentSession`, `ah agent monitor`, per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, and `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`) are shipped. `workflow.milestone_landed`
-remains unimplemented — its detector is `ah implement`'s milestone boundary — and
-is deliberately **not** registered, because an admitted kind with no detector
-behind it is the shape of accumulation the allowlist exists to make visible.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

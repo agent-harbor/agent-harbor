@@ -416,6 +416,7 @@ fn task_workspace_is_isolated_from_enclosing_git_checkout() -> Result<()> {
 fn sample_task_request(workspace: &Path) -> Result<CreateTaskRequest> {
     let context_path = workspace.join(".ah/context.md");
     Ok(CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

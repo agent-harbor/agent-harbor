@@ -7,7 +7,7 @@
 
 use ah_notification_routing::{
     FanoutMode, MatchFilter, NewNotificationRoute, NotificationStore, OwnerScope, SinkKind,
-    store::{MIGRATION_0002_SQL, MIGRATION_0003_SQL, MIGRATION_SQL},
+    store::{MIGRATION_0002_SQL, MIGRATION_0003_SQL, MIGRATION_0004_SQL, MIGRATION_SQL},
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::{Executor, Row};
@@ -119,6 +119,29 @@ async fn assert_current_schema(pool: &sqlx::SqlitePool) {
         primary_key,
         vec!["org_id", "session_id", "id"],
         "agent_session_events must be keyed per organization"
+    );
+
+    // 0004: the persisted drain position of a hook-mediated reader, keyed per
+    // organization like the queue it points into.
+    assert_eq!(
+        columns_of(pool, "agent_session_reader_cursors").await,
+        vec!["org_id", "session_id", "reader", "last_id", "updated_at"],
+        "agent_session_reader_cursors schema drifted"
+    );
+    let cursor_key: Vec<String> = sqlx::query("PRAGMA table_info(agent_session_reader_cursors)")
+        .fetch_all(pool)
+        .await
+        .expect("inspect agent_session_reader_cursors")
+        .iter()
+        .filter(|row| row.get::<i64, _>("pk") > 0)
+        .map(|row| (row.get::<i64, _>("pk"), row.get::<String, _>("name")))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into_values()
+        .collect();
+    assert_eq!(
+        cursor_key,
+        vec!["org_id", "session_id", "reader"],
+        "a reader cursor must be keyed per organization, session and reader"
     );
 
     for table in ["notifications", "notification_routes"] {
@@ -327,6 +350,51 @@ async fn genesis_only_database_is_upgraded_to_the_current_schema() {
     log.record("genesis-only database upgraded and backfilled fail-closed");
 }
 
+/// A database written by a binary that had 0003 but not 0004 gains the reader
+/// cursor table and keeps its queued events, so a hook reader attaching after
+/// the upgrade still drains what was produced before it.
+#[tokio::test]
+async fn database_without_reader_cursors_is_upgraded_keeping_its_queue() {
+    let mut log = TestLog::new("notification-0004-upgrade");
+    let temp = tempfile::tempdir().expect("create notification migration tempdir");
+    let pool = open_pool(&temp.path().join("pre-0004.sqlite")).await;
+    let mut connection = pool.acquire().await.expect("acquire pre-0004 connection");
+    for (sql, what) in [
+        (MIGRATION_SQL, "genesis"),
+        (MIGRATION_0002_SQL, "0002"),
+        (MIGRATION_0003_SQL, "0003"),
+    ] {
+        connection
+            .execute(sql)
+            .await
+            .unwrap_or_else(|error| panic!("apply {what}: {error}"));
+    }
+    drop(connection);
+    sqlx::query(
+        "INSERT INTO agent_session_events \
+         (org_id, session_id, id, ts, kind, severity, source, summary, follow_up, trust, \
+          correlation_id, retracted, supersedes) \
+         VALUES ('org-a', 'ses-1', 1, '2026-10-16T00:00:00Z', 'session.finished', 'info', \
+                 'executor:builder-02', 'queued before the upgrade', NULL, 'substrate', NULL, 0, NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("queue an event before 0004");
+
+    let store = NotificationStore::new(pool.clone());
+    store.run_migrations().await.expect("upgrade a pre-0004 database");
+    store.run_migrations().await.expect("upgrade is idempotent");
+    assert_current_schema(&pool).await;
+    let summary: String = sqlx::query_scalar(
+        "SELECT summary FROM agent_session_events WHERE org_id = 'org-a' AND id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the queued event survives the upgrade");
+    assert_eq!(summary, "queued before the upgrade");
+    log.record("pre-0004 database upgraded with its queue intact");
+}
+
 #[tokio::test]
 async fn current_schema_remains_readable_and_idempotent() {
     let mut log = TestLog::new("notification-current-schema");
@@ -396,6 +464,10 @@ async fn malformed_current_schema_is_rejected_without_mutation() {
         .execute(MIGRATION_0003_SQL)
         .await
         .expect("apply the second forward migration");
+    connection
+        .execute(MIGRATION_0004_SQL)
+        .await
+        .expect("apply the third forward migration");
     connection
         .execute("DROP INDEX notification_routes_tenant")
         .await

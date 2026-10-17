@@ -133,6 +133,8 @@ static INSTALL: Once = Once::new();
 mod session_effect_namespaces;
 #[path = "support/task_operations_signed_request.rs"]
 mod task_operations_signed_request;
+#[path = "support/task_wait_events_signed_request.rs"]
+mod task_wait_events_signed_request;
 
 fn ensure_drivers() {
     INSTALL.call_once(install_default_drivers);
@@ -1230,7 +1232,8 @@ async fn hosted_server_refuses_drifted_session_supervision_ledger() {
 /// decision append would fail); the WA4 execution profile relations
 /// (`execution_profile_revisions` RLS no longer FORCED or a request UPDATE on
 /// it, a request DELETE on `execution_profile_bindings`, the request's INSERT
-/// on `execution_profile_binding_revisions` taken away). Each
+/// on `execution_profile_binding_revisions` taken away); the WA5
+/// `execution_contracts` (RLS no longer FORCED, a request UPDATE). Each
 /// must refuse the real hosted boot naming
 /// the relation; the reverted
 /// catalog must boot again, so the refusals are attributable to the drift.
@@ -1437,6 +1440,24 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
                 names.request
             ),
         ),
+        // WA5: admitted execution contracts are immutable: forced RLS, and
+        // request SELECT/INSERT only.
+        (
+            "execution_contracts",
+            "ALTER TABLE public.execution_contracts NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.execution_contracts FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "execution_contracts",
+            format!(
+                "GRANT UPDATE ON TABLE public.execution_contracts TO {}",
+                names.request
+            ),
+            format!(
+                "REVOKE UPDATE ON TABLE public.execution_contracts FROM {}",
+                names.request
+            ),
+        ),
         // The exact sequence set `login_requests` may hold must still refuse
         // on `events`, whose id sequence nobody may use.
         (
@@ -1504,20 +1525,82 @@ async fn hosted_server_refuses_drifted_signed_request_tenant_relation() {
     );
 }
 
-/// `task_operations` (Graph-Workflows GW1) is converged by ah-migrate alone:
-/// request SELECT/INSERT/UPDATE in signed org transactions, plus the orphan
-/// sweep's SELECT on the product background login through one named policy
-/// that admits only operations past `pending`. The boot posture check is the
-/// only thing that notices drift. Independent drifts, one at a time, each
-/// reverted exactly: RLS no longer FORCED; a request DELETE (nothing hosted
-/// removes an operation); the request's UPDATE taken away (no operation could
-/// be dispatched or settled); the sweep policy widened to every row; the sweep
-/// policy turned into an ALL-command policy; the sweep policy dropped (the
-/// sweep would see nothing and stop nothing); a background-login UPDATE (the
-/// sweep never writes an operation); and a platform-worker SELECT (the
-/// platform worker has no consumer). Each must refuse the real hosted boot
-/// naming `task_operations`; the reverted catalog must boot again, so the
-/// refusals are attributable to the drift.
+/// Seed each drift on a freshly prepared real-hosted catalog, one at a time,
+/// boot the real hosted server against it, and revert the drift exactly;
+/// then boot once more on the reverted catalog. Every drift must refuse the
+/// boot naming `table`, and the reverted catalog must boot, so each refusal
+/// is attributable to its drift.
+///
+/// `config` builds the real hosted boot configuration for the prepared
+/// catalog ([`hosted_config`] over its request, worker and maintenance
+/// logins), afresh for each boot.
+async fn assert_hosted_boot_refuses_drifts(
+    log: &mut FailureLog,
+    db_url: &str,
+    config: impl Fn() -> ServerConfig,
+    table: &str,
+    drifts: &[(String, String)],
+) {
+    let mut refusals = Vec::new();
+    for (drift, revert) in drifts {
+        let admin = admin_pool(db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed {table} drift `{drift}`: {error}"));
+        let result = Server::new(config()).await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert {table} drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((drift.clone(), error));
+    }
+    let restored = Server::new(config()).await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored_boot_result={restored_error:?}"));
+    for (drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(&format!("real-hosted `{table}` posture is unsafe"))
+                && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name `{table}`: {error}"
+        );
+    }
+    assert_eq!(
+        restored_error, None,
+        "the undrifted (reverted) {table} catalog must boot"
+    );
+}
+
+/// `task_operations` (Graph-Workflows GW1, GW2) is converged by ah-migrate
+/// alone: request SELECT/INSERT/UPDATE in signed org transactions (the
+/// progress driver's writes included); for the product background login, the
+/// orphan sweep's SELECT of operations past `pending` and the progress
+/// driver's scan's SELECT of unsettled operations, each through a named
+/// SELECT-only policy and a column-level SELECT of only the scan columns
+/// (`HOSTED_BACKGROUND_OPERATION_COLUMNS`, never the document), and no write
+/// authority at all. The boot posture check
+/// is the only thing that notices drift. Independent drifts, one at a time,
+/// each reverted exactly: RLS no longer FORCED; a request DELETE (nothing
+/// hosted removes an operation); the request's UPDATE taken away (no operation
+/// could be dispatched or settled); the sweep policy widened to every row; the
+/// sweep policy turned into an ALL-command policy; the sweep policy dropped
+/// (the sweep would see nothing and stop nothing); a table-level
+/// background-login UPDATE; the progress policy widened to every row; the
+/// progress policy dropped (the driver would list nothing); a cross-org UPDATE
+/// policy for the background login reintroduced beside it (with no grant, it
+/// is still a write path one GRANT away); a background-login column UPDATE of
+/// the document; a table-wide background-login SELECT (the cross-org read
+/// would reach every operation's document); a background-login SELECT of the
+/// document column; a scan column the background login can no longer read
+/// (the sweep would fail); and a platform-worker SELECT (the platform worker
+/// has no consumer). Each must refuse the real hosted boot naming `task_operations`;
+/// the reverted catalog must boot again.
 #[tokio::test]
 async fn hosted_server_refuses_drifted_task_operations() {
     let mut log = FailureLog::new("task-operations-drift-refusal");
@@ -1539,6 +1622,9 @@ async fn hosted_server_refuses_drifted_task_operations() {
         "CREATE POLICY {sweep_policy} ON public.task_operations \
            FOR SELECT TO {delivery_worker} USING ({sweep_predicate})"
     );
+    let progress_policy = ah_local_db::HOSTED_PROGRESS_POLICY;
+    let progress_predicate = ah_local_db::HOSTED_PROGRESS_POLICY_PREDICATE;
+    let background_columns = ah_local_db::HOSTED_BACKGROUND_OPERATION_COLUMNS.join(", ");
 
     // (drift, exact revert)
     let drifts = [
@@ -1589,6 +1675,60 @@ async fn hosted_server_refuses_drifted_task_operations() {
             format!("REVOKE UPDATE ON TABLE public.task_operations FROM {delivery_worker}"),
         ),
         (
+            format!("ALTER POLICY {progress_policy} ON public.task_operations USING (true)"),
+            format!(
+                "ALTER POLICY {progress_policy} ON public.task_operations \
+                   USING ({progress_predicate})"
+            ),
+        ),
+        (
+            format!("DROP POLICY {progress_policy} ON public.task_operations"),
+            format!(
+                "CREATE POLICY {progress_policy} ON public.task_operations \
+                   FOR SELECT TO {delivery_worker} USING ({progress_predicate})"
+            ),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_operation_progress_advance ON public.task_operations \
+                   FOR UPDATE TO {delivery_worker} USING ({progress_predicate}) \
+                   WITH CHECK (true)"
+            ),
+            "DROP POLICY ah_operation_progress_advance ON public.task_operations".to_string(),
+        ),
+        (
+            format!("GRANT UPDATE (document) ON TABLE public.task_operations TO {delivery_worker}"),
+            format!(
+                "REVOKE UPDATE (document) ON TABLE public.task_operations FROM {delivery_worker}"
+            ),
+        ),
+        (
+            // Table-wide: REVOKE of the table privilege also drops the column
+            // grants, so the revert restores them.
+            format!("GRANT SELECT ON TABLE public.task_operations TO {delivery_worker}"),
+            format!(
+                "REVOKE SELECT ON TABLE public.task_operations FROM {delivery_worker}; \
+                 GRANT SELECT ({background_columns}) ON TABLE public.task_operations \
+                   TO {delivery_worker}"
+            ),
+        ),
+        (
+            format!("GRANT SELECT (document) ON TABLE public.task_operations TO {delivery_worker}"),
+            format!(
+                "REVOKE SELECT (document) ON TABLE public.task_operations FROM {delivery_worker}"
+            ),
+        ),
+        (
+            format!(
+                "REVOKE SELECT (bound_session_id) ON TABLE public.task_operations \
+                   FROM {delivery_worker}"
+            ),
+            format!(
+                "GRANT SELECT (bound_session_id) ON TABLE public.task_operations \
+                   TO {delivery_worker}"
+            ),
+        ),
+        (
             format!(
                 "GRANT SELECT ON TABLE public.task_operations TO {}",
                 names.worker
@@ -1599,55 +1739,112 @@ async fn hosted_server_refuses_drifted_task_operations() {
             ),
         ),
     ];
-    let mut refusals = Vec::new();
-    for (drift, revert) in &drifts {
-        let admin = admin_pool(&db_url).await;
-        sqlx::raw_sql(drift)
-            .execute(&admin)
-            .await
-            .unwrap_or_else(|error| panic!("seed task_operations drift `{drift}`: {error}"));
-        let result = Server::new(hosted_config(
-            &serving_url,
-            &worker_url,
-            &maintenance_url,
-            &names,
-        ))
-        .await;
-        let error = result.as_ref().err().map(ToString::to_string);
-        drop(result);
-        log.record(format!("drift={drift} boot_result={error:?}"));
-        sqlx::raw_sql(revert)
-            .execute(&admin)
-            .await
-            .unwrap_or_else(|error| panic!("revert task_operations drift `{drift}`: {error}"));
-        admin.close().await;
-        refusals.push((drift.clone(), error));
-    }
-
-    let restored = Server::new(hosted_config(
-        &serving_url,
-        &worker_url,
-        &maintenance_url,
-        &names,
-    ))
+    assert_hosted_boot_refuses_drifts(
+        &mut log,
+        &db_url,
+        || hosted_config(&serving_url, &worker_url, &maintenance_url, &names),
+        "task_operations",
+        &drifts,
+    )
     .await;
-    let restored_error = restored.as_ref().err().map(ToString::to_string);
-    drop(restored);
-    log.record(format!("restored_boot_result={restored_error:?}"));
     fixture.release().await;
+}
 
-    for (drift, error) in refusals {
-        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
-        assert!(
-            error.contains("real-hosted `task_operations` posture is unsafe")
-                && error.contains("refusing production startup"),
-            "refusal for `{drift}` must name `task_operations`: {error}"
-        );
-    }
-    assert_eq!(
-        restored_error, None,
-        "the undrifted (reverted) task_operations catalog must boot"
+/// `task_wait_events` (Graph-Workflows GW2) is converged by ah-migrate alone:
+/// request SELECT/INSERT/UPDATE/DELETE in signed org transactions (the
+/// retention purge needs DELETE; the progress driver consumes with request
+/// authority signed for the wait's organization), and nothing for either
+/// worker. Independent drifts, one at a time, each reverted exactly: RLS no
+/// longer FORCED; the request's DELETE taken away; a request TRUNCATE; a
+/// cross-org read for the background login reintroduced (a SELECT policy over
+/// every event and its grant: every organization's payloads); a cross-org
+/// consume policy reintroduced alone (a write path one GRANT away); a
+/// background-login column UPDATE of the consumer (it could point an event at
+/// another organization's operation); a background-login DELETE; and a
+/// platform-worker SELECT. Each must refuse the real hosted boot naming
+/// `task_wait_events`; the reverted catalog must boot again.
+#[tokio::test]
+async fn hosted_server_refuses_drifted_task_wait_events() {
+    let mut log = FailureLog::new("task-wait-events-drift-refusal");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
     );
+    let dbname = format!("rlsboot_wait_events_drift_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    // RAII from here on; see `guard_hosted_fixture`.
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let delivery_worker = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+        .expect("derive product delivery worker role");
+    let request = &names.request;
+    let drifts = [
+        (
+            "ALTER TABLE public.task_wait_events NO FORCE ROW LEVEL SECURITY".to_string(),
+            "ALTER TABLE public.task_wait_events FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            format!("REVOKE DELETE ON TABLE public.task_wait_events FROM {request}"),
+            format!("GRANT DELETE ON TABLE public.task_wait_events TO {request}"),
+        ),
+        (
+            format!("GRANT TRUNCATE ON TABLE public.task_wait_events TO {request}"),
+            format!("REVOKE TRUNCATE ON TABLE public.task_wait_events FROM {request}"),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_operation_progress_worker ON public.task_wait_events \
+                   FOR SELECT TO {delivery_worker} USING (true); \
+                 GRANT SELECT ON TABLE public.task_wait_events TO {delivery_worker}"
+            ),
+            format!(
+                "DROP POLICY ah_operation_progress_worker ON public.task_wait_events; \
+                 REVOKE SELECT ON TABLE public.task_wait_events FROM {delivery_worker}"
+            ),
+        ),
+        (
+            format!(
+                "CREATE POLICY ah_operation_progress_consume ON public.task_wait_events \
+                   FOR UPDATE TO {delivery_worker} USING (consumed_by_operation IS NULL) \
+                   WITH CHECK (true)"
+            ),
+            "DROP POLICY ah_operation_progress_consume ON public.task_wait_events".to_string(),
+        ),
+        (
+            format!(
+                "GRANT UPDATE (consumed_by_operation) ON TABLE public.task_wait_events \
+                   TO {delivery_worker}"
+            ),
+            format!(
+                "REVOKE UPDATE (consumed_by_operation) ON TABLE public.task_wait_events \
+                   FROM {delivery_worker}"
+            ),
+        ),
+        (
+            format!("GRANT DELETE ON TABLE public.task_wait_events TO {delivery_worker}"),
+            format!("REVOKE DELETE ON TABLE public.task_wait_events FROM {delivery_worker}"),
+        ),
+        (
+            format!(
+                "GRANT SELECT ON TABLE public.task_wait_events TO {}",
+                names.worker
+            ),
+            format!(
+                "REVOKE SELECT ON TABLE public.task_wait_events FROM {}",
+                names.worker
+            ),
+        ),
+    ];
+    assert_hosted_boot_refuses_drifts(
+        &mut log,
+        &db_url,
+        || hosted_config(&serving_url, &worker_url, &maintenance_url, &names),
+        "task_wait_events",
+        &drifts,
+    )
+    .await;
+    fixture.release().await;
 }
 
 /// `workspace_feed_events` (the workspace event log, EP17) is converged by

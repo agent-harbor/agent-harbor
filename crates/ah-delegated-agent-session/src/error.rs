@@ -68,6 +68,12 @@ pub enum SessionError {
     /// error that was not "file not found").
     #[error("system prompt assembly failed: {0}")]
     SystemPrompt(String),
+
+    /// Admission refused the session's execution contract (a workspace that
+    /// is not the agent's team's, a sandbox profile the catalog does not
+    /// know, a grant that no longer holds). Nothing was materialized.
+    #[error("the session was not admitted: {0}")]
+    Admission(String),
 }
 
 /// Why a session was terminated.  Recorded by the session manager

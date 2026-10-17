@@ -147,6 +147,7 @@ impl SwitchOsPolicy for DenyAllPolicy {
 fn make_request() -> CreateTaskRequest {
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -313,6 +314,8 @@ async fn e2e_switch_os_provisions_target_and_retires_source() {
             pinned_executor: None,
             flushed_seq: 5,
             fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect("handoff succeeds");
@@ -394,6 +397,8 @@ async fn e2e_switch_os_provisions_pinned_target_and_retires_source() {
             pinned_executor: Some(pinned.to_string()),
             flushed_seq: 3,
             fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect("handoff succeeds");
@@ -442,6 +447,8 @@ async fn test_switch_os_preconfirm_failure_keeps_session_local() {
             pinned_executor: None,
             flushed_seq: 4,
             fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect_err("denied switch must fail before confirmation");
@@ -505,6 +512,8 @@ async fn test_switch_os_preconfirm_failure_keeps_session_local() {
             pinned_executor: None,
             flushed_seq: 99, // more than the 4 frames the server holds
             fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect_err("must refuse to confirm without the full flushed history");
@@ -554,6 +563,8 @@ async fn test_leadership_migration_event_emitted() {
             pinned_executor: Some("linux-target-9".to_string()),
             flushed_seq: 7,
             fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect("handoff succeeds");
@@ -637,6 +648,8 @@ async fn verify_instance_lease_carries_active_team_else_null() {
             pinned_executor: Some("win-team-target-1".to_string()),
             flushed_seq: 4,
             fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect("handoff under an active team succeeds");
@@ -679,6 +692,8 @@ async fn verify_instance_lease_carries_active_team_else_null() {
             pinned_executor: Some("win-orglevel-target-1".to_string()),
             flushed_seq: 2,
             fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
         })
         .await
         .expect("org-level handoff succeeds");
@@ -701,4 +716,203 @@ async fn migration_event_present(store: &DatabaseSessionStore, session_id: &str)
         .unwrap()
         .iter()
         .any(|e| matches!(e, SessionEvent::SessionLeadershipMigrated(_)))
+}
+
+/// A credential registry on disk with the two corporate accounts, classified by
+/// kind: `corp-account-a` with `a_kind`, `corp-account-b` a long-lived issued
+/// token (vault-synced, materializable anywhere).
+async fn corp_registry(
+    dir: &std::path::Path,
+    a_kind: ah_credentials::kind::CredentialKind,
+) -> ah_credentials::CredentialsConfig {
+    use ah_credentials::{Account, AccountRegistry, AgentSoftware, kind::CredentialKind};
+    let config = ah_credentials::CredentialsConfig {
+        storage_path: Some(dir.to_path_buf()),
+        ..Default::default()
+    };
+    let registry = AccountRegistry::new(config.clone());
+    registry
+        .add_account(
+            Account::new("corp-account-a".to_string(), AgentSoftware::Claude)
+                .with_credential_kind(a_kind),
+        )
+        .await
+        .expect("add corp-account-a");
+    registry
+        .add_account(
+            Account::new("corp-account-b".to_string(), AgentSoftware::Claude)
+                .with_credential_kind(CredentialKind::LongLivedIssuedToken),
+        )
+        .await
+        .expect("add corp-account-b");
+    registry.save().await.expect("save registry");
+    config
+}
+
+/// Bind the session to `corp-account-a`, permitted `corp-account-a` and
+/// `corp-account-b` by its governed repositories.
+async fn bind_corp_session(db: &Database, session_id: &str) {
+    use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
+    let mut affinity = SessionAccountAffinity {
+        effective_allowed_accounts: Some(vec![
+            "corp-account-a".to_string(),
+            "corp-account-b".to_string(),
+        ]),
+        history_exposed_repositories: vec!["repo-company-a".to_string()],
+        ..Default::default()
+    };
+    affinity.bind(
+        "corp-account-a",
+        Some("anthropic".to_string()),
+        AccountLineageReason::Initial,
+        1,
+    );
+    assert!(
+        ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+            .record_account_affinity(session_id, &affinity)
+            .await
+            .expect("bind")
+    );
+}
+
+/// RAR4: the server consults the session's durable account affinity before
+/// confirming. A HostBound associated account without `--allow-account-switch`
+/// refuses the migration before step 3 (nothing provisioned, the session still
+/// Live); with the flag the permitted alternate is bound, persisted, stamped on
+/// the target lease and recorded as `SessionAccountSwitched(executor_migration)`;
+/// a vault-synced account is preserved.
+#[tokio::test]
+async fn e2e_switch_os_carries_associated_account_and_fails_closed_before_confirmation() {
+    use ah_credentials::kind::CredentialKind;
+    use ah_rest_server::switch_os::RegistryAccountPortability;
+
+    let (_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let creds = tempfile::tempdir().expect("credentials dir");
+
+    // --- HostBound (a rotating token with no target lineage) -------------
+    let session_id = seed_live_session(&store).await;
+    seed_flushed_history(&store, &session_id, 3).await;
+    bind_corp_session(&db, &session_id).await;
+    let host_bound = corp_registry(creds.path(), CredentialKind::RotatingToken).await;
+    let request = |allow_account_switch: bool| SwitchOsRequest {
+        session_id: session_id.clone(),
+        source_executor: None,
+        target_os: OperatingSystem::Linux,
+        pinned_executor: None,
+        flushed_seq: 3,
+        fenced_snapshot_id: None,
+        allow_account_switch,
+        account_handoff: None,
+    };
+
+    let provisioner = RecordingProvisioner::fresh(true);
+    let refused = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner.clone(),
+    )
+    .with_account_portability(Arc::new(RegistryAccountPortability::new(
+        host_bound.clone(),
+    )))
+    .handle_switch_os(request(false))
+    .await
+    .expect_err("a HostBound account must not migrate without --allow-account-switch");
+    assert!(
+        matches!(refused, SwitchOsError::AccountAffinity(_)),
+        "{refused:?}"
+    );
+    assert!(
+        provisioner.provisioned().await.is_empty(),
+        "refused before step 3"
+    );
+    assert_eq!(
+        store.get_session(&session_id).await.unwrap().unwrap().session.status,
+        SessionStatus::Running,
+        "the session stays Live on its executor"
+    );
+
+    // --- --allow-account-switch binds the permitted alternate ------------
+    let outcome = orchestrator(
+        &db,
+        &store,
+        Arc::new(AllowAllSwitchOsPolicy),
+        provisioner.clone(),
+    )
+    .with_account_portability(Arc::new(RegistryAccountPortability::new(host_bound)))
+    .handle_switch_os(request(true))
+    .await
+    .expect("an authorized account switch migrates");
+    let target = outcome.target_account.expect("bound account");
+    assert_eq!(target.account, "corp-account-b");
+    assert_eq!(target.switched_from.as_deref(), Some("corp-account-a"));
+    let lease = LeaseStore::new(db.pool())
+        .get(&outcome.target_lease_id)
+        .await
+        .unwrap()
+        .expect("target lease");
+    let attributes: serde_json::Value =
+        serde_json::from_str(lease.attributes.as_deref().expect("attributes")).unwrap();
+    assert_eq!(attributes["associated_account"], "corp-account-b");
+    assert_eq!(attributes["account_switched_from"], "corp-account-a");
+    let row = ah_local_db::SessionStore::new(db.pool(), &TenantContext::default())
+        .get(&session_id)
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.associated_account.as_deref(), Some("corp-account-b"));
+    assert_eq!(
+        row.account_lineage.last().map(|entry| entry.reason),
+        Some(ah_domain_types::AccountLineageReason::ExecutorMigration)
+    );
+    let events = store.get_session_events(&session_id).await.unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event.account_event(),
+        Some(
+            ah_domain_types::SessionAccountEvent::SessionAccountSwitched {
+                reason: ah_domain_types::AccountLineageReason::ExecutorMigration,
+                ..
+            }
+        )
+    )));
+    let migrated = events
+        .iter()
+        .find_map(|event| match event {
+            SessionEvent::SessionLeadershipMigrated(migrated) => Some(migrated.clone()),
+            _ => None,
+        })
+        .expect("migration event");
+    assert_eq!(
+        migrated.associated_account.as_deref(),
+        Some(b"corp-account-b".as_slice())
+    );
+
+    // --- A vault-synced account is preserved ------------------------------
+    let synced_dir = tempfile::tempdir().expect("credentials dir");
+    let synced = corp_registry(synced_dir.path(), CredentialKind::LongLivedIssuedToken).await;
+    let preserved_session = seed_live_session(&store).await;
+    seed_flushed_history(&store, &preserved_session, 2).await;
+    bind_corp_session(&db, &preserved_session).await;
+    let outcome = orchestrator(&db, &store, Arc::new(AllowAllSwitchOsPolicy), provisioner)
+        .with_account_portability(Arc::new(RegistryAccountPortability::new(synced)))
+        .handle_switch_os(SwitchOsRequest {
+            session_id: preserved_session.clone(),
+            source_executor: None,
+            target_os: OperatingSystem::Macos,
+            pinned_executor: None,
+            flushed_seq: 2,
+            fenced_snapshot_id: None,
+            allow_account_switch: false,
+            account_handoff: None,
+        })
+        .await
+        .expect("a migratable account migrates");
+    let target = outcome.target_account.expect("bound account");
+    assert_eq!(target.account, "corp-account-a");
+    assert_eq!(target.switched_from, None);
+    assert_eq!(
+        target.portability,
+        ah_rest_api_contract::AccountPortability::LongLivedIssuedToken
+    );
 }

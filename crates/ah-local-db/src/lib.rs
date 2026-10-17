@@ -21,6 +21,7 @@ pub mod delegated_agents;
 pub mod dialect;
 pub mod enrollment;
 pub mod event_spool;
+pub mod execution_contracts;
 pub mod execution_profiles;
 pub mod executor_credential_grants;
 pub mod executor_epoch;
@@ -43,6 +44,7 @@ pub mod pending_drafts;
 pub mod placement;
 pub mod policy_decision_log;
 pub mod quarantine;
+pub mod rate_limit_parking;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -59,6 +61,7 @@ pub mod shards;
 pub mod share_grants;
 pub mod starting_point_selection;
 pub mod task_operations;
+pub mod task_wait_events;
 pub mod team_members;
 pub mod team_membership;
 pub mod tenant;
@@ -88,6 +91,14 @@ pub enum Error {
 
     #[error("Generic database error: {0}")]
     Generic(String),
+
+    /// The row's current state refuses this write — decided by the write's own
+    /// predicate, so it holds even when the caller checked the row first and
+    /// the state changed in between (for example an answer to a feedback
+    /// request that expired, was withdrawn or was answered meanwhile). The
+    /// write changed nothing; callers map it to a conflict, not a failure.
+    #[error("Conflict: {0}")]
+    Conflict(String),
 }
 
 impl Error {
@@ -209,6 +220,9 @@ pub use config_files::{ConfigFile, ConfigFilesStore, FileScope, NewConfigFile};
 pub use config_fragments::{
     ConfigFragment, ConfigFragmentsStore, FragmentScope, NewConfigFragment, assemble_documents,
 };
+pub use execution_contracts::{
+    CALLER_KINDS, ContractInsertOutcome, ExecutionContracts, NewContract, StoredContract,
+};
 pub use execution_profiles::{
     ActivationConflict, BindingRevision, ExecutionProfileRevisions, NewBinding, NewRevision,
     ORG_LEVEL_TEAM_KEY, ProfileBinding, PublishedRevision,
@@ -238,9 +252,16 @@ pub use share_grants::{
 /// compare-and-swap on its revision, so every replica of a fleet agrees on
 /// which one owns a dispatch.
 pub use task_operations::{
-    DispatchClaim, HOSTED_SWEEP_POLICY, HOSTED_SWEEP_POLICY_PREDICATE, InsertOutcome,
-    LabelledSession, TaskOperationFilter, TaskOperationRow, TaskOperationStore,
-    TaskOperationSweepReader,
+    DispatchClaim, ExecutionLease, HOSTED_BACKGROUND_OPERATION_COLUMNS, HOSTED_PROGRESS_POLICY,
+    HOSTED_PROGRESS_POLICY_PREDICATE, HOSTED_SWEEP_POLICY, HOSTED_SWEEP_POLICY_PREDICATE,
+    InsertOutcome, LabelledSession, SweptOperation, TaskOperationFilter, TaskOperationRow,
+    TaskOperationStore, TaskOperationSweepReader, UnsettledOperation, WaitRegistration,
+};
+/// Buffered wait events (Graph-Workflows GW2): delivered once per (task,
+/// event id), consumed once per event and at most once per wait, by
+/// conditional writes the database decides.
+pub use task_wait_events::{
+    DeliverOutcome, TaskWaitEventStore, WaitEventMatch, WaitEventRow, wait_event_timestamp,
 };
 pub use workspace_catalog::{
     AcceptedSource, CatalogConflict, CatalogWorkspace, CreateOutcome, EnrollOutcome, Enrollment,
@@ -364,6 +385,15 @@ pub use session_fence::{
     SessionEpochStoreError, SessionEpochStoreResult, SubstrateController, classify_liveness,
 };
 
+/// Rate-limit wait-out parking and its scheduled wake-up (RAR5): a parked
+/// session is `Dormant` with an active park-mode wait in its durable log.
+pub use rate_limit_parking::{
+    PARKABLE_SESSION_STATUSES, ParkedRateLimitWait, RATE_LIMIT_PARKED_STATUS,
+    RATE_LIMIT_WAIT_WATCHDOG_GRACE_MS, RateLimitParkError, active_rate_limit_wait,
+    active_rate_limit_wait_in_tree, complete_rate_limit_wait, due_rate_limit_wakeups,
+    park_session_for_rate_limit, parked_rate_limit_waits,
+};
+
 /// Non-cooperative server-crash recovery (Task-Resource-Management M9 §9): the
 /// uncooperative counterpart of the cooperative hot-upgrade handoff.
 /// [`take_over_crashed_shard`] composes the REAL [`ShardStore`] leaderless
@@ -373,7 +403,9 @@ pub use session_fence::{
 /// (re-adopt within the window) vs recover (the §8 fence → STONITH → resume
 /// path); [`shard_owner_lease_expired`] is the DB-time expiry check.
 pub use crash_recovery::{
-    HandoffKind, SalvageDisposition, TakeoverOutcome, classify_handoff, classify_salvage,
+    DORMANT_SESSION_STATUSES, DynamicCredentialSeed, HandoffKind, ResumeAccountCandidate,
+    ResumeAccountError, ResumedAccountBinding, SalvageDisposition, TakeoverOutcome,
+    classify_handoff, classify_salvage, mark_resumed_session_live, resume_session_account_affinity,
     shard_owner_lease_expired, take_over_crashed_shard,
 };
 
@@ -433,7 +465,9 @@ pub use command_journal::{
 /// Durable session-event cursor (Durable-Execution-State-and-HA M5 §4): the
 /// shared-DB event log + per-consumer cursor an SSE/WebSocket consumer resumes
 /// from on reconnect to ANY replica.
-pub use session_events::{SessionEvent, SessionEventError, SessionEventResult, SessionEventStore};
+pub use session_events::{
+    ACCOUNT_EVENT_KINDS, SessionEvent, SessionEventError, SessionEventResult, SessionEventStore,
+};
 
 /// Executor event-spool + append-ack contract + data-class drop policy
 /// (Durable-Execution-State-and-HA M8 §4, chunk M8c): the frame-identity tuple,
@@ -544,12 +578,14 @@ pub use models::{
     FsSnapshotRecord,
     FsSnapshotStore,
     KvStore,
+    LIVE_ACCOUNT_SESSION_STATUSES,
     LoginRequestFilter,
     LoginRequestId,
     LoginRequestRecord,
     LoginRequestStore,
     LoginStatus,
     MAX_PERSISTED_RECIPE_TOML_BYTES,
+    PendingSessionInsert,
     PersistedStartingPointBacking,
     PublishZfsStartingPointClosure,
     RecordLayer3ProjectImageArtifactParams,
@@ -774,6 +810,12 @@ mod integration_tests {
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         };
         session_store.insert(&session).await.unwrap();
 

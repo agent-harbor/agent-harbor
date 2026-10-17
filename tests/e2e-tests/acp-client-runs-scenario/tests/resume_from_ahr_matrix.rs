@@ -664,6 +664,7 @@ async fn record_ahr_session(
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

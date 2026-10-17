@@ -25,16 +25,23 @@
 //! - [`revision`] normalizes a contract into an immutable, content-addressed
 //!   revision;
 //! - [`preview`] and [`planner`] produce the pure preview, whose dependency
-//!   closure comes from the workspace materializer's `plan`.
+//!   closure comes from the workspace materializer's `plan`;
+//! - [`session_policy`] derives a session's governed repositories (remaining
+//!   minus parked, plus inherited history) and its repository LLM policy and
+//!   bound account (RAR3).
 //!
-//! Admission (authorizing a contract against current grants and persisting it)
-//! is not here; it builds on [`contract::ResolvedExecutionContract`].
+//! - [`admission`] authorizes a resolved contract (untrusted-layer refusals,
+//!   the closure against the repository grant, credential release) and seals
+//!   it into the content-addressed `ExecutionContract` a run executes under;
+//!   persisting it and checking the grants in force are the server's
+//!   (`ah_rest_server::admission`).
 //!
 //! Name collision to avoid: `ah_domain_types::session_supervision::TargetExecutionProfile`
 //! is unrelated.
 
 #![deny(missing_docs)]
 
+pub mod admission;
 pub mod binding;
 pub mod catalog;
 pub mod contract;
@@ -46,13 +53,18 @@ pub mod planner;
 pub mod preview;
 pub mod revision;
 pub mod rules;
+pub mod session_policy;
 pub mod validate;
 
 pub use catalog::{ExecutionProfileCatalog, ResolvedProfile};
-pub use contract::{LaunchSettings, ResolvedExecutionContract, resolve_contract};
+pub use contract::{ContractError, LaunchSettings, ResolvedExecutionContract, resolve_contract};
 pub use normalize::{AnonymousProfile, TaskLaunchInput, Tenancy};
 pub use preview::{
     ClosurePlanner, PlannedClosure, PreviewContext, RevisionSource, WorkspaceDirectory,
     WorkspaceRef, WorkspaceSourceRevision, preview,
 };
 pub use revision::{NormalizedRevision, RevisionDocument, normalize_revision};
+pub use session_policy::{
+    RepoLlmPolicyInputs, SessionLlmPolicy, SessionRole, park_repositories, park_repository_at,
+    parked_repositories, resolve_session_llm_policy,
+};

@@ -89,6 +89,7 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -225,6 +226,7 @@ async fn raw_tls_mitm_emits_live_request_timing() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -375,6 +377,7 @@ async fn raw_tls_mitm_routes_only_known_inference_requests_to_custom_backend() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -510,6 +513,7 @@ async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -609,6 +613,7 @@ async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -960,6 +965,7 @@ async fn e2e_secret_shield_round_trip() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -1103,6 +1109,7 @@ async fn test_ahr_persists_shielded_form_only() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -1306,6 +1313,7 @@ async fn transparent_mitm_tee_round_trips_to_committed_fixture_byte_identical() 
         }),
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -1469,4 +1477,99 @@ async fn start_echoing_upstream(
     });
 
     (addr, rx)
+}
+
+/// The local `raw-tls-mitm` listener keeps tunnelling an unrouted `CONNECT`
+/// target to its destination (`ConnectPolicy::TunnelUnrouted`), unchanged by
+/// the remote proxy's deny-by-default policy. The loopback destination stands
+/// in for an arbitrary non-provider host (blast-radius containment).
+#[tokio::test]
+async fn raw_tls_mitm_local_connect_passthrough_unchanged() {
+    let temp = tempdir().expect("tempdir");
+    let mitm_ca = generate_ca("agent-harbor-mitm-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    // Destination: echoes "pong" for "ping", and counts connections.
+    let destination = TcpListener::bind("127.0.0.1:0").await.expect("bind destination");
+    let destination_addr = destination.local_addr().expect("destination addr");
+    let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = accepted.clone();
+    let destination_task = tokio::spawn(async move {
+        let (mut stream, _) = destination.accept().await.expect("accept tunnelled connection");
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut request = [0_u8; 4];
+        stream.read_exact(&mut request).await.expect("read tunnelled bytes");
+        assert_eq!(&request, b"ping");
+        stream.write_all(b"pong").await.expect("write tunnelled reply");
+    });
+
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        // A route is required; the destination is deliberately not in it.
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: "https://localhost:9".to_string(),
+                custom_backend_base_url: None,
+            },
+        )]),
+        upstream_ca_cert_path: None,
+        enable_http2: true,
+        capture_tx: None,
+        event_tx: None,
+        request_shield_runtime: None,
+        response_rehydrator: None,
+        shield_event_tx: None,
+        pattern_event_tx: None,
+        allowlist: None,
+        plaintext_artifacts: None,
+        credential_broker: None,
+        request_record_tee: None,
+        capture_attribution: Default::default(),
+        account_cache: Default::default(),
+        monitor_bootstrap: None,
+        task_tracker: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let mut client = TcpStream::connect(mitm_addr).await.expect("connect to mitm");
+    client
+        .write_all(
+            format!("CONNECT {destination_addr} HTTP/1.1\r\nHost: {destination_addr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("write CONNECT");
+    const ESTABLISHED: &[u8] = b"HTTP/1.1 200 Connection Established\r\n\r\n";
+    let mut response = vec![0_u8; ESTABLISHED.len()];
+    timeout(Duration::from_secs(10), client.read_exact(&mut response))
+        .await
+        .expect("CONNECT response timed out")
+        .expect("read CONNECT response");
+    assert_eq!(
+        String::from_utf8_lossy(&response),
+        String::from_utf8_lossy(ESTABLISHED),
+        "the local listener establishes a tunnel to an unrouted target"
+    );
+
+    // Vacuity guard: bytes really cross the tunnel both ways.
+    client.write_all(b"ping").await.expect("write through tunnel");
+    let mut reply = [0_u8; 4];
+    timeout(Duration::from_secs(10), client.read_exact(&mut reply))
+        .await
+        .expect("tunnel reply timed out")
+        .expect("read through tunnel");
+    assert_eq!(&reply, b"pong");
+    timeout(Duration::from_secs(10), destination_task)
+        .await
+        .expect("destination timed out")
+        .expect("destination panicked");
+    assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    mitm_task.abort();
 }

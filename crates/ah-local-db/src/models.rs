@@ -665,7 +665,10 @@ impl<'a> TaskStore<'a> {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -758,7 +761,10 @@ impl<'a> TaskStore<'a> {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -876,6 +882,175 @@ pub struct SessionRecord {
     pub starting_point_selection_kind: Option<String>,
     pub starting_point_artifact_identity: Option<String>,
     pub starting_point_fallback_reason: Option<String>,
+    /// The account the session is durably bound to (`RAR-AREQ6`): an Agent
+    /// Harbor account label, never credential material. Preserved across fork,
+    /// crash restore and `switch-os` migration so the session keeps hitting
+    /// its account's warm prompt cache. `None` for a session on ambient or
+    /// custom-endpoint credentials.
+    #[serde(default)]
+    pub associated_account: Option<String>,
+    /// The bound account's upstream provider (`anthropic`, `openai`, ...).
+    #[serde(default)]
+    pub associated_provider: Option<String>,
+    /// Every account binding the session has had, oldest first.
+    #[serde(default)]
+    pub account_lineage: Vec<ah_domain_types::AccountLineageEntry>,
+    /// $\text{EffectiveProviders}(S)$ over the session's governed
+    /// repositories; `None` when unrestricted.
+    #[serde(default)]
+    pub effective_allowed_providers: Option<Vec<String>>,
+    /// $\text{EffectiveAccounts}(S)$ over the session's governed
+    /// repositories; `None` when unrestricted.
+    #[serde(default)]
+    pub effective_allowed_accounts: Option<Vec<String>>,
+    /// $\text{GovernedRepos}(S)$: the cumulative set of repositories whose
+    /// code is in the session's transcript, which a fork or resume inherits.
+    #[serde(default)]
+    pub history_exposed_repositories: Vec<String>,
+}
+
+impl SessionRecord {
+    /// A session row with only its identity, status and start time set; every
+    /// optional column is empty and the session has no account affinity.
+    pub fn new(
+        id: impl Into<String>,
+        status: impl Into<String>,
+        started_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            task_id: None,
+            role: None,
+            project_id: None,
+            repo_id: None,
+            workspace_id: None,
+            agent_id: None,
+            runtime_id: None,
+            multiplexer_kind: None,
+            mux_session: None,
+            mux_window: None,
+            pane_left: None,
+            pane_right: None,
+            pid_agent: None,
+            status: status.into(),
+            log_path: None,
+            workspace_path: None,
+            started_at: started_at.into(),
+            ended_at: None,
+            agent_config: None,
+            runtime_config: None,
+            parent_session_ids: None,
+            continues_from: None,
+            forked_from_session_id: None,
+            forked_from_moment_id: None,
+            forked_from_snapshot_id: None,
+            agentharborfs_branch_id: None,
+            base_snapshot_id: None,
+            head_snapshot_id: None,
+            starting_point_selection_kind: None,
+            starting_point_artifact_identity: None,
+            starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
+        }
+    }
+
+    /// The session's account affinity, as one value.
+    pub fn account_affinity(&self) -> ah_domain_types::SessionAccountAffinity {
+        ah_domain_types::SessionAccountAffinity {
+            associated_account: self.associated_account.clone(),
+            associated_provider: self.associated_provider.clone(),
+            account_lineage: self.account_lineage.clone(),
+            effective_allowed_providers: self.effective_allowed_providers.clone(),
+            effective_allowed_accounts: self.effective_allowed_accounts.clone(),
+            history_exposed_repositories: self.history_exposed_repositories.clone(),
+        }
+    }
+
+    /// Replace the session's account affinity.
+    pub fn set_account_affinity(&mut self, affinity: ah_domain_types::SessionAccountAffinity) {
+        self.associated_account = affinity.associated_account;
+        self.associated_provider = affinity.associated_provider;
+        self.account_lineage = affinity.account_lineage;
+        self.effective_allowed_providers = affinity.effective_allowed_providers;
+        self.effective_allowed_accounts = affinity.effective_allowed_accounts;
+        self.history_exposed_repositories = affinity.history_exposed_repositories;
+    }
+}
+
+/// The session statuses in which a session holds a slot on its
+/// `associated_account` for live concurrency accounting: launching
+/// (`provisioning`), `Live` (`running`) and `Resuming`. Parked (`paused`,
+/// i.e. `Dormant`), stopped and terminal sessions run no process on the
+/// account.
+pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", "resuming"];
+
+/// The `sessions` columns that make up a session's account affinity.
+const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
+     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories";
+
+/// Decode the [`SESSION_AFFINITY_COLUMNS`] of a row.
+fn affinity_from_row(
+    row: &sqlx::any::AnyRow,
+) -> crate::Result<ah_domain_types::SessionAccountAffinity> {
+    Ok(ah_domain_types::SessionAccountAffinity {
+        associated_account: row.try_get("associated_account")?,
+        associated_provider: row.try_get("associated_provider")?,
+        account_lineage: decode_json_list(row.try_get("account_lineage")?, "account_lineage")?,
+        effective_allowed_providers: decode_optional_json_list(
+            row.try_get("effective_allowed_providers")?,
+            "effective_allowed_providers",
+        )?,
+        effective_allowed_accounts: decode_optional_json_list(
+            row.try_get("effective_allowed_accounts")?,
+            "effective_allowed_accounts",
+        )?,
+        history_exposed_repositories: decode_json_list(
+            row.try_get("history_exposed_repositories")?,
+            "history_exposed_repositories",
+        )?,
+    })
+}
+
+/// Encode a list column (`account_lineage`, `history_exposed_repositories`) as
+/// its JSON array text.
+fn encode_json_list<T: Serialize>(items: &[T]) -> crate::Result<String> {
+    Ok(serde_json::to_string(items)?)
+}
+
+/// Encode a nullable allow-list column: `NULL` means unrestricted.
+fn encode_optional_json_list(items: Option<&[String]>) -> crate::Result<Option<String>> {
+    items.map(encode_json_list).transpose()
+}
+
+/// Decode a list column; a NULL or empty value (a row written before the
+/// column existed) is the empty list, and malformed JSON is an error naming the
+/// column rather than a silently empty list.
+fn decode_json_list<T: serde::de::DeserializeOwned>(
+    raw: Option<String>,
+    column: &str,
+) -> crate::Result<Vec<T>> {
+    match raw.as_deref().map(str::trim) {
+        None | Some("") => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(text).map_err(|error| {
+            crate::Error::generic(format!("sessions.{column} holds malformed JSON: {error}"))
+        }),
+    }
+}
+
+/// Decode a nullable allow-list column (`NULL` stays `None`: unrestricted).
+fn decode_optional_json_list(
+    raw: Option<String>,
+    column: &str,
+) -> crate::Result<Option<Vec<String>>> {
+    match raw {
+        None => Ok(None),
+        Some(text) => decode_json_list(Some(text), column).map(Some),
+    }
 }
 
 /// Database model for task launch parameters (legacy).
@@ -1445,6 +1620,34 @@ impl crate::session_git_state::Store for SessionStore {
     }
 }
 
+/// A session row written inside an open transaction, waiting for its launch
+/// parameters (see [`SessionStore::insert_pending`]). Committing is the only
+/// way to publish the row; dropping it rolls the row back.
+pub struct PendingSessionInsert<'a> {
+    org_id: String,
+    session_id: String,
+    tx: sqlx::Transaction<'a, Any>,
+}
+
+impl PendingSessionInsert<'_> {
+    /// Write `launch_params` in the session row's transaction and commit both,
+    /// returning the launch-parameters row id.
+    pub async fn commit_with_launch_params(
+        mut self,
+        launch_params: &TaskLaunchParamsRecord,
+    ) -> crate::Result<i64> {
+        if launch_params.session_id != self.session_id {
+            return Err(crate::Error::generic(format!(
+                "launch parameters for session {} cannot be recorded with session {}",
+                launch_params.session_id, self.session_id
+            )));
+        }
+        let id = insert_launch_params_on(self.tx.as_mut(), &self.org_id, launch_params).await?;
+        self.tx.commit().await?;
+        Ok(id)
+    }
+}
+
 /// Database-native filters for the bounded session-list monitoring path.
 ///
 /// The REST contract owns pagination, while this type keeps the persistence
@@ -1536,7 +1739,10 @@ impl SessionStore {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions
             LIMIT 0
             "#,
@@ -1602,7 +1808,10 @@ impl SessionStore {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions WHERE
             "#,
         );
@@ -1765,6 +1974,54 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Insert a new session record together with its launch parameters, in
+    /// ONE transaction.
+    ///
+    /// A `queued` session is visible to every executor polling the shared
+    /// database the moment its row commits, and its labels — what decides how
+    /// it is launched (an operation's execution session runs its pinned
+    /// program, never an agent) — live in its launch parameters. Committed
+    /// separately, an executor could claim the session between the two and
+    /// launch it without its labels.
+    pub async fn insert_with_launch_params(
+        &self,
+        record: &SessionRecord,
+        launch_params: &TaskLaunchParamsRecord,
+    ) -> crate::Result<i64> {
+        if launch_params.session_id != record.id {
+            return Err(crate::Error::generic(format!(
+                "launch parameters for session {} cannot be recorded with session {}",
+                launch_params.session_id, record.id
+            )));
+        }
+        self.insert_pending(record)
+            .await?
+            .commit_with_launch_params(launch_params)
+            .await
+    }
+
+    /// The first half of [`Self::insert_with_launch_params`]: write the
+    /// session row inside a transaction that is NOT committed yet, so nothing
+    /// outside it can see the row until [`PendingSessionInsert::commit_with_launch_params`]
+    /// writes the launch parameters in the same transaction and commits both.
+    ///
+    /// Split only so a caller can observe the moment between the two writes
+    /// (the REST server's test-support insert probe, which proves that no
+    /// other replica can see the session there). Dropping the pending insert
+    /// rolls the row back.
+    pub async fn insert_pending(
+        &self,
+        record: &SessionRecord,
+    ) -> crate::Result<PendingSessionInsert<'_>> {
+        let mut tx = self.begin_operation().await?;
+        self.insert_on(tx.as_mut(), record).await?;
+        Ok(PendingSessionInsert {
+            org_id: self.tenant.org_id().as_str().to_string(),
+            session_id: record.id.clone(),
+            tx,
+        })
+    }
+
     /// [`Self::insert`] on a caller-owned connection, normally the session
     /// org's signed transaction ([`crate::Database::begin_tenant_tx`]), so the
     /// row commits or rolls back together with the caller's other writes.
@@ -1795,9 +2052,12 @@ impl SessionStore {
                 parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                 forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                 starting_point_selection_kind, starting_point_artifact_identity,
-                starting_point_fallback_reason
+                starting_point_fallback_reason,
+                associated_account, associated_provider, account_lineage,
+                effective_allowed_providers, effective_allowed_accounts,
+                history_exposed_repositories
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -1831,7 +2091,23 @@ impl SessionStore {
                 head_snapshot_id = excluded.head_snapshot_id,
                 starting_point_selection_kind = excluded.starting_point_selection_kind,
                 starting_point_artifact_identity = excluded.starting_point_artifact_identity,
-                starting_point_fallback_reason = excluded.starting_point_fallback_reason
+                starting_point_fallback_reason = excluded.starting_point_fallback_reason,
+                -- An upsert that does not know the session's account (a
+                -- projection written by a component that never selected one)
+                -- must not erase a binding recorded by the launch that did:
+                -- the affinity columns are only ever replaced by a row that
+                -- carries a binding of its own.
+                associated_account = COALESCE(excluded.associated_account, sessions.associated_account),
+                associated_provider = CASE WHEN excluded.associated_account IS NULL
+                    THEN sessions.associated_provider ELSE excluded.associated_provider END,
+                account_lineage = CASE WHEN excluded.associated_account IS NULL
+                    THEN sessions.account_lineage ELSE excluded.account_lineage END,
+                effective_allowed_providers = CASE WHEN excluded.associated_account IS NULL
+                    THEN sessions.effective_allowed_providers ELSE excluded.effective_allowed_providers END,
+                effective_allowed_accounts = CASE WHEN excluded.associated_account IS NULL
+                    THEN sessions.effective_allowed_accounts ELSE excluded.effective_allowed_accounts END,
+                history_exposed_repositories = CASE WHEN excluded.associated_account IS NULL
+                    THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -1871,6 +2147,16 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
+            .bind(&record.associated_account)
+            .bind(&record.associated_provider)
+            .bind(encode_json_list(&record.account_lineage)?)
+            .bind(encode_optional_json_list(
+                record.effective_allowed_providers.as_deref(),
+            )?)
+            .bind(encode_optional_json_list(
+                record.effective_allowed_accounts.as_deref(),
+            )?)
+            .bind(encode_json_list(&record.history_exposed_repositories)?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -1895,7 +2181,10 @@ impl SessionStore {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -1923,7 +2212,10 @@ impl SessionStore {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -1977,6 +2269,21 @@ impl SessionStore {
             starting_point_selection_kind: row.try_get("starting_point_selection_kind")?,
             starting_point_artifact_identity: row.try_get("starting_point_artifact_identity")?,
             starting_point_fallback_reason: row.try_get("starting_point_fallback_reason")?,
+            associated_account: row.try_get("associated_account")?,
+            associated_provider: row.try_get("associated_provider")?,
+            account_lineage: decode_json_list(row.try_get("account_lineage")?, "account_lineage")?,
+            effective_allowed_providers: decode_optional_json_list(
+                row.try_get("effective_allowed_providers")?,
+                "effective_allowed_providers",
+            )?,
+            effective_allowed_accounts: decode_optional_json_list(
+                row.try_get("effective_allowed_accounts")?,
+                "effective_allowed_accounts",
+            )?,
+            history_exposed_repositories: decode_json_list(
+                row.try_get("history_exposed_repositories")?,
+                "history_exposed_repositories",
+            )?,
         })
     }
 
@@ -2036,6 +2343,57 @@ impl SessionStore {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    /// Atomically move a session from one of `expected` statuses to `status`.
+    /// Returns `false` (and changes nothing) when the session is missing or in
+    /// another status, so two resumers racing the same `Dormant` session
+    /// cannot both claim the `Dormant` → `Resuming` transition.
+    pub async fn compare_and_set_status(
+        &self,
+        session_id: &str,
+        expected: &[&str],
+        status: &str,
+    ) -> crate::Result<bool> {
+        if expected.is_empty() {
+            return Ok(false);
+        }
+        let mut tx = self.begin_operation().await?;
+        let placeholders = vec!["?"; expected.len()].join(", ");
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "UPDATE sessions SET status = ? WHERE id = ? AND CAST(org_id AS TEXT) = ? \
+                 AND status IN ({placeholders})"
+            ),
+        );
+        let mut query = sqlx::query(&sql)
+            .bind(status)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str());
+        for expected in expected {
+            query = query.bind(*expected);
+        }
+        let result = query.execute(tx.as_mut()).await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Move a session from status `from` to `to`, only if it is still in
+    /// `from`. Returns whether this call made the change.
+    ///
+    /// A compare-and-swap on the status column
+    /// ([`Self::compare_and_set_status`]): of two executors claiming the same
+    /// queued session — two daemons over one database — exactly one sees
+    /// `true` and starts it (Graph-Workflows GW2: an execution session runs
+    /// its program at most once per attempt).
+    pub async fn transition_status(
+        &self,
+        session_id: &str,
+        from: &str,
+        to: &str,
+    ) -> crate::Result<bool> {
+        self.compare_and_set_status(session_id, &[from], to).await
     }
 
     /// Mark persisted `running` sessions for this tenant as stopped.
@@ -2177,6 +2535,148 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Count the sessions currently **live** on each account, for
+    /// `ah_credentials::selection::AccountCandidate::concurrent_sessions`
+    /// (`specs/Credentials-Management.md` § Durable Persistence and Lifecycle
+    /// Preservation: "the live daemon session registry ... queries active
+    /// (`Live` / `Resuming`) sessions per account").
+    ///
+    /// A session counts against its `associated_account` while its status is
+    /// one of [`LIVE_ACCOUNT_SESSION_STATUSES`]; a finished, failed, stopped or
+    /// parked (`Dormant`) session holds no slot. Accounts with no live session
+    /// are absent from the map (a count of zero).
+    pub async fn live_account_session_counts(&self) -> crate::Result<HashMap<String, u32>> {
+        let mut tx = self.begin_operation().await?;
+        let placeholders = vec!["?"; LIVE_ACCOUNT_SESSION_STATUSES.len()].join(", ");
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                r#"
+            SELECT associated_account, COUNT(*) AS live_sessions
+            FROM sessions
+            WHERE CAST(org_id AS TEXT) = ?
+              AND associated_account IS NOT NULL
+              AND status IN ({placeholders})
+            GROUP BY associated_account
+            "#
+            ),
+        );
+        let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+        for status in LIVE_ACCOUNT_SESSION_STATUSES {
+            query = query.bind(*status);
+        }
+        let rows = query.fetch_all(tx.as_mut()).await?;
+        tx.commit().await?;
+        let mut counts = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let account: String = row.try_get(0)?;
+            let count: i64 = row.try_get(1)?;
+            counts.insert(account, u32::try_from(count).unwrap_or(u32::MAX));
+        }
+        Ok(counts)
+    }
+
+    /// The session's persisted account affinity, or `None` when the session
+    /// is not in this tenant.
+    pub async fn account_affinity(
+        &self,
+        session_id: &str,
+    ) -> crate::Result<Option<ah_domain_types::SessionAccountAffinity>> {
+        Ok(self.get(session_id).await?.map(|record| record.account_affinity()))
+    }
+
+    /// Persist a session's whole account affinity (its binding, lineage and
+    /// repository LLM policy), leaving every other column untouched. Returns
+    /// `false` when no row of this tenant has `session_id`.
+    pub async fn record_account_affinity(
+        &self,
+        session_id: &str,
+        affinity: &ah_domain_types::SessionAccountAffinity,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let written = self.write_account_affinity_on(tx.as_mut(), session_id, affinity).await?;
+        tx.commit().await?;
+        Ok(written)
+    }
+
+    /// Atomically re-bind a session to `to_account`, appending the switch to
+    /// its lineage (`SessionAccountSwitched`; used by the resume fallback, the
+    /// `switch-os` `--allow-account-switch` path and `RAR5`'s runtime
+    /// switcher). The read and the write share one transaction holding the
+    /// row's write lock, so concurrent switches serialize and none is lost.
+    ///
+    /// Returns the account the session was bound to before, or `Ok(None)` for
+    /// an unbound session; [`crate::Error`] when the session does not exist.
+    /// Switching to the account already bound is a no-op.
+    pub async fn record_account_switch(
+        &self,
+        session_id: &str,
+        to_account: &str,
+        provider: Option<&str>,
+        reason: ah_domain_types::AccountLineageReason,
+        at_ms: u64,
+    ) -> crate::Result<Option<String>> {
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            &format!(
+                "SELECT {SESSION_AFFINITY_COLUMNS} FROM sessions \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(tx.as_mut())
+            .await?
+            .ok_or_else(|| {
+                crate::Error::generic(format!(
+                    "cannot switch the account of unknown session {session_id}"
+                ))
+            })?;
+        let mut affinity = affinity_from_row(&row)?;
+        let previous = affinity.associated_account.clone();
+        affinity.switch_to(to_account, provider.map(str::to_owned), reason, at_ms);
+        self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
+        tx.commit().await?;
+        Ok(previous)
+    }
+
+    async fn write_account_affinity_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+        affinity: &ah_domain_types::SessionAccountAffinity,
+    ) -> crate::Result<bool> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            UPDATE sessions
+            SET associated_account = ?, associated_provider = ?, account_lineage = ?,
+                effective_allowed_providers = ?, effective_allowed_accounts = ?,
+                history_exposed_repositories = ?
+            WHERE id = ? AND CAST(org_id AS TEXT) = ?
+            "#,
+        );
+        let result = sqlx::query(&sql)
+            .bind(&affinity.associated_account)
+            .bind(&affinity.associated_provider)
+            .bind(encode_json_list(&affinity.account_lineage)?)
+            .bind(encode_optional_json_list(
+                affinity.effective_allowed_providers.as_deref(),
+            )?)
+            .bind(encode_optional_json_list(
+                affinity.effective_allowed_accounts.as_deref(),
+            )?)
+            .bind(encode_json_list(&affinity.history_exposed_repositories)?)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(&mut *conn)
+            .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Update a session record with all fields.
     ///
     /// Only updates the session if it belongs to the current tenant.
@@ -2184,6 +2684,13 @@ impl SessionStore {
     /// Callers write back a row they read earlier, so the row's acknowledged
     /// model (see [`Self::update_selected_model`]) is kept: a lifecycle write
     /// must not revert it to the launch placeholder it was read with.
+    ///
+    /// The account-affinity columns are **not** written here: a lifecycle
+    /// write of a row read earlier must never revert a binding or lineage
+    /// recorded since (a resume fallback, a `switch-os` rebinding, a runtime
+    /// switch). They change only through [`Self::record_account_affinity`] and
+    /// [`Self::record_account_switch`] (and an [`Self::insert`] that carries a
+    /// binding of its own).
     pub async fn update(&self, record: &SessionRecord) -> crate::Result<()> {
         let mut tx = self.begin_operation().await?;
         self.lock_session_row(tx.as_mut(), &record.id).await?;
@@ -2307,7 +2814,10 @@ impl SessionStore {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -2351,7 +2861,10 @@ impl SessionStore {
                    parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
                    forked_from_snapshot_id, agentharborfs_branch_id, base_snapshot_id, head_snapshot_id,
                    starting_point_selection_kind, starting_point_artifact_identity,
-                   starting_point_fallback_reason
+                   starting_point_fallback_reason,
+                   associated_account, associated_provider, account_lineage,
+                   effective_allowed_providers, effective_allowed_accounts,
+                   history_exposed_repositories
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -2650,6 +3163,45 @@ impl<'a> RecordingsIndexStore<'a> {
     }
 }
 
+/// Insert one launch-parameters row for `org_id` on `conn` (inside the
+/// caller's tenant transaction). Shared by [`TaskLaunchParamsStore::insert`]
+/// and [`SessionStore::insert_with_launch_params`].
+async fn insert_launch_params_on(
+    conn: &mut sqlx::AnyConnection,
+    org_id: &str,
+    record: &TaskLaunchParamsRecord,
+) -> crate::Result<i64> {
+    let tenant_id_expression = if crate::db_time::conn_is_postgres(conn) {
+        "CAST(? AS UUID)"
+    } else {
+        "?"
+    };
+    let template = format!(
+        r#"
+        INSERT INTO task_launch_params (org_id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
+        VALUES ({tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
+        "#
+    );
+    let sql = portable_conn(conn, &template);
+    let row = sqlx::query(&sql)
+        .bind(org_id)
+        .bind(&record.session_id)
+        .bind(&record.prompt)
+        .bind(&record.repo_url)
+        .bind(&record.branch)
+        .bind(&record.commit)
+        .bind(&record.delivery)
+        .bind(record.instances)
+        .bind(&record.labels)
+        .bind(record.browser_automation)
+        .bind(&record.browser_profile)
+        .bind(&record.chatgpt_username)
+        .bind(&record.codex_workspace)
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(row.try_get(0)?)
+}
+
 /// Database operations for task launch parameters (legacy).
 pub struct TaskLaunchParamsStore<'a> {
     pool: &'a AnyPool,
@@ -2706,36 +3258,7 @@ impl<'a> TaskLaunchParamsStore<'a> {
         conn: &mut sqlx::AnyConnection,
         record: &TaskLaunchParamsRecord,
     ) -> crate::Result<i64> {
-        let tenant_id_expression = if crate::db_time::conn_is_postgres(&mut *conn) {
-            "CAST(? AS UUID)"
-        } else {
-            "?"
-        };
-        let template = format!(
-            r#"
-            INSERT INTO task_launch_params (org_id, session_id, prompt, repo_url, branch, "commit", delivery, instances, labels, browser_automation, browser_profile, chatgpt_username, codex_workspace)
-            VALUES ({tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id
-            "#
-        );
-        let sql = portable_conn(&mut *conn, &template);
-        let row = sqlx::query(&sql)
-            .bind(self.tenant.org_id().as_str())
-            .bind(&record.session_id)
-            .bind(&record.prompt)
-            .bind(&record.repo_url)
-            .bind(&record.branch)
-            .bind(&record.commit)
-            .bind(&record.delivery)
-            .bind(record.instances)
-            .bind(&record.labels)
-            .bind(record.browser_automation)
-            .bind(&record.browser_profile)
-            .bind(&record.chatgpt_username)
-            .bind(&record.codex_workspace)
-            .fetch_one(&mut *conn)
-            .await?;
-        let id: i64 = row.try_get(0)?;
-        Ok(id)
+        insert_launch_params_on(conn, self.tenant.org_id().as_str(), record).await
     }
 
     /// Get task launch parameters by session ID.
@@ -3501,6 +4024,11 @@ pub struct FeedbackRequestRecord {
     /// human answered. Platform-Analytics PM0 attributes human-response latency
     /// to the RESPONDER via this column (not the task owner).
     pub responder_user_id: Option<String>,
+    /// When the request was answered (ISO 8601). Set by the transition to
+    /// `answered` and never afterwards, so — unlike `updated_at`, which
+    /// delivery bookkeeping rewrites — it says when the answer was given.
+    /// `None` until answered.
+    pub answered_at: Option<String>,
     /// The channel the request is delivered on: the JSON `ChannelOrigin` its
     /// task arrived on, copied when the request was created. `None` only on
     /// requests created before origins were recorded.
@@ -3776,12 +4304,13 @@ impl<'a> FeedbackRequestStore<'a> {
              CAST(origin AS TEXT) AS origin, \
              CAST(channel_delivery AS TEXT) AS channel_delivery, \
              CAST(relayed_from AS TEXT) AS relayed_from, \
-             CAST(exploration AS TEXT) AS exploration"
+             CAST(exploration AS TEXT) AS exploration, \
+             CAST(answered_at AS TEXT) AS answered_at"
         } else {
             "id, task_id, feedback_type, question, options, attachments, context, \
              session_id, content_dir, timeout, status, response, response_comment, \
              created_at, updated_at, expires_at, responder_user_id, delivery_operation_id, \
-             origin, channel_delivery, relayed_from, exploration"
+             origin, channel_delivery, relayed_from, exploration, answered_at"
         }
     }
 
@@ -4035,7 +4564,9 @@ impl<'a> FeedbackRequestStore<'a> {
                 r#"
             UPDATE feedback_requests
             SET status = ?, response = {json_expression}, response_comment = ?,
-                updated_at = {timestamp_expression}, responder_user_id = ?
+                updated_at = {timestamp_expression}, responder_user_id = ?,
+                answered_at = CASE WHEN ? = 'answered' AND status <> 'answered'
+                                   THEN {timestamp_expression} ELSE answered_at END
             WHERE id = ? AND org_id = {org_expression}
               AND delivery_operation_id IS NULL
             "#,
@@ -4047,6 +4578,8 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(&response_comment)
             .bind(&now)
             .bind(&responder_user_id)
+            .bind(status.to_string())
+            .bind(&now)
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
@@ -4933,9 +5466,10 @@ impl<'a> FeedbackRequestStore<'a> {
             &format!(
                 "UPDATE feedback_requests SET status = 'answered', \
                  response = {json_expression}, response_comment = ?, responder_user_id = ?, \
-                 updated_at = {timestamp_expression} \
+                 updated_at = {timestamp_expression}, answered_at = {timestamp_expression} \
                  WHERE id = ? AND org_id = {org_expression} AND status = 'pending' \
-                   AND delivery_operation_id IS NULL"
+                   AND delivery_operation_id IS NULL \
+                   AND (expires_at IS NULL OR expires_at > {timestamp_expression})"
             ),
         );
         let affected = sqlx::query(&sql)
@@ -4943,15 +5477,18 @@ impl<'a> FeedbackRequestStore<'a> {
             .bind(response_comment)
             .bind(responder_user_id)
             .bind(&now)
+            .bind(&now)
             .bind(id.0)
             .bind(self.tenant.org_id().as_str())
+            .bind(&now)
             .execute(tx.as_mut())
             .await?
             .rows_affected();
         if affected != 1 {
             let _ = tx.rollback().await;
-            return Err(crate::Error::generic(format!(
-                "Cannot respond to feedback request {id}: it is not pending or has a durable delivery reservation"
+            return Err(crate::Error::Conflict(format!(
+                "Cannot respond to feedback request {id}: it is not pending, has expired, or has a \
+                 durable delivery reservation"
             )));
         }
         let record = self
@@ -5042,7 +5579,8 @@ impl<'a> FeedbackRequestStore<'a> {
             channel_delivery: channel_delivery_str.and_then(|s| serde_json::from_str(&s).ok()),
             relayed_from: relayed_from_str.and_then(|s| serde_json::from_str(&s).ok()),
             exploration: exploration_str.and_then(|s| serde_json::from_str(&s).ok()),
-            delivery_operation_state: row.try_get(22)?,
+            answered_at: row.try_get(22)?,
+            delivery_operation_state: row.try_get(23)?,
         })
     }
 }
@@ -6770,6 +7308,66 @@ mod tests {
         assert!(!grouped.contains_key("session-unrequested"));
     }
 
+    /// A session and its launch parameters (which carry its labels) are
+    /// recorded together or not at all: an executor polling for queued
+    /// sessions must never find one without its labels.
+    #[tokio::test]
+    async fn a_session_is_recorded_together_with_its_launch_parameters() {
+        let db = setup_test_db().await;
+        let tenant_ctx = TenantContext::default();
+        let session_store = SessionStore::new(db.pool(), &tenant_ctx);
+        let params_store = TaskLaunchParamsStore::new(db.pool(), &tenant_ctx);
+        test_insert_minimal_session_row(
+            db.pool(),
+            "template-session",
+            tenant_ctx.org_id().as_str(),
+        )
+        .await
+        .expect("insert template session");
+        let mut record = session_store
+            .get("template-session")
+            .await
+            .expect("read template session")
+            .expect("template session exists");
+        record.id = "labelled-session".to_string();
+        let params = TaskLaunchParamsRecord {
+            id: 0,
+            session_id: "labelled-session".to_string(),
+            prompt: "run the operation".to_string(),
+            repo_url: None,
+            branch: None,
+            commit: None,
+            delivery: None,
+            instances: None,
+            labels: Some(r#"{"sdk.execution":"script"}"#.to_string()),
+            browser_automation: 0,
+            browser_profile: None,
+            chatgpt_username: None,
+            codex_workspace: None,
+        };
+
+        // Parameters naming another session are refused, and nothing is
+        // recorded.
+        let mismatched = TaskLaunchParamsRecord {
+            session_id: "some-other-session".to_string(),
+            ..params.clone()
+        };
+        assert!(session_store.insert_with_launch_params(&record, &mismatched).await.is_err());
+        assert!(session_store.get("labelled-session").await.unwrap().is_none());
+
+        session_store
+            .insert_with_launch_params(&record, &params)
+            .await
+            .expect("record the session with its launch parameters");
+        assert!(session_store.get("labelled-session").await.unwrap().is_some());
+        let stored = params_store
+            .get_by_session("labelled-session")
+            .await
+            .unwrap()
+            .expect("the launch parameters are recorded with the session");
+        assert_eq!(stored.labels, params.labels);
+    }
+
     #[tokio::test]
     async fn mark_running_sessions_stopped_reconciles_only_running_rows() {
         let db = setup_test_db().await;
@@ -8055,6 +8653,83 @@ mod tests {
         assert_eq!(updated.response_comment, Some("approved".to_string()));
     }
 
+    /// `answered_at` records when an answer was given, and an answer to a
+    /// request whose `expires_at` has passed is refused by the store itself.
+    #[tokio::test]
+    async fn test_feedback_request_records_answered_at_and_refuses_an_expired_answer() {
+        let db = setup_test_db().await;
+        insert_test_task(&db, "test-task").await;
+        let tenant_ctx = TenantContext::default();
+        let feedback_store = FeedbackRequestStore::new(db.pool(), &tenant_ctx);
+        let create = |expires_at: Option<String>| CreateFeedbackRequestParams {
+            task_id: "test-task".to_string(),
+            feedback_type: FeedbackType::Question,
+            question: "Ship it?".to_string(),
+            options: None,
+            attachments: None,
+            context: None,
+            session_id: None,
+            content_dir: None,
+            timeout: Some("60s".to_string()),
+            expires_at,
+            origin: None,
+        };
+        let in_time = feedback_store
+            .create(&create(Some(
+                (chrono::Utc::now() + chrono::Duration::minutes(5))
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string(),
+            )))
+            .await
+            .unwrap();
+        assert_eq!(in_time.answered_at, None);
+        let before = chrono::Utc::now() - chrono::Duration::seconds(1);
+        let answered = feedback_store
+            .respond(in_time.id, serde_json::json!("yes"), None, None)
+            .await
+            .unwrap();
+        let answered_at = chrono::DateTime::parse_from_rfc3339(
+            answered.answered_at.as_deref().expect("answered_at is recorded"),
+        )
+        .unwrap();
+        assert!(answered_at >= before && answered_at <= chrono::Utc::now());
+        // Later bookkeeping moves `updated_at`, never `answered_at`.
+        let touched = feedback_store
+            .update(
+                in_time.id,
+                &UpdateFeedbackRequestParams {
+                    status: None,
+                    response: None,
+                    response_comment: Some("noted".to_string()),
+                    responder_user_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(touched.answered_at, answered.answered_at);
+
+        let expired = feedback_store
+            .create(&create(Some(
+                (chrono::Utc::now() - chrono::Duration::seconds(1))
+                    .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                    .to_string(),
+            )))
+            .await
+            .unwrap();
+        let refused = feedback_store
+            .respond(expired.id, serde_json::json!("too late"), None, None)
+            .await;
+        // Refused as a CONFLICT (typed), not a generic failure: callers map
+        // it to 409.
+        assert!(
+            matches!(&refused, Err(crate::Error::Conflict(detail)) if detail.contains("has expired")),
+            "an answer after expires_at is refused as a conflict: {refused:?}"
+        );
+        let still = feedback_store.get(expired.id).await.unwrap().unwrap();
+        assert_eq!(still.status, FeedbackStatus::Pending);
+        assert_eq!(still.answered_at, None);
+    }
+
     #[tokio::test]
     async fn test_feedback_request_cannot_respond_twice() {
         let db = setup_test_db().await;
@@ -9092,6 +9767,7 @@ mod tests {
             updated_at: "2025-01-01".to_string(),
             expires_at: None,
             responder_user_id: None,
+            answered_at: None,
             delivery_operation_id: None,
             delivery_operation_state: None,
             origin: None,
@@ -15747,5 +16423,196 @@ impl<'a> ChannelMessageStore<'a> {
             session_id: row.try_get("session_id")?,
             created_at: row.try_get("created_at")?,
         })
+    }
+}
+
+/// `RAR4`: the session row's durable account affinity and the live
+/// per-account session counts that feed launch-time account selection.
+#[cfg(test)]
+mod session_account_affinity_tests {
+    use super::*;
+    use crate::{Database, TenantContext};
+    use ah_credentials::{
+        Account, AgentSoftware, RateLimitInfo, RotationState, candidates_with_live_counts,
+        select_assignments,
+    };
+    use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
+    use chrono::{Duration, Utc};
+
+    /// A Claude account; `fresh_quota` gives it a nearly untouched weekly
+    /// window that resets soon, which the scored policy strongly prefers when
+    /// load is equal.
+    fn claude_account(name: &str, fresh_quota: bool) -> Account {
+        let mut account = Account::new(name.to_string(), AgentSoftware::Claude);
+        if fresh_quota {
+            account.telemetry.rate_limits = Some(RateLimitInfo {
+                requests_used: Some(10),
+                requests_limit: Some(100),
+                requests_remaining: Some(90),
+                reset_at: Some(Utc::now() + Duration::hours(1)),
+                window_seconds: Some(7 * 24 * 60 * 60),
+                observed_at: Utc::now(),
+                usage_percent: Some(10),
+                available_resets: 0,
+                reset_expiries: Vec::new(),
+            });
+        }
+        account
+    }
+
+    fn select_one(accounts: &[Account], live: &HashMap<String, u32>) -> String {
+        let candidates = candidates_with_live_counts(accounts, live);
+        let picked = select_assignments(
+            &candidates,
+            1,
+            &ah_credentials::PolicyWeights::default(),
+            &RotationState::default(),
+            &AgentSoftware::Claude,
+            Utc::now(),
+        );
+        picked.first().expect("an eligible account").account_name.clone()
+    }
+
+    #[tokio::test]
+    async fn test_session_record_persists_associated_account_and_computes_concurrent_sessions() {
+        let db = Database::open_in_memory().await.expect("open sqlite");
+        // The daemon readiness probe prepares the list statements, which now
+        // name every affinity column.
+        SessionStore::validate_list_schema(db.pool()).await.expect("list schema");
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+
+        // --- Persistence across create / update / list --------------------
+        let mut bound = SessionRecord::new("bound-session", "running", "2026-10-16T08:00:00Z");
+        let mut affinity = SessionAccountAffinity {
+            effective_allowed_providers: Some(vec!["anthropic".to_string()]),
+            effective_allowed_accounts: Some(vec![
+                "corp-account-1".to_string(),
+                "corp-account-2".to_string(),
+            ]),
+            history_exposed_repositories: vec!["repo-company-a".to_string()],
+            ..Default::default()
+        };
+        affinity.bind(
+            "corp-account-1",
+            Some("anthropic".to_string()),
+            AccountLineageReason::Initial,
+            1_000,
+        );
+        bound.set_account_affinity(affinity.clone());
+        store.insert(&bound).await.expect("insert");
+
+        let read = store.get("bound-session").await.unwrap().expect("row");
+        assert_eq!(read.associated_account.as_deref(), Some("corp-account-1"));
+        assert_eq!(read.associated_provider.as_deref(), Some("anthropic"));
+        assert_eq!(read.account_lineage, affinity.account_lineage);
+        assert_eq!(
+            read.effective_allowed_providers,
+            Some(vec!["anthropic".to_string()])
+        );
+        assert_eq!(
+            read.effective_allowed_accounts,
+            Some(vec![
+                "corp-account-1".to_string(),
+                "corp-account-2".to_string()
+            ])
+        );
+        assert_eq!(
+            read.history_exposed_repositories,
+            vec!["repo-company-a".to_string()]
+        );
+
+        // A full-row update (a lifecycle write of a row read earlier) keeps
+        // the affinity, and an atomic switch extends the lineage.
+        let mut lifecycle = read.clone();
+        lifecycle.status = "paused".to_string();
+        store.update(&lifecycle).await.expect("update");
+        let previous = store
+            .record_account_switch(
+                "bound-session",
+                "corp-account-2",
+                Some("anthropic"),
+                AccountLineageReason::RateLimit,
+                2_000,
+            )
+            .await
+            .expect("switch");
+        assert_eq!(previous.as_deref(), Some("corp-account-1"));
+        // A projection that knows no account (the REST layer's upsert) must
+        // not erase the binding.
+        let mut projection = SessionRecord::new("bound-session", "paused", "2026-10-16T08:00:00Z");
+        projection.workspace_path = Some("/work".to_string());
+        store.insert(&projection).await.expect("account-less upsert");
+
+        let listed = store.list().await.expect("list");
+        let listed = listed.iter().find(|r| r.id == "bound-session").expect("listed");
+        assert_eq!(listed.associated_account.as_deref(), Some("corp-account-2"));
+        assert_eq!(listed.workspace_path.as_deref(), Some("/work"));
+        assert_eq!(listed.account_lineage.len(), 2);
+        assert_eq!(
+            listed.account_lineage[1].reason,
+            AccountLineageReason::RateLimit
+        );
+        assert_eq!(
+            listed.history_exposed_repositories,
+            vec!["repo-company-a".to_string()]
+        );
+        let by_status = store.list_by_status("paused").await.expect("list by status");
+        assert_eq!(
+            by_status[0].effective_allowed_accounts,
+            listed.effective_allowed_accounts
+        );
+        let page = store
+            .list_filtered_prefix(&SessionListFilter::default(), Some(10))
+            .await
+            .expect("prefix");
+        assert_eq!(
+            page.records[0].associated_account.as_deref(),
+            Some("corp-account-2")
+        );
+
+        // --- Live per-account counts feed selection ----------------------
+        // Three Live sessions on corp-account-1, none on corp-account-2.
+        for index in 0..3 {
+            let mut live = SessionRecord::new(
+                format!("live-{index}"),
+                "running",
+                format!("2026-10-16T09:0{index}:00Z"),
+            );
+            let mut affinity = SessionAccountAffinity::default();
+            affinity.bind("corp-account-1", None, AccountLineageReason::Initial, 3_000);
+            live.set_account_affinity(affinity);
+            store.insert(&live).await.expect("insert live session");
+        }
+        let counts = store.live_account_session_counts().await.expect("live counts");
+        assert_eq!(counts.get("corp-account-1"), Some(&3));
+        // corp-account-2's only session ("bound-session") is parked (Dormant),
+        // so it holds no live slot.
+        assert_eq!(counts.get("corp-account-2"), None);
+
+        let accounts = vec![
+            claude_account("corp-account-1", true),
+            claude_account("corp-account-2", false),
+        ];
+        // Non-vacuity: with no load corp-account-1's fresh quota wins ...
+        assert_eq!(select_one(&accounts, &HashMap::new()), "corp-account-1");
+        // ... the real live counts from SQLite make corp-account-2 win.
+        assert_eq!(select_one(&accounts, &counts), "corp-account-2");
+
+        // Negative control: once the three sessions complete, corp-account-1
+        // holds no live session and wins again.
+        for index in 0..3 {
+            store
+                .update_status(
+                    &format!("live-{index}"),
+                    "completed",
+                    Some("2026-10-16T10:00:00Z"),
+                )
+                .await
+                .expect("complete");
+        }
+        let drained = store.live_account_session_counts().await.expect("live counts");
+        assert_eq!(drained.get("corp-account-1").copied().unwrap_or(0), 0);
+        assert_eq!(select_one(&accounts, &drained), "corp-account-1");
     }
 }

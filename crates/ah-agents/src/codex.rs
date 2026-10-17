@@ -884,12 +884,46 @@ pub fn interactive_custom_api_config_overrides(api_server: &str) -> [String; 3] 
 ///
 /// JSON string escaping is also valid TOML basic-string escaping for the
 /// characters emitted by `serde_json`, and prevents endpoint/path data from
-/// becoming additional configuration syntax.
+/// becoming additional configuration syntax. JSON permits one character raw
+/// that TOML does not: DEL (U+007F) must be escaped in a TOML basic string
+/// (<https://toml.io/en/v1.0.0#string>), and a raw one makes Codex reject the
+/// whole override — so it is escaped here too.
 pub fn codex_toml_string_literal(value: &str) -> String {
-    serde_json::to_string(value).unwrap_or_else(|_| {
-        let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("\"{}\"", escaped)
-    })
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{}\"", escaped)
+        })
+        .replace('\u{7f}', "\\u007f")
+}
+
+/// The notification hook entries a Codex launch installs: none unless the
+/// launch asked for the hook **and** the reported Codex version is inside the
+/// verified range of Codex's hook contract
+/// ([`crate::notification_capability::VERIFIED_VERSIONS`]). An unverified
+/// version degrades with a warning naming why, rather than installing a hook
+/// whose output contract was never confirmed for it.
+fn codex_notification_hook_entries(
+    config: &AgentLaunchConfig,
+) -> Vec<crate::agent_compaction::launch::CodexHookEntry> {
+    let Some(launch) = &config.notification_hook else {
+        return Vec::new();
+    };
+    let capability = crate::notification_capability::notification_capability(
+        &ah_core::AgentType::Codex,
+        launch.agent_version.as_deref(),
+    );
+    if capability.verified_hook().is_none() {
+        warn!(
+            component = "ah-agents",
+            operation = "notification_hook_install",
+            agent = "codex",
+            reason = capability.hook_degradation().unwrap_or_default(),
+            "not installing the notification hook; the session falls back to the next tier"
+        );
+        return Vec::new();
+    }
+    crate::notification_capability::hook::codex_hook_entries(launch)
 }
 
 /// Codex CLI agent executor
@@ -1059,10 +1093,17 @@ impl CodexAgent {
 
     /// Parse version from `codex --version` output
     fn parse_version(output: &str) -> AgentResult<AgentVersion> {
-        // Expected format: "codex X.Y.Z" or "X.Y.Z" or multi-line with version info
-        let version_regex = Regex::new(r"(\d+\.\d+\.\d+)").map_err(|e| {
-            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
-        })?;
+        // Expected format: "codex X.Y.Z" or "X.Y.Z" or multi-line with version info.
+        // The SemVer core is captured with any pre-release suffix
+        // (`0.163.0-alpha.3`): dropping it would report a pre-release as the
+        // release it precedes, and the notification hook's version pin
+        // (`notification_capability::VERIFIED_VERSIONS`) would then take an
+        // unverified pre-release of a verified version for the verified one
+        // (SemVer 2.0.0 §9, §11: <https://semver.org/#spec-item-11>).
+        let version_regex =
+            Regex::new(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)").map_err(|e| {
+                AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
+            })?;
 
         if let Some(caps) = version_regex.captures(output) {
             let version = caps[1].to_string();
@@ -1599,8 +1640,12 @@ impl AgentExecutor for CodexAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Codex CLI version");
 
+        // `kill_on_drop`: a caller that bounds this probe with a timeout
+        // (`ah agent start` does) must not leave a hung binary running after
+        // it gives up on it.
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -1637,9 +1682,9 @@ impl AgentExecutor for CodexAgent {
             prompt_bytes, "Preparing Codex CLI launch"
         );
 
-        let using_custom_home = std::env::var("HOME")
-            .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
-            .unwrap_or(true);
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Resolve the custom API server up front: it determines whether a
         // host-home launch needs an isolated CODEX_HOME (ApiKey auth), and that
@@ -1730,9 +1775,17 @@ impl AgentExecutor for CodexAgent {
         // `compact_prompt` (read only by a local compaction; see
         // `agent_compaction::CompactionProvider::for_codex_args`). Passed as
         // `-c` overrides, so they hold for this process only.
-        if let Some(compaction) = &config.compaction {
-            cmd.args(crate::agent_compaction::launch::codex_config_overrides(
-                compaction,
+        //
+        // M4 (`specs/Agent-Notification-Channel.md`, `native-hook`): the
+        // notification hook on `PostToolUse` and `UserPromptSubmit`, installed
+        // only for a Codex version its contract was verified against. Both
+        // sets of hooks travel in ONE `hooks={…}` override, because a second
+        // `-c hooks=` would replace the first.
+        let notification_hooks = codex_notification_hook_entries(&config);
+        if config.compaction.is_some() || !notification_hooks.is_empty() {
+            cmd.args(crate::agent_compaction::launch::codex_launch_overrides(
+                config.compaction.as_ref(),
+                &notification_hooks,
             ));
         }
 
@@ -2385,6 +2438,20 @@ mod tests {
         assert_eq!(version.version, "0.46.0");
     }
 
+    /// A pre-release keeps its suffix: reported as the release it precedes, a
+    /// `0.162.1-alpha.2` would pass the notification hook's version pin
+    /// (verified for 0.162.1 only) although its contract was never checked.
+    #[test]
+    fn test_parse_version_keeps_the_pre_release() {
+        let version = CodexAgent::parse_version("codex-cli 0.162.1-alpha.2\n").expect("parses");
+        assert_eq!(version.version, "0.162.1-alpha.2");
+        let capability = crate::notification_capability::notification_capability(
+            &ah_core::AgentType::Codex,
+            Some(&version.version),
+        );
+        assert_eq!(capability.verified_hook(), None, "{capability:?}");
+    }
+
     /// Verifies agent name returns "codex".
     #[tokio::test]
     async fn test_agent_name() {
@@ -2831,6 +2898,8 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2888,6 +2957,8 @@ mod tests {
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -4523,6 +4594,8 @@ exit 17
             skill_files: vec![],
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

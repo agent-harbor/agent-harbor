@@ -377,10 +377,16 @@ fn parse_tcp_state(hex_state: &str) -> Option<SocketState> {
     let state = u8::from_str_radix(hex_state, 16).ok()?;
     Some(match state {
         0x01 => SocketState::Established,
+        0x02 => SocketState::SynSent,
+        0x03 => SocketState::SynReceived,
+        0x04 => SocketState::FinWait1,
+        0x05 => SocketState::FinWait2,
         0x06 => SocketState::TimeWait,
         0x07 => SocketState::Closed,
         0x08 => SocketState::CloseWait,
+        0x09 => SocketState::LastAck,
         0x0A => SocketState::Listen,
+        0x0B => SocketState::Closing,
         n => SocketState::Other(n),
     })
 }

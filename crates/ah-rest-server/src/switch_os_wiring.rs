@@ -46,7 +46,7 @@ use ah_core::session_writer::AgentSessionWriter;
 use crate::resume_machinery::ProviderFactory;
 use crate::switch_os::{
     AllowAllSwitchOsPolicy, FleetPlacement, NoFleetPlacement, NoSnapshotPublisher,
-    SnapshotPublisher, SwitchOsPolicy, TargetExecutorProvisioner,
+    SnapshotPublisher, SwitchOsPolicy, TargetAccountPortability, TargetExecutorProvisioner,
 };
 use crate::switch_os_materialize::BlobTransport;
 
@@ -99,6 +99,10 @@ pub struct SwitchOsWiring {
     /// Extra per-agent session writers to register on the continuation's forker
     /// (beyond the built-in defaults).
     pub resume_writers: Vec<(AgentType, Arc<dyn AgentSessionWriter>)>,
+    /// `RAR4` account portability: how the session's associated account can
+    /// reach the target executor. `None` uses this host's credential registry
+    /// ([`crate::switch_os::RegistryAccountPortability::from_environment`]).
+    pub account_portability: Option<Arc<dyn TargetAccountPortability>>,
 }
 
 impl SwitchOsWiring {
@@ -123,6 +127,7 @@ impl SwitchOsWiring {
             workspaces_root: workspaces_root.into(),
             resume_provider_factory: None,
             resume_writers: Vec::new(),
+            account_portability: None,
         }
     }
 

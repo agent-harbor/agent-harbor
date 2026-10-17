@@ -46,6 +46,43 @@ let
       path = toString cfg.stateDir;
     in
     if lib.hasPrefix "/var/lib/" path then lib.removePrefix "/var/lib/" path else null;
+
+  # Self-Hosted-Fleet M3 / §3.2: declarative operator enrollments. Each token
+  # file reaches the unit as a systemd credential and is redeemed by the
+  # `ah enroll install` run below; `--unless-enrolled` makes every later start
+  # a no-op for an enrollment that already holds an SVID.
+  validEnrollmentName = name: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,63}" name != null;
+  tokenCredential = name: "bootstrap-token-${name}";
+  provisionEnrollments = pkgs.writeShellScript "ah-enrollment-daemon-provision" ''
+    set -euo pipefail
+    ${lib.concatStringsSep "\n" (
+      lib.mapAttrsToList (
+        name: enrollment:
+        lib.escapeShellArgs (
+          [
+            "${cfg.package}/bin/ah"
+            "enroll"
+            "--state-dir"
+            (toString cfg.stateDir)
+            "install"
+            "--remote-server"
+            enrollment.remoteServer
+            "--name"
+            name
+            "--identity-provider"
+            "spiffe"
+            "--unless-enrolled"
+          ]
+          ++ lib.optionals (enrollment.fleetUrl != null) [
+            "--fleet-url"
+            enrollment.fleetUrl
+          ]
+          ++ lib.optional enrollment.default "--default"
+        )
+        + " --bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/${lib.escapeShellArg (tokenCredential name)}"
+      ) cfg.enrollments
+    )}
+  '';
 in
 {
   options.services.agent-harbor.enrollment-daemon = {
@@ -135,6 +172,71 @@ in
       '';
     };
 
+    enrollments = lib.mkOption {
+      type = lib.types.attrsOf (
+        lib.types.submodule {
+          options = {
+            remoteServer = lib.mkOption {
+              type = lib.types.str;
+              example = "https://hub.example.test:3001";
+              description = "REST URL of the server the bootstrap token is redeemed at.";
+            };
+
+            fleetUrl = lib.mkOption {
+              type = lib.types.nullOr lib.types.str;
+              default = null;
+              example = "https://192.0.2.10:4433";
+              description = ''
+                Fleet QUIC URL the executor dials (the `fleet_url` printed by
+                `ah executors mint-token`).
+              '';
+            };
+
+            bootstrapTokenFile = lib.mkOption {
+              type = lib.types.path;
+              example = "/run/secrets/ah-bootstrap-token";
+              description = ''
+                File holding a bootstrap token from
+                `ah executors mint-token`. It is handed to the unit as a
+                systemd credential (so it may be readable by root only) and
+                redeemed on the next start. Tokens are single-use and expire
+                within 15 minutes, so start the unit soon after placing it.
+                Once the enrollment holds an SVID the token is no longer
+                used and later starts keep the existing identity; the file
+                must still exist (systemd refuses to start a unit whose
+                credential source is missing), but its spent content is
+                harmless.
+              '';
+            };
+
+            default = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Mark this enrollment as the default for local sessions.";
+            };
+          };
+        }
+      );
+      default = { };
+      example = lib.literalExpression ''
+        {
+          hub = {
+            remoteServer = "https://hub.example.test:3001";
+            fleetUrl = "https://192.0.2.10:4433";
+            bootstrapTokenFile = "/run/secrets/ah-bootstrap-token";
+            default = true;
+          };
+        }
+      '';
+      description = ''
+        Declarative operator enrollments (Self-Hosted-Fleet.md §3.2): each
+        entry runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
+        before the daemon starts, so a headless host enrolls with no
+        interactive step and later boots leave its identity alone. Enrollments
+        added at runtime with `ah enroll install` are unaffected.
+      '';
+    };
+
     clientGroup = lib.mkOption {
       type = lib.types.str;
       default = "ah-enroll-client";
@@ -149,6 +251,17 @@ in
   };
 
   config = {
+    assertions = [
+      {
+        assertion = lib.all validEnrollmentName (lib.attrNames cfg.enrollments);
+        message = "services.agent-harbor.enrollment-daemon.enrollments: names must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}";
+      }
+      {
+        assertion = lib.length (lib.filter (e: e.default) (lib.attrValues cfg.enrollments)) <= 1;
+        message = "services.agent-harbor.enrollment-daemon.enrollments: at most one enrollment can be the default";
+      }
+    ];
+
     # Always provision the user + groups, even when `enable = false`,
     # so the dormant-package contract holds: `ah enroll daemon enable`
     # can succeed without first running `nixos-rebuild switch`.
@@ -227,6 +340,13 @@ in
           ${cfg.package}/bin/ah server enrollment-agent \
             --state-dir ${cfg.stateDir}
         '';
+
+        # Declarative enrollments (see `enrollments`): stage each token before
+        # the daemon starts so its first reconcile redeems it.
+        ExecStartPre = lib.mkIf (cfg.enrollments != { }) [ provisionEnrollments ];
+        LoadCredential = lib.mapAttrsToList (
+          name: enrollment: "${tokenCredential name}:${toString enrollment.bootstrapTokenFile}"
+        ) cfg.enrollments;
 
         User = cfg.user;
         Group = cfg.user;

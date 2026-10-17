@@ -562,8 +562,23 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =fe204ead3991a0038d34b2b3f9935067c72af776=.
-      (2026-10-16: the gitlink moves to =fe204ea=, which merges =d2a63d6=
+      reviewed platform commit =d8923770d7210e9101e262be6c699b2350c92689=.
+      (2026-10-17: the gitlink is =d892377=, the converged posture test of
+      the GW2 operation relations on top of =e63cac0= (M26 unit 8), which
+      sits on =e3f2e30= (M26 unit 7) and =4b120aa=; it contains =fe204ea=.
+      The lock and the three contract oracles had followed the gitlink
+      through =e3f2e30= and =e63cac0= to =d892377= while this record still
+      named =4b120aa=; it now moves with them.)
+      (2026-10-16: the gitlink had moved to =4b120aa=, which releases the
+      =execution_contracts= posture test (WA5) on top of platform agents at
+      =b6346c1=; the lock, the three contract oracles and this record move
+      with it.)
+      (2026-10-16: the gitlink had moved to =b6346c1=, the platform lock refresh
+      for the 0.6.12 version bump, on top of =d3411f1= (M26 unit 6); the
+      lock, the three contract oracles and this record move with it.)
+      (2026-10-16: the gitlink had moved through =d3411f1= with the lock and
+      the three contract oracles, while this record still named =fe204ea=.)
+      (2026-10-16: the gitlink had moved to =fe204ea=, which merges =d2a63d6=
       with platform agents at =8ad881e=, the pin of origin/agents; the
       lock, the three contract oracles and this record move with it.)
       (2026-10-16: the gitlink had moved to =d2a63d6=, which adds the hosted
@@ -718,7 +733,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-LT7SL+xtN6CS6JtcDnX/9HyTovK/2KVBs5fGc3OkU5U== with lastModified =1792109746=.
+      reviewed platform lock NAR =sha256-v5tIPxks5mQpVqI/gB5D/evx4EXmC8YM0Jm9Jzr0MuY== with lastModified =1792195793=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

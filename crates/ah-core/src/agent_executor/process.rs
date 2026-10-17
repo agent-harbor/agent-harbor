@@ -139,6 +139,35 @@ impl AgentProcessHandle {
         })
     }
 
+    /// Run `command` as a contained process — the production containment
+    /// (`run`), its process group or Job retired on cancellation, on runtime
+    /// loss and on timeout — and hand the outcome to `finish` INSIDE the owner,
+    /// before the handle resolves.
+    ///
+    /// This is how an executor runs work that is not an agent: a durable
+    /// operation's pinned script or registered workflow command
+    /// (`specs/Graph-Workflows.md` §"Shared operation API"). `finish` is where
+    /// the caller records what the process produced; because it runs before
+    /// the owner returns, a caller awaiting the handle — the cleanup sweep
+    /// that marks the session terminal, or a stop that joins it — observes the
+    /// record already written. Its returned outcome is the handle's outcome.
+    pub fn spawn_contained<F, Fut>(command: ContainedCommand, finish: F) -> Self
+    where
+        F: FnOnce(ContainedOutcome) -> Fut + Send + 'static,
+        Fut: Future<Output = AgentProcessOutcome> + Send + 'static,
+    {
+        Self::spawn(move |cancel| async move {
+            let outcome = run_contained(
+                command,
+                cancel.clone(),
+                #[cfg(test)]
+                TestPhase::default(),
+            )
+            .await;
+            finish(outcome).await
+        })
+    }
+
     #[cfg(test)]
     pub(super) fn observe_phase(mut self, phase: TestPhase) -> Self {
         self.phase = Some(phase);
@@ -179,6 +208,76 @@ impl Future for AgentProcessHandle {
     }
 }
 
+/// A process an executor runs that is not an agent launcher: a durable
+/// operation's script or registered workflow command.
+///
+/// Unlike an agent launch, the process inherits NOTHING from the executor's
+/// environment: `env` is its whole environment. An executor's environment is
+/// whatever started it — for a daemon a CLI auto-started, the operator's shell
+/// with every credential in it — and a script runs with the task's authority,
+/// never the operator's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainedCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    /// The working directory; the executor's own when `None`.
+    pub cwd: Option<std::path::PathBuf>,
+    /// The complete environment of the process.
+    pub env: Vec<(String, String)>,
+    /// How long the process may run before it is retired and the outcome
+    /// reports `timed_out`.
+    pub timeout: Option<Duration>,
+}
+
+/// How a [`ContainedCommand`] ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainedOutcome {
+    /// The process outcome, with the last bytes of stdout and stderr.
+    pub process: AgentProcessOutcome,
+    /// The process outlived its timeout and was retired.
+    pub timed_out: bool,
+    /// A stop was requested and the process was retired.
+    pub cancelled: bool,
+    /// The process was started (a spawn failure starts nothing).
+    pub started: bool,
+}
+
+/// Run a [`ContainedCommand`] under the same containment as an agent launch.
+async fn run_contained(
+    contained: ContainedCommand,
+    cancel: CancellationToken,
+    #[cfg(test)] phase: TestPhase,
+) -> ContainedOutcome {
+    if cancel.is_cancelled() {
+        return ContainedOutcome {
+            process: AgentProcessOutcome::failure(None, "cancelled before spawn"),
+            timed_out: false,
+            cancelled: true,
+            started: false,
+        };
+    }
+    let mut command = Command::new(&contained.program);
+    command.args(&contained.args).env_clear().envs(contained.env);
+    if let Some(cwd) = contained.cwd.as_ref() {
+        command.current_dir(cwd);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let result = run_prepared(
+        command,
+        cancel.clone(),
+        contained.timeout,
+        #[cfg(test)]
+        phase,
+    )
+    .await;
+    ContainedOutcome {
+        cancelled: cancel.is_cancelled() && !result.timed_out,
+        process: result.outcome,
+        timed_out: result.timed_out,
+        started: result.started,
+    }
+}
+
 /// Own both read futures structurally: no capture JoinHandle can detach on
 /// cancellation. On Windows the underlying read can outlive a dropped future,
 /// so the process guard also closes all contained writers if unwinding occurs.
@@ -202,17 +301,50 @@ pub(super) async fn run(
         command.env_remove(name);
     }
     command.envs(env).stdout(Stdio::piped()).stderr(Stdio::piped());
+    run_prepared(
+        command,
+        cancel,
+        None,
+        #[cfg(test)]
+        phase,
+    )
+    .await
+    .outcome
+}
+
+/// What [`run_prepared`] observed.
+struct PreparedRun {
+    outcome: AgentProcessOutcome,
+    timed_out: bool,
+    started: bool,
+}
+
+/// Spawn `command` (stdout and stderr piped) contained, drain both pipes,
+/// and retire the process group or Job on exit, cancellation or timeout.
+async fn run_prepared(
+    command: Command,
+    cancel: CancellationToken,
+    timeout: Option<Duration>,
+    #[cfg(test)] phase: TestPhase,
+) -> PreparedRun {
+    let not_started = |error: String| PreparedRun {
+        outcome: AgentProcessOutcome::failure(None, error),
+        timed_out: false,
+        started: false,
+    };
     let mut process = match Process::spawn(command).await {
         Ok(process) => process,
-        Err(error) => return AgentProcessOutcome::failure(None, error.to_string()),
+        Err(error) => return not_started(error.to_string()),
     };
     let (stdout, stderr) = match process.take_readers() {
         Ok(readers) => readers,
         Err(error) => {
             let _ = process.retire().await;
-            return AgentProcessOutcome::failure(None, error.to_string());
+            return not_started(error.to_string());
         }
     };
+    let timeout_at = timeout.map(|timeout| tokio::time::Instant::now() + timeout);
+    let mut timed_out = false;
     let mut readers = std::pin::pin!(async {
         tokio::join!(capture_output_tail(stdout), capture_output_tail(stderr))
     });
@@ -235,6 +367,10 @@ pub(super) async fn run(
                 break;
             }
         }
+        if timeout_at.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            timed_out = true;
+            break;
+        }
         tokio::select! {
             _ = cancel.cancelled() => break,
             output = &mut readers, if tails.is_none() => tails = Some(output),
@@ -243,7 +379,7 @@ pub(super) async fn run(
     }
     // Preserve late output after a normally exiting launcher, but expiry is a
     // reason to retire its writers, never a reason to discard a reader.
-    if tails.is_none() && !cancel.is_cancelled() && root_error.is_none() {
+    if tails.is_none() && !cancel.is_cancelled() && !timed_out && root_error.is_none() {
         tokio::select! {
             output = &mut readers => tails = Some(output),
             _ = cancel.cancelled() => {},
@@ -266,6 +402,13 @@ pub(super) async fn run(
     phase.publish(3);
     let outcome = match (root_error, status) {
         (Some(error), _) => AgentProcessOutcome::failure(None, error),
+        (_, Ok(status)) if timed_out => AgentProcessOutcome::failure(
+            status.code(),
+            format!(
+                "process timed out after {:?} and was retired",
+                timeout.unwrap_or_default()
+            ),
+        ),
         (_, Ok(status)) if cancel.is_cancelled() => {
             AgentProcessOutcome::failure(status.code(), "agent process cancelled after retirement")
         }
@@ -276,7 +419,12 @@ pub(super) async fn run(
         ),
         (_, Err(error)) => AgentProcessOutcome::failure(None, error.to_string()),
     };
-    outcome.with_output_tails(output_tail_to_string(stdout), output_tail_to_string(stderr))
+    PreparedRun {
+        outcome: outcome
+            .with_output_tails(output_tail_to_string(stdout), output_tail_to_string(stderr)),
+        timed_out,
+        started: true,
+    }
 }
 
 #[cfg(windows)]
@@ -552,6 +700,109 @@ mod tests {
         let seen = std::fs::read_to_string(&out)?;
         writeln!(log.file, "seen={seen}")?;
         assert_eq!(seen, "|kept|path");
+        log.succeeded = true;
+        Ok(())
+    }
+
+    /// A contained command runs in its working directory with exactly the
+    /// environment it was given — nothing inherited — and its `finish`
+    /// callback has run by the time the handle resolves.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_contained_command_gets_only_its_own_environment_and_cwd() -> anyhow::Result<()> {
+        let mut log = TestLog::new("contained-env-cwd")?;
+        let dir = tempfile::tempdir()?;
+        // `HOME` is set in every test runner's environment; a contained
+        // command must not inherit it (or anything else).
+        let inherited_home = std::env::var("HOME").unwrap_or_default();
+        let script = "printf '%s|%s|%s' \"$(pwd)\" \"${KEEP:-}\" \"${HOME:-absent}\" > out.txt; \
+                      echo to-stdout; echo to-stderr >&2"
+            .to_string();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let handle = AgentProcessHandle::spawn_contained(
+            ContainedCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), script],
+                cwd: Some(dir.path().to_path_buf()),
+                env: vec![("KEEP".to_string(), "kept".to_string())],
+                timeout: None,
+            },
+            move |outcome| async move {
+                let _ = seen_tx.send(outcome.clone());
+                outcome.process
+            },
+        );
+        let joined = handle.await.map_err(|error| anyhow::anyhow!("{error}"))?;
+        let outcome = seen_rx.await?;
+        writeln!(
+            log.file,
+            "inherited HOME={inherited_home} outcome={outcome:?}"
+        )?;
+        assert!(joined.success && outcome.started && !outcome.timed_out && !outcome.cancelled);
+        assert_eq!(outcome.process.stdout_tail.as_deref(), Some("to-stdout"));
+        assert_eq!(outcome.process.stderr_tail.as_deref(), Some("to-stderr"));
+        let seen = std::fs::read_to_string(dir.path().join("out.txt"))?;
+        let cwd = dir.path().canonicalize()?;
+        assert_eq!(seen, format!("{}|kept|absent", cwd.display()));
+        log.succeeded = true;
+        Ok(())
+    }
+
+    /// A contained command that outlives its timeout is retired, and the
+    /// outcome says it timed out rather than that it failed on its own.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_contained_command_is_retired_at_its_timeout() -> anyhow::Result<()> {
+        let mut log = TestLog::new("contained-timeout")?;
+        let started = std::time::Instant::now();
+        let outcome = run_contained(
+            ContainedCommand {
+                program: "/bin/sh".to_string(),
+                args: vec!["-c".to_string(), "echo begun; sleep 30".to_string()],
+                cwd: None,
+                // The environment is the command's whole environment: it gets
+                // a PATH only because one is given.
+                env: vec![(
+                    "PATH".to_string(),
+                    std::env::var("PATH").unwrap_or_default(),
+                )],
+                timeout: Some(Duration::from_millis(300)),
+            },
+            CancellationToken::new(),
+            TestPhase::default(),
+        )
+        .await;
+        writeln!(
+            log.file,
+            "outcome={outcome:?} elapsed={:?}",
+            started.elapsed()
+        )?;
+        assert!(
+            outcome.timed_out && outcome.started && !outcome.cancelled,
+            "{outcome:?}"
+        );
+        assert!(!outcome.process.success);
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the timeout must retire it"
+        );
+        assert_eq!(outcome.process.stdout_tail.as_deref(), Some("begun"));
+
+        // A program that does not exist starts nothing.
+        let missing = run_contained(
+            ContainedCommand {
+                program: "/nonexistent/interpreter".to_string(),
+                args: Vec::new(),
+                cwd: None,
+                env: Vec::new(),
+                timeout: None,
+            },
+            CancellationToken::new(),
+            TestPhase::default(),
+        )
+        .await;
+        writeln!(log.file, "missing={missing:?}")?;
+        assert!(!missing.started && !missing.process.success);
         log.succeeded = true;
         Ok(())
     }

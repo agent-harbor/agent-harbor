@@ -1,0 +1,600 @@
+#+TITLE: Remote LLM Proxy Milestones
+
+* Document
+:PROPERTIES:
+:status: in_progress
+:last_updated: 2026-10-16
+:current_milestone: M2
+:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 next.
+:next_steps: M1 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q6 and the 407/401 split recorded in M1's Implementation Details), then execute M2: credential injection from the proxy host's registry and capture sessions, hung off remote::server's AuthenticatedDevice (which already carries the Basic user-name as capture_session_id) and the interceptor's AccountCacheCapture rewriting, which the remote listener currently constructs with Default.
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Let `ah <agent>` on any enrolled device route its agent through a long-lived remote llm-api-proxy that injects provider credentials held only on the proxy host; distribute the proxy's name-constrained CA certificate (never its key) verified against a fingerprint vouched for by the Agent Harbor server; authenticate every proxy request with a revocable per-device token before any upstream connection; and fail every launch closed, with no fallback to direct provider access.
+:related_specs: specs/Remote-LLM-Proxy.md, specs/LLM-Request-Capture.md, specs/Credential-Threat-Model.md, specs/Credentials-Management.md, specs/Managed-Agent-Sandbox-Executor.md, specs/3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md, specs/Configuration.md, specs/configuration-keys-inventory.md, specs/REST-Service/API.md, specs/CLI/server.md, specs/CLI/login.md
+:END:
+
+This initiative implements [[file:../specs/Remote-LLM-Proxy.md][specs/Remote-LLM-Proxy.md]]. Today =ah= starts =llm-api-proxy= on the agent's own machine, per session, with a fresh CA, and makes the agent trust it through process-scoped environment variables ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md § Process-Scoped Trust Injection]]). A remote proxy runs as a service on another host, typically the user's Agent Harbor server, and the agents of every device route through it. Devices then hold only a proxy credential; the proxy injects the real provider credential upstream. This is the token-injecting proxy control of [[file:../specs/Credential-Threat-Model.md][Credential-Threat-Model.md]] (T4, T5), applied across a user's devices.
+
+The work proceeds in six milestones:
+
+1. *M0 Foundations*: one source for the intercepted provider hosts, a name-constrained CA (RFC 5280 §4.2.1.10) generated from that source, and the trust environment extracted into a reusable module.
+2. *M1 =llm-api-proxy serve-remote=*: a TLS-first listener with a persistent CA lifecycle, the well-known certificate endpoints, device-token authentication before any upstream dial, and a deny-by-default =CONNECT= policy.
+3. *M2 Credential injection and capture sessions*: upstream credentials from the proxy host's own registry, unconditional replacement of account-bound headers, and per-device capture sessions.
+4. *M3 Server*: device-token issue/list/revoke, a proxy service token, token introspection, and the proxy registration that is the authenticated fingerprint report.
+5. *M4 Client*: the =[llm-proxy]= configuration section and a =RemoteProxyClient= that obtains a token and a verified CA, failing closed on every mismatch.
+6. *M5 Launch integration*: a device-side relay that keeps the token out of the agent's process, =ah-cli= wiring, session metadata, and the end-to-end verification.
+
+Hard rules that apply to every milestone: the CA private key never leaves the proxy host (never served, sent to the server, or logged); every request without a valid device token is rejected before any upstream connection; no proxy failure falls back to direct provider access; tests use generated throwaway CAs, fake keys, simulated providers, =127.0.0.1= and documentation names and ranges (=example.com=, =192.0.2.0/24=), and never print secrets.
+
+** Decisions
+
+The spec leaves the following points open. Each entry records the conservative resolution this plan implements. They are proposals pending confirmation by the spec owner; a change to any of them is reflected in the spec and in the affected milestone before that milestone starts.
+
+- *Q1 Device token validation.* Device tokens are opaque 256-bit random values with the prefix =ahpx_=. The server stores only their SHA-256. The proxy validates a token by server introspection (=POST /api/v1/llm-proxy/tokens/introspect=) authenticated with a scoped proxy service token. Positive results are cached for a short TTL (default 30 s, 0 in tests); negative results are never cached; an unreachable server fails closed.
+- *Q2 Source of upstream credentials.* The proxy resolves upstream credentials from its own host's =ah-credentials= registry. The server's credential vault is zero-knowledge (ciphertext only) and cannot supply plaintext, so the spec's "resolved from the server's credential store" is realised by the proxy host's registry, selected per the device's account and the routing policy.
+- *Q3 Proxy-to-server authentication.* The proxy authenticates to the server with a scoped service token minted by an operator and stored with mode =0600= on the proxy host.
+- *Q4 Fingerprint report.* The proxy pushes ={url, sha256, not_after, rotated_at, name_constraints}= to the server (=PUT /api/v1/llm-proxy/registration=) at start and after every rotation. Devices read it (=GET=) over their authenticated server session; that response is the fingerprint report the spec requires.
+- *Q5 Remote mode selection.* Remote mode is active iff =[llm-proxy] url= is set, or =--llm-api-proxy-url= is given together with a trust anchor (=--llm-proxy-server= or =--llm-proxy-ca-sha256=). A bare =--llm-api-proxy-url= keeps its existing =/prepare-session= behaviour, which benchmarks rely on.
+- *Q6 Device-side relay.* =llm-api-proxy raw-tls-mitm-launch --remote-proxy ...= binds the existing local loopback listener as a relay: no local CA, no TLS termination. The relay adds =Proxy-Authorization= itself on the connection to the remote proxy, so the device token never enters the agent's environment, argv or files. The agent's trust environment points at the verified remote CA certificate. This refines spec step 3 ("points the agent at the proxy ... with the token"): the agent is pointed at the local relay, and only the relay holds the token.
+- *Q7 Base-URL mode.* On the remote listener, base-URL clients use the path prefix =/p/<provider-host>/...=, which selects the upstream host.
+- *Q8 Non-provider =CONNECT=.* The remote proxy answers a =CONNECT= to a host outside its route table with =403= and never dials it. The device relay tunnels non-provider =CONNECT= targets locally, so agent traffic to other hosts does not traverse the remote proxy.
+- *Q9 Intercepted hosts and name constraints.* The intercepted set is the union of the non-forward-only =production_redirect_hosts()= over =AgentSoftware::all()=. The CA's permitted DNS subtrees are that set plus any =--public-name= values; the =iPAddress= subtrees =0.0.0.0/0= and =::/0= are excluded unless an IP public name is explicitly permitted.
+- *Q10 Rotating subscription credentials.* Credentials that rotate on use (OAuth refresh tokens) are refused by the remote proxy with =remote_proxy_rotating_credential_unsupported= until single-holder ownership is designed. The proxy serves static API keys and long-lived issued tokens.
+- *Q11 Go clients on macOS.* Agents affected by Go ignoring =SSL_CERT_FILE= on macOS fail the launch with a diagnostic. The launch never modifies the user's keychain.
+- *Q12 Credential scrubbing.* Remote mode removes operator-exported provider credentials from the agent environment and sets =PROXY_PLACEHOLDER_API_KEY=. The proxy always replaces account-bound headers (including =x-goog-api-key= and the =?key== query parameter) and never forwards a credential presented by the agent.
+- *Q13 Revocation.* Revocation is per device (device id) and per token. A revoked device cannot obtain a new token until it is explicitly allowed again.
+- *Q14 CA rotation.* Rotation takes effect immediately. A configured pin that disagrees with the server report fails closed.
+- *Q15 Capture sessions.* The proxy issues the capture session id (=POST /.well-known/agent-harbor/capture-sessions=, token-authenticated), bound to the device and token. The relay sends =Proxy-Authorization: Basic base64(capture_session_id:token)=. The id is recorded in the AHR =session_metadata.llm_proxy= field.
+- *Q16 Test topology.* Integration tests run the proxy, server, simulated provider and device side as separate processes on separate =127.0.0.1= ports; no network namespace is required.
+
+* Milestones
+
+** M0: Foundations: Intercepted-Host Source, Name-Constrained CA, Trust Environment
+:PROPERTIES:
+:status: completed
+:depends_on:
+:complexity: medium
+:END:
+
+Establish the single source for the provider hosts the remote proxy intercepts, the name-constrained CA generated from it, and a reusable trust-environment module, so later milestones cannot let the route table and the CA constraints drift.
+
+*** Deliverables
+
+- [x] =remote_proxy_intercept_hosts()= in =crates/ah-domain-types/src/agent.rs=: the union of the non-forward-only =production_redirect_hosts()= over =AgentSoftware::all()= (Q9), deduplicated and ordered deterministically.
+- [x] Name-constrained CA module =crates/llm-api-proxy/src/remote/ca.rs=: =generate= (rcgen, permitted DNS subtrees from =remote_proxy_intercept_hosts()= plus =--public-name= values, excluded =iPAddress= =0.0.0.0/0= and =::/0= unless an IP public name is permitted), =fingerprint= (SHA-256 of the DER certificate), =inspect= (parse a PEM into fingerprint, =not_after= and name constraints) and =require_name_constrained= (reject a CA without a critical name-constraints extension or with constraints wider than the intercepted set).
+- [x] =crates/llm-api-proxy/src/trust_env.rs=: the trust-environment builder (=NODE_EXTRA_CA_CERTS=, =SSL_CERT_FILE=, =CURL_CA_BUNDLE=, =CODEX_CA_CERTIFICATE= and the augmented bundle) extracted from =run_raw_tls_mitm_launch= / =write_augmented_ca_bundle= in =main.rs= and used by the existing launch path with unchanged output.
+- [x] =spawn_session_mitm_proxy= in =crates/ah-cli/src/server/in_vm_local_services.rs= derives its host list from the shared source instead of its own hard-coded list.
+
+*** Verification
+
+- test_name: remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks
+  file: crates/llm-api-proxy/tests/remote_proxy_ca.rs
+  description: Generates a throwaway name-constrained CA, signs one leaf for an intercepted host and one for an out-of-scope host (www.example.com), serves each from a loopback TLS server and connects with a rustls client, curl and node, each trusting only that CA; the in-scope leaf is accepted and the out-of-scope leaf is rejected by every stack.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts the in-scope handshake completes and returns the server's response body for each of the three stacks, so a rejection cannot come from a broken trust setup; asserts each out-of-scope failure is a certificate/name-constraint error, not a connection error.
+  negative_control: The same out-of-scope leaf signed by an unconstrained throwaway CA is accepted by all three stacks, showing the rejection comes from the constraint.
+  falsifying_mutation: Omitting the name-constraints extension from generate makes the out-of-scope leaf succeed and turns the test red.
+  allowed_mocks: Loopback TLS servers stand in for provider and non-provider hosts (blast-radius containment, no external network).
+
+- test_name: remote_proxy_intercept_hosts_equal_ca_name_constraints
+  file: crates/llm-api-proxy/src/remote/ca.rs
+  description: The permitted DNS subtrees read back from a generated CA with inspect equal remote_proxy_intercept_hosts() exactly (no public names), and equal that set plus the public name when one is given.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts the intercepted set is non-empty and contains at least one host per provider family present in AgentSoftware::all().
+  negative_control: A forward-only host from production_redirect_hosts() is absent from both the intercepted set and the constraints.
+  falsifying_mutation: Building the constraint list from a separate literal list missing one provider host turns the equality red.
+  allowed_mocks: none
+
+- test_name: name_constrained_ca_excludes_ip_space_unless_permitted
+  file: crates/llm-api-proxy/src/remote/ca.rs
+  description: A generated CA excludes the iPAddress subtrees 0.0.0.0/0 and ::/0 by default; when an IP public name (192.0.2.10) is permitted, that address is permitted and the rest of the IP space stays excluded; require_name_constrained rejects an unconstrained CA.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts the excluded subtree list has exactly the two expected entries in the default case.
+  negative_control: A leaf for 192.0.2.10 verifies under the CA with the IP permitted; a leaf for 192.0.2.11 does not.
+  falsifying_mutation: Dropping the excluded iPAddress subtrees lets a leaf for 192.0.2.11 verify and turns the test red.
+  allowed_mocks: none
+
+- test_name: trust_env_assignments_match_legacy_launch_flags
+  file: crates/llm-api-proxy/src/trust_env.rs
+  description: For the same CA and agent kind, the extracted trust_env builder produces exactly the variable assignments and augmented bundle contents the pre-extraction raw-tls-mitm-launch path produced.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts the assignment set is non-empty and the augmented bundle contains both the system roots marker certificate and the throwaway CA.
+  negative_control: A different throwaway CA changes only the CA-dependent values.
+  falsifying_mutation: Dropping CODEX_CA_CERTIFICATE from the builder turns the comparison red.
+  allowed_mocks: none
+
+*** Key Source Files
+
+- crates/ah-domain-types/src/agent.rs - =AgentSoftware::provider_model()=, =production_redirect_hosts()=, =ProviderHost=; new =remote_proxy_intercept_hosts()=
+- crates/llm-api-proxy/src/remote/ca.rs - new name-constrained CA module
+- crates/llm-api-proxy/src/trust_env.rs - new trust-environment builder
+- crates/llm-api-proxy/src/main.rs - =run_raw_tls_mitm_launch= (now calls =TrustEnv::build=; =write_augmented_ca_bundle= moved to =trust_env.rs=)
+- crates/llm-api-proxy/src/mitm.rs - =generate_ca=, =write_ca_to_dir=
+- crates/ah-cli/src/server/in_vm_local_services.rs - =spawn_session_mitm_proxy=, new =in_vm_capture_route_hosts=
+- crates/ah-cli/src/agent_launchers.rs - =request_capture_ca_injection= now delegates to =TrustEnvFlags::for_agent=
+- crates/llm-api-proxy/src/remote/mod.rs - new =remote= module root
+- crates/llm-api-proxy/tests/remote_proxy_ca.rs - rustls, curl and Node.js handshakes against the name-constrained CA
+
+*** Implementation Details
+
+- =remote_proxy_intercept_hosts()= is sorted and deduplicated (a =BTreeSet=), so it does not depend on the order of =AgentSoftware::all()=. It is re-exported from the =ah-domain-types= crate root.
+- =remote::ca::name_constraints_for(public_names)= is the single function that turns the intercepted set and the public names into the constraint set; =generate= encodes it and =require_name_constrained= checks against it. When an IP public name is given, that address is permitted as a =/32= or =/128= subtree and only the /other/ address family is excluded as a whole, because an excluded =0.0.0.0/0= would override the permit (exclusions win in RFC 5280 §4.2.1.10).
+- =require_name_constrained= accepts a narrower CA (fewer hosts, a subdomain subtree) and rejects: a non-CA certificate, a missing or non-critical extension, no permitted DNS subtree, a DNS subtree outside the intercepted hosts and public names, an IP subtree that is not a permitted single address, an address family that is neither excluded nor restricted, and a permitted subtree of any other kind.
+- The generated CA has =pathLenConstraint= 0 (it can sign leaves only), validity from the start of the previous UTC day to =DEFAULT_CA_VALIDITY_DAYS= (3650) days out, and =O=Agent Harbor=. =fingerprint= is the lowercase hex SHA-256 of the DER certificate. =PublicName=, =IpSubnet= and =NameConstraintSet= serialise to the strings M1 needs for =proxy-ca.json=.
+- =GeneratedCa= now implements =Debug= by hand and redacts =key_pem= / =key_der=, so formatting a CA never prints its signing key (=generated_ca_debug_redacts_private_key= in =remote/ca.rs=).
+- =trust_env.rs= also owns the per-agent flag table (=TrustEnvFlags::for_agent=), moved from =ah-cli='s =request_capture_ca_injection=, so the remote launch in M5 can use the same table. Its test keeps a verbatim copy of the pre-extraction launch block and bundle writer as the oracle and compares every agent kind and every flag combination.
+- =in_vm_local_services= drift: the old hard-coded list routed =api.openai.com=, =api.anthropic.com=, =generativelanguage.googleapis.com= (all in the shared set) plus =api.mistral.ai=, =api.cohere.com= and =api.groq.com=, which no =AgentSoftware= bundles and which the in-VM env reaches only through base-URL variables. It lacked the rest of the shared set (=chatgpt.com=, =api2.cursor.sh=, the Cloud Code hosts, the Grok hosts, =opencode.ai=). The route table is now =remote_proxy_intercept_hosts()= plus those three base-URL-only hosts as an explicit, documented extension: no host that was captured stops being captured, and the shared-set hosts that were tunnelled uncaptured are now captured, which is the service's purpose. Forward-only OAuth hosts stay tunnelled, as before.
+- Node.js reports a name-constraint violation with the error code =UNSPECIFIED= (its fallback for X.509 verification errors it has no name for) and OpenSSL's "permitted subtree violation" message; curl exits 60 with the same OpenSSL text; rustls reports =NameConstraintViolation=. The integration test asserts the stack-specific diagnostic for each. A missing curl or node is recorded through =ci_skip_tracker::record_skipped_test= while the rustls variant still runs.
+
+** M1: llm-api-proxy serve-remote
+:PROPERTIES:
+:status: completed
+:depends_on: M0
+:complexity: large
+:END:
+
+Add the =serve-remote= subcommand: a TLS-first listener that intercepts only routed provider hosts, persists and rotates its CA on the proxy host, publishes the certificate, and authenticates every request before any upstream connection.
+
+*** Deliverables
+
+- [x] =serve-remote= in the =llm-api-proxy= clap =Commands=: a listener that terminates TLS on its own certificate before reading the proxy request, then serves =CONNECT= (with interception of routed hosts) and base-URL requests.
+- [x] CA lifecycle in a state directory: =ca.pem=, =ca-key.pem= (mode =0600=) and =ca.json= generated on first start, reused afterwards, and replaced by =llm-api-proxy serve-remote rotate-ca= (new key, new =rotated_at=); the key is never logged or served.
+- [x] Well-known endpoints =GET /.well-known/agent-harbor/proxy-ca.pem= and =GET /.well-known/agent-harbor/proxy-ca.json= (={sha256, not_after, name_constraints, rotated_at}=), served without a token.
+- [x] =DeviceTokenVerifier= trait with a static verifier (token list file) for local use and tests; =407= for a missing =Proxy-Authorization=, =401= for an unknown token, both before any upstream dial.
+- [x] =ConnectPolicy::DenyUnrouted= for the remote listener (=403= without dialing for non-provider targets, Q8); the local =raw-tls-mitm= passthrough behaviour (=tunnel_unconfigured_connect=) is unchanged.
+- [x] Base-URL routing by path prefix =/p/<provider-host>/...= (Q7), refusing hosts outside the route table.
+
+*** Verification
+
+- test_name: serve_remote_generates_ca_once_with_0600_key_and_never_serves_key
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: Starts serve-remote on a fresh state directory, restarts it, and checks that the CA files are created once (same fingerprint after restart), ca-key.pem has mode 0600, and neither the well-known endpoints, any other path, nor the captured log output contain the key material.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts ca-key.pem exists and parses as a private key matching ca.pem before scanning responses and logs for it.
+  negative_control: The certificate PEM is found in the proxy-ca.pem response, proving the scan reads real response bodies.
+  falsifying_mutation: Concatenating the key into the proxy-ca.pem response, or creating the key with the default umask, turns the test red.
+  allowed_mocks: none
+
+- test_name: serve_remote_ca_json_matches_served_pem
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: The sha256, not_after and name_constraints in proxy-ca.json equal the values computed by inspect over the proxy-ca.pem body.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts the name_constraints list is non-empty and the sha256 is 64 hex characters.
+  negative_control: The fingerprint of an unrelated throwaway CA differs from the reported value.
+  falsifying_mutation: Hashing the PEM text instead of the DER certificate makes the values disagree.
+  allowed_mocks: none
+
+- test_name: serve_remote_rejects_missing_and_unknown_token_before_upstream_connection
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: With a loopback simulated provider that counts accepted TCP connections, CONNECT and base-URL requests without Proxy-Authorization get 407 and with an unknown token get 401, and the provider's connection count stays zero.
+  status: passing 2026-10-16
+  vacuity_guard: A follow-up request with a valid static token reaches the provider and increments its count to one.
+  negative_control: The valid-token request succeeds with the provider's response body.
+  falsifying_mutation: Dialing the upstream before checking the token makes the connection count non-zero and turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator (start_upstream_https pattern) instead of real providers (external determinism, no metered API calls).
+
+- test_name: serve_remote_refuses_unrouted_connect_without_dialing
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: An authenticated CONNECT to a loopback listener that is not in the route table returns 403 and that listener records no accepted connection.
+  status: passing 2026-10-16
+  vacuity_guard: The decoy listener is verified reachable directly before the test request.
+  negative_control: An authenticated CONNECT to a routed host succeeds.
+  falsifying_mutation: Using the passthrough policy on the remote listener makes the decoy accept a connection.
+  allowed_mocks: Loopback decoy listener stands in for an arbitrary non-provider host (blast-radius containment).
+
+- test_name: raw_tls_mitm_local_connect_passthrough_unchanged
+  file: crates/llm-api-proxy/tests/raw_tls_mitm.rs
+  description: The local raw-tls-mitm listener still tunnels an unconfigured CONNECT target to the destination as before the policy refactor.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts bytes written through the tunnel arrive at the loopback destination and the reply arrives back.
+  negative_control: The remote listener in the same build refuses the same target (covered by serve_remote_refuses_unrouted_connect_without_dialing).
+  falsifying_mutation: Defaulting the local listener to DenyUnrouted turns the test red.
+  allowed_mocks: Loopback destination listener (blast-radius containment).
+
+- test_name: serve_remote_connect_over_tls_intercepts_routed_host
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: A client speaking TLS to the listener, then CONNECT with a valid token to a routed host, then TLS to that host trusting only the proxy CA, reaches the simulated provider through interception.
+  status: passing 2026-10-16
+  vacuity_guard: The provider receives the exact request path and body; the client sees the provider's response.
+  negative_control: A plaintext (non-TLS) CONNECT to the listener is refused.
+  falsifying_mutation: Skipping the listener's TLS layer makes the plaintext negative control succeed.
+  allowed_mocks: Loopback HTTPS provider simulator with the routed host name resolved to 127.0.0.1 by the test client (external determinism).
+
+- test_name: serve_remote_base_url_prefix_routes_to_provider_host
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: A base-URL request to /p/<routed-host>/v1/messages with a valid token is forwarded to that provider host with the prefix stripped; /p/www.example.com/ is refused.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts the provider sees path /v1/messages and the forwarded body.
+  negative_control: The unrouted prefix returns an error and the provider count is unchanged.
+  falsifying_mutation: Forwarding the unstripped path makes the provider see /p/... and turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism).
+
+- test_name: serve_remote_rotate_ca_changes_fingerprint_and_rotated_at
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: rotate-ca on the state directory produces a new key and certificate; after restart proxy-ca.json reports a different sha256 and a later rotated_at, and intercepted leaves chain to the new CA.
+  status: passing 2026-10-16
+  vacuity_guard: Asserts both fingerprints are well-formed and the new key file differs from the old one.
+  negative_control: A restart without rotate-ca keeps the fingerprint.
+  falsifying_mutation: Regenerating the certificate from the old key leaves the key unchanged and fails the key-differs assertion.
+  allowed_mocks: none
+
+- test_name: serve_remote_reloads_rotated_ca_without_restart
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: rotate-ca on the state directory of a running serve-remote makes its next connections serve the new CA (proxy-ca.pem equals the new ca.pem, proxy-ca.json reports the new sha256) without a restart (Q14, rotation takes effect immediately).
+  status: passing 2026-10-16
+  vacuity_guard: proxy-ca.json is fetched before the rotation and its sha256 recorded, so the comparison is against the CA the process actually served.
+  negative_control: A listener handshake trusting only the old CA fails after the rotation.
+  falsifying_mutation: Building the listener's TLS acceptor once at bind time (no reload on a changed ca.json) keeps serving the old CA and turns the test red.
+  allowed_mocks: none
+
+- test_name: serve_remote_connect_tunnel_is_bound_to_its_connect_host
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: Inside an authenticated CONNECT tunnel to api.anthropic.com, an HTTP/1.1 request whose Host names another routed provider host or an unrouted host, an HTTP/2 stream whose :authority names another routed host, an absolute-form target naming a loopback decoy, and a tunnel whose TLS SNI names another routed host (with the tunnel's own Host) all fail without reaching anything upstream (421 for the host mismatches).
+  status: passing 2026-10-16
+  vacuity_guard: The second provider host is routed to the same counting simulator, so a misdirected request that was forwarded would be counted; the h2 cases assert ALPN h2 was negotiated.
+  negative_control: Each host's own tunnel is served (HTTP/1.1 to the second host, h2 to the first), and the provider count ends at exactly two.
+  falsifying_mutation: Not binding the tunnel to its CONNECT host (no tunnel_host on the interceptor context) serves the other routed host's request; dropping only the SNI check serves the SNI-mismatched tunnel.
+  allowed_mocks: Loopback HTTPS provider simulator and loopback decoy listener (external determinism, blast-radius containment).
+
+- test_name: serve_remote_refuses_unauthenticated_request_before_reading_its_body
+  file: crates/llm-api-proxy/tests/serve_remote.rs
+  description: A base-URL request that announces an 8 MB body and sends none of it is answered 407 (no token) or 401 (unknown token) at once, so the proxy authenticates on the head and never buffers an unauthenticated body.
+  status: passing 2026-10-16
+  vacuity_guard: The provider count stays zero for both refused requests.
+  negative_control: A valid-token request is forwarded with its body intact.
+  falsifying_mutation: Reading the body before authenticating makes the refused requests wait for the body and the test time out.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism).
+
+*** Key Source Files
+
+- crates/llm-api-proxy/src/main.rs - clap =Commands=; new =ServeRemote= and =RotateCa=
+- crates/llm-api-proxy/src/mitm.rs - =TlsMitmProxy::bind=, =handle_connect_proxy_connection=, =handle_raw_tls_connection=, =tunnel_unconfigured_connect=, =issue_server_certificate=
+- crates/llm-api-proxy/src/remote/mod.rs - new =serve-remote= listener, =DeviceTokenVerifier=, =ConnectPolicy=
+- crates/llm-api-proxy/src/remote/ca.rs - CA state directory and rotation
+- crates/llm-api-proxy/src/remote/server.rs - new =serve-remote= listener (=RemoteProxyServer=, =RouteOverride=, =remote_routes=, =split_provider_prefix=)
+- crates/llm-api-proxy/src/remote/auth.rs - new =DeviceTokenVerifier=, =StaticTokenVerifier=, =proxy_credentials=, =authenticate=
+- crates/llm-api-proxy/src/remote/state.rs - new CA state directory (=CaStateDir=, =CaMetadata=, =ProxyCa=)
+- crates/llm-api-proxy/tests/serve_remote.rs - new integration tests
+- crates/llm-api-proxy/tests/raw_tls_mitm.rs - local passthrough regression
+- specs/LLM-Request-Capture.md - § Remote proxy service (=llm-api-proxy serve-remote=) documents the CLI
+
+*** Implementation Details
+
+- *Module layout.* =remote/state.rs= owns the CA state directory, =remote/auth.rs= device authentication, =remote/server.rs= the listener; =remote/ca.rs= (M0) is reused unchanged for generation, fingerprinting, inspection and =require_name_constrained=. =main.rs= only parses =serve-remote= / =serve-remote rotate-ca= and calls the library.
+- *=rotate-ca= placement.* It is a subcommand of =serve-remote= (=llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...=) rather than a top-level =llm-api-proxy rotate-ca=, keeping the remote proxy's operator surface under one command. =--public-name= is required on rotation so the new CA's constraints are stated explicitly rather than inferred from the old certificate.
+- *mitm.rs changes (minimal).* =TlsMitmProxy::bind= is split into a listener-independent =MitmInterceptor= (interception acceptor + shared per-connection context; =from_config= / =from_config_with_ca=) and the TCP listener, with no behaviour change. =ConnectPolicy= (=TunnelUnrouted= / =DenyUnrouted=) and =decide_connect= replace the inline route check in =handle_connect_proxy_connection=, which passes =TunnelUnrouted=. =handle_http11_connection= is split so =handle_http11_request= can serve a request the remote listener already read and re-addressed. A context flag =pin_upstream_origin= (set only by the remote listener) refuses any request whose upstream URL leaves its route's origin (absolute-form or scheme-relative targets): an authenticated device must not be able to steer the proxy, and in M2 its injected credentials, to an arbitrary host. The local listener keeps its historical behaviour (=raw_tls_mitm_local_connect_passthrough_unchanged= and the existing =raw_tls_mitm= suite).
+- *Listener flow.* TLS handshake (30 s timeout; leaf for the public names, ALPN =http/1.1=) -> one HTTP/1.1 request head (=read_http11_head=; head and body share a 120 s read deadline; =400= / =408= on failure) -> well-known GETs (no token) -> =authenticate= on the head -> body (=read_http11_body=, only after authentication, so an unauthenticated client cannot make the proxy buffer up to 16 MB) -> =CONNECT= (=decide_connect= with =DenyUnrouted=; =Intercept= -> =200= and =MitmInterceptor::serve_connect_tunnel= on the TLS stream, so the client nests a second TLS session for the provider host inside the listener's) or base-URL (=/p/<host>/<path>=). Inner tunnels offer h2 and HTTP/1.1. One request per listener connection, as in the local MITM's HTTP/1.1 path (=connection: close=).
+- *Tunnel binding.* =serve_connect_tunnel= sets =MitmProxyContext::tunnel_host= to the =CONNECT= host: an inner TLS SNI for another host closes the connection, and an inner request whose =Host= / =:authority= names another host (routed or not) is answered =421 Misdirected Request= (RFC 9110 §15.5.20, which also tells a client that coalesced the request to retry on a fresh connection) and never forwarded. Without it a device authenticated for one =CONNECT= target could reach every other routed host through the same tunnel. The local listener leaves =tunnel_host= unset.
+- *Status codes.* Missing =Proxy-Authorization= -> =407= with =Proxy-Authenticate: Bearer realm="agent-harbor-llm-proxy"=; malformed (bad scheme, bad base64, empty, over 1024 bytes, non-printable, duplicate header) or rejected (unknown / revoked / expired) -> =401= with =WWW-Authenticate=; verifier error -> =503=. This follows this milestone's deliverable (=407= missing, =401= unknown) for both =CONNECT= and base-URL mode, so a client can tell "no credential sent" (a relay fault) from "credential refused"; the alternative of keying the code on the mode instead (=407= for every =CONNECT= failure, =401= for every base-URL failure) was considered and not adopted. Unrouted =CONNECT= / unrouted =/p/= host -> =403=; base-URL path without the prefix or escaping the origin -> =404=; an inner tunnel request for another host -> =421=.
+- *=DeviceTokenVerifier=.* =fn verify(&self, &DeviceToken) -> BoxFuture<Result<TokenVerdict, VerifierError>>= (object-safe, =Send + Sync=), =TokenVerdict::{Accepted(DeviceIdentity), Rejected(Unknown|Revoked|Expired)}=, =VerifierError::Unavailable= -> fail closed. M3's server-introspection verifier implements the same trait (it can read the token through =DeviceToken::expose=). =DeviceToken= and =ProxyCredentials= redact the token in =Debug=; the token is never logged.
+- *Static token file.* One =<64 lowercase hex sha256> <device-id>= per line, =#= comments; duplicates and malformed lines are refused at start. Lookup is by digest only.
+- *=Proxy-Authorization= forms.* =Bearer <token>= and =Basic base64(<capture-session-id>:<token>)= (Q15); the user-name part is parsed into =AuthenticatedDevice::capture_session_id= but not validated until M2.
+- *CA state directory.* =load= (and generation/rotation) refuse a state directory writable by group or others or owned by another user (whoever can replace the key and certificate there controls the CA); =ca-key.pem= is opened =O_NOFOLLOW= and checked through the descriptor (regular file, owned by the effective user, no group/other bits); =ca.pem= must be exactly one =CERTIFICATE= PEM block, because it is served verbatim and certificate parsing alone skips a key block pasted next to it. First start generates =ca-key.pem= (=0600=), =ca.pem= (=0644=) and =ca.json= (=serde= =CaMetadata=, =deny_unknown_fields=); the directory is created =0700= when the proxy creates it. Each file is written to a fresh =O_EXCL= temp file at its final mode, synced and renamed into place, key first and =ca.json= last. =load= refuses: a partial directory (no silent regeneration over a pinned CA; =rotate-ca= recovers it), a key with group/other bits, a key that is not the certificate's (SPKI comparison), a certificate failing =require_name_constrained= against the configured public names or not permitting one of them, and a =ca.json= whose =sha256=, =not_after= or =name_constraints= differ from the certificate. =rotated_at= is the generation time and strictly increases across rotations even within clock resolution.
+- *Live reload.* Each new connection compares the on-disk =ca.json= with the CA in use; on a change it reloads the whole directory through =load= (fully re-checked) and rebuilds the listener acceptor and interceptor. A state that does not load (for example a rotation caught between its renames) keeps the current CA and logs why, and is retried on the next connection.
+- *Routes.* =remote_routes= maps every =remote_proxy_intercept_hosts()= entry to =https://<host>=; =--route HOST=URL= can only override an existing entry (=RouteNotIntercepted= otherwise). Startup also checks every routed host is permitted by the loaded CA.
+- *Extension points for M2.* Credential injection plugs into the interceptor's =AccountCacheCapture= (currently =Default= in =Generation::build=) or a successor fed by =AuthenticatedDevice=; capture-session issuance is a new well-known route next to the CA endpoints, and per-session logging can use the interceptor's =capture_tx= / =event_tx= sinks.
+- *Review hardening.* The review added the tunnel binding, authentication on the request head, and the state-directory / =ca.pem= checks above, with =serve_remote_connect_tunnel_is_bound_to_its_connect_host=, =serve_remote_refuses_unauthenticated_request_before_reading_its_body= and the =remote/state.rs= unit tests =load_refuses_ca_pem_carrying_anything_but_the_certificate= and =load_refuses_symlinked_key_and_group_writable_state_dir=. Each was checked to fail with its fix removed.
+- *Mutation checks run.* Bypassing =authenticate= and dialing a base-URL request before authenticating each made =serve_remote_rejects_missing_and_unknown_token_before_upstream_connection= fail (provider count non-zero); concatenating the key into the =proxy-ca.pem= response made =serve_remote_generates_ca_once_with_0600_key_and_never_serves_key= fail; never reloading a changed =ca.json= made =serve_remote_reloads_rotated_ca_without_restart= fail. Passing =TunnelUnrouted= on the remote listener made =serve_remote_refuses_unrouted_connect_without_dialing= fail (the decoy's =CONNECT= got =200=); passing =DenyUnrouted= on the local listener made =raw_tls_mitm_local_connect_passthrough_unchanged= fail (=403=); writing =ca-key.pem= at =0644= made =serve_remote_generates_ca_once_with_0600_key_and_never_serves_key= fail. The remote listener routes =ConnectDecision::Tunnel= through =tunnel_unconfigured_connect= rather than mapping it to =403=, so the policy value is the single control the first mutation exercises.
+- *Additional unit tests.* =remote/state.rs= (foreign key, mismatched metadata, unpermitted public name, partial state, group-readable key, monotonic =rotated_at=, extra PEM blocks in =ca.pem=, symlinked key, group-writable state directory), =remote/auth.rs= (header forms, malformed headers, redacted =Debug=, digest-only lookup, token-file validation), =remote/server.rs= (prefix splitting and origin-escape refusal, route table equals the intercepted set, override validation).
+
+** M2: Credential Injection and Capture Sessions on the Proxy
+:PROPERTIES:
+:status: planned
+:depends_on: M1
+:complexity: large
+:END:
+
+Inject upstream credentials from the proxy host's registry, never forwarding what the agent sends, and attribute captured traffic to device-scoped capture sessions.
+
+*** Deliverables
+
+- [ ] Move the provider-header mapping (=proxy_headers_for_credential= and the =codex_=/=qwen_=/=grok_proxy_credential_info= helpers in =ah-cli=) into =crates/ah-credentials= as =provider_headers=, used by both =ah-cli= and the proxy.
+- [ ] =RegistryCredentialSource=: resolves the account for a request from the proxy host's =AccountRegistry= (=resolve_account= / =read_credentials=) per the routing policy (Q2), and refuses rotating credentials with =remote_proxy_rotating_credential_unsupported= (Q10).
+- [ ] Strip every account-bound header and query credential (=ACCOUNT_BOUND_HEADERS=, =x-goog-api-key=, =?key==) at the h1, h2 and WebSocket rewrite sites and replace them with the injected credential (Q12).
+- [ ] =POST /.well-known/agent-harbor/capture-sessions= (token-authenticated) issuing capture session ids bound to the device and token; =Proxy-Authorization: Basic base64(capture_session_id:token)= accepted; a per-capture-session log (Q15).
+
+*** Verification
+
+- test_name: remote_injection_replaces_placeholder_and_never_forwards_agent_credential
+  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) Requests carrying the placeholder, and requests carrying a fake agent-supplied key in Authorization, x-api-key, x-goog-api-key and ?key=, all reach the simulated provider with only the proxy-host credential.
+  status: pending
+  vacuity_guard: Asserts the provider saw the injected fake key on every request and the request count equals the number sent.
+  negative_control: The agent-supplied fake key never appears in any provider-side header, query string or body.
+  falsifying_mutation: Skipping the ?key= query rewrite lets the agent key reach the provider and turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator recording received headers (external determinism, no metered API calls).
+
+- test_name: remote_injection_resolves_account_from_proxy_host_registry
+  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) With a temporary registry holding two fake accounts, the account selected for the device is the one injected; switching the selection changes the injected credential.
+  status: pending
+  vacuity_guard: Asserts the two fake keys differ and each appears at the provider in its phase.
+  negative_control: A device with no permitted account is refused before any upstream connection.
+  falsifying_mutation: Always taking the first registry account makes the second phase inject the wrong key.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism).
+
+- test_name: remote_injection_refuses_rotating_token_account
+  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) An account whose credential is an OAuth refresh-token login is refused with remote_proxy_rotating_credential_unsupported and no upstream connection.
+  status: pending
+  vacuity_guard: Asserts the error code appears in the response and the provider connection count stays zero.
+  negative_control: A static API key account on the same proxy is served.
+  falsifying_mutation: Treating refresh-token credentials as static injects them and turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism).
+
+- test_name: capture_session_rejected_for_other_devices_token
+  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) A capture session id issued to device A is refused when presented with device B's valid token.
+  status: pending
+  vacuity_guard: Asserts device A's own token with the same id is accepted.
+  negative_control: Device B with its own newly issued capture session is accepted.
+  falsifying_mutation: Validating only the token, not the binding, accepts device B and turns the test red.
+  allowed_mocks: Static device-token verifier with two fake tokens (the server verifier is covered in M3).
+
+- test_name: remote_capture_log_attributes_requests_to_capture_session
+  description: (Planned file: crates/llm-api-proxy/tests/remote_injection.rs.) Requests sent under two capture sessions are written to the per-session logs, each log holding only its own requests, with credentials redacted.
+  status: pending
+  vacuity_guard: Asserts each log contains the exact number of requests sent in its session.
+  negative_control: No injected credential or token appears in either log.
+  falsifying_mutation: Logging to a single shared file mixes the sessions and turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism).
+
+- test_name: provider_headers_match_legacy_ah_cli_mapping
+  description: (Planned file: crates/ah-credentials/src/provider_headers.rs.) For each agent kind and fake credential shape, provider_headers in ah-credentials yields the same headers as the former ah-cli proxy_headers_for_credential mapping.
+  status: pending
+  vacuity_guard: Asserts every case yields at least one header.
+  negative_control: A credential for a different provider does not produce the case's headers.
+  falsifying_mutation: Dropping the chatgpt-account-id header for Codex turns the comparison red.
+  allowed_mocks: none
+
+*** Key Source Files
+
+- crates/ah-credentials/src/provider_headers.rs - new shared provider-header mapping
+- crates/ah-credentials/src/references.rs - =resolve_account=, =read_credentials=
+- crates/llm-api-proxy/src/account_cache.rs - =ACCOUNT_BOUND_HEADERS=, =AccountCacheCapture::rewrite=
+- crates/llm-api-proxy/src/mitm.rs - h1/h2/WebSocket rewrite sites, =should_forward_request_header=
+- crates/llm-api-proxy/src/remote/injection.rs - new =RegistryCredentialSource=
+- crates/llm-api-proxy/src/remote/capture.rs - new capture-session endpoint and logs
+- crates/ah-cli/src/agent/start.rs - =proxy_headers_for_credential= call sites
+- crates/llm-api-proxy/tests/remote_injection.rs - new integration tests
+
+** M3: Server: Device Tokens, Introspection, and Proxy Registration
+:PROPERTIES:
+:status: planned
+:depends_on: M2
+:complexity: large
+:END:
+
+Add the server side: device proxy tokens, the proxy service token, introspection, and the registration that carries the authenticated fingerprint report; and connect the proxy to it.
+
+*** Deliverables
+
+- [ ] SQLite and PostgreSQL migrations for device tokens (SHA-256 only), device revocation state, proxy service tokens and proxy registrations.
+- [ ] Contract types in =crates/ah-rest-api-contract= and handlers: device tokens issue/list/revoke, device revoke/allow (Q13), service-token mint, =POST /api/v1/llm-proxy/tokens/introspect= (service token only), =PUT=/=GET /api/v1/llm-proxy/registration= (Q4).
+- [ ] OpenAPI (=public-repo/api/openapi.json=) and =specs/REST-Service/API.md= updated.
+- [ ] Proxy side: =ServerIntrospectionVerifier= (positive TTL cache, no negative caching, fail closed when the server is unreachable, Q1) and registration push at start and after rotation; service token read from a =0600= file (Q3).
+- [ ] =ah servers proxy ...= CLI for token issue/list/revoke, device revoke/allow and service-token minting.
+
+*** Verification
+
+- test_name: llm_proxy_device_token_issue_list_revoke_roundtrip
+  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) An enrolled device issues a token (returned once, ahpx_ prefix), lists it without the secret, revokes it, and introspection then reports it inactive; the database holds only the SHA-256.
+  status: pending
+  vacuity_guard: Asserts introspection reports the token active before revocation.
+  negative_control: A second device's token remains active after the first is revoked.
+  falsifying_mutation: Storing the plaintext token makes the database scan find it and turns the test red.
+  allowed_mocks: none (RestHarness runs the real server on loopback)
+
+- test_name: llm_proxy_introspection_requires_service_token_and_reports_revocation
+  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) Introspection without credentials, with a device session, or with a device token is refused; with the service token it reports device id and active state, flipping to inactive after revocation.
+  status: pending
+  vacuity_guard: Asserts the active response carries the expected device id.
+  negative_control: An unknown token introspects as inactive, not as an error that a client could treat as transient.
+  falsifying_mutation: Accepting any authenticated caller on introspect lets the device session through and turns the test red.
+  allowed_mocks: none
+
+- test_name: llm_proxy_revoked_device_cannot_reissue_until_allowed
+  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) After device revocation, issuing a new token for that device is refused and existing tokens are inactive; after allow, issuing succeeds.
+  status: pending
+  vacuity_guard: Asserts issue succeeded before revocation.
+  negative_control: Another device can issue throughout.
+  falsifying_mutation: Revoking only existing tokens without recording the device state lets re-issue succeed.
+  allowed_mocks: none
+
+- test_name: llm_proxy_registration_writable_only_by_service_token_and_readable_by_devices
+  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) PUT registration succeeds with the service token and is refused with a device session; GET by an enrolled device returns the pushed url, sha256, not_after, rotated_at and name_constraints; GET without a session is refused.
+  status: pending
+  vacuity_guard: Asserts every field of the GET response equals the pushed value.
+  negative_control: A second PUT after a rotation replaces the fingerprint seen by devices.
+  falsifying_mutation: Allowing device sessions to PUT turns the refusal assertion red.
+  allowed_mocks: none
+
+- test_name: server_introspection_verifier_caches_within_ttl_and_fails_closed_when_server_unreachable
+  description: (Planned file: crates/llm-api-proxy/tests/server_introspection_verifier.rs.) Against a real server on loopback, a valid token introspects once within the TTL, re-introspects after it, an invalid token is re-checked on every request, revocation is seen after the TTL, and with the server stopped every request is refused.
+  status: pending
+  vacuity_guard: Asserts the server's introspection request count for each phase.
+  negative_control: With TTL 0 every request introspects.
+  falsifying_mutation: Caching negative results, or accepting on a connection error, turns the respective assertion red.
+  allowed_mocks: none (RestHarness server on loopback; time advanced through an injected clock to avoid sleeps, justified as duration reduction)
+
+*** Key Source Files
+
+- crates/ah-local-db/migrations - new SQLite migration (and =postgres/= counterpart)
+- crates/ah-rest-api-contract/src/llm_proxy.rs - new contract types
+- crates/ah-rest-server/src/handlers/llm_proxy.rs - new handlers
+- crates/ah-rest-server/src/server.rs - router
+- crates/ah-rest-server/src/auth.rs - =Claims=, service-token scope
+- crates/ah-rest-server/src/enrollment/tokens.rs - token-handling precedent
+- crates/llm-api-proxy/src/remote/server_verifier.rs - new =ServerIntrospectionVerifier= and registration push
+- crates/ah-cli/src/server_catalog.rs - =ah servers= command family
+- public-repo/api/openapi.json, specs/REST-Service/API.md
+
+** M4: Client: Configuration and RemoteProxyClient
+:PROPERTIES:
+:status: planned
+:depends_on: M3
+:complexity: medium
+:END:
+
+Give =ah= a configuration section and a client that obtains a device token and a verified CA certificate, failing closed with typed errors.
+
+*** Deliverables
+
+- [ ] =[llm-proxy]= section (=url=, =server=, =ca-sha256=) in =crates/ah-config-types=, =config-core= =SchemaRoot= (unknown keys rejected), =specs/Configuration.md= and =specs/configuration-keys-inventory.md=; =just regen-config-schema= if mirrored.
+- [ ] Flags =--llm-proxy-server= and =--llm-proxy-ca-sha256=; remote mode selection per Q5.
+- [ ] =RemoteProxyClient=: device token cache (mode =0600=, issued once and reused), CA fetch without sending the token, fingerprint check against the pin and the server report (Q14), =require_name_constrained=, verified-certificate cache refetched on rotation, capture-session request.
+- [ ] Typed fail-closed errors (unreachable proxy, unreachable server, fingerprint mismatch, pin/report disagreement, unconstrained CA, token refused).
+
+*** Verification
+
+- test_name: llm_proxy_config_section_validates_and_rejects_unknown_keys
+  description: (Planned file: crates/ah-config-types/src/llm_proxy.rs.) A valid [llm-proxy] section parses into url, server and ca-sha256; an unknown key, a malformed URL and a non-hex ca-sha256 are rejected.
+  status: pending
+  vacuity_guard: Asserts all three parsed values in the valid case.
+  negative_control: A configuration without the section parses with remote mode off.
+  falsifying_mutation: Removing deny_unknown_fields accepts the unknown key.
+  allowed_mocks: none
+
+- test_name: remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch
+  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) When the proxy serves a CA whose fingerprint differs from the server report, the client returns the fingerprint-mismatch error and writes nothing to the CA cache.
+  status: pending
+  vacuity_guard: Asserts the matching case succeeds and populates the cache first.
+  negative_control: The matching CA is accepted.
+  falsifying_mutation: Skipping the comparison accepts the tampered certificate.
+  allowed_mocks: none (real serve-remote and RestHarness server on loopback)
+
+- test_name: remote_proxy_ca_pin_must_agree_with_server_report
+  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) A configured ca-sha256 that disagrees with the server report fails closed even when it matches the served certificate.
+  status: pending
+  vacuity_guard: Asserts a pin equal to both succeeds.
+  negative_control: Without a pin, the server report alone is used.
+  falsifying_mutation: Letting the pin override the report accepts the disagreement.
+  allowed_mocks: none
+
+- test_name: remote_proxy_ca_refuses_unconstrained_ca_even_when_fingerprint_matches
+  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) A proxy serving an unconstrained throwaway CA, with a server report matching it, is refused with the unconstrained-CA error.
+  status: pending
+  vacuity_guard: Asserts the fingerprints match, so the refusal can only come from the constraint check.
+  negative_control: A constrained CA with a matching report is accepted.
+  falsifying_mutation: Removing the require_name_constrained call accepts the unconstrained CA.
+  allowed_mocks: none
+
+- test_name: remote_proxy_ca_cache_refetches_after_rotation
+  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) After rotate-ca and the registration push, the next client call refetches and caches the new certificate; without rotation the cache is used without a fetch.
+  status: pending
+  vacuity_guard: Asserts the proxy's well-known request count in each phase.
+  negative_control: An unchanged report leads to no fetch.
+  falsifying_mutation: Comparing only the cache timestamp, not the fingerprint, keeps the old certificate.
+  allowed_mocks: none
+
+- test_name: remote_proxy_ca_fetch_never_sends_device_token
+  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) The requests to the well-known CA endpoints carry no Proxy-Authorization, Authorization or token query parameter.
+  status: pending
+  vacuity_guard: Asserts the recorded well-known request list is non-empty.
+  negative_control: The capture-session request does carry the token.
+  falsifying_mutation: Reusing the authenticated client for the CA fetch turns the test red.
+  allowed_mocks: none
+
+- test_name: remote_proxy_token_store_is_owner_only_and_reissues_once
+  description: (Planned file: crates/ah-cli/tests/remote_proxy_client.rs.) The token cache file is created with mode 0600; repeated launches reuse the cached token; after server-side revocation the client issues exactly one new token.
+  status: pending
+  vacuity_guard: Asserts the server's issue count in each phase.
+  negative_control: A revoked device (not just a revoked token) cannot re-issue and fails closed.
+  falsifying_mutation: Issuing a token on every launch makes the issue count grow.
+  allowed_mocks: none
+
+*** Key Source Files
+
+- crates/ah-config-types/src/llm_proxy.rs - new =[llm-proxy]= section
+- crates/config-core/src/schema.rs - =SchemaRoot=
+- crates/ah-cli/src/config.rs - =Config=
+- crates/ah-cli/src/llm_proxy_client.rs - new =RemoteProxyClient=
+- crates/ah-cli/src/credentials/sync.rs - =resolve_sync_target= server-auth pattern
+- crates/ah-device-id - =DeviceId::for_host=
+- specs/Configuration.md, specs/configuration-keys-inventory.md
+
+** M5: Launch Integration and End-to-End Verification
+:PROPERTIES:
+:status: planned
+:depends_on: M4
+:complexity: large
+:END:
+
+Wire remote mode into =ah <agent>=: the device relay, the agent environment, session metadata and documentation, verified end to end.
+
+*** Deliverables
+
+- [ ] Device relay mode =raw-tls-mitm-launch --remote-proxy ...= (Q6): loopback relay, no local CA, adds =Proxy-Authorization= itself, tunnels non-provider =CONNECT= locally (Q8).
+- [ ] =ah-cli= wiring in =agent_launchers.rs= and =agent/start.rs= that applies remote mode independently of =--no-monitoring=, scrubs operator-exported provider credentials and sets =PROXY_PLACEHOLDER_API_KEY= (Q12), fails on affected Go agents on macOS (Q11), and fails the launch on any proxy error with no fallback.
+- [ ] =AH_RECORD_LLM_PROXY= recorded as =session_metadata.llm_proxy= in the AHR recording (Q15).
+- [ ] A probe agent binary for the end-to-end tests that reports its environment, argv and files touched.
+- [ ] Documentation: =specs/Credentials-Management.md=, =specs/LLM-Request-Capture.md=, the CLI specs, and the status of =specs/Remote-LLM-Proxy.md=.
+
+*** Verification
+
+- test_name: e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated
+  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) With a real server, serve-remote and a simulated provider on loopback, ah launches the probe agent in remote mode; the provider sees the proxy-host credential, the agent's environment holds only the placeholder and neither the device token nor the real secret; direct requests without a token and with a bogus token are rejected with the provider's request count unchanged; a wrong ca-sha256 pin fails the launch before the agent starts.
+  status: pending
+  vacuity_guard: Asserts the provider received exactly one request carrying the fake real key, and the probe agent's report is present and non-empty.
+  negative_control: The wrong-pin launch leaves no probe report and no provider request.
+  falsifying_mutation: Passing the device token to the agent environment, or forwarding the placeholder upstream, turns the test red.
+  allowed_mocks: Loopback HTTPS provider simulator and a probe agent binary instead of a real agent (external determinism, no metered API calls).
+
+- test_name: e2e_remote_proxy_revoked_device_token_rejected_before_upstream_connection
+  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) After the device token is revoked on the server, a request through the relay is rejected and the provider sees no new connection.
+  status: pending
+  vacuity_guard: Asserts a request succeeded before revocation.
+  negative_control: A second device's token still works.
+  falsifying_mutation: Caching positive introspection results indefinitely lets the revoked token through.
+  allowed_mocks: Loopback HTTPS provider simulator (external determinism); TTL set to 0 (duration reduction).
+
+- test_name: e2e_remote_proxy_rotated_ca_picked_up_on_next_launch
+  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) After rotate-ca and restart, the next launch fetches the new certificate and the agent's TLS connection succeeds through the relay.
+  status: pending
+  vacuity_guard: Asserts the cached fingerprint changed to the new value.
+  negative_control: A launch without rotation reuses the cache.
+  falsifying_mutation: Skipping the refetch makes the agent's TLS handshake fail against the new CA.
+  allowed_mocks: Loopback HTTPS provider simulator and probe agent (external determinism).
+
+- test_name: e2e_remote_proxy_unreachable_fails_launch_without_fallback
+  description: (Planned file: crates/ah-cli/tests/remote_llm_proxy_e2e.rs.) With the remote proxy stopped, the launch fails with a diagnostic naming the proxy, the agent never starts, and the provider sees no direct request.
+  status: pending
+  vacuity_guard: Asserts the same launch succeeds with the proxy running.
+  negative_control: The diagnostic contains no token or secret.
+  falsifying_mutation: Falling back to direct provider access makes the provider see a request.
+  allowed_mocks: Loopback HTTPS provider simulator and probe agent (external determinism).
+
+- test_name: device_relay_keeps_token_out_of_child_env_argv_and_files
+  description: (Planned file: crates/llm-api-proxy/tests/device_relay.rs.) The relay's child (probe agent) has no device token in its environment, argv or any file under its home or working directory, while the remote proxy receives the token on every request.
+  status: pending
+  vacuity_guard: Asserts the remote proxy saw the token and the scan covered a non-empty set of files.
+  negative_control: The placeholder key is present in the child environment.
+  falsifying_mutation: Exporting the token as HTTPS_PROXY credentials turns the test red.
+  allowed_mocks: Static device-token verifier on the remote proxy (server introspection covered in M3).
+
+- test_name: device_relay_tunnels_non_provider_connect_locally
+  description: (Planned file: crates/llm-api-proxy/tests/device_relay.rs.) A CONNECT from the child to a non-provider loopback target is tunnelled by the relay directly, and the remote proxy sees no request for it.
+  status: pending
+  vacuity_guard: Asserts data round-trips through the tunnel.
+  negative_control: A provider-host CONNECT is forwarded to the remote proxy.
+  falsifying_mutation: Forwarding all CONNECTs to the remote proxy yields a 403 for the non-provider target.
+  allowed_mocks: Loopback decoy target (blast-radius containment).
+
+- test_name: session_metadata_event_emits_llm_proxy_when_set
+  file: crates/ah-tui/src/record.rs
+  description: With AH_RECORD_LLM_PROXY set, the session_metadata event carries llm_proxy with the proxy url and capture session id; without it, the field is absent.
+  status: pending
+  vacuity_guard: Asserts the exact values in the emitted event.
+  negative_control: The unset case omits the field.
+  falsifying_mutation: Ignoring the variable drops the field and turns the test red.
+  allowed_mocks: none
+
+*** Key Source Files
+
+- crates/llm-api-proxy/src/main.rs - =raw-tls-mitm-launch --remote-proxy=
+- crates/llm-api-proxy/src/remote/relay.rs - new device relay
+- crates/ah-cli/src/agent_launchers.rs - =wrap_command_with_transparent_request_capture_backend=, =append_raw_mitm_proxy_child_env=, =request_capture_ca_injection=, =find_llm_api_proxy_bin=
+- crates/ah-cli/src/agent/start.rs - =request_capture_should_wrap_agent=, =prepare_agent_command_with_optional_request_capture=
+- crates/ah-agents/src/llm_credentials.rs - =PROXY_PLACEHOLDER_API_KEY=
+- crates/ah-tui/src/record.rs - =session_metadata= event
+- crates/ah-cli/tests/remote_llm_proxy_e2e.rs - new end-to-end tests
+- crates/llm-api-proxy/tests/device_relay.rs - new relay tests
+- specs/Credentials-Management.md, specs/LLM-Request-Capture.md, specs/Remote-LLM-Proxy.md

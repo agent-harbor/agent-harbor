@@ -1756,6 +1756,7 @@ fn build_create_task(params: Value) -> Result<CreateTaskRequest, String> {
         .and_then(|s| Url::parse(s).ok());
 
     Ok(CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: params.get("tenantId").and_then(|v| v.as_str()).map(|s| s.to_string()),
         project_id: params.get("projectId").and_then(|v| v.as_str()).map(|s| s.to_string()),

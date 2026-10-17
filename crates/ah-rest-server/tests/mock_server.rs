@@ -300,6 +300,7 @@ fn sample_agent_choice() -> AgentChoice {
 
 fn sample_task_request(prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some("tenant-demo".into()),
         project_id: Some("project-demo".into()),

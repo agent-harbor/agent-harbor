@@ -129,6 +129,33 @@ pub struct AgentLaunchConfig {
     /// out before launching whether an agent can be observed and its
     /// instructions carried.
     pub compaction: Option<crate::agent_compaction::CompactionLaunch>,
+
+    /// Install the agent notification channel's hook, which drains the
+    /// session's notification queue into the agent's context at each tool
+    /// call or model step (`specs/Agent-Notification-Channel.md` § "Tiers",
+    /// `native-hook`; [`crate::notification_capability::hook`]).
+    ///
+    /// Codex and Gemini CLI install it **only when** the reported agent
+    /// version is inside the range their hook contract was verified for
+    /// ([`crate::notification_capability::notification_capability`]); any
+    /// other version degrades — nothing is installed, and the session falls
+    /// back to the next tier — rather than assuming the contract holds. Every
+    /// other adapter **ignores this field**.
+    pub notification_hook: Option<crate::notification_capability::NotificationHookLaunch>,
+
+    /// Launch the agent so the LLM API proxy's first-response `ah agent
+    /// monitor` bootstrap works in its harness
+    /// (`specs/Agent-Notification-Channel.md` § "Proxy first-response monitor
+    /// bootstrap"; [`crate::notification_capability::stream`]).
+    ///
+    /// Claude Code starts its conversation under the pinned id
+    /// (`--session-id`), which is how the proxy recognises the session's own
+    /// top-level conversation, and is allowed to run exactly the bootstrapped
+    /// command under its Bash permission rules, which is what the harness
+    /// checks a `Monitor` command against — nothing broader. Every other
+    /// adapter **ignores this field**; only Claude Code has a verified
+    /// background stream-watching tool.
+    pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -608,6 +635,8 @@ impl AgentLaunchConfig {
             skill_files: Vec::new(),
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 
@@ -615,6 +644,26 @@ impl AgentLaunchConfig {
     /// instructions) as `launch` says.
     pub fn compaction(mut self, launch: crate::agent_compaction::CompactionLaunch) -> Self {
         self.compaction = Some(launch);
+        self
+    }
+
+    /// Install the notification hook as `launch` says (see
+    /// [`Self::notification_hook`]).
+    pub fn notification_hook(
+        mut self,
+        launch: crate::notification_capability::NotificationHookLaunch,
+    ) -> Self {
+        self.notification_hook = Some(launch);
+        self
+    }
+
+    /// Launch the agent for the proxy's monitor bootstrap as `launch` says
+    /// (see [`Self::monitor_bootstrap`]).
+    pub fn monitor_bootstrap(
+        mut self,
+        launch: crate::notification_capability::MonitorBootstrapLaunch,
+    ) -> Self {
+        self.monitor_bootstrap = Some(launch);
         self
     }
 
@@ -694,6 +743,22 @@ impl AgentLaunchConfig {
             Some(key) if self.api_key_is_placeholder => AgentCredential::Placeholder(key.clone()),
             Some(key) => AgentCredential::Configured(key.clone()),
         }
+    }
+
+    /// True when [`Self::home_dir`] is an isolated session home Agent Harbor
+    /// owns, false when it is the caller's own home.
+    ///
+    /// Launchers seed onboarding state, hook settings and credential
+    /// projections into the launch home only when this is true, and only then
+    /// point the child's `HOME` at it. A host-home launch (`--home-isolation
+    /// host`) passes the REAL user home, which differs from `$HOME` whenever
+    /// the caller's `$HOME` was redirected (a test, a sandbox wrapper); the
+    /// launchers used to compare with `$HOME` alone and so wrote their seed
+    /// files into the user's real `~/.claude.json` and
+    /// `~/.claude/settings.json`. See [`ah_core::is_callers_own_home`] for the
+    /// homes that count as the caller's.
+    pub fn uses_isolated_home(&self) -> bool {
+        !ah_core::is_callers_own_home(&self.home_dir)
     }
 
     /// True when the operator has already supplied `agent_name`'s credential in

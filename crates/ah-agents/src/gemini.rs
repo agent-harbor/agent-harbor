@@ -51,9 +51,17 @@ impl GeminiAgent {
 
     /// Parse version from `gemini --version` output
     fn parse_version(output: &str) -> AgentResult<AgentVersion> {
-        let version_regex = Regex::new(r"(\d+\.\d+\.\d+)").map_err(|e| {
-            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
-        })?;
+        // The SemVer core is captured with any pre-release suffix
+        // (`0.66.0-nightly.20261013.g204db94ae`, `0.64.0-preview.1`): dropping
+        // it would report a pre-release as the release it precedes, and the
+        // notification hook's version pin
+        // (`notification_capability::VERIFIED_VERSIONS`) would then take an
+        // unverified pre-release of a verified version for the verified one
+        // (SemVer 2.0.0 §9, §11: <https://semver.org/#spec-item-11>).
+        let version_regex =
+            Regex::new(r"(\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?)").map_err(|e| {
+                AgentError::VersionDetectionFailed(format!("Regex compilation failed: {}", e))
+            })?;
 
         if let Some(caps) = version_regex.captures(output) {
             let version = caps[1].to_string();
@@ -527,6 +535,37 @@ pub async fn windows_exit_race_node_options(home_dir: &Path) -> Option<String> {
 /// Merge the EP16 compaction observer hook into `config_dir/settings.json`,
 /// keeping every setting and hook already there.
 async fn install_gemini_compaction_hook(config_dir: &Path, observer_log: &Path) -> AgentResult<()> {
+    merge_gemini_hook_settings(
+        config_dir,
+        &crate::agent_compaction::launch::gemini_hook_settings(observer_log),
+        "compaction",
+    )
+    .await
+}
+
+/// Merge the M4 notification hook (`AfterTool`) into
+/// `config_dir/settings.json`, keeping every setting and hook already there
+/// (`specs/Agent-Notification-Channel.md`, `native-hook`;
+/// [`crate::notification_capability::hook`]).
+async fn install_gemini_notification_hook(
+    config_dir: &Path,
+    launch: &crate::notification_capability::NotificationHookLaunch,
+) -> AgentResult<()> {
+    merge_gemini_hook_settings(
+        config_dir,
+        &crate::notification_capability::hook::gemini_hook_settings(launch),
+        "notification",
+    )
+    .await
+}
+
+/// Merge `overlay` (a `{"hooks": …}` settings fragment) into
+/// `config_dir/settings.json`, appending to the hook arrays already there.
+async fn merge_gemini_hook_settings(
+    config_dir: &Path,
+    overlay: &serde_json::Value,
+    what: &str,
+) -> AgentResult<()> {
     tokio::fs::create_dir_all(config_dir).await.map_err(|e| {
         AgentError::ConfigurationError(format!("Failed to create config directory: {}", e))
     })?;
@@ -534,7 +573,7 @@ async fn install_gemini_compaction_hook(config_dir: &Path, observer_log: &Path) 
     let mut settings = match tokio::fs::read_to_string(&settings_path).await {
         Ok(content) => serde_json::from_str(&content).map_err(|e| {
             AgentError::ConfigurationError(format!(
-                "{} is not valid JSON, so the compaction hook cannot be merged into it: {}",
+                "{} is not valid JSON, so the {what} hook cannot be merged into it: {}",
                 settings_path.display(),
                 e
             ))
@@ -548,10 +587,7 @@ async fn install_gemini_compaction_hook(config_dir: &Path, observer_log: &Path) 
             )));
         }
     };
-    crate::agent_compaction::launch::merge_settings(
-        &mut settings,
-        &crate::agent_compaction::launch::gemini_hook_settings(observer_log),
-    );
+    crate::agent_compaction::launch::merge_settings(&mut settings, overlay);
     let json = serde_json::to_string_pretty(&settings).map_err(|e| {
         AgentError::ConfigurationError(format!("Failed to serialize settings: {}", e))
     })?;
@@ -787,8 +823,12 @@ impl AgentExecutor for GeminiAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Gemini CLI version");
 
+        // `kill_on_drop`: a caller that bounds this probe with a timeout
+        // (`ah agent start` does) must not leave a hung binary running after
+        // it gives up on it.
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {
@@ -832,12 +872,9 @@ impl AgentExecutor for GeminiAgent {
             debug!("Detected GOOGLE_API_KEY from environment");
         }
 
-        // Determine if we're using a custom HOME directory
-        let using_custom_home = if let Ok(system_home) = std::env::var("HOME") {
-            std::path::Path::new(&system_home) != config.home_dir
-        } else {
-            true // If no system HOME, we're definitely using custom
-        };
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Copy credentials if requested and home_dir differs from system HOME.
         //
@@ -907,6 +944,54 @@ impl AgentExecutor for GeminiAgent {
                 &compaction.observer_log,
             )
             .await?;
+        }
+
+        // M4 (`specs/Agent-Notification-Channel.md`, `native-hook`): the
+        // notification hook on `AfterTool`, which drains the session's queue
+        // into the tool result at each tool call. Installed only for a Gemini
+        // CLI version its contract was verified against, and only into a
+        // session home for the same reason as the compaction hook. Either
+        // condition failing DEGRADES — nothing is installed, the session falls
+        // back to the next tier — rather than failing the launch: the hook is
+        // an extra delivery path, not something the session needs to run.
+        //
+        // Gemini CLI runs settings hooks only in a trusted folder
+        // (`packages/core/src/hooks/hookRegistry.ts`); a non-interactive launch
+        // trusts the workspace below, an interactive one leaves that to the
+        // operator's own trust decision.
+        //
+        // The hook in the shared managed home is session-independent; this
+        // launch's session binding travels in the Gemini process's environment
+        // (`notification_capability::hook`, "Binding the hook to its session"),
+        // collected here and applied after `config.env_vars` below.
+        let mut notification_binding_env = Vec::new();
+        if let Some(launch) = &config.notification_hook {
+            let capability = crate::notification_capability::notification_capability(
+                &ah_core::AgentType::Gemini,
+                launch.agent_version.as_deref(),
+            );
+            match (capability.verified_hook(), using_custom_home) {
+                (Some(_), true) => {
+                    install_gemini_notification_hook(&config.home_dir.join(".gemini"), launch)
+                        .await?;
+                    notification_binding_env = launch.binding_environment();
+                }
+                (Some(_), false) => warn!(
+                    component = "ah-agents",
+                    operation = "notification_hook_install",
+                    agent = "gemini",
+                    "not installing the notification hook: it can only be installed through \
+                     settings.json, and this launch uses the operator's real HOME"
+                ),
+                (None, _) => warn!(
+                    component = "ah-agents",
+                    operation = "notification_hook_install",
+                    agent = "gemini",
+                    reason = capability.hook_degradation().unwrap_or_default(),
+                    "not installing the notification hook; the session falls back to the next \
+                     tier"
+                ),
+            }
         }
 
         // Configure MCP servers if specified
@@ -1020,6 +1105,21 @@ impl AgentExecutor for GeminiAgent {
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
+        }
+
+        // The notification hook's session binding: this launch's own, or none.
+        // An inherited binding names another session (an enclosing Gemini
+        // launch's), and the hook honours it before `AH_SESSION_ID`, so
+        // it is removed rather than left to drain the wrong queue.
+        for name in [
+            crate::notification_capability::BOUND_SESSION_ENV,
+            crate::notification_capability::BOUND_DATABASE_ENV,
+            crate::notification_capability::BOUND_TENANT_ENV,
+        ] {
+            cmd.env_remove(name);
+        }
+        for (name, value) in &notification_binding_env {
+            cmd.env(name, value);
         }
 
         // Configure stdio based on interactive mode
@@ -1407,6 +1507,25 @@ mod tests {
         assert!(result.is_ok());
         let version = result.unwrap();
         assert_eq!(version.version, "1.2.3");
+    }
+
+    /// A pre-release keeps its suffix: reported as the release it precedes,
+    /// a `0.64.0-preview.1` would pass the notification hook's version pin
+    /// (verified from 0.64.0) although it precedes the verified range, and
+    /// the verified `0.66.0-nightly.20261013` nightly would be read as the
+    /// unverified 0.66.0 release.
+    #[test]
+    fn test_parse_version_keeps_the_pre_release() {
+        for banner in ["0.66.0-nightly.20261013.g204db94ae", "0.64.0-preview.1"] {
+            let version = GeminiAgent::parse_version(&format!("{banner}\n")).expect("parses");
+            assert_eq!(version.version, banner);
+        }
+        let preview = GeminiAgent::parse_version("0.64.0-preview.1").expect("parses");
+        let capability = crate::notification_capability::notification_capability(
+            &ah_core::AgentType::Gemini,
+            Some(&preview.version),
+        );
+        assert_eq!(capability.verified_hook(), None, "{capability:?}");
     }
 
     /// EP16: the compaction observer hook joins the session's settings

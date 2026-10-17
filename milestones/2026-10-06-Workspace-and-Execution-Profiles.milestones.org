@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: WA5 is the main line: one admission path that resolves every existing caller with =ah_execution_profiles::resolve_contract= (inline fields through =normalize_create_task_request=), authorizes the resulting =ResolvedExecutionContract= against current grants, persists it before dispatch, and hands the profile's repository grant to =PlanAuthorization::granted_repositories= when it resolves and materializes the closure (the WA4 preview already reports =closure-outside-grant=). Callers bind profiles with =ExecutionProfileRevisions::create_binding= / =activate=. Callers that create tasks (=ah task= and the other launch paths) do not yet name the enrolled workspace in =CreateTaskRequest.workspace.id=; WA5 adapts them. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=); it also reports each repository's =track= as its repo fragment's =branch=, and makes the server plan through the materializer a workspace names (the workspace feed sweep of Enabled-Practices EP17 and previews select plain Git today), so the sweep follows those branches.
+  :next_steps: WA5 slice 2: move conversation dispatch onto task creation (=RealAgentHandler= no longer launches agents; message ordering, draft approval and receipts kept) and add it to the WA5 test driver; =test_message_text_cannot_select_profile_tenant_or_credential=; the binding-level budget ledger with child accounting (=e2e_wa5_budget_ledger_counts_children=); confined materializer fetches (=e2e_wa5_materializer_fetches_are_confined=). Admission itself (=ah_rest_server::admission=, =execution_contracts=) is in place for manual, scheduled, delegated-agent, SDK sub-session and GW1 operation launches. WA3 can proceed in parallel; WA2b waits for the upstream reprobuild-pm commands and must pass the WA2 conformance suite unchanged (=ah-materializer-conformance=); it also reports each repository's =track= as its repo fragment's =branch=, and makes the server plan through the materializer a workspace names (the workspace feed sweep of Enabled-Practices EP17 and previews select plain Git today), so the sweep follows those branches.
   :last_updated: 2026-10-16
   :current_milestone: WA5
-  :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches (fetches unconfined until WA5), execution profiles with intersected grants, immutable revisions and a pure preview; admission next.
+  :executive_summary: Enrolled workspace identity and sources, project materializers with tracked branches (fetches unconfined until WA5 slice 2), execution profiles with intersected grants, immutable revisions and a pure preview; one admission path persists each launch's execution contract before dispatch and re-checks its grants at dispatch.
   :END:
 
 * Introduction
@@ -17,10 +17,10 @@
   WA1 and WA2 come first. WA2b, WA3 and WA4 then proceed in parallel: WA4
   needs WA1's catalog, because a profile names an enrolled workspace, and WA2's
   =plan=, because preview returns the dependency closure. WA5-WA8 build on
-  them. WA1, WA2 and WA4 are completed: WA2's protocol, plain Git adapter and
-  conformance suite, and the tracked-branch membership key (=track=, added
-  2026-10-14 for the Enabled-Practices EP17 workspace event feed and delivered
-  2026-10-15). Coverage is claimed only for the
+  them. WA1, WA2 and WA4 are completed and WA5 is in progress. WA2 covers its
+  protocol, plain Git adapter and conformance suite, and the tracked-branch
+  membership key (=track=, added 2026-10-14 for the Enabled-Practices EP17
+  workspace event feed and delivered 2026-10-15). Coverage is claimed only for the
   deliverables ticked and the tests marked passing; everything else below is
   planned.
 
@@ -582,27 +582,39 @@
 
 ** WA5: Unified admission for existing callers
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: WA1 WA2 WA4
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] One admission path that authorizes the resolved contract against current grants, policy, closure, credential release, placement and spending rights (the security policy floor and the sandbox catalog's untrusted-widening rule applied to each resolved field with the trust tier of the layer that set it: WA4 records the tier in every =FieldOrigin::Layer= but does not refuse an untrusted layer's =sandbox-profile=, =sandbox=, =sudo= or =secret-shielding=), and persists =ResolvedExecutionContract= before dispatch. A session the executor claims from the live cache before its durable row exists (the =cached_task_binding= fallback) launches under that persisted contract.
-    - [ ] Adapt manual CLI/REST/SDK creation, scheduled tasks, delegated agents and conversation dispatch. SDK sub-sessions resolve their =workspace= isolation and =launchSlot= against the task's =sub_session_launch= envelope inside the contract. Every adapted caller names the enrolled workspace (=CreateTaskRequest.workspace.id= today, a field of the contract after WA4), so its sessions record it and resolve its DB workspace layer; WA1 made the server honor the field but no caller sets it yet.
-    - [ ] Adapt GW1's session operations, which admit through =create_sub_session= today; each =task_operations= row records the contract its session launched under.
+    - [X] One admission path that authorizes the resolved contract against current grants, policy, closure, credential release, placement and spending rights (the security policy floor and the sandbox catalog's untrusted-widening rule applied to each resolved field with the trust tier of the layer that set it: WA4 records the tier in every =FieldOrigin::Layer= but does not refuse an untrusted layer's =sandbox-profile=, =sandbox=, =sudo= or =secret-shielding=), and persists =ResolvedExecutionContract= before dispatch. A session the executor claims from the live cache before its durable row exists (the =cached_task_binding= fallback) launches under that persisted contract.
+      =ah_rest_server::admission= (=admit=, =admit_task_request=, =PreparedLaunch::persist=, =reauthorize=) over the pure =ah_execution_profiles::admission= (=seal=, =untrusted_layer_refusals=, =child_contract=, =revoked_grants=, =policy_revision=); the sealed =ExecutionContract= (REST contract, content-addressed) is stored in =execution_contracts= (migration =20261016000100_execution_contracts=, SQLite and PostgreSQL, immutable, forced tenant RLS with request SELECT/INSERT, checked at hosted boot) before the task row and before a session reaches the executor's cache. Placement and spending stay with the existing fleet assignment, feature matcher and spend ceiling, which now run on the request rebuilt from the contract. =Idempotency-Key= retries recover the persisted contract. At dispatch =task_launch_context= reads the contract through the row or the cache binding and re-checks the workspace, team membership and live-profile grants; under a contract the sub-session envelope is the contract's.
+    - [ ] Adapt manual CLI/REST/SDK creation, scheduled tasks, delegated agents and conversation dispatch.
+      Done for manual creation (=CreateTaskRequest.executionProfile=; =ah task= and =ah exec='s workflow task name the enrolled workspace (=workspace.id=, =workspace_enrollment::launch_workspace=) when they submit to the local daemon, never to a remote server), scheduled tasks (=scheduled_launch::AdmittingFireDispatcher=: caller =schedule=, occurrence reference and idempotency key, =timeout_secs= as =max-runtime=), delegated agents and SDK sub-sessions (narrowed from the task's contract; =spawnSession.execution=, =launchSlot= resolved against the contract's envelope). Delegated agents: the adapter is =SessionManager::with_admission= over =admission::DelegatedAgentAdmission=, exercised by =e2e_wa5_delegated_agent_admission_parity= with a runtime the test installs. The REST server itself still constructs no delegated-agent session runtime (=Delegated-Agent-Layer.md= ⚠, owned by that campaign), so no delegated-agent session launches in a served deployment yet; when the runtime is wired it must be built =with_admission= (recorded in both specs). Remaining: conversation dispatch (slice 2), which needs the =RealAgentHandler= move below.
+    - [X] Adapt GW1's session operations, which admit through =create_sub_session= today; each =task_operations= row records the contract its session launched under.
+      =OperationRecord.executionContract=, set on dispatch, on recovery of an in-doubt dispatch and on adoption (=create_sub_session_admitted=).
     - [ ] Move conversation dispatch onto task creation (=RealAgentHandler= no longer launches agents directly), keeping message ordering, draft approval and outbound receipts.
     - [ ] Binding-level budget ledger with child accounting; an exhausted budget leaves unfinished obligations visible.
     - [ ] A test driver that launches equivalent settings through every adapted caller.
+      =Driver= in =tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs= (manual, schedule, SDK sub-session, GW1 operation); the delegated agent is driven by =crates/ah-rest-server/tests/wa5_admission.rs=. Conversation dispatch joins it in slice 2.
     - [ ] Confined materializer fetches: the preparer runs =resolve= in the session sandbox with only the cache writable and =materialize= with only its staging directory writable (the cache read-only), the network only with =network.fetch=, and only the credential references the admitted contract releases for the plan. WA2 runs both unconfined and verifies what it publishes (=Workspace-Repositories.md= "Trust model").
 
 *** Verification
     - test_name: e2e_wa5_manual_and_scheduled_admission_parity
       description: Real server/executor. A manual launch and a schedule occurrence with equivalent settings persist identical resolved contracts, apart from caller-owned fields, and keep occurrence IDs.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The manual contract is asserted to be the profile's, with the workspace and the closure (app, lib) pinned at 40-hex commits of the enrolled source; the occurrence is asserted to have created its task through the runner.
+      negative_control: A manual launch with other settings (another =max-runtime=) admits a different digest.
+      falsifying_mutation: Wiring the runner to the bare =RestFireDispatcher= again (no =AdmittingFireDispatcher=) leaves the occurrence without a task admitted under its occurrence identity, which turns the test red (demonstrated 2026-10-14).
     - test_name: e2e_wa5_delegated_agent_admission_parity
       description: A delegated-agent session resolves the same contract as the equivalent manual launch; its monthly budget and session concurrency remain caller-owned.
-      status: pending
+      file: crates/ah-rest-server/tests/wa5_admission.rs
+      status: passing 2026-10-14
+      allowed_mocks: =StubSandboxProvisioner= and the workspace materializer's stub fetchers, as in the existing delegated-agent REST tests: admission and its persisted contract precede both.
+      vacuity_guard: The agent's workspace, sandbox profile (pinned), template and tool scope are asserted in the contract, and the session row is linked to it by its =execution_contract_admitted= audit row.
+      negative_control: A manual launch with another sandbox profile admits a different digest; the agent's concurrency cap refuses a second session before admission, so no second contract exists, and the contract holds no budget and no concurrency.
     - test_name: e2e_wa5_conversation_dispatch_creates_tasks
       description: Inbound messages produce tasks through the admission path; output ordering and draft approval are preserved across a server restart.
       status: pending
@@ -613,25 +625,70 @@
       negative_control: The same change made through the authenticated configuration API takes effect.
     - test_name: e2e_wa5_revocation_during_wait_blocks_dispatch
       description: A grant revoked while a launch waits for placement causes refusal at dispatch; the persisted historical contract does not revive it.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: With =execution.max_concurrent_sessions = 1= and a blocker session holding the slot, the launch is asserted =queued= after admission and its contract asserted to hold =issues.comment=.
+      negative_control: A launch admitted after the revocation, under the narrowed grant, is dispatched and starts its process.
+      falsifying_mutation: Skipping =admission::reauthorize= in =task_launch_context= launches the waiting session (demonstrated 2026-10-14).
     - test_name: test_child_scope_widening_rejected
       description: Child sessions requesting wider repositories, capabilities or budget than the parent's remaining envelope are refused with field-level diagnostics.
-      status: pending
+      file: crates/ah-rest-server/tests/wa5_admission.rs
+      status: passing 2026-10-14
+      vacuity_guard: The parent contract's grants are asserted before the spawn; the refused spawn leaves no session and no child contract.
+      negative_control: A spawn within the envelope is admitted under a narrowed contract (repositories, capabilities, a carved budget) naming its parent.
+      falsifying_mutation: Taking the child's request as its contract without =narrow_child= admits the widening spawn (demonstrated 2026-10-14).
     - test_name: e2e_wa5_sdk_sub_session_and_gw1_operation_parity
       description: Real server/executor. An SDK sub-session and a GW1 session operation with settings equivalent to a manual launch persist the same resolved contract, apart from caller-owned fields. The operation's =task_operations= row references it, and a spawn naming a =launchSlot= carries the slot's settings from the task's envelope.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The task's contract is asserted to carry the sub-session envelope; each child's record is its own (=parentContractId= the task's), and the =task_operations= row's document is read from the database.
+      negative_control: An undeclared launch slot is refused (=400=); the slotted child's fields equal the task's while its digest differs by the recorded slot.
     - test_name: test_session_claimed_before_its_row_launches_under_persisted_contract
       description: Extends =a_session_claimed_before_its_row_is_written_launches_under_its_tasks_envelope= in =executor.rs=. A session claimed from the live cache before its durable row exists launches under its task's persisted contract.
-      status: pending
-      falsifying_mutation: Reading the task only from the durable session row leaves the session without a contract, which turns the test red.
+      file: crates/ah-rest-server/src/executor.rs
+      status: passing 2026-10-14
+      falsifying_mutation: Reading the task only from the durable session row leaves the session without a contract, which turns the test red (demonstrated 2026-10-14).
+      vacuity_guard: The fixture asserts the session's row does not exist yet; the task row's own envelope disagrees with the contract's, so the plan shows which one applied.
     - test_name: e2e_wa5_retry_recovers_persisted_contract
       description: A launch retried with the same idempotency key after a server restart recovers its persisted contract; configuration defaults changed in between do not apply.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The first launch's contract is asserted to hold the old default (=30m=); the stopped launch's contract is written by the production admission and persist and its task row asserted absent before the restart.
+      falsifying_mutation: Ignoring the persisted contract of a key in =admission::admit= re-resolves the stopped launch under the changed defaults and answers it as a replay of a task that does not exist, which turns the test red (demonstrated 2026-10-14).
       negative_control: A new launch without the key uses the changed defaults.
     - test_name: e2e_wa5_closure_outside_grant_refused_at_admission
       description: A launch whose dependency closure adds a repository outside the repository grant is refused at admission, naming the repository and the reason it was added. Nothing is cloned and no task is created.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The workspace source's snapshot is resolved and enrolled at its commit, and every side-effect counter is zero before the launch.
+      falsifying_mutation: Dropping the =closure-outside-grant= check from =admission::seal= admits the launch (demonstrated 2026-10-14).
       negative_control: Granting the repository explicitly admits the same launch.
+    - test_name: untrusted_layers_cannot_set_the_confinement_fields
+      description: An untrusted-tier layer setting =sandbox-profile=, =sandbox=, =sudo=, =secret-shielding=, =network=, =allow-lower-tier-sandbox=, =allow-wildcard-egress= or =sub-sessions= is refused at admission naming the field and the layer; a configured layer's values, and an untrusted value a configured layer replaced, are not.
+      file: crates/ah-execution-profiles/src/admission.rs
+      status: passing 2026-10-14
+      negative_control: The same fields from a configured layer pass.
+    - test_name: an_idempotency_key_is_scoped_to_its_principal_and_team
+      description: An =Idempotency-Key= is the launching principal's in its team. Another team, another member of the same team, or the organization level sending the same key and request is =409= with an answer that names neither the launch nor its contract.
+      file: crates/ah-rest-server/tests/wa5_admission.rs
+      status: passing 2026-10-14
+      vacuity_guard: The first launch's contract is asserted persisted under the key.
+      negative_control: The same principal's retry with the key recovers that contract.
+      falsifying_mutation: Dropping the team and principal comparison from =admission::check_same_request= answers another team's launch as a retry of the first (demonstrated 2026-10-14).
+    - test_name: the_executor_reads_contracts_through_its_admission_database
+      description: The executor reads a session's contract and re-authorizes it through its admission database (on a real hosted cell, the request login; its own database is the background worker login, which holds no grant on =execution_contracts=, =workspaces= or =team_members=).
+      file: crates/ah-rest-server/src/executor.rs
+      status: passing 2026-10-14
+      vacuity_guard: The contract is asserted absent from the executor's own database.
+      negative_control: The same executor without an admission database launches the session without the contract.
+      falsifying_mutation: Reading through the executor's own database in =TaskExecutor::admission_database= launches the session without its contract (demonstrated 2026-10-14).
+    - test_name: e2e_wa5_cli_workflow_task_names_the_enrolled_workspace
+      description: =ah exec= run in a workspace enrolled on this machine, against the local daemon, names the workspace, so its workflow task's contract carries the =ws_= identity (the helper =ah task= shares).
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs
+      status: passing 2026-10-14
+      vacuity_guard: The workspace's identity is read from its =.ah-workspace= after =ah workspace enroll=, and each contract is read from the daemon's database.
+      negative_control: The same run from an unenrolled checkout admits a contract naming no workspace.
+      falsifying_mutation: Passing =local = false= to =launch_workspace= from =ah exec= leaves the enrolled run's contract without its workspace (demonstrated 2026-10-14).
     - test_name: e2e_wa5_budget_ledger_counts_children
       description: Child sessions' spend counts against the binding-level ledger. Once it is exhausted further launches are refused, and unfinished obligations stay visible.
       status: pending

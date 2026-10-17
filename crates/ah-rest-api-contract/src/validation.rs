@@ -253,6 +253,7 @@ mod tests {
     #[test]
     fn test_validate_create_task_request_valid() {
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
@@ -314,6 +315,7 @@ mod tests {
     #[test]
     fn test_validate_create_task_request_empty_prompt() {
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
@@ -424,6 +426,7 @@ mod tests {
     #[test]
     fn test_serialization_roundtrip_create_task_request() {
         let original = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),
@@ -723,6 +726,7 @@ mod tests {
     #[test]
     fn test_create_task_request_with_task_executor() {
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: Some("acme".to_string()),
             project_id: Some("storefront".to_string()),

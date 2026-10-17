@@ -52,6 +52,9 @@ const FRAGMENT_FOR_TIER: Record<string, string> = {
  */
 const COMMANDS = ['ah agent command fork', 'ah agent command message', 'ah agent issue confirmed'];
 
+/** The agent-facing guide every system prompt directs its reader to. */
+const NOTIFICATIONS_GUIDE = 'ah-lib/skills/agentic-development/Notifications.md';
+
 /**
  * The lite form's budget. The lite tier is appended to a vendor's own system
  * prompt and competes with it for attention, so its size is the reason the tier
@@ -127,6 +130,13 @@ describe('the session-capability fragment', () => {
       for (const command of COMMANDS) {
         expect(text, `${fragment} does not name ${command}`).toContain(command);
       }
+      // Agent Notification Channel M7: the system prompt directs agents to the
+      // Notifications guide and states when to add `--with-request`, or the
+      // flag exists and is never reached at the moment it is needed.
+      expect(text, `${fragment} does not point at the Notifications guide`).toContain(
+        NOTIFICATIONS_GUIDE,
+      );
+      expect(text, `${fragment} does not state the compaction trigger`).toContain('--with-request');
       // A fragment may not include a fragment: expansion is one pass and a
       // nested marker is refused, so a marker here would break every prompt
       // that includes it. Asserted here too because the refusal is at launch

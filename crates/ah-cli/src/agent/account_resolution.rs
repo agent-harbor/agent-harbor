@@ -10,10 +10,19 @@
 //! 4. Most-recent active account for agent type
 //! 5. Interactive prompt (if multiple accounts, no default)
 //! 6. Fallback to environment variables (existing behavior)
+//!
+//! Every step is constrained by the session's repository LLM policy when one
+//! is given ([`AccountResolutionConfig::repo_policy`], `RAR-AREQ4`): an explicit
+//! account outside the permitted set is refused, a task hint or configured
+//! default outside it is skipped, implicit selection only ever sees permitted
+//! accounts, and when the governed repositories restrict anything the
+//! environment fallback is refused rather than launching on ambient
+//! credentials nobody can attribute to a permitted account.
 
-use crate::agent::credential_selection::select_credential;
+use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::{
-    Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig, SelectionStrategy,
+    Account, AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
+    NoPermittedAccountError, SelectionStrategy,
 };
 use anyhow::{Context, Result};
 use std::io::ErrorKind;
@@ -41,6 +50,73 @@ pub struct AccountResolutionConfig {
     pub allow_interactive: bool,
     /// Task metadata containing account hints (optional)
     pub task_account_hint: Option<String>,
+    /// The effective LLM policy over the session's governed repositories
+    /// (`GovernedRepos(S)`), when the launch has any. `None` leaves selection
+    /// unconstrained (no repository content, or no policy configured).
+    pub repo_policy: Option<EffectiveRepoLlmPolicy>,
+    /// Live AH-managed sessions per account (`RAR4`), from the daemon session
+    /// registry: the scored policy weighs each candidate by its real load.
+    /// Empty when no registry is reachable.
+    pub live_session_counts: ah_credentials::LiveSessionCounts,
+    /// The session's persisted account affinity, for a continuation of a
+    /// session that already ran (`RAR4`): its cumulative repository LLM policy
+    /// narrows every choice here exactly like [`Self::repo_policy`] does.
+    pub persisted_affinity: Option<ah_domain_types::SessionAccountAffinity>,
+}
+
+impl AccountResolutionConfig {
+    /// Whether the repository policy (and the session's persisted policy)
+    /// permits `account`.
+    fn permits(&self, account: &Account) -> bool {
+        self.repo_policy.as_ref().is_none_or(|policy| policy.permits_account(account))
+            && crate::agent::session_affinity::persisted_permits(
+                self.persisted_affinity.as_ref(),
+                account,
+            )
+    }
+
+    /// Whether the repository policy (or the session's persisted policy)
+    /// restricts anything, so that ambient (unregistered) credentials cannot
+    /// stand in for a permitted account.
+    fn policy_restricts(&self) -> bool {
+        self.repo_policy.as_ref().is_some_and(EffectiveRepoLlmPolicy::restricts)
+            || crate::agent::session_affinity::persisted_restricts(self.persisted_affinity.as_ref())
+    }
+}
+
+/// The fail-closed error for a launch whose governed repositories restrict LLM
+/// accounts but for which no permitted stored account is available.
+fn no_permitted_account(
+    resolution_config: &AccountResolutionConfig,
+    candidates: impl IntoIterator<Item = String>,
+) -> anyhow::Error {
+    match &resolution_config.repo_policy {
+        Some(policy) => anyhow::Error::new(NoPermittedAccountError::new(
+            &resolution_config.agent,
+            candidates,
+            policy,
+        ))
+        .context(
+            "The session's governed repositories restrict which LLM accounts may see their \
+             code, and no permitted account is available; add a permitted account with \
+             'ah credentials add', or narrow the session's repositories",
+        ),
+        None => anyhow::anyhow!(
+            "{}: no account permitted by the session's persisted repository LLM policy \
+             (permitted: {}; history-exposed repositories: {}) is available",
+            ah_credentials::config::DISJOINT_REPOSITORY_LLM_POLICY_CODE,
+            resolution_config
+                .persisted_affinity
+                .as_ref()
+                .and_then(|a| a.effective_allowed_accounts.as_ref())
+                .map_or_else(|| "any".to_string(), |accounts| accounts.join(", ")),
+            resolution_config
+                .persisted_affinity
+                .as_ref()
+                .map(|a| a.history_exposed_repositories.join(", "))
+                .unwrap_or_default()
+        ),
+    }
 }
 
 /// Resolve which credential account to use for an agent session.
@@ -104,6 +180,15 @@ pub async fn resolve_account(
                 )
             });
         }
+        if resolution_config.policy_restricts() {
+            // The governed repositories restrict accounts or providers, and
+            // the ambient environment credentials cannot be attributed to a
+            // permitted account. Fail closed.
+            return Err(no_permitted_account(resolution_config, Vec::new())).context(
+                "the credential account registry could not be loaded, so no permitted account \
+                 can be selected for the session's governed repositories",
+            );
+        }
         warn!(
             agent = ?resolution_config.agent,
             "Could not load the credential account registry; continuing with environment credentials. Run 'ah health' to diagnose the account registry."
@@ -120,21 +205,31 @@ pub async fn resolve_account(
             account_name, agent
         );
 
-        // First try exact match by (name, agent)
-        if let Some(account) = registry.find_account_by_name_and_agent(account_name, agent).await {
+        // First try exact match by (name, agent); then by alias or name across
+        // all agents (the account implies the agent type).
+        let found = match registry.find_account_by_name_and_agent(account_name, agent).await {
+            Some(account) => Some(account),
+            None => registry.find_account(account_name).await,
+        };
+        if let Some(account) = found {
+            // An explicit account outside the governed repositories' permitted
+            // set is refused (`RAR-AREQ4`): pinning an identity never bypasses
+            // repository policy.
+            if !resolution_config.permits(&account) {
+                return Err(no_permitted_account(
+                    resolution_config,
+                    [account.name.clone()],
+                ))
+                .with_context(|| {
+                    format!(
+                        "Account '{}' was explicitly requested, but the session's governed \
+                         repositories do not permit it",
+                        account.name
+                    )
+                });
+            }
             info!(
                 "Using explicitly specified account '{}' for {:?}",
-                account.name, agent
-            );
-            return Ok(ResolvedCredentials::Account(Box::new(account)));
-        }
-
-        // Try by alias or name across all agents (account implies agent type)
-        if let Some(account) = registry.find_account(account_name).await {
-            // Account found - if it's for a different agent type, that's OK,
-            // the account implies the agent type
-            info!(
-                "Using account '{}' (implies agent {:?})",
                 account.name, account.agent
             );
             return Ok(ResolvedCredentials::Account(Box::new(account)));
@@ -155,8 +250,17 @@ pub async fn resolve_account(
         );
 
         if let Some(account) = registry.find_account_by_name_and_agent(task_account, agent).await {
-            if !has_launch_readable_credential_file(credentials_config, &account, "task metadata")
-                .await
+            if !resolution_config.permits(&account) {
+                warn!(
+                    "Task metadata referenced account '{}' for {:?}, which the session's governed repositories do not permit; continuing resolution",
+                    account.name, agent
+                );
+            } else if !has_launch_readable_credential_file(
+                credentials_config,
+                &account,
+                "task metadata",
+            )
+            .await
             {
                 warn!(
                     "Task metadata referenced account '{}' for {:?}, but its credential file is not launch-readable; continuing resolution",
@@ -191,8 +295,17 @@ pub async fn resolve_account(
         if let Some(account) = registry.find_account_by_name_and_agent(default_account, agent).await
         {
             default_account_found = true;
-            if has_launch_readable_credential_file(credentials_config, &account, "config default")
-                .await
+            if !resolution_config.permits(&account) {
+                warn!(
+                    "Config default account '{}' for {:?} is not permitted by the session's governed repositories, continuing resolution",
+                    account.name, agent
+                );
+            } else if has_launch_readable_credential_file(
+                credentials_config,
+                &account,
+                "config default",
+            )
+            .await
             {
                 info!(
                     "Using default account '{}' for {:?} from config",
@@ -201,15 +314,23 @@ pub async fn resolve_account(
                 return Ok(ResolvedCredentials::Account(Box::new(account)));
             }
 
-            warn!(
-                "Config default account '{}' for {:?} has no launch-readable credential file, continuing resolution",
-                account.name, agent
-            );
+            if resolution_config.permits(&account) {
+                warn!(
+                    "Config default account '{}' for {:?} has no launch-readable credential file, continuing resolution",
+                    account.name, agent
+                );
+            }
         }
 
         // Also check by alias
         if let Some(account) = registry.find_account(default_account).await {
-            if &account.agent == agent {
+            if &account.agent == agent && !resolution_config.permits(&account) {
+                default_account_found = true;
+                warn!(
+                    "Config default account '{}' for {:?} (via alias) is not permitted by the session's governed repositories, continuing resolution",
+                    account.name, agent
+                );
+            } else if &account.agent == agent {
                 default_account_found = true;
                 if has_launch_readable_credential_file(
                     credentials_config,
@@ -260,6 +381,21 @@ pub async fn resolve_account(
         }
     }
 
+    // Repository policy filters the candidates BEFORE the single-account
+    // shortcut and any strategy, so neither can reach an excluded account.
+    if resolution_config.repo_policy.is_some() || resolution_config.persisted_affinity.is_some() {
+        let candidates: Vec<String> = active_accounts.iter().map(|a| a.name.clone()).collect();
+        active_accounts.retain(|account| resolution_config.permits(account));
+        if active_accounts.is_empty()
+            && (!candidates.is_empty() || resolution_config.policy_restricts())
+        {
+            // Either every launchable account is excluded, or there is none
+            // and the restricted governed repositories cannot fall back to
+            // ambient credentials.
+            return Err(no_permitted_account(resolution_config, candidates));
+        }
+    }
+
     match active_accounts.len() {
         0 => {
             debug!(
@@ -290,9 +426,15 @@ pub async fn resolve_account(
             }
 
             // Non-interactive or non-default strategy: use configured selection strategy
-            let selected = select_credential(credentials_config, agent, &sorted)
-                .await
-                .context("Failed to select credential")?;
+            let selected = crate::agent::credential_selection::select_credential_with_load(
+                credentials_config,
+                agent,
+                &sorted,
+                resolution_config.repo_policy.as_ref(),
+                &resolution_config.live_session_counts,
+            )
+            .await
+            .context("Failed to select credential")?;
 
             info!(
                 "Using account '{}' for {:?} ({})",
@@ -522,6 +664,9 @@ mod tests {
             agent: AgentSoftware::Claude,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -592,6 +737,9 @@ mod tests {
             agent: account.agent,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
         assert!(
             matches!(
@@ -724,6 +872,9 @@ mod tests {
             agent: AgentSoftware::Codex,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -741,6 +892,9 @@ mod tests {
             agent: AgentSoftware::Claude,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -763,6 +917,9 @@ mod tests {
             agent: AgentSoftware::Claude,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await;
@@ -788,6 +945,9 @@ mod tests {
             agent: AgentSoftware::Codex,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -818,6 +978,9 @@ mod tests {
             agent: AgentSoftware::Codex,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -855,6 +1018,9 @@ mod tests {
             agent: AgentSoftware::Codex,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();
@@ -889,6 +1055,9 @@ mod tests {
             agent: AgentSoftware::Claude,
             allow_interactive: false,
             task_account_hint: None,
+            repo_policy: None,
+            live_session_counts: Default::default(),
+            persisted_affinity: None,
         };
 
         let result = resolve_account(&config, &resolution_config).await.unwrap();

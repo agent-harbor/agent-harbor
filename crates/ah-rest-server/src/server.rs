@@ -297,6 +297,22 @@ impl Server {
             dependency_tasks.push(sweep.abort_handle());
         }
 
+        // Graph-Workflows GW2: the operation progress driver. Every replica
+        // runs it — a startup pass, then one per `operation_progress_interval`
+        // — so deadlines and timeouts fire, buffered events reach the wait
+        // registered first, abandoned dispatches are taken over and
+        // interrupted executions and ambiguous effects are recovered with no
+        // client reading the operation. Its writes are the requests' own
+        // compare-and-swaps and leased claims, so passes on several replicas
+        // never act twice. A PORTED global supervisor: on real-hosted its
+        // cross-organization scan is a read on the background login, through
+        // the named SELECT-only progress policy ah-migrate converges on
+        // `task_operations` and the real-hosted boot verifies; every write it
+        // then makes runs on the request login, signed for the operation's
+        // own organization, exactly as that organization's request would.
+        let driver = crate::handlers::operations::spawn_progress_driver(state.clone());
+        dependency_tasks.push(driver.abort_handle());
+
         // Session-Sharing M9 (item A11): spawn the auto-approval-after-delay
         // reaper.  It ticks every ~10 s and auto-approves any pending
         // `auto_after_delay` proposal whose delay window has elapsed, through the
@@ -339,6 +355,13 @@ impl Server {
                 crate::inbound_email::handlers::production_dispatcher(&state),
             );
             dependency_tasks.push(dispatcher.spawn(receiver).abort_handle());
+        }
+
+        // Inbound Email M8: a self-hosted deployment's IMAP catch-all
+        // mailbox, polled into the same ingestion and purpose dispatch. A
+        // misconfigured `[inbound-email.imap]` table refuses startup.
+        if let Some(task) = start_imap_inbound_source(&config, &state)? {
+            dependency_tasks.push(task);
         }
 
         // Email-Channel M3: when an email dispatcher + per-row
@@ -491,11 +514,18 @@ impl Server {
             > = std::sync::Arc::new(
                 crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
             );
-            let dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
+            let rest_dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
                 format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),
                 None,
             )
             .with_system_task_handler(system_task_handler);
+            // WA5: a `Task` target is created through admission in process,
+            // with the occurrence as its caller and idempotency key and the
+            // schedule's `timeout_secs` as its `max-runtime`.
+            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(
+                state.clone(),
+                rest_dispatcher,
+            );
             let clock = ah_scheduled_tasks_runtime::SystemClock::new();
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
@@ -513,6 +543,17 @@ impl Server {
             dependency_tasks.push(runner_task.abort_handle());
             (handle.wakeup_tx, handle.shutdown_tx)
         };
+        // RAR5: sessions the LLM API proxy parked `Dormant` until their
+        // account's rate/usage limit resets are resumed on the same account
+        // when the reset arrives.
+        {
+            let worker = crate::rate_limit_wake::RateLimitWakeWorker::new(
+                state.background_db.clone(),
+                state.session_store.clone(),
+                state.task_controller.clone(),
+            );
+            dependency_tasks.push(tokio::spawn(worker.run()).abort_handle());
+        }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
         *state.scheduled_tasks_shutdown_tx.lock().unwrap() = Some(scheduled_tasks_shutdown_tx);
@@ -613,13 +654,7 @@ impl Server {
     ) -> Router {
         let hosted_request_pool = hosted_cell.as_ref().map(|cell| cell.state.pool.clone());
         // Build auth config for tenant middleware
-        let auth_config = AuthConfig {
-            api_key: config.api_key.clone(),
-            api_keys: config.api_keys.clone(),
-            jwt_secret: config.jwt_secret.clone(),
-            jwt_issuers: config.jwt_issuers.clone(),
-            jwt_audiences: config.jwt_audiences.clone(),
-        };
+        let auth_config = AuthConfig::from_server_config(config);
         // SC20 §2.1: emit a startup log line documenting whether
         // authentication is enabled or whether the server will
         // silently accept unauthenticated requests.
@@ -678,8 +713,13 @@ impl Server {
                 tenant_middleware,
             ))
             .layer(from_fn({
-                let rate_limit_state =
-                    std::sync::Arc::new(RateLimitState::new(config.rate_limit.clone()));
+                // Inbound Email: signed mail-adapter requests are limited per
+                // adapter key (inbound-email.adapter-requests-per-minute), not
+                // per client IP.
+                let rate_limit_state = std::sync::Arc::new(
+                    RateLimitState::new(config.rate_limit.clone())
+                        .with_inbound_email(std::sync::Arc::clone(&state.inbound_email)),
+                );
                 move |req, next| {
                     let state = std::sync::Arc::clone(&rate_limit_state);
                     rate_limit_middleware(state, req, next)
@@ -966,6 +1006,17 @@ impl Server {
             .route(
                 "/tasks/:id/operations/:operation_id/resume",
                 post(handlers::operations::resume_operation),
+            )
+            // GW2: resolving an operation blocked on an ambiguous external
+            // effect, and the wait-event buffer `wait` operations consume.
+            .route(
+                "/tasks/:id/operations/:operation_id/reconcile",
+                post(handlers::operations::reconcile_operation),
+            )
+            .route(
+                "/tasks/:id/wait-events",
+                get(handlers::operations::list_wait_events)
+                    .post(handlers::operations::deliver_wait_event),
             )
             // Where this task's work actually ran (M19). Guarded by NORMAL
             // REST auth and deliberately ABSENT from the SDK allowlist in
@@ -1399,6 +1450,10 @@ impl Server {
                 post(handlers::sessions::prompt_session),
             )
             .route(
+                "/sessions/:id/delivery-operations/:operation_id",
+                get(handlers::sessions::get_session_delivery),
+            )
+            .route(
                 "/sessions/:id/delivery-operations/:operation_id/reconcile",
                 post(handlers::sessions::reconcile_session_delivery),
             )
@@ -1724,6 +1779,16 @@ impl Server {
             .route(
                 "/execution-profile-revisions/:revision",
                 get(handlers::execution_profiles::get_execution_profile_revision),
+            )
+            // Admission (WA5): the execution contract a task or session was
+            // admitted and launches under
+            .route(
+                "/tasks/:id/execution-contract",
+                get(handlers::execution_profiles::get_task_execution_contract),
+            )
+            .route(
+                "/sessions/:id/execution-contract",
+                get(handlers::execution_profiles::get_session_execution_contract),
             )
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))
@@ -2215,15 +2280,9 @@ impl Server {
                 "/chat/email/relay-webhook/:secret",
                 post(handlers::email_relay::relay_webhook),
             )
-            // Inbound Email M2: the provider-neutral inbound message API.
-            // Adapters authenticate with their own request signature (the
-            // route is tenant-exempt) and the handler enforces its own,
-            // configurable size limit while streaming the body, so axum's
-            // default 2 MiB extractor limit is lifted here.
-            .route(
-                "/inbound-email/messages",
-                post(handlers::inbound_email::receive_message).layer(DefaultBodyLimit::disable()),
-            )
+            // Inbound Email: the inbound message API and the relay webhooks
+            // ([`inbound_email_routes`]).
+            .merge(inbound_email_routes())
             // Email-Channel M3: admin listing of quarantined messages.
             .route(
                 "/chat/email/quarantine",
@@ -3324,6 +3383,29 @@ async fn ensure_hosted_db_foundation(config: &ServerConfig, state: &AppState) ->
 ///   * the enterprise-SSO `sso_secrets_kek` MUST decode to exactly 32 bytes (the
 ///     M15-G2 fail-closed analogue: the dev/test KEK must never serve production).
 fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
+    // `[operations.integration-actions]` are the operator's actions, sent with
+    // credentials from the server's environment. A multi-tenant server would
+    // let every organization invoke them with those credentials, so it
+    // neither offers the `integration` kind nor accepts a registry of them
+    // (`handlers::operations::executable_kinds`; specs/Graph-Workflows.md
+    // §"Shared operation API").
+    if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
+        && !config.operations.integration_actions.is_empty()
+    {
+        return Err(ServerError::Internal(format!(
+            "multi-tenant deployments do not perform integration operations: the configured \
+             [operations.integration-actions] ({}) are operator-global, and per-organization \
+             actions need organization-scoped credentials the credential system does not \
+             release yet; remove them from this deployment's configuration",
+            config
+                .operations
+                .integration_actions
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && config.platform.enabled
         && !config.platform.local_identity_fixtures_enabled
@@ -3507,9 +3589,57 @@ fn validate_share_origin_at_boot(config: &ServerConfig) -> ServerResult<()> {
 /// `local_identity_fixtures_enabled`). This function selects topology only;
 /// fail-closed security validation separately rejects a non-PostgreSQL backend.
 fn is_real_hosted(config: &ServerConfig) -> bool {
-    config.platform.enabled
-        && config.deployment_mode == crate::config::DeploymentMode::MultiTenant
-        && !config.platform.local_identity_fixtures_enabled
+    config.is_real_hosted()
+}
+
+/// Start the `[inbound-email.imap]` source of `config`, if any. A function of
+/// its own so its temporaries stay out of the server start-up future's poll
+/// frame, which debug builds already keep close to a test thread's stack.
+#[inline(never)]
+fn start_imap_inbound_source(
+    config: &ServerConfig,
+    state: &AppState,
+) -> ServerResult<Option<tokio::task::AbortHandle>> {
+    let source = crate::inbound_email::imap::ImapInboundSource::from_config(
+        &config.inbound_email,
+        config.inbound_email_imap_password.as_ref(),
+        std::sync::Arc::clone(&state.inbound_email),
+    )
+    .map_err(|e| ServerError::Internal(format!("inbound email IMAP source: {e}")))?;
+    Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
+}
+
+/// The inbound-email routes, relative to `/api/v1`. Built in a function of
+/// their own so their router temporaries do not enlarge `build_app`'s frame,
+/// which debug builds already keep close to a test thread's stack size.
+#[inline(never)]
+fn inbound_email_routes() -> Router<AppState> {
+    Router::new()
+        // Inbound Email M2: the provider-neutral inbound message API.
+        // Adapters authenticate with their own request signature (the
+        // route is tenant-exempt) and the handler enforces its own,
+        // configurable size limit while streaming the body, so axum's
+        // default 2 MiB extractor limit is lifted here.
+        .route(
+            "/inbound-email/messages",
+            post(handlers::inbound_email::receive_message).layer(DefaultBodyLimit::disable()),
+        )
+        // Inbound Email M8: relay-provider webhooks for agent mailboxes.
+        // Authenticated by each provider's own scheme (tenant-exempt);
+        // the handler bounds the payload against inbound-email
+        // max-message-bytes while streaming it.
+        .route(
+            "/inbound-email/relay/mailgun/mime",
+            post(handlers::inbound_email::receive_mailgun).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/inbound-email/relay/sendgrid",
+            post(handlers::inbound_email::receive_sendgrid).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/inbound-email/relay/postmark",
+            post(handlers::inbound_email::receive_postmark).layer(DefaultBodyLimit::disable()),
+        )
 }
 
 fn should_start_unported_global_supervisors(config: &ServerConfig) -> bool {
@@ -4160,8 +4290,8 @@ mod tests {
         let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            10 + sweep,
-            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the inbound email dispatcher, the scheduled runner, and the workspace feed's commit sweep"
+            12 + sweep,
+            "local Server::new must own the executor, durable-delivery recovery, five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the inbound email dispatcher, the scheduled runner, the rate-limit wake worker, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         assert!(
@@ -4305,8 +4435,8 @@ mod tests {
         let sweep = usize::from(crate::handlers::execution_profiles::builtin_plain_git().is_some());
         assert_eq!(
             server.dependency_tasks.handles.len(),
-            8 + sweep,
-            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the scheduled runner, branch maintenance, and the workspace feed's commit sweep"
+            10 + sweep,
+            "injected local state must own five legacy global supervisors (GitHub pause sweeper, WhatsApp rate-limit sweeper, suggestion auto-approval reaper, login-surface idle reaper, login-request expiry sweeper), the operation orphan sweeper, the operation progress driver, the scheduled runner, the rate-limit wake worker, branch maintenance, and the workspace feed's commit sweep"
         );
         let handles = server.dependency_tasks.handles.clone();
         let branch_handle = handles.last().expect("branch handle is registered last").clone();
@@ -4369,6 +4499,50 @@ mod tests {
             is_real_hosted(&valid_real_hosted_config()),
             "the complete config must select the real-hosted surface"
         );
+    }
+
+    /// `[operations.integration-actions]` are operator-global: a multi-tenant
+    /// deployment (real-hosted or not) refuses to start with any, while a
+    /// single-tenant server keeps them.
+    #[test]
+    fn multi_tenant_configs_refuse_an_integration_registry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("operations.toml");
+        std::fs::write(
+            &path,
+            "[operations.integration-actions.notify]\nurl = \"https://hooks.example.test/n\"\n",
+        )
+        .expect("write registry");
+        let registry = ServerConfig::default()
+            .load_toml_file(&path.to_string_lossy())
+            .expect("load registry")
+            .operations;
+        assert_eq!(registry.integration_actions.len(), 1);
+
+        let mut hosted = valid_real_hosted_config();
+        hosted.operations = registry.clone();
+        let error = validate_security_config(&hosted)
+            .expect_err("a real-hosted config with integration actions must be refused")
+            .to_string();
+        assert!(
+            error.contains("do not perform integration operations") && error.contains("notify"),
+            "{error}"
+        );
+
+        let mut fixtures = valid_real_hosted_config();
+        fixtures.platform.local_identity_fixtures_enabled = true;
+        fixtures.operations = registry.clone();
+        assert!(
+            validate_security_config(&fixtures).is_err(),
+            "any multi-tenant deployment refuses the operator's registry"
+        );
+
+        let single = ServerConfig {
+            operations: registry,
+            ..ServerConfig::default()
+        };
+        validate_security_config(&single)
+            .expect("a single-tenant server keeps its integration registry");
     }
 
     #[test]

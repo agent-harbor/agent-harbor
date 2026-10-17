@@ -27,8 +27,30 @@
 //! 1. Complete isolation between tenants
 //! 2. Defense against credential sharing attacks (rate limit applies to tenant, not user)
 //! 3. Backward compatibility with IP-based limiting for unauthenticated endpoints
+//!
+//! # Inbound mail adapters
+//!
+//! `POST /api/v1/inbound-email/messages` is called by mail adapters, not
+//! users. A Cloudflare Email Worker sends one request per recipient from
+//! egress addresses it shares with every other Worker, so the per-IP default
+//! (60 a minute) would refuse legitimate mail bursts. A request to that route
+//! whose `X-AH-Signature` names a configured, unrevoked adapter key with a
+//! timestamp inside the signature window
+//! ([`crate::inbound_email::InboundEmailApi::rate_limit_key_id`], checked
+//! before the body is read, exactly as the handler's own step 2) is counted in
+//! a bucket of that key, `inbound-email-key:<keyid>`, against
+//! `inbound-email.adapter-requests-per-minute` (default 3000). Every other
+//! request to it — no signature, an unknown or revoked key, a stale timestamp
+//! — and every relay webhook request is counted per client IP
+//! (`ip:<X-Forwarded-For>`), not under the synthetic default tenant the
+//! tenant middleware gives tenant-exempt routes.
 
 use crate::config::RateLimitConfig;
+use crate::inbound_email::{INBOUND_MESSAGES_PATH, InboundEmailApi};
+
+/// The path prefix of the inbound-email routes (the inbound message API and
+/// the relay webhooks), which are limited per adapter key or per client IP.
+const INBOUND_EMAIL_PREFIX: &str = "/api/v1/inbound-email/";
 use ah_local_db::TenantContext;
 use axum::{extract::Request, http::StatusCode, middleware::Next, response::Response};
 use std::collections::HashMap;
@@ -45,6 +67,8 @@ pub struct RateLimitState {
     /// Keys are formatted as "tenant:<id>" or "ip:<address>".
     requests: Arc<Mutex<HashMap<String, Vec<std::time::Instant>>>>,
     config: RateLimitConfig,
+    /// The inbound message API, whose adapter keys get buckets of their own.
+    inbound_email: Option<Arc<InboundEmailApi>>,
 }
 
 impl RateLimitState {
@@ -53,7 +77,50 @@ impl RateLimitState {
         Self {
             requests: Arc::new(Mutex::new(HashMap::new())),
             config,
+            inbound_email: None,
         }
+    }
+
+    /// Rate-limit signed requests to the inbound message API per adapter key,
+    /// with the limit of `api`'s settings (module documentation).
+    pub fn with_inbound_email(mut self, api: Arc<InboundEmailApi>) -> Self {
+        self.inbound_email = Some(api);
+        self
+    }
+
+    /// The bucket and per-minute limit of a request to `path`.
+    ///
+    /// * A request to the inbound message API naming a usable adapter key:
+    ///   that key's bucket, at `inbound-email.adapter-requests-per-minute`.
+    /// * Any other request under `/api/v1/inbound-email/` (unsigned, unknown
+    ///   or revoked key, stale timestamp, the relay webhooks): the client
+    ///   IP's bucket. These routes are tenant-exempt, so the tenant
+    ///   middleware gives them the synthetic default tenant context; keying
+    ///   them by it would put every mail source and every unauthenticated
+    ///   caller of every tenant-exempt route into one shared bucket.
+    /// * Everything else: [`Self::build_rate_limit_key`].
+    pub fn bucket_for(
+        &self,
+        path: &str,
+        headers: &axum::http::HeaderMap,
+        tenant_ctx: Option<&TenantContext>,
+        client_ip: &str,
+    ) -> (String, u64) {
+        let limit = self.config.requests_per_minute;
+        if path.starts_with(INBOUND_EMAIL_PREFIX) {
+            if path == INBOUND_MESSAGES_PATH {
+                if let Some(api) = &self.inbound_email {
+                    if let Some(key_id) = api.rate_limit_key_id(headers) {
+                        return (
+                            format!("inbound-email-key:{key_id}"),
+                            u64::from(api.settings().adapter_requests_per_minute),
+                        );
+                    }
+                }
+            }
+            return (Self::build_rate_limit_key(None, client_ip), limit);
+        }
+        (Self::build_rate_limit_key(tenant_ctx, client_ip), limit)
     }
 
     /// Check if a request should be rate limited.
@@ -63,6 +130,12 @@ impl RateLimitState {
     /// Uses a sliding window algorithm: counts requests within the last 60 seconds
     /// and compares against the configured limit.
     pub async fn check_rate_limit(&self, key: &str) -> bool {
+        self.check_rate_limit_with(key, self.config.requests_per_minute).await
+    }
+
+    /// [`Self::check_rate_limit`] against `requests_per_minute` instead of the
+    /// configured limit.
+    pub async fn check_rate_limit_with(&self, key: &str, requests_per_minute: u64) -> bool {
         let mut requests = self.requests.lock().await;
         let now = std::time::Instant::now();
 
@@ -73,7 +146,7 @@ impl RateLimitState {
         client_requests.retain(|&time| time > window_start);
 
         // Check if under limit
-        if client_requests.len() < self.config.requests_per_minute as usize {
+        if (client_requests.len() as u64) < requests_per_minute {
             client_requests.push(now);
             true
         } else {
@@ -161,10 +234,11 @@ pub async fn rate_limit_middleware(
     // This is set by the tenant middleware for authenticated requests
     let tenant_ctx = req.extensions().get::<TenantContext>();
 
-    // Build the rate limit key (tenant-based or IP-based)
-    let rate_limit_key = RateLimitState::build_rate_limit_key(tenant_ctx, client_ip);
+    // Build the rate limit key (tenant-based or IP-based); inbound mail
+    // routes are keyed by adapter key or client IP instead.
+    let (rate_limit_key, limit) = state.bucket_for(path, req.headers(), tenant_ctx, client_ip);
 
-    if state.check_rate_limit(&rate_limit_key).await {
+    if state.check_rate_limit_with(&rate_limit_key, limit).await {
         Ok(next.run(req).await)
     } else {
         tracing::warn!(
@@ -303,6 +377,33 @@ mod tests {
         assert!(state.check_rate_limit(key2).await);
         assert!(state.check_rate_limit(key2).await);
         assert!(!state.check_rate_limit(key2).await); // key2 exhausted
+    }
+
+    /// Unsigned requests to the tenant-exempt inbound-email routes are keyed
+    /// by client IP even though the tenant middleware gave them the default
+    /// tenant context; other routes keep the tenant key.
+    #[tokio::test]
+    async fn test_inbound_email_routes_fall_back_to_client_ip() {
+        let state = RateLimitState::new(RateLimitConfig::default());
+        let headers = axum::http::HeaderMap::new();
+        let tenant = TenantContext::default();
+        let (key, limit) = state.bucket_for(
+            INBOUND_MESSAGES_PATH,
+            &headers,
+            Some(&tenant),
+            "203.0.113.9",
+        );
+        assert_eq!(key, "ip:203.0.113.9");
+        assert_eq!(limit, 60);
+        let (key, _) = state.bucket_for(
+            "/api/v1/inbound-email/relay/sendgrid",
+            &headers,
+            Some(&tenant),
+            "203.0.113.9",
+        );
+        assert_eq!(key, "ip:203.0.113.9");
+        let (key, _) = state.bucket_for("/api/v1/sessions", &headers, Some(&tenant), "203.0.113.9");
+        assert!(key.starts_with("tenant:"), "{key}");
     }
 
     #[tokio::test]

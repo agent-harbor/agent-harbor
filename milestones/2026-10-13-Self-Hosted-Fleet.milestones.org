@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 durable OSS hub identity; desktop interface M13-M17 after the session commands
-  :last_updated: 2026-10-14
-  :current_milestone: M3
+  :next_steps: M4 placement on a SingleUser server; desktop interface M13-M17 after the session commands
+  :last_updated: 2026-10-15
+  :current_milestone: M4
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
@@ -129,26 +129,121 @@
 
 ** M3: Durable OSS hub identity
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] The OSS server takes a persistent SVID CA and token-signing key from configured paths, generating them on first start, so enrollments survive restarts and upgrades.
-    - [ ] The NixOS fleet-hub module exposes the CA and key paths, BYO executors, the gateway URL, the listener binding and an API-key file as options.
-    - [ ] The NixOS enrollment-daemon module accepts a bootstrap token from a file, so headless hosts enroll declaratively (Self-Hosted-Fleet.md §3.2).
-    - [ ] The hub's certificate covers the address in AH_EXECUTOR_GATEWAY_URL when listening on 0.0.0.0, so executors can enroll by IP.
-    - [ ] The OSS server accepts multiple named API keys so each client can have its own.
+    - [X] The OSS server takes a persistent SVID CA and token-signing key from configured paths, generating them on first start, so enrollments survive restarts and upgrades.
+    - [X] The NixOS fleet-hub module exposes the CA and key paths, BYO executors, the gateway URL, the listener binding and an API-key file as options.
+    - [X] The NixOS enrollment-daemon module accepts a bootstrap token from a file, so headless hosts enroll declaratively (Self-Hosted-Fleet.md §3.2).
+    - [X] The hub's certificate covers the address in AH_EXECUTOR_GATEWAY_URL when listening on 0.0.0.0, so executors can enroll by IP.
+    - [X] The OSS server accepts multiple named API keys so each client can have its own.
 
 *** Verification
     - test_name: test_oss_hub_restart_keeps_enrollments
+      file: crates/ah-cli/tests/oss_hub_durable_identity_m3.rs
       description: An executor enrolled against an in-process OSS hub reconnects without re-enrollment after the hub restarts with the same CA and key paths
-      status: pending
+      status: passing
     - test_name: test_oss_multiple_named_api_keys
+      file: crates/ah-rest-server/tests/oss_named_api_keys.rs
       description: Two named API keys both authenticate; removing one revokes only that client
-      status: pending
+      status: passing
+    - test_name: just test-nixos-fleet-hub
+      file: Justfile
+      description: NixOS VM test (nix/nixos-modules/tests/ah-fleet-hub-test.nix, also flake check ah-fleet-hub-test). A fleet-hub node and an enrollment-daemon node addressed by documentation IPs; a token minted with a named key enrolls the executor declaratively, the executor verifies the hub certificate by IP, and the same daemon reconnects on its SVID after a hub restart; a daemon restart keeps the enrollment
+      status: passing
+
+*** Implementation Details
+    - ah server start --server-ca-cert/--server-ca-key are honored in every identity mode
+      (before M3, dev mode ignored them). Both files absent: a CA is generated on first start
+      (0600, directory 0700, temp file hard-linked into place so a concurrent start never
+      overwrites). Both present: loaded unchanged, so a pre-M3 files-mode deployment with an
+      operator CA keeps its enrollments. Key without certificate: the certificate is re-derived
+      from the key (same subject and SPKI, so issued SVIDs stay valid). Certificate without key:
+      refused. ah server executor-gateway never generates (RequireExisting).
+    - --server-token-key holds one secret; every use derives a domain-separated key from it:
+      bootstrap-token HS256 key, the API-key session JWT secret (only when API-key auth is
+      configured and AH_JWT_SECRET is unset, so ah login works without a separately managed
+      secret and sessions survive restarts), and the fleet QUIC stateless-reset key.
+    - Restart detection: an executor's QUIC connection to a vanished hub otherwise only dies at
+      the 6 h idle timeout. On SIGTERM/SIGINT the hub closes every fleet connection with a QUIC
+      application close (FleetEndpointHandle::close_gracefully, after the unified runtime's
+      shutdown, bounded by a 3 s drain), with or without a token key. After a crash, with the
+      persistent key, the hub's stateless-reset key is stable and its connection IDs are not
+      bound to a per-process key (quinn's default hashed CID generator drops a predecessor's
+      packets instead of resetting them), so the restarted hub resets the stale connection and
+      the executor reconnects with its SVID within one keep-alive. The restart test covers both:
+      phase 2 is a SIGTERM stop of a hub without a token key with the daemon left running,
+      phase 3 a SIGKILL of a hub with one.
+    - The fleet certificate's SANs (fleet_server_sans) add the host of AH_EXECUTOR_GATEWAY_URL
+      (IP literal -> IP SAN) besides loopback, the host name and a non-wildcard listen host.
+    - Named API keys: AH_API_KEYS_DIR holds one file per client (file name = client name,
+      [A-Za-z0-9._-], at most 64 characters). Each authenticates as the deployment owner next to
+      the shared AH_API_KEY, which keeps working unchanged; AH_API_KEY_FILE is the file form of
+      the shared key. An exchanged session carries the key name (ah_api_key) and a binding to
+      the key value (ah_api_key_binding: HMAC-SHA256 keyed by the session secret over name and
+      key, 128 bits, so a leaked token allows no offline guessing of the key). validate_jwt and
+      the refresh grant refuse a session whose name is gone or whose binding no longer matches,
+      so removing a key, or replacing its value in place, revokes that client's key, access
+      tokens and refresh grant only. Keys are read at start: a change takes effect at the next
+      hub start (specified in Self-Hosted-Fleet.md §3.3); the fleet-hub module restarts the unit
+      when apiKeyFile/apiKeyFiles change. An empty directory still requires authentication. Keys are compared in constant
+      time and never rendered by Debug.
+    - Every REST auth site builds AuthConfig through AuthConfig::from_server_config.
+    - ah enroll install gained --bootstrap-token-file and --unless-enrolled (skip when the named
+      enrollment already holds an SVID, before reading the token).
+    - NixOS: services.agent-harbor.fleet-hub (new) runs ah server start --no-access-point-loop
+      with identity.{caCertPath,caKeyPath,tokenKeyPath} under stateDir/identity, byoExecutors,
+      gatewayUrl, rest.{host,port}, fleet.listen, apiKeyFile and apiKeyFiles (systemd
+      credentials staged into a 0700 runtime key directory), openFirewall; assertions reject a
+      missing gateway URL, a non-loopback REST host without keys, bad key names and shared
+      identity paths. services.agent-harbor.enrollment-daemon.enrollments.<name> runs
+      ah enroll install --bootstrap-token-file --unless-enrolled as ExecStartPre with the token
+      as a systemd credential. The fleet-hub unit is restartIfChanged (key-set changes apply
+      on switch) and stopIfChanged = false. Exercised end to end by the VM test above.
+    - Migration: no schema change. An existing SQLite database, its issued_svids and gateway
+      rows, an operator CA pair and the single AH_API_KEY are all reused unchanged; the
+      restart test starts on a pre-M3 files-mode configuration and upgrades in place.
+    - Known failures not caused by M3, measured against a clean 534649405 baseline. ah-rest-server
+      (fail on the baseline): complete_rest_m7_snapshots e2e_complete_rest_m7_snapshot_diff;
+      devcontainer_image_task_launch_live (2); platform_submodule_api_surface_stays_in_sync;
+      test_commercial_activity_autofeeds_from_supervised_host;
+      rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation;
+      session_diff_executor_routing (4); external_grant_redacts_diff_files_and_content. ah-cli
+      (fail on the baseline): acp_full_relay_integration, test_list_models_for_grok,
+      test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence, branch_exec
+      (2), e2e_complete_rest_m18_cli_blackbox_against_server,
+      nixpkgs_package_exports_same_activation_contract, daemon_hot_upgrade_m3 (5),
+      launched_sub_session_notifications (4), verify_hot_upgrade_component_stance_is_complete,
+      remote_agent_matrix (e2e_cursor_consent_round_trip, claude/qwen real_agent_over_ssh),
+      repo_init_runs_agent_session_with_mock_provider, review_detached_launch (2),
+      test_the_review_registrar_delegates_to_the_shared_spawn_path,
+      sandbox_workspace_agentharborfs_linux (10), session_forks_itself (2),
+      scenario_task_follow_up_append, task::tests integration_test_agent_start_fs_snapshots,
+      integration_test_codex_git_isolation, integration_test_dirty_starting_point_preserves_staged_changes.
+      Load flakes: of 24 ah-cli tests that failed only in the change's full-suite run, 22 pass
+      when rerun alone and remote_agent_matrix_cursor_native_tui_lands_on_real_remote_fs
+      passes on a second rerun. daemon_acp no_acp_flag_skips_acp_listener allows the daemon 5 s
+      to write its PID file. It passed once on the baseline, but on this tree it took 5.09 s at
+      load ~260. The M3 diff adds only three environment-variable reads to that path.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/enrollment/persistent.rs - load_or_generate_svid_ca, TokenSigningKey and its derivations
+    - crates/ah-rest-server/src/enrollment/svid.rs - self_signed_ca_with_key, ca_cert_pem/ca_key_pem
+    - crates/ah-rest-server/src/auth/named_api_keys.rs - NamedApiKeys (directory loader, constant-time match, session_binding)
+    - crates/ah-rest-server/src/auth.rs - authenticate_api_key, KeyBoundClaims, revocation in validate_jwt
+    - crates/ah-rest-server/src/config.rs - ApiKeySources (AH_API_KEY, AH_API_KEY_FILE, AH_API_KEYS_DIR)
+    - crates/ah-rest-server/src/handlers/api_key_session.rs - key-name binding in the exchange and refresh grant
+    - crates/ah-cli/src/agent/access_point.rs - CA/token-key flags, fleet_server_sans, StatelessResetKey, UnvalidatedCidGenerator, FleetEndpointHandle (graceful close)
+    - crates/ah-cli/src/daemon/runtime.rs - API-key sources, derived session secret, persistent bootstrap-token issuer
+    - crates/ah-cli/src/enroll/mod.rs - --bootstrap-token-file, --unless-enrolled
+    - nix/nixos-modules/ah-fleet-hub.nix - services.agent-harbor.fleet-hub
+    - nix/nixos-modules/ah-enrollment-daemon.nix - enrollments.<name>.bootstrapTokenFile
+    - nix/nixos-modules/tests/ah-fleet-hub-test.nix - two-node VM test (flake check ah-fleet-hub-test; just test-nixos-fleet-hub)
+
 
 ** M4: Feature advertisement and placement on a SingleUser server
    :PROPERTIES:

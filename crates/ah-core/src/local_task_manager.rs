@@ -2653,6 +2653,15 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::LinkSpans(_) => {
                             "LinkSpans".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionWaitingForRateLimitReset(
+                            _,
+                        ) => "SessionWaitingForRateLimitReset".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::SessionRateLimitWaitCompleted(
+                            _,
+                        ) => "SessionRateLimitWaitCompleted".to_string(),
+                        ah_rest_api_contract::types::SessionEvent::SessionAccountSwitched(_) => {
+                            "SessionAccountSwitched".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3862,6 +3871,16 @@ fn convert_api_session_event(
     let datetime_ts = chrono::DateTime::from_timestamp(api_event.timestamp() as i64, 0)
         .unwrap_or_else(chrono::Utc::now);
 
+    // Account-bearing lifecycle events (`RAR-AREQ6`): the one lifecycle family
+    // the local task manager projects, so its consumers see the bound account,
+    // wait-outs and switches.
+    if let Some(event) = api_event.account_event() {
+        return Some(SessionEvent::SessionAccount {
+            event,
+            ts: datetime_ts,
+        });
+    }
+
     match api_event {
         ApiSessionEvent::Status(event) => {
             // One projection, in the contract, so a status added to the enum
@@ -4155,7 +4174,10 @@ fn convert_api_session_event(
         | ApiSessionEvent::Participant(_)
         | ApiSessionEvent::ContextInjection(_)
         | ApiSessionEvent::LoginRequired(_)
-        | ApiSessionEvent::LinkSpans(_) => None,
+        | ApiSessionEvent::LinkSpans(_)
+        | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
+        | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
+        | ApiSessionEvent::SessionAccountSwitched(_) => None,
     }
 }
 

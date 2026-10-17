@@ -2319,6 +2319,7 @@ async fn seed_running_session(
 
 fn seed_session_request(workspace_path: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

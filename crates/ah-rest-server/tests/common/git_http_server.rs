@@ -161,6 +161,10 @@ impl GitHttpServer {
         let stop = Arc::new(AtomicBool::new(false));
         let root = root.to_path_buf();
         let (acceptor_seen, acceptor_stop) = (Arc::clone(&seen), Arc::clone(&stop));
+        // The fixture server's threads have no test log to write to, so a
+        // serving error goes to stderr, which nextest captures per test (test
+        // code may print; specs/Logging-Guidelines.md).
+        #[allow(clippy::disallowed_methods)]
         let acceptor = std::thread::spawn(move || {
             while !acceptor_stop.load(Ordering::SeqCst) {
                 match listener.accept() {

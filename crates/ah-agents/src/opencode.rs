@@ -447,9 +447,9 @@ impl AgentExecutor for OpenCode {
                 .unwrap_or_else(|| "None".to_string())
         );
 
-        let using_custom_home = std::env::var("HOME")
-            .map(|system_home| std::path::Path::new(&system_home) != config.home_dir)
-            .unwrap_or(true);
+        // Whether the launch home is an AH-owned session home rather than the
+        // caller's own (see `AgentLaunchConfig::uses_isolated_home`).
+        let using_custom_home = config.uses_isolated_home();
 
         // Prepare session directory and copy credentials only when using an
         // isolated HOME. Host-home launches should use OpenCode's native
@@ -798,6 +798,8 @@ mod tests {
             skill_files: Vec::new(),
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 

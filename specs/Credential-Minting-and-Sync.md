@@ -1,7 +1,7 @@
 ---
 title: Credential Minting & Sync (authenticated-browser → vault → remote server)
 status: Draft
-last_updated: 2026-10-15
+last_updated: 2026-10-16
 related:
   - Credential-Automation.md
   - Hard-Credential-Enrollment-and-Transfer.md
@@ -279,6 +279,12 @@ and [`milestones/2026-10-13-Self-Hosted-Fleet.milestones.org`](../milestones/202
   the `ah-vault` XChaCha20-Poly1305 stack (M22).
 - ☐ **AH-M14**: Daemon background vault-sync materialization into the local registry, reading
   encrypted-at-rest registry accounts in `ah agent start`, and deletion tombstones.
+- ☐ **M23 (CM5 broker wiring; Inbound Email M3B)**: the production login-mailbox entry point that
+  registers, rotates and revokes an account's inbound login address, opens pending logins when a
+  re-login starts and resolves them through `EmailLinkAuthenticator` over the shared login
+  mailboxes — owner-scoped `/api/v1/login-mailboxes` routes and `ah credentials email-forwarding
+setup|status|rotate|revoke|receive`. Draft awaiting review:
+  [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
 - ☐ **M23 (CM4 / CM5)**: Email-Channel inbound webhook/IMAP bridge replacing the test-double
   `InboundEmailSource`, `ForwardingSetupSession` auto-confirmation, Tier-1 deterministic forwarding
   playbooks (Gmail browser+API, Workspace API, Outlook/M365, Fastmail, Proton Mail), and Tier-2

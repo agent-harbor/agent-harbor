@@ -118,9 +118,29 @@ interface TaskContext {
 }
 ```
 
-### Workspace Repository Reduction and LLM Account Routing ☐
+### Workspace Repository Reduction and LLM Account Routing ◐
 
 _Serves: `RAR-AREQ3`, `RAR-AREQ5`_
+
+> **Status (`RAR3`):** the policy side is implemented in
+> `ah_execution_profiles::session_policy` and `resolve_contract`: a Manager-role contract
+> over a compatible workspace uses the full intersection; over a disjoint one with
+> `triage-mode = "manifest-only"` it resolves to manifest-only triage (no remaining
+> repository, every member listed in `parked_repositories` for `park_repositories`, account
+> from `[manager_agent.llm-policy]`); an implementation sub-session's contract over the
+> reduced, parked view binds an account from its remaining repositories. `ah manager run`
+> resolves its launch through the same Manager-role policy
+> (`ah_cli::agent::repo_llm_policy::resolve_manager_launch`): on a compatible workspace the
+> Manager launches on it and `ah agent start` selects its account under the intersection;
+> on a disjoint one under `triage-mode = "manifest-only"` it launches in place in a fresh
+> triage root holding only `.agents/workspace.toml` / `.agents/projects.toml` (no member
+> working tree; the developer's checkout is not touched) with `--account` set to the
+> account `[manager_agent.llm-policy]` permits; otherwise it fails closed. The decision
+> framework's `HttpManagerLlm` has no production caller and selects no credential (it is
+> handed its endpoint and key). Parking excluded members into a prepared session instance
+> for a reduced implementation sub-session is `WA3`
+> ([Workspace and Execution Profiles](../milestones/2026-10-06-Workspace-and-Execution-Profiles.milestones.org));
+> `ah agent start` already reads a session root's `.ah-parked/` when it resolves the policy.
 
 A [Workspace](Workspaces.md) is a collection of repositories (sometimes governed by a workspace
 repository), and across a developer's or organization's workspace those repositories may span

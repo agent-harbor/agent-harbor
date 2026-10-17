@@ -42,8 +42,31 @@ use crate::chat_matrix::scenarios::run_thread_fetch_scenario_for;
 /// `chat_matrix_thread_fetch_email`, and
 /// `chat_matrix_thread_fetch_zulip` — the BoundedThread fetch contract
 /// is uniform across all five adapters.
-#[tokio::test(flavor = "multi_thread")]
-async fn chat_matrix_thread_fetch() {
+///
+/// The five scenarios run in one async body, each starting a full server, and
+/// in an unoptimized build polling that body takes about as much stack as a
+/// test thread has (2 MiB): the scenario future's own frames plus the router
+/// and middleware construction inside `Server::with_state`. So it runs on a
+/// dedicated thread with an explicit stack and its own runtime, like the
+/// other many-server scenarios in this crate.
+#[test]
+fn chat_matrix_thread_fetch() {
+    std::thread::Builder::new()
+        .name("chat-matrix-thread-fetch".to_string())
+        .stack_size(64 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("build the scenario runtime")
+                .block_on(thread_fetch_across_adapters())
+        })
+        .expect("spawn the scenario thread")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn thread_fetch_across_adapters() {
     let _ = tracing_subscriber::fmt::try_init();
 
     let github = GitHubMatrixAdapter::new();

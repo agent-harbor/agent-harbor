@@ -53,6 +53,42 @@ use crate::tool_gateway::AuditWriter;
 /// session is then terminated and a fresh one provisioned).
 pub const SANDBOX_ADOPTION_REFUSED_AUDIT_KIND: &str = "session_sandbox_handle_refused";
 
+/// Audit-log kind recorded when a new session was admitted under an
+/// execution contract ([`SessionAdmission`]); the payload names the contract
+/// and the session label it was admitted for.
+pub const EXECUTION_CONTRACT_ADMITTED_AUDIT_KIND: &str = "execution_contract_admitted";
+
+/// The launch admission a new session passes before anything is provisioned
+/// (`specs/Execution-Profiles.md` § "Admission", "Caller adapters").
+///
+/// The host's admission resolves the agent's execution settings (workspace,
+/// sandbox profile, workspace template, tool scope, sandbox relaxations) to
+/// an execution contract, authorizes it and persists it; the session is then
+/// provisioned from what the contract admitted. The agent's template, owner,
+/// monthly cost budget and session concurrency stay with the agent: the
+/// concurrency cap is checked before admission, by the manager.
+#[async_trait::async_trait]
+pub trait SessionAdmission: Send + Sync {
+    /// Admit a new session of `agent` on `scope_key`, labelled
+    /// `session_label` (the session's workspace directory name).
+    async fn admit(
+        &self,
+        agent: &DelegatedAgent,
+        scope_key: &str,
+        session_label: &str,
+    ) -> Result<AdmittedSession, String>;
+}
+
+/// What [`SessionAdmission::admit`] admitted.
+#[derive(Debug, Clone)]
+pub struct AdmittedSession {
+    /// The persisted contract's identity.
+    pub contract_id: String,
+    /// The agent with the contract's execution settings applied: what the
+    /// session is provisioned from.
+    pub agent: DelegatedAgent,
+}
+
 /// Per-host orchestrator for delegated-agent sessions.  Clone-cheap
 /// (every field is wrapped in `Arc`).
 #[derive(Clone)]
@@ -62,6 +98,7 @@ pub struct SessionManager {
     sandbox_provisioner: Arc<dyn SandboxProvisioner>,
     workspace_root: PathBuf,
     executor_id: String,
+    admission: Option<Arc<dyn SessionAdmission>>,
 }
 
 /// Inputs to [`SessionManager::get_or_create_session`].
@@ -189,7 +226,16 @@ impl SessionManager {
             sandbox_provisioner,
             workspace_root,
             executor_id,
+            admission: None,
         }
+    }
+
+    /// Admit every new session through `admission` before anything is
+    /// provisioned.
+    #[must_use]
+    pub fn with_admission(mut self, admission: Arc<dyn SessionAdmission>) -> Self {
+        self.admission = Some(admission);
+        self
     }
 
     fn store(&self) -> DelegatedAgentsStore<'_> {
@@ -270,6 +316,26 @@ impl SessionManager {
             });
         }
 
+        // We need a stable per-session label *before* the row
+        // exists; we use a UUIDv7 separately from the row's id (the
+        // store will assign its own id).  The session label is also
+        // the on-disk directory name under `workspace_root`.
+        let session_label = uuid::Uuid::now_v7().to_string();
+
+        // 2a. Admission: the session's execution contract is resolved,
+        // authorized and persisted before anything is provisioned, and the
+        // session is provisioned from what it admitted.
+        let admitted = match &self.admission {
+            Some(admission) => Some(
+                admission
+                    .admit(agent, key.scope_key, &session_label)
+                    .await
+                    .map_err(SessionError::Admission)?,
+            ),
+            None => None,
+        };
+        let agent = admitted.as_ref().map_or(agent, |admitted| &admitted.agent);
+
         // 3. Load the workspace template.
         let template = store
             .get_template(&agent.workspace_template_id, key.org_id)
@@ -278,12 +344,6 @@ impl SessionManager {
             .ok_or_else(|| SessionError::TemplateNotFound {
                 template_id: agent.workspace_template_id.clone(),
             })?;
-
-        // We need a stable per-session label *before* the row
-        // exists; we use a UUIDv7 separately from the row's id (the
-        // store will assign its own id).  The session label is also
-        // the on-disk directory name under `workspace_root`.
-        let session_label = uuid::Uuid::now_v7().to_string();
 
         // 4. Materialize the workspace.
         let workspace = self
@@ -341,6 +401,25 @@ impl SessionManager {
             .await
             .map_err(|e| SessionError::Store(e.to_string()))?;
         row.state = SessionState::Active;
+
+        // The admitted contract names the session by its label (the row did
+        // not exist yet); this audit row links the two.
+        if let Some(admitted) = &admitted {
+            store
+                .record_audit_log(&NewAuditLogEntry {
+                    delegated_agent_id: key.delegated_agent_id.to_string(),
+                    session_id: Some(row.id.clone()),
+                    ts: Utc::now(),
+                    kind: EXECUTION_CONTRACT_ADMITTED_AUDIT_KIND.to_string(),
+                    payload: serde_json::json!({
+                        "contract_id": admitted.contract_id,
+                        "session_label": session_label,
+                    }),
+                    redactions_applied: None,
+                })
+                .await
+                .map_err(|e| SessionError::Store(e.to_string()))?;
+        }
 
         // F.14: record the recreation-after-expiry transition in the
         // audit log when a prior session row exists on this scope_key.

@@ -80,7 +80,8 @@ pub use engagement::{
 };
 pub use error::{SessionError, TerminationReason};
 pub use manager::{
-    InboundOutcome, SANDBOX_ADOPTION_REFUSED_AUDIT_KIND, SessionBootstrap, SessionHandle,
+    AdmittedSession, EXECUTION_CONTRACT_ADMITTED_AUDIT_KIND, InboundOutcome,
+    SANDBOX_ADOPTION_REFUSED_AUDIT_KIND, SessionAdmission, SessionBootstrap, SessionHandle,
     SessionLookupKey, SessionManager,
 };
 pub use outbound::{

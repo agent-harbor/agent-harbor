@@ -393,6 +393,10 @@ async fn run() -> Result<()> {
                 | AgentCommands::BranchPoints(_)
                 | AgentCommands::Workspace(_)
                 | AgentCommands::AskExpert(_)
+                // The notification hook runs inside a coding agent, which shows
+                // or parses its stdout and stderr; diagnostics must not land
+                // on either (specs/Agent-Notification-Channel.md, M4).
+                | AgentCommands::NotificationHook(_)
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -724,12 +728,19 @@ async fn run() -> Result<()> {
                 ah_cli::agent::command::CommandCommands::Fork(args) => {
                     args.run(&config_result.config).await
                 }
+                ah_cli::agent::command::CommandCommands::Reply(args) => {
+                    args.run(&config_result.config, cli.json).await
+                }
             },
             AgentCommands::Monitor(ref args) => args.clone().run().await,
+            AgentCommands::NotificationHook(ref args) => args.clone().run().await,
             AgentCommands::Issue { ref subcommand } => match subcommand {
                 ah_cli::agent::issue::IssueCommands::Confirmed(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Show(args) => args.clone().run(),
+            },
+            AgentCommands::Evidence { ref subcommand } => match subcommand {
+                ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
             },
             AgentCommands::Status(ref args) => args.clone().run().await,
             AgentCommands::StaticSupervise(ref args) => args.clone().run(),

@@ -12,6 +12,7 @@
 
 pub mod active_proxy;
 pub mod agent;
+pub mod agent_version;
 pub mod browser_profile;
 pub mod canonical_json;
 pub mod cli;
@@ -31,12 +32,14 @@ pub mod fs_snapshots;
 pub mod login_surface;
 pub mod mcp;
 pub mod model_defaults;
+pub mod monitor_bootstrap;
 pub mod multi_os;
 pub mod remote_view;
 pub mod repository;
 pub mod sandbox;
 pub mod scheduled_task;
 pub mod session;
+pub mod session_account;
 pub mod session_event;
 pub mod session_spec;
 pub mod session_supervision;
@@ -50,7 +53,7 @@ pub use agent::{
     AcpLaunchCommand, AgentCapabilities, AgentCapability, AgentCatalog, AgentChoice, AgentMetadata,
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
-    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo,
+    ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, remote_proxy_intercept_hosts,
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
 pub use convergence::{
@@ -68,6 +71,12 @@ pub use mcp::{McpServerConfig, McpServerConfigEntry, McpServersConfig, McpTransp
 pub use multi_os::*;
 pub use repository::*;
 pub use session::{AgentActivitySink, AgentActivitySource, SessionLiveness, SessionState};
+pub use session_account::{
+    AccountLineageEntry, AccountLineageReason, AccountLineageReplay, ActiveRateLimitWait,
+    DecodedAccountEvent, DurableAccountEvent, DurableAccountEventCodec, RateLimitWaitMode,
+    RateLimitWaitOutcome, SessionAccountAffinity, SessionAccountEvent, SessionLlmPolicySummary,
+    account_label,
+};
 pub use session_event::{
     DelegationKind, ModalityTokenUsage, OrchestrationKind, OutputStats, PipelineSegmentStatus,
     PlanEntry, PlanEntryStatus, SessionAgentQuestionKind, SessionAgentQuestionOption, SessionEvent,

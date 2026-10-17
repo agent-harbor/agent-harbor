@@ -517,6 +517,36 @@ impl AgentStatusArgs {
                 let timestamp = format_timestamp(e.timestamp);
                 println!("[{}] LINK_SPANS ({} span(s))", timestamp, e.spans.len());
             }
+            SessionEvent::SessionWaitingForRateLimitReset(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] RATE_LIMIT_WAIT_OUT ({} until {}, {} s, {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.account),
+                    e.reset_at_ms,
+                    e.wait_seconds,
+                    String::from_utf8_lossy(&e.mode)
+                );
+            }
+            SessionEvent::SessionRateLimitWaitCompleted(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] RATE_LIMIT_WAIT_COMPLETED ({}, {})",
+                    timestamp,
+                    String::from_utf8_lossy(&e.account),
+                    String::from_utf8_lossy(&e.outcome)
+                );
+            }
+            SessionEvent::SessionAccountSwitched(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] ACCOUNT_SWITCHED ({} -> {}, {})",
+                    timestamp,
+                    e.from_account.as_deref().map(String::from_utf8_lossy).unwrap_or_default(),
+                    String::from_utf8_lossy(&e.to_account),
+                    String::from_utf8_lossy(&e.reason)
+                );
+            }
         }
     }
 }

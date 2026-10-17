@@ -1196,6 +1196,7 @@ impl RestTaskHarness {
             .context("Failed to parse working directory as URL")?;
 
         let request = CreateTaskRequest {
+            execution_profile: None,
             budget: None,
             org_id: None,
             project_id: None,
@@ -1645,6 +1646,8 @@ impl RestTaskHarness {
             // Blocking-question timeline event (Agent-Question-Automation M7):
             // not surfaced as a TestEvent here.
             SessionEvent::AgentQuestion { .. } => None,
+            // Account-affinity lifecycle events carry no scenario-visible output.
+            SessionEvent::SessionAccount { .. } => None,
         }
     }
 }

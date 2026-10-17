@@ -1,7 +1,10 @@
 # Shared Execution Profiles
 
 > **Status:** 🚧 Schema, resolution, normalization, revisions and the pure
-> preview are implemented (WA4); admission and caller migration are planned.
+> preview are implemented (WA4). Admission is implemented for manual,
+> scheduled, delegated-agent, SDK sub-session and GW1 operation launches
+> (WA5, first part); conversation dispatch, the binding-level budget ledger
+> and confined materializer fetches are planned.
 
 ## Overview
 
@@ -25,8 +28,8 @@ revisions and the pure preview are implemented
 (`crates/ah-config-types/src/execution_profiles.rs`,
 `crates/ah-execution-profiles`, `crates/ah-local-db/src/execution_profiles.rs`,
 `crates/ah-rest-server/src/handlers/execution_profiles.rs`,
-`ah execution-profile`). No launch path admits through a profile yet: that is
-WA5 ("Planned Changes" below).
+`ah execution-profile`). Launches admit through them as described under
+"Admission" below.
 
 ### Profile schema
 
@@ -75,12 +78,17 @@ the schema, where an inline launch could carry a secret. They do name the
 identifiers a fix needs: an unknown capability, a repository outside a grant,
 a credential _reference_, a malformed duration.
 
-A layer's origin records its trust tier. The resolver does not yet refuse an
-untrusted-tier layer (a repository's own configuration) that sets an envelope
-field such as `sandbox-profile`, `sandbox`, `sudo` or `secret-shielding`:
-nothing launches from a profile until admission (WA5), and admission applies
-the security policy floor and the sandbox catalog's untrusted-widening rule to
-each resolved field with the tier of the layer that set it.
+A layer's origin records its trust tier. The resolver itself refuses
+nothing by tier; admission does: an untrusted-tier layer (a repository's own
+configuration, a workspace file at an unenrolled revision) that set
+`sandbox-profile`, `sandbox`, `sudo`, `secret-shielding`, `network`,
+`allow-lower-tier-sandbox`, `allow-wildcard-egress` or `sub-sessions` — the
+fields that decide how the run and its children are confined, the last
+carrying the children's sandbox — is an `untrusted-layer` refusal naming the
+field and the layer. This is the profile-level form of the sandbox catalog's
+rule that an untrusted layer cannot turn the sandbox off or open egress
+([Sandbox Profile Catalog](Sandboxing/Sandbox-Profile-Catalog.md)). Only the origins of the value in effect count: an
+untrusted value a configured layer replaced is not the run's.
 
 ### Merge and narrowing rules
 
@@ -152,7 +160,13 @@ resolved contract and the input gives the original parameters.
   carries a secret; profiles carry references), `contextFiles`,
   `taskContextFiles`, `withDesktop`, `allowDesktopSharing`, `parentSessionId`
   and the envelope's `supervisor`. `sub_session_launch` is still refused from a
-  tenant of a multi-tenant deployment (`refused-for-tenant`).
+  tenant of a multi-tenant deployment (`refused-for-tenant`). An empty
+  `agents` list (the request field is required) names no agent and sets no
+  profile field; a contract that names no agent rebuilds `agents: []`. The
+  request's `executionProfile` (the profile it names and its explicit
+  overrides) is the launch's selection: neither a profile field nor launch
+  input proper, it is carried with the input so a rebuilt request names what
+  the original named.
 - **Scheduled tasks**: a `task` target's payload normalizes as a
   `CreateTaskRequest`, and `timeout_secs` becomes `max-runtime`; a
   delegated-agent inbound target keeps its payload and takes its settings from
@@ -210,6 +224,104 @@ warning instead of a closure. The server counts the
 effects a launch performs where they happen (`ah_rest_server::side_effects`:
 task creation, clones, process starts, credential release, subscriptions);
 the preview moves none of them.
+
+## Admission
+
+✓ (WA5, first part) Every launch the server performs is admitted through one
+path (`ah_rest_server::admission`, with its pure half in
+`ah_execution_profiles::admission`):
+
+1. **Resolve.** The launch's settings resolve to one contract exactly as a
+   preview resolves them: the profile it names (`CreateTaskRequest.executionProfile
+{ profile?, revision?, overrides? }`, its layers in the launch's
+   organization, team and inline workspace scope, or a pinned published
+   revision), the explicit overrides, then the inline fields. A child launch
+   (an SDK sub-session, an operation's session) is narrowed from its parent's
+   admitted contract instead (`narrow_child`).
+2. **Authorize** against what holds now: the workspace is one of the caller's
+   team and not unenrolled; the sandbox profile resolves in the catalog and
+   is pinned to its revision; no untrusted-tier layer set a confinement field;
+   when the contract names projects, the dependency closure — planned purely
+   from the workspace source's recorded resolution snapshot, never by
+   fetching — lies within the repository grant (a dependency outside it is
+   `closure-outside-grant`, naming the repository and why it was added, and
+   nothing is cloned or created), and every credential the materialization
+   needs is released by the contract's `credential-refs`
+   (`credential-not-released`; an unset `credential-refs` releases nothing).
+   Placement (fleet assignment, the executor feature matcher) and spending
+   rights (the spend ceiling and its reservation) are authorized by the launch
+   paths that own them, on the request rebuilt from the contract, before
+   anything exists. A refusal is `422` with `{ error: "admission_refused",
+detail, diagnostics }`.
+   The repository LLM policy (`RAR3`) is part of the same resolution, not a
+   second check: when the launch carries `LaunchSettings::repo_llm_policy`,
+   `resolve_contract` adds a `disjoint-repository-llm-policy` error
+   diagnostic and `seal` refuses it with the other diagnostics. The server
+   passes no policy inputs (it does not see the requester's checkout), as in
+   its preview; the launching client enforces the policy at credential
+   selection, and the server-side inputs are `RAR4`/`RAR6`'s.
+3. **Persist before dispatch.** The sealed contract is stored
+   (`execution_contracts`, immutable) before the task row exists and before a
+   session is published to the executor, which may claim a session from its
+   cache before the session's own row is written.
+
+The persisted record is an `ExecutionContractRecord`: the `ExecutionContract`
+— schema version, profile and pinned revision, the normalized fields (the
+workspace as its `ws_` identity, grant and requirement lists sorted), the
+workspace, the pinned sandbox profile, the closure with each repository's
+commit and reasons, the grant references (repositories, capabilities,
+credential references, the credentials released to materialization), a
+child's launch slot, the repository LLM policy when the resolution made one
+(`llmPolicy`: `governedRepositories`, `allowedProviders`, `allowedAccounts`,
+`associatedAccount`; a child carries its parent's forward), and the policy
+revision (`sha256:` of the admission rules and the configuration pins in
+force) — content-addressed by `digest`
+(`sha256:` of its RFC 8785 canonical JSON). Caller-owned facts are outside the
+contract: who launched (`caller.kind`: `manual`, `schedule`,
+`delegated-agent`, `sub-session`, `operation`, and its `reference`), the
+field origins, the idempotency key, the task, session and parent contract. So
+**equivalent settings from any caller have the same digest**.
+`GET /api/v1/tasks/{id}/execution-contract` and
+`GET /api/v1/sessions/{id}/execution-contract` read them back.
+
+**Retries.** `POST /api/v1/tasks` honours `Idempotency-Key`: a key that has a
+contract is a retry, answered from the contract it was admitted under —
+`200` with the original task when it exists, or the task created under the
+persisted contract when the launch stopped before its task existed. Changed
+configuration defaults do not apply to a retry; a key reused for a different
+request is `409`. A key is the launching principal's in its team: a key
+already used by another team or principal is `409` too, and the answer names
+neither that launch nor its contract.
+
+**Dispatch.** When the executor launches a session it reads the session's
+contract (its own, or its task's — through the store's cache binding while
+the session's row is not written yet) and re-checks the grants in force: the
+workspace still the team's and not unenrolled, the launching principal still
+an active member of the team, and, for a contract resolved from a live
+profile, every repository, capability and credential reference it holds still
+granted by the profile as it resolves now. A grant revoked while the launch
+waited is a `grant-revoked` refusal on the session's record; the persisted
+contract is a record of what was admitted and never revives a grant. A
+grant the contract was admitted with unconstrained (the profile left it unset)
+that the profile now sets is revoked as well: the run would otherwise hold
+more than the profile grants now. The executor reads the contract and makes
+these checks in the session's organization's signed request transaction, not
+on the background worker login it otherwise runs on: on hosted PostgreSQL
+the request role is the one holding SELECT on `execution_contracts`,
+`workspaces` and `team_members`. Under a
+contract the sub-session envelope the executor renders is the contract's
+`sub-sessions` field (the task row contributes only the supervisor channel,
+which is bound at launch).
+
+**Callers.**
+
+| Caller                                  | Adapter                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST /api/v1/tasks` (CLI, WebUI, SDKs) | caller `manual`; `ah task` and `ah exec` (its workflow task) name the enrolled workspace (`workspace.id`) when this machine's record of it is in force and the task goes to the local daemon                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Scheduled task                          | a `Task` target is created in process through the same path: caller `schedule`, reference `<schedule>/<run>`, idempotency key `scheduled-task-run:<run>`, `timeout_secs` as `max-runtime`                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| Delegated agent                         | `SessionManager::with_admission`: a new session's contract (caller `delegated-agent`, reference `<agent>/<scope key>`) is persisted, keyed by the session's label, before anything is materialized, and the session is provisioned from it; the concurrency cap is checked first, and the template, owner, monthly budget and concurrency stay the agent's. ⚠ The REST server does not construct a delegated-agent session runtime yet ([Delegated Agent Layer](Delegated-Agent-Layer.md)), so no delegated-agent session launches in a served deployment; the runtime must be built `with_admission` when it lands |
+| SDK sub-session                         | narrowed from the task's contract (caller `sub-session`), `spawnSession.execution` and `launchSlot` resolved against it ([Task Orchestration SDK](Task-Orchestration-SDK.md#the-sub-sessions-execution-contract))                                                                                                                                                                                                                                                                                                                                                                                                    |
+| GW1 session operation                   | its session's contract (caller `operation`, reference the operation id); the `task_operations` record names it (`executionContract`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 
 ## Planned Changes
 
@@ -291,7 +403,7 @@ writable. Compute the dependency closure before admission and show added repos
 with their reason. A dependency outside the grant is a refusal requiring an
 explicit configuration change, not a silently widened grant.
 
-☐ From the resolved repository closure (`GovernedRepos(S)`, the union of the
+✓ (`RAR3`) From the resolved repository closure (`GovernedRepos(S)`, the union of the
 remaining list of repositories visible to the run after project selection,
 parent-session narrowing, or Manager workspace reduction and any
 `HistoryExposedRepos(S)` inherited from a parent transcript; _Serves: `RAR-AREQ1`,
@@ -307,6 +419,27 @@ profile's selected agent (and the run is not a Manager entering manifest-only
 triage mode per `RAR-AREQ5`), admission and `execution-profile preview` refuse
 with a `disjoint-repository-llm-policy` (`DisjointRepositoryLlmPolicy`)
 diagnostic that lists the conflicting repositories and their rule origins.
+
+Implementation (`RAR3`): `LaunchSettings::repo_llm_policy`
+(`ah_execution_profiles::session_policy::RepoLlmPolicyInputs`: the workspace members with
+their `[repo.llm-policy]` layers, the members parked in `<session-root>/.ah-parked/`, the
+inherited history, the session role, the routing and `[manager_agent.llm-policy]` layers and
+the configured accounts) makes `resolve_contract` derive `RemainingRepos(S)` (members not
+parked and inside the `repositories` grant) and record `remaining_repositories`,
+`history_exposed_repositories` (the inherited set plus the remaining repositories, i.e.
+`GovernedRepos(S)`, which a fork or resume inherits), `parked_repositories`,
+`manifest_only_triage`, `allowed_providers`, `allowed_accounts` and `associated_account`
+(the requested account when permitted, else the profile agent's highest-ranked permitted
+account) on `ResolvedExecutionContract`. A refusal is `ContractError` (on
+`llm_policy_error`) plus a `disjoint-repository-llm-policy` error diagnostic on
+`repositories`, so `launch_request` (admission) and the local
+`ah execution-profile preview` refuse it; the server preview passes no policy inputs (the server holds no
+credential account registry and no view of the executor's session root), which `RAR6`
+closes.
+`restore_parked_repository_in_place` always refuses a parked repository
+(`parked-repository-restore-rejected`): expansion is a new preparation, and the refusal
+also reports when the expanded governed set would be disjoint from the session's bound
+account.
 
 Resolve profile + permitted binding overrides once through the normal configuration
 engine, then authorize the resulting contract. Collection fields have schema-defined
@@ -341,7 +474,8 @@ changed evidence recorded.
 
 The first four exist today and are adapted first (WA5), together with the session
 operations of [Graph Workflows](Graph-Workflows.md) GW1, which already admit
-through the SDK's sub-session creation. Graph workflow operations (GW2), webhook
+through the SDK's sub-session creation; ✓ all but conversation dispatch are
+adapted ("Admission" above). Graph workflow operations (GW2), webhook
 bindings ([Trigger Bindings](Trigger-Bindings.md), GW8) and persistent agents
 ([Persistent Agents](Persistent-Agents.md), EP11) are themselves planned; each
 adopts the profile when it lands (WA5b). Until then a practice-owned
@@ -415,11 +549,13 @@ campaign file lists each test with its assurance fields.
 - ✓ Preview purity: preview against a server with counters on cloning, script
   execution, token release, subscriptions and task creation leaves every counter
   at zero (and a control call that does launch moves them).
-- One admission-parity test per caller, comparing its resolved contract with the
-  manual launch of the same settings.
-- Negative tests: message text naming a profile, tenant or credential; a child
-  requesting a wider repository or capability set; a grant revoked while a launch
-  waits.
+- ✓ One admission-parity test per adapted caller, comparing its resolved
+  contract with the manual launch of the same settings (schedule, delegated
+  agent, SDK sub-session, GW1 operation; conversation dispatch is planned).
+- ✓ Negative tests: a child requesting a wider repository, capability or
+  budget; a grant revoked while a launch waits; a closure outside the grant; a
+  retry recovering its persisted contract. Planned: message text naming a
+  profile, tenant or credential.
 
 ## Open Questions
 

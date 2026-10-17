@@ -21,7 +21,10 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
 
-use super::common::{RelayParseError, parsed_into_raw_email, validate_header_value};
+use super::common::{
+    RelayDelivery, RelayParseError, parsed_into_raw_email, split_recipients, text_field,
+    validate_header_value,
+};
 use crate::adapters::email::client::RawEmail;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -122,6 +125,41 @@ pub fn parse_mailgun_form(parts: &HashMap<String, String>) -> Result<RawEmail, R
     Ok(parsed_into_raw_email(0, raw.into_bytes()))
 }
 
+/// The Mailgun setting that makes a route post the raw message: forward to a
+/// URL whose path ends in `mime`, which makes Mailgun send the whole message as
+/// `body-mime` (urlencoded, without the parsed `body-plain` / `body-html`) (<https://documentation.mailgun.com/docs/mailgun/user-manual/receive-forward-store/receive-http>).
+pub const MAILGUN_RAW_MIME_SETTING: &str =
+    "forward the Mailgun route to a URL ending in /mime so Mailgun posts `body-mime`";
+
+/// The agent-mailbox delivery in a Mailgun route webhook: the raw message
+/// (`body-mime`, required), the envelope recipient(s) (`recipient`) and the
+/// envelope sender (`sender`). The signature fields are verified separately
+/// ([`MailgunVerifier`]).
+pub fn mailgun_delivery(
+    parts: &HashMap<String, Vec<u8>>,
+) -> Result<RelayDelivery, RelayParseError> {
+    let raw_mime = parts
+        .get("body-mime")
+        .filter(|raw| !raw.is_empty())
+        .ok_or(RelayParseError::RawMimeMissing(MAILGUN_RAW_MIME_SETTING))?
+        .clone();
+    let recipient = text_field(parts, "recipient")?
+        .ok_or_else(|| RelayParseError::EnvelopeMissing("no `recipient` field".to_string()))?;
+    let envelope_to = split_recipients("recipient", recipient)?;
+    let envelope_from = match text_field(parts, "sender")? {
+        Some(sender) => {
+            validate_header_value("sender", sender)?;
+            Some(sender.trim().to_string()).filter(|s| !s.is_empty())
+        }
+        None => None,
+    };
+    Ok(RelayDelivery {
+        raw_mime,
+        envelope_to,
+        envelope_from,
+    })
+}
+
 fn hex_encode(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -201,6 +239,30 @@ mod tests_unit {
         );
         parts.insert("body-plain".to_string(), "the body".to_string());
         assert!(parse_mailgun_form(&parts).is_err());
+    }
+
+    #[test]
+    fn mailgun_delivery_requires_raw_mime_and_recipient() {
+        let mut parts: HashMap<String, Vec<u8>> = HashMap::new();
+        parts.insert("From".to_string(), b"alice@x.com".to_vec());
+        parts.insert(
+            "recipient".to_string(),
+            b"a.manager@ah.example.com".to_vec(),
+        );
+        assert!(matches!(
+            mailgun_delivery(&parts),
+            Err(RelayParseError::RawMimeMissing(_))
+        ));
+        parts.insert("body-mime".to_string(), b"From: a\r\n\r\nbody".to_vec());
+        parts.insert("sender".to_string(), b"bounce@x.com".to_vec());
+        let delivery = mailgun_delivery(&parts).expect("delivery");
+        assert_eq!(delivery.envelope_to, vec!["a.manager@ah.example.com"]);
+        assert_eq!(delivery.envelope_from.as_deref(), Some("bounce@x.com"));
+        parts.remove("recipient");
+        assert!(matches!(
+            mailgun_delivery(&parts),
+            Err(RelayParseError::EnvelopeMissing(_))
+        ));
     }
 
     /// Header-injection regression for the `Message-Id` field.

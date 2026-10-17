@@ -438,6 +438,7 @@ fn telegram_origin() -> ChannelOrigin {
 
 fn task_request(workspace: &Path, origin: Option<ChannelOrigin>) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

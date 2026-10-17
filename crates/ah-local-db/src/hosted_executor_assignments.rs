@@ -285,6 +285,12 @@ mod tests {
                 starting_point_selection_kind: None,
                 starting_point_artifact_identity: None,
                 starting_point_fallback_reason: None,
+                associated_account: None,
+                associated_provider: None,
+                account_lineage: Vec::new(),
+                effective_allowed_providers: None,
+                effective_allowed_accounts: None,
+                history_exposed_repositories: Vec::new(),
             })
             .await
             .unwrap();

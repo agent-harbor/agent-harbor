@@ -62,16 +62,16 @@ mod events;
 mod feedback;
 mod monitor;
 
-pub use config::AntiHaltingConfig;
+pub use config::{AntiHaltingConfig, DEFAULT_EVIDENCE_DIR, DiagnosticDepth, DiagnosticsConfig};
 pub use events::{
     AntiHaltingEvent, BroadcastEventEmitter, ChannelEventEmitter, EventEmitter,
-    LoggingEventEmitter, StallIncident,
+    LadderEventForwarder, LoggingEventEmitter, StallIncident,
 };
 pub use feedback::{
     AgentFeedback, FeedbackKind, feedback_from_classification, feedback_from_loop_pattern,
     feedback_from_output_summary, feedback_from_stall,
 };
-pub use monitor::{AntiHaltingMonitor, MonitorError, MonitorResult};
+pub use monitor::{AntiHaltingMonitor, HangAction, HangCheckResult, MonitorError, MonitorResult};
 
 #[cfg(test)]
 mod tests;

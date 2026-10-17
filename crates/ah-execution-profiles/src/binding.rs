@@ -88,6 +88,7 @@ pub fn resolve_binding(
         binding: Some((name.to_string(), binding.clone())),
         overrides: None,
         inline: None,
+        repo_llm_policy: None,
     });
     for diagnostic in early {
         contract.push_diagnostic(diagnostic);

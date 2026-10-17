@@ -13,6 +13,7 @@ pub mod crash_recovery;
 pub mod credential_selection;
 pub mod devcontainer_session_launcher;
 pub mod enroll;
+pub mod evidence;
 pub mod extras_entitlement;
 pub mod extras_launch;
 pub mod extras_remote;
@@ -23,6 +24,7 @@ pub mod issue;
 pub mod managed_home_env;
 pub mod models;
 pub mod monitor;
+pub mod notification_hook;
 // `network` and `request_domain` wire the (currently Unix-only) egress-broker
 // stack into agent launch. The broker itself depends on Unix-domain sockets,
 // `SO_PEERCRED`/`getpeereid`, and inherited FD control channels — the Windows
@@ -33,9 +35,11 @@ pub mod operations_worker;
 pub mod placement;
 pub mod prewarm;
 pub mod reconciler;
+pub mod repo_llm_policy;
 #[cfg(unix)]
 pub mod request_domain;
 pub mod request_sudo;
+pub mod session_affinity;
 pub mod session_isolation;
 pub mod session_restart;
 pub mod start;
@@ -51,4 +55,6 @@ pub mod status;
 pub mod sudo;
 pub mod vm_provisioning;
 pub mod vm_session_launcher;
+/// RAR5: the launch's `wait-out-session-limit-up-to` (flag, env, config).
+pub mod wait_out;
 pub mod workspace;

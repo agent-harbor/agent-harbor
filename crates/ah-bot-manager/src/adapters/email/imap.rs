@@ -347,3 +347,202 @@ pub async fn imap_idle_wait(
     }
     Ok(outcome)
 }
+
+// ---------------------------------------------------------------------------
+// A configured mailbox, over TLS or plaintext (Inbound Email M8)
+// ---------------------------------------------------------------------------
+
+/// A mailbox on an IMAP server, with the credentials to open it: the catch-all
+/// mailbox of a self-hosted deployment's IMAP inbound source
+/// (`specs/Communication-Channels.md` §"Inbound email: agent mailboxes").
+///
+/// Unlike the per-install helpers above, which assume plaintext and `INBOX`,
+/// an endpoint selects the configured folder and wraps its connection in
+/// implicit TLS (IMAPS,
+/// [RFC 8314 §3.2](https://www.rfc-editor.org/rfc/rfc8314#section-3.2)) through
+/// an [`ImapTls`] the caller supplies — the server carries the TLS stack, so
+/// this crate (shared with other workspaces) needs none. `Debug` omits the
+/// password.
+#[derive(Clone)]
+pub struct ImapEndpoint {
+    /// Server host name (also the TLS server name).
+    pub host: String,
+    /// Server port.
+    pub port: u16,
+    /// Implicit TLS, or `None` for plaintext — for a server on the same host
+    /// or a TLS-terminating local proxy only.
+    pub tls: Option<std::sync::Arc<dyn ImapTls>>,
+    /// Login user name.
+    pub username: String,
+    /// Login password; wiped when the endpoint is dropped.
+    pub password: zeroize::Zeroizing<String>,
+    /// The folder to open.
+    pub mailbox: String,
+}
+
+impl std::fmt::Debug for ImapEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImapEndpoint")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("tls", &self.tls.is_some())
+            .field("username", &self.username)
+            .field("mailbox", &self.mailbox)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Wraps a connected TCP stream in TLS for an [`ImapEndpoint`], verifying the
+/// server as `host`.
+#[async_trait::async_trait]
+pub trait ImapTls: Send + Sync {
+    /// The TLS stream over `tcp`, or an error naming why the handshake failed.
+    async fn wrap(&self, host: &str, tcp: TcpStream) -> Result<Box<dyn ImapTransport>, EmailError>;
+}
+
+/// The byte stream under an IMAP session: plaintext TCP or TLS over TCP.
+pub trait ImapTransport:
+    futures::AsyncRead + futures::AsyncWrite + Unpin + Send + std::fmt::Debug
+{
+}
+
+impl<T> ImapTransport for T where
+    T: futures::AsyncRead + futures::AsyncWrite + Unpin + Send + std::fmt::Debug
+{
+}
+
+type ImapSession = async_imap::Session<Box<dyn ImapTransport>>;
+
+impl ImapEndpoint {
+    /// Connect, log in and select the mailbox: one authenticated
+    /// [`ImapMailboxSession`] for a whole poll cycle. Each step is bounded by
+    /// the connect timeout.
+    ///
+    /// Callers fetch and mark messages through the one session rather than
+    /// connecting per message: providers (Gmail / Google Workspace, Fastmail)
+    /// throttle or temporarily lock out an account that logs in repeatedly.
+    pub async fn connect(&self) -> Result<ImapMailboxSession, EmailError> {
+        let connect_addr = format!("{}:{}", self.host, self.port);
+        let tcp = tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, TcpStream::connect(&connect_addr))
+            .await
+            .map_err(|_| EmailError::Imap(format!("connect to {connect_addr}: timeout")))?
+            .map_err(|e| EmailError::Imap(format!("connect to {connect_addr}: {e}")))?;
+        let stream: Box<dyn ImapTransport> = match &self.tls {
+            Some(tls) => tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, tls.wrap(&self.host, tcp))
+                .await
+                .map_err(|_| {
+                    EmailError::Imap(format!("TLS handshake with {connect_addr}: timeout"))
+                })??,
+            None => Box::new(tcp.compat()),
+        };
+        // The server greeting is consumed by LOGIN, as in the helpers above.
+        let client = Client::new(stream);
+        let mut session = tokio::time::timeout(
+            IMAP_VALIDATE_TIMEOUT,
+            client.login(&self.username, self.password.as_str()),
+        )
+        .await
+        .map_err(|_| EmailError::Imap(format!("LOGIN to {connect_addr}: timeout")))?
+        .map_err(|(err, _)| EmailError::Imap(format!("LOGIN failed: {err}")))?;
+        tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, session.select(&self.mailbox))
+            .await
+            .map_err(|_| EmailError::Imap(format!("SELECT {}: timeout", self.mailbox)))?
+            .map_err(|e| EmailError::Imap(format!("SELECT {}: {e}", self.mailbox)))?;
+        Ok(ImapMailboxSession {
+            session,
+            server: connect_addr,
+        })
+    }
+}
+
+/// An authenticated IMAP session with the endpoint's mailbox selected, opened
+/// by [`ImapEndpoint::connect`]. Every command addresses messages by UID
+/// ([RFC 3501 §6.4.8](https://www.rfc-editor.org/rfc/rfc3501#section-6.4.8)),
+/// which stays valid while other messages are flagged or expunged, unlike a
+/// sequence number.
+///
+/// Each command is bounded by a timeout. After any error the session's
+/// protocol state is unknown (a timed-out command may still be answered), so
+/// the caller must stop using it and drop it; it is never reconnected
+/// internally.
+pub struct ImapMailboxSession {
+    session: ImapSession,
+    /// `host:port`, for error messages.
+    server: String,
+}
+
+impl std::fmt::Debug for ImapMailboxSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImapMailboxSession")
+            .field("server", &self.server)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImapMailboxSession {
+    /// Fetch up to `limit` unseen messages, oldest UID first, **without**
+    /// marking them seen (`BODY.PEEK[]`): the caller marks each one with
+    /// [`Self::mark_seen`] once it has been handed on, so a message whose
+    /// processing fails transiently is fetched again by the next poll.
+    pub async fn fetch_unseen(&mut self, limit: usize) -> Result<Vec<RawEmail>, EmailError> {
+        let session = &mut self.session;
+        tokio::time::timeout(IMAP_FETCH_TIMEOUT * 3, async {
+            let mut uids: Vec<u32> = session
+                .uid_search("UNSEEN")
+                .await
+                .map_err(|e| EmailError::Imap(format!("UID SEARCH UNSEEN: {e}")))?
+                .into_iter()
+                .collect();
+            uids.sort_unstable();
+            uids.truncate(limit);
+            let mut messages = Vec::with_capacity(uids.len());
+            for uid in uids {
+                let mut stream = session
+                    .uid_fetch(uid.to_string(), "BODY.PEEK[]")
+                    .await
+                    .map_err(|e| EmailError::Imap(format!("UID FETCH {uid}: {e}")))?;
+                let mut raw = None;
+                while let Some(item) = stream.next().await {
+                    let item =
+                        item.map_err(|e| EmailError::Imap(format!("UID FETCH {uid}: {e}")))?;
+                    if raw.is_none() {
+                        raw = item.body().map(<[u8]>::to_vec);
+                    }
+                }
+                drop(stream);
+                // A UID that vanished between SEARCH and FETCH (expunged by
+                // another client) is simply skipped.
+                if let Some(raw) = raw.filter(|raw| !raw.is_empty()) {
+                    messages.push(RawEmail { uid, raw });
+                }
+            }
+            Ok(messages)
+        })
+        .await
+        .map_err(|_| EmailError::Imap(format!("polling {}: timeout", self.server)))?
+    }
+
+    /// Mark `uid` seen (`UID STORE <uid> +FLAGS (\Seen)`). Idempotent.
+    pub async fn mark_seen(&mut self, uid: u32) -> Result<(), EmailError> {
+        let session = &mut self.session;
+        tokio::time::timeout(IMAP_FETCH_TIMEOUT, async {
+            let stream = session
+                .uid_store(uid.to_string(), "+FLAGS (\\Seen)")
+                .await
+                .map_err(|e| EmailError::Imap(format!("UID STORE {uid}: {e}")))?;
+            let mut pinned = Box::pin(stream);
+            while let Some(item) = pinned.next().await {
+                item.map_err(|e| EmailError::Imap(format!("UID STORE {uid}: {e}")))?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| EmailError::Imap(format!("marking UID {uid} seen: timeout")))?
+    }
+
+    /// End the session with `LOGOUT`, best effort and bounded: a server that
+    /// already dropped the connection, or does not answer, is not an error.
+    pub async fn logout(mut self) {
+        let _ = tokio::time::timeout(IMAP_VALIDATE_TIMEOUT, self.session.logout()).await;
+    }
+}

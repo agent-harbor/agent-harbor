@@ -59,11 +59,13 @@ use tokio_tungstenite::{
 use tokio_util::task::TaskTracker;
 
 use ah_config_types::secret_shielding::SecretShieldMode;
+use ah_domain_types::monitor_bootstrap::SYNTHETIC_TOOL_USE_ID_PREFIX;
 
 use crate::account_cache::{
     AccountCacheLedger, AccountCredentialRewriter, ActiveAccountCredential, ObservedExchange,
     ResolvedCredential, RewrittenHeaders,
 };
+use crate::monitor_bootstrap::{self, Interception, MonitorBootstrap, SyntheticResponse};
 use crate::notification_socket::{
     ExpectedEventData, ExpectedEventRequest, LlmApiCallCache, LlmApiCallData,
 };
@@ -237,7 +239,8 @@ impl CostCapture {
 /// [`PlaintextArtifactDir`](ah_config_types::monitoring::PlaintextArtifactDir),
 /// whose point is that it is not duplicable, and nothing in this workspace ever
 /// cloned a config: **every** construction site builds one and hands it straight to
-/// [`TlsMitmProxy::bind`]. A derive nobody uses is not worth weakening the
+/// [`TlsMitmProxy::bind`] (or, for the remote proxy, to the listener-independent
+/// `MitmInterceptor` that `bind` wraps). A derive nobody uses is not worth weakening the
 /// capability type for.
 ///
 /// Stated as the property rather than as a count on purpose: the first draft of
@@ -332,6 +335,13 @@ pub struct TlsMitmConfig {
     /// ledger (RAR1). `Default` forwards the agent's headers and records
     /// nothing.
     pub account_cache: AccountCacheCapture,
+    /// The session's first-response `ah agent monitor` bootstrap (Agent
+    /// Notification Channel M9; [`crate::monitor_bootstrap`]). When set, the
+    /// session's first qualifying Anthropic Messages request is answered with
+    /// the synthesized monitor-launch turn instead of being forwarded. Every
+    /// MITM folds an already-synthesized turn out of the requests it
+    /// forwards, set or not.
+    pub monitor_bootstrap: Option<Arc<MonitorBootstrap>>,
     /// Optional task tracker that owns the per-connection MITM handler
     /// tasks. The caller can `tracker.close()` + `tracker.wait()` after
     /// aborting the accept loop to drain any in-flight TLS exchanges,
@@ -475,12 +485,25 @@ impl CredentialBrokerRelay {
 }
 
 /// Generated local CA material.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GeneratedCa {
     pub cert_pem: String,
     pub key_pem: String,
     pub cert_der: Vec<u8>,
     pub key_der: Vec<u8>,
+}
+
+/// The CA signing key must never reach a log (`specs/Remote-LLM-Proxy.md`
+/// § Non-goals), so `Debug` shows the certificate and redacts the key.
+impl std::fmt::Debug for GeneratedCa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GeneratedCa")
+            .field("cert_pem", &self.cert_pem)
+            .field("key_pem", &"<redacted>")
+            .field("cert_der", &self.cert_der)
+            .field("key_der", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Generated server certificate material signed by a local CA.
@@ -495,44 +518,104 @@ pub struct GeneratedServerCertificate {
 /// Bound raw TLS MITM listener.
 pub struct TlsMitmProxy {
     listener: TcpListener,
-    acceptor: TlsAcceptor,
-    routes: Arc<HashMap<String, MitmRoute>>,
-    http_client: reqwest::Client,
-    capture_tx: Option<broadcast::Sender<MitmCapture>>,
-    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
-    request_shield_runtime: Option<Arc<RequestShieldRuntime>>,
-    response_rehydrator: Option<Arc<ResponseRehydrator>>,
-    shield_event_tx: Option<broadcast::Sender<SecretShieldedEvent>>,
-    pattern_event_tx: Option<broadcast::Sender<PatternDetectionEvent>>,
-    expected_tools: Arc<Mutex<HashMap<String, ExpectedEventData>>>,
-    completed_tools: Arc<Mutex<HashSet<String>>>,
-    consumed_codex_collaboration_messages: Arc<Mutex<HashMap<String, HashSet<String>>>>,
-    allowlist: Option<ah_command_trace_server::SharedAllowlist>,
-    plaintext_recorder: Option<Arc<PlaintextRecorder>>,
-    credential_broker: Option<CredentialBrokerRelay>,
-    request_record_tee: Option<RequestRecordTee>,
-    cost_capture: Arc<CostCapture>,
-    account_cache: AccountCacheCapture,
+    interceptor: MitmInterceptor,
     task_tracker: Option<TaskTracker>,
 }
 
-impl TlsMitmProxy {
-    /// Bind a MITM listener and prepare a single SAN certificate for all
-    /// configured route hosts.
-    pub async fn bind(config: TlsMitmConfig) -> Result<Self> {
+/// What a listener does with a `CONNECT` whose target host has no route.
+///
+/// The local capture listener ([`TlsMitmProxy`]) carries such targets as
+/// opaque TCP tunnels, so enabling capture does not break an agent's
+/// unrelated traffic. The remote proxy (`crate::remote`) serves many devices
+/// and injects real credentials, so it must not be a general-purpose relay:
+/// it refuses unrouted targets without dialing them
+/// (`specs/Remote-LLM-Proxy.md` § Device authentication).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectPolicy {
+    /// Relay an unrouted target as an opaque TCP tunnel (local capture).
+    TunnelUnrouted,
+    /// Refuse an unrouted target with `403` and never dial it (remote proxy).
+    DenyUnrouted,
+}
+
+/// How a listener answers one `CONNECT` request under a [`ConnectPolicy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectDecision {
+    /// The host is routed: answer `200` and intercept the TLS that follows.
+    Intercept,
+    /// The host is unrouted and the policy tunnels it.
+    Tunnel,
+    /// The host is unrouted and the policy refuses it.
+    Deny,
+}
+
+/// Decide a `CONNECT` to `target` (`host:port`) against `routes`.
+///
+/// Errors when the target is not an authority (`host:port`); the caller
+/// answers that without dialing anything.
+pub(crate) fn decide_connect(
+    routes: &HashMap<String, MitmRoute>,
+    target: &str,
+    policy: ConnectPolicy,
+) -> Result<ConnectDecision> {
+    let host = connect_authority_host(target)
+        .ok_or_else(|| anyhow!("CONNECT target is not host:port: {}", target))?;
+    Ok(if routes.contains_key(&host) {
+        ConnectDecision::Intercept
+    } else {
+        match policy {
+            ConnectPolicy::TunnelUnrouted => ConnectDecision::Tunnel,
+            ConnectPolicy::DenyUnrouted => ConnectDecision::Deny,
+        }
+    })
+}
+
+/// The listener-independent half of the raw TLS MITM: the interception TLS
+/// acceptor (one SAN certificate for every routed host) and the shared
+/// per-connection context (routes, upstream client, capture sinks).
+///
+/// [`TlsMitmProxy`] wraps one around its own TCP listener. The remote proxy
+/// (`crate::remote`) wraps one around its TLS-first listener and hands it only
+/// the streams it has already authenticated, so both listeners share one
+/// request path (and the credential rewriting on it).
+#[derive(Clone)]
+pub(crate) struct MitmInterceptor {
+    acceptor: TlsAcceptor,
+    context: MitmProxyContext,
+}
+
+impl MitmInterceptor {
+    /// Build an interceptor from `config`, reading the CA from its paths.
+    ///
+    /// `listen_addr` and `task_tracker` belong to the listener and are not
+    /// read here.
+    pub(crate) fn from_config(config: TlsMitmConfig) -> Result<Self> {
         if config.routes.is_empty() {
             bail!("raw TLS MITM requires at least one route");
         }
-
         let ca_cert_pem = std::fs::read_to_string(&config.ca_cert_path)
             .with_context(|| format!("read CA cert {}", config.ca_cert_path.display()))?;
         let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
             .with_context(|| format!("read CA key {}", config.ca_key_path.display()))?;
+        Self::from_config_with_ca(config, &ca_cert_pem, &ca_key_pem)
+    }
+
+    /// Build an interceptor from `config` and CA material the caller has
+    /// already read and checked; `config`'s CA paths are not read.
+    pub(crate) fn from_config_with_ca(
+        config: TlsMitmConfig,
+        ca_cert_pem: &str,
+        ca_key_pem: &str,
+    ) -> Result<Self> {
+        if config.routes.is_empty() {
+            bail!("raw TLS MITM requires at least one route");
+        }
+
         let subject_names =
             config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
-        let server_cert = issue_server_certificate(&ca_cert_pem, &ca_key_pem, &subject_names)
+        let server_cert = issue_server_certificate(ca_cert_pem, ca_key_pem, &subject_names)
             .context("issue MITM listener certificate")?;
-        let ca_der = first_pem_cert_der(&ca_cert_pem).context("decode CA cert PEM")?;
+        let ca_der = first_pem_cert_der(ca_cert_pem).context("decode CA cert PEM")?;
 
         let mut tls_config =
             ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -571,37 +654,98 @@ impl TlsMitmProxy {
             )?)),
             None => None,
         };
-        let listener = TcpListener::bind(config.listen_addr)
+
+        Ok(Self {
+            acceptor: TlsAcceptor::from(Arc::new(tls_config)),
+            context: MitmProxyContext {
+                routes: Arc::new(
+                    config
+                        .routes
+                        .into_iter()
+                        .map(|(host, route)| (normalize_host(&host), route))
+                        .collect(),
+                ),
+                http_client,
+                capture_tx: config.capture_tx,
+                event_tx: config.event_tx,
+                request_shield_runtime: config.request_shield_runtime,
+                response_rehydrator: config.response_rehydrator,
+                shield_event_tx: config.shield_event_tx,
+                pattern_event_tx: config.pattern_event_tx,
+                expected_tools: Arc::new(Mutex::new(HashMap::new())),
+                completed_tools: Arc::new(Mutex::new(HashSet::new())),
+                consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
+                allowlist: config.allowlist,
+                plaintext_recorder,
+                credential_broker: config.credential_broker,
+                request_record_tee: config.request_record_tee,
+                cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
+                account_cache: config.account_cache,
+                monitor_bootstrap: config.monitor_bootstrap,
+                pin_upstream_origin: false,
+                tunnel_host: None,
+            },
+        })
+    }
+
+    /// Refuse, without dialing, every request whose upstream URL is not on
+    /// its route's own origin (see [`ensure_route_origin`]).
+    pub(crate) fn pin_upstream_origin(mut self) -> Self {
+        self.context.pin_upstream_origin = true;
+        self
+    }
+
+    /// The routing table, keyed by normalized origin host.
+    pub(crate) fn routes(&self) -> &HashMap<String, MitmRoute> {
+        &self.context.routes
+    }
+
+    /// Serve the tunnel of an intercepted `CONNECT` to `host`: terminate the
+    /// client's TLS on the interception certificate and serve the HTTP/1.1
+    /// or HTTP/2 requests inside it.
+    ///
+    /// The tunnel is bound to `host`: a TLS SNI naming another host closes
+    /// the connection, and a request whose `Host` / `:authority` names
+    /// another host is answered `421` without being forwarded.
+    pub(crate) async fn serve_connect_tunnel<S>(&self, stream: S, host: &str) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut context = self.context.clone();
+        context.tunnel_host = Some(normalize_host(host));
+        handle_raw_tls_connection(stream, self.acceptor.clone(), context).await
+    }
+
+    /// Serve one HTTP/1.1 request the caller has already read from `stream`
+    /// and addressed: its `host` names the routed origin and its `target` is
+    /// the origin-form path to forward. The response is written to `stream`.
+    pub(crate) async fn serve_http11_request<S>(
+        &self,
+        stream: &mut S,
+        request: RawHttpRequest,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        handle_http11_request(stream, request, self.context.clone()).await
+    }
+}
+
+impl TlsMitmProxy {
+    /// Bind a MITM listener and prepare a single SAN certificate for all
+    /// configured route hosts.
+    pub async fn bind(config: TlsMitmConfig) -> Result<Self> {
+        let listen_addr = config.listen_addr;
+        let task_tracker = config.task_tracker.clone();
+        let interceptor = MitmInterceptor::from_config(config)?;
+        let listener = TcpListener::bind(listen_addr)
             .await
-            .with_context(|| format!("bind MITM listener {}", config.listen_addr))?;
+            .with_context(|| format!("bind MITM listener {}", listen_addr))?;
 
         Ok(Self {
             listener,
-            acceptor: TlsAcceptor::from(Arc::new(tls_config)),
-            routes: Arc::new(
-                config
-                    .routes
-                    .into_iter()
-                    .map(|(host, route)| (normalize_host(&host), route))
-                    .collect(),
-            ),
-            http_client,
-            capture_tx: config.capture_tx,
-            event_tx: config.event_tx,
-            request_shield_runtime: config.request_shield_runtime,
-            response_rehydrator: config.response_rehydrator,
-            shield_event_tx: config.shield_event_tx,
-            pattern_event_tx: config.pattern_event_tx,
-            expected_tools: Arc::new(Mutex::new(HashMap::new())),
-            completed_tools: Arc::new(Mutex::new(HashSet::new())),
-            consumed_codex_collaboration_messages: Arc::new(Mutex::new(HashMap::new())),
-            allowlist: config.allowlist,
-            plaintext_recorder,
-            credential_broker: config.credential_broker,
-            request_record_tee: config.request_record_tee,
-            cost_capture: Arc::new(CostCapture::new(config.capture_attribution)),
-            account_cache: config.account_cache,
-            task_tracker: config.task_tracker,
+            interceptor,
+            task_tracker,
         })
     }
 
@@ -614,28 +758,8 @@ impl TlsMitmProxy {
     pub async fn run(self) -> Result<()> {
         loop {
             let (stream, peer_addr) = self.listener.accept().await?;
-            let acceptor = self.acceptor.clone();
-            let context = MitmProxyContext {
-                routes: self.routes.clone(),
-                http_client: self.http_client.clone(),
-                capture_tx: self.capture_tx.clone(),
-                event_tx: self.event_tx.clone(),
-                request_shield_runtime: self.request_shield_runtime.clone(),
-                response_rehydrator: self.response_rehydrator.clone(),
-                shield_event_tx: self.shield_event_tx.clone(),
-                pattern_event_tx: self.pattern_event_tx.clone(),
-                expected_tools: self.expected_tools.clone(),
-                completed_tools: self.completed_tools.clone(),
-                consumed_codex_collaboration_messages: self
-                    .consumed_codex_collaboration_messages
-                    .clone(),
-                allowlist: self.allowlist.clone(),
-                plaintext_recorder: self.plaintext_recorder.clone(),
-                credential_broker: self.credential_broker,
-                request_record_tee: self.request_record_tee.clone(),
-                cost_capture: self.cost_capture.clone(),
-                account_cache: self.account_cache.clone(),
-            };
+            let acceptor = self.interceptor.acceptor.clone();
+            let context = self.interceptor.context.clone();
 
             let connection_task = async move {
                 if let Err(error) = handle_tcp_mitm_connection(stream, acceptor, context).await {
@@ -679,10 +803,20 @@ async fn handle_connect_proxy_connection(
         bail!("expected CONNECT request, got {}", request.method);
     }
 
-    let host = connect_authority_host(&request.target)
-        .ok_or_else(|| anyhow!("CONNECT target is not host:port: {}", request.target))?;
-    if !context.routes.contains_key(&host) {
-        return tunnel_unconfigured_connect(stream, request.target.trim()).await;
+    // The local capture listener tunnels unrouted targets; only the remote
+    // proxy (`crate::remote`) refuses them.
+    match decide_connect(
+        &context.routes,
+        &request.target,
+        ConnectPolicy::TunnelUnrouted,
+    )? {
+        ConnectDecision::Intercept => {}
+        ConnectDecision::Tunnel => {
+            return tunnel_unconfigured_connect(stream, request.target.trim()).await;
+        }
+        ConnectDecision::Deny => {
+            return write_error_response(&mut stream, 403, "Forbidden").await;
+        }
     }
 
     stream
@@ -692,7 +826,7 @@ async fn handle_connect_proxy_connection(
     handle_raw_tls_connection(stream, acceptor, context).await
 }
 
-async fn tunnel_unconfigured_connect<S>(mut downstream: S, target: &str) -> Result<()>
+pub(crate) async fn tunnel_unconfigured_connect<S>(mut downstream: S, target: &str) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -718,6 +852,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut tls_stream = acceptor.accept(stream).await.context("accept MITM TLS")?;
+    if let (Some(tunnel_host), Some(sni)) = (
+        context.tunnel_host.as_deref(),
+        tls_stream.get_ref().1.server_name(),
+    ) {
+        if normalize_host(sni) != tunnel_host {
+            bail!("TLS SNI {sni} does not match the tunnel's CONNECT host {tunnel_host}");
+        }
+    }
     let alpn_protocol = tls_stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
     if let Err(error) =
         handle_tls_connection(&mut tls_stream, alpn_protocol.as_deref(), context).await
@@ -730,7 +872,7 @@ where
     Ok(())
 }
 
-fn connect_authority_host(target: &str) -> Option<String> {
+pub(crate) fn connect_authority_host(target: &str) -> Option<String> {
     let authority = target.trim();
     if authority.is_empty() {
         return None;
@@ -865,6 +1007,31 @@ struct MitmProxyContext {
     request_record_tee: Option<RequestRecordTee>,
     cost_capture: Arc<CostCapture>,
     account_cache: AccountCacheCapture,
+    monitor_bootstrap: Option<Arc<MonitorBootstrap>>,
+    /// Refuse a request whose upstream URL leaves its route's origin (an
+    /// absolute-form or scheme-relative target). Set only by the remote
+    /// proxy, whose clients are other devices; the local listener keeps its
+    /// historical behaviour.
+    pin_upstream_origin: bool,
+    /// The host an intercepted tunnel was opened for (the remote proxy's
+    /// authenticated `CONNECT host:port`). When set, the TLS SNI and every
+    /// request's `Host` / `:authority` inside the tunnel must name that host:
+    /// a device authenticated for one `CONNECT` target must not reach another
+    /// host through it. `None` (the local listener) routes each request by
+    /// its own `Host`, as before.
+    tunnel_host: Option<String>,
+}
+
+/// Whether a request for `origin_host` may be served on this connection
+/// (see [`MitmProxyContext::tunnel_host`]). A request for another host is
+/// answered `421 Misdirected Request`, which tells a client that coalesced
+/// it onto this connection to retry on a new one (RFC 9110 §15.5.20,
+/// <https://www.rfc-editor.org/rfc/rfc9110#section-15.5.20>).
+fn request_host_matches_tunnel(context: &MitmProxyContext, origin_host: &str) -> bool {
+    context
+        .tunnel_host
+        .as_deref()
+        .is_none_or(|tunnel_host| tunnel_host == origin_host)
 }
 
 /// Issue a server certificate from local CA PEM material.
@@ -925,13 +1092,31 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let request = read_http11_request(stream).await?;
+    handle_http11_request(stream, request, context).await
+}
+
+async fn handle_http11_request<S>(
+    stream: &mut S,
+    request: RawHttpRequest,
+    context: MitmProxyContext,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let origin_host = normalize_host(&request.host);
+    if !request_host_matches_tunnel(&context, &origin_host) {
+        write_error_response(stream, 421, "Misdirected Request").await?;
+        return Ok(());
+    }
     let route = context
         .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
     let (upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &request.method, &request.target)?;
+    if context.pin_upstream_origin {
+        ensure_route_origin(route, &upstream_url)?;
+    }
 
     if is_websocket_upgrade(&request) {
         return proxy_http11_websocket(
@@ -945,6 +1130,27 @@ where
         .await;
     }
 
+    // Agent Notification Channel M9: the session's first qualifying request is
+    // answered with the synthesized `ah agent monitor` launch turn and never
+    // forwarded; every later request has that turn folded out before it goes
+    // upstream (and before shielding and recording, which see what the
+    // provider is sent).
+    let request_body = match apply_monitor_bootstrap(
+        &context,
+        &request.method,
+        &request.target,
+        &request.headers,
+        request.body,
+    )
+    .await
+    {
+        BootstrapStage::Respond(response) => {
+            write_http11_synthetic_response(stream, &response).await?;
+            return Ok(());
+        }
+        BootstrapStage::Forward(body) => body,
+    };
+
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before it leaves the trust boundary. The
     // shielded body is what we relay upstream AND what we record downstream, so
@@ -954,7 +1160,7 @@ where
         &context,
         inference_endpoint,
         &origin_host,
-        &request.body,
+        &request_body,
         header_value(&request.headers, "content-encoding"),
     ) {
         OutboundShieldResult::Forward(bytes) => bytes,
@@ -1172,12 +1378,25 @@ async fn handle_h2_request(
             value.to_str().ok().map(|value| (name.as_str().to_string(), value.to_string()))
         })
         .collect::<Vec<_>>();
+    if !request_host_matches_tunnel(&context, &origin_host) {
+        let head = http::Response::builder()
+            .status(http::StatusCode::MISDIRECTED_REQUEST)
+            .body(())
+            .context("build h2 misdirected-request response")?;
+        respond
+            .send_response(head, true)
+            .context("send h2 misdirected-request response")?;
+        return Ok(());
+    }
     let route = context
         .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
     let (upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &method, target)?;
+    if context.pin_upstream_origin {
+        ensure_route_origin(route, &upstream_url)?;
+    }
 
     let mut request_body = Vec::new();
     while let Some(chunk) = body_stream.data().await {
@@ -1196,6 +1415,18 @@ async fn handle_h2_request(
             .release_capacity(chunk.len())
             .context("release h2 flow-control window")?;
     }
+
+    // Agent Notification Channel M9: see the HTTP/1.1 path.
+    let request_body =
+        match apply_monitor_bootstrap(&context, &method, target, &request_headers, request_body)
+            .await
+        {
+            BootstrapStage::Respond(response) => {
+                send_h2_synthetic_response(respond, &response).await?;
+                return Ok(());
+            }
+            BootstrapStage::Forward(body) => body,
+        };
 
     // Secret shielding (M1 known values + M3 backstop): tokenize secret values in
     // the parsed inference request body before relay. The shielded body is
@@ -1443,13 +1674,14 @@ fn tee_request_record(
     }
 }
 
+/// One parsed HTTP/1.1 request (headers in arrival order, body de-chunked).
 #[derive(Debug)]
-struct RawHttpRequest {
-    method: String,
-    target: String,
-    host: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct RawHttpRequest {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) host: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
 async fn proxy_http11_websocket<S>(
@@ -1932,7 +2164,32 @@ fn emit_websocket_llm_api_call(
     )));
 }
 
-async fn read_http11_request<R>(reader: &mut R) -> Result<RawHttpRequest>
+pub(crate) async fn read_http11_request<R>(reader: &mut R) -> Result<RawHttpRequest>
+where
+    R: AsyncRead + Unpin,
+{
+    let head = read_http11_head(reader).await?;
+    read_http11_body(reader, head).await
+}
+
+/// The head of an HTTP/1.1 request, read by [`read_http11_head`] before its
+/// body. A listener that must refuse a request early (the remote proxy, which
+/// authenticates on the headers) decides on this, so it never buffers the
+/// body of a request it is going to refuse.
+#[derive(Debug)]
+pub(crate) struct Http11RequestHead {
+    pub(crate) method: String,
+    pub(crate) target: String,
+    pub(crate) headers: Vec<(String, String)>,
+    host: Option<String>,
+    content_length: usize,
+    is_chunked: bool,
+    /// Bytes read past the end of the head (the start of the body).
+    body_prefix: Vec<u8>,
+}
+
+/// Read an HTTP/1.1 request line and headers, leaving the body unread.
+pub(crate) async fn read_http11_head<R>(reader: &mut R) -> Result<Http11RequestHead>
 where
     R: AsyncRead + Unpin,
 {
@@ -1996,19 +2253,47 @@ where
         }
         headers.push((name, value));
     }
-    let body_start = header_end + 4;
     let is_chunked = transfer_encoding
         .as_deref()
         .map(|encoding| encoding.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false);
+    Ok(Http11RequestHead {
+        method,
+        target,
+        headers,
+        host,
+        content_length,
+        is_chunked,
+        body_prefix: buffer[header_end + 4..].to_vec(),
+    })
+}
+
+/// Read the body that follows `head` and complete the request.
+pub(crate) async fn read_http11_body<R>(
+    reader: &mut R,
+    head: Http11RequestHead,
+) -> Result<RawHttpRequest>
+where
+    R: AsyncRead + Unpin,
+{
+    let Http11RequestHead {
+        method,
+        target,
+        headers,
+        host,
+        content_length,
+        is_chunked,
+        body_prefix,
+    } = head;
     let body = if is_chunked {
-        read_chunked_http11_body(reader, buffer[body_start..].to_vec()).await?
+        read_chunked_http11_body(reader, body_prefix).await?
     } else {
-        let mut body = buffer[body_start..].to_vec();
-        if body.len() < content_length {
+        let mut body = body_prefix;
+        let already_read = body.len();
+        if already_read < content_length {
             body.resize(content_length, 0);
             reader
-                .read_exact(&mut body[buffer.len() - body_start..])
+                .read_exact(&mut body[already_read..])
                 .await
                 .context("read HTTP request body")?;
         } else {
@@ -2138,6 +2423,24 @@ fn upstream_url_for_request(
         target.to_string()
     };
     Ok((upstream_url(base_url, &target)?, inference_endpoint))
+}
+
+/// Fail unless `upstream_url` is on the origin (scheme, host, port) of
+/// `route`'s upstream or custom backend.
+///
+/// [`upstream_url`] honours an absolute-form request target and resolves a
+/// scheme-relative one (`//host/path`) against the route, so either can name
+/// a host outside the route table. A proxy that injects credentials must not
+/// forward those (WHATWG URL origin: <https://url.spec.whatwg.org/#origin>).
+pub(crate) fn ensure_route_origin(route: &MitmRoute, upstream_url: &reqwest::Url) -> Result<()> {
+    let allowed = std::iter::once(route.upstream_base_url.as_str())
+        .chain(route.custom_backend_base_url.as_deref())
+        .filter_map(|base| reqwest::Url::parse(base).ok())
+        .any(|base| base.origin() == upstream_url.origin());
+    if !allowed {
+        bail!("request target leaves its route's origin; refusing to forward it");
+    }
+    Ok(())
 }
 
 fn request_path(target: &str) -> String {
@@ -2363,7 +2666,7 @@ fn host_from_absolute_target(target: &str) -> Option<String> {
         .and_then(|url| url.host_str().map(ToOwned::to_owned))
 }
 
-fn normalize_host(host: &str) -> String {
+pub(crate) fn normalize_host(host: &str) -> String {
     host.trim()
         .trim_end_matches('.')
         .split(':')
@@ -3252,7 +3555,138 @@ fn sse_text_has_responses_tool_call_identity(text: &str) -> bool {
     !observed_responses_tool_call_identities(text).is_empty()
 }
 
-async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>
+/// What the monitor-bootstrap stage decided for one request.
+enum BootstrapStage {
+    /// Answer the agent with this synthesized turn; forward nothing.
+    Respond(SyntheticResponse),
+    /// Forward these body bytes (rewritten when a synthesized turn was
+    /// folded out, re-encoded to the request's `Content-Encoding`).
+    Forward(Vec<u8>),
+}
+
+/// The monitor-bootstrap stage (Agent Notification Channel M9,
+/// [`crate::monitor_bootstrap`]): bootstrap the session's first qualifying
+/// Anthropic Messages request, and fold an already-synthesized turn out of
+/// every request before it is forwarded.
+///
+/// Anything this stage cannot read — another endpoint, a body that is not
+/// JSON, a `Content-Encoding` it cannot decode — is forwarded untouched: the
+/// bootstrap only ever adds a turn to a request it fully understood.
+async fn apply_monitor_bootstrap(
+    context: &MitmProxyContext,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> BootstrapStage {
+    let Some(endpoint) = monitor_bootstrap::messages_endpoint(method, target) else {
+        return BootstrapStage::Forward(body);
+    };
+    let codec = BodyCodec::from_header(header_value(headers, "content-encoding"));
+    let decoded = match codec {
+        Some(codec) => match codec.decode(&body) {
+            Some(decoded) => std::borrow::Cow::Owned(decoded),
+            None => return BootstrapStage::Forward(body),
+        },
+        None => std::borrow::Cow::Borrowed(body.as_slice()),
+    };
+    // Parsing every inference body only for a fold would tax every exchange of
+    // every session; the reserved id prefix is a cheap test for a synthesized
+    // turn, and an unsettled bootstrap needs the parse to decide anyway.
+    let bootstrap_pending =
+        context.monitor_bootstrap.as_ref().is_some_and(|bootstrap| !bootstrap.settled());
+    let carries_synthetic_turn = decoded
+        .windows(SYNTHETIC_TOOL_USE_ID_PREFIX.len())
+        .any(|window| window == SYNTHETIC_TOOL_USE_ID_PREFIX.as_bytes());
+    if !bootstrap_pending && !carries_synthetic_turn {
+        return BootstrapStage::Forward(body);
+    }
+    let Ok(mut payload) = serde_json::from_slice::<serde_json::Value>(&decoded) else {
+        return BootstrapStage::Forward(body);
+    };
+    let interception = match &context.monitor_bootstrap {
+        Some(bootstrap) => bootstrap.intercept(endpoint, headers, &mut payload).await,
+        None if monitor_bootstrap::fold_synthesized_turns(&mut payload).is_empty() => {
+            Interception::Unchanged
+        }
+        None => Interception::Rewritten,
+    };
+    match interception {
+        Interception::Respond(response) => BootstrapStage::Respond(response),
+        Interception::Unchanged => BootstrapStage::Forward(body),
+        Interception::Rewritten => {
+            let Ok(rewritten) = serde_json::to_vec(&payload) else {
+                return BootstrapStage::Forward(body);
+            };
+            match codec {
+                None => BootstrapStage::Forward(rewritten),
+                Some(codec) => match codec.encode(&rewritten) {
+                    Ok(encoded) => BootstrapStage::Forward(encoded),
+                    Err(error) => {
+                        tracing::warn!(
+                            component = "llm-api-proxy",
+                            operation = "monitor_bootstrap",
+                            ?codec,
+                            "could not re-encode the folded request; forwarding it unfolded: \
+                             {error}"
+                        );
+                        BootstrapStage::Forward(body)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Write a synthesized response on an HTTP/1.1 connection. The whole body is
+/// known, so it is framed by `content-length` (an SSE stream included) and
+/// carries the [`SYNTHESIZED_RESPONSE_HEADER`] marker.
+async fn write_http11_synthetic_response<W>(
+    writer: &mut W,
+    response: &SyntheticResponse,
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (marker, value) = response.marker_header();
+    writer
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {}\r\ncontent-length: {}\r\n\
+                 cache-control: no-cache\r\n{marker}: {value}\r\nconnection: close\r\n\r\n",
+                response.content_type(),
+                response.body.len(),
+            )
+            .as_bytes(),
+        )
+        .await?;
+    writer.write_all(&response.body).await?;
+    writer.flush().await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+/// Send a synthesized response on an HTTP/2 stream, respecting flow control.
+async fn send_h2_synthetic_response(
+    mut respond: h2::server::SendResponse<Bytes>,
+    response: &SyntheticResponse,
+) -> Result<()> {
+    let (marker, value) = response.marker_header();
+    let head = http::Response::builder()
+        .status(200)
+        .header(http::header::CONTENT_TYPE, response.content_type())
+        .header(http::header::CONTENT_LENGTH, response.body.len())
+        .header(http::header::CACHE_CONTROL, "no-cache")
+        .header(marker, value)
+        .body(())
+        .context("build h2 synthesized response head")?;
+    let mut send_stream = respond
+        .send_response(head, false)
+        .context("send h2 synthesized response head")?;
+    send_h2_data(&mut send_stream, Bytes::from(response.body.clone()), true).await
+}
+
+pub(crate) async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>
 where
     W: AsyncWrite + Unpin,
 {
@@ -3285,7 +3719,7 @@ fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest
     builder.build().context("build upstream HTTP client")
 }
 
-fn first_pem_cert_der(pem: &str) -> Result<Vec<u8>> {
+pub(crate) fn first_pem_cert_der(pem: &str) -> Result<Vec<u8>> {
     let mut reader = Cursor::new(pem.as_bytes());
     let cert = rustls_pemfile::certs(&mut reader)
         .next()
@@ -5354,6 +5788,9 @@ mod tests {
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
+            pin_upstream_origin: false,
+            tunnel_host: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -5585,6 +6022,9 @@ mod tests {
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
+            pin_upstream_origin: false,
+            tunnel_host: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8019,6 +8459,9 @@ data: [DONE]
             request_record_tee: None,
             cost_capture: Arc::new(CostCapture::new(CaptureAttribution::default())),
             account_cache: AccountCacheCapture::default(),
+            monitor_bootstrap: None,
+            pin_upstream_origin: false,
+            tunnel_host: None,
         }
     }
 
@@ -8261,6 +8704,7 @@ data: [DONE]
                 rewriter: Some(rewriter.clone()),
                 ledger: Some(ledger.clone()),
             },
+            monitor_bootstrap: None,
             task_tracker: None,
         })
         .await

@@ -132,6 +132,7 @@ async fn raw_http_get_status(base_url: &str, path: &str) -> anyhow::Result<Statu
 
 fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

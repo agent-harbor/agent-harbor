@@ -237,6 +237,35 @@ pub struct RemoteHostConfig {
 }
 
 /// Names of the variables [`RemoteHost::from_env`] reads.
+///
+/// # Staging the binary for `AH_WALK_REMOTE_AH`
+///
+/// Host B must run the same `ah` as host A -- the walk asserts it, because a
+/// gate comparing a new client against an old one proves nothing about either.
+/// Getting a matching binary onto host B is where this gate is expensive, and
+/// the cost is entirely a function of host B's architecture:
+///
+/// - **x86_64-linux**: `nix build .#packages.x86_64-linux.ah` needs **9**
+///   derivations built and 1721 paths fetched (771 MiB). Minutes. CI runs on
+///   `[self-hosted, linux, x64]`, so the cache is populated for this system.
+/// - **aarch64-linux**: the same build needs **709** derivations and fetches
+///   nothing, because no CI job populates that system's cache. Hours, and it
+///   wants a machine that is not also serving a CI runner.
+///
+/// There is no prebuilt aarch64 Linux `ah` to download either: the GitHub
+/// release assets are x86_64 Linux, Windows, and macOS arm64 only.
+///
+/// So prefer an x86_64 host B. On an Apple Silicon workstation the
+/// nix-darwin `linux-builder` is aarch64, which makes it the expensive choice
+/// despite being the convenient one -- and a stale binary left on it is what
+/// the version assertion in the walk exists to catch.
+///
+/// The durable home for this gate is a two-node NixOS test on the
+/// `[self-hosted, linux, x64, kvm]` runners, next to
+/// `nix/nixos-modules/tests/ah-access-point-test.nix` and run the same way
+/// (`nix build .#checks.x86_64-linux.<test>`): multi-machine is native there,
+/// and both nodes get their `ah` from the cache rather than from whatever a
+/// developer last staged by hand.
 pub const ENV_SSH: &str = "AH_WALK_REMOTE_SSH";
 pub const ENV_AH_BIN: &str = "AH_WALK_REMOTE_AH";
 pub const ENV_ROOT: &str = "AH_WALK_REMOTE_ROOT";

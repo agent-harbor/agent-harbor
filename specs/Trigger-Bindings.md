@@ -141,6 +141,12 @@ registration before checking/delivering buffered events; consuming one event
 acknowledges its durable receipt. Fan-out requires explicit subscriptions rather
 than destructive consumption of the only copy. Events arriving before a wait
 or while its executor is down remain discoverable within configured retention.
+The buffer and its consumption rules exist at the operation level: `wait`
+operations consume events delivered to `POST /api/v1/tasks/{taskId}/wait-events`
+by name and correlation key, registration first, one event per wait and one
+wait per event, within the configured retention ([Graph Workflows](Graph-Workflows.md#shared-operation-api),
+GW2). [status:implemented] Delivering accepted trigger events into it, and
+correlating by binding and run, arrive with the bindings themselves.
 
 ### Authority, revisions, and replay
 
@@ -149,6 +155,13 @@ or while its executor is down remain discoverable within configured retention.
 - Resolve source credentials through the credential system; redact them in URLs,
   graphs, logs, and history. Validate sender authentication according to adapter
   capabilities and rotate/revoke through ordinary credential management.
+  The operation-level `integration` actions that exist today are registered by
+  the server's operator and send the operator's credentials, so only
+  single-tenant servers perform them; multi-tenant deployments refuse them
+  until organization-scoped credential references are released by
+  [Execution Profiles](Execution-Profiles.md) (`credential-refs`)
+  ([Graph Workflows](Graph-Workflows.md#shared-operation-api)).
+  [status:implemented]
 - Pin workflow, adapter, and binding revisions at acceptance. New configuration
   applies to future acceptance; pending work keeps its recorded revision unless
   explicitly migrated. Current revocation/disable still governs dispatch/writes.

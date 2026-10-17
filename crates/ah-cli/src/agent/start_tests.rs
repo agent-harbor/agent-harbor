@@ -4879,7 +4879,7 @@ async fn proxied_vm_selected_claude_refreshes_before_proxy_capture_and_starting_
         move || async move {
             capture_events.lock().unwrap().push("proxy-capture");
             capture_args
-                .proxy_credential_materials(&claude, AgentSoftware::Claude, &capture_resolved)
+                .proxy_credential_materials(&claude, AgentSoftware::Claude, &capture_resolved, None)
                 .await
         },
     )
@@ -6663,6 +6663,7 @@ async fn test_mcp_config_tilde_expansion() {
         llm_api: None,
         llm_api_key: None,
         llm_api_proxy_url: None,
+        wait_out_session_limit_up_to: None,
         working_copy: WorkingCopyMode::Isolated,
         fs_snapshots: FsSnapshotsType::Auto,
         home_isolation: HomeIsolationMode::Isolated,
@@ -6708,6 +6709,8 @@ async fn test_mcp_config_tilde_expansion() {
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
+        launch_affinity: Default::default(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6783,6 +6786,7 @@ async fn test_mcp_config_absolute_path() {
         llm_api: None,
         llm_api_key: None,
         llm_api_proxy_url: None,
+        wait_out_session_limit_up_to: None,
         working_copy: WorkingCopyMode::Isolated,
         fs_snapshots: FsSnapshotsType::Auto,
         home_isolation: HomeIsolationMode::Isolated,
@@ -6828,6 +6832,8 @@ async fn test_mcp_config_absolute_path() {
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
+        launch_affinity: Default::default(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -7368,6 +7374,10 @@ fn agent_start_removes_internal_env_vars() {
         // to its own timeline, so the decision is pinned rather than left
         // to a comment (agentic-UX M10).
         crate::session_fork::ENV_SESSION_FORK_SOCKET,
+        // The session's tenant: the in-session notification readers resolve
+        // the session within it, and a tenancy claim is deliberately never a
+        // flag, so the environment is its only carrier.
+        "AH_TENANT_ID",
     ];
     let preserved_originals: Vec<Option<String>> =
         preserved_vars.iter().map(|var| std::env::var(var).ok()).collect();
@@ -7400,6 +7410,19 @@ fn agent_start_removes_internal_env_vars() {
         "AH_TASK_MANAGER_SOCKET",
         "AH_SESSION_ID",
         "AH_TMUX_SOCKET",
+        // A notification hook binding inherited from an enclosing launch
+        // would drain that launch's queue.
+        ah_agents::notification_capability::BOUND_SESSION_ENV,
+        ah_agents::notification_capability::BOUND_DATABASE_ENV,
+        ah_agents::notification_capability::BOUND_TENANT_ENV,
+        ah_agents::notification_capability::BOUND_ENDPOINT_ENV,
+        // A drain endpoint handed down by an enclosing `ah sandbox` is read
+        // before the scrub and reaches the agent only through its hook
+        // binding; a session declaration must not make the agent's own `ah
+        // sandbox` runs host endpoints implicitly.
+        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET,
+        crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
+        crate::notification_drain::ENV_SANDBOX_SESSION_ID,
     ];
     for var in &expected {
         assert!(
@@ -9599,6 +9622,7 @@ fn vm_orch_test_args(
         llm_api: None,
         llm_api_key: None,
         llm_api_proxy_url: None,
+        wait_out_session_limit_up_to: None,
         working_copy: WorkingCopyMode::Isolated,
         fs_snapshots: FsSnapshotsType::Auto,
         home_isolation: HomeIsolationMode::Isolated,
@@ -9644,6 +9668,8 @@ fn vm_orch_test_args(
         role_without_extras: Vec::new(),
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        monitor_bootstrap: None,
+        launch_affinity: Default::default(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -10188,7 +10214,7 @@ async fn projected_credential_storage_resolves_across_private_ah_home() {
         log.display()
     );
 
-    let resolved = args.resolve_credentials().await.unwrap_or_else(|error| {
+    let resolved = args.resolve_credentials(None).await.unwrap_or_else(|error| {
         panic!(
             "resolve projected account failed: {error:#}; test log: {} ({} bytes)",
             log.display(),
@@ -11263,4 +11289,508 @@ fn r6_pre_agent_failure_has_trusted_provenance() {
             log.display()
         );
     }
+}
+
+/// How the [`VersionProbeAgent`] answers `detect_version`.
+#[derive(Clone, Copy)]
+enum VersionProbeBehaviour {
+    Reports(&'static str),
+    Fails,
+    Hangs,
+}
+
+/// An agent executor whose only behaviour is its version probe, counting
+/// how often it is asked.
+struct VersionProbeAgent {
+    behaviour: VersionProbeBehaviour,
+    probes: std::sync::atomic::AtomicUsize,
+}
+
+impl VersionProbeAgent {
+    fn new(behaviour: VersionProbeBehaviour) -> Self {
+        Self {
+            behaviour,
+            probes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn probes(&self) -> usize {
+        self.probes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentExecutor for VersionProbeAgent {
+    fn name(&self) -> &'static str {
+        "version-probe-fake"
+    }
+
+    async fn detect_version(&self) -> ah_agents::AgentResult<ah_agents::AgentVersion> {
+        self.probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.behaviour {
+            VersionProbeBehaviour::Reports(version) => Ok(ah_agents::AgentVersion {
+                version: version.to_string(),
+                commit: None,
+                release_date: None,
+            }),
+            VersionProbeBehaviour::Fails => Err(ah_agents::AgentError::VersionDetectionFailed(
+                "no banner".to_string(),
+            )),
+            VersionProbeBehaviour::Hangs => std::future::pending().await,
+        }
+    }
+
+    async fn prepare_launch(
+        &self,
+        _config: AgentLaunchConfig,
+    ) -> ah_agents::AgentResult<tokio::process::Command> {
+        Ok(tokio::process::Command::new("true"))
+    }
+
+    async fn get_user_api_key(&self) -> ah_agents::AgentResult<Option<String>> {
+        Ok(None)
+    }
+
+    async fn export_session(&self, home_dir: &Path) -> ah_agents::AgentResult<PathBuf> {
+        Ok(home_dir.to_path_buf())
+    }
+
+    async fn import_session(
+        &self,
+        _session_archive: &Path,
+        _home_dir: &Path,
+    ) -> ah_agents::AgentResult<()> {
+        Ok(())
+    }
+
+    fn parse_output(
+        &self,
+        _raw_output: &[u8],
+    ) -> ah_agents::AgentResult<Vec<ah_agents::AgentEvent>> {
+        Ok(Vec::new())
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        home.to_path_buf()
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+}
+
+/// The `--version` probe `ah agent start` makes before a Codex or Gemini CLI
+/// launch (agent notification channel M4) is bounded and never fails the
+/// launch: a hung binary is abandoned at the timeout and a failing one is
+/// "unknown", and either way the hook launch carries no version — which the
+/// adapters treat as unverified and degrade.
+#[tokio::test]
+async fn the_agent_version_probe_is_bounded_and_failure_tolerant() {
+    let timeout = std::time::Duration::from_millis(200);
+    let hung = VersionProbeAgent::new(VersionProbeBehaviour::Hangs);
+    let started = std::time::Instant::now();
+    assert_eq!(probe_agent_version(&hung, timeout).await, None);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "the probe must give up at its timeout, took {:?}",
+        started.elapsed()
+    );
+    let failing = VersionProbeAgent::new(VersionProbeBehaviour::Fails);
+    assert_eq!(probe_agent_version(&failing, timeout).await, None);
+    let answering = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert_eq!(
+        probe_agent_version(&answering, timeout).await.as_deref(),
+        Some("0.162.1")
+    );
+
+    let launch = notification_hook_launch(
+        AgentSoftware::Codex,
+        &failing,
+        Some(PathBuf::from("/opt/ah/bin/ah")),
+        None,
+    )
+    .await
+    .expect("Codex has a hook contract, so a launch is requested");
+    assert_eq!(launch.agent_version, None);
+}
+
+/// Only agents with a hook contract are probed, and only when there is an
+/// `ah` binary for the hook to run; each request probes the agent once.
+#[tokio::test]
+async fn the_notification_hook_launch_probes_only_hook_agents() {
+    let agent = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.64.0"));
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    assert!(
+        notification_hook_launch(AgentSoftware::Claude, &agent, ah.clone(), None)
+            .await
+            .is_none()
+    );
+    assert!(
+        notification_hook_launch(AgentSoftware::Gemini, &agent, None, None)
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        agent.probes(),
+        0,
+        "nothing to install, so nothing is probed"
+    );
+    let binding = notification_hook_binding(
+        Some("ses_01"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    );
+    assert!(binding.is_some());
+    let launch = notification_hook_launch(AgentSoftware::Gemini, &agent, ah, binding.clone())
+        .await
+        .expect("Gemini CLI has a hook contract");
+    assert_eq!(launch.agent_version.as_deref(), Some("0.64.0"));
+    assert_eq!(launch.ah_binary, PathBuf::from("/opt/ah/bin/ah"));
+    assert_eq!(
+        launch.binding, binding,
+        "the session binding reaches the adapter"
+    );
+    assert_eq!(agent.probes(), 1);
+}
+
+/// A nested launch that inherited its parent's `AH_SESSION_ID` and was minted
+/// a session of its own by sub-session reporting binds its notification
+/// readers to its **own** session: binding before adopting the minted id would
+/// have the child's hook drain, and its monitor stream, the parent's queue.
+#[test]
+fn a_nested_launch_binds_its_notification_readers_to_its_own_session() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args =
+        Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_parent"]).args;
+    let config = AgentLaunchConfig::new("/home/agent").env("AH_SESSION_ID", "ses_child");
+    let binding = args
+        .bind_launch_session(
+            &config,
+            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            "org_a",
+        )
+        .expect("bindable");
+    assert_eq!(binding.session_id(), "ses_child");
+    assert_eq!(args.session_id.as_deref(), Some("ses_child"));
+
+    let mut top_level =
+        Wrapper::parse_from(["cmd", "--agent", "codex", "--session-id", "ses_top"]).args;
+    let binding = top_level
+        .bind_launch_session(
+            &AgentLaunchConfig::new("/home/agent"),
+            Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+            "org_a",
+        )
+        .expect("bindable");
+    assert_eq!(
+        binding.session_id(),
+        "ses_top",
+        "a top-level launch keeps its own id"
+    );
+}
+
+/// Agent notification channel M9: the first-response `ah agent monitor`
+/// bootstrap is resolved only for a session whose traffic passes an LLM API
+/// proxy and whose agent's background stream-watching tool the capability
+/// record verifies for the version it reports. Nothing else is probed: an
+/// unproxied launch, or an agent with no verified stream tool, costs no
+/// `--version` run. The spec carries the session binding, the bound command and
+/// a ledger in the session's capture directory, and a version the hook probe
+/// already read is reused rather than probed again.
+#[tokio::test]
+async fn the_monitor_bootstrap_is_resolved_only_for_a_proxied_verified_stream_agent() {
+    use ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE;
+    let ah = Some(PathBuf::from("/opt/ah/bin/ah"));
+    let binding = notification_hook_binding(
+        Some("ses_m9"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bindable");
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+
+    for (agent, proxied) in [(AgentSoftware::Claude, false), (AgentSoftware::Codex, true)] {
+        assert!(
+            monitor_bootstrap_for_launch(agent, &claude, ah.clone(), Some(&binding), proxied, None)
+                .await
+                .is_none(),
+            "{agent:?} proxied={proxied} gets no bootstrap"
+        );
+    }
+    assert_eq!(
+        claude.probes(),
+        0,
+        "a launch the bootstrap cannot apply to probes nothing"
+    );
+
+    let (spec, launch) = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah.clone(),
+        Some(&binding),
+        true,
+        None,
+    )
+    .await
+    .expect("claude-code 2.1.272 behind a proxy is bootstrapped");
+    assert_eq!(claude.probes(), 1);
+    assert_eq!(spec.validate(), Ok(()));
+    assert_eq!(spec.agent, "claude_code");
+    assert_eq!(spec.agent_version, "2.1.272");
+    assert_eq!(spec.session_id, "ses_m9");
+    assert_eq!(
+        spec.org_id, "org_a",
+        "the proxy reads the session's presence in the organization the launcher authenticated"
+    );
+    let pinned = spec
+        .conversation
+        .as_ref()
+        .and_then(|conversation| conversation.pinned_id.clone())
+        .expect("a conversation id is pinned for Claude Code");
+    assert!(uuid::Uuid::parse_str(&pinned).is_ok(), "{pinned}");
+    assert_eq!(
+        launch.conversation_id.as_deref(),
+        Some(pinned.as_str()),
+        "the adapter starts the conversation the proxy will recognise"
+    );
+    assert_eq!(launch.command, spec.command);
+    assert_eq!(launch.permission_tool.as_deref(), Some("Bash"));
+    assert_eq!(spec.tool.name, "Monitor");
+    assert_eq!(
+        spec.database,
+        Some(PathBuf::from("/var/lib/ah/daemon.sqlite"))
+    );
+    assert!(
+        spec.command.contains("--session=ses_m9")
+            && spec.command.contains("--database=/var/lib/ah/daemon.sqlite")
+            && spec.command.starts_with("AH_SESSION_ID=ses_m9 /opt/ah/bin/ah agent monitor"),
+        "{}",
+        spec.command
+    );
+    let ledger = spec.ledger.as_ref().expect("a ledger");
+    assert!(
+        ledger.ends_with(SYNTHESIZED_TURN_LEDGER_FILE),
+        "{}",
+        ledger.display()
+    );
+    assert_eq!(
+        ledger.parent(),
+        Some(
+            crate::agent_launchers::request_capture_out_dir(AgentSoftware::Claude, "ses_m9")
+                .as_path()
+        ),
+        "the ledger sits in the session's capture directory, beside its other capture records"
+    );
+
+    let reused = monitor_bootstrap_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        ah.clone(),
+        Some(&binding),
+        true,
+        Some(Some("2.1.272".to_string())),
+    )
+    .await
+    .expect("reused");
+    assert_eq!(claude.probes(), 1, "an already-probed version is reused");
+    assert_ne!(
+        reused.0.conversation, spec.conversation,
+        "every launch pins a conversation id of its own"
+    );
+
+    for behaviour in [
+        VersionProbeBehaviour::Reports("2.1.139"),
+        VersionProbeBehaviour::Reports("2.1.301"),
+        VersionProbeBehaviour::Fails,
+    ] {
+        let agent = VersionProbeAgent::new(behaviour);
+        assert!(
+            monitor_bootstrap_for_launch(
+                AgentSoftware::Claude,
+                &agent,
+                ah.clone(),
+                Some(&binding),
+                true,
+                None
+            )
+            .await
+            .is_none(),
+            "a version outside the verified range, or none, degrades"
+        );
+    }
+    assert!(
+        monitor_bootstrap_for_launch(AgentSoftware::Claude, &claude, ah, None, true, None)
+            .await
+            .is_none(),
+        "without a session binding the command could not name its session"
+    );
+}
+
+/// The hook is bound to the launch's session and to the daemon database
+/// resolved before the internal scrub, made absolute because the hook runs in
+/// the agent's working directory; anything that cannot be bound leaves the
+/// hook unbound (its environment fallback) instead of failing the launch.
+#[test]
+fn the_notification_hook_binding_names_the_session_and_an_absolute_database() {
+    let binding = notification_hook_binding(
+        Some("ses_01"),
+        Ok(PathBuf::from("/custom/ah-home/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bound");
+    assert_eq!(binding.session_id(), "ses_01");
+    assert_eq!(
+        binding.database(),
+        std::path::Path::new("/custom/ah-home/daemon.sqlite")
+    );
+    assert_eq!(
+        binding.tenant(),
+        Some("org_a"),
+        "the launch's organization is bound for the environment form"
+    );
+
+    let relative = notification_hook_binding(
+        Some("ses_01"),
+        Ok(PathBuf::from("rel/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("a relative database is made absolute, not refused");
+    assert!(relative.database().is_absolute(), "{relative:?}");
+    assert!(relative.database().ends_with("rel/daemon.sqlite"));
+
+    assert_eq!(
+        notification_hook_binding(None, Ok(PathBuf::from("/db.sqlite")), "org_a"),
+        None,
+        "no session, nothing to bind"
+    );
+    assert_eq!(
+        notification_hook_binding(Some("ses_01"), Err(anyhow::anyhow!("no home")), "org_a"),
+        None
+    );
+    assert_eq!(
+        notification_hook_binding(Some("ses\n01"), Ok(PathBuf::from("/db.sqlite")), "org_a"),
+        None,
+        "an id that is not one is refused"
+    );
+    assert_eq!(
+        notification_hook_binding(Some("ses_01"), Ok(PathBuf::from("/db.sqlite")), "org\nb"),
+        None,
+        "an organization that is not an id is refused"
+    );
+}
+
+/// A sandboxed launch binds the hook to a live drain endpoint scoped to the
+/// binding's own session and organization: the socket the binding names
+/// exists and answers for exactly that session, and the endpoint is gone once
+/// the launch drops it. No binding, no endpoint.
+///
+/// Fails if `bind_notification_drain_endpoint` stops adding the socket to the
+/// binding (the statically sandboxed hook falls back to the denied database
+/// write) or scopes the endpoint to anything but the binding's session.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag unit
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sandboxed_launch_binds_the_hook_to_a_session_scoped_drain_endpoint() {
+    use crate::notification_drain::{DrainResponse, request_drain};
+
+    assert!(matches!(
+        bind_notification_drain_endpoint(None),
+        (None, None)
+    ));
+
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let binding = notification_hook_binding(
+        Some("ses_01"),
+        Ok(scratch.path().join("absent-daemon.sqlite")),
+        "org_a",
+    );
+    let (bound, endpoint) = bind_notification_drain_endpoint(binding);
+    let bound = bound.expect("the binding survives");
+    let endpoint = endpoint.expect("an endpoint is bound");
+    assert_eq!(bound.endpoint(), Some(endpoint.socket_path()));
+    assert_eq!(bound.session_id(), "ses_01");
+    // The database does not exist, so the endpoint — reached through the path
+    // the binding names — refuses, naming the database it is scoped to.
+    match request_drain(bound.endpoint().expect("endpoint")).await {
+        Ok(DrainResponse::Refused { reason }) => {
+            assert!(reason.contains("absent-daemon.sqlite"), "{reason}");
+        }
+        other => panic!("the bound endpoint must answer for its own scope: {other:?}"),
+    }
+    let dir = endpoint.socket_dir().to_path_buf();
+    drop(endpoint);
+    assert!(!dir.exists(), "the endpoint is torn down with the launch");
+}
+
+/// The sandbox environment keeps the session's tenant — the notification
+/// queue's in-session readers resolve the session within it — and admits a
+/// notification-hook binding only as an explicit entry from the adapter,
+/// never one inherited from an enclosing launch.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
+    use ah_agents::notification_capability::{
+        BOUND_DATABASE_ENV, BOUND_ENDPOINT_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
+    };
+    let parent = vec![
+        ("AH_TENANT_ID".to_string(), "org_b".to_string()),
+        (BOUND_TENANT_ENV.to_string(), "org_parent".to_string()),
+        (BOUND_SESSION_ENV.to_string(), "ses_parent".to_string()),
+        (
+            BOUND_DATABASE_ENV.to_string(),
+            "/parent/daemon.sqlite".to_string(),
+        ),
+        (
+            BOUND_ENDPOINT_ENV.to_string(),
+            "/run/parent/drain.sock".to_string(),
+        ),
+    ];
+    let inherited: BTreeMap<_, _> =
+        build_sandbox_process_environment(parent.clone(), std::iter::empty())
+            .into_iter()
+            .collect();
+    assert_eq!(
+        inherited.get("AH_TENANT_ID").map(String::as_str),
+        Some("org_b")
+    );
+    assert!(!inherited.contains_key(BOUND_SESSION_ENV), "{inherited:?}");
+    assert!(!inherited.contains_key(BOUND_DATABASE_ENV), "{inherited:?}");
+    assert!(!inherited.contains_key(BOUND_TENANT_ENV), "{inherited:?}");
+    assert!(!inherited.contains_key(BOUND_ENDPOINT_ENV), "{inherited:?}");
+
+    let explicit: BTreeMap<_, _> = build_sandbox_process_environment(
+        parent,
+        vec![
+            (BOUND_SESSION_ENV.to_string(), Some("ses_child".to_string())),
+            (
+                BOUND_DATABASE_ENV.to_string(),
+                Some("/child/daemon.sqlite".to_string()),
+            ),
+            (
+                BOUND_ENDPOINT_ENV.to_string(),
+                Some("/run/child/drain.sock".to_string()),
+            ),
+        ],
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        explicit.get(BOUND_SESSION_ENV).map(String::as_str),
+        Some("ses_child")
+    );
+    assert_eq!(
+        explicit.get(BOUND_DATABASE_ENV).map(String::as_str),
+        Some("/child/daemon.sqlite")
+    );
+    assert_eq!(
+        explicit.get(BOUND_ENDPOINT_ENV).map(String::as_str),
+        Some("/run/child/drain.sock")
+    );
 }

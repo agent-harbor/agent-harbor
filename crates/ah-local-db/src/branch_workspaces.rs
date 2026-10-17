@@ -146,7 +146,9 @@ fn row_to_workspace(row: &sqlx::any::AnyRow) -> Result<BranchWorkspace> {
 /// wordings differ ("UNIQUE constraint failed" on SQLite, "duplicate key value
 /// violates unique constraint" on PostgreSQL). This mirrors
 /// [`crate::scheduled_tasks`]'s helper, which exists for the same reason.
-fn is_unique_violation(error: &sqlx::Error) -> bool {
+/// Shared with the other stores whose correctness rests on a unique index
+/// (`task_wait_events`, `session_events`).
+pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
     match error {
         sqlx::Error::Database(db) => {
             let message = db.message().to_ascii_lowercase();

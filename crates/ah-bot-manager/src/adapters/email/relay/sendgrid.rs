@@ -35,7 +35,9 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use std::collections::HashMap;
 
-use super::common::{RelayParseError, parsed_into_raw_email, validate_header_value};
+use super::common::{
+    RelayDelivery, RelayParseError, parsed_into_raw_email, text_field, validate_header_value,
+};
 use crate::adapters::email::client::RawEmail;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -118,6 +120,63 @@ pub fn parse_sendgrid_form(parts: &HashMap<String, String>) -> Result<RawEmail, 
     let headers = parts.get("headers").map(|s| s.as_str()).unwrap_or("");
     let raw = format!("{headers}From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\n\r\n{text}\r\n");
     Ok(parsed_into_raw_email(0, raw.into_bytes()))
+}
+
+/// The SendGrid Inbound Parse setting that makes it post the raw message as the
+/// `email` field (<https://www.twilio.com/docs/sendgrid/for-developers/parsing-email/setting-up-the-inbound-parse-webhook>).
+pub const SENDGRID_RAW_MIME_SETTING: &str =
+    "enable \"POST the raw, full MIME message\" on the SendGrid Inbound Parse host";
+
+/// The agent-mailbox delivery in a SendGrid Inbound Parse webhook: the raw
+/// message (`email`, present only with [`SENDGRID_RAW_MIME_SETTING`]) and the
+/// SMTP envelope (`envelope`, JSON `{"to": [...], "from": "..."}`). The
+/// request signature is verified separately by the caller (the agent-mailbox
+/// relay route verifies SendGrid's native ECDSA signature itself).
+pub fn sendgrid_delivery(
+    parts: &HashMap<String, Vec<u8>>,
+) -> Result<RelayDelivery, RelayParseError> {
+    let raw_mime = parts
+        .get("email")
+        .filter(|raw| !raw.is_empty())
+        .ok_or(RelayParseError::RawMimeMissing(SENDGRID_RAW_MIME_SETTING))?
+        .clone();
+    let envelope = text_field(parts, "envelope")?
+        .ok_or_else(|| RelayParseError::EnvelopeMissing("no `envelope` field".to_string()))?;
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(default)]
+        to: Vec<String>,
+        #[serde(default)]
+        from: Option<String>,
+    }
+    let envelope: Envelope = serde_json::from_str(envelope).map_err(|e| {
+        RelayParseError::MalformedPayload(format!("`envelope` is not the expected JSON: {e}"))
+    })?;
+    let mut envelope_to = Vec::with_capacity(envelope.to.len());
+    for rcpt in envelope.to {
+        validate_header_value("envelope.to", &rcpt)?;
+        let rcpt = rcpt.trim();
+        if !rcpt.is_empty() {
+            envelope_to.push(rcpt.to_string());
+        }
+    }
+    if envelope_to.is_empty() {
+        return Err(RelayParseError::EnvelopeMissing(
+            "`envelope.to` is empty".to_string(),
+        ));
+    }
+    let envelope_from = match envelope.from {
+        Some(from) => {
+            validate_header_value("envelope.from", &from)?;
+            Some(from.trim().to_string()).filter(|s| !s.is_empty())
+        }
+        None => None,
+    };
+    Ok(RelayDelivery {
+        raw_mime,
+        envelope_to,
+        envelope_from,
+    })
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -206,6 +265,34 @@ mod tests_unit {
             }
             other => panic!("expected MalformedPayload, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn sendgrid_delivery_requires_raw_mime_and_envelope() {
+        let mut parts: HashMap<String, Vec<u8>> = HashMap::new();
+        parts.insert("text".to_string(), b"body".to_vec());
+        parts.insert(
+            "envelope".to_string(),
+            br#"{"to":["a.login-x@ah.example.com"],"from":"b@x.com"}"#.to_vec(),
+        );
+        assert!(matches!(
+            sendgrid_delivery(&parts),
+            Err(RelayParseError::RawMimeMissing(_))
+        ));
+        parts.insert("email".to_string(), b"From: a\r\n\r\nbody".to_vec());
+        let delivery = sendgrid_delivery(&parts).expect("delivery");
+        assert_eq!(delivery.envelope_to, vec!["a.login-x@ah.example.com"]);
+        assert_eq!(delivery.envelope_from.as_deref(), Some("b@x.com"));
+        parts.insert("envelope".to_string(), br#"{"to":[]}"#.to_vec());
+        assert!(matches!(
+            sendgrid_delivery(&parts),
+            Err(RelayParseError::EnvelopeMissing(_))
+        ));
+        parts.insert("envelope".to_string(), b"not json".to_vec());
+        assert!(matches!(
+            sendgrid_delivery(&parts),
+            Err(RelayParseError::MalformedPayload(_))
+        ));
     }
 
     /// Header-injection regression for the `from` field.

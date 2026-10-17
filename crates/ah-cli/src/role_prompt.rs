@@ -937,4 +937,92 @@ mod tests {
             );
         }
     }
+
+    /// The system prompt **directs agents to the Notifications guide**, and
+    /// the guide states the compaction trigger for `--with-request`
+    /// (`specs/Agent-Notification-Channel.md` § "3. Messages addressed to this
+    /// agent": "the agent-facing guide states the compaction trigger
+    /// explicitly, and the system prompt directs agents to that guide").
+    ///
+    /// Without both halves the flag exists and is never reached at the moment
+    /// it is needed: an agent whose context was compacted no longer holds the
+    /// question an answer refers to, and nothing in front of it says that the
+    /// retrieval command can return the question too.
+    ///
+    /// Asserted on every working role at both tiers, **after expansion through
+    /// [`RoleSelection::load`]** — the function production calls to build the
+    /// system prompt — and on the sub-session reporting fragment that a
+    /// launched sub-session receives as its system prompt with no role. The
+    /// guide is read through the same [`AhLib`] resolution, so the pointer is
+    /// proven to resolve to a shipped asset, not merely to name a path.
+    ///
+    /// @tag ah-cli
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[test]
+    fn test_every_system_prompt_directs_agents_to_the_notifications_guide() {
+        const GUIDE: &str = "ah-lib/skills/agentic-development/Notifications.md";
+        let ah_lib = AhLib::default();
+        let mut prompts: Vec<(String, String)> = Vec::new();
+        for role in BUILT_IN_ROLES {
+            for (tier, mode) in [
+                ("lite", SystemPromptMode::Lite),
+                ("full", SystemPromptMode::Full),
+            ] {
+                let loaded = RoleSelection {
+                    role: (*role).to_string(),
+                    mode,
+                    lite_prompt: None,
+                    full_prompt: None,
+                }
+                .load(AgentSoftware::Claude, &ah_lib)
+                .unwrap_or_else(|error| panic!("roles/{role}/{tier}-prompt.md: {error:#}"));
+                prompts.push((format!("roles/{role}/{tier}-prompt.md"), loaded.text));
+            }
+        }
+        prompts.push((
+            "roles/fragments/sub-session-reporting.md".to_string(),
+            ah_lib
+                .load_category_asset("roles/fragments", "sub-session-reporting.md")
+                .expect("the sub-session reporting fragment"),
+        ));
+        for (name, text) in &prompts {
+            assert!(
+                text.contains(GUIDE),
+                "{name} does not direct its reader to the Notifications guide ({GUIDE})"
+            );
+            assert!(
+                text.contains("--with-request") && text.contains("compacted"),
+                "{name} does not state when to add --with-request"
+            );
+        }
+
+        // The pointer resolves to a shipped asset, and the asset states the
+        // trigger: the compaction, the flag, and the command it goes on.
+        let (category, file) = GUIDE
+            .strip_prefix("ah-lib/")
+            .and_then(|path| path.rsplit_once('/'))
+            .expect("a guide path inside ah-lib");
+        let guide = ah_lib
+            .load_category_asset(category, file)
+            .expect("the Notifications guide ships with ah-lib");
+        assert!(
+            guide.contains("The compaction trigger"),
+            "the guide must state the compaction trigger under its own heading"
+        );
+        assert!(
+            guide.contains("ah feedback show <id> --task <task> --with-request"),
+            "the guide must give the exact invocation"
+        );
+        assert!(
+            guide.contains("compacted"),
+            "the guide must name compaction as the trigger"
+        );
+        for stale in ["Neither is implemented", "is **not registered**"] {
+            assert!(
+                !guide.contains(stale),
+                "the guide still says {stale:?} about a shipped mechanism"
+            );
+        }
+    }
 }

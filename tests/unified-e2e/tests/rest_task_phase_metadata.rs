@@ -69,6 +69,7 @@ fn init_git_repo(dir: &Path) {
 /// Create a minimal task via the REST API. Returns (task_id, session_id).
 async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -> (String, String) {
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -304,6 +305,7 @@ async fn test_create_task_response_has_phase_fields() {
 
     // 3. Create a task and check the response directly
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

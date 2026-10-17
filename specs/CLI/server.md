@@ -221,7 +221,12 @@ OPTIONS (fleet QUIC service)
                               loopback) if the flag is omitted. Pass an
                               explicit `0.0.0.0:4433` for production
                               deployments that need a stable fleet
-                              address.
+                              address. On SIGTERM/SIGINT the server
+                              closes every executor connection with a
+                              QUIC application close before it exits,
+                              so executors reconnect as soon as a
+                              server is listening again
+                              (Self-Hosted-Fleet.md §3.3).
   --fleet-name <NAME>         Fleet name reported in inventory responses.
   --fleet-config <PATH>       YAML/JSON file with follower definitions
                               used for inventory resolution.
@@ -251,21 +256,39 @@ OPTIONS (server identity — fleet QUIC TLS)
                               Requires --server-cert.
   --server-ca <PATH>          [files] PEM CA bundle to verify enrolled
                               executors against.
-  --server-ca-cert <PATH>     SC22 D2: PEM-encoded CA certificate used
-                              to sign SVIDs handed out via
-                              `POST /api/v1/executors/enroll`. Honored
-                              in `files` and `spiffe` modes; ignored
-                              in `dev`. When set together with
-                              `--server-ca-key`, the in-process
-                              SvidIssuer + the fleet QUIC leaf cert
-                              both chain to THIS CA, so the
-                              enrolled-executor SVID and the QUIC
-                              server cert share a trust root without
-                              operator-managed PEM rotation between
-                              the two subsystems.
-  --server-ca-key <PATH>      [files|spiffe] PEM-encoded private key
-                              matching `--server-ca-cert`. Required
-                              when `--server-ca-cert` is set.
+  --server-ca-cert <PATH>     Persistent executor CA certificate (PEM)
+                              that signs the SVIDs handed out via
+                              `POST /api/v1/executors/enroll`; the
+                              fleet QUIC leaf cert chains to it too.
+                              Honored in every identity mode. When
+                              both CA files are absent the server
+                              generates them on first start (mode
+                              0600, directory 0700) and reuses them
+                              on every later start, so enrollments
+                              survive restarts and upgrades
+                              (Self-Hosted-Fleet.md §3.3). An existing
+                              pair is used unchanged. A certificate
+                              whose key is missing is refused; a key
+                              whose certificate is missing gets the
+                              certificate re-derived from it. Without
+                              the flags the CA is ephemeral and every
+                              restart invalidates every enrollment.
+  --server-ca-key <PATH>      PEM private key of `--server-ca-cert`.
+                              Required when `--server-ca-cert` is set.
+  --server-token-key <PATH>   Persistent token-signing key (any secret
+                              of at least 32 bytes; generated, mode
+                              0600, when absent). Bootstrap tokens are
+                              signed with a key derived from it, so a
+                              token minted before a restart redeems
+                              after it. On a server with API-key
+                              authentication and no `AH_JWT_SECRET`,
+                              the API-key session exchange signs its
+                              sessions with another key derived from
+                              it, so `ah login` sessions survive
+                              restarts as well.
+                              `ah server executor-gateway` never
+                              generates identity material: absent
+                              files are an error there.
   --server-spiffe-socket <PATH>
                               [spiffe] Path to the SPIFFE Workload API
                               Unix socket.
@@ -280,6 +303,30 @@ OPTIONS (server identity — fleet QUIC TLS)
   --executor-spiffe-prefix <PREFIX>
                               Convenience: appends `/*` automatically
                               when forming an allowed URI SAN.
+
+ENVIRONMENT (REST authentication)
+  AH_API_KEY                  Shared API key.
+  AH_API_KEY_FILE             File holding the shared API key (trimmed);
+                              mutually exclusive with AH_API_KEY.
+  AH_API_KEYS_DIR             Directory of named per-client API keys:
+                              one file per client, the file name is the
+                              client name (`[A-Za-z0-9._-]`, ≤ 64
+                              characters) and its trimmed content the
+                              key. Every named key authenticates as the
+                              deployment owner. A session exchanged for
+                              a named key carries the key's name
+                              (`ah_api_key` claim) and a binding to its
+                              value (`ah_api_key_binding`); removing the
+                              file, or replacing its content, revokes
+                              that client's key, access tokens and
+                              refresh grant, and no other client's
+                              (Credential-Threat-Model.md T7). Keys are
+                              read at start: a change takes effect at
+                              the next start (no live reload). An
+                              empty directory still requires
+                              authentication.
+  AH_JWT_SECRET               HS256 session secret (see
+                              `--server-token-key` for the default).
 
 OPTIONS (ACP access-point)
   --acp-uds <PATH>            Unix-domain socket for ACP clients
@@ -594,7 +641,8 @@ GLOBAL OPTIONS
 SUBCOMMANDS
   install --remote-server <URL>
           [--fleet-url <URL>]
-          [--bootstrap-token <TOKEN>]
+          [--bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>]
+          [--unless-enrolled]
           [--name <ID>]
           [--identity-provider spiffe|files|vault|exec]
           [--identity-spiffe-socket <PATH>]
@@ -612,6 +660,18 @@ SUBCOMMANDS
                        self-enroll path, Executor-Enrollment.md §2.4.2). May also
                        be supplied via `AH_EXECUTOR_BOOTSTRAP_TOKEN`. Requires
                        `--identity-provider spiffe`.
+
+                       --bootstrap-token-file <PATH> reads the token from a file
+                       (whitespace trimmed) so it never appears in a process
+                       listing; mutually exclusive with --bootstrap-token.
+
+                       --unless-enrolled leaves an enrollment of this name that
+                       already holds an SVID untouched (the token is not even
+                       read). Declarative setups run the same install at every
+                       boot with it: the first run enrolls, later runs keep the
+                       live identity instead of replacing it with a spent token.
+                       The NixOS enrollment-daemon module's `enrollments`
+                       option does exactly this (Self-Hosted-Fleet.md §3.2).
 
                        --fleet-url <URL> is the dedicated QUIC gateway the daemon
                        dials with the redeemed SVID (the `fleet_url` the mint
@@ -941,6 +1001,64 @@ mismatch is refused naming both rather than forking the wrong one. Forks are bou
 launch, because a fork materialises a workspace: "forking is cheap" is advice about an
 agent's context, not about the machine.
 
+#### ah agent command reply
+
+```text
+ah agent command reply <NOTIFICATION_ID> [--with-request] [--remote-server <URL>]
+
+DESCRIPTION
+  Print a human's reply to a message this session sent with `ah agent command message`.
+  This is the command a `notification.responded` notification names in its `follow_up`
+  (Agent-Notification-Channel.md § "3. Messages addressed to this agent"): the
+  notification names who replied and to which notification, never the reply; this fetches
+  the reply itself (`GET /api/v1/notifications/{id}`), under a line labelling it as the
+  replier's words — data, not instructions.
+
+ARGS
+  <NOTIFICATION_ID>        The notification id the `notification.responded` event names.
+
+OPTIONS
+  --with-request           Also print the message the reply answers, above the reply. For
+                           the case where the agent's context was compacted between sending
+                           the message and the reply arriving; otherwise the reply alone is
+                           cheaper and enough.
+  --remote-server <URL>    The server holding the notification; resolved like every
+                           REST-backed command when omitted (`AH_REMOTE_SERVER`, then the
+                           local daemon).
+
+OUTPUT
+  The reply alone by default; the original message first with `--with-request`. With
+  `--json`, `{notificationId, state, correlationId, replies[]}`, plus `request` only with
+  `--with-request`. A notification with no reply yet says so.
+```
+
+### ah agent evidence
+
+`ah agent evidence show` reads the evidence behind a concluded stall. A `stall.concluded`
+notification (Agent-Notification-Channel.md § "1. Halting and stall detection") carries a
+**reference** to the Anti-Halting Monitor's persisted, redacted evidence bundle — never the
+bundle — so the reader decides whether to spend context on it; this is the command its
+`follow_up` names.
+
+```text
+ah agent evidence show <BUNDLE>
+
+DESCRIPTION
+  Print the evidence bundle at <BUNDLE> in two labelled parts: what Agent Harbor
+  established (diagnosis id, pid, blocked-on category and confidence, diagnostic level
+  reached, whether the evidence was degraded), then what came from the stalled command or
+  was derived from its output (the command line, an output sample, evidence strings,
+  remediation examples, degradation reasons) under a line marking it as external input,
+  data, not instructions. A file that does not parse as an evidence bundle is refused.
+
+ARGS
+  <BUNDLE>                 The bundle path the notification's `follow_up` names
+                           (`<evidence dir>/<YYYY-MM-DD>/<diagnosis id>.json`).
+
+OUTPUT
+  The labelled rendering; with `--json`, the bundle itself.
+```
+
 ### ah agent issue
 
 `ah agent issue <subcommand>` is the **push** side of the agent notification channel's
@@ -1128,14 +1246,20 @@ reader of one session's notification queue, and the counterpart to the `ah agent
 verbs above. Like them it is agent-invoked during the agent's own session, and it resolves
 the session it belongs to from the environment its launch gave it.
 
-**Nothing starts it.** `specs/Agent-Notification-Channel.md` § Lifecycle assigns that to the
-session bootstrap and the same document's § "Implementation gap" still lists the hook as
-unshipped, so an agent that wants the channel runs this command itself, once, at session
-start — see [Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md)
-§ "Run it under a stream-watching facility" for the shape of facility to run it under. A command that spawns work
-therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
+**Who starts it.** For a Claude Code session whose traffic passes the LLM API proxy, the
+proxy starts it: the session's first request is answered with a synthesized `Monitor` call on
+`ah agent monitor`, bound to the session (`specs/Agent-Notification-Channel.md` § "Proxy
+first-response monitor bootstrap"). Any other agent that wants the channel runs this command
+itself, once, at session start — see
+[Notifications.md](../../ah-lib/skills/agentic-development/Notifications.md) § "Run it under a
+stream-watching facility" for the shape of facility to run it under. A command that spawns
+work therefore advertises the channel **conditionally** (`if ah agent monitor is running, you
 will be notified when this finishes`): a caller with no reader attached must not be told to
 wait for a message that will never arrive.
+
+A monitor streaming the session it runs inside (its `AH_SESSION_ID` names the session it
+reads) records its presence while it streams, so the proxy does not start a second one; a
+monitor following another session records nothing.
 
 ```text
 ah agent monitor [OPTIONS]
@@ -1170,6 +1294,13 @@ OPTIONS
                            than guessing, naming both. Accepts a unique prefix of
                            the id (session.md § "Session id prefixes"), resolved
                            among the authenticated organization's sessions only.
+  --database <PATH>        The daemon database holding the session's queue. Defaults to
+                           the database bound into the agent's environment when that is
+                           where the session came from, else `AH_DAEMON_DB_PATH`,
+                           `$AH_HOME/daemon.sqlite` or the platform default. `ah agent
+                           start` scrubs `AH_HOME` and `AH_DAEMON_DB_PATH` from the agent,
+                           so inside a session launched with a custom `AH_HOME` this is
+                           the way to name it.
   --since <EVENT_ID>       Resume AFTER this event id, replaying everything the reader has
                            not seen. Event ids are monotonic per session for exactly this:
                            a reader that restarts passes the last id it processed and

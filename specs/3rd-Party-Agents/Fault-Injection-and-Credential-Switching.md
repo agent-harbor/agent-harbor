@@ -1323,9 +1323,9 @@ Required scenarios:
 | F3  | Temporary 429                                                                        | 429 with short retry header/info, then success                                                                              | Retry and delay handling measured.                                                                                                                                                                                             |
 | F4  | Subscription or quota exhausted                                                      | Provider-shaped usage/quota/weekly/monthly limit                                                                            | Credential marked unhealthy; agent should not loop forever.                                                                                                                                                                    |
 | F5  | Expired auth with credential swap                                                    | First request 401/403, AH switches local selected credential                                                                | Determines whether the agent dynamically re-reads auth.                                                                                                                                                                        |
-| F6  | Proxy-side credential switch ☐                                                       | First upstream credential fails, proxy retries with another permitted account                                               | Agent receives success; `associated_account` updated; unauthorized accounts skipped (`RAR4`, `RAR5`).                                                                                                                          |
+| F6  | Proxy-side credential switch ✓                                                       | First upstream credential fails, proxy retries with another permitted account                                               | Agent receives success; `associated_account` updated; unauthorized accounts skipped (`RAR4`, `RAR5`).                                                                                                                          |
 | F7  | Mid-stream failure                                                                   | SSE starts, then emits provider error or drops connection                                                                   | Measures stream retry versus halt behavior.                                                                                                                                                                                    |
-| F8  | Rate/usage-limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$) ☐            | 429 with `5h` or `7d` reset headers ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}, 3600\text{s}\}$)    | Measures client HTTP timeout survival $T_{\text{client\_max}}(\text{agent})$, in-flight hold vs `Dormant` park + resume, and unified $\Delta t \le N$ wait-out vs $\Delta t > N$ switch across both session and weekly limits. |
+| F8  | Rate/usage-limit wait-out ($\Delta t \le N$) vs switch ($\Delta t > N$) ✓            | 429 with `5h` or `7d` reset headers ($\Delta t \in \{60\text{s}, 180\text{s}, 600\text{s}, 900\text{s}, 3600\text{s}\}$)    | Measures client HTTP timeout survival $T_{\text{client\_max}}(\text{agent})$, in-flight hold vs `Dormant` park + resume, and unified $\Delta t \le N$ wait-out vs $\Delta t > N$ switch across both session and weekly limits. |
 | F9  | Two-account prompt-cache affinity ($A \to A$ vs $A \to B$, same-org & cross-account) | Replay ≥4,096-token prefix on same account $A$ vs alternate account $B$ (both native agent resume and proxy header rewrite) | Measures per-account `cache_read_input_tokens` / `cached_tokens` isolation and post-429 cache survival via MITM (`RAR1`; harness landed, findings below).                                                                      |
 
 The test harness should make F0 mandatory before F1-F9. This prevents the Codex bypass observed on
@@ -1352,10 +1352,32 @@ the cache side of F8 through `raw-tls-mitm-launch` with account-bound header rew
   - F8 cache side, 5-minute model: replay after a 429 plus 120 s reads the prefix, after 360 s rewrites
     it; a 60 s / 180 s in-flight hold is survived by a 300 s client timeout and the next turn reads,
     600 s / 900 s holds time the client out and the next turn rewrites.
-- **Still open in F8 (`RAR5`):** each agent's real $T_{\text{client\_max}}$ and whether a real
-  provider's 429 preserves the warm entry, plus the real two-account F9 rows — the `RAR5`
-  deliverable "Real-Provider Cache/Timeout Calibration Carried From `RAR1`". The simulator
-  rows validate the harness, not a provider.
+- The simulator rows validate the harness, not a provider.
+- **Real agents, F8 (`RAR5`, 2026-10-16, `m3`)** — `just probe-account-cache-affinity agent-hold`
+  held each real agent's first inference request for $\Delta t \in \{60, 180, 600, 900\}$ s through
+  `raw-tls-mitm-launch` before forwarding it to the real provider (full table in
+  [Prompt Caching → Real-agent F8 calibration](Prompt-Caching.md#real-agent-f8-calibration-rar5-2026-10-16-host-m3)):
+  - **Claude Code `2.1.300`** (subscription OAuth): waited through 60 s and 180 s holds; in all six
+    holds of 600 s and 900 s it abandoned the held request and retried after 358.5–360.3 s, then
+    completed on the retry. $T_{\text{client\_max}} \approx 360$ s; the proxy holds a Claude request
+    in flight for at most **328 s** (shortest abandonment minus a 30 s margin) and parks the session
+    `Dormant` for a longer wait-out.
+  - **Codex CLI `0.162.1`** (ChatGPT sign-in, HTTPS/SSE transport): waited through every hold up to
+    900 s with no retry; $T_{\text{client\_max}} \ge 900$ s and the proxy's hold limit is **900 s**.
+    Its preferred WebSocket transport was refused by the probe backend (no WebSocket relay), so the
+    WebSocket timeout is **not measured**.
+  - Same-account warm prefix across the hold: Claude Code's stable 28,168-token prefix was read after
+    60 s and 180 s holds, and requests released after 600 s / 900 s holds read the full 38,916-token
+    prefix (refreshed by the client's own retry ~240 s / ~540 s earlier). Codex read its stable
+    11,264-token prefix after every hold and its conversation-specific remainder after 60 s and 600 s
+    but not 180 s or 900 s (best-effort routing, no monotone expiry within 900 s).
+  - These limits are the per-agent hold limits in code
+    (`llm_api_proxy::rate_limit_wait::CLIENT_TIMEOUT_CALIBRATION`); agents without a row are never
+    held (always parked).
+- **Not measured (2026-10-16, `m3`):** whether a **real provider's 429** preserves the account's warm
+  entry (inducing one would exhaust the host's only subscription per provider); every **real
+  two-account F9 row** (one account per provider); and Gemini CLI, Grok, OpenCode and Cursor Agent,
+  which had no provider login on `m3`.
 
 ## Session-File Scanning
 

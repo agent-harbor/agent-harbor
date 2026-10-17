@@ -548,6 +548,17 @@ enum Commands {
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
     },
+    /// Run the remote LLM proxy service (specs/Remote-LLM-Proxy.md): a TLS-first
+    /// listener with a persistent name-constrained CA that authenticates every
+    /// request with a device token and intercepts only the provider hosts.
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+    ServeRemote {
+        #[command(subcommand)]
+        action: Option<ServeRemoteAction>,
+
+        #[command(flatten)]
+        args: ServeRemoteArgs,
+    },
     /// Prototype launcher for one child command under command-trace connect redirection and raw TLS MITM.
     RawTlsMitmLaunch {
         /// Explicit origin IP socket address to redirect, for example 93.184.216.34:443. Repeat for multiple DNS answers.
@@ -783,6 +794,17 @@ enum Commands {
         #[arg(long = "cache-affinity-ledger")]
         cache_affinity_ledger: bool,
 
+        /// The session's first-response `ah agent monitor` bootstrap (Agent
+        /// Notification Channel M9), as the JSON of a
+        /// `MonitorBootstrapSpec` the launcher resolved from the agent's
+        /// capability record. The session's first qualifying Anthropic Messages
+        /// request is then answered with the synthesized monitor-launch turn,
+        /// recorded in the spec's ledger (default
+        /// `<out-dir>/synthesized-turns.jsonl`). A spec that does not parse or
+        /// validate is logged and ignored: the session runs unbootstrapped.
+        #[arg(long = "monitor-bootstrap", value_name = "JSON")]
+        monitor_bootstrap: Option<String>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -977,6 +999,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
             .await?;
         }
+        Commands::ServeRemote { action, args } => match action {
+            Some(ServeRemoteAction::RotateCa {
+                state_dir,
+                public_names,
+            }) => run_rotate_ca(state_dir, public_names)?,
+            None => run_serve_remote(args).await?,
+        },
         Commands::RawTlsMitmLaunch {
             origins,
             host,
@@ -1014,6 +1043,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             active_account,
             active_account_file,
             cache_affinity_ledger,
+            monitor_bootstrap,
             command,
         } => {
             let exit_code = run_raw_tls_mitm_launch(
@@ -1061,6 +1091,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     active_account_file,
                     cache_affinity_ledger,
                 },
+                monitor_bootstrap,
                 command,
             )
             .await?;
@@ -1127,6 +1158,110 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(())
+}
+
+/// `serve-remote` options (the listener itself).
+#[derive(clap::Args)]
+struct ServeRemoteArgs {
+    /// Address to bind the TLS listener to.
+    #[arg(long, default_value = "127.0.0.1:18443")]
+    listen: SocketAddr,
+
+    /// CA state directory: `ca.pem`, `ca-key.pem` (0600) and `ca.json`,
+    /// generated on the first start and reused afterwards.
+    #[arg(long = "state-dir", required = true)]
+    state_dir: Option<PathBuf>,
+
+    /// A DNS name or IP address the listener is reachable under. Its
+    /// certificate covers these names and the CA permits them. Repeatable.
+    #[arg(long = "public-name", required = true, action = clap::ArgAction::Append)]
+    public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
+
+    /// Device token file: one `<sha256-hex-of-token> <device-id>` per line.
+    #[arg(long = "device-tokens", required = true)]
+    device_tokens: Option<PathBuf>,
+
+    /// Override the upstream of an intercepted provider host, in HOST=URL
+    /// form (for simulated providers). Cannot add a host. Repeatable.
+    #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
+    routes: Vec<llm_api_proxy::remote::RouteOverride>,
+
+    /// Extra CA certificate PEM trusted only by the upstream client.
+    #[arg(long = "upstream-ca-cert")]
+    upstream_ca_cert: Option<PathBuf>,
+}
+
+/// `serve-remote` maintenance actions.
+#[derive(Subcommand)]
+enum ServeRemoteAction {
+    /// Replace the CA in a state directory with a new key and certificate.
+    /// A running `serve-remote` on that directory switches to it for new
+    /// connections.
+    RotateCa {
+        /// CA state directory.
+        #[arg(long = "state-dir")]
+        state_dir: PathBuf,
+
+        /// Public names the new CA permits (as for `serve-remote`). Repeatable.
+        #[arg(long = "public-name", required = true, action = clap::ArgAction::Append)]
+        public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
+    },
+}
+
+/// Run `serve-remote` until the process is stopped.
+async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::error::Error>> {
+    use llm_api_proxy::remote::{RemoteProxyConfig, RemoteProxyServer, StaticTokenVerifier};
+
+    let state_dir = args.state_dir.ok_or("serve-remote requires --state-dir")?;
+    let token_file = args.device_tokens.ok_or("serve-remote requires --device-tokens")?;
+    let verifier = StaticTokenVerifier::from_file(&token_file)?;
+    if verifier.is_empty() {
+        tracing::warn!("device token file lists no tokens; every proxied request will be refused");
+    }
+    let server = RemoteProxyServer::bind(RemoteProxyConfig {
+        listen_addr: args.listen,
+        state_dir,
+        public_names: args.public_names,
+        route_overrides: args.routes,
+        upstream_ca_cert_path: args.upstream_ca_cert,
+        verifier: Arc::new(verifier),
+    })
+    .await?;
+    let addr = server.local_addr()?;
+    let metadata = server.ca_metadata();
+    tracing::info!(
+        %addr,
+        ca_sha256 = %metadata.sha256,
+        generated = server.generated_ca(),
+        "serve-remote listening"
+    );
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!(
+            "[llm-api-proxy] serve-remote listening on {addr} ca_sha256={}",
+            metadata.sha256
+        );
+    }
+    server.run().await?;
+    Ok(())
+}
+
+/// Run `serve-remote rotate-ca`.
+fn run_rotate_ca(
+    state_dir: PathBuf,
+    public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rotated = llm_api_proxy::remote::CaStateDir::new(state_dir).rotate(&public_names)?;
+    let metadata = rotated.metadata();
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!(
+            "[llm-api-proxy] rotated CA sha256={} rotated_at={}",
+            metadata.sha256,
+            metadata.rotated_at.to_rfc3339()
+        );
+    }
     Ok(())
 }
 
@@ -1399,6 +1534,45 @@ fn build_shielding_components(
     })
 }
 
+/// The session's monitor bootstrap from `--monitor-bootstrap` (Agent
+/// Notification Channel M9), its ledger defaulting into the capture directory
+/// `out_dir`. `None` — logged — when the spec does not parse, does not
+/// validate, or its ledger cannot be opened: the session then runs
+/// unbootstrapped rather than failing to launch, since the monitor is a
+/// notification channel and not a precondition of the agent's work.
+fn build_monitor_bootstrap(
+    json: &str,
+    out_dir: &FsPath,
+) -> Option<std::sync::Arc<llm_api_proxy::monitor_bootstrap::MonitorBootstrap>> {
+    let mut spec: ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec =
+        match serde_json::from_str(json) {
+            Ok(spec) => spec,
+            Err(error) => {
+                tracing::warn!(
+                    component = "llm-api-proxy",
+                    operation = "monitor_bootstrap",
+                    "ignoring a --monitor-bootstrap spec that does not parse: {error}"
+                );
+                return None;
+            }
+        };
+    if spec.ledger.is_none() {
+        spec.ledger =
+            Some(out_dir.join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE));
+    }
+    match llm_api_proxy::monitor_bootstrap::MonitorBootstrap::new(spec) {
+        Ok(bootstrap) => Some(std::sync::Arc::new(bootstrap)),
+        Err(error) => {
+            tracing::warn!(
+                component = "llm-api-proxy",
+                operation = "monitor_bootstrap",
+                "not bootstrapping ah agent monitor for this session: {error:#}"
+            );
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_raw_tls_mitm_launch(
     origins: Vec<SocketAddr>,
@@ -1425,6 +1599,7 @@ async fn run_raw_tls_mitm_launch(
     data_handling: DataHandlingCliArgs,
     capture_attribution: llm_api_proxy::mitm::CaptureAttribution,
     account_cache_args: AccountCacheCliArgs,
+    monitor_bootstrap_json: Option<String>,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -1876,6 +2051,10 @@ async fn run_raw_tls_mitm_launch(
         .as_ref()
         .map(|resolved| resolved.dir().display().to_string());
 
+    let monitor_bootstrap = monitor_bootstrap_json
+        .as_deref()
+        .and_then(|json| build_monitor_bootstrap(json, &out_dir));
+
     let proxy = TlsMitmProxy::bind(TlsMitmConfig {
         listen_addr: SocketAddr::new(bind_host, 0),
         ca_cert_path: ca_cert_path.clone(),
@@ -1895,6 +2074,7 @@ async fn run_raw_tls_mitm_launch(
         request_record_tee,
         capture_attribution,
         account_cache,
+        monitor_bootstrap: monitor_bootstrap.clone(),
         task_tracker: Some(mitm_connection_tracker.clone()),
     })
     .await?;
@@ -2043,18 +2223,18 @@ async fn run_raw_tls_mitm_launch(
     // historical artifact of the "connect-redirect-only" framing that
     // predates AHR snapshot indicators.
 
-    if inject_node_extra_ca {
-        child.env("NODE_EXTRA_CA_CERTS", &ca_cert_path);
-    }
-    if inject_curl_ca {
-        let ca_bundle_path = write_augmented_ca_bundle(&ca_cert_path, &out_dir)?;
-        child
-            .env("CURL_CA_BUNDLE", &ca_bundle_path)
-            .env("SSL_CERT_FILE", &ca_bundle_path);
-    }
-    if inject_codex_ca {
-        child.env("CODEX_CA_CERTIFICATE", &ca_cert_path);
-    }
+    // Process-scoped trust in the per-session CA. The builder is shared with
+    // the remote-proxy launch so both produce the same environment.
+    llm_api_proxy::trust_env::TrustEnv::build(
+        &ca_cert_path,
+        &out_dir,
+        llm_api_proxy::trust_env::TrustEnvFlags {
+            node_extra_ca: inject_node_extra_ca,
+            curl_ca: inject_curl_ca,
+            codex_ca: inject_codex_ca,
+        },
+    )?
+    .apply_to(&mut child);
 
     if matches!(redirector, Redirector::Native { .. }) {
         child.env(
@@ -2328,84 +2508,6 @@ fn native_connect_redirect_env(redirect_rule: &str) -> Vec<(&'static str, String
     env
 }
 
-fn write_augmented_ca_bundle(ca_cert_path: &FsPath, out_dir: &FsPath) -> std::io::Result<PathBuf> {
-    write_augmented_ca_bundle_from_candidates(
-        ca_cert_path,
-        out_dir,
-        default_root_ca_bundle_candidates(ca_cert_path),
-    )
-}
-
-fn write_augmented_ca_bundle_from_candidates(
-    ca_cert_path: &FsPath,
-    out_dir: &FsPath,
-    candidates: impl IntoIterator<Item = PathBuf>,
-) -> std::io::Result<PathBuf> {
-    let bundle_path = out_dir.join("ca-bundle.pem");
-    let mut output = Vec::new();
-    let mut appended_paths = Vec::new();
-
-    for candidate in candidates {
-        append_ca_bundle_if_readable(&mut output, &mut appended_paths, &candidate)?;
-    }
-    append_ca_bundle_if_readable(&mut output, &mut appended_paths, ca_cert_path)?;
-
-    std::fs::write(&bundle_path, output)?;
-    Ok(bundle_path)
-}
-
-fn default_root_ca_bundle_candidates(ca_cert_path: &FsPath) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    for key in [
-        "CURL_CA_BUNDLE",
-        "SSL_CERT_FILE",
-        "NIX_SSL_CERT_FILE",
-        "REQUESTS_CA_BUNDLE",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            let path = PathBuf::from(value);
-            if !path.as_os_str().is_empty() && path != ca_cert_path {
-                candidates.push(path);
-            }
-        }
-    }
-
-    candidates.extend([
-        PathBuf::from("/etc/ssl/certs/ca-certificates.crt"),
-        PathBuf::from("/etc/ssl/cert.pem"),
-        PathBuf::from("/etc/pki/tls/certs/ca-bundle.crt"),
-        PathBuf::from("/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt"),
-    ]);
-    candidates
-}
-
-fn append_ca_bundle_if_readable(
-    output: &mut Vec<u8>,
-    appended_paths: &mut Vec<PathBuf>,
-    path: &FsPath,
-) -> std::io::Result<()> {
-    if !path.is_file() {
-        return Ok(());
-    }
-    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if appended_paths.iter().any(|appended| appended == &canonical) {
-        return Ok(());
-    }
-    let content = std::fs::read(path)?;
-    if content.is_empty() {
-        return Ok(());
-    }
-    if !output.is_empty() && !output.ends_with(b"\n") {
-        output.push(b'\n');
-    }
-    output.extend_from_slice(&content);
-    if !output.ends_with(b"\n") {
-        output.push(b'\n');
-    }
-    appended_paths.push(canonical);
-    Ok(())
-}
-
 /// SBI-M4b: decide whether to wrap the agent launch in the `ah agent
 /// static-supervise` ptrace execve-supervisor and, if so, produce the wrapped
 /// command.
@@ -2656,6 +2758,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await?;
@@ -3605,13 +3708,20 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
         });
         let body = Body::from_stream(rx);
 
-        return Response::builder()
+        let mut builder = Response::builder()
             .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK))
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
-            .header(header::CONNECTION, "keep-alive")
-            .body(body)
-            .unwrap();
+            .header(header::CONNECTION, "keep-alive");
+        // Agent Harbor's own markers (`x-agent-harbor-synthesized` on a
+        // synthesized turn) travel with the stream; other captured headers keep
+        // the stream-specific set above.
+        for (name, value) in &headers {
+            if name.as_str().starts_with("x-agent-harbor-") {
+                builder = builder.header(name, value);
+            }
+        }
+        return builder.body(body).unwrap();
     }
 
     // Regular JSON response. Honor the ProxyResponse's status and headers
@@ -5044,7 +5154,10 @@ fn cursor_connect_stream_response(
 fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
     let mut result = std::collections::HashMap::new();
 
-    // Extract headers that are relevant for session lookup and authentication
+    // Extract headers that are relevant for session lookup and authentication,
+    // and the harness conversation-identity headers the monitor bootstrap
+    // tells a session's own conversation by (Agent Notification Channel M9;
+    // `ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS`).
     let relevant_headers = [
         "authorization",
         "api-key",
@@ -5052,7 +5165,13 @@ fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<S
         "x-goog-api-key",
         "anthropic-version",
         "user-agent",
-    ];
+    ]
+    .into_iter()
+    .chain(
+        ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS
+            .iter()
+            .copied(),
+    );
 
     for header_name in relevant_headers {
         if let Some(value) = headers.get(header_name) {
@@ -6255,10 +6374,43 @@ async fn handle_prepare_session(
         .and_then(|value| value.as_bool())
         .unwrap_or(false);
 
+    // RAR5: the rate/usage-limit wait-out policy and the Agent Harbor session
+    // the proxy session serves (its bound account and repository LLM policy).
+    let rate_limit_wait_out: llm_api_proxy::rate_limit_wait::RateLimitWaitSettings =
+        match body.get("rate_limit_wait_out") {
+            None | Some(serde_json::Value::Null) => Default::default(),
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(settings) => settings,
+                Err(e) => {
+                    return axum::response::Json(serde_json::json!({
+                        "error": {
+                            "message": format!("Invalid rate_limit_wait_out: {}", e),
+                            "type": "validation_error"
+                        }
+                    }));
+                }
+            },
+        };
+    let session_account_binding: Option<llm_api_proxy::rate_limit_wait::SessionAccountBinding> =
+        match body.get("session_account_binding") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => match serde_json::from_value(value.clone()) {
+                Ok(binding) => Some(binding),
+                Err(e) => {
+                    return axum::response::Json(serde_json::json!({
+                        "error": {
+                            "message": format!("Invalid session_account_binding: {}", e),
+                            "type": "validation_error"
+                        }
+                    }));
+                }
+            },
+        };
+
     // Prepare the session
     match proxy_guard
         .prepare_session_extended(
-            api_key,
+            api_key.clone(),
             providers,
             model_mappings,
             default_provider,
@@ -6267,11 +6419,60 @@ async fn handle_prepare_session(
         .await
     {
         Ok(session_id) => {
+            if let Err(error) = proxy_guard
+                .configure_session_rate_limits(
+                    &api_key,
+                    &rate_limit_wait_out,
+                    session_account_binding,
+                )
+                .await
+            {
+                tracing::error!("Session rate-limit configuration error: {error:#}");
+                let _ = proxy_guard.end_session(&api_key).await;
+                return axum::response::Json(serde_json::json!({
+                    "error": {
+                        "message": format!("Session preparation failed: {error:#}"),
+                        "type": "internal_error"
+                    }
+                }));
+            }
             let expires_at = chrono::Utc::now() + chrono::Duration::days(3);
+            // Agent Notification Channel M9: the session's first-response
+            // `ah agent monitor` bootstrap, when the launcher resolved one. It
+            // never fails the session: a session without its monitor still does
+            // its work, so a refused bootstrap is reported and logged instead.
+            let monitor_bootstrap = match body.get("monitor_bootstrap") {
+                None | Some(serde_json::Value::Null) => "absent".to_string(),
+                Some(spec) => match serde_json::from_value::<
+                    ah_domain_types::monitor_bootstrap::MonitorBootstrapSpec,
+                >(spec.clone())
+                {
+                    Ok(spec) => match proxy_guard.register_monitor_bootstrap(api_key, spec).await {
+                        Ok(()) => "enabled".to_string(),
+                        Err(error) => {
+                            tracing::warn!(
+                                component = "llm-api-proxy",
+                                operation = "monitor_bootstrap",
+                                "not bootstrapping ah agent monitor for this session: {error:#}"
+                            );
+                            format!("disabled: {error:#}")
+                        }
+                    },
+                    Err(error) => {
+                        tracing::warn!(
+                            component = "llm-api-proxy",
+                            operation = "monitor_bootstrap",
+                            "ignoring a monitor_bootstrap spec that does not parse: {error}"
+                        );
+                        format!("disabled: {error}")
+                    }
+                },
+            };
             axum::response::Json(serde_json::json!({
                 "status": "success",
                 "session_id": session_id,
-                "expires_at": expires_at.to_rfc3339()
+                "expires_at": expires_at.to_rfc3339(),
+                "monitor_bootstrap": monitor_bootstrap
             }))
         }
         Err(e) => {
@@ -7286,10 +7487,16 @@ async fn handle_anthropic_messages(
     // Process the request through the proxy
     match proxy_guard.proxy_request(proxy_request).await {
         Ok(response) => {
+            // A turn Agent Harbor synthesized (the M9 monitor bootstrap) is not
+            // provider output: it is recorded in the bootstrap's audit ledger and
+            // never reported as an LLM API call or as model tool use.
+            let synthesized = response
+                .headers
+                .contains_key(ah_domain_types::monitor_bootstrap::SYNTHESIZED_RESPONSE_HEADER);
             // Extract and broadcast expected events from the response.
             // For streaming responses, SSE data contains the events; for non-streaming,
             // the payload contains the complete message with tool_use blocks.
-            if let Some(tx) = &event_tx {
+            if let Some(tx) = event_tx.as_ref().filter(|_| !synthesized) {
                 if let Some(sse_data) = &response.sse_data {
                     extract_and_broadcast_anthropic_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -9344,6 +9551,94 @@ timeline:
         }
     }
 
+    /// `serve-remote` requires its listener options, and `serve-remote
+    /// rotate-ca` needs only the state directory and public names (and
+    /// refuses listener options).
+    #[test]
+    fn serve_remote_cli_parses_listener_and_rotate_ca() {
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "serve-remote",
+            "--state-dir",
+            "/tmp/state",
+            "--public-name",
+            "localhost",
+            "--public-name",
+            "192.0.2.10",
+            "--device-tokens",
+            "/tmp/tokens",
+            "--route",
+            "api.anthropic.com=https://localhost:1",
+        ])
+        .expect("serve-remote parses");
+        match cli.command {
+            Commands::ServeRemote { action: None, args } => {
+                assert_eq!(
+                    args.listen,
+                    "127.0.0.1:18443".parse::<SocketAddr>().expect("addr")
+                );
+                assert_eq!(args.public_names.len(), 2);
+                assert_eq!(args.routes.len(), 1);
+            }
+            _ => panic!("expected serve-remote"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["llm-api-proxy", "serve-remote", "--state-dir", "/tmp/state"])
+                .is_err(),
+            "serve-remote without public names and tokens is refused"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "llm-api-proxy",
+                "serve-remote",
+                "--state-dir",
+                "/tmp/state",
+                "--public-name",
+                "localhost",
+                "--device-tokens",
+                "/tmp/tokens",
+                "--route",
+                "www.example.com",
+            ])
+            .is_err(),
+            "a --route without HOST=URL is refused"
+        );
+
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "serve-remote",
+            "rotate-ca",
+            "--state-dir",
+            "/tmp/state",
+            "--public-name",
+            "localhost",
+        ])
+        .expect("rotate-ca parses");
+        assert!(matches!(
+            cli.command,
+            Commands::ServeRemote {
+                action: Some(ServeRemoteAction::RotateCa { .. }),
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from([
+                "llm-api-proxy",
+                "serve-remote",
+                "--state-dir",
+                "/tmp/state",
+                "rotate-ca",
+                "--state-dir",
+                "/tmp/state",
+                "--public-name",
+                "localhost",
+            ])
+            .is_err(),
+            "listener options do not combine with rotate-ca"
+        );
+    }
+
     #[test]
     fn raw_mitm_disable_http2_flags_are_supported_by_cli() {
         let cli = Cli::try_parse_from([
@@ -9383,6 +9678,113 @@ timeline:
             Commands::RawTlsMitmLaunch { disable_http2, .. } => assert!(disable_http2),
             _ => panic!("expected raw-tls-mitm-launch command"),
         }
+    }
+
+    /// Agent Notification Channel M9: `--monitor-bootstrap` carries the
+    /// launcher's spec; a spec without a ledger records into the capture
+    /// directory, and a spec that does not parse or validate leaves the
+    /// session unbootstrapped instead of failing the launch.
+    #[test]
+    fn raw_mitm_launch_builds_the_monitor_bootstrap_from_its_flag() {
+        let out_dir = tempfile::tempdir().expect("tempdir");
+        let spec = serde_json::json!({
+            "agent": "claude_code", "agent_version": "2.1.272",
+            "verified_first": "2.1.140", "verified_last": "2.1.300",
+            "user_agent_product": "claude-cli",
+            "tool": {"name": "Monitor", "command_field": "command",
+                     "description_field": "description", "persistent_field": "persistent",
+                     "deadline_field": "timeout_ms", "deadline_max_ms": 3600000},
+            "session_id": "ses-flag", "org_id": "org-flag", "database": null,
+            "command": "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "ledger": null
+        })
+        .to_string();
+        let cli = Cli::try_parse_from([
+            "llm-api-proxy",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--monitor-bootstrap",
+            &spec,
+            "--",
+            "claude",
+        ])
+        .expect("raw-tls-mitm-launch should accept --monitor-bootstrap");
+        let Commands::RawTlsMitmLaunch {
+            monitor_bootstrap, ..
+        } = cli.command
+        else {
+            panic!("expected raw-tls-mitm-launch command");
+        };
+        assert_eq!(monitor_bootstrap.as_deref(), Some(spec.as_str()));
+
+        let bootstrap = build_monitor_bootstrap(&spec, out_dir.path()).expect("a valid spec");
+        assert_eq!(
+            bootstrap.ledger().path(),
+            out_dir
+                .path()
+                .join(ah_domain_types::monitor_bootstrap::SYNTHESIZED_TURN_LEDGER_FILE)
+        );
+        assert_eq!(bootstrap.spec().session_id, "ses-flag");
+        assert_eq!(
+            bootstrap.spec().org_id,
+            "org-flag",
+            "the presence lookup's organization comes from the spec, not the proxy's environment"
+        );
+        assert!(build_monitor_bootstrap("{not json", out_dir.path()).is_none());
+        let mut no_org: serde_json::Value = serde_json::from_str(&spec).expect("spec JSON");
+        no_org.as_object_mut().expect("object").remove("org_id");
+        let no_org = no_org.to_string();
+        assert!(
+            build_monitor_bootstrap(&no_org, out_dir.path()).is_none(),
+            "a spec that names no organization is refused"
+        );
+        let blank_command = spec.replace(
+            "AH_SESSION_ID=ses-flag ah agent monitor --session=ses-flag",
+            "",
+        );
+        assert!(build_monitor_bootstrap(&blank_command, out_dir.path()).is_none());
+    }
+
+    /// Agent Notification Channel M9: the managed proxy reduces a request's
+    /// headers to the few it acts on before routing it, and the monitor
+    /// bootstrap tells the session's own top-level conversation from a
+    /// sub-agent's or a nested process's by the harness's
+    /// conversation-identity headers. Dropping them here would leave every
+    /// managed-proxy session unbootstrapped (its pinned conversation id never
+    /// seen) and a sub-agent indistinguishable from the main loop.
+    #[test]
+    fn extract_headers_for_proxy_keeps_the_conversation_identity_headers() {
+        use axum::http::{HeaderName, HeaderValue};
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.272 (external, cli)"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-claude-code-session-id"),
+            HeaderValue::from_static("5d0c7a1b-9e2f-4a3b-8c4d-6e7f8a9b0c1d"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-claude-code-agent-id"),
+            HeaderValue::from_static("a50d7ee7e88a6a0db"),
+        );
+        headers.insert("x-unrelated", HeaderValue::from_static("dropped"));
+        let kept = extract_headers_for_proxy(&headers);
+        for name in ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS {
+            assert_eq!(
+                kept.get(*name).map(String::as_str),
+                headers.get(*name).and_then(|value| value.to_str().ok()),
+                "{name} reaches the monitor bootstrap: {kept:?}"
+            );
+        }
+        assert_eq!(
+            kept.get("x-claude-code-session-id").map(String::as_str),
+            Some("5d0c7a1b-9e2f-4a3b-8c4d-6e7f8a9b0c1d")
+        );
+        assert!(!kept.contains_key("x-unrelated"), "{kept:?}");
     }
 
     /// The real config path activates the shielding transform only when
@@ -9705,35 +10107,6 @@ timeline:
                 ),
             ]
         );
-    }
-
-    #[test]
-    fn augmented_ca_bundle_preserves_existing_roots() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root_ca = dir.path().join("root.pem");
-        let mitm_ca = dir.path().join("mitm.pem");
-        std::fs::write(
-            &root_ca,
-            b"-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----\n",
-        )
-        .expect("root cert");
-        std::fs::write(
-            &mitm_ca,
-            b"-----BEGIN CERTIFICATE-----\nMITM\n-----END CERTIFICATE-----\n",
-        )
-        .expect("mitm cert");
-
-        let bundle = write_augmented_ca_bundle_from_candidates(
-            &mitm_ca,
-            dir.path(),
-            [root_ca.clone(), root_ca],
-        )
-        .expect("write augmented CA bundle");
-        let content = std::fs::read_to_string(bundle).expect("read bundle");
-
-        assert!(content.contains("ROOT"));
-        assert!(content.contains("MITM"));
-        assert_eq!(content.matches("ROOT").count(), 1);
     }
 
     #[test]

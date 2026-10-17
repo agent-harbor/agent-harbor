@@ -20,6 +20,9 @@
 //! - [`budget`]: Time budget management for diagnostic operations.
 //! - [`interactive`]: Pattern matching for interactive prompt detection.
 //! - [`runtime`]: Runtime-aware hang probes for Python, Node.js, and JVM.
+//! - [`engine`]: [`HangDiagnosticEngine`], the L0 → L3 escalation ladder
+//!   over a platform backend (Linux `/proc`, macOS libproc + `sample(1)`).
+//! - `linux` / `macos`: the platform classifiers.
 //!
 //! # Diagnostic Levels
 //!
@@ -101,16 +104,21 @@
 pub mod budget;
 pub mod category;
 pub mod classification;
+pub mod engine;
 pub mod error;
 pub mod evidence;
 pub mod interactive;
 #[cfg(target_os = "linux")]
 pub mod linux;
+#[cfg(target_os = "macos")]
+pub mod macos;
 pub mod network;
 pub mod progress;
 pub mod remediation;
 pub mod runtime;
 pub mod stack;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod traits;
 
 // Re-export commonly used types for convenience
@@ -120,14 +128,21 @@ pub use budget::{
 };
 pub use category::BlockedCategory;
 pub use classification::{BlockedInfo, Classification};
+pub use engine::{
+    DiagnosisOutcome, DiagnosisProgress, DiagnosisRequest, DiagnosticBackend, EngineConfig,
+    HangDiagnosticEngine, MockBackend, Verdict,
+};
 pub use error::DiagError;
 pub use evidence::{
-    ArtifactStore, DiagnosticLevel, HangEvidenceBundle, OutputSample, redact_evidence_bundle,
-    redact_string,
+    ArtifactStore, DiagnosticLevel, EscalationStep, HangEvidenceBundle, LadderEvent, LevelRecord,
+    OutputSample, ProgressEvidence, StackEvidence, StallConclusion, StallDelivery, StallSubject,
+    ThreadStackSummary, redact_evidence_bundle, redact_string,
 };
 pub use interactive::InteractivePatternMatcher;
 #[cfg(target_os = "linux")]
 pub use linux::LinuxClassifier;
+#[cfg(target_os = "macos")]
+pub use macos::MacosClassifier;
 pub use remediation::{RemediationAction, RemediationActionType, get_remediation_actions};
 pub use runtime::{
     DiagnosticType, JvmProbe, NodeJsProbe, ProbeError, PythonProbe, RuntimeDiagnostic,

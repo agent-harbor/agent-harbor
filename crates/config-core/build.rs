@@ -380,6 +380,47 @@ mod schema {
         /// Allowed clock difference (seconds) of an inbound message API signature
         /// timestamp; default 300.
         pub signature_window_seconds: Option<u64>,
+        /// Front-door rate limit (requests per minute) of one inbound message API
+        /// adapter key; default 3000.
+        pub adapter_requests_per_minute: Option<u64>,
+        /// A dedicated catch-all mailbox the server polls over IMAP (self-hosted).
+        pub imap: Option<InboundEmailImap>,
+    }
+
+    /// The header naming the original envelope recipient of a message in the
+    /// IMAP catch-all mailbox (only its topmost occurrence is read).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    // reason: the variants are header names (Delivered-To, X-Original-To, …),
+    // which all end in "To"; the suffix is the meaning, not noise.
+    #[allow(clippy::enum_variant_names)]
+    pub enum InboundEmailImapRecipientHeader {
+        DeliveredTo,
+        XOriginalTo,
+        EnvelopeTo,
+        XForwardedTo,
+    }
+
+    /// Minimal inbound-email IMAP table for schema generation
+    /// (mirrors `ah_config_types::inbound_email::InboundEmailImapConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct InboundEmailImap {
+        /// IMAP server host name.
+        pub host: String,
+        /// IMAP server port; default 993 with TLS, 143 without.
+        pub port: Option<u16>,
+        /// Implicit TLS (IMAPS); default true.
+        pub tls: Option<bool>,
+        /// Login user name of the catch-all mailbox (the password is the runtime
+        /// secret AH_INBOUND_EMAIL_IMAP_PASSWORD).
+        pub username: String,
+        /// Folder to poll; default INBOX.
+        pub mailbox: Option<String>,
+        /// Header naming the original envelope recipient; default delivered-to.
+        pub recipient_header: Option<InboundEmailImapRecipientHeader>,
+        /// Seconds between polls (5 to 3600); default 30.
+        pub poll_interval_seconds: Option<u64>,
     }
 
     /// The root configuration schema

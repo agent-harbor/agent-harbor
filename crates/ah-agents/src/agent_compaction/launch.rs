@@ -69,7 +69,7 @@ pub fn hook_command(observer_log: &Path) -> String {
     format!("{{ printf '%s\\t' \"$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\"; cat; echo; }} >> {path}")
 }
 
-fn command_hook_group(command: &str) -> Value {
+pub(crate) fn command_hook_group(command: &str) -> Value {
     json!([{ "hooks": [{ "type": "command", "command": command }] }])
 }
 
@@ -101,7 +101,10 @@ pub fn gemini_hook_settings(observer_log: &Path) -> Value {
 
 /// Merge `overlay` into `base`, objects recursively; an array under `hooks`
 /// is extended rather than replaced, so an observer hook joins whatever hooks
-/// the settings already carry (the snapshot hook, the user's own).
+/// the settings already carry (the snapshot hook, the user's own). A hook
+/// group identical to one already there is not added again, so a launch into
+/// a session home an earlier launch configured does not make the agent run
+/// the same hook twice per event.
 pub fn merge_settings(base: &mut Value, overlay: &Value) {
     merge_at(base, overlay, false);
 }
@@ -120,7 +123,11 @@ fn merge_at(base: &mut Value, overlay: &Value, under_hooks: bool) {
             }
         }
         (Value::Array(base), Value::Array(overlay)) if under_hooks => {
-            base.extend(overlay.iter().cloned());
+            for item in overlay {
+                if !base.contains(item) {
+                    base.push(item.clone());
+                }
+            }
         }
         (base, overlay) => *base = overlay.clone(),
     }
@@ -170,6 +177,99 @@ pub fn codex_hook_trust_hash(event_key_label: &str, command: &str) -> String {
     format!("sha256:{hex}")
 }
 
+/// One command hook to install into Codex through its session-flags config
+/// layer: the event it runs on, the snake-case label Codex derives its trust
+/// key from (`codex-rs/hooks/src/lib.rs`, `hook_event_key_label`), and the
+/// command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexHookEntry {
+    /// The event, as Codex's config spells it (`PostToolUse`).
+    pub event: &'static str,
+    /// The event's trust-key label (`post_tool_use`).
+    pub label: &'static str,
+    /// The shell command the hook runs.
+    pub command: String,
+}
+
+/// The compaction observer's hook entries.
+fn compaction_hook_entries(launch: &CompactionLaunch) -> Vec<CodexHookEntry> {
+    let command = hook_command(&launch.observer_log);
+    CODEX_HOOK_EVENTS
+        .iter()
+        .map(|(event, label)| CodexHookEntry {
+            event,
+            label,
+            command: command.clone(),
+        })
+        .collect()
+}
+
+/// The one `hooks={…}` table holding every entry and the trust state Codex
+/// requires before it runs each of them, or `None` for no entries.
+///
+/// There must be exactly **one** such override per launch: Codex applies a
+/// `-c` override by inserting its value at the dotted path
+/// (`codex-rs/config/src/overrides.rs`), so a second `-c hooks={…}` replaces
+/// the first instead of merging with it. That is why every hook Agent Harbor
+/// installs through `-c` (the compaction observer, the notification hook) is
+/// collected here. Hooks from the user's own `config.toml` live in another
+/// layer and are unaffected (`codex-rs/hooks/src/engine/discovery.rs`).
+///
+/// Entries for the same event become separate matcher groups, in order; the
+/// trust key names the group's index within the event and the handler's
+/// index within the group (`codex-rs/hooks/src/lib.rs`: `{source}:{label}:
+/// {group_index}:{handler_index}`). No entry has a matcher, so each runs for
+/// every tool, and the trust hash is the matcher-less identity
+/// [`codex_hook_trust_hash`] computes.
+pub fn codex_hooks_override(entries: &[CodexHookEntry]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    // Events in first-appearance order, each with its groups in order.
+    let mut events: Vec<(&'static str, Vec<&CodexHookEntry>)> = Vec::new();
+    for entry in entries {
+        match events.iter_mut().find(|(event, _)| *event == entry.event) {
+            Some((_, groups)) => groups.push(entry),
+            None => events.push((entry.event, vec![entry])),
+        }
+    }
+    let literal = crate::codex::codex_toml_string_literal;
+    let tables = events
+        .iter()
+        .map(|(event, groups)| {
+            let groups = groups
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{{hooks=[{{type=\"command\",command={}}}]}}",
+                        literal(&entry.command)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{event}=[{groups}]")
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let state = events
+        .iter()
+        .flat_map(|(_, groups)| {
+            groups.iter().enumerate().map(|(group_index, entry)| {
+                format!(
+                    "{}={{trusted_hash={}}}",
+                    literal(&format!(
+                        "{CODEX_SESSION_FLAGS_SOURCE}:{}:{group_index}:0",
+                        entry.label
+                    )),
+                    literal(&codex_hook_trust_hash(entry.label, &entry.command)),
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("hooks={{{tables},state={{{state}}}}}"))
+}
+
 /// The `-c` overrides that make Codex observable and, when the launch names
 /// instructions, carry them: `compact_prompt=<instructions>` and one
 /// `hooks={…}` table holding the `PreCompact`/`PostCompact` observer hooks and
@@ -179,39 +279,33 @@ pub fn codex_hook_trust_hash(event_key_label: &str, command: &str) -> String {
 /// (`codex-rs/core/src/tasks/compact.rs`) and is read only by a local
 /// compaction ([`super::CompactionProvider`]).
 pub fn codex_config_overrides(launch: &CompactionLaunch) -> Vec<String> {
-    let command = hook_command(&launch.observer_log);
-    let group = format!(
-        "[{{hooks=[{{type=\"command\",command={}}}]}}]",
-        crate::codex::codex_toml_string_literal(&command)
-    );
-    let events = CODEX_HOOK_EVENTS
-        .iter()
-        .map(|(event, _)| format!("{event}={group}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let state = CODEX_HOOK_EVENTS
-        .iter()
-        .map(|(_, label)| {
-            format!(
-                "{}={{trusted_hash={}}}",
-                crate::codex::codex_toml_string_literal(&format!(
-                    "{CODEX_SESSION_FLAGS_SOURCE}:{label}:0:0"
-                )),
-                crate::codex::codex_toml_string_literal(&codex_hook_trust_hash(label, &command)),
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",");
+    codex_launch_overrides(Some(launch), &[])
+}
+
+/// [`codex_config_overrides`] for an optional compaction launch, with
+/// `extra_hooks` (the notification hook) joining the observer hooks in the one
+/// `hooks={…}` override a launch may carry ([`codex_hooks_override`]).
+pub fn codex_launch_overrides(
+    compaction: Option<&CompactionLaunch>,
+    extra_hooks: &[CodexHookEntry],
+) -> Vec<String> {
     let mut overrides = Vec::new();
-    if let Some(instructions) = &launch.instructions {
-        overrides.push("-c".to_string());
-        overrides.push(format!(
-            "compact_prompt={}",
-            crate::codex::codex_toml_string_literal(instructions)
-        ));
+    let mut entries = Vec::new();
+    if let Some(launch) = compaction {
+        if let Some(instructions) = &launch.instructions {
+            overrides.push("-c".to_string());
+            overrides.push(format!(
+                "compact_prompt={}",
+                crate::codex::codex_toml_string_literal(instructions)
+            ));
+        }
+        entries.extend(compaction_hook_entries(launch));
     }
-    overrides.push("-c".to_string());
-    overrides.push(format!("hooks={{{events},state={{{state}}}}}"));
+    entries.extend(extra_hooks.iter().cloned());
+    if let Some(hooks) = codex_hooks_override(&entries) {
+        overrides.push("-c".to_string());
+        overrides.push(hooks);
+    }
     overrides
 }
 
@@ -297,6 +391,46 @@ mod tests {
         );
     }
 
+    /// Every `-c` hook travels in ONE `hooks={…}` override (a second would
+    /// replace the first), and each handler gets the trust key of its own
+    /// group and event.
+    #[test]
+    fn compaction_and_extra_hooks_share_one_override() {
+        let launch = CompactionLaunch::new("/tmp/obs.log");
+        let extra = [
+            CodexHookEntry {
+                event: "PostToolUse",
+                label: "post_tool_use",
+                command: "notify a".to_string(),
+            },
+            CodexHookEntry {
+                event: "PostToolUse",
+                label: "post_tool_use",
+                command: "notify b".to_string(),
+            },
+        ];
+        let overrides = codex_launch_overrides(Some(&launch), &extra);
+        let hooks: Vec<&String> =
+            overrides.iter().filter(|arg| arg.starts_with("hooks=")).collect();
+        assert_eq!(hooks.len(), 1, "{overrides:?}");
+        let parsed: toml::Value = toml::from_str(hooks[0]).expect("TOML");
+        let table = &parsed["hooks"];
+        assert!(table["PreCompact"].is_array() && table["PostCompact"].is_array());
+        for (index, command) in ["notify a", "notify b"].into_iter().enumerate() {
+            assert_eq!(
+                table["PostToolUse"][index]["hooks"][0]["command"].as_str(),
+                Some(command)
+            );
+            let key = format!("{CODEX_SESSION_FLAGS_SOURCE}:post_tool_use:{index}:0");
+            assert_eq!(
+                table["state"][&key]["trusted_hash"].as_str(),
+                Some(codex_hook_trust_hash("post_tool_use", command).as_str()),
+                "{key}"
+            );
+        }
+        assert!(codex_launch_overrides(None, &[]).is_empty());
+    }
+
     #[test]
     fn merging_appends_hooks_and_keeps_other_settings() {
         let mut base = json!({
@@ -315,5 +449,21 @@ mod tests {
         );
         assert_eq!(pre[0]["hooks"][0]["command"], "mine");
         assert_eq!(base["hooks"]["PostCompact"].as_array().unwrap().len(), 1);
+    }
+
+    /// A second launch into the same session home merges the same hook
+    /// again; it must not be installed twice, or the agent runs it twice per
+    /// event.
+    #[test]
+    fn merging_the_same_hook_twice_installs_it_once() {
+        let mut base =
+            json!({"hooks": {"AfterTool": [{"hooks": [{"type": "command", "command": "mine"}]}]}});
+        let overlay =
+            json!({"hooks": {"AfterTool": command_hook_group("ah agent notification-hook")}});
+        merge_settings(&mut base, &overlay);
+        merge_settings(&mut base, &overlay);
+        let after = base["hooks"]["AfterTool"].as_array().unwrap();
+        assert_eq!(after.len(), 2, "the user's hook and ours, once: {after:?}");
+        assert_eq!(after[0]["hooks"][0]["command"], "mine");
     }
 }

@@ -778,6 +778,12 @@ async fn hosted_enrollment_stores_roundtrip_on_real_postgres() {
             starting_point_selection_kind: None,
             starting_point_artifact_identity: None,
             starting_point_fallback_reason: None,
+            associated_account: None,
+            associated_provider: None,
+            account_lineage: Vec::new(),
+            effective_allowed_providers: None,
+            effective_allowed_accounts: None,
+            history_exposed_repositories: Vec::new(),
         })
         .await
         .expect("insert hosted session on Postgres");
@@ -2008,4 +2014,153 @@ async fn test_postgres_pool_statistics() {
     );
 
     db.close().await;
+}
+
+/// `RAR4`: the session row's account-affinity columns (the PostgreSQL half of
+/// migration `20261016000101_session_account_affinity`) round-trip through
+/// every `SessionStore` path, the live per-account counts and the atomic
+/// switch work against a real PostgreSQL, and the durable account events
+/// replay. Fail-not-skip once `DATABASE_URL` names a Postgres.
+#[tokio::test]
+async fn session_account_affinity_roundtrips_on_real_postgres() {
+    use ah_domain_types::{AccountLineageReason, SessionAccountAffinity};
+    use ah_local_db::{
+        SessionEventStore, SessionListFilter, SessionRecord, SessionStore, TenantContext, TenantId,
+    };
+
+    skip_if_no_postgres!();
+    let Some(db) = open_durable_ha_pg().await else {
+        return;
+    };
+    let pool = db.pool();
+    SessionStore::validate_list_schema(pool).await.expect("list schema on Postgres");
+    let org = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO orgs (id, name, slug, status) VALUES ($1::uuid, 'o', $2, 'active') \
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(&org)
+    .bind(format!("rar4-{}", uniq()))
+    .execute(pool)
+    .await
+    .expect("seed an org");
+    let tenant = TenantContext::new(TenantId::new(org).expect("valid tenant UUID"));
+    let store = SessionStore::new(pool, &tenant);
+
+    let bound_id = format!("rar4-bound-{}", uniq());
+    let mut bound = SessionRecord::new(&bound_id, "running", "2026-10-16T08:00:00Z");
+    let mut affinity = SessionAccountAffinity {
+        effective_allowed_providers: Some(vec!["anthropic".to_string()]),
+        effective_allowed_accounts: Some(vec!["corp-a".to_string(), "corp-b".to_string()]),
+        history_exposed_repositories: vec!["repo-company-a".to_string()],
+        ..Default::default()
+    };
+    affinity.bind(
+        "corp-a",
+        Some("anthropic".to_string()),
+        AccountLineageReason::Initial,
+        1,
+    );
+    bound.set_account_affinity(affinity.clone());
+    store.insert(&bound).await.expect("insert on Postgres");
+    let read = store.get(&bound_id).await.unwrap().expect("row");
+    assert_eq!(read.account_affinity(), affinity);
+
+    // Three more live sessions on corp-a: four live in all.
+    for index in 0..3 {
+        let mut live = SessionRecord::new(
+            format!("{bound_id}-live-{index}"),
+            "running",
+            "2026-10-16T09:00:00Z",
+        );
+        let mut live_affinity = SessionAccountAffinity::default();
+        live_affinity.bind("corp-a", None, AccountLineageReason::Initial, 2);
+        live.set_account_affinity(live_affinity);
+        store.insert(&live).await.expect("insert live");
+    }
+    let counts = store.live_account_session_counts().await.expect("counts on Postgres");
+    assert_eq!(counts.get("corp-a"), Some(&4));
+    assert_eq!(counts.get("corp-b"), None);
+
+    // A lifecycle update and an account-less upsert keep the binding; the
+    // atomic switch extends the lineage.
+    let mut paused = read.clone();
+    paused.status = "paused".to_string();
+    store.update(&paused).await.expect("update");
+    store
+        .insert(&SessionRecord::new(
+            &bound_id,
+            "paused",
+            "2026-10-16T08:00:00Z",
+        ))
+        .await
+        .expect("account-less upsert");
+    let previous = store
+        .record_account_switch(
+            &bound_id,
+            "corp-b",
+            None,
+            AccountLineageReason::RateLimit,
+            3,
+        )
+        .await
+        .expect("switch on Postgres");
+    assert_eq!(previous.as_deref(), Some("corp-a"));
+    let page = store
+        .list_filtered_prefix(&SessionListFilter::default(), Some(10))
+        .await
+        .expect("prefix");
+    let switched = page.records.iter().find(|r| r.id == bound_id).expect("listed");
+    assert_eq!(switched.associated_account.as_deref(), Some("corp-b"));
+    assert_eq!(switched.account_lineage.len(), 2);
+    assert_eq!(
+        switched.history_exposed_repositories,
+        vec!["repo-company-a".to_string()]
+    );
+    assert!(
+        store
+            .compare_and_set_status(&bound_id, &["paused"], "resuming")
+            .await
+            .expect("cas")
+    );
+    assert!(
+        !store
+            .compare_and_set_status(&bound_id, &["paused"], "resuming")
+            .await
+            .expect("cas")
+    );
+
+    // The durable account events replay on Postgres too.
+    let events = SessionEventStore::new(pool);
+    let codec = ah_rest_api_contract::DURABLE_ACCOUNT_EVENT_CODEC;
+    events
+        .append_account_event(
+            codec,
+            &bound_id,
+            &ah_domain_types::SessionAccountEvent::SessionStarted {
+                account: Some("corp-a".into()),
+                provider: Some("anthropic".into()),
+                policy: None,
+            },
+            1,
+        )
+        .await
+        .expect("append started");
+    events
+        .append_account_event(
+            codec,
+            &bound_id,
+            &ah_domain_types::SessionAccountEvent::SessionAccountSwitched {
+                from_account: Some("corp-a".into()),
+                to_account: "corp-b".into(),
+                provider: None,
+                reason: AccountLineageReason::RateLimit,
+            },
+            3,
+        )
+        .await
+        .expect("append switched");
+    let replay = events.replay_account_lineage(codec, &bound_id).await.expect("replay");
+    assert_eq!(replay.associated_account(), Some("corp-b"));
+    assert_eq!(replay.account_lineage().len(), 2);
 }

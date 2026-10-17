@@ -28,9 +28,9 @@ OT8_MILESTONE = ROOT / "milestones" / "Org-Team.milestones.org"
 PLATFORM = ROOT / "platform"
 
 INSTALLABLE = ".#packages.x86_64-linux.ah-migrate"
-PLATFORM_REV = "fe204ead3991a0038d34b2b3f9935067c72af776"
-PLATFORM_NAR = "sha256-LT7SL+xtN6CS6JtcDnX/9HyTovK/2KVBs5fGc3OkU5U="
-PLATFORM_LAST_MODIFIED = 1792109746
+PLATFORM_REV = "d8923770d7210e9101e262be6c699b2350c92689"
+PLATFORM_NAR = "sha256-v5tIPxks5mQpVqI/gB5D/evx4EXmC8YM0Jm9Jzr0MuY="
+PLATFORM_LAST_MODIFIED = 1792195793
 LEGACY_PLATFORM_REV = "3536c2efdbb97a6530ec2e6a2b127303c17a6bd3"
 LEGACY_PLATFORM_NAR = "sha256-cMs5n0svhlkUqsGtDAm3tE7HjgKtTetQ7bjVQ7UQK6s="
 LEGACY_PLATFORM_LAST_MODIFIED = 1784621798
@@ -253,9 +253,11 @@ def validate_workflow(text: str) -> None:
     pull_request = triggers.get("pull_request")
     require(isinstance(pull_request, dict), "workflow: pull_request must be a mapping")
     branches = pull_request.get("branches")
+    # `dev` is the mainline; `agents` is where work lands before its
+    # promotion PR to `dev` (tests/agents_branch_ci_contract.py).
     require(
-        branches == ["dev"],
-        "workflow: Nix pull-request gate must target exactly the active dev mainline",
+        branches == ["dev", "agents"],
+        "workflow: Nix pull-request gate must target exactly the dev mainline and agents",
     )
     # Build devshell / Build package are required checks on `dev`, which merges
     # through a merge queue: the workflow must report on merge_group commits.
@@ -964,8 +966,8 @@ def validate_mutations(script: str, workflow: str, justfile: str) -> int:
     workflow_mutations = {
         "retarget-away-from-dev": replace_once(
             workflow,
-            "pull_request:\n    branches: [dev]",
-            "pull_request:\n    branches: [main]",
+            "pull_request:\n    branches: [dev, agents]",
+            "pull_request:\n    branches: [main, agents]",
         ),
         "run-gate-on-darwin": replace_once(
             workflow,

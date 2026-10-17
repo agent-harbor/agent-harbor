@@ -1234,6 +1234,19 @@ impl<'a> DelegatedAgentsStore<'a> {
         // Use RETURNING id rather than result.last_insert_id() — sqlx-Any
         // does not propagate SQLite's last_insert_rowid back through the
         // Any backend's AnyQueryResult.
+        //
+        // The insert runs in an explicit transaction that is committed
+        // before returning. SQLite's SQLx executor returns from `fetch_one`
+        // after the first RETURNING row, before its worker necessarily steps
+        // the statement to DONE, so in autocommit mode the row could still be
+        // invisible to other pooled connections when this function returns:
+        // a caller that records an entry and then reads the log back (the
+        // WA5 delegated-agent admission audit) would intermittently see
+        // nothing. The commit is queued behind the statement and makes the
+        // row visible first. See
+        // https://github.com/launchbadge/sqlx/blob/v0.8.0/sqlx-sqlite/src/connection/executor.rs
+        // and `FeedbackRequestStore::create` in models.rs, which does the same.
+        let mut transaction = self.pool.begin().await?;
         let id: i64 = sqlx::query_scalar(
             r#"
             INSERT INTO delegated_agent_audit_log (
@@ -1248,8 +1261,9 @@ impl<'a> DelegatedAgentsStore<'a> {
         .bind(&entry.kind)
         .bind(&payload)
         .bind(redactions.as_deref())
-        .fetch_one(self.pool)
+        .fetch_one(&mut *transaction)
         .await?;
+        transaction.commit().await?;
         Ok(AuditLogEntry {
             id,
             delegated_agent_id: entry.delegated_agent_id.clone(),

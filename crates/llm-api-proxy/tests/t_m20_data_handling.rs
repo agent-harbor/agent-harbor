@@ -744,6 +744,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await
@@ -807,6 +808,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         request_record_tee: None,
         capture_attribution: Default::default(),
         account_cache: Default::default(),
+        monitor_bootstrap: None,
         task_tracker: None,
     })
     .await

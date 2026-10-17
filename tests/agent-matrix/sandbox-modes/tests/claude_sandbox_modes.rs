@@ -163,8 +163,18 @@ fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
     std::fs::set_permissions(&mounted_shim_bin, shim_permissions)
         .expect("preserve mounted shim permissions");
 
-    // Isolated HOME so the test never touches the developer's real ~/.claude.
+    // `--home-isolation host` launches against the REAL user home, which
+    // `ah` resolves from the passwd database, not from `$HOME`. Setting `HOME`
+    // alone therefore did not isolate this cell: it ran against the
+    // developer's real home while `$HOME` named the temp dir, and the launcher
+    // mistook the real home for an AH-owned one and overwrote its
+    // `~/.claude.json` and `~/.claude/settings.json` (the latter with this
+    // build's snapshot hooks). `_AH_TEST_HOME` replaces the passwd home with
+    // `real_home`, a stand-in that is deliberately NOT `$HOME`, so the cell
+    // reproduces that situation safely and asserts below that the stand-in
+    // receives nothing.
     let home_dir = TempDir::new().expect("temp HOME");
+    let real_home = TempDir::new().expect("stand-in for the real user home");
 
     let mut cmd = Command::new(&ah_bin);
     cmd.arg("claude")
@@ -185,8 +195,8 @@ fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
         .arg("test prompt")
         // Redirect claude to the shim instead of the real binary.
         .env("AH_CLAUDE_BINARY", &mounted_shim_bin)
-        // Pin HOME so we never touch the developer's real ~/.claude.
         .env("HOME", home_dir.path())
+        .env("_AH_TEST_HOME", real_home.path())
         // Pretend we have an API key so the launcher's non-interactive
         // credential preflight passes. The shim ignores the value.
         .env("ANTHROPIC_API_KEY", "test-fake-key-for-sandbox-matrix")
@@ -194,6 +204,21 @@ fn run_cell_capturing_opt(mode: SandboxMode) -> Option<String> {
         .env("NO_COLOR", "1");
 
     let output = cmd.output().unwrap_or_else(|e| panic!("failed to spawn {:?}: {}", ah_bin, e));
+
+    // The real home is the user's: a host-home launch must not seed it with
+    // onboarding state (`.claude.json`) or hooks (`.claude/settings.json`).
+    // Its transient stdin prompt directory is the only thing it may create.
+    let seeded: Vec<_> = [".claude.json", ".claude/settings.json", ".claude/skills"]
+        .into_iter()
+        .filter(|rel| real_home.path().join(rel).exists())
+        .collect();
+    assert!(
+        seeded.is_empty(),
+        "cell (claude, {}) wrote into the user's real home: {seeded:?}\n\
+         ----- stderr -----\n{}",
+        mode.label(),
+        String::from_utf8_lossy(&output.stderr),
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr);

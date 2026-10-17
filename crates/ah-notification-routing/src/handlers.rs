@@ -652,6 +652,7 @@ pub struct ReassignBody {
 /// terminal.
 async fn respond_notification(
     Extension(tenant): Extension<TenantId>,
+    caller: Option<Extension<CallingUser>>,
     State(state): State<NotificationApiState>,
     Path(id_str): Path<String>,
     Json(body): Json<ResponsePayload>,
@@ -715,7 +716,46 @@ async fn respond_notification(
 
     // Wake the in-flight publish_and_await awaiter (no-op when no
     // awaiter is registered for this id).
-    state.awaiters.resolve(id, resolved.clone());
+    let consumed_by_awaiter = state.awaiters.resolve(id, resolved.clone());
+
+    // Agent Notification Channel M7, class 3: a human's response to a
+    // notification an agent raised is a message addressed to that agent.
+    // When an awaiter consumed it, the raising command is still blocked on
+    // it and hands the answer back itself, so a pointer on the queue would
+    // tell the agent twice. Otherwise nothing else will ever tell it — the
+    // response would sit in `notification_deliveries` unread — so the
+    // raising session's queue gets a pointer: who, which notification, and
+    // the command that reads the response. Never the response itself.
+    if !consumed_by_awaiter {
+        let responder = crate::agent_event_pointer::Responder::from_user_id(
+            caller.as_ref().and_then(|Extension(caller)| caller.user_id.as_deref()),
+        );
+        match crate::agent_session_inbound::publish_response_to_raising_session(
+            state.store.as_ref(),
+            &tenant.0,
+            &resolved,
+            responder,
+        )
+        .await
+        {
+            Ok(Some(event)) => tracing::debug!(
+                component = "ah-notification-routing",
+                operation = "respond_notification",
+                notification_id = %id,
+                event_id = event.id,
+                "published notification.responded to the raising session"
+            ),
+            Ok(None) => {}
+            // Recording the response is the work; a failed pointer must not
+            // turn an answered notification into a failed request.
+            Err(error) => tracing::warn!(
+                component = "ah-notification-routing",
+                operation = "respond_notification",
+                notification_id = %id,
+                "could not publish notification.responded to the raising session: {error}"
+            ),
+        }
+    }
 
     // Body: include the resolved notification + response for
     // observability.  The notification subset already carries `state =

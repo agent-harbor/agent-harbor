@@ -308,6 +308,7 @@ async fn create_task_with_scenario(
         .context("Failed to parse working dir as URL")?;
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

@@ -374,6 +374,7 @@ fn task_request(workspace: &Path, budget_total: Option<f64>) -> CreateTaskReques
     let labels = HashMap::new();
 
     CreateTaskRequest {
+        execution_profile: None,
         // The ceiling is a TYPED field (M27), not a label. A label map has no
         // schema, so a misspelled key produced an UNCAPPED task and said
         // nothing — the one door the refusal path could not see.

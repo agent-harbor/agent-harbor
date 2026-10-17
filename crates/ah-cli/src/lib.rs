@@ -56,6 +56,8 @@ pub mod grants;
 pub(crate) mod headless_sway;
 pub mod health;
 pub mod implement;
+/// The serving half shared by the capability endpoints handed into sandboxes.
+pub mod line_endpoint;
 pub mod lint;
 pub mod login;
 pub mod login_acquisition;
@@ -64,6 +66,8 @@ pub mod manager;
 pub mod messages;
 pub mod milestone;
 pub(crate) mod mount_info;
+/// The session-scoped drain endpoint a sandboxed notification hook drains through.
+pub mod notification_drain;
 pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
@@ -576,6 +580,23 @@ pub enum AgentCommands {
     /// reported facts, and `trust: external` marks text quoted from outside
     /// Agent Harbor. See `specs/Agent-Notification-Channel.md`.
     Monitor(agent::monitor::AgentMonitorArgs),
+    /// Drain this session's notifications into a coding agent's context, as
+    /// the agent's own hook.
+    ///
+    /// The agent notification channel's hook-mediated reader (the
+    /// `native-hook` tier): Agent Harbor installs this command into Codex,
+    /// Gemini CLI or Cline's hook configuration, the agent runs it at each
+    /// tool call or model step with its hook payload on stdin, and it prints
+    /// the agent's hook output carrying the events not yet delivered. An
+    /// event is delivered once — never again at a later step or by a parallel
+    /// one. Delivery happens at the next tool call or model step, not the
+    /// moment an event is produced.
+    ///
+    /// Always exits 0 and prints the agent's output format, `{}` when there is
+    /// nothing to deliver, so a failure never breaks the agent's tool call.
+    /// Text quoted from outside Agent Harbor is framed as untrusted. See
+    /// `specs/Agent-Notification-Channel.md`.
+    NotificationHook(agent::notification_hook::AgentNotificationHookArgs),
     /// Report, withdraw or read a confirmed defect.
     ///
     /// The push side of the agent notification channel's `issue.confirmed`
@@ -591,6 +612,16 @@ pub enum AgentCommands {
     Issue {
         #[command(subcommand)]
         subcommand: agent::issue::IssueCommands,
+    },
+    /// Read the evidence behind a concluded stall.
+    ///
+    /// A `stall.concluded` notification carries a reference to the
+    /// Anti-Halting Monitor's evidence bundle, never the bundle itself, so the
+    /// reader decides whether to spend context on it; `show` is the command
+    /// its `follow_up` names.
+    Evidence {
+        #[command(subcommand)]
+        subcommand: agent::evidence::EvidenceCommands,
     },
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),

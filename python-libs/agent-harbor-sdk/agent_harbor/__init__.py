@@ -4,6 +4,8 @@
 from .sdk import (
     CONTRACT_ERROR_CODES,
     OPERATIONS_CONTRACT_VERSION,
+    RECONCILE_OUTCOMES,
+    SCRIPT_INTERPRETERS,
     Budget,
     BudgetExhausted,
     LoopStateConflict,
@@ -15,11 +17,15 @@ from .sdk import (
     TaskOrchestrationSDK,
     UnsupportedContract,
     create_sdk,
+    infer_script_interpreter,
+    pin_script_asset,
 )
 
 __all__ = [
     "CONTRACT_ERROR_CODES",
     "OPERATIONS_CONTRACT_VERSION",
+    "RECONCILE_OUTCOMES",
+    "SCRIPT_INTERPRETERS",
     "Budget",
     "BudgetExhausted",
     "LoopStateConflict",
@@ -31,4 +37,6 @@ __all__ = [
     "TaskOrchestrationSDK",
     "UnsupportedContract",
     "create_sdk",
+    "infer_script_interpreter",
+    "pin_script_asset",
 ]

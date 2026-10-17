@@ -219,6 +219,10 @@ fn run_cell(test_name: &str, mode: SandboxMode) {
         .arg("test prompt")
         .env("AH_GROK_BINARY", &fake_grok_binary)
         .env("HOME", home_dir.path())
+        // `--home-isolation host` resolves the home from the passwd database,
+        // not `$HOME`; without this the Grok launcher wrote this cell's
+        // `--llm-api` endpoint into the developer's real `~/.grok/config.toml`.
+        .env("_AH_TEST_HOME", home_dir.path())
         .env("NO_COLOR", "1")
         .output()
         .unwrap_or_else(|err| panic!("failed to spawn {:?}: {}", ah_bin, err));

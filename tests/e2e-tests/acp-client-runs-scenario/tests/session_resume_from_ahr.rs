@@ -451,6 +451,7 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,
@@ -868,6 +869,7 @@ async fn ahr_to_claude_session_file_structure() -> Result<()> {
     };
 
     let request = CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: None,
         project_id: None,

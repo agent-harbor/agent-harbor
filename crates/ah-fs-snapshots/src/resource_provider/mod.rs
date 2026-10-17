@@ -312,9 +312,23 @@ pub fn is_absent_error(stderr: &str) -> bool {
 /// A minimal command runner so each provider's substrate calls are injectable
 /// (real shell-out in production, an in-memory fake in tests). Kept sync — the
 /// substrate commands are short — and called from the providers' async methods.
+///
+/// Read-only queries that can run long (a whole-pool `zfs list` on a large or
+/// busy pool takes minutes) go through [`run_read_only_query`] instead, which
+/// uses [`Self::async_command`] so the query never pins a blocking-pool thread.
 pub trait CommandRunner: Send + Sync {
     /// Run `program args…` and capture the outcome.
     fn run(&self, program: &str, args: &[&str]) -> CommandResult;
+
+    /// The process [`Self::run`] would execute, as an async
+    /// [`tokio::process::Command`], when this runner really spawns one.
+    ///
+    /// `None` (the default) means `run` does not spawn a real process (an
+    /// in-memory fake), so [`run_read_only_query`] calls `run` on the blocking
+    /// pool instead.
+    fn async_command(&self, _program: &str, _args: &[&str]) -> Option<tokio::process::Command> {
+        None
+    }
 }
 
 /// The captured outcome of a [`CommandRunner::run`] call.
@@ -337,6 +351,18 @@ impl CommandResult {
             stderr: stderr.into(),
         }
     }
+
+    /// The outcome of a finished (or unspawnable) `program`.
+    fn from_output(program: &str, output: std::io::Result<std::process::Output>) -> Self {
+        match output {
+            Ok(output) => Self {
+                success: output.status.success(),
+                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            },
+            Err(err) => Self::failure(format!("failed to spawn {program}: {err}")),
+        }
+    }
 }
 
 /// The production [`CommandRunner`]: shells out via [`std::process::Command`].
@@ -345,15 +371,52 @@ pub struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[&str]) -> CommandResult {
-        match std::process::Command::new(program).args(args).output() {
-            Ok(output) => CommandResult {
-                success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            },
-            Err(err) => CommandResult::failure(format!("failed to spawn {program}: {err}")),
-        }
+        CommandResult::from_output(
+            program,
+            std::process::Command::new(program).args(args).output(),
+        )
     }
+
+    fn async_command(&self, program: &str, args: &[&str]) -> Option<tokio::process::Command> {
+        let mut command = tokio::process::Command::new(program);
+        command.args(args);
+        Some(command)
+    }
+}
+
+/// Run a read-only substrate query (`program args…`) through `runner` without
+/// holding up the process's shutdown.
+///
+/// A query run with [`tokio::task::spawn_blocking`] cannot be cancelled, and
+/// dropping a tokio runtime waits for every blocking task to finish
+/// (<https://docs.rs/tokio/latest/tokio/runtime/struct.Runtime.html#shutdown>).
+/// A whole-pool `zfs list` on a large, busy pool takes minutes, so a daemon
+/// that got SIGTERM during the reconciler's background scan stayed alive until
+/// the scan finished, past a service manager's stop timeout. Here a runner
+/// that spawns a real process runs it as an async child with
+/// [`tokio::process::Command::kill_on_drop`]: when the awaiting task is dropped
+/// (at runtime shutdown, or by an abort) the query is killed.
+///
+/// Only for queries: killing a mutating substrate command midway is not safe.
+/// A runner without a real process ([`CommandRunner::async_command`] is
+/// `None`) is called on the blocking pool, as before.
+pub async fn run_read_only_query(
+    runner: std::sync::Arc<dyn CommandRunner>,
+    program: &str,
+    args: Vec<String>,
+) -> CommandResult {
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    if let Some(mut command) = runner.async_command(program, &arg_refs) {
+        command.kill_on_drop(true);
+        return CommandResult::from_output(program, command.output().await);
+    }
+    let owned_program = program.to_string();
+    tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        runner.run(&owned_program, &arg_refs)
+    })
+    .await
+    .unwrap_or_else(|error| CommandResult::failure(format!("{program} worker failed: {error}")))
 }
 
 /// The substrate-independent resource-provider contract (§5).
@@ -666,6 +729,110 @@ mod tests {
         std::fs::write(&log, format!("resource-provider regression: {name}\n"))
             .expect("write provider test log");
         log
+    }
+
+    /// Regression: a long read-only substrate query must not keep the process
+    /// alive past shutdown. `ah server start` got SIGTERM while the
+    /// reconciler's background whole-pool `zfs list` (minutes on a large pool)
+    /// ran on the blocking pool; dropping the runtime waited for it, so the hub
+    /// "ignored" SIGTERM. A query still running when the runtime drops is
+    /// killed instead, and the drop returns promptly.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_query_is_killed_at_runtime_shutdown() {
+        let log = test_log("read_only_query_is_killed_at_runtime_shutdown");
+        let _report = FailureLog(log.clone());
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let started_marker = tmp.path().join("started");
+        let script = format!("touch '{}'; exec sleep 120", started_marker.display());
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build runtime");
+        let query = runtime.spawn(run_read_only_query(
+            std::sync::Arc::new(SystemCommandRunner),
+            "sh",
+            vec!["-c".to_string(), script],
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !started_marker.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the query process never started"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!query.is_finished(), "the query must still be running");
+
+        let shutdown_started = std::time::Instant::now();
+        drop(runtime);
+        let shutdown = shutdown_started.elapsed();
+        let _ = std::fs::write(&log, format!("runtime drop took {shutdown:?}\n"));
+        assert!(
+            shutdown < std::time::Duration::from_secs(20),
+            "dropping the runtime waited {shutdown:?} for a running read-only query"
+        );
+    }
+
+    /// A runner without a real process (the in-memory fakes) still answers
+    /// through [`CommandRunner::run`].
+    #[tokio::test]
+    async fn read_only_query_uses_run_for_a_fake_runner() {
+        struct Fake;
+        impl CommandRunner for Fake {
+            fn run(&self, program: &str, args: &[&str]) -> CommandResult {
+                CommandResult {
+                    success: true,
+                    stdout: format!("{program} {}", args.join(" ")),
+                    stderr: String::new(),
+                }
+            }
+        }
+        let out = run_read_only_query(
+            std::sync::Arc::new(Fake),
+            "zfs",
+            vec!["list".to_string(), "-H".to_string()],
+        )
+        .await;
+        assert!(out.success);
+        assert_eq!(out.stdout, "zfs list -H");
+    }
+
+    /// The real runner's async path reports exit status and output like `run`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_only_query_reports_real_process_outcome() {
+        let ok = run_read_only_query(
+            std::sync::Arc::new(SystemCommandRunner),
+            "sh",
+            vec!["-c".to_string(), "printf out; printf err >&2".to_string()],
+        )
+        .await;
+        assert_eq!(
+            ok,
+            CommandResult {
+                success: true,
+                stdout: "out".to_string(),
+                stderr: "err".to_string(),
+            }
+        );
+        let failed = run_read_only_query(
+            std::sync::Arc::new(SystemCommandRunner),
+            "sh",
+            vec!["-c".to_string(), "exit 3".to_string()],
+        )
+        .await;
+        assert!(!failed.success);
+        let unspawnable = run_read_only_query(
+            std::sync::Arc::new(SystemCommandRunner),
+            "/nonexistent/ah-no-such-program",
+            Vec::new(),
+        )
+        .await;
+        assert!(!unspawnable.success);
+        assert!(unspawnable.stderr.starts_with("failed to spawn"));
     }
 
     fn res(kind: &str, identity: &str, rank: u8) -> DiscoveredResource {

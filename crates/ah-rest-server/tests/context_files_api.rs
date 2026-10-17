@@ -103,6 +103,7 @@ fn task_request_with_context(
     files: Vec<ContextFile>,
 ) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some("tenant-demo".into()),
         project_id: Some("project-demo".into()),

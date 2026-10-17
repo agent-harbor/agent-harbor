@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# The agents-branch CI contract, then the mutation harness that proves each of
+# its checks rejects the change it exists to reject.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/agents-branch-ci-contract.XXXXXX.log")"
+
+if ! python3 "${root}/tests/agents_branch_ci_contract.py" "$1" >"$log_file" 2>&1; then
+  printf 'agents-branch CI contract failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+fi
+
+if ! python3 "${root}/tests/agents_branch_ci_contract_mutations.py" "$1" >>"$log_file" 2>&1; then
+  printf 'agents-branch CI contract mutation harness failed; log: %s (%s bytes)\n' \
+    "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+fi
+
+printf 'ok: CI runs on agents and the Linux integration suites run where their capabilities are (%s)\n' \
+  "$(tail -n 1 "$log_file")"

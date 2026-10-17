@@ -1,0 +1,59 @@
+#+TITLE: The scheduled-task fire dispatcher posts to port 0, so its remaining HTTP calls never reach the server
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-14
+  :observed_in: agent-harbor @ 570246e90 plus the uncommitted WA5 slice 1 (Workspace-and-Execution-Profiles)
+  :area: crates/ah-rest-server/src/server.rs, crates/ah-scheduled-tasks-runtime/src/fire_dispatcher.rs, crates/ah-rest-server/src/state.rs
+  :END:
+
+* Observed
+
+  =Server::new= (=crates/ah-rest-server/src/server.rs=, the scheduled-task
+  runner set-up) builds the runner's =RestFireDispatcher= with the base URL
+  =format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0))=.
+  Nothing in the crate ever sets =AppState::server_port= to =Some=:
+  =dependencies.rs=, =mock_dependencies.rs= and the test harness all build it
+  as =None=, and no code assigns it later (=grep -rn "server_port = "
+  crates/ah-rest-server/src= finds nothing). Every HTTP request the dispatcher
+  makes therefore goes to =127.0.0.1:0= and fails with a transport error, in a
+  production =ah serve= as much as in an embedded test server.
+
+  Before WA5 this was every =task= fire. WA5's =AdmittingFireDispatcher=
+  (=crates/ah-rest-server/src/scheduled_launch.rs=) now creates =task= targets
+  in process through admission, so the port no longer matters for them. What
+  still goes over this URL:
+  - a =delegated_agent_inbound= target (=dispatch_delegated_inbound=,
+    =POST {base}/delegated-agents/{id}/inbound=);
+  - every downstream cancel (=cancel=, used by =Replace= overlap and the
+    =timeout_secs= watcher), which also names a route the server does not
+    serve (see the related issue).
+
+  Even with a real port, the dispatcher sends no credentials, so on a server
+  with authentication enabled both calls would be refused.
+
+* Expected
+
+  =specs/Scheduled-Tasks.md= § Relationship to existing systems: a
+  =delegated_agent_inbound= target's run "go[es] through a delegated-agent
+  session"; § Concurrency policy: "A =Replace= cancellation goes through the
+  normal task-cancel endpoint". Neither can happen through an unreachable
+  address. Not specified how the runner reaches the server; proposed: like the
+  =task= target, dispatch the remaining targets in process (the inbound
+  handler's session path and the task-cancel handler), so no loopback URL,
+  port or credential is involved.
+
+* Evidence
+
+  Measured from source at the commit above: the =unwrap_or(0)= literal in
+  =server.rs= and the absence of any assignment to =server_port=. The bound
+  port is known only after =Server::bind=, while the runner is spawned in
+  =Server::new=, so filling the URL from =config.bind_addr= would still be
+  wrong for an ephemeral (=:0=) bind.
+
+* Related
+
+  [[file:2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org]],
+  [[file:2026-10-11-a-manual-scheduled-task-trigger-is-never-dispatched.org]].
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= EP5.

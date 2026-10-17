@@ -31,7 +31,7 @@ import {
 } from '../src/index.js';
 
 const contracts = {
-  operations: { versions: [1], kinds: ['session'], lifecycle: ['cancel', 'resume'] },
+  operations: { versions: [1], kinds: ['session'], lifecycle: ['cancel', 'resume', 'reconcile'] },
   workflowGraph: { schemaVersions: [1], nodeKinds: ['session'], expressionOperators: ['ref'] },
   workflowRegistry: { versions: [1] },
 };

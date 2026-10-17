@@ -2467,6 +2467,9 @@ pub fn process_activity_event_with_clock(
                 modified = true;
             }
         }
+        // Account events are session-header state (the bound-account badge
+        // and the wait-out countdown, `RAR6`), not activity-log rows.
+        SessionEvent::SessionAccount { .. } => {}
     };
 
     // Keep only the most recent N events

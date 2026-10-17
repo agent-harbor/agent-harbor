@@ -595,7 +595,9 @@ only the visible view. An agent cannot restore a parked repository; expanding th
 selection is a new preparation with a new recorded contract. Placement refuses
 dependencies/capabilities unavailable on the chosen executor.
 
-**Per-repository LLM provider and account restrictions over the reduced session view ☐**
+**Per-repository LLM provider and account restrictions over the reduced session view ✓**
+(`RAR3`: `ah_execution_profiles::session_policy` reads `.ah-parked/`, parks members with
+`park_repositories` and refuses in-place restoration)
 (_Serves: `RAR-AREQ1`, `RAR-AREQ2`, `RAR-AREQ3`, `RAR-AREQ5`_).
 Each repository in a workspace may carry metadata restricting which LLM providers
 (`allowed-providers`) and which specific named LLM credential accounts

@@ -1336,7 +1336,22 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   would make the whole layer fail to load and contribute no narrowing at all.
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
-  values and malformed strings are schema/deserialization errors.
+  values and malformed strings are schema/deserialization errors. Its default is
+  **15 minutes**. A launch resolves it as `--wait-out-session-limit-up-to <DURATION>`
+  (declared `Option<String>` with no clap `default_value`, on `ah agent start` and the
+  agent launchers / `ah session new` through the shared launch flags), then
+  `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` (mapped explicitly: the generic `AH_*`
+  overlay cannot address the nested `credentials.switching` table), then the merged
+  configuration layers, then the default
+  (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
+  fails the launch naming its origin. The resolved value reaches the LLM API proxy's
+  automated credential switcher in `/prepare-session` (`RAR5`).
+- **Enforcement.** The policy above is enforced at session admission
+  (`resolve_contract`), launch credential selection, `ah review`, ask-expert and the
+  proxy session a launch prepares (provider check, static alternates, dynamic reload
+  confined to the permitted accounts) since `RAR3`, and in the proxy's runtime
+  switching — wait-out versus switch, alternates ranked by `preferred-accounts`, the
+  session's durable `associated_account` re-bound on a switch — since `RAR5`.
 - **Routing-rule `match` keys** (`repo-id`, `remote-glob`, `remote-regex`,
   `organization`, `path-glob`, `classification`, `tags`) are ANDed; a list value matches
   when any element does (for `tags`, when the repository carries any listed tag). An empty
@@ -1658,21 +1673,52 @@ address-template = "agents+{slug}.{purpose}@example.com"
   the domain is a plain DNS name without placeholders. Templates are case-insensitive and
   normalised to lowercase. Anything else is refused when the template is parsed.
 
-Two further keys tune the server's provider-neutral inbound message API
+Three further keys tune the server's provider-neutral inbound message API
 (`POST /api/v1/inbound-email/messages`, [Communication-Channels.md §"The inbound
 message API"](Communication-Channels.md#inbound-email-agent-mailboxes)). The server
 reads the whole section from its own TOML file (`ah-rest-server --config`) and refuses
 to start when a value is out of range:
 
-| Key                                      | Type    | Purpose                                                                                       | Default           |
-| ---------------------------------------- | ------- | --------------------------------------------------------------------------------------------- | ----------------- |
-| `inbound-email.max-message-bytes`        | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.  | 26214400 (25 MiB) |
-| `inbound-email.signature-window-seconds` | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600. | 300               |
+| Key                                         | Type    | Purpose                                                                                                                                                                              | Default           |
+| ------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------- |
+| `inbound-email.max-message-bytes`           | integer | Largest raw message the API accepts; larger requests are answered `413`. 65536 to 104857600.                                                                                         | 26214400 (25 MiB) |
+| `inbound-email.signature-window-seconds`    | integer | How far a request's signature timestamp may be from the server clock, either way. 30 to 3600.                                                                                        | 300               |
+| `inbound-email.adapter-requests-per-minute` | integer | Front-door rate limit of one adapter key on the API (requests naming a configured, unrevoked key with a fresh timestamp); other requests keep the per-client-IP limit. 1 to 1000000. | 3000              |
 
-The adapter keys that sign requests to the API, and the key that encrypts login mail
-held for a pending login, are secrets and are **not** configuration keys: the server
-reads them from its runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`,
-`AH_INBOUND_EMAIL_REVOKED_KEY_IDS`, `AH_INBOUND_LOGIN_MAIL_KEY`; see Communication-Channels.md).
+A self-hosted deployment may also have the server poll a dedicated catch-all mailbox
+of its mail domain over IMAP ([Communication-Channels.md §"IMAP source"](Communication-Channels.md#inbound-email-agent-mailboxes);
+setup in [docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)).
+The `[inbound-email.imap]` table (`InboundEmailImapConfig`; `deny_unknown_fields`)
+needs an address template, and the server refuses to start when it is invalid:
+
+| Key                                        | Type    | Purpose                                                                                                                                         | Default                   |
+| ------------------------------------------ | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------- |
+| `inbound-email.imap.host`                  | string  | IMAP server host name (required)                                                                                                                | none                      |
+| `inbound-email.imap.username`              | string  | Login of the catch-all mailbox (required)                                                                                                       | none                      |
+| `inbound-email.imap.port`                  | integer | IMAP port                                                                                                                                       | 993 with TLS, 143 without |
+| `inbound-email.imap.tls`                   | boolean | Implicit TLS (IMAPS), verified against the system trust store; `false` only for a local server or TLS proxy                                     | `true`                    |
+| `inbound-email.imap.mailbox`               | string  | Folder to poll                                                                                                                                  | `INBOX`                   |
+| `inbound-email.imap.recipient-header`      | string  | Trace header naming the original envelope recipient (topmost occurrence only): `delivered-to`, `x-original-to`, `envelope-to`, `x-forwarded-to` | `delivered-to`            |
+| `inbound-email.imap.poll-interval-seconds` | integer | Seconds between polls. 5 to 3600.                                                                                                               | 30                        |
+
+```toml
+[inbound-email]
+address-template = "{slug}.{purpose}@ah.example.com"
+
+[inbound-email.imap]
+host = "imap.gmail.com"
+username = "catchall@mailhost.example.com"
+```
+
+The adapter keys that sign requests to the API, the key that encrypts login mail
+held for a pending login, the IMAP mailbox password and the relay providers' webhook
+secrets are secrets and are **not** configuration keys: the server reads them from its
+runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`, `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`,
+`AH_INBOUND_LOGIN_MAIL_KEY`, `AH_INBOUND_EMAIL_IMAP_PASSWORD`,
+`AH_INBOUND_EMAIL_MAILGUN_SIGNING_KEY`, `AH_INBOUND_EMAIL_SENDGRID_VERIFICATION_KEY`
+(a signature public key, configured with the secrets),
+`AH_INBOUND_EMAIL_POSTMARK_BASIC_AUTH`; see Communication-Channels.md). A relay
+provider's endpoint is enabled by its secret.
 
 ### `[workspace-feed]` Section (server)
 
@@ -2829,16 +2875,6 @@ maximum artifact age, artifact directory, generic-profile aliases, fallback
 executors) that feeds the third-party grant router. It is settable only at the
 system and org scopes, where it is pinned. See
 [Sandbox Profiles § Operator inputs to the gate](Sandbox-Profiles.md#operator-inputs-to-the-gate).
-
-## Planned Changes: Repository LLM Policy Enforcement and Wait-Out Wiring
-
-☐ The policy above is resolved but not yet enforced at session admission, credential
-selection, runtime switching or auxiliary LLM calls (`RAR3`, `RAR5`), and
-`credentials.switching.wait-out-session-limit-up-to` is not yet consumed by the proxy.
-`RAR5` adds the precedence mapping `credentials.switching.wait-out-session-limit-up-to` ↔
-`AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO` ↔ `--wait-out-session-limit-up-to` (declared
-as `Option<String>` with no clap `default_value` so it participates in standard layer
-precedence; see [CLI Credentials Spec](CLI/credentials.md#planned-changes)).
 
 ## Quality-first model defaults
 

@@ -126,8 +126,8 @@ fn fs_with_out(out: &std::path::Path, static_mode: bool) -> sandbox_fs::Filesyst
         overlay_paths: vec![],
         blacklist_paths: vec![],
         session_state_dir: None,
-        ipc_endpoint_dirs: vec![],
         static_mode,
+        ipc_endpoint_dirs: Vec::new(),
     }
 }
 
@@ -382,8 +382,8 @@ async fn test_static_mode_reopens_only_the_workspace_subtree() {
         overlay_paths: vec![],
         blacklist_paths: vec![],
         session_state_dir: None,
-        ipc_endpoint_dirs: vec![],
         static_mode,
+        ipc_endpoint_dirs: Vec::new(),
     };
     run_sandboxed(all_namespaces(), Some(fs(true)), &script)
         .await
@@ -725,8 +725,8 @@ async fn test_bind_mount_source_presented_at_target() {
         overlay_paths: vec![],
         blacklist_paths: vec![],
         session_state_dir: None,
-        ipc_endpoint_dirs: vec![],
         static_mode: true,
+        ipc_endpoint_dirs: Vec::new(),
     };
     run_sandboxed(all_namespaces(), Some(fs), &script).await.expect("bind probe");
     assert_eq!(
@@ -768,8 +768,8 @@ async fn test_private_tmp_carries_nested_mounts_and_files() {
         overlay_paths: vec![],
         blacklist_paths: vec![],
         session_state_dir: None,
-        ipc_endpoint_dirs: vec![],
         static_mode: true,
+        ipc_endpoint_dirs: Vec::new(),
     };
     run_sandboxed(all_namespaces(), Some(fs), &script)
         .await

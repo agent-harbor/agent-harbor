@@ -39,6 +39,7 @@
 //! // while let Some(event) = rx.recv().await { ... }
 //! ```
 
+use ah_hang_diag::{DiagnosticLevel, EscalationStep, LadderEvent, StallConclusion, StallSubject};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -184,6 +185,13 @@ pub enum AntiHaltingEvent {
     ProgressMonitoringStarted {
         /// Process ID being monitored.
         pid: u32,
+        /// Monitor-assigned identity of this monitored command instance. A
+        /// pid is recycled by the OS; this is not, so a consumer that keys a
+        /// standing condition by it cannot confuse two commands that happened
+        /// to receive the same pid. Empty only in events serialized before the
+        /// field existed.
+        #[serde(default)]
+        command_id: String,
         /// Configured timeout in seconds.
         timeout_secs: u64,
         /// Unix timestamp of the event.
@@ -195,8 +203,31 @@ pub enum AntiHaltingEvent {
     ProgressMonitoringStopped {
         /// Process ID that was being monitored.
         pid: u32,
+        /// The identity the matching `ProgressMonitoringStarted` carried.
+        #[serde(default)]
+        command_id: String,
         /// Reason monitoring stopped.
         reason: String,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
+    /// The monitor **concluded** that the monitored command is stalled, and
+    /// persisted the evidence bundle the conclusion rests on.
+    ///
+    /// This is the end of the escalation ladder, and the one anti-halting
+    /// detection an agent is told about (`specs/Agent-Notification-Channel.md`
+    /// § "1. Halting and stall detection": "delivered at the point the monitor
+    /// concludes a stall, not while it escalates"). Everything before it —
+    /// [`Self::TimeoutExtended`], [`Self::DiagnosticStarted`],
+    /// [`Self::DiagnosticComplete`] — is diagnostic detail.
+    ///
+    /// The payload is a [`StallConclusion`]: a **reference** to the bundle and
+    /// the substrate-classified facts about it, never the bundle's prose.
+    StallConcluded {
+        /// The conclusion and the reference to its evidence bundle.
+        conclusion: StallConclusion,
         /// Unix timestamp of the event.
         #[serde(default = "current_timestamp")]
         timestamp_secs: u64,
@@ -273,7 +304,7 @@ impl StallIncident {
 /// The anti-halting crate deliberately avoids a `uuid` dependency; a monotonic
 /// counter mixed with the current nanosecond clock is sufficient to make each
 /// opened incident distinct within a process.
-fn uuid_v4_like() -> String {
+pub(crate) fn uuid_v4_like() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -299,6 +330,7 @@ impl AntiHaltingEvent {
             Self::StallDetected { .. } => "stall_detected",
             Self::ProgressMonitoringStarted { .. } => "progress_monitoring_started",
             Self::ProgressMonitoringStopped { .. } => "progress_monitoring_stopped",
+            Self::StallConcluded { .. } => "stall_concluded",
             Self::ResumeConfirmed { .. } => "resume_confirmed",
         }
     }
@@ -314,6 +346,7 @@ impl AntiHaltingEvent {
             | Self::ProcessTerminated { pid, .. }
             | Self::ProgressMonitoringStarted { pid, .. }
             | Self::ProgressMonitoringStopped { pid, .. } => Some(*pid),
+            Self::StallConcluded { conclusion, .. } => Some(conclusion.subject.pid),
             Self::FeedbackGenerated { .. }
             | Self::LoopDetected { .. }
             | Self::StallDetected { .. }
@@ -335,7 +368,76 @@ impl AntiHaltingEvent {
             | Self::StallDetected { timestamp_secs, .. }
             | Self::ProgressMonitoringStarted { timestamp_secs, .. }
             | Self::ProgressMonitoringStopped { timestamp_secs, .. }
+            | Self::StallConcluded { timestamp_secs, .. }
             | Self::ResumeConfirmed { timestamp_secs, .. } => *timestamp_secs,
+        }
+    }
+
+    /// What this event means for the escalation ladder, or `None` when it is
+    /// not part of the ladder at all.
+    ///
+    /// This is the one place that decides which monitor events can ever reach
+    /// an agent as a class-1 notification, and it is an **exhaustive** match on
+    /// purpose: a new variant does not compile until somebody decides whether
+    /// it is an escalation step (published as nothing), a conclusion (the only
+    /// thing published), a resolution (retracts a standing conclusion), or not
+    /// a ladder event. Defaulting the new variant into any of those silently is
+    /// how a default-deny channel would start leaking diagnostic detail.
+    ///
+    /// Not ladder events, deliberately:
+    ///
+    /// * `OutputTruncated` and `FeedbackGenerated` are reported in the
+    ///   command's own output, not on the channel.
+    /// * `LoopDetected` and `StallDetected` come from the loop and thinking-stall
+    ///   detectors, not the hang ladder. Publishing their concluded
+    ///   interventions is the detector-wiring milestone's decision, and until
+    ///   it registers a kind for them they reach no agent.
+    /// * `ProcessTerminated` carries no command identity; the monitor's own
+    ///   `ProgressMonitoringStopped` for the same command is what resolves it.
+    /// * `ResumeConfirmed` is a session-level recovery counted by the
+    ///   prevented-halts metric, not a fact about one monitored command.
+    #[must_use]
+    pub fn ladder_event(&self) -> Option<LadderEvent> {
+        match self {
+            Self::DiagnosticStarted { pid, level, .. } => Some(LadderEvent::Escalating {
+                pid: *pid,
+                step: EscalationStep::DiagnosisStarted {
+                    level: DiagnosticLevel::from_u8(*level),
+                },
+            }),
+            Self::DiagnosticComplete { pid, .. } => Some(LadderEvent::Escalating {
+                pid: *pid,
+                step: EscalationStep::DiagnosisCompleted,
+            }),
+            Self::TimeoutExtended {
+                pid,
+                extension_count,
+                ..
+            } => Some(LadderEvent::Escalating {
+                pid: *pid,
+                step: EscalationStep::DeadlineExtended {
+                    extension_count: *extension_count,
+                },
+            }),
+            Self::StallConcluded { conclusion, .. } => {
+                Some(LadderEvent::Concluded(conclusion.clone()))
+            }
+            // A stop without a command identity (an event serialized before
+            // the field existed) cannot name the conclusion it would resolve,
+            // so it resolves nothing rather than a guessed one.
+            Self::ProgressMonitoringStopped {
+                pid, command_id, ..
+            } if !command_id.is_empty() => Some(LadderEvent::Resolved {
+                subject: StallSubject::new(command_id.clone(), *pid),
+            }),
+            Self::ProgressMonitoringStopped { .. }
+            | Self::ProgressMonitoringStarted { .. }
+            | Self::OutputTruncated { .. }
+            | Self::FeedbackGenerated { .. }
+            | Self::ProcessTerminated { .. }
+            | Self::LoopDetected { .. }
+            | Self::StallDetected { .. }
+            | Self::ResumeConfirmed { .. } => None,
         }
     }
 
@@ -437,6 +539,62 @@ impl EventEmitter for ChannelEventEmitter {
     fn emit(&self, event: AntiHaltingEvent) {
         // Use try_send to avoid blocking
         let _ = self.sender.try_send(event);
+    }
+
+    fn is_active(&self) -> bool {
+        !self.sender.is_closed()
+    }
+}
+
+/// An event emitter that forwards the **escalation ladder** to the agent
+/// notification channel.
+///
+/// Every event is passed through [`AntiHaltingEvent::ladder_event`] and only
+/// ladder events are forwarded, so the receiving side never sees the monitor's
+/// other traffic (output truncation, feedback, loop detection). The receiver is
+/// the class-1 consumer in `ah-notification-routing`
+/// (`AntiHaltingChannel::run`), which publishes a conclusion and nothing else.
+///
+/// The channel is **unbounded** on purpose. Ladder events are a handful per
+/// stalled command, so memory is not the risk; dropping one is. A bounded
+/// channel with `try_send` — what [`ChannelEventEmitter`] does for the SSE
+/// stream, where a dropped update is cosmetic — would drop a conclusion under
+/// back-pressure, which is the silence this channel exists to remove.
+///
+/// Install it next to any other emitter with [`BroadcastEventEmitter`].
+#[derive(Debug, Clone)]
+pub struct LadderEventForwarder {
+    sender: mpsc::UnboundedSender<LadderEvent>,
+}
+
+impl LadderEventForwarder {
+    /// Forward into `sender`.
+    #[must_use]
+    pub fn new(sender: mpsc::UnboundedSender<LadderEvent>) -> Self {
+        Self { sender }
+    }
+
+    /// A forwarder and the receiver its ladder events arrive on.
+    #[must_use]
+    pub fn channel() -> (Self, mpsc::UnboundedReceiver<LadderEvent>) {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        (Self::new(sender), receiver)
+    }
+}
+
+impl EventEmitter for LadderEventForwarder {
+    fn emit(&self, event: AntiHaltingEvent) {
+        if let Some(ladder) = event.ladder_event() {
+            if self.sender.send(ladder).is_err() {
+                tracing::warn!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_ladder",
+                    event_type = event.event_type(),
+                    "the notification channel's ladder receiver is gone; this ladder event \
+                     reaches no agent"
+                );
+            }
+        }
     }
 
     fn is_active(&self) -> bool {

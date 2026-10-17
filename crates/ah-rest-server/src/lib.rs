@@ -12,6 +12,7 @@ pub use ah_extensions;
 
 pub mod acp;
 pub mod acp_bridge;
+pub mod admission;
 // SC32 — additive RunningAgent adapter for AcpAgentHandle. Existing
 // callers of AcpAgentHandle keep working; new callers can pick up the
 // trait-based surface.
@@ -63,6 +64,7 @@ pub mod handlers;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
 pub mod inbound_email;
+pub mod inbound_messages;
 pub mod irc_inbound;
 pub mod linear_inbound;
 pub mod local_vm_image_launcher;
@@ -76,6 +78,9 @@ pub mod mock_dependencies;
 pub mod models;
 pub mod notification_routes;
 pub mod oauth_token_crypto;
+pub mod operation_effects;
+pub mod operation_execution;
+pub mod operation_registry;
 pub mod outbound_address;
 pub mod output_schema;
 pub mod placement;
@@ -87,10 +92,13 @@ pub mod plugin_tenancy;
 pub mod plugin_webhook;
 pub mod pty_stream;
 pub mod quic_recording_ingest;
+/// RAR5: wakes sessions parked until their account's rate-limit reset.
+pub mod rate_limit_wake;
 pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
+pub mod scheduled_launch;
 pub mod scheduled_task_system_handlers;
 pub mod sdk_auth;
 pub mod security_audit;

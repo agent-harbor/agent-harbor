@@ -210,7 +210,7 @@ const SVID_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(1);
 /// actually asks; this one exists for [`row_is_connectable`], which is about
 /// whether a row has anything for the pool to work with rather than about
 /// whether that thing is still good.
-fn has_identity_material(paths: &EnrollmentPaths, name: &str) -> bool {
+pub(crate) fn has_identity_material(paths: &EnrollmentPaths, name: &str) -> bool {
     let dir = identity_dir(paths, name);
     dir.join("cert.pem").is_file() && dir.join("key.pem").is_file()
 }

@@ -876,6 +876,8 @@ mod tests {
             skill_files: Vec::new(),
             system_prompt: None,
             compaction: None,
+            notification_hook: None,
+            monitor_bootstrap: None,
         }
     }
 

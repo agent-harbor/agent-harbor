@@ -296,6 +296,7 @@ async fn wait_for_health(base_url: &str) {
 /// Create a sample task request for testing.
 fn sample_task_request(prompt: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        execution_profile: None,
         budget: None,
         org_id: Some("tenant-test".into()),
         project_id: Some("project-test".into()),

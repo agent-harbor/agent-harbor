@@ -368,6 +368,12 @@ export interface CreateTaskRequest {
    */
   parentSessionId?: string;
   /**
+   * The execution profile the launch runs under and its explicit overrides
+   * (`specs/Execution-Profiles.md` § "Admission"). A field set both inline and
+   * by the profile without an override is refused as `ambiguous-field`.
+   */
+  executionProfile?: LaunchExecutionProfile;
+  /**
    * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
    * `without` removals the launch dialog assembles from its per-task Extras
@@ -1330,6 +1336,55 @@ export interface SessionResumedEvent {
   type: 'session_resumed';
   deliverer: 'human' | 'manager' | 'system';
   participant_id?: string;
+  /**
+   * The account the resumed process is re-bound to: the session's persisted
+   * `associated_account` (RAR4). Absent for a session on ambient credentials.
+   */
+  associatedAccount?: string;
+  timestamp: number;
+}
+
+/**
+ * The automated credential switcher is waiting out a rate/usage limit on the
+ * session's associated account instead of switching away from it (RAR5), so
+ * the account's warm prompt cache survives. Matches the Rust
+ * `SessionWaitingForRateLimitResetEvent`.
+ */
+export interface SessionWaitingForRateLimitResetEvent {
+  type: 'session_waiting_for_rate_limit_reset';
+  /** The limited (and preserved) account label. */
+  account: string;
+  /** Its upstream provider (`anthropic`, `openai`, ...), when known. */
+  provider?: string;
+  /** The exhausted limit window (`5h`, `7d`, ...), when known. */
+  limitWindow?: string;
+  /** The limit's reset time, Unix milliseconds. */
+  resetAtMs: number;
+  /** The planned wait, seconds. */
+  waitSeconds: number;
+  mode: 'hold_in_flight' | 'park_dormant';
+  timestamp: number;
+}
+
+/** A rate/usage-limit wait-out finished (RAR5). */
+export interface SessionRateLimitWaitCompletedEvent {
+  type: 'session_rate_limit_wait_completed';
+  account: string;
+  outcome: 'resumed_same_account' | 'cancelled' | 'switched_after_retry_failure';
+  timestamp: number;
+}
+
+/**
+ * The session was re-bound to another account, updating its durable
+ * `associated_account` (RAR4 resume / `switch-os` fallbacks, RAR5 runtime
+ * switching). Account labels only, never credential material.
+ */
+export interface SessionAccountSwitchedEvent {
+  type: 'session_account_switched';
+  fromAccount?: string;
+  toAccount: string;
+  provider?: string;
+  reason: 'rate_limit' | 'auth_failure' | 'resume_account_unavailable' | 'executor_migration';
   timestamp: number;
 }
 
@@ -1354,6 +1409,9 @@ export type SessionEvent =
   | SessionAgentQuestionEvent
   | SessionAwaitingInputEvent
   | SessionResumedEvent
+  | SessionWaitingForRateLimitResetEvent
+  | SessionRateLimitWaitCompletedEvent
+  | SessionAccountSwitchedEvent
   | LinkSpansEvent;
 
 /**
@@ -2877,7 +2935,12 @@ export type DiagnosticCode =
   | 'credential-not-interchangeable'
   | 'refused-for-tenant'
   | 'closure-unavailable'
-  | 'closure-outside-grant';
+  | 'closure-outside-grant'
+  | 'untrusted-layer'
+  | 'credential-not-released'
+  | 'grant-revoked'
+  | 'not-authorized'
+  | 'disjoint-repository-llm-policy';
 
 /** One field-level diagnostic of an execution profile resolution. */
 export interface FieldDiagnostic {
@@ -2994,6 +3057,87 @@ export interface ExecutionProfileRevision {
   publishedAt: string;
   /** Whether this request stored it */
   created: boolean;
+}
+
+/** The execution profile a launch names (`CreateTaskRequest.executionProfile`). */
+export interface LaunchExecutionProfile {
+  /** The profile, by name, resolved from live configuration */
+  profile?: string;
+  /** A published revision to launch instead of the live configuration */
+  revision?: string;
+  /** Explicit overrides, under the profile merge rules */
+  overrides?: Record<string, unknown>;
+}
+
+/** Which caller launched the work a contract was admitted for. */
+export type LaunchCallerKind =
+  | 'manual'
+  | 'schedule'
+  | 'delegated-agent'
+  | 'sub-session'
+  | 'operation';
+
+/** One repository of an admitted contract's closure, pinned. */
+export interface ContractRepository {
+  id: string;
+  path: string;
+  commit: string;
+  reasons: string[];
+}
+
+/** The repository LLM governance an admitted contract was resolved under. */
+export interface ContractLlmPolicy {
+  /** GovernedRepos(S): remaining plus inherited history-exposed repositories, sorted */
+  governedRepositories: string[];
+  allowedProviders: string[];
+  /** Permitted account labels, preferred first */
+  allowedAccounts: string[];
+  /** The account the session is bound to */
+  associatedAccount?: string;
+}
+
+/** An admitted execution contract (`sha256:` content-addressed). */
+export interface ExecutionContract {
+  schemaVersion: number;
+  profile?: string;
+  profileRevision?: string;
+  /** The normalized resolved fields, in profile spelling */
+  fields: Record<string, unknown>;
+  workspace?: PreviewWorkspace;
+  sandbox?: PinnedSandboxProfile;
+  closure?: {
+    materializer: string;
+    snapshotId: string;
+    sourceCommit: string;
+    projects: string[];
+    repositories: ContractRepository[];
+  };
+  grants: {
+    repositories?: string[];
+    capabilities?: string[];
+    credentialRefs?: string[];
+    materializationCredentials?: string[];
+  };
+  launchSlot?: { name: string; settings: Record<string, unknown> };
+  /** The repository LLM policy it was resolved under (RAR3), when resolved */
+  llmPolicy?: ContractLlmPolicy;
+  policyRevision: string;
+}
+
+/** A persisted admission (`GET /api/v1/tasks/{id}/execution-contract`). */
+export interface ExecutionContractRecord {
+  /** `ctr_…` */
+  id: string;
+  /** `sha256:` of the contract's RFC 8785 canonical JSON */
+  digest: string;
+  contract: ExecutionContract;
+  origins: Record<string, FieldOrigin[]>;
+  caller: { kind: LaunchCallerKind; reference?: string };
+  taskId?: string;
+  sessionId?: string;
+  parentContractId?: string;
+  idempotencyKey?: string;
+  createdAt: string;
 }
 // =============================================================================
 // Auth Types

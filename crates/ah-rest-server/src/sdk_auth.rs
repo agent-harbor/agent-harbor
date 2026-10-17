@@ -504,6 +504,9 @@ fn authorize_task_sdk_tail(method: &Method, tail: &str) -> Result<(), ServerErro
         // of the task, as `readGraph` is.
         "/operations" => allow_method(method, &[Method::GET, Method::POST]),
         tail if tail.starts_with("/operations/") => authorize_operation_tail(method, tail),
+        // GW2: the wait-event buffer. Delivery is role-gated in
+        // `handlers::operations`; listing is open to every session of the task.
+        "/wait-events" => allow_method(method, &[Method::GET, Method::POST]),
         "/milestones" => allow_method(method, &[Method::GET]),
         "/milestones/append" => allow_method(method, &[Method::POST]),
         tail if tail == "/context-files" || tail.starts_with("/context-files/") => allow_method(
@@ -534,7 +537,7 @@ fn authorize_operation_tail(method: &Method, tail: &str) -> Result<(), ServerErr
     }
     match action {
         "" | "/wait" | "/events" => allow_method(method, &[Method::GET]),
-        "/cancel" | "/resume" => allow_method(method, &[Method::POST]),
+        "/cancel" | "/resume" | "/reconcile" => allow_method(method, &[Method::POST]),
         _ => Err(sdk_forbidden()),
     }
 }
@@ -775,10 +778,14 @@ mod tests {
             assert!(authorize_task_sdk_tail(&Method::GET, &format!("{id}{action}")).is_ok());
             assert!(authorize_task_sdk_tail(&Method::POST, &format!("{id}{action}")).is_err());
         }
-        for action in ["/cancel", "/resume"] {
+        for action in ["/cancel", "/resume", "/reconcile"] {
             assert!(authorize_task_sdk_tail(&Method::POST, &format!("{id}{action}")).is_ok());
             assert!(authorize_task_sdk_tail(&Method::GET, &format!("{id}{action}")).is_err());
         }
+        assert!(authorize_task_sdk_tail(&Method::POST, "/wait-events").is_ok());
+        assert!(authorize_task_sdk_tail(&Method::GET, "/wait-events").is_ok());
+        assert!(authorize_task_sdk_tail(&Method::DELETE, "/wait-events").is_err());
+        assert!(authorize_task_sdk_tail(&Method::GET, "/wait-events/evt-1").is_err());
         assert!(authorize_task_sdk_tail(&Method::GET, &format!("{id}/wait/more")).is_err());
         assert!(authorize_task_sdk_tail(&Method::POST, &format!("{id}/delete")).is_err());
         assert!(authorize_task_sdk_tail(&Method::GET, "/operations/").is_err());

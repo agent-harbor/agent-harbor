@@ -62,8 +62,20 @@ pub struct SvidIssuer {
 
 impl SvidIssuer {
     pub fn new_self_signed_ca(common_name: &str) -> Self {
+        let key = KeyPair::generate().expect("generate CA key");
+        Self::self_signed_ca_with_key(common_name, key).expect("self-sign CA")
+    }
+
+    /// Build a self-signed CA certificate around an existing CA key.
+    ///
+    /// Used by [`Self::new_self_signed_ca`] with a fresh key, and by the
+    /// durable-identity loader ([`super::persistent`]) to re-derive a lost CA
+    /// certificate from a persisted key: the subject and public key are what
+    /// a verifier matches an issued leaf against, so a certificate re-derived
+    /// with the same common name keeps every previously issued SVID valid.
+    pub(crate) fn self_signed_ca_with_key(common_name: &str, key: KeyPair) -> Result<Self> {
         let mut params = CertificateParams::new(Vec::<String>::new())
-            .expect("rcgen CertificateParams::new should not fail with empty SAN list");
+            .context("rcgen CertificateParams::new for CA")?;
         params.distinguished_name = DistinguishedName::new();
         params.distinguished_name.push(DnType::CommonName, common_name);
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -73,14 +85,26 @@ impl SvidIssuer {
             KeyUsagePurpose::DigitalSignature,
         ];
 
-        let key = KeyPair::generate().expect("generate CA key");
-        let cert = params.self_signed(&key).expect("self-sign CA");
+        let cert = params.self_signed(&key).context("self-sign CA")?;
         let ca_cert_pem = cert.pem();
-        Self {
+        Ok(Self {
             ca_cert: Arc::new(cert),
             ca_key: Arc::new(key),
             ca_cert_pem,
-        }
+        })
+    }
+
+    /// PEM of the CA certificate this issuer signs with.
+    pub fn ca_cert_pem(&self) -> &str {
+        &self.ca_cert_pem
+    }
+
+    /// PEM of the CA private key, for the durable-identity writer only.
+    ///
+    /// Crate-private on purpose: the key never leaves the process except
+    /// through [`super::persistent`], which writes it to a `0600` file.
+    pub(crate) fn ca_key_pem(&self) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(self.ca_key.serialize_pem())
     }
 
     /// SC22 D2: construct an issuer that signs leaf SVIDs from an
