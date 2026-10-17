@@ -48,6 +48,7 @@ const createViewProps = (overrides?: Partial<SessionCardViewProps>): SessionCard
     agentVersion: overrides?.agentVersion ?? 'v1.0.0',
     createdAtIso,
     createdAtFormatted: overrides?.createdAtFormatted ?? formatSessionDate(createdAtIso),
+    accountAffinity: overrides?.accountAffinity,
     showActivity: overrides?.showActivity ?? shouldShowActivity(sessionStatus),
     activityLines: overrides?.activityLines ?? ['', '', ''],
     canStop: overrides?.canStop ?? false,
@@ -354,5 +355,45 @@ export const CancelledSession: Story = {
     showActivity: false,
     activityLines: ['', '', ''],
     changeSummary: '7 files (+120 -45)',
+  }),
+};
+
+/**
+ * `RAR6`: a session bound to an account shows it, with the accounts its
+ * repository policy permits as a tooltip.
+ */
+export const BoundToAnAccount: Story = {
+  args: createViewProps({
+    sessionStatus: 'running',
+    accountAffinity: {
+      associatedAccount: 'company-a-primary',
+      effectiveAllowedAccounts: ['company-a-primary', 'company-a-backup'],
+    },
+  }),
+};
+
+/**
+ * `RAR6`: a session waiting out a 5-hour provider limit after switching
+ * account shows the countdown and where it switched from.
+ *
+ * `resetAtMs` is relative to render time so the story always shows a live
+ * countdown rather than a fixed instant that would read `0s` forever.
+ */
+export const WaitingOutARateLimitAfterASwitch: Story = {
+  args: createViewProps({
+    sessionStatus: 'running',
+    accountAffinity: {
+      associatedAccount: 'company-a-backup',
+      effectiveAllowedAccounts: ['company-a-primary', 'company-a-backup'],
+      accountLineage: [
+        { account: 'company-a-primary', reason: 'launch', atMs: Date.now() - 600_000 },
+        { account: 'company-a-backup', reason: 'rate-limit', atMs: Date.now() },
+      ],
+      rateLimitWait: {
+        account: 'company-a-primary',
+        resetAtMs: Date.now() + 480_000,
+        remainingSeconds: 480,
+      },
+    },
   }),
 };
