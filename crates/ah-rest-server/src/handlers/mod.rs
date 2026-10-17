@@ -6,6 +6,7 @@
 pub mod agentharborfs;
 pub mod analytics;
 pub mod api_key_session;
+pub mod bindings;
 pub mod branches;
 pub mod capabilities;
 mod chat_install_access;

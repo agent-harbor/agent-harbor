@@ -13023,6 +13023,7 @@ mod tests {
                 request_digest: None,
                 principal: None,
                 scope_workspace: None,
+                binding: None,
             },
         )
         .await?;

@@ -4961,7 +4961,34 @@ idempotencyKey?, createdAt }`, where `contract` is the content-addressed
   the task; `404` for a task admitted before contracts existed.
 - ✓ `GET /api/v1/sessions/{id}/execution-contract` → the contract the session
   launches under: its own (an SDK sub-session's, an operation's), else its
-  task's. The same visibility as the session.
+  task's. The same visibility as the session. A record carries `binding`
+  when a binding started the launch (`schedule:<id>`,
+  `conversation:<channel-id>`; a child's is its parent's), and
+  `caller.kind` is `conversation` for an inbound conversation message.
+- ✓ `GET /api/v1/binding-budgets/{binding}` → the binding's `BindingLedger`
+  (WA5, [Execution Profiles](../Execution-Profiles.md#binding-budgets)):
+  `{ binding, unit, total?, spent, childSpent, remaining?, exhausted,
+unpricedSessions, tasks: [{ taskId, contractId, spent, childSpent, sessions:
+[{ sessionId, status, child, spent, terminal }] }], unfinishedObligations:
+[{ taskId, sessionId, status, child }] }`. `PUT` with
+  `PutBindingBudgetRequest { unit?, total }` sets the lifetime ceiling
+  (raising it is the top-up) and answers the ledger; `DELETE` removes it
+  (`204`; `404` without one). `binding` is `schedule:<id>` or
+  `conversation:<channel-id>` (`400` otherwise). Organization owner or operator
+  (`403` otherwise). An exhausted binding's next launch is refused with `422`
+  `admission_refused`, diagnostic `binding-budget-exhausted`.
+- ✓ `GET /api/v1/conversation-dispatches?state=&limit=` →
+  `ConversationDispatchList { items }`, oldest first: each inbound
+  conversation message dispatched onto a task (WA5,
+  [External Conversation Routing](../External-Conversation-Routing.md#conversation-dispatch)),
+  `{ id, channelId, channelType, conversationId, seq, approval, state, taskId?, reply?,
+refusal?, decidedBy?, outboundMessageId?, deliveredAt?, createdAt }` with
+  `state` one of `launching`, `running`, `refused`, `ready`, `draft`,
+  `approved`, `rejected`, `delivered`. `POST
+/api/v1/conversation-dispatches/{id}/approve` and `…/reject` decide a
+  draft reply (`409` when it is not a draft); an approved reply is delivered
+  once every earlier reply of its conversation is. Organization owner or
+  operator.
 
 #### Marketplace
 

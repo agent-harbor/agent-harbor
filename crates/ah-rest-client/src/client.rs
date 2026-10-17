@@ -2166,6 +2166,61 @@ impl RestClient {
         .await
     }
 
+    /// The budget ledger of `binding` (`schedule:<id>`,
+    /// `conversation:<channel-id>`): its ceiling, what its tasks spent (child
+    /// sessions included) and its unfinished obligations.
+    pub async fn get_binding_budget(
+        &self,
+        binding: &str,
+    ) -> RestClientResult<ah_rest_api_contract::BindingLedger> {
+        self.get(&format!(
+            "/api/v1/binding-budgets/{}",
+            encode_path_segment(binding)
+        ))
+        .await
+    }
+
+    /// Set (or top up) `binding`'s lifetime spend ceiling; the ledger under
+    /// it.
+    pub async fn put_binding_budget(
+        &self,
+        binding: &str,
+        budget: &ah_rest_api_contract::PutBindingBudgetRequest,
+    ) -> RestClientResult<ah_rest_api_contract::BindingLedger> {
+        self.put(
+            &format!("/api/v1/binding-budgets/{}", encode_path_segment(binding)),
+            budget,
+        )
+        .await
+    }
+
+    /// The organization's conversation dispatches, optionally in one
+    /// `state`, oldest first.
+    pub async fn list_conversation_dispatches(
+        &self,
+        state: Option<ah_rest_api_contract::ConversationDispatchState>,
+    ) -> RestClientResult<ah_rest_api_contract::ConversationDispatchList> {
+        let query = state.map(|state| format!("?state={}", state.as_str())).unwrap_or_default();
+        self.get(&format!("/api/v1/conversation-dispatches{query}")).await
+    }
+
+    /// Approve (`true`) or reject a draft conversation reply.
+    pub async fn decide_conversation_dispatch(
+        &self,
+        dispatch_id: &str,
+        approve: bool,
+    ) -> RestClientResult<ah_rest_api_contract::ConversationDispatch> {
+        let decision = if approve { "approve" } else { "reject" };
+        self.post(
+            &format!(
+                "/api/v1/conversation-dispatches/{}/{decision}",
+                encode_path_segment(dispatch_id)
+            ),
+            &serde_json::json!({}),
+        )
+        .await
+    }
+
     /// Read the database configuration session `session_id` resolves.
     pub async fn get_session_configuration(
         &self,

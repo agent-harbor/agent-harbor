@@ -24,6 +24,22 @@
   `try_cancel_workspace_task` only writes a debug log, and its comment names the
   same nonexistent `POST /api/v1/tasks/{id}/cancel`.
 
+* Progress (2026-10-16)
+
+  Partly addressed by WA5 slice 2 (Workspace-and-Execution-Profiles):
+  - the server's runner no longer cancels over HTTP: its dispatcher
+    (`AdmittingFireDispatcher::cancel`) runs the task-cancel route's body in
+    process (`handlers::tasks::cancel_task_in_process`, the body of
+    `DELETE /api/v1/tasks/{id}`), and a task that no longer exists is the
+    only no-op;
+  - `RestFireDispatcher::cancel` (for a runner outside the server) sends
+    `DELETE {base}/tasks/{id}`;
+  - the cancel-run route (`cancel_scheduled_task_run`) cancels the
+    downstream task through the same in-process body.
+  Still open: the regression tests through the real server that a `Replace`
+  and a `timeout_secs` expiry stop a running downstream task, which also need
+  the run to stay in flight after dispatch (see Related).
+
 * Expected
 
   `specs/Scheduled-Tasks.md` § Concurrency policy: "A `Replace` cancellation

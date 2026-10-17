@@ -115,6 +115,9 @@ pub struct LaunchSpec {
     pub scope_workspace: Option<String>,
     /// For a child launch: what it narrows.
     pub child: Option<ChildSpec>,
+    /// The binding that started the launch (a child's is its parent's): its
+    /// budget ledger must admit it ([`crate::binding_ledger`]).
+    pub binding: Option<String>,
 }
 
 /// A child launch: the parent's contract, what the parent used, and what the
@@ -175,6 +178,7 @@ impl AdmittedContract {
             session_id: self.stored.session_id.clone(),
             parent_contract_id: self.stored.parent_contract_id.clone(),
             idempotency_key: self.stored.idempotency_key.clone(),
+            binding: self.stored.binding.clone(),
             created_at: self.stored.created_at.clone(),
         }
     }
@@ -246,6 +250,7 @@ impl PreparedLaunch {
             request_digest: self.spec.request_digest.as_deref(),
             principal: self.scope.principal.as_deref(),
             scope_workspace: self.spec.scope_workspace.as_deref(),
+            binding: self.spec.binding.as_deref(),
         };
         let mut tx = db.begin_tenant_tx(&self.scope.org_id).await?;
         let outcome = ExecutionContracts::insert(tx.as_mut(), &self.scope.org_id, &new).await?;
@@ -515,6 +520,19 @@ pub async fn admit(
         if let Some(existing) = by_idempotency_key(&state.db, &scope.org_id, key).await? {
             check_same_request(&existing.stored, scope, spec.request_digest.as_deref())?;
             return Ok(Admission::Replay(Box::new(existing)));
+        }
+    }
+
+    // The binding's ledger: an exhausted budget refuses the launch before
+    // anything is resolved or created. A retry above is answered from its
+    // contract regardless: it was admitted while the budget held.
+    if let Some(binding) = &spec.binding {
+        if let Some(diagnostic) =
+            crate::binding_ledger::check_admits(state, &scope.org_id, binding).await?
+        {
+            return Err(ServerError::AdmissionRefused {
+                diagnostics: vec![diagnostic],
+            });
         }
     }
 
@@ -800,6 +818,9 @@ pub struct TaskLaunchOrigin {
     pub idempotency_key: Option<String>,
     /// A schedule's `timeout_secs`, which `max-runtime` subsumes.
     pub schedule_timeout_secs: Option<u32>,
+    /// The binding that started the launch (`schedule:<id>`,
+    /// `conversation:<channel-id>`), whose budget ledger counts it.
+    pub binding: Option<String>,
 }
 
 impl TaskLaunchOrigin {
@@ -812,6 +833,7 @@ impl TaskLaunchOrigin {
             },
             idempotency_key,
             schedule_timeout_secs: None,
+            binding: None,
         }
     }
 }
@@ -894,6 +916,7 @@ pub async fn admit_task_request(
         inline: Some(inline),
         scope_workspace: request.workspace.as_ref().and_then(|w| w.id.clone()),
         child: None,
+        binding: origin.binding.clone(),
     };
     let admitted = match admit(state, scope, spec).await {
         // A request whose own fields are malformed (a non-positive budget, a
@@ -991,6 +1014,9 @@ impl ah_delegated_agent_session::SessionAdmission for DelegatedAgentAdmission {
             )),
             scope_workspace: Some(agent.workspace_id.clone()),
             child: None,
+            // A delegated agent keeps its own monthly budget and concurrency;
+            // it is not a ledger binding.
+            binding: None,
         };
         let admitted = match admit(&self.state, &scope, spec).await.map_err(|e| e.to_string())? {
             Admission::Prepared(prepared) => {

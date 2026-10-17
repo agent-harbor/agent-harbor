@@ -94,9 +94,14 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// ([`validate_real_hosted_task_operations_posture`]). The execution profile
 /// relations (published revisions, bindings, binding revisions) are immutable
 /// history: SELECT and INSERT only, and their text keys have no sequence; so
-/// are the execution contracts admission persists before dispatch.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 12] = [
+/// are the execution contracts admission persists before dispatch. Binding
+/// budgets are set, topped up and removed by their routes (all four
+/// privileges); conversation dispatches advance through their states and are
+/// never deleted (no DELETE). Neither has a sequence.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
+    ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
+    ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
     ("execution_contracts", "INSERT,SELECT", ""),

@@ -3810,6 +3810,21 @@ pub async fn cancel_task(
     task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Cancel).await
 }
 
+/// The body of `DELETE /api/v1/tasks/{task_id}` for an in-process caller:
+/// the scheduled-task runner cancels a run's downstream task through it
+/// (`crate::scheduled_launch::AdmittingFireDispatcher`), so a `Replace`
+/// overlap or a `timeout_secs` expiry reaches the task the same way a
+/// client's cancel does, without a loopback request.
+pub(crate) async fn cancel_task_in_process(
+    state: AppState,
+    tenant_ctx: TenantContext,
+    task_id: String,
+) -> ServerResult<TaskControlResponse> {
+    task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Cancel)
+        .await
+        .map(|(_, Json(response))| response)
+}
+
 /// Body of `POST /api/v1/tasks/{id}/close`.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

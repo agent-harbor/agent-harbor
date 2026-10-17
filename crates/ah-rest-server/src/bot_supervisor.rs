@@ -40,7 +40,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::channel_inbound::{
-    AckHandler, ChannelInboundDispatcher, MessageHandler, PlatformBotHooks, RealAgentHandler,
+    AbortOnDrop, AckHandler, ChannelInboundDispatcher, MessageHandler, PlatformBotHooks,
 };
 
 /// Closure that maps a [`SupervisorChannelRow`] to a per-bot Telegram API
@@ -66,7 +66,7 @@ pub struct DispatcherBotFactory {
     pub platform_hooks: Option<PlatformBotHooks>,
     /// Factory that materialises a [`MessageHandler`] for a row.
     ///
-    /// Production uses [`RealAgentHandler`] (or a fallback
+    /// Production uses conversation dispatch (or a fallback
     /// [`AckHandler`]); tests inject a scripted handler.
     pub handler_factory: Arc<dyn HandlerFactory>,
     /// Override for the Telegram API client used by each worker.
@@ -84,42 +84,51 @@ pub struct DispatcherBotFactory {
     /// isolates-two-bots test can assert outbound traffic lands on the
     /// right mock.  Takes precedence over [`Self::telegram_api_override`].
     pub telegram_api_per_row: Option<PerRowTelegramApiFactory>,
-    /// Default workspace path for [`RealAgentHandler`] when the row's
-    /// `workspace_path` column is unset.
-    pub workspace_root: std::path::PathBuf,
+    /// The server conversation dispatch creates tasks on (WA5); `None`
+    /// leaves a row that asks for conversation dispatch on [`AckHandler`].
+    pub conversation_state: Option<crate::state::AppState>,
     /// M4 webhook inbox registry.  Each spawned worker registers its
     /// inbox sender here so the webhook handler can deliver inbound
     /// updates to the correct per-bot dispatcher.
     pub webhook_inboxes: Arc<WebhookInboxRegistry>,
 }
 
-/// Factory for the dispatcher's per-row [`MessageHandler`].
-///
-/// Production paths build a [`RealAgentHandler`] (or fall back to
-/// [`AckHandler`]); tests inject a single shared scripted handler that
-/// ignores the row entirely.
-pub trait HandlerFactory: Send + Sync {
-    /// Build a handler for the supplied row.
-    fn build(&self, row: &SupervisorChannelRow) -> Arc<dyn MessageHandler>;
+/// What a per-bot worker processes its row's inbound messages with.
+pub enum WorkerHandler {
+    /// A message handler that replies synchronously ([`AckHandler`], a
+    /// test's scripted handler).
+    Handler(Arc<dyn MessageHandler>),
+    /// Conversation dispatch (WA5): every message becomes a task through
+    /// admission, and the replies are delivered in order beside the
+    /// polling loop (`crate::conversation_dispatch`).
+    ConversationTasks,
 }
 
-/// Default handler factory that picks [`RealAgentHandler`] when the row
-/// has an `agent` column set, and falls back to [`AckHandler`] otherwise.
-pub struct DefaultHandlerFactory {
-    pub workspace_root: std::path::PathBuf,
+/// Factory for the dispatcher's per-row handler.
+///
+/// Production uses conversation dispatch for a row that names an agent or an
+/// execution profile (and falls back to [`AckHandler`]); tests inject a
+/// single shared scripted handler that ignores the row entirely.
+pub trait HandlerFactory: Send + Sync {
+    /// Choose the handler for the supplied row.
+    fn build(&self, row: &SupervisorChannelRow) -> WorkerHandler;
 }
+
+/// Default handler factory: conversation dispatch when the row names an
+/// agent (`agent` column) or an execution profile (its `execution_profile`
+/// configuration key), [`AckHandler`] otherwise.
+pub struct DefaultHandlerFactory;
 
 impl HandlerFactory for DefaultHandlerFactory {
-    fn build(&self, row: &SupervisorChannelRow) -> Arc<dyn MessageHandler> {
-        if let Some(agent) = row.agent.as_deref() {
-            let workspace = row
-                .workspace_path
-                .as_deref()
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| self.workspace_root.clone());
-            Arc::new(RealAgentHandler::for_agent(agent, workspace))
+    fn build(&self, row: &SupervisorChannelRow) -> WorkerHandler {
+        let profile = row
+            .config
+            .get(crate::conversation_dispatch::EXECUTION_PROFILE_KEY)
+            .is_some_and(|value| !value.trim().is_empty());
+        if row.agent.is_some() || profile {
+            WorkerHandler::ConversationTasks
         } else {
-            Arc::new(AckHandler)
+            WorkerHandler::Handler(Arc::new(AckHandler))
         }
     }
 }
@@ -128,8 +137,8 @@ impl HandlerFactory for DefaultHandlerFactory {
 pub struct StaticHandlerFactory(pub Arc<dyn MessageHandler>);
 
 impl HandlerFactory for StaticHandlerFactory {
-    fn build(&self, _row: &SupervisorChannelRow) -> Arc<dyn MessageHandler> {
-        self.0.clone()
+    fn build(&self, _row: &SupervisorChannelRow) -> WorkerHandler {
+        WorkerHandler::Handler(self.0.clone())
     }
 }
 
@@ -220,7 +229,11 @@ async fn run_bot_worker(
     let mut registry = ChannelRegistry::default();
     registry.channels.insert(row.channel_type.clone(), build_registration(&row));
 
-    let handler = factory.handler_factory.build(&row);
+    let choice = factory.handler_factory.build(&row);
+    let handler: Arc<dyn MessageHandler> = match &choice {
+        WorkerHandler::Handler(handler) => handler.clone(),
+        WorkerHandler::ConversationTasks => Arc::new(AckHandler),
+    };
     let mut dispatcher = ChannelInboundDispatcher::new(
         factory.db.clone(),
         router,
@@ -228,6 +241,15 @@ async fn run_bot_worker(
         tenant_ctx.clone(),
         handler,
     );
+    if matches!(choice, WorkerHandler::ConversationTasks) {
+        match factory.conversation_state.clone() {
+            Some(state) => dispatcher = dispatcher.with_conversation_dispatch(state),
+            None => tracing::warn!(
+                channel_id = %row.id,
+                "conversation dispatch needs the server state; this worker acknowledges messages"
+            ),
+        }
+    }
     let is_platform_row = row.purpose.as_deref() == Some("platform");
     if is_platform_row {
         dispatcher = dispatcher.with_platform_purpose(row.channel_type.clone());
@@ -264,6 +286,13 @@ async fn run_bot_worker(
         transport = %row.transport,
         "per-bot worker started"
     );
+
+    // Conversation dispatch delivers its replies beside the polling loop for
+    // as long as the worker runs; the guard aborts it when the worker exits
+    // (a supervisor abort drops the worker future, and the guard with it).
+    let _delivery = dispatcher
+        .conversation_delivery()
+        .map(|delivery| AbortOnDrop(tokio::spawn(delivery.run())));
 
     // M4: every worker — long_poll OR webhook — owns an inbox mpsc
     // registered in the [`WebhookInboxRegistry`].  This way the
@@ -482,8 +511,16 @@ pub fn supervisor_row_for_handler(
     }
 }
 
-fn build_registration(row: &SupervisorChannelRow) -> ChannelRegistration {
+/// The registration a worker dispatches its row's messages under: the
+/// row's configuration, its dedicated columns, and the row's identity
+/// ([`crate::conversation_dispatch::CHANNEL_ROW_KEY`]), by which conversation
+/// dispatch re-reads the row's current configuration at launch.
+pub(crate) fn build_registration(row: &SupervisorChannelRow) -> ChannelRegistration {
     let mut config: HashMap<String, String> = row.config.clone();
+    config.insert(
+        crate::conversation_dispatch::CHANNEL_ROW_KEY.to_string(),
+        row.id.clone(),
+    );
     if let Some(chat_id) = row.chat_id.as_deref() {
         config.insert("chat_id".to_string(), chat_id.to_string());
     }
