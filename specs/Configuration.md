@@ -1674,6 +1674,33 @@ held for a pending login, are secrets and are **not** configuration keys: the se
 reads them from its runtime-secret environment (`AH_INBOUND_EMAIL_KEYS`,
 `AH_INBOUND_EMAIL_REVOKED_KEY_IDS`, `AH_INBOUND_LOGIN_MAIL_KEY`; see Communication-Channels.md).
 
+### `[workspace-feed]` Section (server)
+
+Tunes the REST server's workspace feed commit sweep
+([Coordinator-Agent.md §"What it is fed"](Coordinator-Agent.md#what-it-is-fed)). The
+server reads the section from its own TOML file (`ah-rest-server --config`;
+`TomlWorkspaceFeedConfig`, `crates/ah-rest-server/src/config.rs`,
+`deny_unknown_fields`) and refuses to start when an entry is malformed.
+
+| Key                          | Type             | Purpose                                                                                                                                                                                                                       | Default     |
+| ---------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `workspace-feed.fetch-allow` | array of strings | Non-global destinations a **multi-tenant** sweep may fetch tenant repositories from: host names (trusted with whatever they resolve to, matched exactly and case-insensitively, no wildcards), IP addresses and CIDR networks | `[]` (none) |
+
+```toml
+[workspace-feed]
+fetch-allow = ["git.internal.example", "10.20.0.0/16", "fd00:1234::/32"]
+```
+
+- A multi-tenant server resolves each tenant repository's host and refuses it when
+  any address is not globally routable (loopback, private, link-local and the cloud
+  metadata address, unique-local, carrier-grade NAT, multicast, documentation and
+  the other special-purpose ranges, and the IPv6 forms embedding them) unless this
+  list admits it ([Hosted-Tenant-Isolation.md §"The server's network position"](Hosted-Tenant-Isolation.md#the-servers-network-position)).
+  Global addresses need no entry.
+- An entry widens what tenants' URLs can reach from the server's network: list only
+  forges the operator intends every tenant to be able to name.
+- A single-tenant server does not vet its operator's repositories and ignores the key.
+
 ### `[general]` / TUI keys and `[keymap]`
 
 The TUI root exposes many keys beyond those in [Keys](#keys) above

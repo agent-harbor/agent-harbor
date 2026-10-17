@@ -863,6 +863,74 @@ Workspace-and-Execution-Profiles WA5. Until then nothing releases one to the
 sweep. A single-tenant server's repositories are its operator's, and it
 fetches them with the operator's credentials.
 
+### The server's network position
+
+A hosted server never lends a tenant its network position either. A fetch of a
+URL a tenant supplies leaves from inside the server's network, which reaches
+what no tenant should: loopback services, the private network the server runs
+in, an internal anonymous Git server, the cloud instance-metadata service at
+`169.254.169.254`. Letting the tenant choose that destination is a server-side
+request forgery (SSRF), so a multi-tenant server fetches a tenant's URL only
+from **globally routable** addresses, unless its operator allow-lists the host
+or network. This is the network counterpart of
+[the server's own credentials](#the-servers-own-credentials).
+
+One classifier decides what is global, for every server-side fetcher of a
+supplied URL (`ah_rest_server::outbound_address`; the GitLab install flow's
+`platform_base_url` guard uses it too). Not global, and refused: `0.0.0.0/8`,
+loopback (`127.0.0.0/8`, `::1`), private (`10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`), link-local (`169.254.0.0/16`, the metadata address
+included, and `fe80::/10`), carrier-grade NAT `100.64.0.0/10`, the IETF
+protocol assignments `192.0.0.0/24` and `2001::/23` (Teredo included),
+documentation (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`,
+`2001:db8::/32`, `3fff::/20`), benchmarking `198.18.0.0/15`, the 6to4 relay
+`192.88.99.0/24`, multicast (`224.0.0.0/4`, `ff00::/8`), reserved
+`240.0.0.0/4` and broadcast, unspecified `::`, unique-local `fc00::/7`,
+site-local `fec0::/10`, discard-only `100::/64`, local-use NAT64
+`64:ff9b:1::/48`, SRv6 SIDs `5f00::/16` and the deprecated IPv4-compatible
+`::/96`. The IPv6 forms that reach an IPv4 address — IPv4-mapped
+`::ffff:0:0/96`, NAT64 `64:ff9b::/96` and 6to4 `2002::/16` — are judged by the
+IPv4 address they embed (IANA's IPv4 and IPv6 special-purpose address
+registries). Any other IPv6 address outside the global unicast space
+`2000::/3`, which IANA has not allocated or has reserved, is refused too.
+
+The workspace feed's commit sweep is the one such fetcher of tenant URLs
+today ([Coordinator-Agent.md](Coordinator-Agent.md#what-it-is-fed)). Before a
+repository's network commands run, the sweep resolves its host once and
+refuses the repository when **any** resolved address is not global and not
+allow-listed: it is reported unreachable with the host, the address and its
+class and the configuration key that would admit it, the refusal is logged,
+no request is sent and nothing is recorded. The fetch is then pinned to the
+vetted addresses, so a DNS answer that changes between the check and the
+connection (DNS rebinding) cannot reach a refused address: an `http`/`https`
+fetch passes `http.curloptResolve=<host>:<port>:<addresses>`, which seeds
+libcurl's resolver cache so it connects to those addresses and resolves
+nothing itself (Git 2.34 or later; the sweep checks the version and refuses to
+fetch with an older Git, which would ignore the option silently); a `git://`
+fetch connects to the vetted address literally (the daemon then sees the
+address, not the name, in its `host=` field, so a daemon that serves virtual
+hosts by name is reached over HTTP(S) instead). Redirects are not followed
+(`http.followRedirects=false`, which also disables `http-alternates`): their
+destination is chosen by the remote after the check and would be connected
+to unpinned, so a remote that redirects — a renamed repository included —
+fails visibly instead. Tested by
+`a_multi_tenant_sweep_refuses_a_loopback_repository_by_default`,
+`allow_listing_the_address_lets_the_multi_tenant_sweep_fetch_it`,
+`a_host_name_resolving_to_loopback_is_refused`,
+`the_fetch_is_pinned_to_the_vetted_addresses` and
+`a_redirect_to_a_refused_host_is_not_followed`.
+
+The operator admits an internal forge with `workspace-feed.fetch-allow` in
+the server's TOML configuration ([Configuration.md](Configuration.md)): host
+names (trusted with whatever they resolve to), addresses and CIDR networks.
+When the operator routes the sweep through an egress proxy (`https_proxy` and
+the other proxy variables the sweep keeps), the proxy makes the connection and
+resolves the name itself, so the pin binds direct connections only; the check
+still refuses a host that resolves to a non-global address here, and the
+proxy's own egress policy must refuse non-global destinations. A single-tenant
+server's repositories are its operator's, and it fetches them from anywhere,
+with Git's own redirect handling.
+
 ### ACP tenant binding
 
 ACP `session/new` takes its organization from the authenticated identity only

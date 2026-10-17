@@ -8,15 +8,18 @@
 //! with the server's own Git credentials").
 //!
 //! Real Git end to end: bare repositories served over HTTP by Git's own
-//! smart-HTTP CGI (`git http-backend`), behind a small HTTP server in this
-//! file that demands Basic authentication for the private repository and
-//! none for the public one. The "server account" is this test process: its
-//! `HOME` holds a `.gitconfig` with the `store` credential helper, a
-//! `.git-credentials` and a `.netrc` for that server, and its environment
-//! carries `GIT_ASKPASS`/`SSH_ASKPASS` programs that answer the password, an
-//! `http.extraHeader` with the credential (`GIT_CONFIG_COUNT`), and an
-//! `SSH_AUTH_SOCK`. Each of those alone lets an inheriting Git read the
-//! private repository, which the single-tenant control proves.
+//! smart-HTTP CGI (`git http-backend`), behind a small HTTP server
+//! (`common/git_http_server.rs`) that demands Basic authentication for the
+//! private repository and none for the public one. The "server account" is
+//! this test process: its `HOME` holds a `.gitconfig` with the `store`
+//! credential helper, a `.git-credentials` and a `.netrc` for that server,
+//! and its environment carries `GIT_ASKPASS`/`SSH_ASKPASS` programs that
+//! answer the password, an `http.extraHeader` with the credential
+//! (`GIT_CONFIG_COUNT`), and an `SSH_AUTH_SOCK`. Each of those alone lets an
+//! inheriting Git read the private repository, which the single-tenant
+//! control proves. The server listens on loopback, which a multi-tenant
+//! sweep reaches only because these tests allow-list it
+//! ([`loopback_allowed`]); `workspace_feed_egress` tests that refusal.
 //!
 //! The tests change the process environment, so they run `#[serial]` and are
 //! alone in this test binary: no other test can observe the change.
@@ -39,23 +42,24 @@
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/git_http_server.rs"]
+mod git_http_server;
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
+use std::sync::Arc;
 
 use ah_local_db::{Database, PoolConfig, WorkspaceFeedStore};
+use ah_rest_server::outbound_address::OutboundAllowList;
 use ah_rest_server::workspace_feed::{
     ANONYMOUS_GIT_PASSED_VARIABLES, ANONYMOUS_GIT_SSH_COMMAND, CommitProducer, RepositoryUrlPolicy,
     TrackedRepository,
 };
 use base64::Engine as _;
 use failure_log::FailureLog;
+use git_http_server::{
+    BasicAuth, GitHttpServer, ServerOptions, bare_repository, push_commit, real_git,
+};
 use serial_test::serial;
 
 const ORG: &str = "00000000-0000-0000-0000-000000000000";
@@ -73,321 +77,29 @@ fn workspace_uid() -> String {
     )
 }
 
-/// Run the test's own `git` in `dir`, isolated from the user's (and the
-/// simulated server account's) configuration.
-fn git(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "-c",
-            "user.name=Feed Test",
-            "-c",
-            "user.email=feed@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "init.defaultBranch=main",
-        ])
-        .args(args)
-        .env_remove("GIT_CONFIG_COUNT")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .expect("run git");
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8_lossy(&output.stdout).trim().to_string()
-}
-
-/// A bare repository `<root>/<name>.git` with one commit on `main`, made
-/// through a working clone in `scratch`. Answers the commit.
-fn bare_repository(root: &Path, scratch: &Path, name: &str) -> String {
-    let bare = root.join(format!("{name}.git"));
-    let work = scratch.join(format!("{name}-work"));
-    git(
+/// The test's Git server: `private.git` needs the server account's Basic
+/// credential, anything else is served to anyone.
+fn start_server(root: &Path) -> GitHttpServer {
+    GitHttpServer::start(
         root,
-        &[
-            "init",
-            "-q",
-            "--bare",
-            "-b",
-            "main",
-            &bare.display().to_string(),
-        ],
-    );
-    git(
-        scratch,
-        &["init", "-q", "-b", "main", &work.display().to_string()],
-    );
-    std::fs::write(work.join("README.md"), format!("{name}\n")).expect("write");
-    git(&work, &["add", "-A"]);
-    git(&work, &["commit", "-q", "-m", &format!("{name}: first")]);
-    git(&work, &["push", "-q", &bare.display().to_string(), "main"]);
-    git(&work, &["rev-parse", "HEAD"])
+        ServerOptions {
+            auth: Some(BasicAuth {
+                prefix: "/private.git/".to_string(),
+                user: USER.to_string(),
+                expected: format!("Basic {}", basic_credential()),
+            }),
+            ..ServerOptions::default()
+        },
+    )
+    .expect("bind the test Git server")
 }
 
-/// Push one more commit to `<root>/<name>.git` through its working clone.
-fn push_commit(root: &Path, scratch: &Path, name: &str, file: &str) -> String {
-    let work = scratch.join(format!("{name}-work"));
-    std::fs::write(work.join(file), "more\n").expect("write");
-    git(&work, &["add", "-A"]);
-    git(&work, &["commit", "-q", "-m", &format!("{name}: {file}")]);
-    git(
-        &work,
-        &[
-            "push",
-            "-q",
-            &root.join(format!("{name}.git")).display().to_string(),
-            "main",
-        ],
-    );
-    git(&work, &["rev-parse", "HEAD"])
-}
-
-// ---------------------------------------------------------------------------
-// A smart-HTTP Git server demanding Basic authentication for `private.git`
-// ---------------------------------------------------------------------------
-
-/// What the HTTP server saw.
-#[derive(Debug, Default)]
-struct Seen {
-    /// Every request: method, path, and its `Authorization` header if any.
-    requests: Vec<(String, String, Option<String>)>,
-}
-
-struct GitHttpServer {
-    port: u16,
-    seen: Arc<Mutex<Seen>>,
-    stop: Arc<AtomicBool>,
-    acceptor: Option<JoinHandle<()>>,
-}
-
-impl GitHttpServer {
-    /// Serve the bare repositories under `root`. A request for a path under
-    /// `/private.git/` needs `Authorization: Basic` with [`USER`] and
-    /// [`PASSWORD`]; anything else is served to anyone.
-    fn start(root: &Path) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        let seen = Arc::new(Mutex::new(Seen::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let root = root.to_path_buf();
-        let (acceptor_seen, acceptor_stop) = (Arc::clone(&seen), Arc::clone(&stop));
-        let acceptor = std::thread::spawn(move || {
-            while !acceptor_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if acceptor_stop.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        let (root, seen) = (root.clone(), Arc::clone(&acceptor_seen));
-                        std::thread::spawn(move || {
-                            if let Err(error) = serve(stream, &root, &seen) {
-                                eprintln!("git http server: {error}");
-                            }
-                        });
-                    }
-                    Err(error) => {
-                        eprintln!("git http server: accept: {error}");
-                        return;
-                    }
-                }
-            }
-        });
-        Self {
-            port,
-            seen,
-            stop,
-            acceptor: Some(acceptor),
-        }
-    }
-
-    fn url(&self, name: &str) -> String {
-        format!("http://127.0.0.1:{}/{name}.git", self.port)
-    }
-
-    /// The requests seen so far, and forget them.
-    fn take_requests(&self) -> Vec<(String, String, Option<String>)> {
-        std::mem::take(&mut self.seen.lock().expect("seen").requests)
-    }
-}
-
-impl Drop for GitHttpServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        // Wake the blocking `accept` so the acceptor sees the flag.
-        let _ = TcpStream::connect(("127.0.0.1", self.port));
-        if let Some(acceptor) = self.acceptor.take() {
-            let _ = acceptor.join();
-        }
-    }
-}
-
-/// Serve one HTTP/1.1 request on `stream` (the response closes it).
-fn serve(stream: TcpStream, root: &Path, seen: &Mutex<Seen>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request_line = String::new();
-    reader.read_line(&mut request_line)?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default().to_string();
-    let target = parts.next().unwrap_or_default().to_string();
-    let mut headers: BTreeMap<String, String> = BTreeMap::new();
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let line = line.trim_end();
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
-        }
-    }
-    let body = read_body(&mut reader, &headers)?;
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-    seen.lock().expect("seen").requests.push((
-        method.clone(),
-        path.to_string(),
-        headers.get("authorization").cloned(),
-    ));
-
-    let mut stream = stream;
-    let expected = format!("Basic {}", basic_credential());
-    if path.starts_with("/private.git/") && headers.get("authorization") != Some(&expected) {
-        let message = b"authentication required\n";
-        write!(
-            stream,
-            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"feed\"\r\n\
-             Content-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            message.len()
-        )?;
-        stream.write_all(message)?;
-        return stream.flush();
-    }
-
-    // Git's smart-HTTP CGI, with the CGI/1.1 variables it reads
-    // (https://git-scm.com/docs/git-http-backend, RFC 3875).
-    let mut backend = Command::new("git");
-    backend
-        .arg("http-backend")
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("HOME", root)
-        .env("GIT_PROJECT_ROOT", root)
-        .env("GIT_HTTP_EXPORT_ALL", "1")
-        .env("REQUEST_METHOD", &method)
-        .env("PATH_INFO", path)
-        .env("QUERY_STRING", query)
-        .env("REMOTE_ADDR", "127.0.0.1")
-        .env("CONTENT_LENGTH", body.len().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if path.starts_with("/private.git/") {
-        backend.env("REMOTE_USER", USER);
-    }
-    for (header, variable) in [
-        ("content-type", "CONTENT_TYPE"),
-        ("content-encoding", "HTTP_CONTENT_ENCODING"),
-        ("git-protocol", "GIT_PROTOCOL"),
-    ] {
-        if let Some(value) = headers.get(header) {
-            backend.env(variable, value);
-        }
-    }
-    let mut child = backend.spawn()?;
-    let mut stdin = child.stdin.take().expect("stdin");
-    let writer = std::thread::spawn(move || stdin.write_all(&body));
-    let output = child.wait_with_output()?;
-    writer.join().expect("stdin writer")?;
-
-    // CGI output: header lines, a blank line, the body; `Status:` sets the
-    // response status.
-    let raw = output.stdout;
-    let split = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|at| (at, 4))
-        .or_else(|| raw.windows(2).position(|w| w == b"\n\n").map(|at| (at, 2)));
-    let (head, payload) = match split {
-        Some((at, len)) => (
-            String::from_utf8_lossy(&raw[..at]).into_owned(),
-            &raw[at + len..],
-        ),
-        None => (String::new(), &raw[..]),
-    };
-    let mut status = "200 OK".to_string();
-    let mut response_headers = String::new();
-    for line in head.lines() {
-        let line = line.trim_end();
-        if let Some(value) = line.strip_prefix("Status:") {
-            status = value.trim().to_string();
-        } else if !line.is_empty() {
-            response_headers.push_str(line);
-            response_headers.push_str("\r\n");
-        }
-    }
-    write!(
-        stream,
-        "HTTP/1.1 {status}\r\n{response_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
-    )?;
-    stream.write_all(payload)?;
-    stream.flush()
-}
-
-/// A request body: `Content-Length` bytes, or a chunked body decoded
-/// (RFC 9112 §7.1).
-fn read_body(
-    reader: &mut BufReader<TcpStream>,
-    headers: &BTreeMap<String, String>,
-) -> std::io::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    if headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.eq_ignore_ascii_case("chunked"))
-    {
-        loop {
-            let mut size = String::new();
-            reader.read_line(&mut size)?;
-            let size = usize::from_str_radix(size.trim().split(';').next().unwrap_or("0"), 16)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-            if size == 0 {
-                // Trailers, up to the blank line.
-                loop {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line)? == 0 || line.trim_end().is_empty() {
-                        break;
-                    }
-                }
-                return Ok(body);
-            }
-            let start = body.len();
-            body.resize(start + size, 0);
-            reader.read_exact(&mut body[start..])?;
-            let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf)?;
-        }
-    }
-    if let Some(length) = headers.get("content-length") {
-        let length: usize = length
-            .parse()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        body.resize(length, 0);
-        reader.read_exact(&mut body)?;
-    }
-    Ok(body)
+/// The test's Git server listens on loopback, which a multi-tenant sweep
+/// refuses by default (`specs/Hosted-Tenant-Isolation.md` § "The server's
+/// network position"); these tests are about credentials, so the operator
+/// allow-lists it, as an operator would an internal forge.
+fn loopback_allowed() -> OutboundAllowList {
+    OutboundAllowList::parse(&["127.0.0.1"]).expect("allow-list")
 }
 
 // ---------------------------------------------------------------------------
@@ -514,14 +226,6 @@ async fn open_db(dir: &Path) -> Arc<Database> {
     )
 }
 
-/// The absolute path of the `git` this process would run.
-fn real_git() -> PathBuf {
-    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .map(|dir| dir.join("git"))
-        .find(|candidate| candidate.is_file())
-        .expect("git on PATH")
-}
-
 /// A multi-tenant sweep reaches a public repository but not a private one
 /// the server account holds credentials for: the private one is reported
 /// unreachable with Git's reason, nothing is recorded for it, and no request
@@ -538,7 +242,7 @@ async fn a_multi_tenant_sweep_does_not_lend_the_servers_credentials() {
     std::fs::create_dir_all(&scratch).expect("scratch");
     let private_tip = bare_repository(&root, &scratch, "private");
     let public_tip = bare_repository(&root, &scratch, "public");
-    let server = GitHttpServer::start(&root);
+    let server = start_server(&root);
     let ambient = AmbientCredentials::install(server.port);
     log.record(format_args!("server home {}", ambient.home().display()));
 
@@ -550,7 +254,8 @@ async fn a_multi_tenant_sweep_does_not_lend_the_servers_credentials() {
 
     let hosted_cache = tempfile::tempdir().expect("cache");
     let hosted = CommitProducer::new(db.clone(), hosted_cache.path())
-        .with_url_policy(RepositoryUrlPolicy::NetworkOnly);
+        .with_url_policy(RepositoryUrlPolicy::NetworkOnly)
+        .with_fetch_allow_list(loopback_allowed());
     let reports = hosted.sweep(&[private.clone(), public.clone()]).await;
     let requests = server.take_requests();
     log.record(format_args!(
@@ -669,7 +374,7 @@ async fn a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials() {
     std::fs::create_dir_all(&root).expect("root");
     std::fs::create_dir_all(&scratch).expect("scratch");
     bare_repository(&root, &scratch, "public");
-    let server = GitHttpServer::start(&root);
+    let server = start_server(&root);
     let ambient = AmbientCredentials::install(server.port);
 
     // The wrapper records each process's arguments and environment, then
@@ -699,6 +404,7 @@ async fn a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials() {
     let cache = tempfile::tempdir().expect("cache");
     let hosted = CommitProducer::new(db.clone(), cache.path())
         .with_url_policy(RepositoryUrlPolicy::NetworkOnly)
+        .with_fetch_allow_list(loopback_allowed())
         .with_git_program(&wrapper);
     let first = hosted.sweep(std::slice::from_ref(&public)).await;
     assert!(

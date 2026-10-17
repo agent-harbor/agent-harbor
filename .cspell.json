@@ -531,6 +531,7 @@
     "CTYPE",
     "ctypes",
     "CUDA",
+    "curlopt",
     "cursorrules",
     "customise",
     "cutover",
