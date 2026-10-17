@@ -517,6 +517,34 @@ This design means AH does not need to trust a stale registry snapshot when the t
 already refreshed its own subscription tokens. It also avoids relying on host-home symlinks or
 custom provider configuration, both of which can bypass normal subscription-handling paths.
 
+#### Claude Code: an independent setup token, never the interactive OAuth credential
+
+The projection model above assumes a refreshed token can be re-imported without harming the
+source. That assumption does not hold for a claude.ai **subscription OAuth** credential
+(`claudeAiOauth` in `~/.claude/.credentials.json`). Its refresh token is **single-use**: refreshing
+it rotates it server-side and invalidates every other holder of the previous value. The developer's
+interactive Claude Code holds that same refresh token, so if an agent is given a projection of it —
+whether by symlink _or by copy_ — the agent's first refresh logs the developer out (observed as a
+spurious "usage limit"/auth error on their next interactive turn), and concurrent agents log each
+other out.
+
+Therefore the AH-managed home for Claude Code must authenticate with its **own** long-lived
+credential, independent of the developer's interactive login:
+
+- A `claude setup-token` (a long-lived `sk-ant-oat…` token), stored under the AH config directory
+  (`claude/setup-token`) and supplied to the agent as `CLAUDE_CODE_OAUTH_TOKEN`; or
+- An explicitly projected credential file (`AH_CLAUDE_CREDENTIALS_JSON_FILE`) that is an
+  AH-owned account's own token, not a reference to `~/.claude`; or
+- An Anthropic API key (`ANTHROPIC_API_KEY`).
+
+`prepare_session_claude_home` must never symlink or copy the developer's `~/.claude` credential or
+`~/.claude.json` into the managed home, and must never run a pre-launch refresh against them. When
+none of the independent sources above is available, a non-interactive launch fails closed with
+instructions to run `claude setup-token` rather than silently falling back to the interactive
+credential. This is the one agent family where the "carry the native credential file forward and
+re-import fresher tokens" rule is replaced by strict isolation, because its token cannot be shared
+without harming the source.
+
 ### Git Identity In An AH-Managed Home
 
 The managed home is scoped at _credentials_ — it exists so third-party agents refresh their own

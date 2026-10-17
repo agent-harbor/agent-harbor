@@ -74,65 +74,6 @@ pub async fn copy_files(files: &[PathBuf], src_base: &Path, dst_base: &Path) -> 
     Ok(())
 }
 
-/// Create symlinks from destination to source, preserving directory structure.
-///
-/// This is used on Linux for credential files so that token refreshes performed
-/// by the agent in its session HOME are written through to the real HOME via the
-/// symlink. This avoids stale OAuth tokens between agent tasks.
-///
-/// If a destination file already exists (e.g. from a previous session), it is
-/// removed before creating the symlink. If symlink creation fails for any file,
-/// the error is returned immediately — callers should fall back to [`copy_files`].
-pub async fn symlink_files(files: &[PathBuf], src_base: &Path, dst_base: &Path) -> AgentResult<()> {
-    for file in files {
-        let src_path = src_base.join(file);
-        let dst_path = dst_base.join(file);
-
-        if src_path.exists() {
-            // Create parent directory if needed.
-            if let Some(parent) = dst_path.parent() {
-                fs::create_dir_all(parent).await.map_err(|e| {
-                    AgentError::CredentialCopyFailed(format!(
-                        "Failed to create directory {:?}: {}",
-                        parent, e
-                    ))
-                })?;
-            }
-
-            // Remove any existing file/symlink at the destination so we can
-            // create a fresh symlink without "file exists" errors. We check
-            // symlink_metadata (sync) to detect dangling symlinks that
-            // dst_path.exists() would miss.
-            if dst_path.exists() || std::fs::symlink_metadata(&dst_path).is_ok() {
-                let _ = fs::remove_file(&dst_path).await;
-            }
-
-            // Create a symlink: dst_path → src_path.
-            // We use the absolute src_path so the symlink works regardless of
-            // the current working directory.
-            #[cfg(unix)]
-            let symlink_result = tokio::fs::symlink(&src_path, &dst_path).await;
-            #[cfg(windows)]
-            let symlink_result = tokio::fs::symlink_file(&src_path, &dst_path).await;
-            symlink_result.map_err(|e| {
-                AgentError::CredentialCopyFailed(format!(
-                    "Failed to symlink {:?} → {:?}: {}",
-                    dst_path, src_path, e
-                ))
-            })?;
-
-            debug!("Symlinked {:?} → {:?}", dst_path, src_path);
-        } else {
-            warn!(
-                "Credential file {:?} does not exist, skipping symlink",
-                src_path
-            );
-        }
-    }
-
-    Ok(())
-}
-
 /// Copy an entire directory recursively
 pub async fn copy_directory(src: &Path, dst: &Path) -> AgentResult<()> {
     copy_directory_impl(src, dst).await
@@ -234,7 +175,21 @@ mod tests {
 
         // The agent's migration, reproduced: the destination becomes a link to
         // the source.
-        symlink_files(&files, &src, &dst).await.unwrap();
+        fs::create_dir_all(dst.join(".copilot")).await.unwrap();
+        #[cfg(unix)]
+        tokio::fs::symlink(
+            src.join(".copilot/config.json"),
+            dst.join(".copilot/config.json"),
+        )
+        .await
+        .unwrap();
+        #[cfg(windows)]
+        tokio::fs::symlink_file(
+            src.join(".copilot/config.json"),
+            dst.join(".copilot/config.json"),
+        )
+        .await
+        .unwrap();
 
         copy_files(&files, &src, &dst)
             .await
@@ -245,77 +200,6 @@ mod tests {
             r#"{"theme":"dark"}"#,
             "the file must survive the copy that had nothing to do"
         );
-    }
-
-    /// Verifies symlinks are created pointing to source files.
-    #[tokio::test]
-    async fn test_symlink_files_creates_symlinks() {
-        let temp = TempDir::new().unwrap();
-        let src = temp.path().join("src");
-        let dst = temp.path().join("dst");
-
-        fs::create_dir_all(src.join(".claude")).await.unwrap();
-        write(src.join(".claude/creds.json"), r#"{"token":"abc"}"#).unwrap();
-
-        let files = vec![PathBuf::from(".claude/creds.json")];
-        let result = symlink_files(&files, &src, &dst).await;
-        assert!(result.is_ok());
-
-        let dst_file = dst.join(".claude/creds.json");
-        // The destination should be a symlink.
-        let meta = fs::symlink_metadata(&dst_file).await.unwrap();
-        assert!(
-            meta.file_type().is_symlink(),
-            "destination must be a symlink"
-        );
-
-        // Reading through the symlink should return the source content.
-        let content = fs::read_to_string(&dst_file).await.unwrap();
-        assert_eq!(content, r#"{"token":"abc"}"#);
-
-        // Writing through the symlink should update the source.
-        fs::write(&dst_file, r#"{"token":"refreshed"}"#).await.unwrap();
-        let src_content = fs::read_to_string(src.join(".claude/creds.json")).await.unwrap();
-        assert_eq!(src_content, r#"{"token":"refreshed"}"#);
-    }
-
-    /// Symlink creation replaces existing files at the destination.
-    #[tokio::test]
-    async fn test_symlink_files_replaces_existing() {
-        let temp = TempDir::new().unwrap();
-        let src = temp.path().join("src");
-        let dst = temp.path().join("dst");
-
-        fs::create_dir_all(src.join(".claude")).await.unwrap();
-        write(src.join(".claude/creds.json"), "new-content").unwrap();
-
-        // Pre-create a regular file at the destination (simulating stale copy).
-        fs::create_dir_all(dst.join(".claude")).await.unwrap();
-        write(dst.join(".claude/creds.json"), "old-content").unwrap();
-
-        let files = vec![PathBuf::from(".claude/creds.json")];
-        let result = symlink_files(&files, &src, &dst).await;
-        assert!(result.is_ok());
-
-        let meta = fs::symlink_metadata(dst.join(".claude/creds.json")).await.unwrap();
-        assert!(
-            meta.file_type().is_symlink(),
-            "should replace file with symlink"
-        );
-    }
-
-    /// Symlink skips files that don't exist in source (with warning).
-    #[tokio::test]
-    async fn test_symlink_files_skips_missing() {
-        let temp = TempDir::new().unwrap();
-        let src = temp.path().join("src");
-        let dst = temp.path().join("dst");
-        fs::create_dir_all(&src).await.unwrap();
-
-        let files = vec![PathBuf::from("nonexistent.json")];
-        let result = symlink_files(&files, &src, &dst).await;
-        assert!(result.is_ok());
-        assert!(!dst.join("nonexistent.json").exists());
     }
 
     /// Verifies directory copied recursively including subdirectories.
