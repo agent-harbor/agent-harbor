@@ -565,6 +565,10 @@ thread carries its turns as in §3.4 (with `index`, `timestamp`, `turnId`,
 `## User` / `## Assistant` Markdown (`markdown`), and its `source` capture.
 `ah chat-history backfill --force` re-extracts conversations already stored,
 replacing their turns and source captures.
+The CLI requests a sweep in chunks of 50 conversations, storing each chunk
+before requesting the next (and skipping what earlier chunks returned): a
+rate-limited account can take hours, and one long RPC would lose all of it
+to its timeout. `--limit` caps the sweep, `--timeout` each chunk.
 
 ---
 
