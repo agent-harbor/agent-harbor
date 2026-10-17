@@ -124,7 +124,8 @@ impl SessionSourceArgs {
 pub struct SessionIdentityArgs {
     /// Session ID for the converted session. Defaults to the source's own ID
     /// (its metadata, else its path, e.g. AntiGravity brain/<id>/); a target
-    /// that needs a UUID gets a fresh one when the source ID is not a UUID.
+    /// whose IDs have a fixed format (a UUID; opencode's `ses_…`) gets a fresh
+    /// one when the source ID does not fit.
     #[arg(long = "session-id", value_name = "ID")]
     pub session_id: Option<String>,
     /// Working directory for the converted session. Defaults to the one the

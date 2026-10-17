@@ -338,7 +338,9 @@ for AntiGravity and resolved by its ID.
 - [x] Session-ID precedence: =--session-id=, then native metadata, then the
   per-agent path rule (AntiGravity: =brain/<id>= or =conversations/<id>.db=).
   Generic stems are never used. UUID-requiring targets get the source UUID or
-  a reported fresh v4. Directory outputs are named =<session-id>.<ext>=; a
+  a reported fresh v4; OpenCode gets the source ID when it is an opencode
+  =ses_…= ID, or a reported fresh one (added 2026-10-17, see Implementation
+  Details). Directory outputs are named =<session-id>.<ext>=; a
   stem mismatch for stem-keyed targets is an error.
 - [x] Working-directory precedence: =--cwd=, then native metadata (AntiGravity:
   the decoded =trajectory_metadata_blob= workspace URI), else an error for
@@ -366,6 +368,14 @@ for AntiGravity and resolved by its ID.
 - test_name: test_r3_non_uuid_source_gets_reported_fresh_uuid
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: A brain/conv-0001 transcript (no database) converted to Claude Code gets a fresh v4 UUID, used for sessionId and the file name, and reported as generated with the replaced ID and its source in JSON and in text
+  status: passing 2026-10-17
+- test_name: test_r3_opencode_target_gets_a_reported_ses_id
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: An AntiGravity conversation (UUID ID) converted to OpenCode gets a fresh ses_<26 alphanumerics> ID, reported as generated with the replaced UUID, used for the file name and the session row of the written opencode.db; a UUID --session-id is refused for OpenCode
+  status: passing 2026-10-17
+- test_name: opencode_target_needs_a_ses_id_and_replaces_a_uuid
+  file: crates/ah-agents/src/session_identity.rs
+  description: Library-level OpenCode rule: a UUID source ID (or none) gets a fresh opencode-shaped ID, generated, with the replaced ID in the text report; a ses_ ID from metadata or --session-id is kept; a UUID --session-id is a SessionIdFlagMisfit naming the format
   status: passing 2026-10-17
 - test_name: test_r4_cwd_flag_overrides_workspace_and_must_exist
   file: crates/ah-cli/tests/session_migration_cli.rs
@@ -430,7 +440,8 @@ same functions:
   =chat_history=, =events=, =session=, ...) are never IDs.
 - =TargetIdentityRules::for_agent(&AgentType)= records each writer's needs,
   from reading each writer: UUID IDs for Claude Code, Qwen, Gemini, Codex and
-  AntiGravity; stem-keyed stores for Claude Code and Qwen
+  AntiGravity, opencode =ses_…= IDs for OpenCode (added 2026-10-17, below);
+  stem-keyed stores for Claude Code and Qwen
   (=<sessionId>.jsonl=); cwd =Keyed= (required) for Claude Code, Qwen, Gemini
   (=projectHash=), Grok (=sessions/<encoded cwd>=) and OpenCode (project by
   directory), =Recorded= for Codex and Goose (written empty with a warning
@@ -439,7 +450,8 @@ same functions:
 - =resolve_identity(source, IdentityOverrides, rules, target)= returns
   =ResolvedIdentity { session_id, session_id_source (flag|metadata|path|generated),
   replaced_session_id, cwd, cwd_source (flag|metadata), cwd_exists, warnings }=
-  or a typed =IdentityError=: a non-UUID =--session-id= for a UUID target, no
+  or a typed =IdentityError=: a =--session-id= that does not fit the target's
+  format (=SessionIdFlagMisfit=, originally =SessionIdFlagNotUuid=), no
   cwd for a keyed target (names =--cwd= and says the process cwd is never
   used), several workspaces (lists them and asks for =--cwd=), a missing
   directory (names it and =--allow-missing-cwd=), and =StemMismatch= from
@@ -520,9 +532,35 @@ Spec interpretation:
   reported as a fourth value, =generated=, with the replaced ID and its
   source.
 - R3's "check each writer": Gemini, Qwen and Codex also get UUID IDs, and
-  Qwen is stem-keyed like Claude Code. OpenCode's =ses_= prefix is not
-  enforced; that is recorded as
-  [[file:../issues/2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix.org][the-opencode-writer-accepts-a-session-id-without-the-ses-prefix]].
+  Qwen is stem-keyed like Claude Code. OpenCode's =ses_= prefix was first
+  deferred to an issue (=2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix=),
+  then enforced the same day, which closed it as fixed:
+  - Evidence, from the JS bundle inside the installed =opencode= 1.19.0
+    binary (structure-only search; no opencode run against any data): the
+    =SessionID= schema is =Schema.String.check(isStartsWith("ses"))=;
+    =Identifier.ascending/descending("session", id)= throws
+    =ID <id> does not start with ses=; the TUI's =selectSession= answers
+    =BadRequest= for an ID not starting with =ses=. A UUID can never pass.
+    New IDs are =<prefix>_= + 12 hex digits (the low 48 bits of
+    =ms * 4096 + counter=, bit-inverted for sessions so newer sorts first) +
+    14 random base62 characters.
+  - =SessionIdFormat::OpenCode= (=accepts= / =fresh=) uses the new
+    =opencode_session::identifier= module: =is_session_id= requires =ses_=
+    plus a non-empty alphanumeric body (stricter than opencode's
+    =startsWith("ses")= only in requiring the =_= that =Identifier.timestamp=
+    splits on), and =new_session_id= makes IDs exactly as opencode does. A
+    misfit source ID gets a fresh one, reported as =generated= with the ID
+    it replaced; the text report says "fresh opencode session ID".
+  - A misfit =--session-id= is an error, as for UUID targets: the operator
+    named the ID to resume by, so silently writing another would leave them
+    resuming an ID that does not exist.
+  - The writer's own fallback (=OpenCodeSessionWriter::resolve_session_id=)
+    also replaces a non-=ses_= ID, with a warning, for callers that bypass
+    =resolve_identity=. Its message and part IDs now come from the same
+    generator, ascending by each row's =time_created=: opencode reads parts
+    back =ORDER BY part.id=, and the earlier random =prt_<hex>= IDs could
+    shuffle a message's text and tool parts
+    (=test_message_and_part_ids_sort_in_written_order=).
 - R4's "error for any target keyed by working directory" covers the =Keyed=
   targets. =Recorded= targets write an empty cwd with a warning, so the
   process cwd is never substituted. The existence check applies to every

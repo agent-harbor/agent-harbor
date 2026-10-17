@@ -1707,6 +1707,79 @@ fn test_r3_non_uuid_source_gets_reported_fresh_uuid() {
     );
 }
 
+/// opencode refuses a session ID without the `ses` prefix, so converting an
+/// AntiGravity conversation (a UUID ID) to OpenCode writes a fresh
+/// opencode-format ID, reported as `generated` with the UUID it replaced; a
+/// UUID `--session-id` is refused for OpenCode.
+#[test]
+fn test_r3_opencode_target_gets_a_reported_ses_id() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r3-opencode-ses-id");
+    let source_id = conv.conversation_id.to_string();
+
+    let out = env.out_dir("r3-opencode");
+    let convert = |log: &mut FailureLog, label: &str, extra: &[&str]| {
+        let mut args = vec![
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "opencode",
+            "--output",
+            path_str(&out),
+        ];
+        args.extend_from_slice(extra);
+        env.ah(log, label, &args)
+    };
+    let output = convert(&mut log, "convert", &[]);
+    assert!(output.status.success(), "conversion to opencode succeeds");
+    let json = stdout_json(&output);
+    let id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let body = id.strip_prefix("ses_").unwrap_or_else(|| panic!("{id} starts with ses_"));
+    assert_eq!(
+        body.len(),
+        26,
+        "opencode's shape: 12 hex + 14 base62 ({id})"
+    );
+    assert!(body.bytes().all(|b| b.is_ascii_alphanumeric()), "{id}");
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "generated");
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["session_id"],
+        source_id.as_str()
+    );
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["source"],
+        "metadata"
+    );
+
+    // The written database (named <session-id>.<ext>) carries the reported ID.
+    let db = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(db.parent(), Some(out.as_path()));
+    assert!(
+        db.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&format!("{id}."))),
+        "the output is named after {id}: {}",
+        db.display()
+    );
+    let conn = rusqlite::Connection::open(&db).expect("open opencode.db");
+    let stored: String = conn
+        .query_row("SELECT id FROM session", [], |row| row.get(0))
+        .expect("one session row");
+    assert_eq!(stored, id);
+
+    // A UUID --session-id would be refused by opencode, so ah refuses it.
+    let output = convert(&mut log, "convert-uuid-flag", &["--session-id", &source_id]);
+    assert!(
+        !output.status.success() && combined(&output).contains("opencode session IDs are `ses_"),
+        "a UUID --session-id is refused for opencode"
+    );
+}
+
 /// `--cwd` wins over the recorded workspace; a `--cwd` that does not exist
 /// is refused unless `--allow-missing-cwd`.
 #[test]

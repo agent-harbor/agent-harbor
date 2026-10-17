@@ -549,7 +549,7 @@ async fn e2e_opencode_session_writer_integration() -> Result<()> {
     // opencode.db with the expected tables and preserved content.
     let temp_dir = TempDir::new()?;
     let metadata = SessionMetadata::new(
-        "opencode-writer-integration".to_string(),
+        "ses_writerIntegration".to_string(),
         temp_dir.path().to_path_buf(),
     )
     .with_model("gpt-4")
@@ -607,7 +607,7 @@ async fn e2e_opencode_session_writer_integration() -> Result<()> {
     }
 
     let session_id: String = conn.query_row("SELECT id FROM session LIMIT 1", [], |r| r.get(0))?;
-    assert_eq!(session_id, "opencode-writer-integration");
+    assert_eq!(session_id, "ses_writerIntegration");
 
     // The user text is stored inline in a `part.data` JSON block.
     let all_parts: String = {

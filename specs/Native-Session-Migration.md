@@ -144,7 +144,9 @@ It is never taken from a generic file stem such as `transcript`,
 `transcript_full`, `chat_history` or `events`. A target that requires a UUID
 session ID (Claude Code; check each writer) keeps the source ID when it is a
 UUID, and otherwise gets a fresh v4 UUID that is reported in the output and the
-JSON result. When `--output` names a directory, the file is named
+JSON result. OpenCode, which refuses a session ID without the `ses` prefix,
+gets the same treatment with a fresh `ses_…` ID made the way opencode makes
+one. When `--output` names a directory, the file is named
 `<session-id>.<ext>`. When it names a file for a target whose store is keyed by
 file stem (Claude Code), a stem that differs from the session ID is an error.
 

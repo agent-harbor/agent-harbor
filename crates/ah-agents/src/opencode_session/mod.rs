@@ -47,6 +47,7 @@
 //!
 //! - OpenCode project: https://github.com/sst/opencode
 
+pub mod identifier;
 mod session_writer;
 
 pub use session_writer::{
