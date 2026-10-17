@@ -19,8 +19,8 @@ mod support;
 use std::time::Duration;
 
 use ah_notification_routing::{
-    AdmissionAllowlist, AdmissionClass, MONITOR_PRESENCE_HEARTBEAT, MONITOR_PRESENCE_TTL,
-    MONITOR_READER, MonitorPresence,
+    AdmissionAllowlist, AdmissionClass, MONITOR_DELIVERED_READER, MONITOR_PRESENCE_HEARTBEAT,
+    MONITOR_PRESENCE_TTL, MONITOR_READER, MonitorPresence,
 };
 use chrono::Utc;
 use support::{QueueHarness, TestLog, event, kind};
@@ -129,6 +129,9 @@ async fn presence_keeps_the_furthest_position_and_leaves_the_hook_cursor_alone()
         positions,
         vec![
             (MONITOR_READER.to_string(), 3),
+            // M5: the high-water mark the Active Proxy note skips, kept
+            // after the monitor withdraws.
+            (MONITOR_DELIVERED_READER.to_string(), 3),
             ("native-hook".to_string(), 2)
         ]
     );

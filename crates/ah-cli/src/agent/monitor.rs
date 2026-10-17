@@ -149,7 +149,12 @@ pub struct AgentMonitorArgs {
     /// Event ids are monotonic per session for exactly this: a reader that
     /// restarts passes the last id it processed and receives the events
     /// after it — no gap, no duplicate. Omitted, the stream starts at the
-    /// beginning of the queue.
+    /// beginning of the queue — except for the session's **own** monitor,
+    /// which starts after the events the session's Active Proxy note already
+    /// delivered into the same agent (the `proxy-inject` reader's position),
+    /// so no event reaches the agent twice through the two readers. With or
+    /// without `--since`, the own monitor never writes an event the note
+    /// has already delivered (it checks before every write).
     #[arg(long, value_name = "EVENT_ID")]
     pub since: Option<EventId>,
 
@@ -192,7 +197,11 @@ impl AgentMonitorArgs {
             .filter(|enclosing| *enclosing == target.session_id)
             .map(|_| OwnReaderPresence::new(MonitorPresence::new(pool), &target));
 
-        let since = self.since.unwrap_or(NO_EVENT_SEEN);
+        let since = match (self.since, presence.as_ref()) {
+            (Some(since), _) => since,
+            (None, Some(presence)) => own_monitor_start(&queue, presence, &target).await,
+            (None, None) => NO_EVENT_SEEN,
+        };
         let mut stdout = std::io::stdout().lock();
         let streamed = stream_events_with_presence(
             &queue,
@@ -247,6 +256,60 @@ fn enclosing_session_from(variable: impl Fn(&str) -> Option<String>) -> Option<S
     })
 }
 
+/// Where the session's own monitor starts when no `--since` is given: after
+/// the events the session's Active Proxy note (`proxy-inject`) has already
+/// delivered into this agent.
+///
+/// The presence heartbeat is recorded and the note's position read in one
+/// write transaction ([`OwnReaderPresence::record_delivery`]). The note claims
+/// its events in a write transaction that is refused while that heartbeat is
+/// fresh (`AgentEventQueue::claim_unless_monitor_attached`), and SQLite admits
+/// one writer at a time: a claim that commits first is seen here, and one that
+/// would commit after it is refused. A database this monitor cannot write
+/// (a sandbox) still lets it read the note's position; one it cannot read at
+/// all starts at the beginning, as a monitor always did.
+pub(crate) async fn own_monitor_start(
+    queue: &AgentEventQueue,
+    presence: &OwnReaderPresence,
+    target: &ResolvedAgentSession,
+) -> EventId {
+    let position = match presence.record_delivery(NO_EVENT_SEEN).await {
+        Some(position) => Ok(position),
+        None => {
+            queue
+                .reader_position(
+                    &target.org_id,
+                    &target.session_id,
+                    ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                )
+                .await
+        }
+    };
+    match position {
+        Ok(position) => {
+            if position != NO_EVENT_SEEN {
+                info!(
+                    component = "ah-cli",
+                    operation = "agent_monitor",
+                    session_id = %target.session_id,
+                    after = position,
+                    "starting after the events the session's proxy note already delivered"
+                );
+            }
+            position
+        }
+        Err(error) => {
+            debug!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %target.session_id,
+                "could not read the proxy note's position; starting at the beginning: {error}"
+            );
+            NO_EVENT_SEEN
+        }
+    }
+}
+
 /// The presence record of a session's own monitor (module docs, "Presence").
 pub struct OwnReaderPresence {
     presence: MonitorPresence,
@@ -276,22 +339,52 @@ impl OwnReaderPresence {
             .heartbeat(&self.org_id, &self.session_id, position, chrono::Utc::now())
             .await
         {
-            if self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                debug!(
-                    component = "ah-cli",
-                    operation = "agent_monitor",
-                    session_id = %self.session_id,
-                    "could not refresh this monitor's presence: {error}"
-                );
-            } else {
-                warn!(
-                    component = "ah-cli",
-                    operation = "agent_monitor",
-                    session_id = %self.session_id,
-                    "could not record this monitor's presence; the stream continues, but the \
-                     session's proxy cannot see that a monitor is attached: {error}"
-                );
+            self.warn_once(&error);
+        }
+    }
+
+    /// Record, before writing events out through `through`, that this monitor
+    /// is about to deliver them, and return how far the session's Active
+    /// Proxy note has already delivered into the same agent
+    /// (`MonitorPresence::record_delivery`, one write transaction). `None`
+    /// when the record could not be written — logged as for
+    /// [`Self::heartbeat`].
+    pub(crate) async fn record_delivery(&self, through: EventId) -> Option<EventId> {
+        match self
+            .presence
+            .record_delivery(
+                &self.org_id,
+                &self.session_id,
+                ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                through,
+                chrono::Utc::now(),
+            )
+            .await
+        {
+            Ok(position) => Some(position),
+            Err(error) => {
+                self.warn_once(&error);
+                None
             }
+        }
+    }
+
+    fn warn_once(&self, error: &dyn std::fmt::Display) {
+        if self.warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            debug!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %self.session_id,
+                "could not refresh this monitor's presence: {error}"
+            );
+        } else {
+            warn!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %self.session_id,
+                "could not record this monitor's presence; the stream continues, but the \
+                 session's proxy cannot see that a monitor is attached: {error}"
+            );
         }
     }
 
@@ -582,7 +675,37 @@ pub async fn stream_events_with_presence<W: Write>(
             .read_from(&target.org_id, &target.session_id, cursor)
             .await
             .context("could not read the session's notification queue")?;
+        // The session's own monitor records how far it is about to write
+        // **before** it writes, and in the same transaction learns how far the
+        // session's Active Proxy note has delivered into the same agent. The
+        // note skips what the monitor delivered (`MONITOR_DELIVERED_READER`),
+        // so a monitor that dies after writing never has those events
+        // delivered again; and the monitor skips what the note claimed, so a
+        // claim that won while this monitor stalled is not written twice.
+        let mut note_position = NO_EVENT_SEEN;
+        if let (Some(presence), Some(last)) = (presence, events.last()) {
+            note_position = match presence.record_delivery(last.id).await {
+                Some(position) => position,
+                // A database this monitor cannot write (a sandbox): the
+                // note's position is still readable, if not atomically.
+                None => queue
+                    .reader_position(
+                        &target.org_id,
+                        &target.session_id,
+                        ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                    )
+                    .await
+                    .unwrap_or(NO_EVENT_SEEN),
+            };
+            last_heartbeat = Some(std::time::Instant::now());
+        }
+        let mut written = 0_usize;
         for event in &events {
+            if event.id <= note_position {
+                cursor = event.id;
+                continue;
+            }
+            written += 1;
             // `to_string` (not `to_string_pretty`): serde_json emits no raw
             // newline, and escapes every newline and quote inside the
             // summary, so one event is exactly one line and one line is
@@ -591,7 +714,17 @@ pub async fn stream_events_with_presence<W: Write>(
             writeln!(out, "{line}").context("could not write an event to stdout")?;
             cursor = event.id;
         }
-        if !events.is_empty() {
+        if written < events.len() {
+            info!(
+                component = "ah-cli",
+                operation = "agent_monitor",
+                session_id = %target.session_id,
+                skipped = events.len() - written,
+                through = note_position,
+                "skipped events the session's proxy note already delivered into this agent"
+            );
+        }
+        if written > 0 {
             out.flush().context("could not flush stdout")?;
         }
 
@@ -991,5 +1124,232 @@ mod tests {
                 None
             )
         );
+    }
+
+    /// A tiny deterministic generator, so the interleaving below varies per
+    /// run (the seed is logged) without a dependency.
+    struct Jitter(u64);
+
+    impl Jitter {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % bound.max(1)
+        }
+    }
+
+    /// Agent Notification Channel M5: the session's Active Proxy note and its
+    /// own `ah agent monitor` deliver into the same agent, so **no event may
+    /// reach it through both**, under real concurrency: one SQLite file, an
+    /// appender, two note claimants and a stream of own-monitor runs, each on
+    /// its own connection pool (as the proxy, the endpoint and the monitor are
+    /// separate processes), interleaved at random. The claimants run the
+    /// note's two phases exactly as `NoteInjector` does (peek above the
+    /// monitor's delivery record, render, claim), with a random delay between
+    /// them; a third of their claims are judged at a clock past the presence
+    /// TTL, as when the monitor stalls (a stopped process, a blocked stdout) —
+    /// so the presence heartbeat alone cannot keep them apart. The monitors
+    /// are the production `own_monitor_start` + `stream_events_with_presence`,
+    /// started and stopped repeatedly.
+    ///
+    /// Fails if a claim trusts the floor its peek saw, or if a monitor writes
+    /// an event a claim took while it was not looking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn the_note_and_the_own_monitor_never_deliver_one_event_twice_under_concurrency() {
+        use ah_domain_types::proxy_note::PROXY_INJECT_READER;
+        use ah_notification_routing::{
+            BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER, MONITOR_PRESENCE_TTL,
+            MonitorPresence,
+        };
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const ORG: &str = "org-race";
+        const SESSION: &str = "ses-race";
+        const EVENTS: u64 = 240;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9e37_79b9, |elapsed| elapsed.as_nanos() as u64)
+            | 1;
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-monitor-note-concurrency-{}-{seed}.log",
+            std::process::id()
+        ));
+        let directory = tempfile::tempdir().expect("tempdir");
+        let path = directory.path().join("daemon.sqlite");
+        let store = NotificationStore::open_at_url(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("migrate notification schema");
+        let mut allowlist = AdmissionAllowlist::new();
+        allowlist.register(
+            EventKind::new("session.finished").expect("kind"),
+            AdmissionClass::SpawnedSessionProgress,
+        );
+        let appender = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let target = ResolvedAgentSession {
+            session_id: SESSION.to_string(),
+            org_id: ORG.to_string(),
+            status: "running".to_string(),
+            lifecycle: SessionLifecycle::Live,
+        };
+        let done = Arc::new(AtomicBool::new(false));
+
+        let append_task = {
+            let done = done.clone();
+            tokio::spawn(async move {
+                let mut jitter = Jitter(seed ^ 0xa5a5);
+                for n in 0..EVENTS {
+                    appender
+                        .append(ORG, SESSION, event(&format!("event {n}")))
+                        .await
+                        .expect("append");
+                    tokio::time::sleep(Duration::from_micros(200 + jitter.next(1500))).await;
+                }
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let mut claimants = Vec::new();
+        for index in 0..2_u64 {
+            let path = path.clone();
+            let done = done.clone();
+            claimants.push(tokio::spawn(async move {
+                let pool = open_session_pool(&path).await.expect("claimant pool");
+                let queue = AgentEventQueue::new(pool, AdmissionAllowlist::new());
+                let mut jitter = Jitter(seed.rotate_left(17 + index as u32) | 1);
+                let mut claimed: Vec<u64> = Vec::new();
+                let mut idle_after_done = 0;
+                loop {
+                    let peek = queue
+                        .peek_for_reader_above(
+                            ORG,
+                            SESSION,
+                            PROXY_INJECT_READER,
+                            &[MONITOR_DELIVERED_READER],
+                            8,
+                        )
+                        .await
+                        .expect("peek");
+                    let Some(last) = peek.events.last().map(|event| event.id) else {
+                        if done.load(Ordering::SeqCst) {
+                            idle_after_done += 1;
+                            if idle_after_done > 40 {
+                                return claimed;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                        continue;
+                    };
+                    // Rendering the note, an endpoint round trip.
+                    tokio::time::sleep(Duration::from_micros(jitter.next(3000))).await;
+                    let stalled_monitor = jitter.next(3) == 0;
+                    let now = if stalled_monitor {
+                        chrono::Utc::now()
+                            + chrono::Duration::from_std(MONITOR_PRESENCE_TTL).expect("ttl")
+                            + chrono::Duration::seconds(1)
+                    } else {
+                        chrono::Utc::now()
+                    };
+                    let outcome = queue
+                        .claim_unless_monitor_attached(
+                            ORG,
+                            SESSION,
+                            PROXY_INJECT_READER,
+                            BatchClaim::of(&peek, last),
+                            now,
+                        )
+                        .await
+                        .expect("claim");
+                    if outcome == ClaimOutcome::Claimed {
+                        claimed.extend(peek.events.iter().map(|event| event.id));
+                    }
+                }
+            }));
+        }
+
+        let monitor_task = {
+            let path = path.clone();
+            let done = done.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                let pool = open_session_pool(&path).await.expect("monitor pool");
+                let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
+                let mut jitter = Jitter(seed.rotate_left(41) | 1);
+                let mut written: Vec<u64> = Vec::new();
+                let mut runs = 0;
+                while !done.load(Ordering::SeqCst) || runs < 3 {
+                    runs += 1;
+                    let presence =
+                        OwnReaderPresence::new(MonitorPresence::new(pool.clone()), &target);
+                    let since = own_monitor_start(&queue, &presence, &target).await;
+                    let polls = 1 + jitter.next(25) as usize;
+                    let mut lifecycles = vec![SessionLifecycle::Live; polls];
+                    lifecycles.push(SessionLifecycle::Ended);
+                    let records = ScriptedRecords::new(ORG, SESSION, &lifecycles);
+                    let mut out = Vec::new();
+                    stream_events_with_presence(
+                        &queue,
+                        &records,
+                        &target,
+                        since,
+                        &mut out,
+                        Duration::from_millis(1 + jitter.next(3)),
+                        Some(&presence),
+                    )
+                    .await
+                    .expect("stream");
+                    presence.withdraw().await;
+                    for line in String::from_utf8(out).expect("utf8").lines() {
+                        let event: serde_json::Value = serde_json::from_str(line).expect("event");
+                        written.push(event["id"].as_u64().expect("id"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(jitter.next(15))).await;
+                }
+                (written, runs)
+            })
+        };
+
+        append_task.await.expect("appender");
+        let (monitor_written, runs) = monitor_task.await.expect("monitor");
+        let mut note_claims = Vec::new();
+        for claimant in claimants {
+            note_claims.push(claimant.await.expect("claimant"));
+        }
+
+        let mut report =
+            format!("seed={seed} monitor runs={runs}\nmonitor wrote {monitor_written:?}\n");
+        let monitor: BTreeSet<u64> = monitor_written.iter().copied().collect();
+        let mut noted = BTreeSet::new();
+        let mut twice_by_notes = Vec::new();
+        for (index, claims) in note_claims.iter().enumerate() {
+            report.push_str(&format!("claimant {index} took {claims:?}\n"));
+            for id in claims {
+                if !noted.insert(*id) {
+                    twice_by_notes.push(*id);
+                }
+            }
+        }
+        let both: Vec<u64> = noted.intersection(&monitor).copied().collect();
+        std::fs::write(&log_path, &report).expect("write the test log");
+        assert!(
+            twice_by_notes.is_empty(),
+            "two notes delivered {twice_by_notes:?}; log: {} ({} bytes)",
+            log_path.display(),
+            report.len()
+        );
+        assert!(
+            both.is_empty(),
+            "the note and the monitor both delivered {both:?}; log: {} ({} bytes)",
+            log_path.display(),
+            report.len()
+        );
+        assert!(
+            !noted.is_empty() && !monitor.is_empty(),
+            "both readers must have delivered for the run to prove anything; log: {}",
+            log_path.display()
+        );
+        let _ = std::fs::remove_file(&log_path);
     }
 }

@@ -316,6 +316,7 @@ impl ProxiedSession {
             capture_attribution: Default::default(),
             account_cache: Default::default(),
             monitor_bootstrap: bootstrap,
+            notification_injector: None,
             task_tracker: None,
         })
         .await

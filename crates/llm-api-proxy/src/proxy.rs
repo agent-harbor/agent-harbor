@@ -2079,6 +2079,11 @@ pub struct LlmApiProxy {
     /// Like the monitor bootstraps it belongs to one session, not to the
     /// routing configuration identical sessions may share.
     session_ledgers: Arc<RwLock<HashMap<String, Arc<SessionAccountLedger>>>>,
+    /// Agent Notification Channel M5: each prepared `proxy-inject` session's
+    /// response notes, keyed by the session's API key (kept apart from
+    /// [`SessionConfig`] for the same reason as the bootstraps: the reader
+    /// cursor and the ledger belong to one session).
+    note_injectors: Arc<RwLock<HashMap<String, Arc<crate::notification_injection::NoteInjector>>>>,
 }
 
 impl LlmApiProxy {
@@ -2143,6 +2148,7 @@ impl LlmApiProxy {
             backend_router,
             monitor_bootstraps: Arc::new(RwLock::new(HashMap::new())),
             session_ledgers: Arc::new(RwLock::new(HashMap::new())),
+            note_injectors: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -2201,6 +2207,7 @@ impl LlmApiProxy {
     pub async fn end_session(&self, api_key: &str) -> Result<()> {
         self.monitor_bootstraps.write().await.remove(api_key);
         self.session_ledgers.write().await.remove(api_key);
+        self.note_injectors.write().await.remove(api_key);
         self.session_manager.end_session(api_key).await
     }
 
@@ -2284,6 +2291,112 @@ impl LlmApiProxy {
         Ok(())
     }
 
+    /// Add the session's queued events, as Agent Harbor notes, to the
+    /// responses of the session whose API key is `api_key` (Agent
+    /// Notification Channel M5, the `proxy-inject` tier;
+    /// [`crate::notification_injection`]). The spec's ledger must be writable
+    /// by this proxy; notes that cannot be audited are refused. The spec
+    /// arrives over the network, so its ledger path is confined
+    /// ([`crate::monitor_bootstrap::check_requested_ledger_path`]) before the
+    /// proxy creates anything there.
+    pub async fn register_note_injector(
+        &self,
+        api_key: String,
+        spec: ah_domain_types::proxy_note::ProxyNoteSpec,
+    ) -> anyhow::Result<()> {
+        let Some(ledger) = spec.ledger.as_deref() else {
+            anyhow::bail!("the proxy note spec names no audit ledger");
+        };
+        crate::monitor_bootstrap::check_requested_ledger_path(ledger)?;
+        let injector = crate::notification_injection::NoteInjector::new(spec)?;
+        // A session with both defers its note to the monitor its bootstrap
+        // starts (`NoteInjector::defer_to_bootstrap`). `/prepare-session`
+        // registers the bootstrap first.
+        if let Some(bootstrap) = self.monitor_bootstraps.read().await.get(&api_key) {
+            injector.defer_to_bootstrap(bootstrap.clone());
+        }
+        self.note_injectors.write().await.insert(api_key, Arc::new(injector));
+        Ok(())
+    }
+
+    /// The note stage of [`Self::proxy_request`] on the request side: fold
+    /// delivered notes out of the history (every session, so every proxy
+    /// sends the provider the same history), and, for a session with notes,
+    /// whether this request's response may carry one.
+    async fn note_request_stage(
+        &self,
+        request: &mut ProxyRequest,
+    ) -> Option<(
+        Arc<crate::notification_injection::NoteInjector>,
+        crate::notification_injection::NoteWire,
+    )> {
+        use crate::notification_injection::{NoteEndpoint, NoteWire, prepare_request};
+        let wire = match request.client_format {
+            ApiFormat::Anthropic => NoteWire::AnthropicMessages,
+            ApiFormat::OpenAI => NoteWire::OpenAiChatCompletions,
+            ApiFormat::OpenAIResponses => NoteWire::OpenAiResponses,
+        };
+        let injector = match Self::extract_api_key_from_headers(&request.headers) {
+            Some(api_key) => self.note_injectors.read().await.get(&api_key).cloned(),
+            None => None,
+        };
+        let decided = prepare_request(
+            injector.as_deref(),
+            NoteEndpoint::Inference(wire),
+            &mut request.payload,
+        );
+        Some((injector?, decided.armed?))
+    }
+
+    /// The note stage on the response side: the session's queued events
+    /// added to `response` as an Agent Harbor note at its structured-item
+    /// boundary, the provider's own response kept beside it
+    /// ([`ProxyResponse::provider_original`]) for every consumer that reports
+    /// provider output.
+    async fn note_response_stage(
+        injector: Arc<crate::notification_injection::NoteInjector>,
+        wire: crate::notification_injection::NoteWire,
+        mut response: ProxyResponse,
+    ) -> ProxyResponse {
+        use crate::notification_injection::note_complete_body;
+        if !(200..300).contains(&response.status) {
+            return response;
+        }
+        if let Some(sse) = response.sse_data.as_deref() {
+            let Some(noted) = note_complete_body(injector, wire, true, sse.as_bytes()).await else {
+                return response;
+            };
+            let noted = String::from_utf8_lossy(&noted).into_owned();
+            let original = response.sse_data.replace(noted);
+            response.provider_original = Some(Box::new(ProviderOriginalResponse {
+                payload: response.payload.clone(),
+                sse_data: original,
+            }));
+            return response;
+        }
+        let Ok(body) = serde_json::to_vec(&response.payload) else {
+            return response;
+        };
+        let Some(noted) = note_complete_body(injector, wire, false, &body).await else {
+            return response;
+        };
+        match serde_json::from_slice(&noted) {
+            Ok(payload) => {
+                let original = std::mem::replace(&mut response.payload, payload);
+                response.provider_original = Some(Box::new(ProviderOriginalResponse {
+                    payload: original,
+                    sse_data: None,
+                }));
+            }
+            Err(error) => tracing::error!(
+                component = "llm-api-proxy",
+                operation = "proxy_note",
+                "a noted response body no longer parses; delivering the provider's: {error}"
+            ),
+        }
+        response
+    }
+
     /// The monitor-bootstrap stage of [`Self::proxy_request`] for an
     /// Anthropic Messages request: `Some` answer when the request is the
     /// session's bootstrap turn; otherwise any synthesized turn is folded out
@@ -2353,6 +2466,9 @@ impl LlmApiProxy {
         if let Some(response) = self.monitor_bootstrap_stage(&mut request).await {
             return Ok(response);
         }
+        // Agent Notification Channel M5: fold delivered notes out of the
+        // history, and decide whether the response may carry one.
+        let note = self.note_request_stage(&mut request).await;
 
         let start_time = std::time::Instant::now();
 
@@ -2375,7 +2491,14 @@ impl LlmApiProxy {
             }
         }
 
-        result
+        // The metrics above describe the provider's response; the note is
+        // added after them.
+        match (result, note) {
+            (Ok(response), Some((injector, wire))) => {
+                Ok(Self::note_response_stage(injector, wire, response).await)
+            }
+            (result, _) => result,
+        }
     }
 
     /// Handle a live API request (route to real providers)
@@ -3933,6 +4056,24 @@ pub struct ProxyResponse {
     /// no-auto-switch sessions). Defaults to `None` via
     /// [`ProxyResponse::with_defaults`].
     pub serving_credential_account: Option<String>,
+    /// The provider's response as it was before the proxy added an Agent
+    /// Harbor note to it (Agent Notification Channel M5), `None` when no note
+    /// was added. `payload`/`sse_data` are what the agent is delivered; every
+    /// consumer that reports *provider* output — expected tool events, LLM
+    /// API call capture — reads [`Self::provider_payload`] and
+    /// [`Self::provider_sse_data`] instead, so a note is never reported as
+    /// something the model produced.
+    pub provider_original: Option<Box<ProviderOriginalResponse>>,
+}
+
+/// The provider's own response beside a noted one
+/// ([`ProxyResponse::provider_original`]).
+#[derive(Debug, Clone)]
+pub struct ProviderOriginalResponse {
+    /// The provider's payload.
+    pub payload: serde_json::Value,
+    /// The provider's SSE data, for a streamed response.
+    pub sse_data: Option<String>,
 }
 
 impl ProxyResponse {
@@ -3952,6 +4093,22 @@ impl ProxyResponse {
             headers,
             sse_data,
             serving_credential_account: None,
+            provider_original: None,
+        }
+    }
+
+    /// The provider's payload: the delivered one unless a note was added.
+    pub fn provider_payload(&self) -> &serde_json::Value {
+        self.provider_original
+            .as_ref()
+            .map_or(&self.payload, |original| &original.payload)
+    }
+
+    /// The provider's SSE data: the delivered one unless a note was added.
+    pub fn provider_sse_data(&self) -> Option<&str> {
+        match &self.provider_original {
+            Some(original) => original.sse_data.as_deref(),
+            None => self.sse_data.as_deref(),
         }
     }
 }

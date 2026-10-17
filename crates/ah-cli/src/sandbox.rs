@@ -2002,7 +2002,7 @@ impl SandboxRunArgs {
             // lives until the workload exits, when it is dropped with this
             // scope.
             let mut ipc_endpoint_dirs = ah_endpoint_dirs_from_env();
-            let notification_drain_endpoint = bind_sandbox_drain_endpoint(
+            let notification_drain_endpoints = bind_sandbox_drain_endpoints(
                 workload_session_id.as_deref(),
                 notification_drain_org.as_deref(),
                 notification_drain_database.as_deref(),
@@ -2013,6 +2013,7 @@ impl SandboxRunArgs {
             // start` reads as its own.
             env_vars.retain(|(key, _)| {
                 key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET
+                    && key != crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID
                     && key != crate::notification_drain::ENV_SANDBOX_SESSION_ID
             });
@@ -2024,14 +2025,14 @@ impl SandboxRunArgs {
                 env_vars.retain(|(key, _)| key != "AH_SESSION_ID");
                 env_vars.push(("AH_SESSION_ID".to_string(), session.to_string()));
             }
-            if let Some(endpoint) = notification_drain_endpoint.as_ref() {
+            for endpoint in &notification_drain_endpoints {
                 ipc_endpoint_dirs.push(endpoint.socket_dir().to_path_buf());
-                env_vars.extend(
-                    endpoint
-                        .handoff_environment()
-                        .into_iter()
-                        .map(|(key, value)| (key.to_string(), value)),
-                );
+                for (key, value) in endpoint.handoff_environment() {
+                    // Both endpoints name the same session; it is set once.
+                    if !env_vars.iter().any(|(existing, _)| existing == key) {
+                        env_vars.push((key.to_string(), value));
+                    }
+                }
             }
 
             // Use the new SandboxArgs struct instead of deprecated function
@@ -4664,18 +4665,26 @@ pub(crate) fn ah_endpoint_dirs_from_env() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Bind the notification drain endpoint for the sandboxed workload's session,
-/// when there is one (`crate::notification_drain::sandbox_drain_scope`).
+/// Bind the notification drain endpoints for the sandboxed workload's
+/// session, when there is one (`crate::notification_drain::sandbox_drain_scope`):
+/// the hook's (`native-hook`, M4) and the Active Proxy note's
+/// (`proxy-inject`, M5), each scoped to the session and its own reader. A
+/// nested `ah agent start` uses whichever its session's tier needs — the
+/// hook's for an agent with a verified hook, the note's for a
+/// transparent-capture proxy running in here with an agent of the
+/// `proxy-inject` tier — and the other stays idle; neither can drain another
+/// session's queue or the other's reader.
 ///
 /// Never fails the sandbox: no session means no endpoint (logged at `debug`),
-/// and a bind failure is logged at `warn` — the workload's hook then keeps the
+/// and a bind failure is logged at `warn` — the reader inside then keeps the
 /// database route, which the static posture denies.
 #[cfg(target_os = "linux")]
-fn bind_sandbox_drain_endpoint(
+fn bind_sandbox_drain_endpoints(
     session_flag: Option<&str>,
     org_flag: Option<&str>,
     database_flag: Option<&Path>,
-) -> Option<crate::notification_drain::NotificationDrainEndpoint> {
+) -> Vec<crate::notification_drain::NotificationDrainEndpoint> {
+    use crate::notification_drain::{DrainReader, NotificationDrainEndpoint};
     let Some(scope) = crate::notification_drain::sandbox_drain_scope(
         |name| std::env::var(name).ok(),
         session_flag,
@@ -4694,32 +4703,38 @@ fn bind_sandbox_drain_endpoint(
             "no session was declared for the sandboxed workload (--session-id), or a sandbox job \
              carries no authenticated scope, so no notification drain endpoint is bound"
         );
-        return None;
+        return Vec::new();
     };
-    let session_id = scope.session_id.clone();
-    match crate::notification_drain::NotificationDrainEndpoint::bind(scope) {
-        Ok(endpoint) => {
-            tracing::info!(
-                component = "ah-cli",
-                operation = "notification_drain",
-                session_id = %session_id,
-                socket_dir = %endpoint.socket_dir().display(),
-                "hosting the session's notification drain endpoint outside the sandbox; its \
-                 directory is carried in read-only"
-            );
-            Some(endpoint)
-        }
-        Err(error) => {
-            tracing::warn!(
-                component = "ah-cli",
-                operation = "notification_drain",
-                session_id = %session_id,
-                "could not bind the notification drain endpoint; a hook inside keeps the \
-                 database route, which a static sandbox denies: {error:#}"
-            );
-            None
+    let mut endpoints = Vec::new();
+    for reader in [DrainReader::Hook, DrainReader::ProxyInject] {
+        let scope = scope.with_reader(reader);
+        let session_id = scope.session_id.clone();
+        match NotificationDrainEndpoint::bind(scope) {
+            Ok(endpoint) => {
+                tracing::info!(
+                    component = "ah-cli",
+                    operation = "notification_drain",
+                    session_id = %session_id,
+                    reader = reader.name(),
+                    socket_dir = %endpoint.socket_dir().display(),
+                    "hosting the session's notification drain endpoint outside the sandbox; its \
+                     directory is carried in read-only"
+                );
+                endpoints.push(endpoint);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-cli",
+                    operation = "notification_drain",
+                    session_id = %session_id,
+                    reader = reader.name(),
+                    "could not bind the notification drain endpoint; its reader inside keeps the \
+                     database route, which a static sandbox denies: {error:#}"
+                );
+            }
         }
     }
+    endpoints
 }
 
 // New API with single config struct to reduce argument count
@@ -9240,6 +9255,46 @@ mod tests {
         println!("   3. Provider selection logic routes correctly");
         println!(
             "   Note: Full AgentHarborFS execution requires compiled agentharborfs feature and proper permissions"
+        );
+    }
+
+    /// Agent Notification Channel M5: for a declared session, `ah sandbox`
+    /// hosts one drain endpoint per reader — the hook's and the Active Proxy
+    /// note's — each handed down under its own variable, so a nested launch
+    /// can use the one its session's tier needs. No declared session, none.
+    ///
+    /// Fails if the note's endpoint is not hosted (a statically sandboxed
+    /// proxy is left with only the denied database write) or shares the
+    /// hook's hand-off variable.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    /// @tag unit
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
+        use crate::notification_drain::{
+            DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+        };
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let database = scratch.path().join("daemon.sqlite");
+        let endpoints =
+            bind_sandbox_drain_endpoints(Some("ses_m5"), Some("org_a"), Some(&database));
+        let readers: Vec<_> = endpoints.iter().map(|endpoint| endpoint.reader()).collect();
+        assert_eq!(readers, [DrainReader::Hook, DrainReader::ProxyInject]);
+        let variables: Vec<_> =
+            endpoints.iter().map(|endpoint| endpoint.handoff_environment()[0].0).collect();
+        assert_eq!(
+            variables,
+            [
+                ENV_NOTIFICATION_DRAIN_SOCKET,
+                ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
+            ]
+        );
+        assert_ne!(endpoints[0].socket_path(), endpoints[1].socket_path());
+        assert!(
+            bind_sandbox_drain_endpoints(None, Some("org_a"), Some(&database)).is_empty(),
+            "no declared session, no endpoint"
         );
     }
 }

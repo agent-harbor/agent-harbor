@@ -180,3 +180,296 @@ async fn positions_are_per_reader_and_per_organization() {
         "an organization drains only its own queue"
     );
 }
+
+/// A peek hands over the next batch without consuming it, and the
+/// compare-and-set that claims it succeeds for exactly one of two claimants
+/// that peeked the same position (milestone M5's proxy note). Moving the
+/// position back returns the batch to the queue, and only from the position
+/// the claimant left.
+#[tokio::test]
+async fn a_peeked_batch_is_claimed_at_most_once() {
+    const PROXY: &str = "proxy-inject";
+    let mut log = TestLog::new("reader-cursor-peek-claim");
+    let harness = QueueHarness::with_allowlist(allowlist()).await;
+    append(&harness.queue, ORG, "first").await;
+    append(&harness.queue, ORG, "second").await;
+    append(&harness.queue, ORG, "third").await;
+
+    let first = harness.queue.peek_for_reader(ORG, SESSION, PROXY, 2).await.expect("peek");
+    let again = harness.queue.peek_for_reader(ORG, SESSION, PROXY, 2).await.expect("peek");
+    log.record(format!("{first:?}\n{again:?}"));
+    assert_eq!(first, again, "a peek consumes nothing");
+    assert_eq!(first.cursor, 0);
+    assert_eq!(
+        first.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(first.remaining, 1);
+
+    let won = harness
+        .queue
+        .advance_reader_cursor(ORG, SESSION, PROXY, 0, 2)
+        .await
+        .expect("cas");
+    let lost = harness
+        .queue
+        .advance_reader_cursor(ORG, SESSION, PROXY, 0, 2)
+        .await
+        .expect("cas");
+    assert!(won, "the first claim of a peeked position wins");
+    assert!(!lost, "a second claim of the same position must lose");
+    let next = harness.queue.peek_for_reader(ORG, SESSION, PROXY, 8).await.expect("peek");
+    assert_eq!(next.cursor, 2);
+    assert_eq!(
+        next.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![3]
+    );
+
+    // Undo the claim: only from where the claimant left the position.
+    assert!(
+        !harness
+            .queue
+            .advance_reader_cursor(ORG, SESSION, PROXY, 1, 0)
+            .await
+            .expect("cas")
+    );
+    assert!(
+        harness
+            .queue
+            .advance_reader_cursor(ORG, SESSION, PROXY, 2, 0)
+            .await
+            .expect("cas")
+    );
+    let back = harness.queue.peek_for_reader(ORG, SESSION, PROXY, 8).await.expect("peek");
+    assert_eq!(
+        back.events.len(),
+        3,
+        "an undone claim returns its events to the queue"
+    );
+
+    // Positions stay per reader and per organization.
+    let hook = harness.queue.peek_for_reader(ORG, SESSION, READER, 8).await.expect("peek");
+    assert_eq!(hook.cursor, 0, "another reader's position is untouched");
+    let other = harness.queue.peek_for_reader(OTHER_ORG, SESSION, PROXY, 8).await.expect("peek");
+    assert!(
+        other.events.is_empty(),
+        "another organization's queue is empty"
+    );
+}
+
+/// M5: the Active Proxy note and the session's own `ah agent monitor` deliver
+/// into the same agent, so a claim is refused while the monitor is attached
+/// (checked inside the claim's write transaction), and the note's next batch
+/// skips what the monitor has written out — even after the monitor withdrew.
+#[tokio::test]
+async fn a_claim_defers_to_the_sessions_own_monitor_and_skips_what_it_delivered() {
+    use ah_notification_routing::{ClaimOutcome, MONITOR_DELIVERED_READER, MonitorPresence};
+    const PROXY: &str = "proxy-inject";
+    let mut log = TestLog::new("reader-cursor-claim-defers-to-monitor");
+    let harness = QueueHarness::with_allowlist(allowlist()).await;
+    for summary in ["one", "two", "three", "four"] {
+        append(&harness.queue, ORG, summary).await;
+    }
+    let presence = MonitorPresence::new(harness.store.pool().clone());
+    presence
+        .heartbeat(ORG, SESSION, 2, chrono::Utc::now())
+        .await
+        .expect("heartbeat");
+
+    let peek = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, PROXY, &[MONITOR_DELIVERED_READER], 8)
+        .await
+        .expect("peek");
+    log.record(format!("{peek:?}"));
+    assert_eq!(peek.cursor, 0, "the note's own position");
+    assert_eq!(
+        peek.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![3, 4],
+        "what the monitor wrote out is skipped"
+    );
+    let refused = harness
+        .queue
+        .claim_unless_monitor_attached(
+            ORG,
+            SESSION,
+            PROXY,
+            ah_notification_routing::BatchClaim::of(&peek, 4),
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("claim");
+    assert_eq!(
+        refused,
+        ClaimOutcome::MonitorAttached,
+        "an attached monitor delivers"
+    );
+
+    presence.withdraw(ORG, SESSION).await.expect("withdraw");
+    let after = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, PROXY, &[MONITOR_DELIVERED_READER], 8)
+        .await
+        .expect("peek");
+    assert_eq!(
+        after.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![3, 4],
+        "the monitor's high-water mark outlives its withdrawal"
+    );
+    let claimed = harness
+        .queue
+        .claim_unless_monitor_attached(
+            ORG,
+            SESSION,
+            PROXY,
+            ah_notification_routing::BatchClaim::of(&after, 4),
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("claim");
+    assert_eq!(claimed, ClaimOutcome::Claimed);
+    assert_eq!(
+        harness.queue.reader_position(ORG, SESSION, PROXY).await.expect("position"),
+        4
+    );
+}
+
+/// M5: a claim is checked against what the session's own monitor delivered
+/// **since the peek**, inside the claim's write transaction. A monitor that
+/// attached, wrote part of the peeked batch out and withdrew between the
+/// note's peek and its claim leaves no fresh heartbeat behind, so only its
+/// delivery record can refuse the claim.
+///
+/// Fails if the claim trusts the floor the peek saw (the note would deliver
+/// events 1–2 the monitor already wrote out).
+#[tokio::test]
+async fn a_claim_loses_to_a_monitor_that_delivered_part_of_the_batch_after_the_peek() {
+    use ah_notification_routing::{
+        BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER, MonitorPresence,
+    };
+    const PROXY: &str = "proxy-inject";
+    let mut log = TestLog::new("reader-cursor-claim-after-monitor-delivered");
+    let harness = QueueHarness::with_allowlist(allowlist()).await;
+    for summary in ["one", "two", "three", "four"] {
+        append(&harness.queue, ORG, summary).await;
+    }
+    let stale = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, PROXY, &[MONITOR_DELIVERED_READER], 8)
+        .await
+        .expect("peek");
+    assert_eq!((stale.cursor, stale.start), (0, 0));
+
+    // The monitor attaches, records that it writes events 1–2 out, exits.
+    let presence = MonitorPresence::new(harness.store.pool().clone());
+    let note_position = presence
+        .record_delivery(ORG, SESSION, PROXY, 2, chrono::Utc::now())
+        .await
+        .expect("record delivery");
+    assert_eq!(note_position, 0, "the note had delivered nothing");
+    presence.withdraw(ORG, SESSION).await.expect("withdraw");
+
+    let outcome = harness
+        .queue
+        .claim_unless_monitor_attached(
+            ORG,
+            SESSION,
+            PROXY,
+            BatchClaim::of(&stale, 4),
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("claim");
+    log.record(format!("stale claim: {outcome:?}"));
+    assert_eq!(
+        outcome,
+        ClaimOutcome::Lost,
+        "the monitor wrote part of the peeked batch out"
+    );
+    assert_eq!(
+        harness.queue.reader_position(ORG, SESSION, PROXY).await.expect("position"),
+        0
+    );
+
+    let fresh = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, PROXY, &[MONITOR_DELIVERED_READER], 8)
+        .await
+        .expect("peek");
+    assert_eq!(
+        fresh.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    let outcome = harness
+        .queue
+        .claim_unless_monitor_attached(
+            ORG,
+            SESSION,
+            PROXY,
+            BatchClaim::of(&fresh, 4),
+            chrono::Utc::now(),
+        )
+        .await
+        .expect("claim");
+    assert_eq!(outcome, ClaimOutcome::Claimed);
+
+    // And the monitor's next record learns the note's position, in the same
+    // transaction, so it writes nothing the note claimed.
+    let note_position = presence
+        .record_delivery(ORG, SESSION, PROXY, 4, chrono::Utc::now())
+        .await
+        .expect("record delivery");
+    assert_eq!(note_position, 4);
+}
+
+/// M5: after the session's monitor bootstrap started a monitor, a claim is
+/// refused until some monitor of the session has recorded a delivery — a
+/// monitor in a sandbox that denies it the database write streams every event
+/// without ever recording presence. Once a monitor has recorded one and gone,
+/// the note resumes.
+///
+/// Fails if a bootstrapped session with no recorded monitor is noted (the
+/// note and the unrecorded monitor would both deliver every event).
+#[tokio::test]
+async fn a_claim_after_the_monitor_bootstrap_waits_for_a_recorded_monitor() {
+    use ah_notification_routing::{
+        BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER, MonitorPresence,
+    };
+    const PROXY: &str = "proxy-inject";
+    let mut log = TestLog::new("reader-cursor-claim-after-bootstrap");
+    let harness = QueueHarness::with_allowlist(allowlist()).await;
+    append(&harness.queue, ORG, "one").await;
+    let peek = harness
+        .queue
+        .peek_for_reader_above(ORG, SESSION, PROXY, &[MONITOR_DELIVERED_READER], 8)
+        .await
+        .expect("peek");
+    let claim = BatchClaim {
+        after_monitor_bootstrap: true,
+        ..BatchClaim::of(&peek, 1)
+    };
+    let outcome = harness
+        .queue
+        .claim_unless_monitor_attached(ORG, SESSION, PROXY, claim, chrono::Utc::now())
+        .await
+        .expect("claim");
+    log.record(format!("before any monitor record: {outcome:?}"));
+    assert_eq!(outcome, ClaimOutcome::MonitorAttached);
+
+    let presence = MonitorPresence::new(harness.store.pool().clone());
+    presence
+        .record_delivery(ORG, SESSION, PROXY, 0, chrono::Utc::now())
+        .await
+        .expect("record");
+    presence.withdraw(ORG, SESSION).await.expect("withdraw");
+    let outcome = harness
+        .queue
+        .claim_unless_monitor_attached(ORG, SESSION, PROXY, claim, chrono::Utc::now())
+        .await
+        .expect("claim");
+    assert_eq!(
+        outcome,
+        ClaimOutcome::Claimed,
+        "the recorded monitor is gone"
+    );
+}

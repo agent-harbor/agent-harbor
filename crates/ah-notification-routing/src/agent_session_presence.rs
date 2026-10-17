@@ -52,6 +52,13 @@ use crate::agent_event_queue::QueueError;
 /// under in `agent_session_reader_cursors`.
 pub const MONITOR_READER: &str = "monitor";
 
+/// The reader row that keeps the furthest event the session's own monitor
+/// has **ever** written out. Unlike the [`MONITOR_READER`] row it survives the
+/// monitor's exit ([`MonitorPresence::withdraw`]), so another reader that
+/// delivers into the same agent — the Active Proxy note — can skip what the
+/// monitor already delivered even after the monitor is gone.
+pub const MONITOR_DELIVERED_READER: &str = "monitor-delivered";
+
 /// How often an attached monitor refreshes its presence.
 pub const MONITOR_PRESENCE_HEARTBEAT: Duration = Duration::from_secs(5);
 
@@ -112,7 +119,75 @@ impl MonitorPresence {
         .bind(now.to_rfc3339())
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            "INSERT INTO agent_session_reader_cursors \
+             (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
+             ON CONFLICT (org_id, session_id, reader) DO UPDATE SET \
+             last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(MONITOR_DELIVERED_READER)
+        .bind(i64::try_from(position).unwrap_or(i64::MAX))
+        .bind(now.to_rfc3339())
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    /// Record, before the session's own monitor writes events out through
+    /// `through`, that it is alive and is about to deliver them — and learn,
+    /// in the same write transaction, how far the Active Proxy note
+    /// (`reader`, the `proxy-inject` reader) has already delivered into the
+    /// same agent. The monitor writes only events past that position.
+    ///
+    /// One write transaction, writes first (so it holds SQLite's writer lock
+    /// before it reads), is what makes this exact against the note's claim
+    /// (`AgentEventQueue::claim_unless_monitor_attached`), which checks this
+    /// record in a write transaction of its own: whichever commits second
+    /// sees the other. A claim that won is skipped here; a record that won
+    /// refuses the claim. Neither side relies on the heartbeat being fresh,
+    /// so a monitor stalled past [`MONITOR_PRESENCE_TTL`] still never writes
+    /// an event the note delivered meanwhile.
+    pub async fn record_delivery(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        through: EventId,
+        now: DateTime<Utc>,
+    ) -> Result<EventId, QueueError> {
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
+        let stamp = now.to_rfc3339();
+        let mut tx = self.pool.begin().await?;
+        for row in [MONITOR_READER, MONITOR_DELIVERED_READER] {
+            sqlx::query(
+                "INSERT INTO agent_session_reader_cursors \
+                 (org_id, session_id, reader, last_id, updated_at) VALUES (?, ?, ?, ?, ?) \
+                 ON CONFLICT (org_id, session_id, reader) DO UPDATE SET \
+                 last_id = MAX(last_id, excluded.last_id), updated_at = excluded.updated_at",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(row)
+            .bind(through)
+            .bind(&stamp)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let delivered: Option<i64> = sqlx::query_scalar(
+            "SELECT last_id FROM agent_session_reader_cursors \
+             WHERE org_id = ? AND session_id = ? AND reader = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(reader)
+        .fetch_optional(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(delivered
+            .and_then(|last| EventId::try_from(last).ok())
+            .unwrap_or(crate::agent_event::NO_EVENT_SEEN))
     }
 
     /// Withdraw the session's monitor presence, when that monitor exits. If a
@@ -149,15 +224,18 @@ impl MonitorPresence {
         .bind(MONITOR_READER)
         .fetch_optional(&self.pool)
         .await?;
-        let Some(updated_at) = updated_at else {
-            return Ok(false);
-        };
-        let Ok(updated_at) = DateTime::parse_from_rfc3339(&updated_at) else {
-            return Ok(false);
-        };
-        let age = now.signed_duration_since(updated_at.with_timezone(&Utc));
-        let ttl = chrono::Duration::from_std(MONITOR_PRESENCE_TTL).unwrap_or(chrono::Duration::MAX);
-        // A heartbeat from the future (clock skew between writers) is fresh.
-        Ok(age <= ttl)
+        Ok(updated_at.is_some_and(|updated_at| heartbeat_is_fresh(&updated_at, now)))
     }
+}
+
+/// Whether a presence heartbeat stamped `updated_at` is younger than
+/// [`MONITOR_PRESENCE_TTL`] at `now`. A stamp that does not parse cannot prove
+/// a live reader; one from the future (clock skew between writers) is fresh.
+pub(crate) fn heartbeat_is_fresh(updated_at: &str, now: DateTime<Utc>) -> bool {
+    let Ok(updated_at) = DateTime::parse_from_rfc3339(updated_at) else {
+        return false;
+    };
+    let age = now.signed_duration_since(updated_at.with_timezone(&Utc));
+    let ttl = chrono::Duration::from_std(MONITOR_PRESENCE_TTL).unwrap_or(chrono::Duration::MAX);
+    age <= ttl
 }

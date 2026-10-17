@@ -51,7 +51,7 @@ use failure_log::FailureLog;
 
 use ah_agents::notification_capability::MAX_EVENTS_PER_DELIVERY;
 use ah_cli::notification_drain::{
-    DrainResponse, NotificationDrainEndpoint, NotificationDrainScope, QueueDrain,
+    DrainReader, DrainResponse, NotificationDrainEndpoint, NotificationDrainScope, QueueDrain,
     drain_session_queue, request_drain,
 };
 use ah_notification_routing::{
@@ -78,10 +78,8 @@ const AH: &str = env!("CARGO_BIN_EXE_ah");
 /// instead of hiding it behind its private `/tmp`: the regression is the
 /// *write* being denied, not the file being invisible.
 struct Ledger {
-    /// The scratch directory `database` lives in. Held, not read: dropping
-    /// it deletes the directory, so it must outlive every test on every
-    /// platform, while the only read (`dir`) is Linux-only.
-    #[allow(dead_code)]
+    /// The scratch directory `database` lives in; dropping it deletes the
+    /// directory, so it outlives every test.
     root: tempfile::TempDir,
     database: PathBuf,
     store: NotificationStore,
@@ -142,17 +140,27 @@ impl Ledger {
             .id
     }
 
-    /// Bind the production endpoint for `session_id` in `org_id`.
+    /// Bind the production hook endpoint for `session_id` in `org_id`.
     fn bind(&self, session_id: &str, org_id: &str) -> NotificationDrainEndpoint {
-        NotificationDrainEndpoint::bind(NotificationDrainScope {
-            session_id: session_id.to_string(),
-            org_id: org_id.to_string(),
-            database: self.database.clone(),
-        })
+        self.bind_for(session_id, org_id, DrainReader::Hook)
+    }
+
+    /// Bind the production endpoint of `reader` for `session_id` in `org_id`.
+    fn bind_for(
+        &self,
+        session_id: &str,
+        org_id: &str,
+        reader: DrainReader,
+    ) -> NotificationDrainEndpoint {
+        NotificationDrainEndpoint::bind(NotificationDrainScope::new(
+            session_id,
+            org_id,
+            self.database.clone(),
+            reader,
+        ))
         .expect("bind the production drain endpoint")
     }
 
-    #[cfg(target_os = "linux")]
     fn dir(&self, name: &str) -> PathBuf {
         let path = self.root.path().join(name);
         std::fs::create_dir_all(&path).expect("create a scratch directory");
@@ -764,4 +772,692 @@ async fn raw_exchange(socket: &Path, line: &str) -> String {
     let mut answer = String::new();
     BufReader::new(reader).read_line(&mut answer).await.expect("read the answer");
     answer
+}
+
+/// Agent Notification Channel M5: an Active Proxy note whose proxy runs inside
+/// the agent's sandbox claims its events through a `proxy-inject` drain
+/// endpoint bound outside. The proxy's view of the daemon database here is
+/// one it cannot open at all — inside a static sandbox the cursor write is
+/// denied, which leaves the proxy no database route either — so a delivered
+/// note can only have come through the endpoint. The note carries the events,
+/// is recorded with `route: endpoint`, and the endpoint's reader is the
+/// `proxy-inject` one: the hook's position is untouched. The control, with the
+/// same view and no endpoint, delivers nothing and the events stay queued; and
+/// an endpoint that is gone sends the proxy back to the database route, as it
+/// does the hook.
+///
+/// Fails if the note ignores its endpoint (the control's result, no note), if
+/// the endpoint drains the hook's reader instead of the note's, or if an
+/// unreachable endpoint is not answered by the database route.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag integration
+#[tokio::test]
+async fn test_a_sandboxed_proxy_note_claims_through_its_drain_endpoint() {
+    use ah_domain_types::proxy_note::{PROXY_INJECT_READER, ProxyNoteSpec};
+    use llm_api_proxy::notification_injection::{NoteInjector, NoteWire, note_complete_body};
+    use std::sync::Arc;
+
+    let mut log = FailureLog::new("notification_drain_endpoint", "proxy-note-endpoint");
+    let ledger = Ledger::new().await;
+    let session = "ses-sandboxed-proxy";
+    ledger.record_session(session, ORG).await;
+    let first = ledger.append(ORG, session, "review run_1 finished").await;
+    let second = ledger.append(ORG, session, "review run_2 finished").await;
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::ProxyInject);
+    let unusable = ledger.root.path().join("not-visible-in-the-sandbox").join("daemon.sqlite");
+    let ledger_dir = ledger.dir("capture");
+    let spec = |database: PathBuf, endpoint: Option<PathBuf>, ledger_file: &str| ProxyNoteSpec {
+        agent: "goose".into(),
+        agent_version: None,
+        session_id: session.into(),
+        org_id: ORG.into(),
+        database,
+        ledger: Some(ledger_dir.join(ledger_file)),
+        endpoint,
+    };
+    let body = serde_json::json!({
+        "id": "msg_provider", "type": "message", "role": "assistant", "model": "m",
+        "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+        "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string();
+    let note_of = |noted: &[u8]| -> Option<String> {
+        let message: serde_json::Value = serde_json::from_slice(noted).expect("JSON");
+        message["content"].as_array()?.get(1)?["text"].as_str().map(str::to_string)
+    };
+
+    // Control: no endpoint, no usable database: nothing is delivered.
+    let control = Arc::new(
+        NoteInjector::new(spec(unusable.clone(), None, "control.jsonl")).expect("injector"),
+    );
+    let noted =
+        note_complete_body(control, NoteWire::AnthropicMessages, false, body.as_bytes()).await;
+    log.note(&format!("control: {noted:?}"));
+    assert!(
+        noted.is_none(),
+        "without its endpoint the proxy has no way to claim the events"
+    );
+
+    // Through the endpoint.
+    let through = Arc::new(
+        NoteInjector::new(spec(
+            unusable.clone(),
+            Some(endpoint.socket_path().to_path_buf()),
+            "synthesized-turns.jsonl",
+        ))
+        .expect("injector"),
+    );
+    let noted = note_complete_body(through, NoteWire::AnthropicMessages, false, body.as_bytes())
+        .await
+        .expect("the note is delivered through the endpoint");
+    let note = note_of(&noted).expect("a trailing note block");
+    log.note(&format!("note: {note}"));
+    assert!(
+        note.contains(&format!("[event {first}]")) && note.contains(&format!("[event {second}]")),
+        "{note}"
+    );
+    let record: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(ledger_dir.join("synthesized-turns.jsonl"))
+            .expect("ledger")
+            .lines()
+            .next()
+            .expect("one record"),
+    )
+    .expect("JSON");
+    assert_eq!(record["route"], "endpoint");
+    assert_eq!(
+        record["notification_ids"],
+        serde_json::json!([first, second])
+    );
+
+    // The endpoint advanced the note's reader, never the hook's.
+    let store = &ledger.store;
+    let queue = AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new());
+    let proxy = queue
+        .peek_for_reader(ORG, session, PROXY_INJECT_READER, 10)
+        .await
+        .expect("peek");
+    assert!(
+        proxy.events.is_empty(),
+        "the note's events are claimed: {proxy:?}"
+    );
+    let hook = queue.peek_for_reader(ORG, session, "native-hook", 10).await.expect("peek");
+    assert_eq!(hook.events.len(), 2, "the hook's position is untouched");
+
+    // An endpoint that is gone: the database route answers instead.
+    let third = ledger.append(ORG, session, "review run_3 finished").await;
+    let gone = ledger.root.path().join("gone").join("drain.sock");
+    let fallback = Arc::new(
+        NoteInjector::new(spec(ledger.database.clone(), Some(gone), "fallback.jsonl"))
+            .expect("injector"),
+    );
+    let noted = note_complete_body(
+        fallback,
+        NoteWire::AnthropicMessages,
+        false,
+        body.as_bytes(),
+    )
+    .await
+    .expect("an unreachable endpoint falls back to the database");
+    let note = note_of(&noted).expect("a trailing note block");
+    assert!(note.contains(&format!("[event {third}]")), "{note}");
+    drop(endpoint);
+}
+
+/// M5: the proxy note's endpoint speaks its two phases and nothing else, over
+/// the real socket. A single-shot drain is refused (that is the hook's); a
+/// peek hands the batch over without consuming it; a claim may only take
+/// events of the batch a peek shows, from the position it showed; a release
+/// may only undo the last claim the endpoint granted, once; a request naming a
+/// session is refused; and the hook's endpoint refuses every phase.
+///
+/// Fails if a holder of the endpoint can skip ahead past events it was not
+/// shown, rewind past its own claim, or reach another reader or session.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag security
+/// @tag integration
+#[tokio::test]
+async fn test_a_proxy_note_endpoint_admits_only_its_own_two_phases() {
+    use ah_cli::notification_drain::{ClaimAnswer, DrainOp, DrainRequest, exchange};
+    let mut log = FailureLog::new("notification_drain_endpoint", "proxy-note-phases");
+    let ledger = Ledger::new().await;
+    let session = "ses-two-phase";
+    ledger.record_session(session, ORG).await;
+    let mut ids = Vec::new();
+    for summary in ["one", "two", "three"] {
+        ids.push(ledger.append(ORG, session, summary).await);
+    }
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::ProxyInject);
+    let socket = endpoint.socket_path().to_path_buf();
+    let ask = |request: DrainRequest| {
+        let socket = socket.clone();
+        async move { exchange(&socket, &request).await.expect("an answer") }
+    };
+    let refused = |response: &DrainResponse| matches!(response, DrainResponse::Refused { .. });
+
+    let single = request_drain(&socket).await.expect("an answer");
+    log.note(&format!("single-shot -> {single:?}"));
+    assert!(
+        refused(&single),
+        "the note's endpoint never drains in one shot"
+    );
+    for forged in [
+        r#"{"protocol":1,"op":"peek","session_id":"ses-other"}"#,
+        r#"{"protocol":1,"op":"peek","reader":"native-hook"}"#,
+        r#"{"protocol":1,"op":"claim","from":0}"#,
+        r#"{"protocol":1,"op":"peek","from":0,"to":3}"#,
+    ] {
+        let answer: DrainResponse =
+            serde_json::from_str(raw_exchange(&socket, forged).await.trim()).expect("one response");
+        assert!(refused(&answer), "{forged} must be refused: {answer:?}");
+    }
+
+    let peek = ask(DrainRequest::phase(DrainOp::Peek, None, None)).await;
+    log.note(&format!("peek -> {peek:?}"));
+    let DrainResponse::Peeked {
+        cursor, notices, ..
+    } = peek
+    else {
+        panic!("a peek answers with the batch: {peek:?}");
+    };
+    assert_eq!(cursor, 0);
+    assert_eq!(notices.iter().map(|n| n.id).collect::<Vec<_>>(), ids);
+    let again = ask(DrainRequest::phase(DrainOp::Peek, None, None)).await;
+    assert!(
+        matches!(again, DrainResponse::Peeked { ref notices, .. } if notices.len() == 3),
+        "a peek consumes nothing"
+    );
+
+    let beyond = ask(DrainRequest::phase(
+        DrainOp::Claim,
+        Some(0),
+        Some(ids[2] + 10),
+    ))
+    .await;
+    assert!(
+        refused(&beyond),
+        "a claim past the shown batch is refused: {beyond:?}"
+    );
+    let stale = ask(DrainRequest::phase(DrainOp::Claim, Some(1), Some(ids[2]))).await;
+    assert_eq!(
+        stale,
+        DrainResponse::Claimed {
+            outcome: ClaimAnswer::Lost
+        }
+    );
+    let unclaimed = ask(DrainRequest::phase(DrainOp::Release, Some(ids[1]), Some(0))).await;
+    assert!(
+        refused(&unclaimed),
+        "nothing was claimed, so nothing may be released"
+    );
+
+    let claimed = ask(DrainRequest::phase(DrainOp::Claim, Some(0), Some(ids[1]))).await;
+    assert_eq!(
+        claimed,
+        DrainResponse::Claimed {
+            outcome: ClaimAnswer::Claimed
+        }
+    );
+    let wrong = ask(DrainRequest::phase(DrainOp::Release, Some(ids[2]), Some(0))).await;
+    assert!(
+        refused(&wrong),
+        "only the last claim may be released: {wrong:?}"
+    );
+    let released = ask(DrainRequest::phase(DrainOp::Release, Some(ids[1]), Some(0))).await;
+    assert_eq!(released, DrainResponse::Released { released: true });
+    let twice = ask(DrainRequest::phase(DrainOp::Release, Some(ids[1]), Some(0))).await;
+    assert!(refused(&twice), "a claim is released once");
+    let after = ask(DrainRequest::phase(DrainOp::Peek, None, None)).await;
+    assert!(
+        matches!(after, DrainResponse::Peeked { cursor: 0, ref notices, .. } if notices.len() == 3),
+        "the released batch is queued again: {after:?}"
+    );
+
+    let hook = ledger.bind(session, ORG);
+    let phased = exchange(
+        hook.socket_path(),
+        &DrainRequest::phase(DrainOp::Peek, None, None),
+    )
+    .await
+    .expect("an answer");
+    assert!(
+        refused(&phased),
+        "the hook's endpoint admits no phase: {phased:?}"
+    );
+}
+
+/// M5: the proxy note's endpoint claims only the batch it last **showed**,
+/// and judges the claim against what the session's own monitor delivered
+/// since: a claim with no peek before it is refused; a monitor that wrote
+/// part of the shown batch out (and withdrew, leaving no heartbeat) between
+/// the peek and the claim makes the claim lose, and a fresh peek starts after
+/// what it wrote; a claim flagged as following the monitor bootstrap is
+/// refused while no monitor has recorded a delivery. The hook's endpoint
+/// refuses that flag.
+///
+/// Fails if the endpoint judges a claim against a fresh read instead of the
+/// batch it showed (the note would deliver what the monitor wrote out).
+#[tokio::test]
+async fn test_a_proxy_note_endpoint_claims_only_what_it_showed_and_what_no_monitor_delivered() {
+    use ah_cli::notification_drain::{ClaimAnswer, DrainOp, DrainRequest, exchange};
+    use ah_notification_routing::MonitorPresence;
+    let mut log = FailureLog::new("notification_drain_endpoint", "proxy-note-shown-batch");
+    let ledger = Ledger::new().await;
+    let session = "ses-shown-batch";
+    ledger.record_session(session, ORG).await;
+    let mut ids = Vec::new();
+    for summary in ["one", "two", "three"] {
+        ids.push(ledger.append(ORG, session, summary).await);
+    }
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::ProxyInject);
+    let socket = endpoint.socket_path().to_path_buf();
+    let ask = |request: DrainRequest| {
+        let socket = socket.clone();
+        async move { exchange(&socket, &request).await.expect("an answer") }
+    };
+    let refused = |response: &DrainResponse| matches!(response, DrainResponse::Refused { .. });
+
+    let unshown = ask(DrainRequest::phase(DrainOp::Claim, Some(0), Some(ids[0]))).await;
+    log.note(&format!("claim before any peek -> {unshown:?}"));
+    assert!(
+        refused(&unshown),
+        "nothing was shown, so nothing may be claimed"
+    );
+
+    let peek = ask(DrainRequest::phase(DrainOp::Peek, None, None)).await;
+    assert!(
+        matches!(
+            peek,
+            DrainResponse::Peeked {
+                cursor: 0,
+                start: 0,
+                ..
+            }
+        ),
+        "{peek:?}"
+    );
+    let presence = MonitorPresence::new(ledger.store.pool().clone());
+    presence
+        .record_delivery(ORG, session, "proxy-inject", ids[0], chrono::Utc::now())
+        .await
+        .expect("the monitor records its delivery");
+    presence.withdraw(ORG, session).await.expect("withdraw");
+    let stale = ask(DrainRequest::phase(DrainOp::Claim, Some(0), Some(ids[2]))).await;
+    log.note(&format!(
+        "claim after the monitor wrote event 1 -> {stale:?}"
+    ));
+    assert_eq!(
+        stale,
+        DrainResponse::Claimed {
+            outcome: ClaimAnswer::Lost
+        },
+        "the monitor wrote part of the shown batch out"
+    );
+    let fresh = ask(DrainRequest::phase(DrainOp::Peek, None, None)).await;
+    let DrainResponse::Peeked { start, notices, .. } = &fresh else {
+        panic!("a peek answers with the batch: {fresh:?}");
+    };
+    assert_eq!(*start, ids[0]);
+    assert_eq!(notices.iter().map(|n| n.id).collect::<Vec<_>>(), ids[1..]);
+    let claimed = ask(DrainRequest::phase(DrainOp::Claim, Some(0), Some(ids[2]))).await;
+    assert_eq!(
+        claimed,
+        DrainResponse::Claimed {
+            outcome: ClaimAnswer::Claimed
+        }
+    );
+
+    // A second session, bootstrapped, whose monitor never recorded anything.
+    let bootstrapped = "ses-shown-batch-bootstrapped";
+    ledger.record_session(bootstrapped, ORG).await;
+    let event = ledger.append(ORG, bootstrapped, "four").await;
+    let endpoint = ledger.bind_for(bootstrapped, ORG, DrainReader::ProxyInject);
+    let peek = exchange(
+        endpoint.socket_path(),
+        &DrainRequest::phase(DrainOp::Peek, None, None),
+    )
+    .await
+    .expect("an answer");
+    assert!(matches!(peek, DrainResponse::Peeked { .. }), "{peek:?}");
+    let mut after_bootstrap = DrainRequest::phase(DrainOp::Claim, Some(0), Some(event));
+    after_bootstrap.after_monitor_bootstrap = true;
+    let deferred = exchange(endpoint.socket_path(), &after_bootstrap).await.expect("an answer");
+    assert_eq!(
+        deferred,
+        DrainResponse::Claimed {
+            outcome: ClaimAnswer::MonitorAttached
+        },
+        "a bootstrapped monitor that recorded nothing may be streaming"
+    );
+
+    let hook = ledger.bind(session, ORG);
+    let mut flagged = DrainRequest::current();
+    flagged.after_monitor_bootstrap = true;
+    let answer = exchange(hook.socket_path(), &flagged).await.expect("an answer");
+    assert!(
+        refused(&answer),
+        "the hook's endpoint drains in one shot only: {answer:?}"
+    );
+}
+
+/// M5: a note the audit ledger cannot record leaves its batch queued, on both
+/// claim routes — the database and the drain endpoint — because the proxy
+/// gives the claim back. The ledger is `/dev/full`, so every append fails
+/// after the claim.
+///
+/// Fails if a failed record keeps the claim (the events would be consumed but
+/// never delivered).
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag integration
+#[tokio::test]
+async fn test_a_note_the_ledger_cannot_record_leaves_its_batch_queued() {
+    use ah_domain_types::proxy_note::{PROXY_INJECT_READER, ProxyNoteSpec};
+    use llm_api_proxy::notification_injection::{NoteInjector, NoteWire, note_complete_body};
+    use std::sync::Arc;
+
+    let mut log = FailureLog::new("notification_drain_endpoint", "proxy-note-ledger-failure");
+    let ledger = Ledger::new().await;
+    let session = "ses-unrecordable";
+    ledger.record_session(session, ORG).await;
+    let event = ledger.append(ORG, session, "review run_1 finished").await;
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::ProxyInject);
+    let body = serde_json::json!({
+        "id": "msg_provider", "type": "message", "role": "assistant", "model": "m",
+        "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn",
+        "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string();
+    let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
+    for (route, endpoint) in [
+        ("database", None),
+        ("endpoint", Some(endpoint.socket_path().to_path_buf())),
+    ] {
+        let injector = Arc::new(
+            NoteInjector::new(ProxyNoteSpec {
+                agent: "goose".into(),
+                agent_version: None,
+                session_id: session.into(),
+                org_id: ORG.into(),
+                database: ledger.database.clone(),
+                ledger: Some(PathBuf::from("/dev/full")),
+                endpoint,
+            })
+            .expect("injector"),
+        );
+        let noted = note_complete_body(
+            injector,
+            NoteWire::AnthropicMessages,
+            false,
+            body.as_bytes(),
+        )
+        .await;
+        log.note(&format!("{route}: {noted:?}"));
+        assert!(
+            noted.is_none(),
+            "{route}: a note that cannot be recorded is not delivered"
+        );
+        let peek = queue.peek_for_reader(ORG, session, PROXY_INJECT_READER, 8).await.expect("peek");
+        assert_eq!(peek.cursor, 0, "{route}: the claim was given back");
+        assert_eq!(
+            peek.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![event],
+            "{route}: the batch stays queued"
+        );
+    }
+}
+
+/// The `llm-api-proxy` binary built from this tree.
+///
+/// Like every helper binary an integration test executes, it is prebuilt by
+/// `just build-rust-test-binaries` (a dependency of the `just test-*`
+/// recipes) and handed in by `scripts/rust-test-binary-env.sh` as
+/// `LLM_API_PROXY_BIN`; a run outside the recipes finds it next to `ah` in the
+/// same target directory. A test never runs `cargo build` itself: inside
+/// `cargo nextest` that contends for the build lock and can rebuild with a
+/// different feature set.
+#[cfg(target_os = "linux")]
+fn llm_api_proxy_binary() -> PathBuf {
+    let proxy = std::env::var_os("LLM_API_PROXY_BIN")
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| Path::new(AH).with_file_name("llm-api-proxy"));
+    assert!(
+        proxy.is_file(),
+        "llm-api-proxy is not built at {}; build the test helpers with `just \
+         build-rust-test-binaries` (the `just test-*` recipes do)",
+        proxy.display()
+    );
+    proxy
+}
+
+/// Run the real transparent-capture proxy (`llm-api-proxy
+/// raw-tls-mitm-launch --proxy-note`) with an agent stand-in as its child,
+/// inside `ah sandbox --mode static --no-escape`, the way a statically
+/// sandboxed `proxy-inject` session runs. The stand-in sends two Anthropic
+/// Messages requests through the proxy and records what it received. The
+/// note spec names the endpoint the sandbox handed down, exactly as the
+/// nested `ah agent start` puts it into the spec.
+#[cfg(target_os = "linux")]
+fn run_proxy_in_static_sandbox(
+    ledger: &Ledger,
+    log: &mut FailureLog,
+    label: &str,
+    declared_session: Option<&str>,
+    session: &str,
+) -> (Vec<String>, usize) {
+    let root = ledger.dir(label);
+    let workspace = root.join("ws");
+    let home = root.join("home");
+    for dir in [&workspace, &home] {
+        std::fs::create_dir_all(dir).expect("create a scratch directory");
+    }
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join("python3"))
+        .find(|candidate| candidate.is_file())
+        .expect("python3 on PATH (the dev shell provides it)");
+    let agent = workspace.join("agent.py");
+    std::fs::write(
+        &agent,
+        r#"import http.client, json, os, ssl
+ctx = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+out = []
+for turn in range(2):
+    conn = http.client.HTTPSConnection(os.environ["MITM_HOST"], int(os.environ["MITM_PORT"]),
+                                       context=ctx, timeout=60)
+    # A connection to the MITM whose SNI names the provider host.
+    conn.sock = ctx.wrap_socket(__import__("socket").create_connection(
+        (os.environ["MITM_HOST"], int(os.environ["MITM_PORT"]))), server_hostname="api.provider.test")
+    body = json.dumps({"model": "m", "max_tokens": 64, "stream": False,
+                       "messages": [{"role": "user", "content": "go"}]})
+    conn.request("POST", "/v1/messages", body=body,
+                 headers={"Host": "api.provider.test", "content-type": "application/json",
+                          "x-api-key": "sk-test"})
+    out.append(conn.getresponse().read().decode())
+open("responses.json", "w").write(json.dumps(out))
+"#,
+    )
+    .expect("write the stand-in agent");
+    // The provider stand-in runs inside the sandbox too: the static sandbox
+    // has a network namespace of its own. It answers every request with one
+    // text block and counts what it served.
+    std::fs::write(
+        workspace.join("upstream.py"),
+        r#"import http.server, json
+class Provider(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("content-length", 0)))
+        with open("served", "a") as served:
+            served.write("x")
+        body = json.dumps({"id": "msg_provider", "type": "message", "role": "assistant",
+                           "model": "m", "content": [{"type": "text", "text": "done"}],
+                           "stop_reason": "end_turn", "stop_sequence": None,
+                           "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+server = http.server.HTTPServer(("127.0.0.1", 0), Provider)
+open("upstream.port.tmp", "w").write(str(server.server_address[1]))
+__import__("os").rename("upstream.port.tmp", "upstream.port")
+server.serve_forever()
+"#,
+    )
+    .expect("write the provider stand-in");
+    let spec = serde_json::json!({
+        "agent": "goose", "agent_version": null, "session_id": session, "org_id": ORG,
+        "database": ledger.database, "ledger": workspace.join("capture").join("synthesized-turns.jsonl"),
+        "endpoint": "__ENDPOINT__",
+    })
+    .to_string();
+    // The endpoint is the one `ah sandbox` hands the workload; without one
+    // the spec names none.
+    let script = format!(
+        "'{python}' upstream.py & while [ ! -s upstream.port ]; do sleep 0.1; done; \
+         upstream=127.0.0.1:$(cat upstream.port); \
+         spec='{spec}'; if [ -n \"$AH_NOTIFICATION_PROXY_DRAIN_SOCKET\" ]; then \
+         spec=$(printf '%s' \"$spec\" | sed \"s|__ENDPOINT__|$AH_NOTIFICATION_PROXY_DRAIN_SOCKET|\"); \
+         else spec=$(printf '%s' \"$spec\" | sed 's|\"__ENDPOINT__\"|null|'); fi; \
+         exec '{proxy}' raw-tls-mitm-launch --origin 127.0.0.1:9 --out-dir capture \
+         --route \"api.provider.test=http://$upstream\" --node-connect-shim /nonexistent.js \
+         --inject-curl-ca --child-env-template 'MITM_HOST={{mitm_host}}' \
+         --child-env-template 'MITM_PORT={{mitm_port}}' --proxy-note \"$spec\" -- '{python}' agent.py",
+        proxy = llm_api_proxy_binary().display(),
+        python = python.display(),
+    );
+    let ah_home = ledger.database.parent().expect("AH_HOME").to_path_buf();
+    let mut command = Command::new(AH);
+    command
+        .args([
+            "sandbox",
+            "--mode",
+            "static",
+            "--no-escape",
+            "--fs-snapshots",
+            "disable",
+        ])
+        .args(declared_session.map(|session| format!("--session-id={session}")))
+        .args(["--", "sh", "-c", &script]);
+    command
+        .current_dir(&workspace)
+        .env("HOME", &home)
+        .env("AH_HOME", &ah_home)
+        .env("AH_LOG_FILE", workspace.join("ah.log"))
+        .env("RUST_LOG", "debug")
+        .env("AH_CMDTRACE_LOG", "0")
+        .env("STACKABLE_HOOKS_LOG", "0")
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_TENANT_ID")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_SOCKET_DIR")
+        .env_remove("AH_SANDBOX_VIA_DAEMON")
+        .env_remove("AH_NOTIFICATION_DRAIN_SOCKET")
+        .env_remove("AH_NOTIFICATION_PROXY_DRAIN_SOCKET")
+        .env_remove("AH_NOTIFICATION_DRAIN_SESSION_ID")
+        .env_remove("AH_SANDBOX_SESSION_ID")
+        .env_remove("IN_AGENT_SHELL")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let output = command.output().expect("run ah sandbox");
+    log.output(label, &output);
+    if let Ok(text) = std::fs::read_to_string(workspace.join("ah.log")) {
+        log.note(&format!("{label} ah.log:\n{text}"));
+    }
+    assert!(
+        output.status.success(),
+        "{label}: the static-sandboxed proxy launch failed"
+    );
+    let responses = std::fs::read_to_string(workspace.join("responses.json"))
+        .unwrap_or_else(|error| panic!("{label}: the stand-in agent recorded nothing: {error}"));
+    let served = std::fs::read_to_string(workspace.join("served")).unwrap_or_default().len();
+    (
+        serde_json::from_str(&responses).expect("the stand-in's record"),
+        served,
+    )
+}
+
+/// **The production path, end to end, in a real static sandbox.** The real
+/// transparent-capture proxy runs inside `ah sandbox --mode static
+/// --no-escape --session-id <S>` with an agent stand-in, against a daemon
+/// database the sandbox sees read-only. The note spec names the
+/// `proxy-inject` endpoint `ah sandbox` hosts outside and hands down
+/// (`AH_NOTIFICATION_PROXY_DRAIN_SOCKET`). The queued event reaches the agent
+/// in the first response's note, recorded with `route: endpoint`, the second
+/// response carries no note, and the event is consumed exactly once. The
+/// control declares no session, so no endpoint is hosted and the spec names
+/// none: the proxy's own claim is denied by the static sandbox, nothing is
+/// noted, and the event stays queued — which proves the posture really denies
+/// the database route.
+///
+/// Fails if `ah sandbox` stops hosting the note's endpoint, if the note
+/// ignores it, or if a delivered event is delivered again.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag integration
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint() {
+    use ah_domain_types::proxy_note::PROXY_INJECT_READER;
+    let mut log = FailureLog::new("notification_drain_endpoint", "static_proxy_note");
+    let ledger = Ledger::new().await;
+    let session = "ses-static-proxy";
+    ledger.record_session(session, ORG).await;
+    let event = ledger.append(ORG, session, "builder-03 finished the integration run").await;
+    let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
+    let note_of = |response: &str| -> Option<String> {
+        let message: serde_json::Value = serde_json::from_str(response).ok()?;
+        message["content"].as_array()?.get(1)?["text"].as_str().map(str::to_string)
+    };
+
+    let ledger_ref = &ledger;
+    let (control, served) = tokio::task::block_in_place(|| {
+        run_proxy_in_static_sandbox(ledger_ref, &mut log, "control", None, session)
+    });
+    assert_eq!(served, 2, "control: every request went upstream");
+    log.note(&format!("control responses: {control:?}"));
+    assert!(
+        control.iter().all(|response| note_of(response).is_none()),
+        "control: without the hosted endpoint the static sandbox must deny the proxy's claim, \
+         or this cell proves nothing: {control:?}"
+    );
+    let waiting = queue.peek_for_reader(ORG, session, PROXY_INJECT_READER, 8).await.expect("peek");
+    assert_eq!(
+        waiting.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+        vec![event]
+    );
+
+    let (hosted, served) = tokio::task::block_in_place(|| {
+        run_proxy_in_static_sandbox(ledger_ref, &mut log, "hosted", Some(session), session)
+    });
+    log.note(&format!("hosted responses: {hosted:?}"));
+    assert_eq!(served, 2, "every request went upstream");
+    let note = note_of(&hosted[0]).unwrap_or_else(|| {
+        panic!("the first response inside the static sandbox must carry the note: {hosted:?}")
+    });
+    assert!(
+        note.contains(&format!("[event {event}]"))
+            && note.contains("builder-03 finished the integration run"),
+        "{note}"
+    );
+    assert_eq!(
+        note_of(&hosted[1]),
+        None,
+        "the event is not delivered again"
+    );
+    let after = queue.peek_for_reader(ORG, session, PROXY_INJECT_READER, 8).await.expect("peek");
+    assert!(after.events.is_empty(), "the event is consumed: {after:?}");
+    assert_eq!(
+        after.cursor, event,
+        "consumed exactly once, by the note's reader"
+    );
 }

@@ -126,7 +126,18 @@ base64 = "0.22"
 # pass — it has to show up in the skip report rather than vanishing.
 ci-skip-tracker = { workspace = true }
 pretty_assertions = "1.4"
+# Agent Notification Channel M5: the response-note boundary property test
+# (`tests/notification_injection_properties.rs`) runs over arbitrary provider
+# responses and arbitrary stream chunk boundaries.
+proptest = "1.6"
 serial_test = "3.5"
+# M5: the note tests seed a real daemon database's session record, as the
+# daemon writes it, before the proxy resolves the session within its
+# organization.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "sqlite",
+] }
 tempfile = "3.0"
 tokio-test = "0.4"
 
