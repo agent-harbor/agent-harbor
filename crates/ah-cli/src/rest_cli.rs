@@ -48,8 +48,17 @@ impl LocalDaemonEnsureMode {
 /// Common target/authentication flags for REST-backed CLI commands.
 #[derive(Debug, Clone, Default, Args)]
 pub struct RestTargetArgs {
-    /// Agent Harbor REST service base URL.
-    #[arg(long = "remote-server")]
+    /// The server to talk to, as a `[servers.<name>]` catalog name or a raw
+    /// http(s) URL. Resolved exactly as `ah login --server` resolves it, and
+    /// authenticated with the session `ah login` stored for it (renewed when
+    /// expired) or else the catalog entry's API key. Takes precedence over
+    /// `--remote-server`.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+
+    /// Agent Harbor REST service, as a raw http(s) URL or a catalog name
+    /// (resolved like `--server`).
+    #[arg(long = "remote-server", value_name = "NAME|URL")]
     pub remote_server: Option<String>,
 
     /// API key for `Authorization: ApiKey ...`.
@@ -94,9 +103,10 @@ pub enum TargetEndpoint {
     /// REST client that talks straight to this base URL. Auto-daemonization is
     /// skipped entirely — no local daemon is discovered, spawned, or consulted.
     DirectRemote(String),
-    /// An explicitly configured remote server (`--remote-server`,
-    /// `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or a configured `remote-server`).
-    /// Uses the URL directly without spawning a local daemon.
+    /// An explicitly configured remote server (`--server`, `--remote-server`,
+    /// `AH_REMOTE_SERVER`, `AH_REST_BASE_URL`, or a configured
+    /// `remote-server`), as given: a URL or a `[servers.<name>]` catalog name.
+    /// Used directly without spawning a local daemon.
     Configured(String),
     /// No explicit target was named: fall back to the local resident daemon,
     /// spawning or discovering it per the caller's daemon policy.
@@ -109,7 +119,6 @@ pub struct RestTarget {
     client: RestClient,
     http: reqwest::Client,
     base_url: Url,
-    auth: AuthConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,9 +171,28 @@ impl RestTargetArgs {
         .await
     }
 
+    /// A client for a base URL this process already resolved (a session's
+    /// advertised owner, this machine's daemon), with the flags' credential.
     pub fn client_for_base_url(&self, base_url: &str) -> Result<RestTarget> {
         validate_auth_args(self)?;
         RestTarget::from_base_url(base_url, resolve_auth(self))
+    }
+
+    /// A client for `server` — a `[servers.<name>]` catalog name or a raw
+    /// http(s) URL — resolved and authenticated as `--server` is
+    /// ([`crate::server_access`]). An explicit credential on these flags wins.
+    pub fn client_for_server(&self, server: &str, config: &Config) -> Result<RestTarget> {
+        RestTarget::for_server(self, config, server)
+    }
+
+    /// [`Self::client_for_server`] against an explicit lookup context, for a
+    /// caller that holds no typed `Config` (`ah agent start`).
+    pub fn client_for_server_in(
+        &self,
+        server: &str,
+        ctx: &crate::server_access::ServerAccessContext,
+    ) -> Result<RestTarget> {
+        RestTarget::for_server_in(self, ctx, server)
     }
 
     pub fn has_configured_base_url(&self, config: &Config) -> bool {
@@ -179,17 +207,35 @@ impl RestTargetArgs {
 
 impl RestTarget {
     pub fn from_args(args: &RestTargetArgs, config: &Config) -> Result<Self> {
-        validate_auth_args(args)?;
-
-        let base_url = resolve_base_url(args, config, false)?;
-        Self::from_base_url(&base_url, resolve_auth(args))
+        Self::from_args_with_local(args, config, false)
     }
 
     pub fn from_args_or_local_daemon(args: &RestTargetArgs, config: &Config) -> Result<Self> {
-        validate_auth_args(args)?;
+        Self::from_args_with_local(args, config, true)
+    }
 
-        let base_url = resolve_base_url(args, config, true)?;
-        Self::from_base_url(&base_url, resolve_auth(args))
+    fn from_args_with_local(
+        args: &RestTargetArgs,
+        config: &Config,
+        allow_local_daemon: bool,
+    ) -> Result<Self> {
+        validate_auth_args(args)?;
+        match resolve_target_endpoint(args, config) {
+            // Both the direct-remote bypass and a configured remote server use
+            // the server directly, without ever touching the local daemon.
+            TargetEndpoint::DirectRemote(server) | TargetEndpoint::Configured(server) => {
+                Self::for_server(args, config, &server)
+            }
+            TargetEndpoint::LocalDaemon => {
+                if !allow_local_daemon {
+                    bail!(
+                        "REST command requires --server, --api-base-url, --remote-server, AH_API_BASE_URL, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
+                    );
+                }
+                let base_url = discover_local_daemon_rest_base_url()?;
+                Self::from_base_url(&base_url, resolve_auth(args))
+            }
+        }
     }
 
     pub async fn from_args_or_start_local_daemon(
@@ -206,25 +252,59 @@ impl RestTarget {
         mode: LocalDaemonEnsureMode,
     ) -> Result<Self> {
         validate_auth_args(args)?;
-        let auth = resolve_auth(args);
 
         // `DirectRemote` (--api-base-url / AH_API_BASE_URL) and a configured
-        // remote server both use the URL directly. Only `LocalDaemon` reaches
-        // `ensure_local_daemon_rest_base_url`, which is the sole caller of
-        // `ah_server::ensure_daemon_running` on this path — so the direct-remote
-        // bypass is structural (Remote-Mode.md §4).
-        let base_url = match resolve_target_endpoint(args, config) {
-            TargetEndpoint::DirectRemote(base) | TargetEndpoint::Configured(base) => {
-                validate_http_base_url(base)?
+        // remote server both use the server directly. Only `LocalDaemon`
+        // reaches `ensure_local_daemon_rest_base_url`, which is the sole caller
+        // of `ah_server::ensure_daemon_running` on this path — so the
+        // direct-remote bypass is structural (Remote-Mode.md §4).
+        match resolve_target_endpoint(args, config) {
+            TargetEndpoint::DirectRemote(server) | TargetEndpoint::Configured(server) => {
+                Self::for_server(args, config, &server)
             }
-            TargetEndpoint::LocalDaemon => ensure_local_daemon_rest_base_url(&auth, mode).await?,
+            TargetEndpoint::LocalDaemon => {
+                let auth = resolve_auth(args);
+                let base_url = ensure_local_daemon_rest_base_url(&auth, mode).await?;
+                Self::from_base_url(&base_url, auth)
+            }
+        }
+    }
+
+    /// A target for a remote `server` (catalog name or URL): resolved and
+    /// authenticated by [`crate::server_access::resolve_server_access`], unless
+    /// the flags or their environment variables carry an explicit credential,
+    /// which is the caller's and wins.
+    fn for_server(args: &RestTargetArgs, config: &Config, server: &str) -> Result<Self> {
+        let ctx = crate::server_access::ServerAccessContext::for_config(config);
+        Self::for_server_in(args, &ctx, server)
+    }
+
+    /// [`Self::for_server`] against an explicit lookup context.
+    fn for_server_in(
+        args: &RestTargetArgs,
+        ctx: &crate::server_access::ServerAccessContext,
+        server: &str,
+    ) -> Result<Self> {
+        validate_auth_args(args)?;
+        let access = crate::server_access::resolve_server_access(server, ctx)?;
+        let template = resolve_auth(args);
+        let client = if matches!(template.method, AuthMethod::None) {
+            access.rest_client(template)?
+        } else {
+            validate_http_base_url(access.url.clone())?;
+            RestClient::from_url(&access.url, template)
+                .with_context(|| format!("invalid REST base URL: {}", access.url))?
         };
-        Self::from_base_url(&base_url, auth)
+        Self::from_client(client)
     }
 
     fn from_base_url(base_url: &str, auth: AuthConfig) -> Result<Self> {
-        let client = RestClient::from_url(base_url, auth.clone())
+        let client = RestClient::from_url(base_url, auth)
             .with_context(|| format!("invalid REST base URL: {base_url}"))?;
+        Self::from_client(client)
+    }
+
+    fn from_client(client: RestClient) -> Result<Self> {
         let base_url = client.base_url().clone();
         let http = reqwest::Client::builder()
             .no_proxy()
@@ -235,7 +315,6 @@ impl RestTarget {
             client,
             http,
             base_url,
-            auth,
         })
     }
 
@@ -247,6 +326,38 @@ impl RestTarget {
         &self.base_url
     }
 
+    /// The headers of the credential the client currently presents (renewed
+    /// when it was a stored session that has been renewed).
+    fn auth_headers(&self) -> Result<reqwest::header::HeaderMap> {
+        self.client.effective_auth().headers().map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Send the request `build` produces with the current credential: renewed
+    /// first when it is known to be expired, and once more after a `401` when
+    /// the client can renew it (a stored session).
+    async fn send_authorized<F>(&self, build: F) -> Result<reqwest::Response>
+    where
+        F: Fn(reqwest::header::HeaderMap) -> reqwest::RequestBuilder,
+    {
+        self.client
+            .ensure_fresh_credential()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", describe_rest_client_error(&e)))?;
+        let response = build(self.auth_headers()?).send().await.context("REST request failed")?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let renewed = self
+            .client
+            .renew_after_unauthorized()
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", describe_rest_client_error(&e)))?;
+        if !renewed {
+            return Ok(response);
+        }
+        build(self.auth_headers()?).send().await.context("REST request failed")
+    }
+
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.request_json(Method::GET, path, Option::<&()>::None).await
     }
@@ -254,13 +365,10 @@ impl RestTarget {
     /// [`Self::get_json`], answering `None` when the server says the resource
     /// does not exist (HTTP 404) rather than failing.
     pub async fn get_json_optional<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>> {
+        let url = self.url(path)?;
         let response = self
-            .http
-            .get(self.url(path)?)
-            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
-            .send()
-            .await
-            .context("REST request failed")?;
+            .send_authorized(|headers| self.http.get(url.clone()).headers(headers))
+            .await?;
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -302,26 +410,23 @@ impl RestTarget {
         content_type: Option<&str>,
     ) -> Result<T> {
         let url = self.url(path)?;
-        let mut req = self
-            .http
-            .put(url)
-            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
-            .body(bytes);
-        if let Some(content_type) = content_type {
-            req = req.header(CONTENT_TYPE, content_type);
-        }
-        self.handle_json_response(req.send().await.context("REST request failed")?)
-            .await
+        let response = self
+            .send_authorized(|headers| {
+                let mut req = self.http.put(url.clone()).headers(headers).body(bytes.clone());
+                if let Some(content_type) = content_type {
+                    req = req.header(CONTENT_TYPE, content_type);
+                }
+                req
+            })
+            .await?;
+        self.handle_json_response(response).await
     }
 
     pub async fn get_raw(&self, path: &str) -> Result<RawDocument> {
+        let url = self.url(path)?;
         let response = self
-            .http
-            .get(self.url(path)?)
-            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?)
-            .send()
-            .await
-            .context("REST request failed")?;
+            .send_authorized(|headers| self.http.get(url.clone()).headers(headers))
+            .await?;
         let status = response.status();
         let content_type = response
             .headers()
@@ -346,15 +451,18 @@ impl RestTarget {
         path: &str,
         body: Option<&B>,
     ) -> Result<T> {
-        let mut request = self
-            .http
-            .request(method, self.url(path)?)
-            .headers(self.auth.headers().map_err(|e| anyhow::anyhow!("{e}"))?);
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        self.handle_json_response(request.send().await.context("REST request failed")?)
-            .await
+        let url = self.url(path)?;
+        let body = body.map(serde_json::to_value).transpose().context("encode the request body")?;
+        let response = self
+            .send_authorized(|headers| {
+                let mut request = self.http.request(method.clone(), url.clone()).headers(headers);
+                if let Some(body) = body.as_ref() {
+                    request = request.json(body);
+                }
+                request
+            })
+            .await?;
+        self.handle_json_response(response).await
     }
 
     async fn handle_json_response<T: DeserializeOwned>(
@@ -454,29 +562,6 @@ pub fn encode_path_segment_path(path: &str) -> String {
     encoded
 }
 
-fn resolve_base_url(
-    args: &RestTargetArgs,
-    config: &Config,
-    allow_local_daemon: bool,
-) -> Result<String> {
-    match resolve_target_endpoint(args, config) {
-        // Both the direct-remote bypass and a configured remote server resolve
-        // to using the URL directly, without ever touching the local daemon.
-        TargetEndpoint::DirectRemote(base) | TargetEndpoint::Configured(base) => {
-            validate_http_base_url(base)
-        }
-        TargetEndpoint::LocalDaemon => {
-            if allow_local_daemon {
-                discover_local_daemon_rest_base_url()
-            } else {
-                bail!(
-                    "REST command requires --api-base-url, --remote-server, AH_API_BASE_URL, AH_REMOTE_SERVER, AH_REST_BASE_URL, or configured remote-server"
-                )
-            }
-        }
-    }
-}
-
 /// Resolve the [`TargetEndpoint`] for a REST-backed command.
 ///
 /// `--api-base-url` / `AH_API_BASE_URL` wins over every other target source and
@@ -509,8 +594,9 @@ pub fn direct_api_base_url_for(args: &RestTargetArgs) -> Option<String> {
 }
 
 fn configured_base_url(args: &RestTargetArgs, config: &Config) -> Option<String> {
-    args.remote_server
+    args.server
         .clone()
+        .or_else(|| args.remote_server.clone())
         .or_else(|| config.startup().remote_server.clone())
         .or_else(|| config.network().service_base_url.clone())
         .or_else(|| std::env::var("AH_REMOTE_SERVER").ok().filter(|s| !s.is_empty()))
@@ -519,9 +605,7 @@ fn configured_base_url(args: &RestTargetArgs, config: &Config) -> Option<String>
 
 fn validate_http_base_url(base: String) -> Result<String> {
     if !(base.starts_with("http://") || base.starts_with("https://")) {
-        bail!(
-            "remote server names are not wired in this checkout; provide a raw http(s) URL instead of '{base}'"
-        );
+        bail!("the server URL '{base}' is not an http(s) URL");
     }
 
     Ok(base)
@@ -957,6 +1041,21 @@ fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
     Ok(())
 }
 
+/// Every environment variable [`resolve_auth`] reads a REST credential from,
+/// in its precedence order: `AH_API_KEY` (ApiKey), `AH_JWT` and `AH_BEARER`
+/// (Bearer), `AH_REST_TOKEN` (ApiKey), `AH_REST_BEARER` (Bearer).
+///
+/// A command that hands its credential to a child `ah` (`ah exec`'s workflow
+/// scripts) clears all of them before setting one, so the child presents
+/// exactly that credential and not an inherited one of higher precedence.
+pub(crate) const REST_CREDENTIAL_ENV_VARS: [&str; 5] = [
+    "AH_API_KEY",
+    "AH_JWT",
+    "AH_BEARER",
+    "AH_REST_TOKEN",
+    "AH_REST_BEARER",
+];
+
 /// Resolve the credential a REST call should present.
 ///
 /// `pub(crate)` so the task surface can use it: `launch_task_via_rest` built
@@ -966,45 +1065,43 @@ fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
 /// server does — then refused the task with "Missing or invalid Authorization
 /// header", and no flag the user could pass would have helped.
 pub(crate) fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
-    let cfg = if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
-        AuthConfig {
-            method: AuthMethod::api_key(key),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
-    } else if let Some(token) = args
-        .bearer_token
-        .clone()
-        .or_else(|| env_nonempty("AH_JWT"))
-        .or_else(|| env_nonempty("AH_BEARER"))
+    resolve_auth_with(args, env_nonempty)
+}
+
+/// [`resolve_auth`] reading the environment through `env` (a variable's
+/// non-empty value, or `None`), so a caller can tell what a child process
+/// given some environment would present.
+pub(crate) fn resolve_auth_with(
+    args: &RestTargetArgs,
+    env: impl Fn(&str) -> Option<String>,
+) -> AuthConfig {
+    let [
+        api_key_var,
+        jwt_var,
+        bearer_var,
+        rest_token_var,
+        rest_bearer_var,
+    ] = REST_CREDENTIAL_ENV_VARS;
+    let method = if let Some(key) = args.api_key.clone().or_else(|| env(api_key_var)) {
+        AuthMethod::api_key(key)
+    } else if let Some(token) =
+        args.bearer_token.clone().or_else(|| env(jwt_var)).or_else(|| env(bearer_var))
     {
-        AuthConfig {
-            method: AuthMethod::bearer(token),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
-    } else if let Some(key) = env_nonempty("AH_REST_TOKEN") {
-        AuthConfig {
-            method: AuthMethod::api_key(key),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
-    } else if let Some(token) = env_nonempty("AH_REST_BEARER") {
-        AuthConfig {
-            method: AuthMethod::bearer(token),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
+        AuthMethod::bearer(token)
+    } else if let Some(key) = env(rest_token_var) {
+        AuthMethod::api_key(key)
+    } else if let Some(token) = env(rest_bearer_var) {
+        AuthMethod::bearer(token)
     } else {
-        AuthConfig::default()
+        AuthMethod::None
+    };
+    let cfg = AuthConfig {
+        method,
+        ..AuthConfig::default()
     };
     // Org-Team OT2: the active-team default — `--team` flag or `AH_TEAM` env.
     // Sent as `X-AH-Team`; the server re-verifies it against live membership.
-    match args.team.clone().or_else(|| env_nonempty("AH_TEAM")) {
+    match args.team.clone().or_else(|| env("AH_TEAM")) {
         Some(team) => cfg.with_team_id(team),
         None => cfg,
     }
@@ -1630,6 +1727,7 @@ mod tests {
             backlog: None,
             cols: 80,
             rows: 24,
+            client: None,
         })
         .await
         .expect("terminal WebSocket must connect directly to the --api-base-url server");

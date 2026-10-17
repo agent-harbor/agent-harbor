@@ -43,6 +43,9 @@ pub mod agent_result_retention;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
 // dispatcher routes an `ExecuteAgent` request to it.
 pub mod in_vm_local_services;
+// Self-Hosted-Fleet M5 — the executor's recording-upload token, issued by the
+// hub over the enrollment's SVID-authenticated connection.
+pub mod recording_credentials;
 // LR1 — production ServiceActivator implementations.
 pub mod service_activator;
 // Durable-Execution-State-and-HA M8b — emergency safety controller: the

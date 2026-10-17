@@ -25,7 +25,9 @@
 //! fields and lists them in `truncated_fields`; `transcript_full.jsonl` keeps
 //! them. This watcher parses whichever file it is given (the line format is
 //! the same). One-shot readers that convert a conversation resolve the
-//! complete one first; see [`crate::agy_session::source`].
+//! complete one first; see [`crate::agy_session::source`]. The live recorder
+//! (`recorder_ingest`) applies the same precedence when it selects the file
+//! to tail.
 //!
 //! The authoritative store is `conversations/<id>.db` (SQLite holding
 //! undocumented protobuf blobs); we deliberately parse the plain-text
@@ -126,8 +128,9 @@ fn decode_tool_args(args: Option<&Value>) -> Value {
 
 /// AntiGravity CLI session file watcher.
 ///
-/// Monitors `transcript.jsonl` and emits [`SessionFileEvent`]s for user
-/// messages, assistant text, tool calls, and tool results.
+/// Monitors one transcript (`transcript_full.jsonl` or `transcript.jsonl`)
+/// and emits [`SessionFileEvent`]s for user messages, assistant text, tool
+/// calls, and tool results.
 #[derive(Debug)]
 pub struct AntiGravitySessionWatcher {
     session_path: PathBuf,
@@ -139,7 +142,7 @@ pub struct AntiGravitySessionWatcher {
 }
 
 impl AntiGravitySessionWatcher {
-    /// Create a new AntiGravity session watcher for `transcript.jsonl`.
+    /// Create a new AntiGravity session watcher for one transcript file.
     pub fn new(session_path: PathBuf) -> Self {
         Self {
             session_path,

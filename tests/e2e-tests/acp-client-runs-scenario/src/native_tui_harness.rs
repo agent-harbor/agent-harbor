@@ -4991,7 +4991,21 @@ impl NativeTuiHarness {
             session_dir.display(),
             owned_claude_sessions
         );
-        Ok(newest_file.map(|(path, _)| path))
+        let newest_file = newest_file.map(|(path, _)| path);
+        if matches!(self.agent_type, AgentType::AntiGravity) {
+            // agy writes the same steps to the lossy `transcript.jsonl` and the
+            // complete `transcript_full.jsonl` within a millisecond, so the
+            // newest match may be either; read the complete one when present.
+            return Ok(newest_file.and_then(|path| {
+                path.parent().and_then(|logs_dir| {
+                    ah_agents::agy_session::source::preferred_transcript_in_logs_dir(
+                        logs_dir,
+                        Path::is_file,
+                    )
+                })
+            }));
+        }
+        Ok(newest_file)
     }
 
     /// Resolve only the transcript named by the launch-owned Qwen session UUID
@@ -5504,7 +5518,11 @@ impl NativeTuiHarness {
                 // non-fatal under native-TUI auto-answer).
                 file_name.ends_with(".jsonl") || file_name.ends_with(".json")
             }
-            AgentType::AntiGravity => file_name == "transcript.jsonl",
+            // Both transcripts match; discovery then reads the full one when
+            // both exist (`preferred_transcript_in_logs_dir`).
+            AgentType::AntiGravity => {
+                ah_agents::agy_session::source::is_transcript_file_name(&file_name)
+            }
             AgentType::MockAgent => false,
         }
     }
@@ -11216,6 +11234,51 @@ mod tests {
              first={} second={}; {}",
             first_ahr.display(),
             second_ahr.display(),
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// The AntiGravity session-file discovery matches both transcripts and
+    /// reads `transcript_full.jsonl` when both exist, even when the lossy
+    /// `transcript.jsonl` is the newer file; the lossy one alone still works.
+    #[tokio::test]
+    async fn antigravity_session_discovery_prefers_full_transcript() -> Result<()> {
+        use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
+
+        let log = NativeTuiTestLog::new("antigravity_session_discovery_prefers_full_transcript")?;
+        let temp_dir = TempDir::new().context("create AntiGravity discovery workspace")?;
+        let harness =
+            NativeTuiHarnessBuilder::new(scenarios_dir().join("basic/simple_text_short.yaml"))
+                .agent_type(AgentType::AntiGravity)
+                .working_dir(temp_dir.path().to_path_buf())
+                .build()
+                .await
+                .with_context(|| format!("build AntiGravity harness; {}", log.failure_hint()))?;
+        let brain = harness.get_session_directory()?;
+        let both = brain.join("3f2b8c1e-0000-4e9b-8c2d-000000000001/.system_generated/logs");
+        let lossy_only = brain.join("3f2b8c1e-0000-4e9b-8c2d-000000000002/.system_generated/logs");
+
+        fs::create_dir_all(&both)?;
+        fs::write(both.join(TRANSCRIPT_FULL_FILE_NAME), "{}\n")?;
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(both.join(TRANSCRIPT_FILE_NAME), "{}\n")?;
+        let found_both = harness.find_newest_session_file(&brain)?;
+        fs::remove_dir_all(brain.join("3f2b8c1e-0000-4e9b-8c2d-000000000001"))?;
+        fs::create_dir_all(&lossy_only)?;
+        fs::write(lossy_only.join(TRANSCRIPT_FILE_NAME), "{}\n")?;
+        let found_lossy = harness.find_newest_session_file(&brain)?;
+        log.append(format!("both={found_both:?}\nlossy_only={found_lossy:?}"))?;
+
+        anyhow::ensure!(
+            found_both.as_deref() == Some(both.join(TRANSCRIPT_FULL_FILE_NAME).as_path()),
+            "discovery did not prefer transcript_full.jsonl: {found_both:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            found_lossy.as_deref() == Some(lossy_only.join(TRANSCRIPT_FILE_NAME).as_path()),
+            "discovery lost the lossy fallback: {found_lossy:?}; {}",
             log.failure_hint()
         );
         log.append("result=ok")?;

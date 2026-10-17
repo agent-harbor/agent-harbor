@@ -75,6 +75,8 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+use super::identifier::{self, IdOrder};
+
 /// MIME type for the SQLite session database.
 const SQLITE_MIME_TYPE: &str = "application/x-sqlite3";
 
@@ -193,10 +195,11 @@ fn dirs_home() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/tmp"))
 }
 
-/// Generate an opencode-style id with the given prefix (`ses`/`msg`/`prt`).
-fn opencode_id(prefix: &str) -> String {
-    let hex = Uuid::new_v4().as_simple().to_string();
-    format!("{prefix}_{}", &hex[..24])
+/// An ascending opencode ID with `prefix` (`msg`/`prt`) for a row created at
+/// `created_ms`. opencode reads parts back `ORDER BY part.id`, so the IDs
+/// must sort in the order the rows were written (see [`identifier`]).
+fn opencode_id(prefix: &str, created_ms: i64) -> String {
+    identifier::new_id(prefix, IdOrder::Ascending, created_ms)
 }
 
 /// Generate a tool `callID` (`call_<hex>`), matching the id shape opencode's
@@ -333,13 +336,27 @@ impl OpenCodeSessionWriter {
     /// Resolve the opencode session id: prefer a caller-provided
     /// [`SessionMetadata::session_id`] (the resume harness passes the same id to
     /// `opencode run --session <id>`), otherwise generate a `ses_…` id.
+    ///
+    /// opencode refuses a session ID without the `ses` prefix
+    /// ([`identifier::is_session_id`]), so a caller ID that does not fit is
+    /// replaced too, with a warning. Callers that must report the ID they
+    /// wrote (`ah session-file convert`, `export`, `migrate`) resolve it
+    /// first with [`crate::session_identity::resolve_identity`], whose OpenCode
+    /// rule already hands over a fitting one.
     fn resolve_session_id(session_metadata: &SessionMetadata) -> String {
         let candidate = session_metadata.session_id.trim();
-        if candidate.is_empty() {
-            opencode_id("ses")
-        } else {
-            candidate.to_string()
+        if identifier::is_session_id(candidate) {
+            return candidate.to_string();
         }
+        let fresh = identifier::new_session_id();
+        if !candidate.is_empty() {
+            tracing::warn!(
+                session_id = candidate,
+                replacement = %fresh,
+                "opencode session IDs start with `ses_`; writing the session under a fresh ID"
+            );
+        }
+        fresh
     }
 
     /// Fold observed events into ordered opencode messages. Consecutive
@@ -567,8 +584,8 @@ impl OpenCodeSessionWriter {
         let mut last_user_id: Option<String> = None;
 
         for message in messages {
-            let message_id = opencode_id("msg");
             let created = clock;
+            let message_id = opencode_id("msg", created);
             clock += 1;
 
             let data = Self::message_data(
@@ -598,8 +615,8 @@ impl OpenCodeSessionWriter {
             }
 
             for part in &message.parts {
-                let part_id = opencode_id("prt");
                 let created = clock;
+                let part_id = opencode_id("prt", created);
                 clock += 1;
                 conn.execute(
                     "INSERT INTO part (id, message_id, session_id, time_created, \
@@ -1271,7 +1288,53 @@ mod tests {
     fn test_session_id_generated_when_metadata_blank() {
         let metadata = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
         let id = OpenCodeSessionWriter::resolve_session_id(&metadata);
-        assert!(id.starts_with("ses_"));
+        assert!(identifier::is_session_id(&id), "{id}");
+    }
+
+    /// opencode reads a message's parts back `ORDER BY part.id` (and messages
+    /// by `time_created, id`), so every written ID must sort in the order the
+    /// rows were written; random IDs shuffled text and tool parts.
+    #[test]
+    fn test_message_and_part_ids_sort_in_written_order() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("opencode.db");
+        std::fs::write(&path, &content.bytes).expect("stage db");
+        let conn = Connection::open(&path).expect("open db");
+        for table in ["message", "part"] {
+            let ids = |order: &str| -> Vec<String> {
+                let mut stmt = conn
+                    .prepare(&format!("SELECT id FROM {table} ORDER BY {order}"))
+                    .expect("prepare");
+                stmt.query_map([], |row| row.get::<_, String>(0))
+                    .expect("query")
+                    .map(|row| row.expect("row"))
+                    .collect()
+            };
+            let by_write_order = ids("time_created");
+            assert!(by_write_order.len() > 1, "{table}: {by_write_order:?}");
+            assert_eq!(ids("id"), by_write_order, "{table} IDs out of write order");
+        }
+    }
+
+    #[test]
+    fn test_session_id_kept_when_valid_and_replaced_when_not_prefixed() {
+        let kept = SessionMetadata::new("ses_test001".to_string(), PathBuf::from("/ws"));
+        assert_eq!(
+            OpenCodeSessionWriter::resolve_session_id(&kept),
+            "ses_test001"
+        );
+
+        // opencode throws `ID <id> does not start with ses` for a UUID.
+        let uuid = "0b6e8d8e-2a43-4b59-9d0c-5b6f5f0f2a11";
+        let foreign = SessionMetadata::new(uuid.to_string(), PathBuf::from("/ws"));
+        let id = OpenCodeSessionWriter::resolve_session_id(&foreign);
+        assert_ne!(id, uuid);
+        assert!(identifier::is_session_id(&id), "{id}");
     }
 
     #[test]

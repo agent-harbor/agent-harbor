@@ -55,6 +55,12 @@ ah-rest-api-contract = { workspace = true }
 ah-scenario-format = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
+# `claude_code::session_verify` answers the resumed `claude`'s model requests
+# on a loopback port (already in the dependency graph through other crates).
+axum = { version = "0.7", default-features = false, features = [
+  "tokio",
+  "http1",
+] }
 chrono = "0.4"
 dirs = "5.0"
 # `dunce::canonicalize` keeps a canonicalized Windows path in the ordinary

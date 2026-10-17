@@ -110,8 +110,8 @@ const COMMANDS: &[DocumentedCommand] = &[
         argv: &["session", "cost"],
     },
     // Native-Session-Migration M3 (R5). Pinned so the documented migrate
-    // flags, including the refused-until-implemented --verify and
-    // --rearm-prompt-file, are the ones the binary accepts.
+    // flags (--verify and --rearm-prompt-file included, implemented in M5
+    // and M4) are the ones the binary accepts.
     DocumentedCommand {
         heading: "ah session migrate",
         argv: &["session", "migrate"],

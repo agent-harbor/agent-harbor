@@ -1248,6 +1248,13 @@ Notes:
 - `deadlines`: Contains hard (`absolute_stop`) and soft (`checkpoint_after`) cut-offs.
 - `restart`: Governs auto-retry for transient executor failures.
 - `stream_tokens`: Bearer tokens the executor uses to publish timeline/log events back to ah-serve.
+  Implemented for the recording channel of a session placed on a
+  daemon-enrolled executor: the executor requests the token itself, over its
+  SVID-authenticated connection, when the run starts and again when the hub
+  refuses an expired one, rather than receiving it in the launch payload, so no
+  durable command or launch request carries it. It is scoped to the recording
+  append/finalize routes of that one session and to the executor it was issued
+  to (Self-Hosted-Fleet.md §3.5, "The executor's recording credential").
 
 `SessionSpec` consolidates everything the task spawner needs in one structure:
 

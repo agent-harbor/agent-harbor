@@ -132,7 +132,11 @@ reads too ([Self-Hosted-Fleet.md §3.4](../Self-Hosted-Fleet.md#34-placement-on-
 `ah agent start --requires <feature>[@<semver-req>]` (repeatable; also on the
 per-agent launchers) asks for any executor advertising the feature instead of
 a named one, e.g. `--requires os.linux`. It is sent as the task's `requires`
-and needs a server (`--api-base-url`). When nothing connected matches, the
+and needs a server (`--server <NAME|URL>` or `--api-base-url`). `ah agent start
+--server <NAME|URL>` names that server as a `[servers.<name>]` catalog entry or
+a URL and authenticates with the session `ah login` stored for it or the
+entry's API key ([Self-Hosted-Fleet.md §3.5](../Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement));
+`--api-base-url` wins when both are given. When nothing connected matches, the
 launch fails before any session exists and lists the connected executors with
 their advertised features:
 

@@ -149,6 +149,14 @@ pub struct NativeSessionEventsArgs {
     /// attaching a recorder to another concurrent native agent transcript.
     #[arg(long = "expected-cwd", hide = true)]
     pub expected_cwd: Option<PathBuf>,
+
+    /// Native session files the parent uploader already consumed during its
+    /// live phase (repeatable; snapshot mode only). For AntiGravity the
+    /// snapshot reads a pinned transcript rather than its sibling, so one
+    /// conversation is never uploaded from both `transcript_full.jsonl` and
+    /// `transcript.jsonl`.
+    #[arg(long = "pinned-path", hide = true)]
+    pub pinned_paths: Vec<PathBuf>,
 }
 
 impl NativeSessionEventsArgs {
@@ -248,6 +256,13 @@ pub struct InVmLocalServices {
     /// choice, since remote is the branch that must infer and may fail
     /// closed.
     pub request_origin: RequestOrigin,
+    /// Self-Hosted-Fleet M5: the enrollment's recording-upload credentials.
+    /// When set, the recording uploader authenticates with a token the hub
+    /// issues over the enrollment's SVID-authenticated connection for the one
+    /// session being uploaded, instead of a REST credential from the
+    /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
+    pub recording_credentials:
+        Option<crate::server::recording_credentials::FleetRecordingCredentials>,
 }
 
 impl std::fmt::Debug for InVmLocalServices {
@@ -397,6 +412,17 @@ impl InVmLocalServices {
     /// SC8: pin the VM identifier so the recorder can derive the
     /// legacy fallback session id (`vm-session-<vm_id>`) when the
     /// host does not send an explicit launch session id.
+    /// Self-Hosted-Fleet M5: authenticate recording uploads with the
+    /// enrollment's recording-upload credentials
+    /// ([`Self::recording_credentials`]).
+    pub fn with_recording_credentials(
+        mut self,
+        credentials: crate::server::recording_credentials::FleetRecordingCredentials,
+    ) -> Self {
+        self.recording_credentials = Some(credentials);
+        self
+    }
+
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
         self
@@ -2733,6 +2759,7 @@ async fn run_native_session_event_uploader(worker: NativeSessionUploadWorker) {
             agent,
             expected_cwd.as_deref(),
             Some(upload_started_at),
+            |path| watched.contains(path),
         ) {
             Ok(candidates) => candidates,
             Err(error) => {
@@ -2882,7 +2909,7 @@ async fn run_native_session_event_uploader_via_child(worker: NativeSessionUpload
     let mut live_child = match spawn_native_session_events_child(
         agent,
         &session_root,
-        true,
+        NativeSessionEventsMode::Follow,
         Some(&drop_target),
         std::process::Stdio::piped(),
         replay_cutoff_ms,
@@ -3195,10 +3222,21 @@ fn vm_native_session_watch_root_for_launch(
     vm_native_session_watch_root(agent_home, agent)
 }
 
+/// How a `native-session-events` reader child runs.
+#[derive(Debug, Clone, Copy)]
+enum NativeSessionEventsMode<'a> {
+    /// Keep watching for new files and events (`--follow`).
+    Follow,
+    /// One pass over the files present now. `pinned` are the paths the live
+    /// phase already forwarded events from: the pass reads those rather than
+    /// a sibling transcript of the same AntiGravity conversation.
+    Snapshot { pinned: &'a [PathBuf] },
+}
+
 fn native_session_events_child_command(
     agent: AgentSoftware,
     session_root: &Path,
-    follow: bool,
+    mode: NativeSessionEventsMode<'_>,
     replay_cutoff_ms: Option<u64>,
     expected_cwd: Option<&Path>,
 ) -> Vec<String> {
@@ -3213,8 +3251,15 @@ fn native_session_events_child_command(
         "--session-root".to_string(),
         session_root.display().to_string(),
     ];
-    if follow {
-        command.push("--follow".to_string());
+    match mode {
+        NativeSessionEventsMode::Follow => command.push("--follow".to_string()),
+        NativeSessionEventsMode::Snapshot { pinned } => {
+            // `--flag=value` keeps a path that begins with `-` (the paths come
+            // from the dropped reader's own output) from parsing as a flag.
+            for path in pinned {
+                command.push(format!("--pinned-path={}", path.display()));
+            }
+        }
     }
     if let Some(replay_cutoff_ms) = replay_cutoff_ms {
         command.push("--replay-cutoff-ms".to_string());
@@ -3230,7 +3275,7 @@ fn native_session_events_child_command(
 fn native_session_events_command_parts(
     agent: AgentSoftware,
     session_root: &Path,
-    follow: bool,
+    mode: NativeSessionEventsMode<'_>,
     drop_target: Option<&AgentPrivilegeWrapper>,
     replay_cutoff_ms: Option<u64>,
     expected_cwd: Option<&Path>,
@@ -3238,7 +3283,7 @@ fn native_session_events_command_parts(
     let mut child_command = native_session_events_child_command(
         agent,
         session_root,
-        follow,
+        mode,
         replay_cutoff_ms,
         expected_cwd,
     );
@@ -3252,7 +3297,7 @@ fn native_session_events_command_parts(
 fn spawn_native_session_events_child(
     agent: AgentSoftware,
     session_root: &Path,
-    follow: bool,
+    mode: NativeSessionEventsMode<'_>,
     drop_target: Option<&AgentPrivilegeWrapper>,
     stdout: std::process::Stdio,
     replay_cutoff_ms: Option<u64>,
@@ -3261,7 +3306,7 @@ fn spawn_native_session_events_child(
     let (program, args) = native_session_events_command_parts(
         agent,
         session_root,
-        follow,
+        mode,
         drop_target,
         replay_cutoff_ms,
         expected_cwd,
@@ -3296,6 +3341,7 @@ async fn run_native_session_events_command(args: NativeSessionEventsArgs) -> any
             &args.session_root,
             replay_cutoff,
             args.expected_cwd.as_deref(),
+            &args.pinned_paths,
         )
         .await
     }
@@ -3325,6 +3371,7 @@ async fn follow_native_session_events_as_json_lines(
             agent,
             expected_cwd.as_deref(),
             replay_cutoff,
+            |path| watched.contains(path),
         )
         .map_err(anyhow::Error::msg)?;
         for candidate in candidates {
@@ -3392,6 +3439,7 @@ async fn write_native_session_events_snapshot_as_json_lines(
     session_root: &Path,
     replay_cutoff: Option<std::time::SystemTime>,
     expected_cwd: Option<&Path>,
+    pinned_paths: &[PathBuf],
 ) -> anyhow::Result<()> {
     let stdout = Arc::new(AsyncMutex::new(tokio::io::stdout()));
     let seen_events: NativeSessionSeenSet = Arc::new(AsyncMutex::new(HashSet::new()));
@@ -3401,6 +3449,7 @@ async fn write_native_session_events_snapshot_as_json_lines(
         seen_events,
         replay_cutoff,
         expected_cwd,
+        |path| pinned_paths.iter().any(|pinned| pinned == path),
     )
     .await
     .map_err(anyhow::Error::msg)?
@@ -3468,11 +3517,21 @@ struct NativeSessionCandidate {
     ownership_proven: bool,
 }
 
+/// Discover the native session files of `agent` below `root`.
+///
+/// Every returned candidate gets its own watcher and event stream, so a
+/// conversation must appear once: for AntiGravity, which writes the same steps
+/// to `transcript_full.jsonl` and the lossy `transcript.jsonl`, the result
+/// keeps one transcript per conversation. `is_pinned` names the paths the
+/// caller already consumes; a pinned transcript is kept rather than switched
+/// to its sibling (see
+/// `ah_agents::agy_session::source::keep_one_transcript_per_conversation`).
 fn find_vm_native_session_files(
     root: &Path,
     agent: AgentSoftware,
     expected_cwd: Option<&Path>,
     session_start_cutoff: Option<std::time::SystemTime>,
+    is_pinned: impl Fn(&Path) -> bool,
 ) -> Result<Vec<NativeSessionCandidate>, String> {
     let mut files = Vec::new();
     let mut directories = vec![(root.to_path_buf(), 0_usize)];
@@ -3570,6 +3629,15 @@ fn find_vm_native_session_files(
             });
         }
     }
+    if agent == AgentSoftware::AntiGravity {
+        let kept = ah_agents::agy_session::source::keep_one_transcript_per_conversation(
+            files.iter().map(|candidate| candidate.path.clone()).collect(),
+            is_pinned,
+        )
+        .into_iter()
+        .collect::<HashSet<_>>();
+        files.retain(|candidate| kept.contains(&candidate.path));
+    }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
 }
@@ -3596,15 +3664,9 @@ fn is_vm_native_session_file(path: &Path, agent: AgentSoftware) -> bool {
                 && ah_agents::infer_agent_type_from_path(path)
                     == ah_core::observed_events::AgentType::Copilot
         }
-        AgentSoftware::AntiGravity => {
-            path.file_name().is_some_and(|name| name == "transcript.jsonl")
-                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
-                && path
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == ".system_generated")
-        }
+        // Both transcripts of a conversation qualify here; discovery then
+        // keeps one per conversation (`keep_one_transcript_per_conversation`).
+        AgentSoftware::AntiGravity => ah_agents::agy_session::source::is_agy_transcript_path(path),
         _ => false,
     }
 }
@@ -3664,11 +3726,14 @@ struct NativeSessionReplayConfig<'a> {
 
 async fn replay_native_session_files(config: NativeSessionReplayConfig<'_>) -> usize {
     let mut uploaded = 0usize;
+    // The live phase's watched paths are pinned so the final sweep replays
+    // the transcript the live watchers forwarded, never its sibling.
     let candidates = match find_vm_native_session_files(
         config.session_root,
         config.agent,
         config.expected_cwd,
         config.replay_cutoff,
+        |path| config.replay_start_offsets.contains_key(path),
     ) {
         Ok(candidates) => candidates,
         Err(error) => {
@@ -3750,10 +3815,11 @@ struct NativeSessionReplayViaChildConfig<'a> {
 async fn replay_native_session_files_via_child(
     config: NativeSessionReplayViaChildConfig<'_>,
 ) -> usize {
+    let pinned = native_session_replay_pinned_paths(config.agent, &config.seen_events).await;
     let mut child = match spawn_native_session_events_child(
         config.agent,
         config.session_root,
-        false,
+        NativeSessionEventsMode::Snapshot { pinned: &pinned },
         Some(config.drop_target),
         std::process::Stdio::piped(),
         config.replay_cutoff_ms,
@@ -3854,15 +3920,38 @@ async fn replay_native_session_files_via_child(
     uploaded
 }
 
+/// The paths the live phase forwarded events from, which the final snapshot
+/// replay must keep reading. Only AntiGravity distinguishes sibling files of
+/// one conversation, so other agents pin nothing and keep their historical
+/// reader command line.
+async fn native_session_replay_pinned_paths(
+    agent: AgentSoftware,
+    seen_events: &NativeSessionSeenSet,
+) -> Vec<PathBuf> {
+    if agent != AgentSoftware::AntiGravity {
+        return Vec::new();
+    }
+    seen_events
+        .lock()
+        .await
+        .iter()
+        .map(|(path, _)| path.clone())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
 async fn collect_native_session_event_lines_once(
     agent: AgentSoftware,
     session_root: &Path,
     seen_events: NativeSessionSeenSet,
     replay_cutoff: Option<std::time::SystemTime>,
     expected_cwd: Option<&Path>,
+    is_pinned: impl Fn(&Path) -> bool,
 ) -> Result<Vec<NativeSessionEventLine>, String> {
     let mut lines = Vec::new();
-    for candidate in find_vm_native_session_files(session_root, agent, expected_cwd, replay_cutoff)?
+    for candidate in
+        find_vm_native_session_files(session_root, agent, expected_cwd, replay_cutoff, is_pinned)?
     {
         let ownership_proven = candidate.ownership_proven;
         let path = candidate.path;
@@ -4796,7 +4885,17 @@ impl LocalServices for InVmLocalServices {
         let upload_seq = Arc::new(AtomicU64::new(0));
         let (live_uploader, uploader_init_error): (Option<Arc<AhrUploader>>, Option<String>) =
             if let Some(ref url) = self.server_url {
-                match AhrUploader::new(url, recordings_root) {
+                let uploader = match self.recording_credentials.as_ref() {
+                    // Self-Hosted-Fleet M5: the enrollment's own credential,
+                    // scoped by the hub to this one session.
+                    Some(credentials) => {
+                        let credential = credentials.for_session(&session_id);
+                        let initial = credential.initial().await;
+                        AhrUploader::new_with_renewal(url, recordings_root, initial, credential)
+                    }
+                    None => AhrUploader::new(url, recordings_root),
+                };
+                match uploader {
                     Ok(uploader) => (Some(Arc::new(uploader)), None),
                     Err(err) => {
                         warn!(
@@ -7790,6 +7889,7 @@ mod tests {
             AgentSoftware::AntiGravity,
             Some(&workspace),
             Some(cutoff),
+            |_| false,
         )
         .expect("scan proven AntiGravity transcript");
         let foreign = find_vm_native_session_files(
@@ -7797,6 +7897,7 @@ mod tests {
             AgentSoftware::AntiGravity,
             Some(&foreign_workspace),
             Some(cutoff),
+            |_| false,
         )
         .expect("scan foreign AntiGravity transcript");
         std::fs::write(
@@ -7829,6 +7930,326 @@ mod tests {
         assert!(
             foreign.is_empty(),
             "foreign-workspace AntiGravity transcript was accepted; log={}",
+            log_path.display()
+        );
+    }
+
+    /// A synthetic guest AntiGravity conversation with ownership proof (the
+    /// prompt is in `history.jsonl` for `workspace`). `files` lists the
+    /// transcripts to write, each with the same two steps (prompt, model
+    /// response): the full one carries [`VM_AGY_FULL_MARKER`] in the response,
+    /// the lossy one elides it as `agy` does.
+    struct VmAgyConversation {
+        _temp: tempfile::TempDir,
+        brain: PathBuf,
+        workspace: PathBuf,
+        logs: PathBuf,
+        cutoff: std::time::SystemTime,
+    }
+
+    const VM_AGY_FULL_MARKER: &str = "complete-tool-output-only-in-the-full-transcript";
+
+    fn write_vm_agy_conversation(files: &[&str]) -> VmAgyConversation {
+        use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
+
+        let temp = tempfile::tempdir().expect("temp AntiGravity guest fixture");
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).expect("create expected workspace");
+        let state = temp.path().join("home/.gemini/antigravity-cli");
+        let brain = state.join("brain");
+        let logs = brain
+            .join("3f2b8c1e-7d4a-4e9b-8c2d-1a5f6e7b8c9d")
+            .join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("create logs directory");
+
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
+        let transcript_at = std::time::SystemTime::now();
+        let prompt = "synthetic guest prompt";
+        let created_at = chrono::DateTime::<chrono::Utc>::from(transcript_at).to_rfc3339();
+        let user_step = serde_json::json!({
+            "step_index": 0,
+            "source": "USER_EXPLICIT",
+            "type": "USER_INPUT",
+            "status": "DONE",
+            "created_at": created_at,
+            "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"),
+        });
+        for file in files {
+            let mut response = serde_json::json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": created_at,
+                "content": VM_AGY_FULL_MARKER,
+            });
+            match *file {
+                TRANSCRIPT_FULL_FILE_NAME => {}
+                TRANSCRIPT_FILE_NAME => {
+                    response["content"] = serde_json::json!("complete-tool…");
+                    response["truncated_fields"] = serde_json::json!(["content"]);
+                }
+                other => panic!("unexpected transcript fixture name {other}"),
+            }
+            std::fs::write(logs.join(file), format!("{user_step}\n{response}\n"))
+                .expect("write transcript fixture");
+        }
+        let history_timestamp = (transcript_at + std::time::Duration::from_millis(500))
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .expect("history timestamp after epoch")
+            .as_millis() as u64;
+        let history_line = serde_json::json!({
+            "display": prompt,
+            "timestamp": history_timestamp,
+            "workspace": workspace.display().to_string(),
+        });
+        std::fs::write(state.join("history.jsonl"), format!("{history_line}\n"))
+            .expect("write history fixture");
+        VmAgyConversation {
+            _temp: temp,
+            brain,
+            workspace,
+            logs,
+            cutoff,
+        }
+    }
+
+    #[test]
+    fn vm_antigravity_session_file_accepts_both_transcripts_in_the_brain_layout() {
+        let log_path = create_test_log(
+            "vm_antigravity_session_file_accepts_both_transcripts_in_the_brain_layout",
+        );
+        let logs = Path::new("/home/agent/.gemini/antigravity-cli/brain/c1/.system_generated/logs");
+        let accepted = [
+            logs.join("transcript_full.jsonl"),
+            logs.join("transcript.jsonl"),
+        ];
+        let rejected = [
+            logs.join("chunks.jsonl"),
+            logs.join("transcript_full.json"),
+            PathBuf::from("/home/agent/.gemini/antigravity-cli/brain/c1/transcript_full.jsonl"),
+            PathBuf::from("/home/agent/notes/.system_generated/logs/transcript_full.jsonl"),
+        ];
+        std::fs::write(
+            &log_path,
+            format!("accepted={accepted:?}\nrejected={rejected:?}\n"),
+        )
+        .expect("write AntiGravity file classification log");
+        for path in &accepted {
+            assert!(
+                is_vm_native_session_file(path, AgentSoftware::AntiGravity),
+                "guest discovery must accept {}; log={}",
+                path.display(),
+                log_path.display()
+            );
+        }
+        for path in &rejected {
+            assert!(
+                !is_vm_native_session_file(path, AgentSoftware::AntiGravity),
+                "guest discovery must reject {}; log={}",
+                path.display(),
+                log_path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn vm_antigravity_discovery_prefers_full_transcript_and_falls_back_to_lossy() {
+        use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
+
+        let log_path = create_test_log(
+            "vm_antigravity_discovery_prefers_full_transcript_and_falls_back_to_lossy",
+        );
+        let scan = |fixture: &VmAgyConversation, pinned: Option<&Path>| {
+            find_vm_native_session_files(
+                &fixture.brain,
+                AgentSoftware::AntiGravity,
+                Some(&fixture.workspace),
+                Some(fixture.cutoff),
+                |path| pinned == Some(path),
+            )
+            .expect("scan guest AntiGravity conversation")
+            .into_iter()
+            .map(|candidate| {
+                assert!(candidate.ownership_proven, "ownership proof lost");
+                candidate.path
+            })
+            .collect::<Vec<_>>()
+        };
+
+        let both = write_vm_agy_conversation(&[TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME]);
+        let both_found = scan(&both, None);
+        let lossy_only = write_vm_agy_conversation(&[TRANSCRIPT_FILE_NAME]);
+        let lossy_found = scan(&lossy_only, None);
+        let full_only = write_vm_agy_conversation(&[TRANSCRIPT_FULL_FILE_NAME]);
+        let full_found = scan(&full_only, None);
+        let pinned_lossy = both.logs.join(TRANSCRIPT_FILE_NAME);
+        let pinned_found = scan(&both, Some(&pinned_lossy));
+        std::fs::write(
+            &log_path,
+            format!(
+                "both={both_found:?}\nlossy_only={lossy_found:?}\nfull_only={full_found:?}\n\
+                 pinned_lossy={pinned_found:?}\n"
+            ),
+        )
+        .expect("write AntiGravity preference log");
+
+        assert_eq!(
+            both_found,
+            vec![both.logs.join(TRANSCRIPT_FULL_FILE_NAME)],
+            "a conversation with both transcripts must be uploaded once, from the full one; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            lossy_found,
+            vec![lossy_only.logs.join(TRANSCRIPT_FILE_NAME)],
+            "the lossy transcript is the fallback when the full one is absent; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            full_found,
+            vec![full_only.logs.join(TRANSCRIPT_FULL_FILE_NAME)],
+            "a full-only conversation must be discovered; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            pinned_found,
+            vec![pinned_lossy],
+            "a transcript already being uploaded must not be switched to its sibling; log={}",
+            log_path.display()
+        );
+    }
+
+    /// The snapshot replay (the final sweep) uploads one conversation once:
+    /// the events come from the full transcript only, or from the pinned
+    /// lossy one when the live phase already forwarded it.
+    #[tokio::test]
+    async fn vm_antigravity_snapshot_replay_uploads_one_transcript_per_conversation() {
+        use ah_agents::agy_session::source::{TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME};
+        use ah_agents::session_watchers::SessionEntryType;
+
+        let log_path = create_test_log(
+            "vm_antigravity_snapshot_replay_uploads_one_transcript_per_conversation",
+        );
+        let fixture = write_vm_agy_conversation(&[TRANSCRIPT_FILE_NAME, TRANSCRIPT_FULL_FILE_NAME]);
+        let full = fixture.logs.join(TRANSCRIPT_FULL_FILE_NAME);
+        let lossy = fixture.logs.join(TRANSCRIPT_FILE_NAME);
+        let replay = |pinned: Vec<PathBuf>| {
+            let fixture = &fixture;
+            async move {
+                collect_native_session_event_lines_once(
+                    AgentSoftware::AntiGravity,
+                    &fixture.brain,
+                    Arc::new(AsyncMutex::new(HashSet::new())),
+                    Some(fixture.cutoff),
+                    Some(&fixture.workspace),
+                    |path| pinned.iter().any(|pinned| pinned == path),
+                )
+                .await
+                .expect("replay guest AntiGravity conversation")
+            }
+        };
+        let unpinned = replay(Vec::new()).await;
+        let pinned = replay(vec![lossy.clone()]).await;
+        let messages = |lines: &[NativeSessionEventLine]| {
+            lines
+                .iter()
+                .filter_map(|line| match &line.event.entry_type {
+                    SessionEntryType::UserMessage { content, .. }
+                    | SessionEntryType::AgentMessage { content, .. } => {
+                        Some((line.path.clone(), content.clone()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let unpinned_messages = messages(&unpinned);
+        let pinned_messages = messages(&pinned);
+        std::fs::write(
+            &log_path,
+            format!("unpinned={unpinned_messages:?}\npinned={pinned_messages:?}\n"),
+        )
+        .expect("write AntiGravity replay log");
+
+        assert!(
+            !unpinned.is_empty() && unpinned.iter().all(|line| line.path == full),
+            "replay must read only the full transcript; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            unpinned_messages.len(),
+            2,
+            "the prompt and the response must each be uploaded exactly once; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            unpinned_messages
+                .iter()
+                .filter(|(_, content)| content.contains(VM_AGY_FULL_MARKER))
+                .count(),
+            1,
+            "the uploaded response must carry the full transcript's content once; log={}",
+            log_path.display()
+        );
+        assert!(
+            !pinned.is_empty() && pinned.iter().all(|line| line.path == lossy),
+            "a replay after a live lossy upload must stay on the lossy file; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            pinned_messages.len(),
+            2,
+            "the pinned replay must upload each step exactly once; log={}",
+            log_path.display()
+        );
+    }
+
+    #[test]
+    fn native_session_snapshot_command_forwards_pinned_paths() {
+        let log_path = create_test_log("native_session_snapshot_command_forwards_pinned_paths");
+        // The second path looks like a flag: it must still round-trip as a
+        // pinned path rather than switch the reader into follow mode.
+        let pinned = [
+            PathBuf::from(
+                "/home/agent/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl",
+            ),
+            PathBuf::from("--follow"),
+        ];
+        let command = native_session_events_child_command(
+            AgentSoftware::AntiGravity,
+            Path::new("/home/agent/.gemini/antigravity-cli/brain"),
+            NativeSessionEventsMode::Snapshot { pinned: &pinned },
+            None,
+            None,
+        );
+        std::fs::write(&log_path, format!("command={command:?}\n"))
+            .expect("write snapshot command log");
+        assert!(
+            !command.iter().any(|arg| arg == "--follow")
+                && command.contains(&format!("--pinned-path={}", pinned[0].display())),
+            "snapshot reader must receive the live phase's pinned transcript; log={}",
+            log_path.display()
+        );
+
+        #[derive(clap::Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: NativeSessionEventsArgs,
+        }
+        let parsed = <Wrapper as clap::Parser>::try_parse_from(
+            std::iter::once("native-session-events".to_string())
+                .chain(command.iter().skip_while(|arg| *arg != "--agent").cloned()),
+        )
+        .expect("snapshot command parses as NativeSessionEventsArgs");
+        assert_eq!(
+            parsed.args.pinned_paths,
+            pinned.to_vec(),
+            "pinned paths must round-trip through the reader CLI; log={}",
+            log_path.display()
+        );
+        assert!(
+            !parsed.args.follow,
+            "a pinned path must never parse as the follow flag; log={}",
             log_path.display()
         );
     }
@@ -7944,7 +8365,7 @@ mod tests {
         let (program, args) = native_session_events_command_parts(
             AgentSoftware::Claude,
             session_root,
-            true,
+            NativeSessionEventsMode::Follow,
             Some(&AgentPrivilegeWrapper::SudoDrop {
                 user: "agent".to_string(),
                 home: home.clone(),
@@ -8406,6 +8827,7 @@ mod tests {
             seen_events,
             Some(replay_cutoff),
             Some(&expected_cwd),
+            |_| false,
         )
         .await
         .unwrap_or_else(|err| {
@@ -8517,6 +8939,7 @@ mod tests {
             Arc::new(AsyncMutex::new(HashSet::new())),
             Some(replay_cutoff),
             Some(&workspace),
+            |_| false,
         )
         .await
         .unwrap_or_else(|error| {
@@ -8720,6 +9143,7 @@ mod tests {
             AgentSoftware::Grok,
             Some(&workspace),
             Some(cutoff),
+            |_| false,
         )
         .unwrap_or_else(|error| {
             panic!(
@@ -8758,6 +9182,7 @@ mod tests {
             Arc::new(AsyncMutex::new(HashSet::new())),
             Some(cutoff),
             Some(&workspace),
+            |_| false,
         )
         .await
         .unwrap_or_else(|error| {
@@ -8778,6 +9203,7 @@ mod tests {
             AgentSoftware::Grok,
             Some(&workspace),
             Some(cutoff),
+            |_| false,
         )
         .expect_err("over-depth guest native tree must fail closed");
         std::fs::write(
@@ -8884,6 +9310,7 @@ mod tests {
             seen_events,
             Some(replay_cutoff),
             Some(&expected_workspace),
+            |_| false,
         )
         .await
         .unwrap_or_else(|err| {
@@ -8961,6 +9388,7 @@ mod tests {
             seen_events,
             None,
             None,
+            |_| false,
         )
         .await
         .unwrap_or_else(|err| {

@@ -12,7 +12,8 @@
 //! <root>/
 //! ├── publishers.toml                 # trust anchor: publisher id → ed25519 key
 //! └── <name>/<version>/
-//!     ├── extra.toml                  # the manifest (copied verbatim)
+//!     ├── extension.toml              # the manifest, copied verbatim under the
+//!     │                               # source's filename (legacy: extra.toml)
 //!     ├── <payload…>                  # complete declared bytes (copied verbatim)
 //!     ├── payload-metadata.toml       # v2 portable executable markers
 //!     ├── publisher.toml              # scheme + publisher id + version identity
@@ -50,7 +51,8 @@ use serde::{Deserialize, Serialize};
 use crate::Extra;
 use crate::manage::ExtraInfoData;
 use crate::payload::{
-    PayloadSnapshot, child_dir, open_root, read_file, validate_registry_component, write_new,
+    PayloadSnapshot, child_dir, manifest_filename, open_root, read_file,
+    validate_registry_component, write_new,
 };
 use crate::revocation::RevocationList;
 use crate::schema::VersionIdentity;
@@ -665,7 +667,12 @@ impl Registry {
                     continue;
                 }
                 let complete = child_dir(&directory, &version).and_then(|artifact| {
-                    read_file(&artifact, "extra.toml", 1024 * 1024)?;
+                    // Either manifest spelling (`extension.toml`, or the legacy
+                    // `extra.toml` of an artifact published before the rename)
+                    // marks a complete version; a version carrying both is not.
+                    let manifest = manifest_filename(&artifact)?
+                        .ok_or_else(|| anyhow::anyhow!("artifact has no manifest"))?;
+                    read_file(&artifact, manifest, 1024 * 1024)?;
                     let signature = read_file(&artifact, SIGNATURE_FILE, 1024)?;
                     let hex = std::str::from_utf8(&signature)?;
                     Ok(hex::decode(hex.trim())?.len() == 64)
@@ -685,7 +692,7 @@ impl Registry {
     /// publisher id from the latest version's sidecar, and the capability-audit
     /// summary parsed from the latest version's manifest (MCP hosts, credential
     /// scopes, plugins). Directories with no published version (no
-    /// `<version>/extra.toml`) — including the `publishers.toml` /
+    /// `<version>/extension.toml` or legacy `extra.toml`) — including the `publishers.toml` /
     /// `revocations.toml` trust files — are skipped. The result is sorted by
     /// name. A missing/empty registry root yields an empty catalog (not an
     /// error), so a browse of an unpopulated registry succeeds.

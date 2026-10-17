@@ -359,6 +359,7 @@ impl Gateway {
                 // so it registers no assignable host.
                 host_registry: None,
                 credential_key: None,
+                recording_upload_tokens: None,
             };
             let (outcomes, finished) = (outcomes.clone(), finished.clone());
             tokio::spawn(async move {

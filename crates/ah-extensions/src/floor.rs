@@ -5,9 +5,9 @@
 //! floor for security-critical Extra grants (EX3).
 //!
 //! Two resolution steps live here, mirroring the `manager.auto-answer` pattern
-//! (a precedence-participating `[extras] default`, then a post-merge override):
+//! (a precedence-participating `[extensions] default`, then a post-merge override):
 //!
-//! 1. [`compose_layered_default_with_floor`] composes the per-scope `[extras]
+//! 1. [`compose_layered_default_with_floor`] composes the per-scope `[extensions]
 //!    default` contributions into the effective **layered default** under the
 //!    monotonic policy floor. Because configuration arrays are replaced
 //!    wholesale on merge (`config-core`), the naïve merged array would let a
@@ -30,7 +30,7 @@
 //! Shared by the `ah extras` CLI, the launch path, and the REST server so the
 //! security-critical floor has one definition.
 //!
-//! See `specs/Extras.md` §"Layering, Defaults & Per-Task Overrides" and
+//! See `specs/Extensions.md` §"Layering, Defaults & Per-Task Overrides" and
 //! `specs/Configuration.md` §"Security-critical keys and the monotonic
 //! policy floor".
 
@@ -40,11 +40,11 @@ use config_core::Scope;
 
 use crate::ExtraRef;
 
-/// The extensions key whose per-scope contributions the floor composes.
+/// The key whose per-scope contributions the floor composes: the
+/// `[extensions] default` array. The retired `extras.default` spelling is not
+/// read, so a lower-trust scope cannot route a grant around the floor through it
+/// and it cannot shadow the canonical key's history.
 pub const EXTENSIONS_DEFAULT_KEY: &str = "extensions.default";
-
-/// The legacy extras key whose per-scope contributions the floor composes.
-pub const EXTRAS_DEFAULT_KEY: &str = "extras.default";
 
 /// The name identity of an Extra reference, used for set membership so that a
 /// bare `name` and a pinned `name@version` are the same Extra for union, dedup,
@@ -121,7 +121,7 @@ impl std::fmt::Display for ExtraClampDiagnostic {
     }
 }
 
-/// The result of composing the layered `[extras] default` under the floor.
+/// The result of composing the layered `[extensions] default` under the floor.
 #[derive(Clone, Debug, Default)]
 pub struct LayeredDefault {
     /// The effective layered default Extra references after the floor clamp,
@@ -131,13 +131,13 @@ pub struct LayeredDefault {
     pub clamped: Vec<ExtraClampDiagnostic>,
 }
 
-/// Compose the per-scope `[extras] default` contributions into the effective
+/// Compose the per-scope `[extensions] default` contributions into the effective
 /// layered default under the monotonic policy floor.
 ///
-/// `per_scope` lists each scope that declared `[extras] default`, in precedence
+/// `per_scope` lists each scope that declared `[extensions] default`, in precedence
 /// order (lowest first: `System`, `User`, `Repo`, `RepoUser`, `Env`,
 /// `CliConfig`, `Flags`) — exactly the ordered history `config-core` records in
-/// `Resolved.provenance.changes["extras.default"]` (see
+/// `Resolved.provenance.changes["extensions.default"]` (see
 /// [`layered_default_contributions`]).
 ///
 /// `is_privileged` classifies an Extra *by name* as security-critical
@@ -190,7 +190,7 @@ pub fn compose_layered_default_with_floor_in<F>(
 where
     F: FnMut(&str) -> Option<bool>,
 {
-    // The highest-precedence scope that set `extras.default` wins wholesale.
+    // The highest-precedence scope that set `extensions.default` wins wholesale.
     let Some((winner_scope, winner_list)) = per_scope.last() else {
         return LayeredDefault::default();
     };
@@ -231,7 +231,7 @@ where
                 extra: reference.clone(),
                 scope: winner_scope,
                 reason: format!(
-                    "extras.default: {scope} scope may not grant privileged Extra '{reference}' \
+                    "extensions.default: {scope} scope may not grant privileged Extra '{reference}' \
                      — it is not permitted by the user/org policy floor (monotonic floor: a \
                      lower-trust scope may remove/narrow freely but may only add privileged \
                      Extras within the floor); the grant is clamped",
@@ -247,7 +247,7 @@ where
     LayeredDefault { effective, clamped }
 }
 
-/// Extract the per-scope `[extras] default` contributions from a resolved
+/// Extract the per-scope `[extensions] default` contributions from a resolved
 /// configuration's provenance, in precedence order (lowest first).
 ///
 /// `config-core` records every array value wholesale in
@@ -257,11 +257,7 @@ where
 pub fn layered_default_contributions(
     provenance: &config_core::provenance::Provenance,
 ) -> Vec<(Scope, Vec<String>)> {
-    let history = provenance
-        .changes
-        .get(EXTENSIONS_DEFAULT_KEY)
-        .or_else(|| provenance.changes.get(EXTRAS_DEFAULT_KEY));
-    let Some(history) = history else {
+    let Some(history) = provenance.changes.get(EXTENSIONS_DEFAULT_KEY) else {
         return Vec::new();
     };
     history

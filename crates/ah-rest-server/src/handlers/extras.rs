@@ -8,7 +8,7 @@
 //! The handlers delegate to the SHARED service ([`ah_extras::manage`]) that the
 //! `ah extras` CLI uses, so the REST surface and the CLI never diverge:
 //! `add --from` / `install --from` reduce to the add-from-file primitive
-//! ([`ah_extras::load_extra`]), edits land in the `[extras] default` set at the
+//! ([`ah_extras::load_extra`]), edits land in the `[extensions] default` set at the
 //! chosen config scope, and the EX3 monotonic policy floor composes the
 //! effective set. The Marketplace fetch (`install` without `from`) and `publish`
 //! are honestly deferred to EX6.
@@ -35,7 +35,7 @@ fn host_paths() -> Paths {
     config_core::paths::discover_paths(None)
 }
 
-/// Resolve the host's config provenance (the per-scope `[extras] default`
+/// Resolve the host's config provenance (the per-scope `[extensions] default`
 /// history the floor composes).
 fn host_provenance(paths: &Paths) -> ServerResult<Provenance> {
     Ok(config_core::load_all(paths, None)
@@ -44,13 +44,13 @@ fn host_provenance(paths: &Paths) -> ServerResult<Provenance> {
 }
 
 /// Resolve the host's install-time trust policy from the merged
-/// `[extras.trust]` config (EX7). A load hiccup falls back to the engine
+/// `[extensions.trust]` config (EX7). A load hiccup falls back to the engine
 /// default (`warn` on unsigned, no signature requirement).
 fn host_trust_policy(paths: &Paths) -> TrustPolicy {
     let json = config_core::load_all(paths, None)
         .map(|r| r.json)
         .unwrap_or(serde_json::Value::Null);
-    let trust = json.get("extras").and_then(|e| e.get("trust"));
+    let trust = json.get("extensions").and_then(|e| e.get("trust"));
     let unsigned = trust.and_then(|t| t.get("unsigned")).and_then(|v| v.as_str());
     let require_signature =
         trust.and_then(|t| t.get("require-signature")).and_then(|v| v.as_bool());
@@ -256,7 +256,7 @@ pub async fn get_extra(Path(name): Path<String>) -> ServerResult<Json<ExtraInfo>
     Ok(Json(to_contract_info(info)))
 }
 
-/// Add an Extra to the `[extras] default` set at the chosen scope. `from`
+/// Add an Extra to the `[extensions] default` set at the chosen scope. `from`
 /// add-from-files a local source into the store first (the primitive the
 /// Marketplace install reduces to).
 #[utoipa::path(
@@ -296,7 +296,7 @@ pub struct RemoveExtraQuery {
     pub purge: bool,
 }
 
-/// Remove an Extra from the `[extras] default` set at the chosen scope.
+/// Remove an Extra from the `[extensions] default` set at the chosen scope.
 #[utoipa::path(
     delete,
     path = "/api/v1/extras/{name}",

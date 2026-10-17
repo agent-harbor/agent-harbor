@@ -6,7 +6,7 @@
 //!
 //! At agent launch (`ah <agent>` / `ah agent start`) this module:
 //!
-//! 1. **Resolves** the effective Extra set from the layered `[extras] default`
+//! 1. **Resolves** the effective Extra set from the layered `[extensions] default`
 //!    config (EX3) plus the launch `--with`/`--without` flags, under the
 //!    monotonic policy floor ([`resolve_launch_extras`]). It **fails closed**
 //!    — returning an error *before any vault access or credential injection* —
@@ -78,7 +78,7 @@ pub struct ResolvedExtra {
 /// Resolve the effective Extra set for a launch, **failing closed** before any
 /// vault access.
 ///
-/// - `per_scope` is the ordered per-scope `[extras] default` history from the
+/// - `per_scope` is the ordered per-scope `[extensions] default` history from the
 ///   resolved config's provenance (see
 ///   [`crate::extras_resolve::layered_default_contributions`]).
 /// - `with` / `without` are the launch `--with` / `--without` overrides.
@@ -205,12 +205,12 @@ pub struct LaunchEnablement {
 /// `compose_layered_default_with_floor` array-model resolution.
 ///
 /// The resolver's key model is `extras.<name>.enabled` (EX11), not the floor's
-/// `[extras] default` array. At the LOCAL launch there is usually no database
-/// `extras` fragment, so the file-based `[extras] default` array is **bridged**
+/// `[extensions] default` array. At the LOCAL launch there is usually no database
+/// `extras` fragment, so the file-based `[extensions] default` array is **bridged**
 /// into that key model: the per-scope array contributions are first composed
 /// under the EX3 monotonic policy floor (`compose_layered_default_with_floor`,
 /// still the live self-grant protection because configuration arrays merge
-/// wholesale — a repo may not self-grant a privileged Extra its `[extras]
+/// wholesale — a repo may not self-grant a privileged Extra its `[extensions]
 /// default` array lists), and each surviving entry is written as
 /// `extras.<name>.enabled = true` over the merged config document. The resolver
 /// then produces the effective set: union base + `--with`/`--without` +
@@ -238,11 +238,11 @@ pub fn resolve_launch_enablement(
     entitlement: &dyn EntitlementSource,
     org: Option<&str>,
 ) -> Result<LaunchEnablement> {
-    // 1. Bridge the file-based `[extras] default` array into the `enabled` key
+    // 1. Bridge the file-based `[extensions] default` array into the `enabled` key
     //    model UNDER the monotonic policy floor. The floor is NOT dead: because
     //    configuration arrays merge wholesale, a lower-trust (workspace) scope
     //    could otherwise self-grant a privileged Extra just by listing it in its
-    //    `[extras] default` array. `compose_layered_default_with_floor` clamps
+    //    `[extensions] default` array. `compose_layered_default_with_floor` clamps
     //    that; we fail closed on any clamp before touching the vault.
     let composed = compose_layered_default_with_floor_in(per_scope, resolution, |reference| {
         store
@@ -845,7 +845,7 @@ pub(crate) fn egress_host_from_url(url: &str) -> Option<String> {
 }
 
 /// Determine the effective trust tier for a launch from the per-scope
-/// `[extras] default` history, the resolved effective set, and each Extra's
+/// `[extensions] default` history, the resolved effective set, and each Extra's
 /// on-disk **publisher provenance** (D3).
 ///
 /// Two independent signals classify an Extra as third-party; the tier is the
@@ -1836,7 +1836,7 @@ mod tests {
         assert!(resolved.iter().all(|r| r.dir.join("extra.toml").is_file()));
     }
 
-    /// With no `[extras] default` and no `--with`, the resolver returns an empty
+    /// With no `[extensions] default` and no `--with`, the resolver returns an empty
     /// set — the launch performs no materialization / vault access.
     #[test]
     fn test_launch_extras_noop_when_none_configured() {

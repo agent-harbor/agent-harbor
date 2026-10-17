@@ -6150,6 +6150,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(4),
             recording_frame(4, &running),
         )
@@ -6167,6 +6168,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             Json(RecordingFinalizeRequest { final_event_seq: 4 }),
         )
         .await
@@ -6187,6 +6189,7 @@ mod tests {
             Extension(tenant),
             State(state),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(5),
             recording_frame(5, &SessionEvent::status(SessionStatus::Running, 4)),
         )

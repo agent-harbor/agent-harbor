@@ -15,6 +15,10 @@ use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 
+use ah_config_types::extensions::{
+    EXTENSION_MANIFEST_FILENAME, LEGACY_EXTRA_MANIFEST_FILENAME, select_manifest_filename,
+};
+
 use crate::schema::{Extra, ExtraManifest};
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
@@ -23,8 +27,11 @@ const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_DEPTH: usize = 32;
 const PAYLOAD_METADATA: &str = "payload-metadata.toml";
+// Both manifest spellings are reserved: a payload file named after either one
+// would be a second manifest once materialized next to the first.
 const RESERVED: &[&str] = &[
-    "extra.toml",
+    EXTENSION_MANIFEST_FILENAME,
+    LEGACY_EXTRA_MANIFEST_FILENAME,
     "extra.sig",
     "publisher.toml",
     "publishers.toml",
@@ -166,6 +173,26 @@ fn parent_dir(root: &Dir, path: &str, create: bool) -> Result<(Dir, String)> {
         parent = child_dir(&parent, component)?;
     }
     bail!("empty payload path")
+}
+
+/// The manifest filename of the Extension rooted at `root`, chosen by the
+/// shared rule in [`select_manifest_filename`]: `extension.toml`, else the
+/// legacy `extra.toml`, refusing a root that carries both.
+///
+/// Presence is probed on the held root handle without following links, so any
+/// directory entry of either name counts (a symlink included). The chosen file
+/// is then read through [`read_file`], which rejects anything that is not a
+/// regular file. Returns `Ok(None)` when neither name exists.
+pub(crate) fn manifest_filename(root: &Dir) -> Result<Option<&'static str>> {
+    let present = |name: &str| match root.symlink_metadata(name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("inspect manifest entry {name}")),
+    };
+    let canonical = present(EXTENSION_MANIFEST_FILENAME)?;
+    let legacy = present(LEGACY_EXTRA_MANIFEST_FILENAME)?;
+    select_manifest_filename(canonical, legacy)
+        .map_err(|ambiguous| crate::ExtraError::Validation(ambiguous.to_string()).into())
 }
 
 /// Read from a held regular-file handle. The bounded read also detects growth
@@ -312,6 +339,11 @@ fn write_new_mode(root: &Dir, path: &str, bytes: &[u8], executable: bool) -> Res
 #[derive(Clone)]
 pub(crate) struct PayloadSnapshot {
     extra: Extra,
+    /// The manifest filename the source tree used. [`Self::materialize`]
+    /// writes the manifest back under the same name, so a capture/materialize
+    /// round trip (publish, verified fetch, install) never renames it. The
+    /// name is not part of the content address.
+    manifest_filename: &'static str,
     files: BTreeMap<String, Vec<u8>>,
     directories: BTreeSet<String>,
     executables: BTreeSet<String>,
@@ -395,7 +427,7 @@ impl PayloadSnapshot {
         let root = open_root(path).map_err(|error| {
             if let Some(io) = error.downcast_ref::<std::io::Error>() {
                 crate::ExtraError::Io {
-                    path: path.join("extra.toml"),
+                    path: path.join(EXTENSION_MANIFEST_FILENAME),
                     source: std::io::Error::new(io.kind(), format!("{error:#}")),
                 }
                 .into()
@@ -407,8 +439,11 @@ impl PayloadSnapshot {
     }
 
     pub(crate) fn capture_dir(root: &Dir) -> Result<Self> {
+        // With neither manifest present, report the canonical name as missing:
+        // that is the file a new Extension is expected to have.
+        let manifest_filename = manifest_filename(root)?.unwrap_or(EXTENSION_MANIFEST_FILENAME);
         let manifest_bytes =
-            read_file(root, "extra.toml", MAX_MANIFEST_BYTES).map_err(|error| {
+            read_file(root, manifest_filename, MAX_MANIFEST_BYTES).map_err(|error| {
                 match error.downcast::<crate::ExtraError>() {
                     Ok(crate::ExtraError::MissingPayload { path, source }) => {
                         crate::ExtraError::Io { path, source }.into()
@@ -578,6 +613,7 @@ impl PayloadSnapshot {
         }
         Ok(Self {
             extra: Extra::from_captured(manifest, raw, address, active_proxy_inspection),
+            manifest_filename,
             files: capture.files,
             directories: capture.directories,
             executables: capture.executables,
@@ -622,7 +658,11 @@ impl PayloadSnapshot {
         if let Some(metadata) = &self.portable_metadata {
             write_new(root, PAYLOAD_METADATA, metadata)?;
         }
-        write_new(root, "extra.toml", self.extra.raw_manifest().as_bytes())
+        write_new(
+            root,
+            self.manifest_filename,
+            self.extra.raw_manifest().as_bytes(),
+        )
     }
 }
 

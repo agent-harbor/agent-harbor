@@ -204,6 +204,80 @@ impl ExecArgs {
     }
 }
 
+/// The REST credential a workflow's scripts are handed, and the environment
+/// variable that carries it (Self-Hosted-Fleet.md §3.5, "`ah exec` and its
+/// workflow scripts").
+///
+/// Only a credential the user gave `ah exec` **explicitly** — `--api-key`,
+/// `--bearer-token`, or one of their environment variables — is handed down,
+/// as it always was. The credential `--server` resolves implicitly (the
+/// session `ah login` stored, the catalog entry's API key) is not
+/// (Credential-Threat-Model.md T4b-4, control 3):
+///
+/// - The scripts do not need it. The SDK half authorizes with the
+///   task-scoped `AH_SDK_TOKEN`, and the `ah` sub-tools they run are pointed at
+///   the same server by `AH_REST_BASE_URL`, which they resolve against the
+///   same catalog and session store, renewal included.
+/// - A copy in the environment is readable by every process of the run,
+///   including programs an agent authored (`ah-lib/loops/program`). The
+///   catalog key is long-lived; a stored session's access token lives an
+///   hour, and a static copy of it cannot be renewed when it expires mid-run.
+///
+/// To hand a script a credential anyway, give it explicitly (for example
+/// `ah exec --api-key …` or `AH_BEARER=… ah exec …`).
+///
+/// The variable matches the scheme: an API key is `AH_API_KEY`, a bearer
+/// token `AH_BEARER`. Exporting a bearer token as `AH_API_KEY` (as `ah exec`
+/// once did) made the child present it as `Authorization: ApiKey <jwt>`, which
+/// a server refuses as an invalid API key.
+#[derive(Clone, PartialEq, Eq)]
+struct ChildRestCredential {
+    variable: &'static str,
+    value: String,
+}
+
+// Manual `Debug`: the value is a credential.
+impl std::fmt::Debug for ChildRestCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildRestCredential")
+            .field("variable", &self.variable)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ChildRestCredential {
+    /// The credential to hand down for `explicit`, the one the user gave
+    /// explicitly ([`crate::rest_cli::resolve_auth`]); `None` when there is
+    /// none to hand down.
+    fn for_explicit(explicit: &ah_rest_client::AuthMethod) -> Option<Self> {
+        let (variable, value) = match explicit {
+            ah_rest_client::AuthMethod::ApiKey(key) => ("AH_API_KEY", key),
+            ah_rest_client::AuthMethod::Bearer(token) => ("AH_BEARER", token),
+            // A recording-upload token authorizes one session's recording
+            // routes only; it is never a credential for a workflow run.
+            ah_rest_client::AuthMethod::RecordingUpload(_) | ah_rest_client::AuthMethod::None => {
+                return None;
+            }
+        };
+        Some(Self {
+            variable,
+            value: value.clone(),
+        })
+    }
+
+    /// Set this credential on `cmd`, clearing every other REST credential
+    /// variable first so the child presents exactly this one and not an
+    /// inherited variable `resolve_auth` ranks higher (`AH_JWT` over
+    /// `AH_BEARER`, say).
+    fn apply_to(&self, cmd: &mut Command) {
+        for name in crate::rest_cli::REST_CREDENTIAL_ENV_VARS {
+            cmd.env_remove(name);
+        }
+        cmd.env(self.variable, &self.value);
+    }
+}
+
 /// Everything a spawned script needs: where to find the interpreter, which
 /// server to talk to, and which roots relative script paths resolve against.
 struct ExecContext {
@@ -211,13 +285,15 @@ struct ExecContext {
     node_env: Vec<(String, String)>,
     api_url: String,
     sdk_url: String,
-    auth_token: String,
+    /// The REST credential the scripts are handed: the one the user gave
+    /// `ah exec` explicitly, if any ([`ChildRestCredential`]).
+    rest_credential: Option<ChildRestCredential>,
     /// The task-scoped `AhSdkToken` JWT this run's workflow authorizes with.
     ///
-    /// Distinct from `auth_token`, which is the REST API key. The SDK
+    /// Distinct from `rest_credential`, the user's REST credential. The SDK
     /// middleware only engages on `Authorization: AhSdkToken <jwt>` carrying
-    /// `sdk` scope and a `taskId` claim, so the API key never authorized an SDK
-    /// call — and against a local daemon it is empty anyway.
+    /// `sdk` scope and a `taskId` claim, so the REST credential never
+    /// authorized an SDK call — and against a local daemon there is none.
     sdk_token: String,
     /// The task the workflow run is booked against, so a script that needs the
     /// id without a round-trip through `GET /sdk` has it.
@@ -273,11 +349,12 @@ impl ExecContext {
         if !self.sdk_url.is_empty() {
             cmd.env("AH_SDK_BASE_URL", &self.sdk_url);
         }
-        // `AH_API_KEY` is what the REST client wrapper reads. Against a local
-        // daemon there is no API key at all (`AuthMethod::None`), which is
-        // fine — the daemon is not authenticating local callers.
-        if !self.auth_token.is_empty() {
-            cmd.env("AH_API_KEY", &self.auth_token);
+        // The REST credential the user gave explicitly, in the variable of its
+        // scheme, for the `ah` sub-tools the scripts run (they read it through
+        // `rest_cli::resolve_auth`). [`ChildRestCredential`] says why a stored
+        // session or a catalog key is not handed down.
+        if let Some(credential) = &self.rest_credential {
+            credential.apply_to(&mut cmd);
         }
         // The TaskOrchestrationSDK wrapper reads `AH_SDK_TOKEN` (see
         // `specs/Task-Orchestration-SDK.md` §Language wrappers) and
@@ -998,11 +1075,11 @@ impl ExecArgs {
         // exits can skip it; making that wait turned a sub-second preview into
         // a two-minute timeout.
         let mut task_guard: Option<WorkflowTaskGuard> = None;
-        let (api_url, sdk_url, auth_token, sdk_token, task_id) = if self.no_daemon {
+        let (api_url, sdk_url, rest_credential, sdk_token, task_id) = if self.no_daemon {
             (
                 String::new(),
                 String::new(),
-                String::new(),
+                None,
                 String::new(),
                 String::new(),
             )
@@ -1019,11 +1096,12 @@ impl ExecArgs {
                 sdk_url = sdk_url.join("api/v1").context("Failed to derive the SDK base URL")?;
             }
 
-            let auth_token = match &target.rest_client().auth().method {
-                ah_rest_client::AuthMethod::ApiKey(token) => token.clone(),
-                ah_rest_client::AuthMethod::Bearer(token) => token.clone(),
-                ah_rest_client::AuthMethod::None => String::new(),
-            };
+            // Only a credential the user gave explicitly (the flags or their
+            // environment variables), never the stored session or catalog key
+            // the target resolved for `--server` ([`ChildRestCredential`]).
+            let rest_credential = ChildRestCredential::for_explicit(
+                &crate::rest_cli::resolve_auth(&self.rest).method,
+            );
 
             // A workflow run IS a unit of work, so it gets a task, and every
             // ask and sub-session it makes is booked against that task. This is
@@ -1057,7 +1135,7 @@ impl ExecArgs {
             (
                 base_url.to_string(),
                 sdk_url.to_string(),
-                auth_token,
+                rest_credential,
                 sdk_token,
                 task_id,
             )
@@ -1068,7 +1146,7 @@ impl ExecArgs {
             node_env: node_cmd.env_vars,
             api_url,
             sdk_url,
-            auth_token,
+            rest_credential,
             sdk_token,
             task_id,
             script_roots,
@@ -1308,5 +1386,135 @@ mod tests {
             "a verbatim path would be stored and re-joined downstream: {workspace}"
         );
         assert!(workspace.replace('\\', "/").ends_with("sub/dir"));
+    }
+
+    /// The environment a child spawned from `cmd` sees when this process's
+    /// environment is `parent`: the parent's variables, overridden and
+    /// cleared as `cmd` says.
+    fn child_env(
+        parent: &[(&str, &str)],
+        cmd: &std::process::Command,
+    ) -> std::collections::HashMap<String, String> {
+        let mut env: std::collections::HashMap<String, String> = parent
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        for (name, value) in cmd.get_envs() {
+            let name = name.to_string_lossy().into_owned();
+            match value {
+                Some(value) => {
+                    env.insert(name, value.to_string_lossy().into_owned());
+                }
+                None => {
+                    env.remove(&name);
+                }
+            }
+        }
+        env
+    }
+
+    /// What a child `ah` given `env` presents (`rest_cli::resolve_auth`).
+    fn presented_by_child(
+        env: &std::collections::HashMap<String, String>,
+    ) -> ah_rest_client::AuthMethod {
+        crate::rest_cli::resolve_auth_with(&crate::rest_cli::RestTargetArgs::default(), |name| {
+            env.get(name).filter(|value| !value.is_empty()).cloned()
+        })
+        .method
+    }
+
+    /// Self-Hosted-Fleet M5 (`ah exec` gap): an explicit credential reaches
+    /// the workflow's `ah` sub-tools with its own scheme. A bearer token used
+    /// to be exported as `AH_API_KEY`, which a child presented as
+    /// `Authorization: ApiKey <jwt>` and the server refused. An inherited
+    /// variable that `resolve_auth` ranks higher does not shadow it.
+    #[test]
+    fn an_explicit_credential_reaches_the_child_under_its_own_scheme() {
+        use ah_rest_client::AuthMethod;
+
+        // `--bearer-token` given, `AH_JWT` inherited: the parent presents the
+        // flag's token, and so must the child.
+        let parent = [("AH_JWT", "inherited-jwt"), ("PATH", "/bin")];
+        let args = crate::rest_cli::RestTargetArgs {
+            bearer_token: Some("flag-bearer".to_string()),
+            ..Default::default()
+        };
+        let explicit = crate::rest_cli::resolve_auth_with(&args, |name| {
+            parent.iter().find(|(var, _)| *var == name).map(|(_, value)| value.to_string())
+        })
+        .method;
+        assert_eq!(explicit, AuthMethod::bearer("flag-bearer"));
+
+        let credential = super::ChildRestCredential::for_explicit(&explicit).expect("handed down");
+        assert_eq!(credential.variable, "AH_BEARER");
+        let mut cmd = std::process::Command::new("node");
+        credential.apply_to(&mut cmd);
+        let env = child_env(&parent, &cmd);
+        assert!(
+            !env.contains_key("AH_API_KEY"),
+            "a bearer token is not an API key"
+        );
+        assert_eq!(presented_by_child(&env), AuthMethod::bearer("flag-bearer"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
+
+        // An API key keeps the ApiKey scheme.
+        let credential = super::ChildRestCredential::for_explicit(&AuthMethod::api_key("flag-key"))
+            .expect("handed down");
+        let mut cmd = std::process::Command::new("node");
+        credential.apply_to(&mut cmd);
+        let env = child_env(&[("AH_REST_BEARER", "inherited")], &cmd);
+        assert_eq!(presented_by_child(&env), AuthMethod::api_key("flag-key"));
+
+        let rendered = format!("{credential:?}");
+        assert!(!rendered.contains("flag-key"), "{rendered}");
+    }
+
+    /// Self-Hosted-Fleet M5 (`ah exec` gap): without an explicit credential
+    /// the workflow child is handed none. The stored session or catalog key
+    /// `--server` resolved stays with `ah exec`; the child's `ah` resolves its
+    /// own through `AH_REST_BASE_URL`, and a recording-upload token is never a
+    /// workflow credential.
+    #[test]
+    fn no_credential_is_handed_down_without_an_explicit_one() {
+        use ah_rest_client::AuthMethod;
+
+        assert_eq!(
+            super::ChildRestCredential::for_explicit(&AuthMethod::None),
+            None
+        );
+        assert_eq!(
+            super::ChildRestCredential::for_explicit(&AuthMethod::recording_upload("upload")),
+            None
+        );
+
+        let ctx = super::ExecContext {
+            node_path: "node".into(),
+            node_env: Vec::new(),
+            api_url: "http://127.0.0.1:39999/".to_string(),
+            sdk_url: "http://127.0.0.1:39999/api/v1".to_string(),
+            rest_credential: None,
+            sdk_token: "sdk-token".to_string(),
+            task_id: "task-1".to_string(),
+            script_roots: Vec::new(),
+            scripts_from_cwd: false,
+            ah_lib_root: None,
+            ah_lib_overlay: None,
+            ah_bin: None,
+        };
+        let cmd = ctx.node_command(std::path::Path::new("loop.js"), &[]);
+        let env = child_env(&[], &cmd);
+        for name in crate::rest_cli::REST_CREDENTIAL_ENV_VARS {
+            assert!(!env.contains_key(name), "{name} must not be exported");
+        }
+        assert_eq!(presented_by_child(&env), AuthMethod::None);
+        assert_eq!(
+            env.get("AH_REST_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:39999/"),
+            "the child resolves its own credential for this URL"
+        );
+        assert_eq!(
+            env.get("AH_SDK_TOKEN").map(String::as_str),
+            Some("sdk-token")
+        );
     }
 }

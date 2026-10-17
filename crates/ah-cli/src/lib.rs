@@ -95,6 +95,7 @@ pub mod search;
 pub mod secret_source_consent;
 pub mod security_floor;
 pub mod server;
+pub mod server_access;
 pub mod server_catalog;
 pub mod service;
 pub mod session_attach;
@@ -448,7 +449,11 @@ pub enum Commands {
     Messages(messages::MessagesArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
-    /// Session management commands (export, import, resume)
+    /// Session management commands (export, import, resume, migrate)
+    ///
+    /// To move a session to another agent (for example an AntiGravity `agy`
+    /// conversation to Claude Code), use `ah session migrate`; the guide
+    /// "Migrating a session to another agent" is docs/guides/migrating-sessions.md.
     Session {
         #[command(subcommand)]
         subcommand: session_cmd::SessionCommands,

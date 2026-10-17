@@ -87,6 +87,7 @@
 pub mod hooks;
 pub mod installed_version;
 pub mod session_store;
+pub mod session_verify;
 mod session_writer;
 
 pub use session_writer::{

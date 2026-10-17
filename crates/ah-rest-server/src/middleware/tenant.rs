@@ -150,6 +150,10 @@ pub struct TenantMiddlewareConfig {
     pub hosted_request_pool: Option<sqlx::AnyPool>,
     /// SDK token issuer used to extract tenant scope from AhSdkToken requests.
     pub sdk_tokens: Option<Arc<SdkTokenIssuer>>,
+    /// Verifies enrolled executors' recording-upload tokens
+    /// ([`crate::recording_upload_auth`]). `None`: the scheme is refused.
+    /// Built by [`crate::recording_upload_auth::RecordingUploadTokens::for_server`].
+    pub recording_upload_tokens: Option<crate::recording_upload_auth::RecordingUploadTokens>,
 }
 
 impl Default for TenantMiddlewareConfig {
@@ -160,6 +164,7 @@ impl Default for TenantMiddlewareConfig {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: None,
+            recording_upload_tokens: None,
         }
     }
 }
@@ -229,6 +234,64 @@ pub async fn tenant_middleware(
         req.extensions_mut().insert(RequestPrincipal::default());
         req.extensions_mut().insert(AuthenticatedTenantPrincipal::default());
         return next.run(req).await;
+    }
+
+    // Self-Hosted-Fleet M5: an enrolled executor's recording-upload token is a
+    // credential of its own, accepted on exactly two routes of exactly one
+    // session (`crate::recording_upload_auth`). It is resolved here, before
+    // any other credential handling, so it can never fall through to a route
+    // that would treat it as anything more.
+    let recording_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix(RECORDING_UPLOAD_PREFIX))
+        .map(|token| token.trim().to_string());
+    if let Some(token) = recording_token {
+        let path = path.to_string();
+        let method = req.method().clone();
+        return match resolve_recording_upload_request(&config, &method, &path, &token) {
+            Ok(claims) => {
+                tracing::info!(
+                    target: "ah_audit",
+                    event = "auth_success",
+                    method = %method,
+                    path = %path,
+                    executor_id = %claims.executor_id,
+                    auth_mode = "recording-token",
+                    "authenticated an executor's recording upload"
+                );
+                req.extensions_mut().insert(TenantContext::default());
+                req.extensions_mut().insert(TeamContext::default());
+                req.extensions_mut().insert(RequestPrincipal(None));
+                // Every single-user caller acts as the deployment owner; the
+                // token's reach is bounded by the route check above, and the
+                // recording handlers re-check the session's placement.
+                req.extensions_mut().insert(AuthenticatedTenantPrincipal {
+                    user_id: None,
+                    role: Some("owner".to_string()),
+                });
+                req.extensions_mut().insert(
+                    crate::recording_upload_auth::RecordingUploadAuthorization(claims),
+                );
+                next.run(req).await
+            }
+            Err(error) => {
+                let reason = match &error {
+                    TenantError::Unauthorized(msg) | TenantError::Forbidden(msg) => msg.clone(),
+                };
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "auth_failure",
+                    method = %method,
+                    path = %path,
+                    auth_mode = "recording-token",
+                    reason = %reason,
+                    "authentication rejected"
+                );
+                error.into_response()
+            }
+        };
     }
 
     // Capture audit metadata before resolve_tenant_context consumes the
@@ -328,6 +391,50 @@ fn client_ip_from_request(req: &Request<Body>) -> String {
     "unknown".to_string()
 }
 
+/// `Authorization` prefix of an executor's recording-upload token.
+const RECORDING_UPLOAD_PREFIX: &str = "AhRecordingToken ";
+
+/// Validate an executor's recording-upload token
+/// ([`crate::recording_upload_auth`]) for `method` + `path`.
+///
+/// Accepted only by a single-user server with a session signing secret, only
+/// on `POST /api/v1/sessions/{id}/recording/{append|finalize}`, and only for
+/// the session the token names. The hosted platform does not accept the
+/// scheme: its executors are not placed through this path.
+fn resolve_recording_upload_request(
+    config: &TenantMiddlewareConfig,
+    method: &Method,
+    path: &str,
+    token: &str,
+) -> Result<crate::recording_upload_auth::RecordingUploadClaims, TenantError> {
+    use crate::recording_upload_auth::recording_upload_route;
+    if !matches!(config.deployment_mode, DeploymentMode::SingleUser) {
+        return Err(TenantError::Unauthorized(
+            "recording-upload tokens are accepted by single-user servers only".to_string(),
+        ));
+    }
+    let tokens = config.recording_upload_tokens.as_ref().ok_or_else(|| {
+        TenantError::Unauthorized(
+            "this server has no recording-upload signing key, so it accepts no \
+             recording-upload token"
+                .to_string(),
+        )
+    })?;
+    let claims = tokens.validate(token).map_err(|_| {
+        TenantError::Unauthorized("invalid or expired recording-upload token".to_string())
+    })?;
+    match recording_upload_route(method, path) {
+        Some(session_id) if session_id == claims.sid => Ok(claims),
+        Some(_) => Err(TenantError::Forbidden(
+            "the recording-upload token was issued for another session".to_string(),
+        )),
+        None => Err(TenantError::Forbidden(
+            "a recording-upload token is accepted only on its session's recording routes"
+                .to_string(),
+        )),
+    }
+}
+
 /// Identify which credential the caller presented (without leaking the
 /// credential itself).
 fn auth_mode_from_request(req: &Request<Body>) -> &'static str {
@@ -335,6 +442,7 @@ fn auth_mode_from_request(req: &Request<Body>) -> &'static str {
         Some(v) if v.starts_with("Bearer ") => "bearer-jwt",
         Some(v) if v.starts_with("ApiKey ") => "api-key",
         Some(v) if v.starts_with("AhSdkToken ") => "sdk-token",
+        Some(v) if v.starts_with(RECORDING_UPLOAD_PREFIX) => "recording-token",
         Some(_) => "other",
         None => "none",
     }
@@ -1155,6 +1263,138 @@ mod tests {
     use super::*;
     use axum::http::Request as HttpRequest;
 
+    /// Self-Hosted-Fleet M5: an executor's recording-upload token is accepted
+    /// only by a single-user server with a session secret, only on the two
+    /// recording routes, and only for the session it names.
+    #[test]
+    fn recording_upload_tokens_reach_only_their_sessions_recording_routes() {
+        use crate::recording_upload_auth::{
+            RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadGrant, RecordingUploadTokens,
+        };
+        let secret = "hub-session-secret";
+        let config = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            auth_config: AuthConfig {
+                api_key: Some("hub-api-key".to_string()),
+                jwt_secret: Some(secret.to_string()),
+                ..AuthConfig::default()
+            },
+            recording_upload_tokens: RecordingUploadTokens::for_server(None, Some(secret)),
+            ..TenantMiddlewareConfig::default()
+        };
+        let token = RecordingUploadTokens::from_session_secret(secret)
+            .mint(
+                RecordingUploadGrant {
+                    session_id: "sess-1",
+                    executor_id: "exec-a",
+                    org_id: "org",
+                },
+                RECORDING_UPLOAD_TOKEN_TTL,
+            )
+            .expect("mint");
+
+        for path in [
+            "/api/v1/sessions/sess-1/recording/append",
+            "/api/v1/sessions/sess-1/recording/finalize",
+        ] {
+            let claims = resolve_recording_upload_request(&config, &Method::POST, path, &token)
+                .expect("accepted on its own recording route");
+            assert_eq!(claims.executor_id, "exec-a");
+        }
+        for (method, path) in [
+            (Method::POST, "/api/v1/sessions/sess-2/recording/append"),
+            (Method::GET, "/api/v1/sessions/sess-1"),
+            (Method::POST, "/api/v1/sessions/sess-1/prompt"),
+            (Method::POST, "/api/v1/tasks"),
+            (Method::POST, "/api/v1/executors/bootstrap-token"),
+        ] {
+            assert!(
+                matches!(
+                    resolve_recording_upload_request(&config, &method, path, &token),
+                    Err(TenantError::Forbidden(_))
+                ),
+                "{method} {path} must be refused"
+            );
+        }
+
+        // Signed under another secret, tampered, or on a server without one.
+        let other = TenantMiddlewareConfig {
+            auth_config: AuthConfig {
+                jwt_secret: Some("another-secret".to_string()),
+                ..config.auth_config.clone()
+            },
+            recording_upload_tokens: RecordingUploadTokens::for_server(
+                None,
+                Some("another-secret"),
+            ),
+            ..config.clone()
+        };
+        let route = "/api/v1/sessions/sess-1/recording/append";
+        assert!(matches!(
+            resolve_recording_upload_request(&other, &Method::POST, route, &token),
+            Err(TenantError::Unauthorized(_))
+        ));
+        let keyless = TenantMiddlewareConfig {
+            auth_config: AuthConfig {
+                jwt_secret: None,
+                ..config.auth_config.clone()
+            },
+            recording_upload_tokens: RecordingUploadTokens::for_server(None, None),
+            ..config.clone()
+        };
+        assert!(matches!(
+            resolve_recording_upload_request(&keyless, &Method::POST, route, &token),
+            Err(TenantError::Unauthorized(_))
+        ));
+        let hosted = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            ..config.clone()
+        };
+        assert!(matches!(
+            resolve_recording_upload_request(&hosted, &Method::POST, route, &token),
+            Err(TenantError::Unauthorized(_))
+        ));
+
+        // The scheme is not a bearer session: the JWT validator refuses it.
+        assert!(config.auth_config.validate_jwt(&token).is_err());
+
+        // A hub with no session secret whose in-process gateway signs with a
+        // per-process key (`RecordingUploadTokens::for_hub`) accepts the
+        // tokens that key signed, and only on their session's routes; the
+        // secret-derived token above is not one of them.
+        let ephemeral = RecordingUploadTokens::ephemeral();
+        let ephemeral_hub = TenantMiddlewareConfig {
+            recording_upload_tokens: RecordingUploadTokens::for_server(Some(&ephemeral), None),
+            ..keyless.clone()
+        };
+        let ephemeral_token = ephemeral
+            .mint(
+                RecordingUploadGrant {
+                    session_id: "sess-1",
+                    executor_id: "exec-a",
+                    org_id: "org",
+                },
+                RECORDING_UPLOAD_TOKEN_TTL,
+            )
+            .expect("mint");
+        resolve_recording_upload_request(&ephemeral_hub, &Method::POST, route, &ephemeral_token)
+            .expect("accepted on its own recording route");
+        assert!(matches!(
+            resolve_recording_upload_request(
+                &ephemeral_hub,
+                &Method::POST,
+                "/api/v1/sessions/sess-1/prompt",
+                &ephemeral_token
+            ),
+            Err(TenantError::Forbidden(_))
+        ));
+        assert!(matches!(
+            resolve_recording_upload_request(&ephemeral_hub, &Method::POST, route, &token),
+            Err(TenantError::Unauthorized(_))
+        ));
+        assert!(ephemeral_hub.auth_config.validate_jwt(&ephemeral_token).is_err());
+    }
+
     // ==========================================================================
     // Unit Tests for Deployment Mode Detection
     // ==========================================================================
@@ -1168,6 +1408,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: None,
+            recording_upload_tokens: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
@@ -1194,6 +1435,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: None,
+            recording_upload_tokens: None,
         };
 
         let req = HttpRequest::builder().uri("/api/v1/tasks").body(Body::empty()).unwrap();
@@ -1221,6 +1463,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: None,
+            recording_upload_tokens: None,
         };
 
         let req = HttpRequest::builder()
@@ -1248,6 +1491,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: None,
+            recording_upload_tokens: None,
         };
 
         let req = HttpRequest::builder()
@@ -1282,6 +1526,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: Some(issuer),
+            recording_upload_tokens: None,
         };
 
         let req = HttpRequest::builder()
@@ -1322,6 +1567,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: Some(issuer),
+            recording_upload_tokens: None,
         };
 
         for auth in [
@@ -1361,6 +1607,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: None,
+            recording_upload_tokens: None,
         };
 
         // A request presenting the configured per-user key is attributed to alice.
@@ -1422,6 +1669,7 @@ mod tests {
             hosted_platform: None,
             hosted_request_pool: None,
             sdk_tokens: None,
+            recording_upload_tokens: None,
         };
 
         let req = HttpRequest::builder()

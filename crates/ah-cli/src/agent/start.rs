@@ -2288,6 +2288,16 @@ pub struct AgentStartArgs {
     #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
     pub requires: Vec<String>,
 
+    /// Start the session on this server instead of this machine: a
+    /// `[servers.<name>]` catalog name or an http(s) URL, resolved as
+    /// `ah login --server` resolves it and authenticated with the session
+    /// `ah login` stored for it (renewed when expired) or the catalog entry's
+    /// API key (Self-Hosted-Fleet.md §3.5). Like `--api-base-url`, which wins
+    /// when both are given, it makes this launch a thin REST client of that
+    /// server.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+
     /// Select this role's system prompt from the registry
     /// ([`crate::role_prompt`]).
     #[arg(long = "role", value_name = "NAME")]
@@ -2603,7 +2613,7 @@ pub struct AgentStartArgs {
 
     /// Add an Extra (by `name` or `name@version`) to the effective set for this
     /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
-    /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
+    /// `--auto-answer`: `effective = (layered [extensions] default ∪ --with) \
     /// --without`. See `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
@@ -5499,7 +5509,12 @@ impl AgentStartArgs {
     /// startup in `main.rs`) wins, then the `AH_API_BASE_URL` environment
     /// variable. `None` means this is an ordinary local/VM launch.
     pub(crate) fn direct_remote_base_url(&self) -> Option<String> {
+        // `--api-base-url` wins over every other target source
+        // (Remote-Mode.md §4); `--server <NAME|URL>` (Self-Hosted-Fleet.md
+        // §3.5) names the server otherwise. Either way this launch is a thin
+        // REST client of that server.
         crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
+            .or_else(|| self.server.clone().filter(|server| !server.trim().is_empty()))
     }
 
     // ---------------------------------------------------------------------
@@ -5774,8 +5789,18 @@ impl AgentStartArgs {
     /// `ah_server::ensure_daemon_running` is unreachable from here.
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
         let request = self.build_direct_remote_task_request()?;
+        // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
+        // is resolved and authenticated by the resolver every REST-backed
+        // command shares: the session `ah login` stored for it (renewed when
+        // expired), else the catalog entry's API key. An explicit credential in
+        // the environment (`AH_API_KEY`, ...) still wins.
+        let cwd = self.cwd.as_ref().and_then(|cwd| cwd.to_str());
+        let ctx = match crate::config::load_config(cwd, None, None) {
+            Ok(config) => crate::server_access::ServerAccessContext::from_config_result(&config),
+            Err(_) => crate::server_access::ServerAccessContext::discover(),
+        };
         let target = crate::rest_cli::RestTargetArgs::default()
-            .client_for_base_url(base_url)
+            .client_for_server_in(base_url, &ctx)
             .with_context(|| format!("building Direct API REST client for {base_url}"))?;
         target
             .rest_client()
@@ -5802,11 +5827,11 @@ impl AgentStartArgs {
         } else {
             response.session_ids.join(", ")
         };
+        let session = response.session_ids.first().map(String::as_str).unwrap_or("<session-id>");
         crate::rest_cli::write_stdout_line(format!(
             "Task {} created on {base_url} (sessions: {sessions}). \
-             Attach with: ah --api-base-url {base_url} session attach {}",
+             Attach with: ah session attach --server {base_url} {session}",
             response.task_id,
-            response.session_ids.first().map(String::as_str).unwrap_or("<session-id>")
         ))
     }
 
@@ -6637,7 +6662,7 @@ impl AgentStartArgs {
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
         // Extras (EX4): resolve the effective Extra set from the layered config
-        // (`[extras] default`) plus the `--with`/`--without` launch flags,
+        // (`[extensions] default`) plus the `--with`/`--without` launch flags,
         // materialize the per-agent artifacts on the local executor, inject the
         // required vault credentials into the child env, and arm teardown for
         // session end. This is a strict no-op when no Extras are configured or
@@ -8561,7 +8586,7 @@ impl AgentStartArgs {
                 anyhow::bail!(
                     "--requires places the session on a server's enrolled executor that \
                      advertises the feature, and this launch has no server: pass \
-                     --api-base-url <URL> (or set AH_API_BASE_URL)"
+                     --server <NAME|URL> or --api-base-url <URL> (or set AH_API_BASE_URL)"
                 );
             }
         }
@@ -8787,7 +8812,7 @@ impl AgentStartArgs {
     }
 
     /// Resolve the effective Extra set for this launch from the layered
-    /// `[extras] default` config plus the `--with`/`--without` launch flags,
+    /// `[extensions] default` config plus the `--with`/`--without` launch flags,
     /// **failing closed** (before any vault access) on a withheld / missing /
     /// unresolvable / revoked Extra. Returns the per-scope contributions (for the
     /// trust-tier posture) and the resolved set, or `None` when no Extras are
@@ -8814,7 +8839,7 @@ impl AgentStartArgs {
 
         // Load the merged configuration. Its `extras` subtree is the EX11 key
         // model (`extras.<name>.enabled` / `.disabled` / `.options`) the EX12
-        // resolver reads; the per-scope `[extras] default` array history feeds the
+        // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
         // must not break a launch that uses no Extras.
         let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
@@ -8836,7 +8861,7 @@ impl AgentStartArgs {
             crate::extras_resolve::layered_default_contributions(&config_result.provenance);
 
         // Strict no-op only when there is genuinely nothing to resolve: no
-        // `[extras] default` array at any scope, no merged `extras.<name>.enabled`
+        // `[extensions] default` array at any scope, no merged `extras.<name>.enabled`
         // key, and no `--with`. (A merged `enabled` key alone — e.g. from a
         // database `extras` fragment — is now a live launch, off the floor array.)
         let has_enabled_keys = !enabled_flags(&config_result.resolved_json).is_empty();
@@ -8873,7 +8898,7 @@ impl AgentStartArgs {
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
         // resolver over the merged `extras` fragment (union base +
         // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
-        // routing), with the file `[extras] default` array bridged into the key
+        // routing), with the file `[extensions] default` array bridged into the key
         // model under the monotonic floor.
         let launch = extras_launch::resolve_launch_enablement(
             &config_result.resolved_json,

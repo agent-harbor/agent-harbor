@@ -54,8 +54,16 @@ OPTIONS
   --all                       Request the full unbounded session list
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
+  --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
   --remote-server <NAME|URL>  Target remote server
 ```
+
+Every REST-backed `ah session` command accepts `--server <NAME|URL>`. The value
+is resolved exactly as `ah login --server` resolves it and authenticated with
+the session `ah login` stored for that server (renewed when it has expired or is
+refused) or else the catalog entry's API key; an explicit `--api-key` /
+`--bearer-token` wins (Self-Hosted-Fleet.md §3.5). A server that answers `401`
+fails the command with a message naming `ah login`.
 
 Under auto-daemonization, `ah session` commands (`list`, `view`, `attach`, `stop`, `prompt`, `diff`, `timeline`) connect to the local resident daemon via its local control socket (`control_sock`). If the daemon is not running, it is auto-spawned on demand.
 
@@ -133,14 +141,16 @@ parent UUID is not abbreviated. `ah session join` does not resolve prefixes: its
 ### ah session attach
 
 ```text
-ah session attach <SESSION_ID> [--read-only] [--server <URL>]
+ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
                          the session, not merely in this client.
-  --server <URL>         Origin to ask about fleet sessions. Defaults to the
-                         configured / logged-in server.
+  --server <NAME|URL>    Server to ask about fleet sessions: a [servers.<name>]
+                         catalog name or a URL. Defaults to the configured /
+                         logged-in server. Its stored session or catalog API
+                         key authenticates the lookup and the WebSocket upgrade.
   --backlog <screen|N|none>
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.
@@ -338,6 +348,8 @@ OPTIONS
 ### ah session migrate
 
 Specified by [Native-Session-Migration.md](../Native-Session-Migration.md) R5.
+User guide:
+[Migrating a session to another agent](../../docs/guides/migrating-sessions.md).
 
 ```text
 ah session migrate <SOURCE> --to <AGENT> [OPTIONS]
@@ -401,10 +413,38 @@ DESCRIPTION
   the copy, and that the source should be stopped before the copy is used
   for anything but reading. The source is never stopped.
 
+  Verification (R5, --verify). Before installing, the installed claude (the
+  first on PATH) resumes the exact bytes to be installed with
+  `claude -p --resume <id> --fork-session --no-session-persistence <probe>`,
+  run in the session's working directory from a temporary copy of the store
+  (a temporary CLAUDE_CONFIG_DIR and HOME), so the operator's Claude Code
+  state is neither read nor changed. Its model endpoint is a loopback
+  endpoint in ah that answers every request with a fixed reply, and every
+  proxy variable points at a blocking proxy in ah that refuses any other
+  destination (loopback is exempt through NO_PROXY). The child gets a
+  cleared environment with a dummy API key and, when its --help lists
+  them, the flags --setting-sources "", --settings carrying the endpoint and
+  the proxy, --bare and --strict-mcp-config (a claude that lists neither
+  the --settings nor the --setting-sources flag is not run).
+  Administrator-managed Claude Code settings cannot be switched off, so
+  verification refuses to run when the managed settings files (or, on macOS,
+  the managed preferences) set model routing, credentials or proxies in env,
+  or cannot be read. The session verifies when claude exits successfully and
+  a request it sent carries the session's first and last message, each
+  starting a text of the request other than the probe (the result does not
+  depend on any model answer). "No conversation found", a failure, a request
+  refused by the blocking proxy, no request at all, or a request missing
+  either message fails the command and installs nothing. With --dry-run the
+  planned bytes are verified and nothing is installed. After a real install the
+  installed file is read back and must equal the verified bytes.
+
   With --json the same data is one JSON object (the `ah session-file
   convert` result plus installed_path, resume_command, dry_run, installed,
-  rearm_prompt, rearm_prompt_file {path, written} and live_source {live,
-  holders, stale_presence_locks, warning}).
+  rearm_prompt, rearm_prompt_file {path, written}, live_source {live,
+  holders, stale_presence_locks, warning} and verification: null without
+  --verify, else {verified, claude_binary, claude_version, command,
+  markers {first_message, last_message, message_count}, loaded {requests,
+  history_messages}, method}).
 
   Only claude-code is supported as an install target; use
   `ah session-file convert` to write other formats to a file.
@@ -428,10 +468,14 @@ OPTIONS
   --dry-run                    Print the path, resume command and report;
                                write nothing (not the re-arm prompt file
                                either)
-  --verify                     Load the installed session in the target agent
-                               non-interactively without persisting anything;
-                               may cost model tokens. Not implemented yet: the
-                               command refuses it
+  --verify                     Before installing, check that the installed
+                               claude resumes the session with its whole
+                               history (non-interactive, nothing persisted,
+                               model requests answered by ah on a loopback
+                               port, other destinations refused; may cost
+                               model tokens only when managed settings ah
+                               cannot read route claude elsewhere). Failure
+                               installs nothing. Works with --dry-run
   --rearm-prompt-file <PATH>   Also write the re-arm prompt to this file
                                (not written with --dry-run, or when there is
                                nothing to re-arm or drop)

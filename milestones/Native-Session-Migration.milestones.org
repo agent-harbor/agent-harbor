@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: M5 — real Claude Code resume end to end: the E2E test against the scenario mock LLM, --verify on the same mechanism (replacing the refusal in crates/ah-cli/src/session_migrate_cmd.rs), the "Migrating a session to another agent" user doc, and the Federated-Session-Search.md status row
+:next_steps: None: the campaign is complete (M0–M5). Native-Session-Migration.md is Implemented; the remaining work it names elsewhere (more install targets than Claude Code, more live-state extractors than AntiGravity) is outside R1–R8
 :last_updated: 2026-10-17
 :current_milestone: M5
-:executive_summary: M0–M4 done: agy refs resolve to transcript_full.jsonl; ID/cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped) and warns when the agy source is still live. --verify (M5) is refused until implemented.
+:executive_summary: Complete (M0–M5). agy references resolve to transcript_full.jsonl; ID and cwd come from the source; ah session migrate installs into $CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl stamped with the installed claude --version, reports live state (running crons re-armed through a prompt appended to the resume command and written to --rearm-prompt-file; one-shot waits and background commands dropped), warns when the agy source is still live, and with --verify has the installed claude resume the exact bytes first (temporary store, loopback model endpoint, history checked from the request claude builds). An E2E test resumes a migrated session in the real claude against the scenario mock LLM. User guide: docs/guides/migrating-sessions.md.
 :END:
 
 Executor table (old-school tmux fleet campaign, one driver session):
@@ -60,7 +60,7 @@ documented layout.
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: The trap tests compile and fail on the current behavior, each with the trap ID in its name. The dev shell refuses plain `cargo test`; this is the nextest equivalent of `cargo test -p ah-cli --test session_migration_cli`
-  status: passing 2026-10-16; 9 run: the fixture self-check passes and all 8 trap tests fail, each on its trap's documented symptom (the command exits non-zero by design until M3)
+  status: passing 2026-10-16; 9 run: the fixture self-check passes and all 8 trap tests fail, each on its trap's documented symptom (the command exits non-zero by design until M3). Superseded: every trap test is green since M3 (see the M3 and M5 suite entries)
   vacuity_guard: test_agy_fixture_matches_documented_layout passes, so the trap tests fail on the code under test, not on a broken fixture
 - test_name: test_agy_fixture_matches_documented_layout
   file: crates/ah-cli/tests/session_migration_cli.rs
@@ -101,7 +101,7 @@ pushes to =agents=. So the red target blocks nothing locally. It does not hide
 either: the tests carry no =#[ignore]= or =should_panic=. The complete suite at the next
 =agents= → =dev= promotion will report these 8 failures unless M1–M3 land
 first. Each trap test's later-milestone verification entry is =failing= until
-then.
+then. (Resolved: M1–M3 landed and every trap test has passed since M3.)
 
 *** Key Source Files
 - crates/ah-cli/tests/common/agy_fixture.rs - Synthetic AntiGravity data-root builder (SQLite + protobuf + both transcripts + CLI symlink + liveness-state schedules)
@@ -286,13 +286,29 @@ sections and a =<root>=-parameterized layout table; the agy watcher module docs
 and the =session_watchers= location table describe both roots and both
 transcripts; =infer_agent_type_from_path= recognizes the structural
 =brain/<id>/.system_generated/logs/transcript{,_full}.jsonl= tail under any
-root. The live recorder still tails the lossy =transcript.jsonl=; recorded as
-[[file:../issues/2026-10-16-the-agy-recorder-tails-the-lossy-transcript.org][the-agy-recorder-tails-the-lossy-transcript]]
-rather than changed here (its ownership chain is keyed on that path).
+root. The live recorder was left tailing the lossy =transcript.jsonl= here (its
+ownership chain was keyed on that path) and recorded as the issue
+=issues/2026-10-16-the-agy-recorder-tails-the-lossy-transcript.org=.
+
+Resolved on 2026-10-17 (issue deleted): =recorder_ingest.rs= accepts both
+transcripts for classification and ownership, and
+=collapse_antigravity_transcripts= keeps one per conversation per scan: the
+file already being tailed, else =transcript_full.jsonl=, else
+=transcript.jsonl= with a lossy-recording warning. The precedence is
+=agy_session::source::preferred_transcript_in_logs_dir=, which
+=transcript_in_logs_dir= now uses too. A conversation with either transcript in
+the pre-spawn baseline stays ineligible. A =transcript_full.jsonl= that appears
+after recording started on =transcript.jsonl= is reported and ignored, so no
+step is duplicated or lost. Write-pacing evidence (structure only) is in the
+research doc §"Which transcript is lossy". Tests:
+=antigravity_classification_and_ownership_accept_either_transcript=,
+=antigravity_discovery_keeps_one_transcript_per_conversation=,
+=antigravity_recorder_tails_the_full_transcript_once=,
+=antigravity_recorder_falls_back_and_ignores_a_late_full_transcript=.
 
 Suite state on 2026-10-16 (=just test-rust-package-focused ah-cli --test
-session_migration_cli=): 17 run, 13 passed; T4, T5, T6 and T10 still fail on
-their documented M2/M3 symptoms (stem-named output, process cwd, no =migrate=
+session_migration_cli=): 17 run, 13 passed; T4, T5, T6 and T10 still failed then
+(green since M2 and M3) on their documented M2/M3 symptoms (stem-named output, process cwd, no =migrate=
 command, the =1.0.0= stamp), with resolution and sniffing succeeding first.
 
 Spec interpretation: R1 says the =--app_data_dir= of "a running =agy=" names a
@@ -306,6 +322,7 @@ for AntiGravity and resolved by its ID.
 - crates/ah-cli/src/session_file_cmd.rs - resolve_session_inputs, discovery, JSONL sniffing, parse-failure summary, tool-result pairing
 - crates/ah-agents/src/session_watchers/mod.rs - EntryParseFailures, entry_parse_failures trait method, AntiGravity path inference
 - crates/ah-agents/src/session_watchers/agy.rs - Watcher docs for both roots and both transcripts
+- crates/ah-agents/src/session_watchers/recorder_ingest.rs - Live recorder: both transcripts, one per conversation, full preferred
 - crates/ah-cli/tests/common/agy_fixture.rs - AgyLayout (CLI-root-only and custom-root layouts)
 - crates/ah-cli/tests/session_migration_cli.rs - R1/R2 integration tests
 - docs/research/AntiGravity-Session-File-Format.md - Data roots and lossy-transcript corrections
@@ -321,7 +338,9 @@ for AntiGravity and resolved by its ID.
 - [x] Session-ID precedence: =--session-id=, then native metadata, then the
   per-agent path rule (AntiGravity: =brain/<id>= or =conversations/<id>.db=).
   Generic stems are never used. UUID-requiring targets get the source UUID or
-  a reported fresh v4. Directory outputs are named =<session-id>.<ext>=; a
+  a reported fresh v4; OpenCode gets the source ID when it is an opencode
+  =ses_…= ID, or a reported fresh one (added 2026-10-17, see Implementation
+  Details). Directory outputs are named =<session-id>.<ext>=; a
   stem mismatch for stem-keyed targets is an error.
 - [x] Working-directory precedence: =--cwd=, then native metadata (AntiGravity:
   the decoded =trajectory_metadata_blob= workspace URI), else an error for
@@ -349,6 +368,18 @@ for AntiGravity and resolved by its ID.
 - test_name: test_r3_non_uuid_source_gets_reported_fresh_uuid
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: A brain/conv-0001 transcript (no database) converted to Claude Code gets a fresh v4 UUID, used for sessionId and the file name, and reported as generated with the replaced ID and its source in JSON and in text
+  status: passing 2026-10-17
+- test_name: test_r3_opencode_target_gets_a_reported_ses_id
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: An AntiGravity conversation (UUID ID) converted to OpenCode gets a fresh ses_<26 alphanumerics> ID, reported as generated with the replaced UUID, used for the file name and the session row of the written opencode.db; a UUID --session-id is refused for OpenCode
+  status: passing 2026-10-17
+- test_name: test_r3_opencode_output_is_named_after_its_sqlite_store
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A conversion to OpenCode into a directory writes <session-id>.db (the writer's SQLite store, as opencode's own opencode.db), not <session-id>.json; the file is SQLite, and ah's OpenCode reader reads it back with the same ses_ ID (from the path) and a non-zero entry count
+  status: passing 2026-10-17
+- test_name: opencode_target_needs_a_ses_id_and_replaces_a_uuid
+  file: crates/ah-agents/src/session_identity.rs
+  description: Library-level OpenCode rule: a UUID source ID (or none) gets a fresh opencode-shaped ID, generated, with the replaced ID in the text report; a ses_ ID from metadata or --session-id is kept; a UUID --session-id is a SessionIdFlagMisfit naming the format
   status: passing 2026-10-17
 - test_name: test_r4_cwd_flag_overrides_workspace_and_must_exist
   file: crates/ah-cli/tests/session_migration_cli.rs
@@ -387,7 +418,7 @@ for AntiGravity and resolved by its ID.
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: The migration suite after M2 passes apart from test_t6 and test_t10, which stay red by design until M3 (this entry is passing when exactly those two fail, on their documented reasons)
-  status: passing 2026-10-17; 23 run, 21 passed; only test_t6 (no migrate command) and test_t10 (1.0.0 stamp) fail, on their documented M3 reasons
+  status: passing 2026-10-17; 23 run, 21 passed; only test_t6 (no migrate command) and test_t10 (1.0.0 stamp) fail, on their documented M3 reasons. Superseded: both green since M3
 
 *** Implementation Details
 Identity is library code in =crates/ah-agents/src/session_identity.rs=
@@ -413,7 +444,8 @@ same functions:
   =chat_history=, =events=, =session=, ...) are never IDs.
 - =TargetIdentityRules::for_agent(&AgentType)= records each writer's needs,
   from reading each writer: UUID IDs for Claude Code, Qwen, Gemini, Codex and
-  AntiGravity; stem-keyed stores for Claude Code and Qwen
+  AntiGravity, opencode =ses_…= IDs for OpenCode (added 2026-10-17, below);
+  stem-keyed stores for Claude Code and Qwen
   (=<sessionId>.jsonl=); cwd =Keyed= (required) for Claude Code, Qwen, Gemini
   (=projectHash=), Grok (=sessions/<encoded cwd>=) and OpenCode (project by
   directory), =Recorded= for Codex and Goose (written empty with a warning
@@ -422,7 +454,8 @@ same functions:
 - =resolve_identity(source, IdentityOverrides, rules, target)= returns
   =ResolvedIdentity { session_id, session_id_source (flag|metadata|path|generated),
   replaced_session_id, cwd, cwd_source (flag|metadata), cwd_exists, warnings }=
-  or a typed =IdentityError=: a non-UUID =--session-id= for a UUID target, no
+  or a typed =IdentityError=: a =--session-id= that does not fit the target's
+  format (=SessionIdFlagMisfit=, originally =SessionIdFlagNotUuid=), no
   cwd for a keyed target (names =--cwd= and says the process cwd is never
   used), several workspaces (lists them and asks for =--cwd=), a missing
   directory (names it and =--allow-missing-cwd=), and =StemMismatch= from
@@ -503,9 +536,40 @@ Spec interpretation:
   reported as a fourth value, =generated=, with the replaced ID and its
   source.
 - R3's "check each writer": Gemini, Qwen and Codex also get UUID IDs, and
-  Qwen is stem-keyed like Claude Code. OpenCode's =ses_= prefix is not
-  enforced; that is recorded as
-  [[file:../issues/2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix.org][the-opencode-writer-accepts-a-session-id-without-the-ses-prefix]].
+  Qwen is stem-keyed like Claude Code. OpenCode's =ses_= prefix was first
+  deferred to an issue (=2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix=),
+  then enforced the same day, which closed it as fixed:
+  - Evidence, from the JS bundle inside the installed =opencode= 1.19.0
+    binary (structure-only search; no opencode run against any data): the
+    =SessionID= schema is =Schema.String.check(isStartsWith("ses"))=;
+    =Identifier.ascending/descending("session", id)= throws
+    =ID <id> does not start with ses=; the TUI's =selectSession= answers
+    =BadRequest= for an ID not starting with =ses=. A UUID can never pass.
+    New IDs are =<prefix>_= + 12 hex digits (the low 48 bits of
+    =ms * 4096 + counter=, bit-inverted for sessions so newer sorts first) +
+    14 random base62 characters.
+  - =SessionIdFormat::OpenCode= (=accepts= / =fresh=) uses the new
+    =opencode_session::identifier= module: =is_session_id= requires =ses_=
+    plus a non-empty alphanumeric body (stricter than opencode's
+    =startsWith("ses")= only in requiring the =_= that =Identifier.timestamp=
+    splits on), and =new_session_id= makes IDs exactly as opencode does. A
+    misfit source ID gets a fresh one, reported as =generated= with the ID
+    it replaced; the text report says "fresh opencode session ID".
+  - A misfit =--session-id= is an error, as for UUID targets: the operator
+    named the ID to resume by, so silently writing another would leave them
+    resuming an ID that does not exist.
+  - The writer's own fallback (=OpenCodeSessionWriter::resolve_session_id=)
+    also replaces a non-=ses_= ID, with a warning, for callers that bypass
+    =resolve_identity=. Its message and part IDs now come from the same
+    generator, ascending by each row's =time_created=: opencode reads parts
+    back =ORDER BY part.id=, and the earlier random =prt_<hex>= IDs could
+    shuffle a message's text and tool parts
+    (=test_message_and_part_ids_sort_in_written_order=).
+  - Directory outputs for OpenCode were named =<id>.json= although the
+    writer produces SQLite; ah's own reader then took them for legacy JSON
+    sessions. They are now =<id>.db=, the extension of opencode's own
+    =opencode.db= (fixed 2026-10-17,
+    =test_r3_opencode_output_is_named_after_its_sqlite_store=).
 - R4's "error for any target keyed by working directory" covers the =Keyed=
   targets. =Recorded= targets write an empty cwd with a warning, so the
   process cwd is never substituted. The existence check applies to every
@@ -519,7 +583,7 @@ Spec interpretation:
   =Keyed= target gets the =--cwd= error naming it.
 
 Suite state on 2026-10-17: =session_migration_cli= 23 run, 21 passed (T6, T10
-red for M3); =ah-agents= package 1343 passed; =ah-cli= =session_file_cmd=
+red for M3, green since); =ah-agents= package 1343 passed; =ah-cli= =session_file_cmd=
 units 21 passed; =session_local_conversion_cli= 4 passed. Clippy
 =-D warnings= is clean on =ah-agents= (all targets) and on the =ah-cli=
 lib, bins and the two session test binaries. =--all-targets= on =ah-cli=
@@ -590,14 +654,15 @@ fails only on the dead code already recorded in
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: The JSON result has installed_path (= output), resume_command, from/to, session_id/cwd with metadata sources, target_version (installed, the stand-in's path), the R8 fidelity fields, and the live-state seams; the text result carries the same facts. Until M4 live_state, rearm_prompt and live_source were null (not checked); since M4 the test uses a conversation without live work and asserts live_state [], rearm_prompt null and live_source.live false
   status: passing 2026-10-17; re-run after M4 2026-10-17
-- test_name: test_r5_unimplemented_verify_is_refused
+- test_name: test_r5_verify_fails_when_claude_does_not_find_the_session
   file: crates/ah-cli/tests/session_migration_cli.rs
-  description: --verify fails with "not implemented yet" naming the flag, before anything is installed. Named test_r5_unimplemented_verify_and_rearm_are_refused until M4, which implemented --rearm-prompt-file and removed that half of the test by design
-  status: passing 2026-10-17; renamed and re-run after M4 2026-10-17
+  description: Replaces M3's test_r5_unimplemented_verify_is_refused (named test_r5_unimplemented_verify_and_rearm_are_refused until M4, which removed the --rearm-prompt-file half), which asserted the "not implemented yet" refusal of --verify; M5 implemented --verify and removed the refusal by design. Now: a claude that answers "No conversation found" fails --verify (real run and dry run), naming the flag and the cause, with nothing installed
+  status: passing 2026-10-17 (M5)
+  allowed_mocks: A stand-in claude that answers --version (and --help, listing --settings) and then prints Claude Code's "No conversation found" and exits 1, so the failure path runs on hosts without claude; the real-claude cases are the M5 test_r5_verify_with_real_claude_* tests
 - test_name: test_r5_help_texts
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: session-file convert --help names `ah session migrate`; session migrate --help lists every flag and says --verify may cost model tokens
-  status: passing 2026-10-17
+  status: passing 2026-10-17; re-run after M5 2026-10-17, assertions unchanged (the M5 help keeps the token warning, qualified: only when managed settings route claude away from ah's loopback endpoint)
 - test_name: slug_replaces_every_non_alphanumeric_character
   file: crates/ah-agents/src/claude_code/session_store.rs
   description: Slug unit test: dots, underscores, spaces, dashes, mixed case, a macOS temp path and a Windows path
@@ -677,7 +742,7 @@ fails only on the dead code already recorded in
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: The whole migration suite is green after M3
-  status: passing 2026-10-17; 31 run, 31 passed
+  status: passing 2026-10-17; 31 run, 31 passed; re-run after M5 2026-10-17 (43 run, 43 passed)
 
 *** Implementation Details
 Library code (=ah-agents=), so other callers place sessions the same way:
@@ -749,8 +814,8 @@ CLI (=ah-cli=):
   written (M5 and M4 remove the refusals). =rearm_prompt= and =live_source=
   are =null= (not checked); M4 sets them, passes the prompt to
   =InstallTarget::resume_command=, and writes the file. The help says
-  =--verify= may cost model tokens. (M4 has since done so; only the
-  =--verify= refusal remains.)
+  =--verify= may cost model tokens. (M4 has since done so, and M5 replaced
+  the =--verify= refusal with the verification; no seam remains.)
 - Docs: =specs/CLI/session.md= gains =ah session migrate= (an OPTIONS block
   pinned by a new =cli_doc_flag_parity= row) and the convert note; the
   Claude writer's module docs describe the slug and the version source.
@@ -830,7 +895,7 @@ and the migration, conversion and doc-parity test binaries.
 - crates/ah-agents/src/claude_code/session_store.rs - Claude Code project slug, store lookup across projects, atomic no-clobber install, resume command
 - crates/ah-agents/src/claude_code/installed_version.rs - claude --version probe and parser
 - crates/ah-agents/src/claude.rs - ClaudeAgent version parsing delegates to the shared parser
-- crates/ah-cli/src/session_migrate_cmd.rs - ah session migrate, its result, the M4/M5 seams
+- crates/ah-cli/src/session_migrate_cmd.rs - ah session migrate and its result (the M4/M5 seams, since filled)
 - crates/ah-cli/src/session_file_cmd.rs - prepare_native_conversion, resolve_target_version, convert/export without the 1.0.0 default
 - crates/ah-agents/src/claude_code/session_writer.rs - no default version; =new= (fixed) and =for_forks= (recorded, else installed, else error)
 - crates/ah-agents/src/session_writer_registry.rs - the forker's production registry uses =for_forks=
@@ -854,7 +919,7 @@ and the migration, conversion and doc-parity test binaries.
 - [x] For Claude Code targets, a re-arm prompt (CronCreate with the same
   expression and prompt, the 7-day expiry noted; dropped items listed),
   printed as part of the resume command and written to =--rearm-prompt-file=
-  (replacing the "not implemented yet" refusal M3 ships).
+  (replacing the refusal M3 shipped for that flag).
   It is never injected into the session file.
 - [x] Live-source detection (an =agy= process naming the conversation, or a
   held presence lock) with the fork warning from R6.
@@ -1068,7 +1133,8 @@ Existing tests changed by design (no assertion weakened otherwise):
   the exact bare resume command; they now build their conversation with
   =without_live_state()= (assertions unchanged).
 - =test_r5_unimplemented_verify_and_rearm_are_refused= became
-  =test_r5_unimplemented_verify_is_refused= (the =--verify= half, unchanged).
+  =test_r5_unimplemented_verify_is_refused= (the =--verify= half, unchanged;
+  M5 replaced it with the =--verify= tests).
 - =session_identity='s unit test still asserts "not checked" for a report
   nobody filled.
 
@@ -1130,28 +1196,256 @@ conversion and doc-parity test binaries. The unrelated rustfmt drift in
 
 ** M5: Real Claude Code resume end to end, and docs (R5 --verify, T10)
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M4
 :complexity: medium
 :END:
 
 *** Deliverables
-- [ ] An E2E test that migrates the fixture into a temp =CLAUDE_CONFIG_DIR=
+- [x] An E2E test that migrates the fixture into a temp =CLAUDE_CONFIG_DIR=
   and runs the real =claude -p --resume <id> --fork-session --no-session-persistence=
   against the repository's scenario mock LLM. The test asserts that the
   request the mock receives carries the converted history (the fixture's
   first user message and a tool result). Skip it with a clear message when
   =claude= is not on PATH.
-- [ ] =--verify= implemented on the same mechanism (replacing the "not
+- [x] =--verify= implemented on the same mechanism (replacing the "not
   implemented yet" refusal M3 ships in =session_migrate_cmd.rs=).
-- [ ] User documentation, "Migrating a session to another agent": the
+- [x] User documentation, "Migrating a session to another agent": the
   =migrate= flow, what carries over, what is re-armed, what is dropped, and
   the live-source caveat. Linked from the =ah session= help.
-- [ ] The =Federated-Session-Search.md= status row updated.
+- [x] The =Federated-Session-Search.md= status row updated.
 
 *** Verification
 - test_name: e2e_migrated_agy_session_resumes_in_real_claude
-  description: The real claude binary loads the migrated session; the mock LLM sees the converted history in its first request
-  status: pending
-  vacuity_guard: Asserts the mock received a request whose messages include the fixture's unique first-user-message marker
-  negative_control: A session file with a mismatched sessionId/file stem is not found by claude --resume <id>
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: The real claude binary loads the migrated session; the mock LLM sees the converted history in its first request. ah session migrate installs the fixture into a temp CLAUDE_CONFIG_DIR (stamped with the real claude's version); the real claude -p --resume <id> --fork-session --no-session-persistence <probe> then runs in the fixture workspace against llm-api-proxy test-server (tests/scenarios/session/migrated_session_resume_probe.yaml, --log-body); the logged request carries, before the probe, at least 4 history messages including the fixture's first user message and a tool_result block holding the full-only marker (the view_file output only transcript_full.jsonl carries); claude prints the mock's reply, writes no session (--no-session-persistence) and leaves the installed file byte-identical. Safety: every proxy variable points at a blocking proxy in the test, and neither run sends anything through it; a third run with ANTHROPIC_BASE_URL at 203.0.113.1 (TEST-NET-3) lands on that proxy, proving the real claude honors it (so "nothing through the proxy" is not vacuous)
+  status: passing 2026-10-17 (claude 2.1.272 on the test PATH; also probed by hand with 2.1.300); re-run after the M5 review hardening 2026-10-17
+  vacuity_guard: Asserts the mock received a request whose messages include the fixture's unique first-user-message marker (and that the installed file carries it)
+  negative_control: A session file with a mismatched sessionId/file stem is not found by claude --resume <id>: the same bytes under a fresh-UUID stem in a second temp CLAUDE_CONFIG_DIR make claude exit non-zero with "No conversation found", and the mock logs no request from that run
+  allowed_mocks: The repository's scenario mock LLM in place of the Anthropic API (the spec's Verification outline requires it, so the test costs no tokens and never reaches the API); claude itself is the real binary, run with a cleared environment, a temp HOME and CLAUDE_CONFIG_DIR, a dummy API key, and telemetry, auto-update, error reporting and non-essential traffic disabled
+- test_name: test_r5_verify_with_real_claude_passes_and_installs
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: --verify with the real claude first on PATH: a dry run verifies and writes nothing to the store (not even claude's own state); a real run verifies, then installs, and the store holds exactly the installed file; the JSON verification names the claude binary, requires the fixture's first user message (vacuity guard), reports at least 4 history messages and the R5 command line; the text result prints "Verified: yes" and "nothing was sent to a model"
+  status: passing 2026-10-17
+  vacuity_guard: verification.markers.first_message must contain the fixture's first-user marker, and loaded.history_messages must be at least 4
+- test_name: test_r5_verify_with_real_claude_fails_on_a_truncated_session
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A wrapper first on PATH deletes the first line of the verification's session copy and execs the real claude, which then resumes the rest and exits 0; --verify still fails ("did not load all of its history", naming the first message and the fixture marker, not "No conversation found") and installs nothing
+  status: passing 2026-10-17
+  allowed_mocks: A shell wrapper around the real claude that only corrupts the temporary session copy; the behavior judged is the real binary's
+  negative_control: test_r5_verify_with_real_claude_passes_and_installs runs the same migration without the corruption and passes
+- test_name: markers_are_the_first_and_last_messages_with_text
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: The markers are the first and last user/assistant entries with text (string content, a text block or a tool result), first line only, at most 80 characters; sidechain, meta, summary, unparseable, tool-use-only and thinking-only entries are skipped; a session without text has no markers
+  status: passing 2026-10-17
+- test_name: requests_must_carry_both_markers_in_one_request
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: A request carrying both markers passes, with history_messages counted up to the message carrying the probe (also when a system-role message follows it, as claude 2.1.272 sends, and when a system-reminder block precedes the first message); a side request does not hide it; a request missing the first message, markers split across two requests, or none at all fail naming what is missing; no false positive: a marker inside the probe text or only inside other text (a system reminder mentioning it) does not count, because a marker must start a string other than the probe
+  status: passing 2026-10-17
+- test_name: hardening_flags_come_from_help_and_shape_the_command
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: --bare, --strict-mcp-config, --setting-sources and --settings are used only when claude --help lists them (--settings is not mistaken for --setting-sources); --settings carries the endpoint, the dummy key, every proxy variable at the blocking proxy and NO_PROXY for loopback; the command always ends with --resume <id> --fork-session --no-session-persistence <probe>
+  status: passing 2026-10-17
+- test_name: endpoint_records_requests_and_answers_streamed_and_plain
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: The loopback endpoint answers a streamed request with Anthropic SSE events and a plain one with a message carrying the fixed reply and the requested model, accepts a 3 MiB body, answers count_tokens, returns 404 elsewhere, and records only Messages requests
+  status: passing 2026-10-17
+- test_name: claude_outcomes_are_told_apart_and_the_environment_is_scrubbed
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: Not found, a failure, an exit 0 without a request, a request with the whole history and one without the first message are distinct outcomes; the run gets a cleared environment (an ANTHROPIC_AUTH_TOKEN in ah's environment does not leak), the loopback ANTHROPIC_BASE_URL, the dummy key, a temporary CLAUDE_CONFIG_DIR and HOME, every proxy variable at the blocking proxy with NO_PROXY for loopback, non-essential traffic disabled, and the session's working directory; a missing cwd is refused; a stand-in that posts to a non-loopback host (203.0.113.1) and exits 0 fails as Blocked, naming the host; a claude whose --help lists neither --settings nor --setting-sources is not run (Unsupported); routing managed settings refuse before anything runs (ManagedSettings)
+  status: passing 2026-10-17; extended in the M5 review 2026-10-17
+  allowed_mocks: Stand-in /bin/sh claude scripts (one posts with curl what the real claude posts); the unit test must not depend on the machine's claude, and the integration tests above run the real one
+- test_name: proxied_hosts_are_reduced_to_the_host
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: The blocking proxy records only the host of a refused request (CONNECT host:port, or the host of an absolute http(s) URL), never a path or query
+  status: passing 2026-10-17 (M5 review)
+- test_name: routing_managed_settings_are_found
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: Managed settings whose env sets ANTHROPIC_*, CLAUDE_CODE_USE_*, cloud-provider or proxy variables, or that are not a JSON object, are found, in managed-settings.json or a managed-settings.d drop-in, and (macOS) in a per-user managed-preferences plist converted with plutil; harmless managed settings (permissions, DISABLE_TELEMETRY) are not
+  status: passing 2026-10-17 (M5 review)
+- test_name: just test-rust-package-focused ah-cli --test session_migration_cli
+  file: Justfile
+  description: The whole migration suite is green after M5, with cli_doc_flag_parity and cli_help_snapshots
+  status: passing 2026-10-17; 48 run, 48 passed (43 migration tests, none skipped on this host); re-run after the M5 review and the final rebase 2026-10-17, 48 passed
+
+*** Implementation Details
+Step 0 (M4-review leftover, the Linux-only presence-lock probe in
+=crates/ah-agents/src/agy_session/live_source.rs=): =cargo check -p
+ah-agents --target aarch64-unknown-linux-gnu --all-targets= cannot run on
+the macOS host because the C build script of =aws-lc-sys= (pulled in by
+=ah-agents='s dependencies) needs Linux system headers the Nix-wrapped clang
+does not have (=sys/types.h= not found). The module was checked in
+isolation instead: a scratch crate includes the real =live_source.rs= by
+=#[path]=, with verbatim copies of the two helpers it imports from
+=source.rs= (=is_agy_process=, =is_caller_process=) and the lockfile's
+versions of =libc= (0.2.186), =serde=, =sysinfo= (0.32.1) and =dunce=.
+=cargo clippy --target aarch64-unknown-linux-gnu --all-targets -- -D
+warnings= on it is clean, so the =/proc/locks= =probe_lock= (with
+=libc::major=/=minor= and =MetadataExt=) and the unit tests compile for
+Linux; the Linux tests themselves were not run. No other campaign code is
+Linux-only (the other =cfg= gates are =unix=, compiled on macOS).
+
+Verification is library code,
+=crates/ah-agents/src/claude_code/session_verify.rs=
+(=verify_claude_resume(ClaudeVerifyRequest { session_bytes, session_id,
+cwd })=, =verify_claude_resume_with(binary, request, timeout)=):
+
+- The bytes are installed with =ClaudeSessionStore::install= into a
+  temporary store (=ah-session-verify-*/claude-config=, same slug), and the
+  first =claude= on =PATH= (the binary the version is stamped from and the
+  resume command runs) is run in the session's working directory, as R5
+  names it: =claude -p [hardening] --resume <id> --fork-session
+  --no-session-persistence <probe>=, with a cleared environment (=PATH=,
+  temp-dir and locale variables only), =HOME= and =CLAUDE_CONFIG_DIR= in the
+  temporary directory, =ANTHROPIC_BASE_URL= at a loopback =axum= endpoint
+  and a dummy =ANTHROPIC_API_KEY=, =CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=,
+  =DISABLE_AUTOUPDATER=, =DISABLE_TELEMETRY=, =DISABLE_ERROR_REPORTING=,
+  every proxy variable (=HTTPS_PROXY=, =HTTP_PROXY=, =ALL_PROXY=, both
+  cases) at a blocking proxy and =NO_PROXY=127.0.0.1,localhost=, stdin
+  closed (claude otherwise waits 3 s for stdin), 180 s timeout.
+- Blocking proxy (added in the M5 review): a loopback listener in ah that
+  reads only the request line of whatever claude sends through it (for
+  HTTPS that is =CONNECT host:port=, before any encrypted byte), answers
+  HTTP 403 and records the host. Probed by hand with 2.1.300 (temporary
+  store, =ANTHROPIC_BASE_URL=http://203.0.113.1=, nothing that could reach
+  a real API): claude sends its Messages request to the proxy, gets 403 and
+  exits 1 at once ("Failed to authenticate"), and with the loopback endpoint
+  it bypasses the proxy through =NO_PROXY= (the real-claude tests pass with
+  the proxy set). Any request through it fails the verification
+  (=Blocked=), so nothing leaves the machine even when something in
+  claude's configuration routes it elsewhere.
+- Managed settings (added in the M5 review): they cannot be switched off,
+  so before running claude the managed settings files
+  (=/Library/Application Support/ClaudeCode= on macOS, =/etc/claude-code=
+  on Linux, =C:\Program Files\ClaudeCode= and =C:\ProgramData\ClaudeCode= on
+  Windows: =managed-settings.json= and =managed-settings.d/*.json=) and, on
+  macOS, =/Library/Managed Preferences[/<user>]/com.anthropic.claudecode.plist=
+  (via =plutil -convert json=) are read; an =env= that sets
+  =ANTHROPIC_*=, =CLAUDE_CODE_USE_*=, =AWS_*=, =VERTEX_*=, =CLOUD_ML_*=,
+  =GOOGLE_*=, =AZURE_*= or a proxy variable, or a file that cannot be read,
+  refuses the verification (=ManagedSettings=) without running claude. The
+  real-claude tests skip visibly on such a host. Only a policy ah cannot
+  read (a Windows registry policy, server-delivered settings) that sets
+  both an endpoint and its own proxy could still route claude elsewhere;
+  the help keeps the token warning for that case.
+- Hardening flags are added only when the installed =claude --help= lists
+  them: =--bare= (no hooks, keychain, CLAUDE.md discovery), =--strict-mcp-config=,
+  =--setting-sources ""= and =--settings '{"env":{"ANTHROPIC_BASE_URL":…,
+  "ANTHROPIC_API_KEY":…, proxy variables…}}'=. A claude that lists neither
+  =--settings= nor =--setting-sources= is not run (=Unsupported=, M5
+  review): without them project settings in the session's working
+  directory could redirect it or set their own proxy. Probed with 2.1.300 and a temporary store: a
+  project =.claude/settings.json= =env= overrides the process environment
+  (claude went to the project's endpoint), and =--settings= or
+  =--setting-sources ""= puts it back on ah's endpoint. Only managed
+  (administrator) settings remain able to redirect claude.
+- The endpoint (=POST /v1/messages=, any query) records each request body
+  (no body limit: transcripts reach tens of MB) and answers =OK=, as SSE
+  events when the request streams, else as one message;
+  =/v1/messages/count_tokens= answers a count; anything else is 404.
+- Success criterion (=evaluate_requests=): claude exits 0, and one recorded
+  request carries both =session_markers= (the first and last user/assistant
+  entry with text, first line, 80 characters). Each marker must start
+  (after leading whitespace) a string of the request's messages that does
+  not carry the probe's nonce; the implementer's first version matched it
+  as a substring of any string, which the M5 review tightened because a
+  short first message such as "hi" would be found inside a system reminder
+  or the probe itself (a false positive). Why not the exit status or the model's
+  answer: claude 2.1.300 resumes a file whose first entry was removed and
+  just sends the rest (exit 0), and repairs a broken =parentUuid= chain;
+  the answer of a model says nothing about what was loaded, and the answer
+  here is fixed anyway. Why markers instead of an exact message list: claude
+  rewrites history (splits or merges messages, adds system reminders and,
+  in 2.1.272, a =system=-role message after the probe), so an exact
+  comparison would break across releases. The first marker catches a lost
+  beginning, the last one a lost end; the probe's nonce identifies the
+  resumed request for the reported =history_messages=. Failure outcomes are
+  distinct errors: =No conversation found=, a non-zero exit, no request at
+  all (managed settings), history not loaded (names the missing marker),
+  timeout, missing cwd, no text in the session, and (M5 review) a request
+  refused by the blocking proxy, routing managed settings, and a claude
+  without =--settings= / =--setting-sources=.
+
+CLI (=crates/ah-cli/src/session_migrate_cmd.rs=): the refusal is gone.
+=InstallTarget::verify= runs after the live-source check and before
+installing; a failure is an error ("--verify failed: …. Nothing was
+installed; migrate without --verify to install it anyway"). After a real
+install the file is read back and must equal the verified bytes. The JSON
+result gains =verification= (=null= without the flag; else =verified=,
+=claude_binary=, =claude_version=, =command= (the settings JSON elided),
+=markers=, =loaded {requests, history_messages}=, =method=), the text result
+a =Verified:= line. =--verify= with =--dry-run= verifies the planned bytes
+and installs nothing. The =--verify= help keeps "MAY COST MODEL TOKENS",
+qualified: only when managed settings route claude elsewhere.
+
+Tests (=crates/ah-cli/tests/session_migration_cli.rs=): =ScenarioMockLlm=
+starts =llm-api-proxy test-server= (binary from
+=ah_agents::test_utils::llm_api_proxy_bin=, the existing harness the
+=ah-agents= and =ah-cli= real-agent tests use) on a free port with
+=--request-log --log-body= and parses the logged request bodies;
+=run_real_claude= runs the real binary isolated as above (no =--bare=: the
+E2E test runs exactly R5's command). =real_claude_or_skip= skips visibly
+when =claude= is not on =PATH=: the reason is written to stderr and
+recorded through =ci_skip_tracker::record_skipped_test= (the repository's
+skip convention, =docs/contributors/how-to-skip-tests-in-CI.md=), and
+=AH_TEST_REQUIRE_REAL_CLAUDE=1= turns the skip into a failure. On this
+host the tests run (no skip recorded). The suite header documents the new
+stand-ins and the isolation.
+
+Docs: the user guide =docs/guides/migrating-sessions.md= ("Migrating a
+session to another agent": quick start, accepted references, the flow,
+what carries over, what is re-armed, what is dropped (one-shot waits,
+background commands, model reasoning, system scaffolding, sub-agent
+conversations), the live-source caveat, =--verify=, common errors) is linked
+from =ah session --help=, =ah session migrate --help=, the =ah session
+migrate= entry of =specs/CLI/session.md= (which also documents verification
+and the =verification= JSON field) and the spec.
+=specs/Native-Session-Migration.md= is now =status: Implemented= with an
+Implementation Status table, the verification mechanism under R5, and
+Implementation / Key Integration Tests sections (Documentation Conventions).
+=specs/Federated-Session-Search.md=: the =ah session-file= status row points
+to =ah session migrate= and the spec, and the AntiGravity discovery row and
+search strategy name both data roots and the full transcript (R1).
+
+Spec interpretation:
+- R5 says =--verify= runs the target "against the installed file". The
+  check runs on a temporary copy of the exact bytes at the same
+  =projects/<slug>/<id>.jsonl= placement, before installing, and the
+  installed file is then compared byte for byte. This keeps the operator's
+  Claude Code state (=.claude.json=, settings, hooks, MCP servers, keychain)
+  untouched, lets a failed check install nothing, and makes =--dry-run
+  --verify= meaningful ("dry run writes nothing" still holds: only a
+  temporary directory is written and removed).
+- R5 says the help text says verification may cost model tokens. Routing
+  claude's model endpoint to ah, the blocking proxy and the managed
+  settings check remove that cost, and any dependence on what a model
+  answers; the help text keeps the warning for the one case left (a managed
+  policy ah cannot read that sets both an endpoint and a proxy, where the
+  check then fails).
+- "requires that it loads the history" is read as: the request claude
+  builds after resuming carries the session's first and last message.
+
+Suite state on 2026-10-17 (after the M5 review hardening and a rebase on
+=origin/agents=): =session_migration_cli= 43 run, 43 passed, none skipped
+(with =cli_doc_flag_parity= and =cli_help_snapshots=: 48); =ah-agents=
+package 1384 passed (2 skipped); the whole =ah-cli= package 4083 run, every
+failure one of the known pre-existing ones except =cli_doc_flag_parity=,
+which the review's own =specs/CLI/session.md= wording broke (a wrapped line
+starting with =--bare=) and which passes after rewrapping it. Clippy =-D warnings= is clean on =ah-agents= (all
+targets) and on the =ah-cli= lib, bins and the migration, doc-parity and
+help-snapshot test binaries. Markdown: prettier, markdownlint, cspell and
+=lychee --offline --include-fragments= are clean on the four changed
+documents (cspell's =txcript=, a product name in the spec since M0, is now
+ignored there).
+
+*** Key Source Files
+- crates/ah-agents/src/claude_code/session_verify.rs - --verify: temporary store, loopback model endpoint, hardening flags, markers and the success criterion
+- crates/ah-cli/src/session_migrate_cmd.rs - --verify before install, read-back check, verification in text and JSON
+- crates/ah-cli/src/lib.rs - ah session help links the guide
+- crates/ah-cli/src/session_cmd.rs - ah session migrate help links the guide
+- crates/ah-cli/tests/session_migration_cli.rs - E2E real-claude resume against the scenario mock LLM, the --verify tests, visible skip
+- tests/scenarios/session/migrated_session_resume_probe.yaml - Scenario the mock LLM answers the resumed claude with
+- docs/guides/migrating-sessions.md - User guide: Migrating a session to another agent
+- specs/CLI/session.md - --verify and the verification JSON field
+- specs/Native-Session-Migration.md - Implemented status, verification mechanism, Implementation and Key Integration Tests
+- specs/Federated-Session-Search.md - ah session-file status row and AntiGravity discovery locations

@@ -247,6 +247,7 @@ async fn export_mode(
             include_snapshot,
             out,
             rest: RestTargetArgs {
+                server: None,
                 remote_server: Some(base_url.to_string()),
                 api_key: None,
                 bearer_token: None,

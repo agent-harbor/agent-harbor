@@ -30,8 +30,18 @@
 //! that the session ran on the chosen machine, not merely that a row says so.
 //! Each placed session must also end `completed` on the hub. The executors
 //! hold no REST credential for the hub, exactly as a daemon enrolled through
-//! `ah enroll install` does today, so their recording upload is refused; the
-//! refusal must not turn a finished session into a failed one.
+//! `ah enroll install` does. This hub has no session signing secret (no token
+//! key, no `AH_JWT_SECRET`); its in-process gateway signs the executor's
+//! recording-upload token with a per-process key its REST stack shares, so the
+//! first placed session's recording must reach the hub (Self-Hosted-Fleet.md
+//! §3.5, "A hub without a session secret").
+//! * `test_placed_session_recording_reaches_oss_hub` (Self-Hosted-Fleet M5) —
+//!   a hub with a token key issues the executor a recording-upload token over
+//!   its SVID-authenticated fleet connection, and the placed session's
+//!   recording reaches the hub: its recordings index acknowledges and
+//!   finalizes the final sequence. The client places that session with
+//!   `ah agent start --server <name>`, authenticated by the catalog entry's
+//!   API key alone.
 //!
 //! The second executor's operator manifest
 //! (`AH_EXECUTOR_FEATURES_MANIFEST`, Executor-Enrollment.md §6.8
@@ -475,6 +485,11 @@ async fn test_single_user_executor_placement() -> Result<()> {
     );
     wait_for_run(&exec_a, 1, &exec_b, 0, &log).await?;
     wait_for_completed(&hub, &session, &mut log).await?;
+    // Self-Hosted-Fleet M5 review: this hub has no session signing secret
+    // (no token key, no `AH_JWT_SECRET`), and its in-process gateway still
+    // issues the executor a recording-upload token, signed with a
+    // per-process key its REST stack shares, so the recording reaches the hub.
+    wait_for_recording_finalized(&hub, &session, &mut log).await?;
 
     let (placed, session) =
         place(&hub, root, &["--executor", &exec_b.executor_id], &mut log).await?;
@@ -559,6 +574,212 @@ async fn test_single_user_executor_placement() -> Result<()> {
 
     drop(exec_a);
     drop(exec_b);
+    server.stop();
+    log.record("passed");
+    Ok(())
+}
+
+/// The hub's recordings index row for `session_id`:
+/// `(acknowledged_seq, finalized, final_event_seq)`.
+async fn recordings_index_row(
+    db_path: &Path,
+    session_id: &str,
+) -> Result<Option<(i64, i64, Option<i64>)>> {
+    let pool = server_db(db_path).await?;
+    let row: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT acknowledged_seq, finalized, final_event_seq FROM recordings_index WHERE session_id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&pool)
+    .await
+    .context("query recordings_index")?;
+    pool.close().await;
+    Ok(row)
+}
+
+/// Wait until the hub's recordings index shows `session_id`'s recording
+/// uploaded and finalized by its executor, and fail with the last row seen
+/// otherwise.
+///
+/// Only the finalize handler (`POST …/recording/finalize`, which the executor's
+/// uploader calls) marks a row finalized, and it accepts only a
+/// `final_event_seq` equal to the acknowledged high-water mark at that moment,
+/// so a finalized row with a final sequence above zero proves the executor's
+/// upload reached the hub. The hub may append its own terminal status events to
+/// the session afterwards, which moves `acknowledged_seq` past the final
+/// sequence, never below.
+async fn wait_for_recording_finalized(
+    hub: &Hub,
+    session_id: &str,
+    log: &mut TestLog,
+) -> Result<()> {
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    loop {
+        let row = recordings_index_row(&hub.db_path, session_id).await?;
+        if let Some((acknowledged, finalized, final_seq)) = row {
+            if finalized == 1 {
+                let final_seq = final_seq.unwrap_or(0);
+                ensure!(
+                    final_seq > 0,
+                    "the recording was finalized with no uploaded event \
+                     (acknowledged {acknowledged}, final {final_seq}); {}",
+                    log.context()
+                );
+                ensure!(
+                    acknowledged >= final_seq,
+                    "the hub acknowledged the final sequence \
+                     (acknowledged {acknowledged}, final {final_seq}); {}",
+                    log.context()
+                );
+                log.record(format!(
+                    "recordings_index {session_id}: acknowledged_seq={acknowledged} final_event_seq={final_seq:?}"
+                ));
+                break;
+            }
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "the placed session's recording never reached the hub (last recordings_index row \
+             {row:?}); {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
+/// Self-Hosted-Fleet M5: a session placed on a daemon-enrolled executor of an
+/// API-key hub uploads its recording with a credential its enrollment provides
+/// — a recording-upload token the hub issues over the executor's
+/// SVID-authenticated fleet connection — and the hub's recordings index
+/// acknowledges and finalizes it at the final sequence.
+///
+/// Nothing hands the executor a REST credential: the harness strips
+/// `AH_REST_TOKEN` / `AH_REST_BEARER` from its environment, exactly as for the
+/// placement test above. The client places the session with
+/// `ah agent start --server <name>`, authenticated by the catalog entry's API
+/// key alone (no `AH_API_KEY`, no `--api-base-url`). The hub has a token key,
+/// so it holds a session signing secret to sign the tokens with
+/// (Self-Hosted-Fleet.md §3.3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn test_placed_session_recording_reaches_oss_hub() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "test_placed_session_recording_reaches_oss_hub")?;
+    let tmp = tempfile::tempdir().context("tempdir")?;
+    let root = tmp.path();
+    let hub = Hub::new(root.join("hub-home"), "hub-m5")?;
+    let token_key = root.join("hub-identity").join("token.key");
+    let mut server = hub
+        .start(
+            &[
+                "--server-token-key".to_string(),
+                token_key.to_string_lossy().into_owned(),
+            ],
+            &mut log,
+            "hub start",
+        )
+        .await?;
+    let executor = enroll_executor(&hub, root, "m5-recorder", None, &mut log).await?;
+
+    // The client knows the hub only as a catalog entry with an API key file.
+    let client_home = root.join("client-home");
+    let workspace = root.join("workspace");
+    std::fs::create_dir_all(&client_home)?;
+    std::fs::create_dir_all(&workspace)?;
+    let key_file = client_home.join("hub-m5.apikey");
+    std::fs::write(&key_file, format!("{}\n", hub.api_key))?;
+    let client = |args: &[&str], label: &str, log: &mut TestLog| -> Result<StartOutcome> {
+        let output = Command::new(ah_bin())
+            .args(args)
+            .current_dir(&workspace)
+            .env("HOME", &client_home)
+            .env("AH_HOME", client_home.join(".ah"))
+            .env("AH_LOG_FILE", log.process_log(label))
+            .env_remove("AH_API_BASE_URL")
+            .env_remove("AH_API_KEY")
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_REST_BASE_URL")
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("run ah {args:?}"))?;
+        let outcome = StartOutcome {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        };
+        log.record(format!(
+            "ah {args:?}: success={} stdout={} stderr={}",
+            outcome.success, outcome.stdout, outcome.stderr
+        ));
+        Ok(outcome)
+    };
+    let rest_base = hub.rest_base();
+    let key_path = key_file.to_string_lossy().into_owned();
+    let added = client(
+        &[
+            "servers",
+            "add",
+            "hub-m5",
+            &rest_base,
+            "--api-key-file",
+            &key_path,
+        ],
+        "servers-add",
+        &mut log,
+    )?;
+    ensure!(
+        added.success,
+        "ah servers add: {}; {}",
+        added.stderr,
+        log.context()
+    );
+
+    let workspace_arg = workspace.to_string_lossy().into_owned();
+    let started = client(
+        &[
+            "agent",
+            "start",
+            "--server",
+            "hub-m5",
+            "--executor",
+            &executor.executor_id,
+            "--agent",
+            AGENT,
+            "--non-interactive",
+            "--prompt",
+            "Self-Hosted-Fleet M5 recording probe",
+            "--output-format",
+            "json",
+            "--cwd",
+            &workspace_arg,
+        ],
+        "agent-start",
+        &mut log,
+    )?;
+    let session_id = created_session_id(&started, &log)?;
+    assert_eq!(
+        placed_executor(&hub.db_path, &session_id).await?.as_deref(),
+        Some(executor.executor_id.as_str()),
+        "the session is placed on the enrolled executor; {}",
+        log.context()
+    );
+    let deadline = Instant::now() + RUN_TIMEOUT;
+    while runs(&executor.marker) < 1 {
+        ensure!(
+            Instant::now() < deadline,
+            "the executor never ran the placed session; {}",
+            log.context()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    wait_for_completed(&hub, &session_id, &mut log).await?;
+
+    // The hub's recordings index acknowledged the upload and finalized it at
+    // the final sequence the executor reported.
+    wait_for_recording_finalized(&hub, &session_id, &mut log).await?;
+
+    drop(executor);
     server.stop();
     log.record("passed");
     Ok(())

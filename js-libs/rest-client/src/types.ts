@@ -377,7 +377,7 @@ export interface CreateTaskRequest {
    * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
    * `without` removals the launch dialog assembles from its per-task Extras
-   * toggles. Omitted (default) falls through to the layered `[extras] default`
+   * toggles. Omitted (default) falls through to the layered `[extensions] default`
    * set, exactly like the Rust `CreateTaskRequest.extras` field.
    */
   extras?: ExtrasRequest;
@@ -2104,7 +2104,7 @@ export interface ExtrasMutationResponse {
   scope: string;
   /** The Extra reference that was added/removed. */
   reference: string;
-  /** The resulting `[extras] default` list at the edited scope. */
+  /** The resulting `[extensions] default` list at the edited scope. */
   default: string[];
   /** An honest warning when a privileged Extra is added at an untrusted scope. */
   floorWarning?: string;
@@ -2232,7 +2232,7 @@ export interface ExtrasWithEntry {
  * Per-task Extra overrides carried on {@link CreateTaskRequest.extras} — the REST
  * surface of the `--with` / `--without` launch flags, mirroring the Rust
  * `ExtrasRequest` (`crates/ah-rest-api-contract/src/types.rs`). Resolved on the
- * executor AFTER the layered `[extras] default` merges:
+ * executor AFTER the layered `[extensions] default` merges:
  * `effective = (layered_default ∪ with) \ without`. Only `affects_sessions = true`
  * Extras are eligible here — a `[[ui_plugins]]`-only Extra is a workspace surface,
  * not a per-task session toggle. Each `with` entry is a structured

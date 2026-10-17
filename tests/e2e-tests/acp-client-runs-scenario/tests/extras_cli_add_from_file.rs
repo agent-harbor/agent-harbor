@@ -10,10 +10,10 @@
 //! integration-tested add-from-file → live-session path the flagship exercises.
 //!
 //! Where the flagship SEEDS the Extra by writing the store tree
-//! (`$AH_HOME/extensions/<name>/`) and the user-scope `[extras] default` config
+//! (`$AH_HOME/extensions/<name>/`) and the user-scope `[extensions] default` config
 //! DIRECTLY from the test, this e2e drives the **real `ah extras add <name>
 //! --from <src_dir>`** binary (the EX5a CLI over the shared `ah_extras::manage`
-//! service) to do BOTH: land the store tree AND append `<name>` to `[extras]
+//! service) to do BOTH: land the store tree AND append `<name>` to `[extensions]
 //! default`. It then launches a **real agent** through the LLM API Proxy and
 //! asserts the CLI-added Extra is live in the session exactly as the flagship's
 //! directly-seeded Extra is.
@@ -27,7 +27,7 @@
 //! 2. The **real `ah extras add <name> --from <src_dir>`** CLI is driven as a
 //!    subprocess (same binary-resolution + env as the launch). Asserted: it
 //!    materialized the store tree at `$AH_HOME/extensions/<name>/extra.toml` (+ the
-//!    skill payload) AND appended `<name>` to the user-scope `[extras] default`
+//!    skill payload) AND appended `<name>` to the user-scope `[extensions] default`
 //!    in `$AH_HOME/config.toml`.
 //! 3. The `figma-pat` secret is sealed into the test vault.
 //! 4. `ah <agent> --non-interactive --llm-api <proxy>` launches the real agent
@@ -86,7 +86,7 @@ use tracing::info;
 /// signal that the materialized skill (not something else) surfaced.
 const FIXTURE_SKILL_NAME: &str = "extras-fixture-skill-ex5b";
 
-/// The Extra's name (its store directory + the `[extras] default` reference).
+/// The Extra's name (its store directory + the `[extensions] default` reference).
 const EXTRA_NAME: &str = "figma-wireframing";
 
 /// The sealed figma-pat secret. Distinctive so a repo-tree grep is meaningful.
@@ -262,7 +262,7 @@ fn seal_vault(ah_home: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Read the `[extras] default` list from the user config at
+/// Read the `[extensions] default` list from the user config at
 /// `$AH_HOME/config.toml`.
 fn read_user_default(ah_home: &Path) -> Vec<String> {
     let path = ah_home.join("config.toml");
@@ -275,7 +275,7 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
     let Ok(doc) = text.parse::<toml::Value>() else {
         return Vec::new();
     };
-    doc.get("extras")
+    doc.get("extensions")
         .and_then(|e| e.get("default"))
         .and_then(|d| d.as_array())
         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
@@ -285,7 +285,7 @@ fn read_user_default(ah_home: &Path) -> Vec<String> {
 /// Drive the REAL `ah extras add <EXTRA_NAME> --from <src_dir>` binary against
 /// the isolated `AH_HOME` (same binary-resolution + env as the launch). This is
 /// the deliverable under test: the EX5a CLI over the shared `ah_extras::manage`
-/// service must land the store tree AND append to `[extras] default`.
+/// service must land the store tree AND append to `[extensions] default`.
 async fn drive_ah_extras_add(
     ah_bin: &Path,
     ah_home: &Path,
@@ -433,7 +433,7 @@ fn tree_contains_secret(root: &Path, secret: &str) -> bool {
 
 /// Drive one real `ah <agent>` launch end-to-end through the proxy and return
 /// the captured LLM request bodies. `ah_home` carries the extras store, the
-/// vault, and the user-scope `[extras] default`. `without` requests
+/// vault, and the user-scope `[extensions] default`. `without` requests
 /// `--without <EXTRA_NAME>`.
 async fn drive_ah_launch(
     ah_bin: &Path,
@@ -603,17 +603,17 @@ async fn run_cell(
             stored.join("skills").join(format!("{EXTRA_NAME}.md")).display()
         );
     }
-    // Assert the CLI appended <name> to the user-scope `[extras] default`.
+    // Assert the CLI appended <name> to the user-scope `[extensions] default`.
     let default = read_user_default(&ah_home);
     if !default.iter().any(|n| n == EXTRA_NAME) {
         bail!(
-            "{:?}: `ah extras add --from` did not append '{EXTRA_NAME}' to the user [extras] default \
+            "{:?}: `ah extras add --from` did not append '{EXTRA_NAME}' to the user [extensions] default \
              set (got {default:?})",
             agent
         );
     }
     info!(
-        "EX5b cell {:?}: `ah extras add --from` landed the store tree + appended to [extras] \
+        "EX5b cell {:?}: `ah extras add --from` landed the store tree + appended to [extensions] \
          default ({default:?})",
         agent
     );
@@ -885,7 +885,7 @@ fn ensure_non_vacuous(results: &MatrixTestResults) -> Result<()> {
 ///
 /// Matrixed across agents. Every cell first drives the REAL `ah extras add
 /// <name> --from <src_dir>` CLI (asserting it lands the store tree AND appends
-/// to `[extras] default`), then asserts the same launch-machinery + model-facing
+/// to `[extensions] default`), then asserts the same launch-machinery + model-facing
 /// guarantees as the EX4b flagship over the CLI-added Extra — proving `ah extras
 /// add --from` shares the integration-tested add-from-file → live-session path.
 #[tokio::test(flavor = "multi_thread")]

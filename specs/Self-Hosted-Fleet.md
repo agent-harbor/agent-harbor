@@ -181,6 +181,104 @@ Every session command (`agent start`, `session list|view|attach|logs|watch|promp
 accepts `--server <NAME|URL>`, resolves catalog entries and authenticates with
 the entry's session or API key, including the attach WebSocket.
 
+- **One resolver.** `--server` (and `--remote-server`, which now also accepts a
+  catalog name) is resolved by the function `ah login --server` uses: a
+  `[servers.<name>]` name, or a URL, which is matched against the catalog by
+  URL. An unknown name fails with the `ah servers add` line that registers it.
+  `--server` wins over `--remote-server`; `--api-base-url` / `AH_API_BASE_URL`
+  still wins over both (Remote-Mode.md §4).
+- **Which credential.** In order: an explicit credential on the command line
+  or in its environment (`--api-key`, `--bearer-token`, `AH_API_KEY`, …), the
+  session `ah login` stored for the server's URL, the catalog entry's API key
+  (`Authorization: ApiKey`), none. It is presented on every request of the
+  command, including the `Authorization` header of the attach WebSocket
+  upgrade. A `401` names how to authenticate (`ah login --server …`, or an
+  `api_key_file` in the catalog entry) instead of reporting "no such session".
+- **Session renewal.** A stored session whose access token is past its expiry
+  (the recorded expiry, else the token's own `exp` claim) is renewed before the
+  first request; one the server refuses with `401` is renewed and the request
+  retried once. The endpoint follows how the session was obtained, which the
+  session store records (`kind`): an OSS API-key session uses the
+  `refresh_token` grant at `POST /api/v1/auth/token` (§3.1), a hosted platform
+  session `POST /api/v1/auth/refresh`; a session stored before `kind` existed
+  is an OSS session when its refresh token carries `token_use = oss_refresh`
+  (an OSS server answers the hosted endpoint with `401`, so the response alone
+  cannot tell), and otherwise tries the platform endpoint and falls back to the
+  grant when the server does not serve it. The new pair replaces the old one in one atomic write, under
+  the session store's lock and after re-reading the store, so concurrent
+  commands neither lose each other's sessions nor spend one refresh token
+  twice. A refused refresh fails the command with
+  "… could not be renewed (…); run `ah login --server <NAME|URL>` to sign in
+  again", and the stored session is left as it was.
+  Every request of the command renews this way, not only its JSON calls: the
+  session event stream (`session view`, `attach`, `logs --follow`), whose
+  `401` on connecting, or on a caller's reconnect, renews once and connects
+  again from the same cursor; the file, blob, export and download endpoints;
+  and the attach WebSocket upgrade. The renewal names the credential the
+  refused request actually presented, so concurrent requests renew once.
+- **`ah exec` and its workflow scripts.** A workflow script is handed
+  `AH_SDK_TOKEN`, the task-scoped credential its SDK calls need, and
+  `AH_REST_BASE_URL`. A REST credential is handed down only when the user gave
+  `ah exec` one explicitly (`--api-key`, `--bearer-token` or one of their
+  environment variables), in the variable of its scheme: an API key as
+  `AH_API_KEY`, a bearer token as `AH_BEARER`, with the other credential
+  variables cleared so the script's `ah` presents exactly that one. The
+  session `ah login` stored and the catalog entry's API key are not handed
+  down (Credential-Threat-Model.md T4b-4): an `ah` sub-tool the script runs
+  resolves them itself for `AH_REST_BASE_URL`, with renewal, while a copy in
+  the environment would be readable by every process of the run (including
+  programs an agent authored) and could not be renewed. To hand a script a
+  credential anyway, give it explicitly.
+
+**The executor's recording credential.** A session placed on an enrolled
+executor (§3.4) records there and uploads its recording to the hub
+(`POST /api/v1/sessions/{id}/recording/append` and `/finalize`). The executor
+holds no REST credential of the user's and must not: what it holds is its
+enrollment, the SVID its fleet connection to the hub is authenticated with
+(Executor-Enrollment.md §2). The upload's credential is derived from that:
+
+1. When the run starts, the executor asks the gateway, on a fresh stream of its
+   SVID-authenticated QUIC connection, for a token for that one session
+   (`IssueRecordingUploadToken { sessionId }`). The gateway takes the executor
+   id and organization from the connection's verified certificate, never from
+   the message, and issues a token only when the hub's durable placement row
+   (`hosted_executor_assignments`) places that session on that executor;
+   every refusal is answered identically and audited on the hub.
+2. The token is an HS256 JWT (`scope = recording_upload`, the session id, the
+   executor id, the organization, a one-hour expiry), signed with a key
+   derived (HMAC-SHA256, domain-separated) from the hub's session signing
+   secret — `AH_JWT_SECRET`, or the secret derived from `--server-token-key`
+   (§3.3). It never validates as a user's access or refresh token.
+   **A hub without a session secret** (no `AH_JWT_SECRET`, no
+   `--server-token-key`) signs with a random key that lives only as long as
+   the `ah server start` process, shared by its fleet gateway and its REST
+   stack, and logs that it does so at startup. Recordings still reach the
+   hub; tokens issued before a restart are refused after it and the executor
+   asks for new ones (step 4). A dedicated gateway process with no in-process
+   REST stack and no session secret issues none, because no REST replica
+   could verify a key of its own; it warns at startup, and each refusal is
+   audited.
+3. The executor presents it as `Authorization: AhRecordingToken <token>`, a
+   scheme of its own. A single-user hub accepts the scheme on exactly the two
+   recording routes of the session the token names, and the handlers re-check
+   at use time that the session is still placed on the executor the token was
+   issued to. Any other route, any other session, or a session placed
+   elsewhere since, is refused. The hosted platform does not accept the
+   scheme.
+4. When the hub refuses an expired token (or after a hub restart), the
+   uploader asks for a new one over the enrollment's connection that is live
+   then, and retries once. A refused request is terminal for that session's
+   upload, so a hub that cannot issue tokens costs one round trip, not the
+   shutdown flush's deadline.
+
+So the credential can append to and finalize the recordings of sessions
+placed on that executor and nothing else, it lives at most an hour, and no
+long-lived secret is copied to the executor. mTLS with the SVID on the REST
+upload itself was not chosen: the hub's REST listener does not verify client
+certificates (it may serve plain HTTP, or sit behind a reverse proxy that
+terminates TLS), so the SVID would not reach the code that authorizes the
+upload, while the fleet connection already verifies it end to end.
+
 **Attach is the primary way to observe and drive a session.** Agent Harbor
 runs the third-party agent under a PTY it controls, so `ah session attach`
 connects to that PTY from outside, like a tmux client attaching to a session:
