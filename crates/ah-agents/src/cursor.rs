@@ -935,6 +935,11 @@ impl AgentExecutor for CursorAgent {
         // native-TUI harness instead pre-seeds cursor's `.workspace-trusted` marker
         // in the workspace's `.cursor/` dir (see the harness's
         // `write_cursor_native_tui_config`), which cursor honors without a flag.
+
+        // The operator's arguments after `--`, verbatim, ahead of the
+        // positional prompt below.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         if !typed_prompt_mode {
             if let Some(prompt) = &config.prompt {
                 if !prompt.is_empty() {

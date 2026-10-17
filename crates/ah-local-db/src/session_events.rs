@@ -225,6 +225,15 @@ impl<'a> SessionEventStore<'a> {
         for attempt in 0..ATTEMPTS {
             let last = attempt + 1 == ATTEMPTS;
             let mut tx = self.pool.begin().await?;
+            // Write first on SQLite: the epoch and `MAX(seq)` reads below run
+            // before the insert, so in a deferred transaction they would pin a
+            // snapshot that a concurrent commit makes unpromotable, failing the
+            // insert at once with `SQLITE_BUSY` whatever the busy timeout
+            // (<https://www.sqlite.org/rescode.html#busy_snapshot>;
+            // `specs/State-Persistence.md`, "A transaction that will write must
+            // write first"). `append` needs no lock: its single INSERT … SELECT
+            // takes the write lock from its start.
+            lock_for_append(&mut tx).await?;
             let is_pg = conn_is_postgres(&mut tx);
 
             // Fence: read the live shard epoch in-tx. On PG, lock the row so a
@@ -531,6 +540,19 @@ impl<'a> SessionEventStore<'a> {
     }
 }
 
+/// Take the SQLite database writer lock as the first statement of `tx` with a
+/// write that matches no row, so the transaction is a writer before it reads
+/// (see [`SessionEventStore::append_fenced`]); a no-op on PostgreSQL, whose
+/// appends serialize on the primary key.
+async fn lock_for_append(tx: &mut Transaction<'_, Any>) -> SessionEventResult<()> {
+    if !conn_is_postgres(tx) {
+        sqlx::query("UPDATE session_events SET seq = seq WHERE 1 = 0")
+            .execute(&mut **tx)
+            .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +631,180 @@ mod tests {
             .map(|event| event.seq)
             .collect();
         assert_eq!(stored, (1..=2 * PER_REPLICA).collect::<Vec<_>>());
+    }
+
+    /// A per-test log file (Test writing guidelines: each test owns one log;
+    /// its path and size are printed only when the test fails).
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-local-db-test-logs");
+            std::fs::create_dir_all(&dir).expect("create test log dir");
+            let path = dir.join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+            let file = std::fs::File::create(&path).expect("create test log file");
+            Self { path, file }
+        }
+
+        fn record(&mut self, message: impl AsRef<str>) {
+            use std::io::Write as _;
+            writeln!(self.file, "{}", message.as_ref()).expect("write test log");
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                use std::io::Write as _;
+                let size = self.file.metadata().map(|meta| meta.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({size} bytes)",
+                    self.path.display()
+                );
+            }
+        }
+    }
+
+    /// A file-backed (WAL) database with a pool wide enough for real writer
+    /// contention; the in-memory database is a single connection and cannot
+    /// race.
+    async fn open_contended_file_db(dir: &std::path::Path) -> Database {
+        let database_url = format!("sqlite:{}", dir.join("state.db").display());
+        Database::open(
+            &database_url,
+            &crate::PoolConfig {
+                min_connections: 1,
+                max_connections: 8,
+                ..crate::PoolConfig::default()
+            },
+        )
+        .await
+        .expect("open file-backed SQLite database")
+    }
+
+    /// Regression (Self-Hosted-Fleet M4 verification): concurrent appends to
+    /// one session on a file-backed SQLite database all succeed, each with a
+    /// distinct seq, and together they form a gap-free 1..=N stream.
+    ///
+    /// The unfixed `append` read `MAX(seq)` in a deferred transaction and
+    /// then inserted. Once another connection committed in between, the
+    /// transaction's read snapshot could not be promoted to a writer and the
+    /// insert failed at once with `SQLITE_BUSY` (`database is locked`), which
+    /// the busy timeout cannot wait out; under contention every bounded retry
+    /// lost the same way and the append surfaced the error (a 500 on the
+    /// server). `specs/State-Persistence.md`: "A transaction that will write
+    /// must write first".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_appends_to_one_session_all_succeed_on_sqlite() {
+        const WRITERS: usize = 8;
+        const APPENDS_PER_WRITER: usize = 40;
+        let mut log = TestLog::new("session-events-concurrent-append");
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let db = std::sync::Arc::new(open_contended_file_db(temp.path()).await);
+
+        let mut writers = tokio::task::JoinSet::new();
+        for writer in 0..WRITERS {
+            let db = std::sync::Arc::clone(&db);
+            writers.spawn(async move {
+                let store = SessionEventStore::new(db.pool());
+                let mut seqs = Vec::with_capacity(APPENDS_PER_WRITER);
+                for n in 0..APPENDS_PER_WRITER {
+                    let payload = format!(r#"{{"writer":{writer},"n":{n}}}"#);
+                    let seq = store
+                        .append("sess-contended", "progress", Some(&payload))
+                        .await
+                        .map_err(|error| format!("writer {writer} append {n}: {error}"))?;
+                    seqs.push(seq);
+                }
+                Ok::<_, String>(seqs)
+            });
+        }
+        let mut seqs = Vec::with_capacity(WRITERS * APPENDS_PER_WRITER);
+        let mut failures = Vec::new();
+        while let Some(joined) = writers.join_next().await {
+            match joined.expect("writer task panicked") {
+                Ok(writer_seqs) => seqs.extend(writer_seqs),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        log.record(format!(
+            "appended {} events, {} writers failed: {failures:?}",
+            seqs.len(),
+            failures.len()
+        ));
+        assert!(
+            failures.is_empty(),
+            "every concurrent append must succeed: {failures:?}"
+        );
+
+        seqs.sort_unstable();
+        let expected: Vec<i64> = (1..=(WRITERS * APPENDS_PER_WRITER) as i64).collect();
+        assert_eq!(seqs, expected, "distinct, gap-free seqs");
+        let stored = SessionEventStore::new(db.pool())
+            .read_after("sess-contended", 0)
+            .await
+            .expect("read back the stream");
+        assert_eq!(
+            stored.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            expected,
+            "the durable stream holds every append once, in seq order"
+        );
+        log.record("passed");
+    }
+
+    /// The epoch-fenced append reads before it writes too (the shard epoch,
+    /// then `MAX(seq)`), so it writes first as well: concurrent fenced appends
+    /// on SQLite all succeed with distinct, gap-free seqs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_fenced_appends_all_succeed_on_sqlite() {
+        const WRITERS: usize = 8;
+        const APPENDS_PER_WRITER: usize = 25;
+        let mut log = TestLog::new("session-events-concurrent-fenced-append");
+        let temp = tempfile::tempdir().expect("create SQLite test directory");
+        let db = std::sync::Arc::new(open_contended_file_db(temp.path()).await);
+
+        let mut writers = tokio::task::JoinSet::new();
+        for writer in 0..WRITERS {
+            let db = std::sync::Arc::clone(&db);
+            writers.spawn(async move {
+                let store = SessionEventStore::new(db.pool());
+                let mut seqs = Vec::with_capacity(APPENDS_PER_WRITER);
+                for n in 0..APPENDS_PER_WRITER {
+                    // No `shards` row: the unfenced single-node case appends.
+                    let seq = store
+                        .append_fenced("cell", "shard", 1, "sess-fenced", "progress", None)
+                        .await
+                        .map_err(|error| format!("writer {writer} append {n}: {error}"))?
+                        .ok_or_else(|| format!("writer {writer} append {n} was fenced"))?;
+                    seqs.push(seq);
+                }
+                Ok::<_, String>(seqs)
+            });
+        }
+        let mut seqs = Vec::new();
+        let mut failures = Vec::new();
+        while let Some(joined) = writers.join_next().await {
+            match joined.expect("writer task panicked") {
+                Ok(writer_seqs) => seqs.extend(writer_seqs),
+                Err(failure) => failures.push(failure),
+            }
+        }
+        log.record(format!(
+            "appended {} fenced events, failures: {failures:?}",
+            seqs.len()
+        ));
+        assert!(
+            failures.is_empty(),
+            "every concurrent fenced append must succeed: {failures:?}"
+        );
+        seqs.sort_unstable();
+        let expected: Vec<i64> = (1..=(WRITERS * APPENDS_PER_WRITER) as i64).collect();
+        assert_eq!(seqs, expected, "distinct, gap-free seqs");
+        log.record("passed");
     }
 
     #[tokio::test]

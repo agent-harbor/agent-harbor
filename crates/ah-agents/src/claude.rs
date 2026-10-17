@@ -1322,6 +1322,10 @@ impl AgentExecutor for ClaudeAgent {
             cmd.arg(settings_json);
         }
 
+        // The operator's arguments after `--`, verbatim. They must precede the
+        // `-- <prompt>` below, past which Claude parses nothing as an option.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         // Interactive Claude accepts an initial prompt as a positional argument.
         // The `--` separator is mandatory for YAML-frontmatter prompts that
         // begin with `---`; otherwise Claude's CLI parser treats the prompt as
@@ -2225,6 +2229,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         // This should fail because no credentials are available
@@ -2288,6 +2293,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2416,6 +2422,7 @@ mod tests {
                 compaction: None,
                 notification_hook: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
             })
             .await
             .unwrap();
@@ -2593,6 +2600,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2660,6 +2668,7 @@ mod tests {
                 compaction: None,
                 notification_hook: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2742,6 +2751,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2814,6 +2824,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2920,6 +2931,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -2963,6 +2975,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 
@@ -3959,6 +3972,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4035,6 +4049,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4100,6 +4115,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4174,6 +4190,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4265,6 +4282,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4320,6 +4338,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4495,6 +4514,7 @@ mod tests {
                 compaction: None,
                 notification_hook: None,
                 monitor_bootstrap: None,
+                passthrough_args: Vec::new(),
             })
             .await
             .expect("prepare_launch");

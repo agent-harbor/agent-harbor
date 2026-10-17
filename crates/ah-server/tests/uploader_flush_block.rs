@@ -194,3 +194,73 @@ async fn switch_os_flush_no_frames_is_immediate() {
         .expect("empty flush ok");
     assert_eq!(acked, 0);
 }
+
+/// Regression (Self-Hosted-Fleet M4): an upload the server refuses as
+/// unauthenticated is terminal, even though the auth middleware's `401` body
+/// is not a problem document. The shutdown flush an executor runs before it
+/// reports a finished session must therefore return at once instead of
+/// retrying the refusal until its deadline. Retrying it held the session's
+/// result past the hub's dispatch window, and a session that had run
+/// successfully on its executor was reported `failed`.
+///
+/// @tag recorder
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_flush_gives_up_at_once_on_an_unauthenticated_upload() {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let append_calls = Arc::new(AtomicU64::new(0));
+    let calls = Arc::clone(&append_calls);
+    let app = Router::new().route(
+        "/api/v1/sessions/:id/recording/append",
+        post(move || {
+            let calls = Arc::clone(&calls);
+            async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::UNAUTHORIZED,
+                    axum::Json(serde_json::json!({
+                        "error": "unauthorized",
+                        "message": "Missing or invalid Authorization header.",
+                    })),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind refusing append server");
+    let addr = listener.local_addr().expect("refusing server addr");
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve refusing append");
+    });
+    let uploader = build_uploader(&format!("http://{addr}"));
+    let session_id = "unauthenticated-session";
+    for seq in 1..=3 {
+        uploader.enqueue(session_id, make_frame(seq));
+    }
+    assert!(
+        uploader.wait_until_observed_seq(session_id, 3, Duration::from_secs(5)).await,
+        "the uploader observes the enqueued frames"
+    );
+
+    // The executor gives its final flush 30 s; a retried refusal used all of
+    // it (and its backoff sleeps overran it). A terminal refusal returns at once.
+    let deadline = Duration::from_secs(20);
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        uploader.flush_all_for_shutdown(deadline),
+    )
+    .await
+    .expect("a 401 is terminal: the flush must return at once, not retry it until its deadline");
+    assert!(
+        append_calls.load(Ordering::SeqCst) >= 1,
+        "the flush did try the upload"
+    );
+    assert_eq!(
+        uploader.pending_len_for_tests(session_id).await,
+        0,
+        "the refused session's spool is dropped, not kept for retry"
+    );
+}

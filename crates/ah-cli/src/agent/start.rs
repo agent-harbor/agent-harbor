@@ -2283,6 +2283,11 @@ pub struct AgentStartArgs {
     #[arg(long = "executor", value_name = "ID")]
     pub executor: Option<String>,
 
+    /// Run on an executor advertising this feature
+    /// (`crate::common_agent_flags::CommonAgentFlags::requires`). Repeatable.
+    #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
+    pub requires: Vec<String>,
+
     /// Select this role's system prompt from the registry
     /// ([`crate::role_prompt`]).
     #[arg(long = "role", value_name = "NAME")]
@@ -2656,6 +2661,17 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
+    /// The arguments a direct launcher received after `--`
+    /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
+    /// and in order (`specs/CLI/direct-launchers.md`).
+    ///
+    /// Set programmatically by the launchers, not a CLI flag: `ah agent start`
+    /// keeps its own `--agent-flags`, whose `KEY=VALUE` tokens become agent
+    /// environment variables. A list rather than a joined string so that no
+    /// argument is ever re-split on whitespace or read as `KEY=VALUE`.
+    #[arg(skip)]
+    pub passthrough_args: Vec<String>,
 
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
@@ -5730,7 +5746,10 @@ impl AgentStartArgs {
             },
             webhooks: vec![],
             fleet: None,
-            requires: Vec::new(),
+            // Self-Hosted-Fleet M4: `--requires` is the task's `requires`,
+            // which the server's placement matches against the features its
+            // connected executors advertised.
+            requires: crate::executor::discovery::parse_required_features(&self.requires)?,
             from_snapshot: None,
             context_files: None,
             task_context_files: None,
@@ -5762,7 +5781,7 @@ impl AgentStartArgs {
             .rest_client()
             .create_task(&request)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(|e| anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&e)))
             .with_context(|| format!("creating task on remote server {base_url}"))
     }
 
@@ -8532,6 +8551,21 @@ impl AgentStartArgs {
         // a role is a typo, and a typo must cost nothing.
         self.resolve_role_prompt()?;
 
+        // `--requires`: a requirement only a server's placement can meet. A
+        // local launch would run here whatever this machine advertises, so it
+        // is refused rather than ignored, and a malformed value is refused
+        // before anything is sent.
+        if !self.requires.is_empty() {
+            crate::executor::discovery::parse_required_features(&self.requires)?;
+            if self.direct_remote_base_url().is_none() {
+                anyhow::bail!(
+                    "--requires places the session on a server's enrolled executor that \
+                     advertises the feature, and this launch has no server: pass \
+                     --api-base-url <URL> (or set AH_API_BASE_URL)"
+                );
+            }
+        }
+
         // Validate task executor configuration
         let task_executor_config = self.build_task_executor_config()?;
         match task_executor_config.validate() {
@@ -9469,6 +9503,12 @@ impl AgentStartArgs {
             .env("AH_MONITORING", if self.no_monitoring { "0" } else { "1" })
             .env("AH_MONITORING_CAPABILITIES", monitoring_capabilities);
 
+        // A direct launcher's arguments after `--` reach the agent's argv as
+        // given. They are deliberately NOT scanned for `KEY=VALUE` below: that
+        // convention belongs to `--agent-flags` alone, and a launcher token such
+        // as `--flag=value` used to be exported as a variable named `--flag`.
+        config = config.passthrough_args(self.passthrough_args.clone());
+
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {
             for flag in flags.split_whitespace() {
@@ -9819,9 +9859,23 @@ impl AgentStartArgs {
             _ => self.model.clone(),
         };
 
-        if let Some(model) = model
-            .filter(|model| !model.trim().is_empty() && model != "default")
-            .or_else(|| ah_agents::native_policy_model(agent_software, &config))
+        let explicit_model = model.filter(|model| !model.trim().is_empty() && model != "default");
+        if config.passthrough_selects_model(agent_software) {
+            // A model chosen after `--` is the operator's word to the agent
+            // itself, so Agent Harbor adds no `--model` of its own: neither the
+            // policy default (`specs/Configuration.md` §"Quality-first model
+            // defaults" — native choices are not displaced) nor an explicit one,
+            // which would put two conflicting model arguments on one argv.
+            if let Some(explicit) = explicit_model {
+                tracing::warn!(
+                    agent = ?agent_software,
+                    ignored_model = %explicit,
+                    "the arguments after `--` choose the model; not passing Agent Harbor's \
+                     --model to the agent"
+                );
+            }
+        } else if let Some(model) =
+            explicit_model.or_else(|| ah_agents::native_policy_model(agent_software, &config))
         {
             config = config.model(model);
         }

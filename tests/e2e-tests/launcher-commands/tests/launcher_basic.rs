@@ -10,6 +10,19 @@
 //! - `ah` binary (cargo build -p ah-cli)
 //! - `llm-api-proxy` binary (cargo build -p llm-api-proxy)
 //! - `codex` binary (agent must be installed)
+//! - `fake_agent_cli` binary (cargo build -p ah-agents), for
+//!   `launcher_forwards_passthrough_args_verbatim`
+//!
+//! `launcher_forwards_passthrough_args_verbatim` (Host-Home Launch
+//! Composition HL2) replaces each agent CLI with `ah-agents`'
+//! `fake_agent_cli` through the agent's own binary override
+//! (`AH_CLAUDE_BINARY`, …). That stand-in is justified because the assertion
+//! is about the argv Agent Harbor hands the agent, which a real agent CLI does
+//! not report, and because a real CLI would need a live login per agent. Every
+//! Agent Harbor layer between the command line and the agent's `exec` is the
+//! real one: `ah` is the built binary, run as a process, through both the
+//! recorder re-exec and the `--no-record` path. The provider credentials are
+//! fake, non-secret values that only satisfy the adapters' launch-time checks.
 
 use std::path::Path;
 use std::process::Command;
@@ -296,4 +309,237 @@ async fn test_launcher_grok_basic_scenario() -> Result<()> {
 #[tokio::test]
 async fn test_launcher_agy_basic_scenario() -> Result<()> {
     run_basic_launcher_scenario("agy", "antigravity", &["--llm-api-key", "agy-test-key"]).await
+}
+
+/// One agent of the host-home composition and how its launch is pointed at the
+/// stand-in.
+struct PassthroughAgent {
+    /// The `ah <launcher>` subcommand and the name the stand-in is installed as.
+    launcher: &'static str,
+    /// The adapter's binary override variable.
+    binary_env: &'static str,
+    /// Fake credentials that satisfy the adapter's launch-time auth check in an
+    /// empty home. Never real keys.
+    fake_env: &'static [(&'static str, &'static str)],
+}
+
+const PASSTHROUGH_AGENTS: &[PassthroughAgent] = &[
+    PassthroughAgent {
+        launcher: "claude",
+        binary_env: "AH_CLAUDE_BINARY",
+        fake_env: &[("ANTHROPIC_API_KEY", "test-key-not-a-real-credential")],
+    },
+    PassthroughAgent {
+        launcher: "codex",
+        binary_env: "AH_CODEX_BINARY",
+        fake_env: &[("OPENAI_API_KEY", "test-key-not-a-real-credential")],
+    },
+    PassthroughAgent {
+        launcher: "gemini",
+        binary_env: "AH_GEMINI_BINARY",
+        fake_env: &[("GEMINI_API_KEY", "test-key-not-a-real-credential")],
+    },
+    PassthroughAgent {
+        launcher: "agy",
+        binary_env: "AH_ANTIGRAVITY_BINARY",
+        fake_env: &[],
+    },
+    PassthroughAgent {
+        launcher: "grok",
+        binary_env: "AH_GROK_BINARY",
+        fake_env: &[("XAI_API_KEY", "test-key-not-a-real-credential")],
+    },
+    PassthroughAgent {
+        launcher: "opencode",
+        binary_env: "AH_OPENCODE_BINARY",
+        fake_env: &[],
+    },
+    PassthroughAgent {
+        launcher: "amp",
+        binary_env: "AH_AMP_BINARY",
+        fake_env: &[("AMP_API_KEY", "test-key-not-a-real-credential")],
+    },
+];
+
+/// A `KEY=VALUE` token placed after `--`. It must reach the agent as an
+/// argument and must NOT become an environment variable, which is what the
+/// pre-HL2 join-and-split path did with every such token.
+const PASSTHROUGH_ENV_PROBE: &str = "HL2_PASSTHROUGH_PROBE";
+
+/// What the wrapper in the host-home composition puts after `--`, plus every
+/// shape the old join-and-split path mangled: `--flag=value` (exported as a
+/// variable named `--flag`), a `KEY=VALUE` token (exported, never forwarded),
+/// arguments containing spaces and quotes (re-split), and a literal `--`.
+fn passthrough_args() -> Vec<String> {
+    [
+        "--permission-mode",
+        "plan",
+        "--verbose",
+        "--flag=value",
+        &format!("{PASSTHROUGH_ENV_PROBE}=from-passthrough"),
+        "two words",
+        "quote\"d 'arg'",
+        "--",
+        "after-inner-separator",
+    ]
+    .iter()
+    .map(|arg| (*arg).to_string())
+    .collect()
+}
+
+/// Run one host-home launch of `agent` against the stand-in and return the
+/// argv it recorded. `record` selects the recorder re-exec path; otherwise the
+/// launch passes `--no-record`.
+async fn run_passthrough_launch(
+    ah_bin: &Path,
+    fake_agent_cli: &Path,
+    agent: &PassthroughAgent,
+    record: bool,
+) -> Result<()> {
+    let path_label = if record { "recorded" } else { "no-record" };
+    let log_path = test_log_path(&format!("{}-passthrough-{path_label}", agent.launcher));
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("workspace");
+    let fake_home = tmp.path().join("home");
+    let ah_home = tmp.path().join("ah-home");
+    let stand_in_dir = tmp.path().join("stand-in");
+    for dir in [&workspace, &fake_home, &ah_home, &stand_in_dir] {
+        std::fs::create_dir_all(dir)?;
+    }
+    init_git_workspace(&workspace)?;
+
+    let argv_log = tmp.path().join("argv.log");
+    let env_log = tmp.path().join("env.log");
+    let stand_in = ah_agents::fake_agent_cli::install(
+        fake_agent_cli,
+        &stand_in_dir,
+        agent.launcher,
+        &ah_agents::fake_agent_cli::FakeAgentCli {
+            argv_log: Some(argv_log.clone()),
+            append_log: Some(ah_agents::fake_agent_cli::FakeAppendLog::new(
+                &env_log,
+                vec![(
+                    PASSTHROUGH_ENV_PROBE,
+                    ah_agents::fake_agent_cli::FakeLogValue::Env(PASSTHROUGH_ENV_PROBE.to_string()),
+                )],
+            )),
+            // Version probes read this; the launch itself ignores it.
+            stdout: "0.0.0".to_string(),
+            ..Default::default()
+        },
+    )?;
+
+    // The wrapper's composition: no sandbox, the workspace in place, no FS
+    // snapshots, the caller's own HOME (redirected to a temp dir by
+    // `_AH_TEST_HOME`). Interactive and without a prompt, as the wrapper runs
+    // the agent's TUI.
+    let passthrough = passthrough_args();
+    let mut cmd = TokioCommand::new(ah_bin);
+    cmd.arg(agent.launcher);
+    if !record {
+        cmd.arg("--no-record");
+    }
+    cmd.args([
+        "--no-sandbox",
+        "--working-copy",
+        "in-place",
+        "--fs-snapshots",
+        "disable",
+        "--home-isolation",
+        "host",
+        "--cwd",
+    ])
+    .arg(&workspace)
+    .arg("--")
+    .args(&passthrough)
+    .current_dir(&workspace)
+    .env(agent.binary_env, &stand_in)
+    .env("_AH_TEST_HOME", &fake_home)
+    .env("AH_HOME", &ah_home)
+    // Request capture would put a proxy between `ah` and the agent; whether
+    // each agent tolerates it is HL3's subject, not this test's.
+    .env("AH_REQUEST_CAPTURE", "0")
+    .env("NO_COLOR", "1")
+    .env_remove(PASSTHROUGH_ENV_PROBE)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .kill_on_drop(true);
+    for (key, value) in agent.fake_env {
+        cmd.env(key, value);
+    }
+
+    let child = cmd.spawn()?;
+    let output =
+        match tokio::time::timeout(Duration::from_secs(120), child.wait_with_output()).await {
+            Ok(result) => result?,
+            Err(_) => panic!(
+                "`ah {}` ({path_label}) timed out after 120 seconds",
+                agent.launcher
+            ),
+        };
+    let recorded_argv = std::fs::read_to_string(&argv_log).unwrap_or_default();
+    let recorded_env = std::fs::read_to_string(&env_log).unwrap_or_default();
+    std::fs::write(
+        &log_path,
+        format!(
+            "launcher={}\npath={path_label}\nstatus={:?}\npassthrough={passthrough:?}\n\
+             argv.log:\n{recorded_argv}\nenv.log:\n{recorded_env}\nstdout:\n{}\nstderr:\n{}\n",
+            agent.launcher,
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        ),
+    )?;
+
+    assert!(
+        output.status.success(),
+        "ah {} ({path_label}) failed with exit code {:?}; {}",
+        agent.launcher,
+        output.status.code(),
+        log_failure_hint(&log_path)
+    );
+    // `fake_agent_cli` writes one argument per line, so an argument that the
+    // launch split or joined shows up as a different sequence of lines.
+    let argv: Vec<&str> = recorded_argv.lines().collect();
+    assert!(
+        argv.windows(passthrough.len()).any(|window| window == passthrough.as_slice()),
+        "ah {} ({path_label}): the arguments after `--` must reach the agent's argv \
+         verbatim, contiguous and in order; {}",
+        agent.launcher,
+        log_failure_hint(&log_path)
+    );
+    assert!(
+        !recorded_env.is_empty() && !recorded_env.contains("from-passthrough"),
+        "ah {} ({path_label}): a KEY=VALUE token after `--` must not become an environment \
+         variable of the agent; {}",
+        agent.launcher,
+        log_failure_hint(&log_path)
+    );
+    Ok(())
+}
+
+/// HL2: `ah <agent> … -- <args>` hands the agent its arguments verbatim and in
+/// order, for all seven agents of the host-home composition, on both the
+/// recorded path (the launcher re-execs itself under the recorder) and the
+/// `--no-record` path.
+///
+/// Fails on the pre-HL2 code for every agent and both paths: nothing after
+/// `--` reached the agent's argv, and the `KEY=VALUE` token reached its
+/// environment instead.
+#[tokio::test]
+async fn launcher_forwards_passthrough_args_verbatim() -> Result<()> {
+    let ah_bin = require_ah_bin();
+    let fake_agent_cli = ah_test_paths::find_executable("fake_agent_cli").unwrap_or_else(|| {
+        panic!(
+            "`fake_agent_cli` not found. Build it with: cargo build -p ah-agents \
+             (`just test-rust-package launcher-commands-e2e` pre-builds it)"
+        )
+    });
+    for agent in PASSTHROUGH_AGENTS {
+        for record in [true, false] {
+            run_passthrough_launch(&ah_bin, &fake_agent_cli, agent, record).await?;
+        }
+    }
+    Ok(())
 }

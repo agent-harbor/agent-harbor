@@ -4893,11 +4893,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1792229978,
-        "narHash": "sha256-zO/6M8jodM1fJbWCPWwgMtE/osjtI0jX2jX2EJTdelI=",
+        "lastModified": 1792231921,
+        "narHash": "sha256-srHHDT8agPGkSb7LLmMED5wUnUdg64O4h2UG0kpJktE=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "00a2fb30e202c9c27e102c17993329b58cbccfef",
+        "rev": "17fd577014d33b239d2de650035aaca6e63d49f3",
         "type": "github"
       },
       "original": {

@@ -156,6 +156,16 @@ pub struct AgentLaunchConfig {
     /// adapter **ignores this field**; only Claude Code has a verified
     /// background stream-watching tool.
     pub monitor_bootstrap: Option<crate::notification_capability::MonitorBootstrapLaunch>,
+
+    /// Arguments the operator passed to the agent CLI after `--`
+    /// (`ah <agent> … -- AGENT_ARGS…`), verbatim and in order.
+    ///
+    /// Every adapter appends them with [`crate::passthrough_args::append`] at
+    /// the point in its argv where they still parse as the agent's own options
+    /// — before a trailing prompt and before any stdin-prompt wrapping — so
+    /// each element reaches the agent as exactly one argv element. See
+    /// [`crate::passthrough_args`] and `specs/CLI/direct-launchers.md`.
+    pub passthrough_args: Vec<String>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -558,7 +568,22 @@ impl AgentLaunchConfig {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
+    }
+
+    /// Forward `args` — the operator's arguments after `--` — to the agent CLI
+    /// verbatim (see [`Self::passthrough_args`]).
+    pub fn passthrough_args(mut self, args: Vec<String>) -> Self {
+        self.passthrough_args = args;
+        self
+    }
+
+    /// Whether the operator's passthrough arguments already choose `agent`'s
+    /// model, so Agent Harbor must not add a `--model` of its own
+    /// ([`crate::passthrough_args::selects_model`]).
+    pub fn passthrough_selects_model(&self, agent: ah_domain_types::AgentSoftware) -> bool {
+        crate::passthrough_args::selects_model(agent, &self.passthrough_args)
     }
 
     /// Observe this session's compactions (and carry launch-time compaction

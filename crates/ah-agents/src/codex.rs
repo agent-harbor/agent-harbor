@@ -1990,6 +1990,10 @@ impl AgentExecutor for CodexAgent {
             }
         }
 
+        // The operator's arguments after `--`, verbatim. They must precede the
+        // prompt (or the `-` that reads it from stdin) and its optional `--`.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         let mut prompt_file = None;
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
@@ -2900,6 +2904,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2959,6 +2964,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -4596,6 +4602,7 @@ exit 17
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

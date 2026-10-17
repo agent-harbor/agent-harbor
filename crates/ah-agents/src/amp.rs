@@ -647,6 +647,10 @@ impl AgentExecutor for AmpAgent {
             info!("Amp: Installed skill '{}' at {:?}", skill.name, skill_path);
         }
 
+        // The operator's arguments after `--`, verbatim. On the interactive
+        // shell-wrapper path they become `"$@"` of the wrapped `amp` call.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         let diagnostic_args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         info!(
@@ -888,6 +892,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 

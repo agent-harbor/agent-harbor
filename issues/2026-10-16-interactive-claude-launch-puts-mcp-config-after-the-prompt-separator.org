@@ -1,0 +1,40 @@
+#+TITLE: An interactive Claude launch with a prompt puts =--mcp-config= after the =--= that ends Claude's options
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: code reading during Host-Home Launch Composition HL2
+  :area: crates/ah-agents/src/claude.rs (=ClaudeAgent::prepare_launch=)
+  :END:
+
+* Observed
+
+  =ClaudeAgent::prepare_launch= emits an interactive launch's initial prompt as
+  =-- <prompt>= and only afterwards appends =--mcp-config <path>= when MCP
+  servers are configured. The resulting argv is
+
+  #+begin_example
+  claude … -- "<prompt>" --mcp-config /…/mcp-config.json
+  #+end_example
+
+  Claude Code's parser (commander) treats everything after =--= as operands, so
+  =--mcp-config= and its path become two more positional arguments instead of
+  the MCP configuration. An interactive =ah claude --github "…"= (or any
+  =--mcp-config=, =--puppeteer=, … launch with a prompt) therefore starts with
+  no Agent Harbor MCP servers, or fails on excess arguments, depending on the
+  Claude Code version.
+
+  Print-mode launches are unaffected: their prompt goes through stdin, so no
+  =--= is emitted.
+
+* Expected
+
+  specs/CLI/direct-launchers.md, "MCP Convenience Flags": the flags "inject
+  well-known MCP servers". The option has to precede the =--=, as the arguments
+  after =ah claude … --= now do (HL2 places them before it for the same reason).
+
+* Fix direction
+
+  Emit the =-- <prompt>= pair last, after every option, and pin the order with a
+  =prepare_launch= test for an interactive, prompted launch with an MCP server.

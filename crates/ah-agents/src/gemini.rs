@@ -1191,6 +1191,10 @@ impl AgentExecutor for GeminiAgent {
             );
         }
 
+        // The operator's arguments after `--`, verbatim, before the stdin
+        // wrapper below turns `cmd` into an `sh -c` invocation.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         if let Some(prompt_file) = prompt_file {
             cmd = wrap_command_with_prompt_stdin(cmd, &prompt_file);
             // On Windows the wrap already set stdin to the prompt file via

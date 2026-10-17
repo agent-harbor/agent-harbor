@@ -982,3 +982,188 @@ fn two_signing_keys_are_two_origins() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// M26 unit 9 -- M24 residual 1: there is still no release derivation, and the
+// absence is now BOUND rather than merely disclosed
+// ---------------------------------------------------------------------------
+
+/// **M26 unit 9, M24 residual 1.** No Nix derivation packages
+/// `ah-byos-executor.swbn`, nothing shipped assembles one, and both facts are
+/// asserted so that CLOSING the residual turns this test red instead of leaving
+/// its caveat standing beside the new derivation.
+///
+/// # Which half of the release work this row owns
+///
+/// **M13 residual 1 owns the pipeline.** Its deliverable is a job that runs
+/// `yarn build` in `js-libs/embed`, feeds the resulting `dist/` through
+/// `BundleBuilder::conforming`, publishes the signed manifest and the
+/// transparency-log entry, writes the record the deployment plan reads, and
+/// exposes a signed tree head an auditor can fetch. Different artifact (the
+/// embed SDK bundle), different mechanism (a CI job plus a served log).
+///
+/// **This row owns the derivation.** One `nix build` target whose output is
+/// `ah-byos-executor.swbn`, plus the claim its Verification actually asks for:
+/// that the output *store path* is stable across two `nix build --rebuild`
+/// runs. That is a claim about the **derivation**;
+/// [`t_iwa_bundle_reproducible_and_logged`] above already establishes the
+/// corresponding claim about the **builder**, with `nix store add-path`'s
+/// content addressing as an external arbiter.
+///
+/// # Three measured reasons it is not built here
+///
+/// 1. **Nothing packages it.** The nix expression set names no `.swbn` target.
+/// 2. **There is nothing for a derivation to invoke.** This crate has no
+///    `[[bin]]`, no `src/main.rs` and no `src/bin/`, and the only shipped site
+///    that assembles a bundle at all is `test_support.rs` -- a `pub` module
+///    whose job is fixtures. A derivation would have to call a producer that
+///    does not exist.
+/// 3. **The signature needs key custody, which is M13 residual 1's half.**
+///    `swbn::sign` takes a `SigningKey`. A pure derivation has no secrets, so a
+///    `nix build` can produce the deterministic *web bundle* but not the signed
+///    `.swbn` the row's Verification names. Signing with a test key inside the
+///    derivation would produce an artifact that is reproducible and is not the
+///    release, which is the wrong half of the claim.
+///
+/// # A negative search is not evidence until the search is shown to work
+///
+/// Every zero below is paired with a name the same scan DOES find. "The nix
+/// expressions do not mention it" is otherwise indistinguishable from "the scan
+/// read the wrong files", which is how a verifier of this campaign once
+/// reported a linter as not covering a file it had walked.
+#[test]
+fn t_no_release_derivation_packages_the_swbn_and_nothing_shipped_assembles_one() {
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = crate_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("the crate lives two levels under the repository root");
+
+    // ---- (1) the nix expression set ---------------------------------------
+    let mut nix_text = std::fs::read_to_string(repo.join("flake.nix")).expect("read flake.nix");
+    let mut nix_files = 1_usize;
+    let mut queue = vec![repo.join("nix")];
+    while let Some(dir) = queue.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read the nix expression tree") {
+            let path = entry.expect("a readable entry").path();
+            if path.is_dir() {
+                queue.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "nix") {
+                continue;
+            }
+            nix_text.push_str(&std::fs::read_to_string(&path).expect("read a nix file"));
+            nix_files += 1;
+        }
+    }
+
+    // THE POSITIVE CONTROL, before any zero is believed.
+    assert!(
+        nix_files >= 20,
+        "the scan read {nix_files} nix files, which is too few to be about this tree"
+    );
+    for present in [
+        "ah-binary-unwrapped",
+        "sandbox-tools",
+        "devShells",
+        "mkShell",
+    ] {
+        assert!(
+            nix_text.contains(present),
+            "the nix scan cannot find `{present}`, which IS there, so every absence below would \
+             be a fact about the scanner rather than about the tree"
+        );
+    }
+
+    for absent in [
+        "swbn",
+        "byos-executor",
+        "byos_executor",
+        "iwa-executor",
+        "iwa_executor",
+    ] {
+        assert!(
+            !nix_text.contains(absent),
+            "`{absent}` now appears in the nix expression set, so M24 residual 1 is being \
+             CLOSED. Give the derivation a `nix build --rebuild` store-path-stability test and \
+             withdraw the residual's caveat -- do not relax this list"
+        );
+    }
+
+    // ---- (2) nothing a derivation could invoke ----------------------------
+    assert!(
+        !crate_dir.join("src/main.rs").exists(),
+        "a `src/main.rs` appeared: this crate now has an entry point a derivation could run, \
+         which is the first half of M24 residual 1"
+    );
+    assert!(
+        !crate_dir.join("src/bin").exists(),
+        "a `src/bin/` appeared: this crate now has an entry point a derivation could run"
+    );
+    let manifest = std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("read Cargo.toml");
+    assert!(
+        !manifest.contains("[[bin]]"),
+        "a `[[bin]]` target appeared, so the derivation has something to invoke"
+    );
+
+    // ---- (3) the bundle is assembled only by test support -----------------
+    //
+    // Counted with the `#[cfg(test)]` boundary respected: `#[cfg(test)]` code
+    // lives in `src/` too, and a path-based filter counting a unit test as
+    // shipped code is the false positive this campaign has recorded five
+    // instances of.
+    let (shipped, test_side, shipped_where) =
+        swbn_producer_sites(&crate_dir.join("src"), "WebBundleBuilder::new(");
+    assert!(
+        test_side > 0,
+        "`WebBundleBuilder::new(` has no occurrence on either side of the `#[cfg(test)]` \
+         boundary, so the scan is broken rather than the tree empty"
+    );
+    assert_eq!(
+        shipped, 1,
+        "the shipped sites that assemble a web bundle moved: {shipped_where:?}. Exactly one is \
+         expected and it is `test_support.rs`; a second one is a production producer, which is \
+         what M24 residual 1 needs and what closes it"
+    );
+    assert!(
+        shipped_where[0].ends_with("test_support.rs"),
+        "the one shipped assembler must be the fixture module, not production code: \
+         {shipped_where:?}"
+    );
+}
+
+/// Occurrences of `needle` under `root`, split at each file's first
+/// `#[cfg(test)]`, with the shipped ones' paths returned so a count that moves
+/// says WHERE.
+fn swbn_producer_sites(root: &std::path::Path, needle: &str) -> (usize, usize, Vec<String>) {
+    let mut shipped = Vec::new();
+    let mut test_side = 0_usize;
+    let mut queue = vec![root.to_path_buf()];
+    while let Some(dir) = queue.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read the source tree") {
+            let path = entry.expect("a readable entry").path();
+            if path.is_dir() {
+                queue.push(path);
+                continue;
+            }
+            if path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            let cut = text.find("#[cfg(test)]").unwrap_or(text.len());
+            let mut from = 0;
+            while let Some(hit) = text[from..].find(needle) {
+                let at = from + hit;
+                if at < cut {
+                    shipped.push(path.display().to_string());
+                } else {
+                    test_side += 1;
+                }
+                from = at + needle.len();
+            }
+        }
+    }
+    shipped.sort();
+    (shipped.len(), test_side, shipped)
+}

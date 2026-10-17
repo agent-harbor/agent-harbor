@@ -227,6 +227,196 @@ fn placement_unavailable(tenant: &TenantContext, detail: String) -> ServerError 
     ServerError::ServiceUnavailable("Hosted executor placement is temporarily unavailable".into())
 }
 
+/// The executors of `tenant` connected right now (a live gateway lease bound to
+/// an active issued SVID) that serve `query.team` and that `query.owner_user`
+/// may use, in the gateway store's order (the order [`choose_executor`] has
+/// always taken its first candidate from). `query.required_executor` is NOT
+/// applied here.
+///
+/// Fleet Connect M1 §2.4.5: a self-enrolled executor is someone's personal
+/// machine, a candidate only for its owner or for a member of a team it was
+/// widened to — the same predicate the capability matcher applies, here for
+/// connected executors that may advertise no inventory at all.
+async fn connected_admitted_executors_on(
+    tx: &mut sqlx::AnyConnection,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+) -> ServerResult<Vec<String>> {
+    let org_id = tenant.org_id().as_ref();
+    let active = ExecutorGatewayStore::list_active_for_team_on(
+        &mut *tx,
+        DEFAULT_CELL_ID,
+        org_id,
+        query.team,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let mut admitted_ids = Vec::with_capacity(active.len());
+    for gateway in active {
+        let admitted = ah_local_db::placement::owner_admits_executor_on(
+            &mut *tx,
+            org_id,
+            &gateway.executor_id,
+            query.owner_user,
+        )
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+        if admitted {
+            admitted_ids.push(gateway.executor_id);
+        }
+    }
+    Ok(admitted_ids)
+}
+
+/// Whether a single-user deployment places this task's session on one of its
+/// enrolled executors rather than running it itself
+/// (`specs/Self-Hosted-Fleet.md` §3.4).
+///
+/// A single-user server runs its own sessions ([`SessionExecution::Local`]).
+/// With BYO executors enabled (`platform.byo_executor_enabled`, the hub's
+/// fleet listener) a **native** task that names an executor
+/// (`agentHarbor.executorId`, what `ah agent start --executor` sends) or
+/// declares `requires` (`ah agent start --requires`) is instead placed through
+/// the very path a hosted deployment uses — [`choose_executor`],
+/// [`place_session`], [`spawn_jobs`] — so the two cannot disagree about which
+/// executors are connected, which ones a principal may use, or what they
+/// advertise. Everything else keeps running locally, exactly as before: a
+/// task with neither, a deployment without BYO executors, and an orchestrated
+/// (`agent-harbor` / `manager-harness`) task, whose `requires` bounds its
+/// sub-sessions' envelope rather than placing the task itself.
+pub fn single_user_places_on_enrolled_executor(
+    config: &ServerConfig,
+    native_engine: bool,
+    names_executor: bool,
+    requires: &[RequiredFeature],
+) -> bool {
+    config.deployment_mode == DeploymentMode::SingleUser
+        && config.platform.byo_executor_enabled
+        && native_engine
+        && (names_executor || !requires.is_empty())
+}
+
+/// The refusal a single-user caller reads when [`choose_executor`] could not
+/// place its work: what was asked, and every connected executor with the
+/// features it advertises (`specs/Self-Hosted-Fleet.md` §3.4).
+///
+/// Only for a single-user deployment, whose one principal owns every executor
+/// it lists (see [`ServerError::ExecutorPlacementRefused`]); a hosted refusal
+/// goes through [`PlacementRefusal::into_unavailable`] and names no executor.
+/// The connected set is read with the same filters the placement applied
+/// (team, owner), in a fresh signed transaction; when even that read fails,
+/// the refusal still says what was asked and that the list is unavailable.
+pub async fn single_user_refusal(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+    refusal: PlacementRefusal,
+) -> ServerError {
+    let connected = match connected_executor_summaries(state, tenant, query).await {
+        Ok(connected) => Some(connected),
+        Err(err) => {
+            tracing::warn!(error = %err, "could not list connected executors for a placement refusal");
+            None
+        }
+    };
+    let listing = match connected.as_deref() {
+        Some([]) => "No executor is connected to this server; enroll one (`ah login` on the \
+                     machine, or `ah enroll install` with a token from `ah executors mint-token`)."
+            .to_string(),
+        Some(connected) => format!(
+            "Connected executors (with what each advertises in `connectedExecutors`): {}.",
+            connected
+                .iter()
+                .map(|summary| summary.split_once(' ').map_or(summary.as_str(), |(id, _)| id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "The connected executors could not be listed.".to_string(),
+    };
+    let (asked, unmet) = match &refusal {
+        PlacementRefusal::NoConnectedExecutor {
+            requested: Some(executor_id),
+        } => (
+            format!("executor '{executor_id}' is not connected to this server"),
+            Vec::new(),
+        ),
+        PlacementRefusal::NoConnectedExecutor { requested: None } => (
+            "no enrolled executor is connected to take this session".to_string(),
+            Vec::new(),
+        ),
+        PlacementRefusal::Unmet(unmet) => {
+            let unmet: Vec<String> = unmet
+                .iter()
+                .map(|reason| format!("{}: {}", reason.name.as_str(), reason.reason))
+                .collect();
+            let asked = match query.required_executor {
+                Some(executor_id) => format!(
+                    "executor '{executor_id}' does not satisfy the required features ({})",
+                    unmet.join("; ")
+                ),
+                None => format!(
+                    "no connected executor satisfies the required features ({})",
+                    unmet.join("; ")
+                ),
+            };
+            (asked, unmet)
+        }
+    };
+    ServerError::ExecutorPlacementRefused {
+        detail: format!("Cannot place this session: {asked}. {listing}"),
+        connected_executors: connected.unwrap_or_default(),
+        unmet,
+    }
+}
+
+/// `<executor id> [<feature>, …]` for every executor [`choose_executor`] could
+/// consider for `query`, sorted by id; an unavailable feature is marked
+/// `(unavailable)`, a degraded one `(degraded)`.
+async fn connected_executor_summaries(
+    state: &AppState,
+    tenant: &TenantContext,
+    query: &PlacementQuery<'_>,
+) -> ServerResult<Vec<String>> {
+    use ah_domain_types::executor_features::FeatureHealth;
+    let org_id = tenant.org_id().as_ref();
+    let mut tx = state
+        .db
+        .begin_tenant_tx(org_id)
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    let mut connected = connected_admitted_executors_on(&mut tx, tenant, query).await?;
+    connected.sort();
+    connected.dedup();
+    let mut summaries = Vec::with_capacity(connected.len());
+    for executor_id in connected {
+        let features =
+            ah_local_db::ExecutorFeaturesStore::list_for_executor_on(&mut tx, &executor_id)
+                .await
+                .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+        let mut names: Vec<String> = features
+            .iter()
+            .map(|feature| match feature.health {
+                FeatureHealth::Available => feature.name.as_str().to_string(),
+                FeatureHealth::Degraded { .. } => format!("{} (degraded)", feature.name.as_str()),
+                FeatureHealth::Unavailable { .. } => {
+                    format!("{} (unavailable)", feature.name.as_str())
+                }
+            })
+            .collect();
+        names.sort();
+        summaries.push(if names.is_empty() {
+            format!("{executor_id} [no advertised features]")
+        } else {
+            format!("{executor_id} [{}]", names.join(", "))
+        });
+    }
+    tx.commit()
+        .await
+        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
+    Ok(summaries)
+}
+
 /// Choose the organization executor a session runs on.
 ///
 /// Everything is read in the organization's signed transaction: the gateway
@@ -244,40 +434,10 @@ pub async fn choose_executor(
         .begin_tenant_tx(org_id)
         .await
         .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-    let mut active: Vec<String> = ExecutorGatewayStore::list_active_for_team_on(
-        &mut tx,
-        DEFAULT_CELL_ID,
-        org_id,
-        query.team,
-        chrono::Utc::now().timestamp(),
-    )
-    .await
-    .map_err(|err| placement_unavailable(tenant, err.to_string()))?
-    .into_iter()
-    .map(|gateway| gateway.executor_id)
-    .collect();
+    let mut active = connected_admitted_executors_on(&mut tx, tenant, query).await?;
     if let Some(required) = query.required_executor {
         active.retain(|executor_id| executor_id == required);
     }
-    // Fleet Connect M1 §2.4.5: a self-enrolled executor is someone's personal
-    // machine, a candidate only for its owner or for a member of a team it was
-    // widened to — the same predicate the capability matcher applies, here for
-    // connected executors that may advertise no inventory at all.
-    let mut owner_admitted = Vec::with_capacity(active.len());
-    for executor_id in active {
-        let admitted = ah_local_db::placement::owner_admits_executor_on(
-            &mut tx,
-            org_id,
-            &executor_id,
-            query.owner_user,
-        )
-        .await
-        .map_err(|err| placement_unavailable(tenant, err.to_string()))?;
-        if admitted {
-            owner_admitted.push(executor_id);
-        }
-    }
-    let active = owner_admitted;
     let candidates = if query.required_features.is_empty() {
         Ok(active)
     } else {
@@ -957,6 +1117,48 @@ mod tests {
             assert_eq!(
                 refuse_unavailable_execution(&config).is_err(),
                 expected == Unavailable
+            );
+        }
+    }
+
+    /// Self-Hosted-Fleet M4: only a single-user deployment with BYO executors
+    /// places native work that names an executor or declares `requires`;
+    /// everything else keeps its previous execution.
+    #[test]
+    fn single_user_placement_needs_byo_native_and_a_placement_request() {
+        use DeploymentMode::{MultiTenant, SingleUser};
+        let requires: Vec<RequiredFeature> =
+            serde_json::from_value(serde_json::json!([{"feature": "os.linux"}])).unwrap();
+        let single_user_byo = config(SingleUser, false, false, true);
+        for (native, names_executor, requires, expected) in [
+            (true, true, &[][..], true),
+            (true, false, &requires[..], true),
+            (true, true, &requires[..], true),
+            (true, false, &[][..], false),
+            (false, true, &requires[..], false),
+        ] {
+            assert_eq!(
+                single_user_places_on_enrolled_executor(
+                    &single_user_byo,
+                    native,
+                    names_executor,
+                    requires
+                ),
+                expected,
+                "native={native} names_executor={names_executor} requires={}",
+                requires.len()
+            );
+        }
+        for config in [
+            config(SingleUser, false, false, false),
+            config(MultiTenant, true, false, true),
+            config(MultiTenant, false, false, true),
+        ] {
+            assert!(
+                !single_user_places_on_enrolled_executor(&config, true, true, &requires),
+                "{:?} byo={}",
+                config.deployment_mode,
+                config.platform.byo_executor_enabled
             );
         }
     }
