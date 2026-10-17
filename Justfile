@@ -4163,6 +4163,10 @@ test-release-shell-tools:
 test-collect-windows-artifacts:
     @"{{root-dir}}/tests/collect-windows-artifacts-test"
 
+# Validate that CI collects Nix store garbage only when the runner is short of space.
+test-ci-reclaim-nix-store:
+    @"{{root-dir}}/tests/ci-reclaim-nix-store-test"
+
 # Validate that every Windows ah.exe build compiles whisper.cpp's ggml portably.
 test-windows-ggml-portable:
     @python3 "{{root-dir}}/tests/windows_ggml_portable_contract.py"
