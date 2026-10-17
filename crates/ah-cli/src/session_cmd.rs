@@ -205,8 +205,10 @@ pub enum SessionCommands {
     /// $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl
     /// (CLAUDE_CONFIG_DIR defaults to ~/.claude). Prints the installed path,
     /// the exact command that resumes it, and the fidelity report. An
-    /// existing session with the same ID is never overwritten. See
-    /// specs/Native-Session-Migration.md.
+    /// existing session with the same ID is never overwritten. --verify
+    /// first checks that the installed claude resumes it with its whole
+    /// history. Guide: docs/guides/migrating-sessions.md ("Migrating a
+    /// session to another agent"); design: specs/Native-Session-Migration.md.
     Migrate(crate::session_migrate_cmd::SessionMigrateArgs),
     /// Import a native agent session file into AHR format.
     Import(ImportArgs),

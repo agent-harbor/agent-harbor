@@ -28,8 +28,20 @@
 //! `--dry-run` writes nothing, an ID taken anywhere in the store is refused
 //! and `--session-id` escapes it, `--target-version` and a missing or failing
 //! `claude`, the resume command's shell quoting, a symlinked `--cwd`, the
-//! JSON result, the refused not-yet-implemented `--verify`, and the help
-//! texts.
+//! JSON result, and the help texts.
+//!
+//! M5 runs the real `claude`. `e2e_migrated_agy_session_resumes_in_real_claude`
+//! migrates the fixture into a temporary `CLAUDE_CONFIG_DIR` and resumes it
+//! with `claude -p --resume <id> --fork-session --no-session-persistence
+//! <probe>` against the repository's scenario mock LLM (`llm-api-proxy
+//! test-server` with `tests/scenarios/session/migrated_session_resume_probe.yaml`),
+//! asserting on the request the mock logs; its negative control is a file
+//! whose stem differs from its `sessionId`. The `test_r5_verify_*` tests cover
+//! `--verify` (R5): success and a dry run with the real `claude`, a real
+//! `claude` fed a truncated copy, and a stand-in that does not find the
+//! session. The real-`claude` tests skip visibly (printed and recorded with
+//! `ci-skip-tracker`) when no `claude` is on `PATH`;
+//! `AH_TEST_REQUIRE_REAL_CLAUDE=1` turns that skip into a failure.
 //!
 //! The `test_r6_*` and `test_r7_*` tests (M4) cover the rest of R6 and R7: a
 //! held presence lock warns while a stale one does not, `steps.status` beats
@@ -69,7 +81,20 @@
 //! stamping reads only `claude --version`, so the stand-in exercises the
 //! whole code path under test. `test_r5_missing_or_failing_claude_names_target_version`
 //! also uses a variant that exits non-zero, and a `PATH` with no `claude` at
-//! all, for the error paths. Resuming with the real `claude` is M5's E2E test.
+//! all, for the error paths. `test_r5_verify_fails_when_claude_does_not_find_the_session`
+//! uses a stand-in that answers `--version` and then prints Claude Code's
+//! "No conversation found" and exits 1, so the failure path of `--verify`
+//! runs on hosts without `claude`. `test_r5_verify_with_real_claude_fails_on_a_truncated_session`
+//! puts a wrapper first on `PATH` that deletes the first line of the
+//! verification's session copy and then execs the real `claude`: the judged
+//! behavior is the real binary's. The real `claude` runs only with a
+//! temporary `HOME` and `CLAUDE_CONFIG_DIR`, a cleared environment, a dummy
+//! API key, its model endpoint on a loopback mock (the scenario mock LLM in
+//! the E2E test, ah's own loopback endpoint under `--verify`) and every proxy
+//! variable at a blocking proxy that refuses any other destination, so it
+//! never reads `~/.claude` or credentials and never reaches the Anthropic
+//! API. Hosts whose administrator-managed Claude Code settings could route
+//! it elsewhere skip these tests visibly.
 //! `test_r1_running_agy_app_data_dir_names_a_root` also starts a `/bin/sh`
 //! process whose `argv[0]` is `agy` and whose arguments carry
 //! `--app_data_dir`: launching the real `agy` needs a signed-in account, and
@@ -2387,25 +2412,289 @@ fn test_r5_migrate_json_result() {
     }
 }
 
-/// `--verify` (M5) is refused with a "not implemented yet" error instead of
-/// being accepted and ignored, before anything is installed. (Until M4 this
-/// test also asserted the refusal of `--rearm-prompt-file`, which M4
-/// implements; `test_r7_rearm_prompt_file_written_but_not_on_dry_run`
-/// covers it now.)
+/// `--verify` reports what `claude` itself does: a `claude` that does not
+/// find the session ("No conversation found", exit 1) fails the migration,
+/// which installs nothing, in a real run and in a dry run. Runs without the
+/// real `claude` (the stand-in answers `--version` like it).
 #[test]
-fn test_r5_unimplemented_verify_is_refused() {
+fn test_r5_verify_fails_when_claude_does_not_find_the_session() {
     let env = MigrationEnv::new();
     let conv = env.conversation(AgyConversationSpec::new());
-    let mut log = FailureLog::new(SUITE, "r5-unimplemented");
+    let mut log = FailureLog::new(SUITE, "r5-verify-not-found");
     let id = conv.id();
-    let output = migrate(&env, &mut log, "verify", false, &id, &["--verify"]);
-    let text = combined(&output);
-    assert!(!output.status.success(), "verify: refused");
-    assert!(text.contains("not implemented yet"), "verify: says why");
-    assert!(text.contains("--verify"), "verify: names the flag");
+    std::fs::write(
+        env.fake_bin.join("claude"),
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo '{FAKE_CLAUDE_VERSION} (Claude Code)'; exit 0;; \
+             --help) echo '  --settings <file-or-json>  Settings'; exit 0;; esac\n\
+             echo \"No conversation found with session ID: x\" >&2\nexit 1\n"
+        ),
+    )
+    .expect("write stand-in claude");
+    for (label, extra) in [
+        ("real", vec!["--verify"]),
+        ("dry-run", vec!["--verify", "--dry-run"]),
+    ] {
+        let output = migrate(&env, &mut log, label, false, &id, &extra);
+        let text = combined(&output);
+        assert!(
+            !output.status.success(),
+            "{label}: verification fails: {text}"
+        );
+        assert!(
+            text.contains("--verify failed"),
+            "{label}: names the flag: {text}"
+        );
+        assert!(
+            text.contains("No conversation found"),
+            "{label}: says why: {text}"
+        );
+        assert!(text.contains("Nothing was installed"), "{label}: {text}");
+        assert!(
+            files_under(&env.claude_config_dir).is_empty(),
+            "{label}: nothing installed or written to the store"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The real `claude` (M5): --verify and the end-to-end resume
+// ---------------------------------------------------------------------------
+
+/// Set to `1` to turn the "no `claude` on PATH" skip into a failure.
+const REQUIRE_REAL_CLAUDE_ENV: &str = "AH_TEST_REQUIRE_REAL_CLAUDE";
+
+/// The real `claude` on the test's `PATH`, or `None` after a visible skip
+/// (printed, and recorded through `ci-skip-tracker`).
+fn real_claude_or_skip(test: &str) -> Option<PathBuf> {
+    // Administrator-managed Claude Code settings cannot be switched off and
+    // could route the real `claude` away from the loopback mock; such a host
+    // skips rather than risk it (`--verify` refuses there for the same reason).
+    let obstacle = match (
+        which::which("claude"),
+        ah_agents::claude_code::session_verify::managed_settings_obstacle(),
+    ) {
+        (Ok(path), None) => return Some(path),
+        (Err(_), _) => "the real `claude` (Claude Code) is not on PATH; this test runs it against \
+                        a local mock and needs it installed"
+            .to_string(),
+        (Ok(_), Some(obstacle)) => format!(
+            "{obstacle}, which could route the real `claude` away from the local mock, so it is \
+             not run here"
+        ),
+    };
+    let reason = format!(
+        "SKIPPED {test}: {obstacle}. Set {REQUIRE_REAL_CLAUDE_ENV}=1 to make this a failure."
+    );
     assert!(
-        !env.claude_config_dir.join("projects").exists(),
-        "verify: nothing installed"
+        std::env::var(REQUIRE_REAL_CLAUDE_ENV).as_deref() != Ok("1"),
+        "{reason}"
+    );
+    // Printed (nextest shows a passing test's stderr with --no-capture or on
+    // failure; the record below is what CI lists).
+    let _ = std::io::Write::write_all(
+        &mut std::io::stderr().lock(),
+        format!("{reason}\n").as_bytes(),
+    );
+    ci_skip_tracker::record_skipped_test(test, &reason);
+    None
+}
+
+/// `PATH` for `ah` with the real `claude` first, so the installed version is
+/// the real one and `--verify` runs it.
+fn path_with(claude: &Path, rest: &str) -> String {
+    format!(
+        "{}:{rest}",
+        claude.parent().expect("claude has a directory").display()
+    )
+}
+
+/// `--verify` with the real `claude`: it resumes the session and sends its
+/// first and last message to ah's loopback endpoint, so the migration is
+/// verified and installed (in a dry run: verified, nothing installed). The
+/// operator's store gets only the installed file: the verification runs from
+/// a temporary copy.
+#[test]
+fn test_r5_verify_with_real_claude_passes_and_installs() {
+    let Some(claude) = real_claude_or_skip("test_r5_verify_with_real_claude_passes_and_installs")
+    else {
+        return;
+    };
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-verify-real");
+    let id = conv.id();
+    let path = path_with(&claude, "/usr/bin:/bin");
+
+    let output = env.ah_with_path(
+        &mut log,
+        "dry-run",
+        &[
+            "--json",
+            "session",
+            "migrate",
+            &id,
+            "--to",
+            "claude-code",
+            "--verify",
+            "--dry-run",
+        ],
+        &path,
+    );
+    assert!(
+        output.status.success(),
+        "dry run verifies: {}",
+        combined(&output)
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json["installed"], false);
+    assert_eq!(json["verification"]["verified"], true);
+    assert!(
+        files_under(&env.claude_config_dir).is_empty(),
+        "a verified dry run writes nothing to the store (not even claude's own state)"
+    );
+
+    let output = env.ah_with_path(
+        &mut log,
+        "real",
+        &[
+            "--json",
+            "session",
+            "migrate",
+            &id,
+            "--to",
+            "claude-code",
+            "--verify",
+        ],
+        &path,
+    );
+    assert!(
+        output.status.success(),
+        "verifies and installs: {}",
+        combined(&output)
+    );
+    let json = stdout_json(&output);
+    let verification = &json["verification"];
+    assert_eq!(verification["verified"], true);
+    assert_eq!(json["installed"], true);
+    assert_eq!(
+        verification["claude_binary"],
+        claude.display().to_string(),
+        "the first claude on PATH, the one the resume command runs"
+    );
+    assert!(
+        verification["markers"]["first_message"]
+            .as_str()
+            .is_some_and(|marker| marker.contains(&conv.first_user_marker)),
+        "vacuity guard: the first message required is the fixture's first user message: \
+         {verification}"
+    );
+    let history = verification["loaded"]["history_messages"].as_u64().unwrap_or(0);
+    assert!(
+        history >= 4,
+        "claude resumed with the converted history: {verification}"
+    );
+    let command: Vec<&str> = verification["command"]
+        .as_array()
+        .expect("command is a list")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for arg in [
+        "-p",
+        "--resume",
+        id.as_str(),
+        "--fork-session",
+        "--no-session-persistence",
+    ] {
+        assert!(command.contains(&arg), "{arg} in {command:?}");
+    }
+    let installed = PathBuf::from(json["installed_path"].as_str().expect("installed_path"));
+    assert_eq!(files_under(&env.claude_config_dir), vec![installed]);
+
+    let output = env.ah_with_path(
+        &mut log,
+        "text",
+        &[
+            "session",
+            "migrate",
+            &id,
+            "--to",
+            "claude-code",
+            "--verify",
+            "--dry-run",
+            "--session-id",
+            "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b",
+        ],
+        &path,
+    );
+    let text = combined(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("Verified:") && text.contains("yes:"),
+        "{text}"
+    );
+    assert!(text.contains("nothing was sent to a model"), "{text}");
+}
+
+/// `--verify` judges the real `claude`'s behavior, not its exit status: a
+/// stand-in that drops the first line of the session copy and then runs the
+/// real `claude` makes it resume the rest and exit 0 (Claude Code 2.1.300
+/// does), and the verification still fails naming the missing first
+/// message, installing nothing.
+#[test]
+fn test_r5_verify_with_real_claude_fails_on_a_truncated_session() {
+    let Some(claude) =
+        real_claude_or_skip("test_r5_verify_with_real_claude_fails_on_a_truncated_session")
+    else {
+        return;
+    };
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-verify-truncated");
+    let id = conv.id();
+    let wrapper_dir = env.root.join("truncating-bin");
+    std::fs::create_dir_all(&wrapper_dir).expect("create wrapper dir");
+    let wrapper = wrapper_dir.join("claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version|--help) exec '{claude}' \"$@\";; esac\n\
+             for f in \"$CLAUDE_CONFIG_DIR\"/projects/*/*.jsonl; do\n\
+               tail -n +2 \"$f\" > \"$f.cut\" && mv \"$f.cut\" \"$f\"\n\
+             done\n\
+             exec '{claude}' \"$@\"\n",
+            claude = claude.display()
+        ),
+    )
+    .expect("write truncating wrapper");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("make wrapper executable");
+    }
+    let output = env.ah_with_path(
+        &mut log,
+        "truncated",
+        &["session", "migrate", &id, "--to", "claude-code", "--verify"],
+        &path_with(&wrapper, "/usr/bin:/bin"),
+    );
+    let text = combined(&output);
+    assert!(!output.status.success(), "verification fails: {text}");
+    assert!(text.contains("did not load all of its history"), "{text}");
+    assert!(
+        text.contains("first message") && text.contains(&conv.first_user_marker),
+        "{text}"
+    );
+    assert!(
+        !text.contains("No conversation found"),
+        "claude found the session: {text}"
+    );
+    assert!(text.contains("Nothing was installed"), "{text}");
+    assert!(
+        files_under(&env.claude_config_dir).is_empty(),
+        "nothing installed"
     );
 }
 
@@ -3033,4 +3322,391 @@ fn test_r7_no_live_state_means_no_rearm_prompt() {
         "{text}"
     );
     assert!(text.contains("nothing to re-arm or drop"), "{text}");
+}
+
+/// The repository's scenario mock LLM (`llm-api-proxy test-server`) on a
+/// free loopback port, logging every request body.
+struct ScenarioMockLlm {
+    child: std::process::Child,
+    url: String,
+    request_log: PathBuf,
+}
+
+impl ScenarioMockLlm {
+    fn start(dir: &Path) -> Self {
+        let scenario = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/scenarios/session/migrated_session_resume_probe.yaml");
+        assert!(scenario.is_file(), "scenario {} exists", scenario.display());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("pick a free port")
+            .port();
+        let request_log = dir.join("mock-llm-requests.json");
+        let child = Command::new(ah_agents::test_utils::llm_api_proxy_bin())
+            .args([
+                "test-server",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ])
+            .arg("--scenario-file")
+            .arg(&scenario)
+            .args(["--agent-type", "claude", "--log-body", "--request-log"])
+            .arg(&request_log)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start llm-api-proxy test-server");
+        let mock = Self {
+            child,
+            url: format!("http://127.0.0.1:{port}"),
+            request_log,
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while ureq::get(&format!("{}/health", mock.url)).call().is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the mock LLM did not become healthy"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        mock
+    }
+
+    /// The `messages` of every Messages API request logged so far.
+    fn logged_messages(&self) -> Vec<Vec<Value>> {
+        let text = std::fs::read_to_string(&self.request_log).unwrap_or_default();
+        serde_json::Deserializer::from_str(&text)
+            .into_iter::<Value>()
+            .map_while(Result::ok)
+            .filter_map(|entry| entry["body"]["messages"].as_array().cloned())
+            .collect()
+    }
+}
+
+impl Drop for ScenarioMockLlm {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A proxy that lets nothing through, for the real `claude`'s proxy
+/// variables: anything it sends to a host other than the loopback mock
+/// (exempted by `NO_PROXY`) is refused here with HTTP 403 and counted, so the
+/// test can assert that `claude` reached for nothing else.
+struct BlockingProxy {
+    url: String,
+    attempts: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl BlockingProxy {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind blocking proxy");
+        let url = format!("http://{}", listener.local_addr().expect("proxy address"));
+        let attempts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = attempts.clone();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().map_while(Result::ok) {
+                use std::io::{Read, Write};
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut head = [0u8; 256];
+                let read = stream.read(&mut head).unwrap_or(0);
+                let line = String::from_utf8_lossy(&head[..read])
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                recorded.lock().expect("proxy log").push(line);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        Self { url, attempts }
+    }
+
+    /// The request lines `claude` sent through the proxy.
+    fn attempts(&self) -> Vec<String> {
+        self.attempts.lock().expect("proxy log").clone()
+    }
+}
+
+/// Run the real `claude` exactly as R5 names it, fully isolated: a cleared
+/// environment with a temporary `HOME` and `CLAUDE_CONFIG_DIR`, the model
+/// endpoint pointed at the mock, a dummy API key, and Claude Code's
+/// telemetry, auto-update and other non-essential traffic switched off, and
+/// every proxy variable at `proxy`, which refuses whatever is not for the
+/// mock. It never sees the operator's `~/.claude` or credentials, and never
+/// reaches the Anthropic API.
+#[allow(clippy::too_many_arguments)]
+fn run_real_claude(
+    claude: &Path,
+    config_dir: &Path,
+    home: &Path,
+    cwd: &Path,
+    base_url: &str,
+    proxy: &BlockingProxy,
+    session_id: &str,
+    probe: &str,
+) -> Output {
+    let mut command = Command::new(claude);
+    command
+        .args([
+            "-p",
+            "--resume",
+            session_id,
+            "--fork-session",
+            "--no-session-persistence",
+            probe,
+        ])
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", path_with(claude, "/usr/bin:/bin"))
+        .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", config_dir)
+        .env("ANTHROPIC_BASE_URL", base_url)
+        .env("ANTHROPIC_API_KEY", "sk-ant-test-dummy-not-a-real-key")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("DISABLE_AUTOUPDATER", "1")
+        .env("DISABLE_TELEMETRY", "1")
+        .env("DISABLE_ERROR_REPORTING", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .stdin(std::process::Stdio::null());
+    // After env_clear (which would drop them).
+    for name in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        command.env(name, &proxy.url);
+    }
+    command.output().expect("run the real claude")
+}
+
+/// Every string anywhere inside `value`.
+fn strings_in(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(text) => vec![text.as_str()],
+        Value::Array(items) => items.iter().flat_map(strings_in).collect(),
+        Value::Object(map) => map.values().flat_map(strings_in).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// One line per message of each request (role and the start of its text),
+/// for failure messages.
+fn summarize_requests(requests: &[Vec<Value>]) -> String {
+    requests
+        .iter()
+        .enumerate()
+        .map(|(index, messages)| {
+            let lines: Vec<String> = messages
+                .iter()
+                .map(|message| {
+                    let text: String = strings_in(message).join(" | ").chars().take(160).collect();
+                    format!("    {}: {text}", message["role"].as_str().unwrap_or("?"))
+                })
+                .collect();
+            format!("\n  request {index}:\n{}", lines.join("\n"))
+        })
+        .collect()
+}
+
+/// Does any `tool_result` block in `messages` carry `needle`?
+fn tool_result_contains(messages: &[Value], needle: &str) -> bool {
+    messages
+        .iter()
+        .filter_map(|message| message["content"].as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result")
+        .any(|block| strings_in(&block["content"]).iter().any(|text| text.contains(needle)))
+}
+
+/// End to end (T10, R5): the fixture conversation, migrated with `ah session
+/// migrate` into a temporary `CLAUDE_CONFIG_DIR`, is resumed by the real
+/// `claude -p --resume <id> --fork-session --no-session-persistence <probe>`
+/// against the repository's scenario mock LLM, and the request the mock
+/// receives carries the converted history: the fixture's unique first user
+/// message and a tool result (the one only `transcript_full.jsonl` carries),
+/// before the probe.
+///
+/// Negative control: the same file under a stem that differs from its
+/// `sessionId` is not found by `claude --resume <id>` (exit non-zero, "No
+/// conversation found"), and the mock receives nothing from that run.
+///
+/// Safety: every proxy variable points at a blocking proxy, and neither run
+/// sends anything through it (claude reached for no host but the loopback
+/// mock); a third run pointed at a non-loopback endpoint shows that the real
+/// claude does route through the proxy, so that assertion is not vacuous.
+#[test]
+fn e2e_migrated_agy_session_resumes_in_real_claude() {
+    let Some(claude) = real_claude_or_skip("e2e_migrated_agy_session_resumes_in_real_claude")
+    else {
+        return;
+    };
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "e2e-real-claude");
+    let id = conv.id();
+    let output = env.ah_with_path(
+        &mut log,
+        "migrate",
+        &["--json", "session", "migrate", &id, "--to", "claude-code"],
+        &path_with(&claude, "/usr/bin:/bin"),
+    );
+    assert!(output.status.success(), "migrate: {}", combined(&output));
+    let json = stdout_json(&output);
+    let installed = PathBuf::from(json["installed_path"].as_str().expect("installed_path"));
+    let installed_bytes = std::fs::read(&installed).expect("read the installed session");
+    assert!(
+        String::from_utf8_lossy(&installed_bytes).contains(&conv.first_user_marker),
+        "vacuity guard: the installed session carries the first user message"
+    );
+
+    let mock = ScenarioMockLlm::start(&env.root);
+    let proxy = BlockingProxy::start();
+    let home = env.root.join("claude-home");
+    std::fs::create_dir_all(&home).expect("create claude home");
+    let probe = format!("E2E-PROBE-{}", uuid::Uuid::new_v4().simple());
+    let output = run_real_claude(
+        &claude,
+        &env.claude_config_dir,
+        &home,
+        &conv.workspaces[0],
+        &mock.url,
+        &proxy,
+        &id,
+        &probe,
+    );
+    log.output("claude-resume", &output);
+    let text = combined(&output);
+    assert!(
+        output.status.success(),
+        "claude resumes the migrated session: {text}"
+    );
+    assert!(!text.contains("No conversation found"), "{text}");
+    assert!(
+        text.contains("MIGRATED-SESSION-MOCK-REPLY"),
+        "claude printed the mock's reply, so it talked to the mock: {text}"
+    );
+
+    let requests = mock.logged_messages();
+    // The probe is the new user turn. Claude Code may add messages after it
+    // (2.1.272 appends a system-role message), so it is found by content.
+    let history = requests
+        .iter()
+        .find_map(|messages| {
+            let at = messages
+                .iter()
+                .position(|message| strings_in(message).iter().any(|text| text.contains(&probe)))?;
+            Some(&messages[..at])
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "a request carries the probe; got {} request(s): {}",
+                requests.len(),
+                summarize_requests(&requests)
+            )
+        });
+    assert!(
+        history.len() >= 4,
+        "history before the probe: {}",
+        summarize_requests(&requests)
+    );
+    assert!(
+        history.iter().any(|message| strings_in(message)
+            .iter()
+            .any(|text| text.contains(&conv.first_user_marker))),
+        "vacuity guard: the history before the probe carries the fixture's unique first user \
+         message {}",
+        conv.first_user_marker
+    );
+    assert!(
+        tool_result_contains(history, &conv.full_only_marker),
+        "the history carries a tool result: the view_file output with {}",
+        conv.full_only_marker
+    );
+    assert_eq!(
+        files_under(&env.claude_config_dir.join("projects")),
+        vec![installed.clone()],
+        "--no-session-persistence: the resume wrote no session"
+    );
+    assert_eq!(
+        std::fs::read(&installed).expect("re-read"),
+        installed_bytes,
+        "the resume left the installed session as it was"
+    );
+
+    // Negative control: same content, file stem != sessionId.
+    let other_config = env.root.join("claude-config-mismatched-stem");
+    let other_project = other_config
+        .join("projects")
+        .join(installed.parent().and_then(Path::file_name).expect("project dir"));
+    std::fs::create_dir_all(&other_project).expect("create project dir");
+    let other_stem = uuid::Uuid::new_v4().to_string();
+    std::fs::write(
+        other_project.join(format!("{other_stem}.jsonl")),
+        &installed_bytes,
+    )
+    .expect("write the mismatched copy");
+    let before = mock.logged_messages().len();
+    let output = run_real_claude(
+        &claude,
+        &other_config,
+        &home,
+        &conv.workspaces[0],
+        &mock.url,
+        &proxy,
+        &id,
+        &probe,
+    );
+    log.output("claude-resume-mismatched-stem", &output);
+    let text = combined(&output);
+    assert!(
+        !output.status.success(),
+        "a mismatched stem is not resumable: {text}"
+    );
+    assert!(text.contains("No conversation found"), "{text}");
+    assert_eq!(
+        mock.logged_messages().len(),
+        before,
+        "the mock received nothing from the failed resume"
+    );
+    assert_eq!(
+        proxy.attempts(),
+        Vec::<String>::new(),
+        "claude reached for no host but the loopback mock in either run"
+    );
+
+    // Control for that assertion: the real claude does honor the proxy
+    // variables. Pointed at a non-loopback endpoint (203.0.113.1, TEST-NET-3,
+    // which nothing answers), its request lands on the blocking proxy and is
+    // refused there.
+    let output = run_real_claude(
+        &claude,
+        &env.claude_config_dir,
+        &home,
+        &conv.workspaces[0],
+        "http://203.0.113.1",
+        &proxy,
+        &id,
+        &probe,
+    );
+    log.output("claude-resume-non-loopback-endpoint", &output);
+    assert!(
+        !output.status.success(),
+        "refused by the proxy: {}",
+        combined(&output)
+    );
+    let attempts = proxy.attempts();
+    assert!(
+        !attempts.is_empty() && attempts.iter().all(|line| line.contains("203.0.113.1")),
+        "the request went to the blocking proxy and nowhere else: {attempts:?}"
+    );
 }

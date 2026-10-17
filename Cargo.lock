@@ -831,6 +831,7 @@ dependencies = [
  "ah-static-inject",
  "anyhow",
  "async-trait",
+ "axum 0.7.9",
  "chrono",
  "ci-skip-tracker",
  "dirs 5.0.1",
