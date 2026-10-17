@@ -1,0 +1,33 @@
+#+TITLE: agent-harbor package fails to build: ah-remote-session-daemon musl-static link cannot find -lseccomp
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor agents 9497ae0b103 (nix build .#agent-harbor on x86_64-linux)
+  :area: nix packaging of ah-remote-session-daemon (musl-static-x86_64-unknown-linux-musl), seccomp dependency
+  :END:
+
+* Observed
+
+  `nix build git+file://…#agent-harbor` fails. The failing derivation is
+  =ah-remote-session-daemon-musl-static-x86_64-unknown-linux-musl-0.1.0=; the link step errors:
+
+  #+begin_example
+  x86_64-unknown-linux-musl-ld.bfd: cannot find -lseccomp: No such file or directory
+  collect2: error: ld returned 1 exit status
+  error: could not compile `ah-remote-session-daemon` (bin "ah-remote-session-daemon")
+  #+end_example
+
+  This cascades to =agent-harbor-cli-0.1.0=, =agent-harbor-cli-internal=, =agent-harbor-cli= and the
+  top-level =agent-harbor=, so the whole package cannot be built. A native (glibc) `cargo build -p
+  ah-cli --bin ah` is unaffected. The last known-good package build was agents bdd40d1b5 (deployed
+  pre-reboot), so a change between bdd40d1b5 and 9497ae0b103 either added a libseccomp link
+  dependency to ah-remote-session-daemon or dropped the musl libseccomp from its build inputs.
+
+* Expected
+
+  The musl-static ah-remote-session-daemon links against a musl-built libseccomp (add
+  =pkgsStatic.libseccomp= / the musl libseccomp to the derivation's buildInputs, or gate the seccomp
+  dependency so the static target does not require it). `nix build .#agent-harbor` succeeds on
+  x86_64-linux. A packaging CI leg should build .#agent-harbor so this cannot regress unnoticed.
