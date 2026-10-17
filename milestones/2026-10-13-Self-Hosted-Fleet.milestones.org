@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 placement on a SingleUser server; desktop interface M13-M17 after the session commands
-  :last_updated: 2026-10-15
-  :current_milestone: M4
+  :next_steps: M5 session commands authenticate to OSS servers; desktop interface M13-M17 after the session commands
+  :last_updated: 2026-10-17
+  :current_milestone: M5
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
@@ -87,7 +87,7 @@
     - crates/ah-cli/src/login/mod.rs - resolve_login_target, catalog-name resolution, --api-key-file
 
 *** Outstanding Tasks
-    - [ ] The CLI does not yet renew a stored OSS session through the refresh_token grant (its existing refresh path calls the hosted platform's /api/v1/auth/refresh); re-running ah login re-exchanges the key. Wire it in the milestone that first needs a session to outlive its 1h access token.
+    - [ ] The CLI does not yet renew a stored OSS session through the refresh_token grant (its existing refresh path calls the hosted platform's /api/v1/auth/refresh); re-running ah login re-exchanges the key. Scheduled as an M5 deliverable (test_cli_renews_oss_session_with_refresh_token).
 
 ** M2: Operator enrollment ergonomics
    :PROPERTIES:
@@ -247,23 +247,136 @@
 
 ** M4: Feature advertisement and placement on a SingleUser server
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] Daemon-enrolled executors advertise the executor-feature catalog (os.linux, os.macos, os.windows, …) at Hello.
-    - [ ] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors. Today the enrolled-executor placement in handlers/tasks.rs runs only for hosted deployments and fleet.required_hosts checks an in-memory registry that enrolled executors never join; ah task create --api-base-url --executor runs locally.
+    - [X] Daemon-enrolled executors advertise the executor-feature catalog (os.linux, os.macos, os.windows, …) at Hello.
+    - [X] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors. Today the enrolled-executor placement in handlers/tasks.rs runs only for hosted deployments and fleet.required_hosts checks an in-memory registry that enrolled executors never join; ah task create --api-base-url --executor runs locally.
 
 *** Verification
     - test_name: test_single_user_executor_placement
+      file: crates/ah-cli/tests/single_user_executor_placement_m4.rs
       description: With two enrolled in-process executors, --executor selects each one and --requires os.linux selects the matching one
-      status: pending
+      status: passing
     - test_name: test_daemon_enrollment_advertises_os_feature
+      file: crates/ah-cli/tests/single_user_executor_placement_m4.rs
       description: The server records the os.* feature for a daemon-enrolled executor
-      status: pending
+      status: passing
+    - test_name: recorded_serial_matches_the_certificate_for_every_leading_byte
+      file: crates/ah-rest-server/src/enrollment/svid.rs
+      description: Regression for the SVID serial mismatch the placement test found; the recorded serial_hex equals the serial read off the issued certificate for every leading octet (fails on the unfixed code)
+      status: passing
+    - test_name: non_problem_error_bodies_keep_their_status
+      file: crates/ah-rest-client/src/client.rs
+      description: A non-problem error body (the auth middleware 401, a plain-text 502) keeps its HTTP status as a ServerError; a problem document passes through (fails on the unfixed code)
+      status: passing
+    - test_name: shutdown_flush_gives_up_at_once_on_an_unauthenticated_upload
+      file: crates/ah-server/tests/uploader_flush_block.rs
+      description: The executor shutdown flush treats an unauthenticated upload as terminal and returns at once instead of retrying until its deadline (fails on the unfixed code)
+      status: passing
+
+*** Implementation Details
+    - Advertisement: the enrollment pool (server/enrollment_pool.rs advertised_features) runs the
+      default ah-executor-features probe set, each probe bounded by its own timeout, merges the
+      operator manifest (AH_EXECUTOR_FEATURES_MANIFEST, else the platform default path) and
+      sends the result with Hello::with_features (features plus feature_set_hash). A malformed
+      manifest is logged and the probed set is advertised alone. The access point already
+      persisted a Hello's features (executor_features, stamped with the SVID's organization)
+      and clears them on disconnect; that path is unchanged. FeatureAdvertiser (one per
+      enrollment task) makes only the first Hello wait for the probes: later Hellos send the
+      cached inventory at once and start a background re-probe for the next one, so a reconnect
+      is not delayed (enrollment_daemon_reconnect allows 5 s) and a change is advertised from
+      the reconnect after that. The heartbeat hash/re-announce frames (M8.e) are still not sent
+      by the daemon (Executor-Enrollment.md §6.8 updated).
+    - Placement reuses the hosted path, no second implementation:
+      hosted_placement::single_user_places_on_enrolled_executor is true for a SingleUser server
+      with platform.byo_executor_enabled, a native task, and agentHarbor.executorId or a
+      non-empty requires. handlers/tasks.rs then sets hosted_byo_request, so the request takes
+      the existing choose_executor -> place_session -> spawn_jobs flow (durable
+      hosted_executor_assignments row, dispatch through the command queue the hub's fleet
+      service already runs, local executor skips placed sessions). The owner scope is
+      executor_enrollment::owner_principal, i.e. the deployment's single-user principal the
+      self-enroll mint anchors to. Other tasks still run on the hub. An orchestrated
+      (agent-harbor / manager-harness) task naming an executor is refused (400) instead of
+      silently running on the hub; its requires keeps bounding its sub-sessions as before.
+      taskContextFiles on a placed task are refused (501), like hosted. Hosted behavior is
+      unchanged: the connected-and-owner-admitted read is factored out of choose_executor
+      (connected_admitted_executors_on) with the same order and filters.
+    - Refusal: single_user_refusal maps a PlacementRefusal to
+      ServerError::ExecutorPlacementRefused, a 409 problem document whose detail names the
+      request and the connected executor ids and whose errors carry connectedExecutors
+      (<id> [features], unavailable/degraded marked) and unmet. Hosted refusals still name no
+      executor. The CLI renders problem documents as detail plus errors lines
+      (rest_cli::describe_rest_client_error) instead of a Debug dump.
+    - CLI: ah agent start --requires <feature>[@<semver-req>] (repeatable, also on the per-agent
+      launchers through CommonAgentFlags) is parsed by executor::discovery::parse_required_features
+      through the REST wire form and sent as CreateTaskRequest.requires. A launch without a
+      server refuses --requires; --executor keeps riding agentHarbor.executorId.
+    - ah executor list: a gateway row's OS and architecture are projected from the usable os.*
+      feature (capability_vocabulary::operating_system/architecture) instead of "unknown"; when
+      the same executor is also in the hub's in-memory registry, the registry entry gets the
+      feature-derived capabilities (snapshot providers, sandbox profiles, arch) as well.
+    - Bug found by the placement test and fixed: SvidIssuer::issue_leaf recorded all 16 random
+      serial octets, but rcgen encodes the serial as a minimal DER INTEGER, so a zero first
+      octet followed by one below 0x80 (1 in 256 issuances) put a 15-octet serial in the
+      certificate. The access point identifies the SVID by the certificate's serial, so the
+      issued_svids row never matched: on SQLite the Hello-time revocation lookup treated the
+      SVID as out of band and admitted it, and the gateway lease never joined issued_svids, so
+      the executor connected but was never listed or placed. The first octet is now kept in
+      0x01..=0x7f. SVIDs already issued with such a serial keep the mismatch until the executor
+      re-enrolls.
+    - The milestone's remark that ah task create --api-base-url --executor runs locally is about
+      ah task, which always sends the agent-harbor (orchestrated) engine and names executors
+      through fleet.required_hosts, checked against the in-memory host registry. M4's
+      deliverable is ah agent start; orchestrated tasks on enrolled executors would need the
+      loop driver to run on the executor, which the hosted path does not offer either
+      (AGENT_HARBOR_ENGINE_NOT_HOSTED), so it is not part of this milestone.
+    - Fixed in review: a placed session that ran successfully could be reported failed on an
+      API-key hub. The executor's recording uploader (ah-server uploader.rs) authenticates only
+      from AH_REST_TOKEN / AH_REST_BEARER, so POST /sessions/{id}/recording/append answers 401.
+      That 401 body is the auth middleware's {"error": ...} JSON, not a problem document, and
+      ah-rest-client turned every such body into UnexpectedResponse, which drops the status. The
+      uploader treats only a 4xx ServerError as terminal, so it retried the refusal until the
+      30 s shutdown flush ran out. That held the ExecuteAgent reply past the dispatch window,
+      and the redelivered command came back outcome_unknown. ah-rest-client now keeps the status
+      of every non-success response (error_for_status: an RFC 9457 about:blank problem with
+      the body as detail, bounded to 2 KiB). The uploader gives up at once and the session
+      completes. The recording then stays on the executor. Getting it to an API-key hub needs
+      an executor credential, which is an M5 deliverable. The placement test now runs its
+      executors with no REST credential (the harness removes AH_REST_TOKEN / AH_REST_BEARER)
+      and still requires every placed session to complete. Regression tests:
+      non_problem_error_bodies_keep_their_status (ah-rest-client) and
+      shutdown_flush_gives_up_at_once_on_an_unauthenticated_upload
+      (ah-server/tests/uploader_flush_block.rs).
+    - Fixed in a separate commit before this one: SessionEventStore::append and append_fenced
+      (ah-local-db) read MAX(seq) in a deferred SQLite transaction and then inserted. Once a
+      concurrent writer committed in between, the read snapshot could not be promoted, and the
+      insert failed at once with SQLITE_BUSY (database is locked), whatever the busy timeout.
+      Under host load this produced a 500 for a placement that overlapped the previous placed
+      session's writes. Both now write first (State-Persistence.md, "A transaction that will
+      write must write first"). Regression test:
+      concurrent_appends_to_one_session_all_succeed_on_sqlite. The placement test still waits
+      for each placed session to complete before the next placement, because it counts runs
+      per executor.
+    - Migration: no schema change.
+
+*** Key Source Files
+    - crates/ah-cli/src/server/enrollment_pool.rs - advertised_features, Hello::with_features
+    - crates/ah-rest-server/src/hosted_placement.rs - single_user_places_on_enrolled_executor, single_user_refusal, connected_admitted_executors_on
+    - crates/ah-rest-server/src/handlers/tasks.rs - single-user placement switch in create_task
+    - crates/ah-rest-server/src/error.rs - ServerError::ExecutorPlacementRefused
+    - crates/ah-rest-server/src/handlers/capabilities.rs - OS/arch projection from os.* features
+    - crates/ah-domain-types/src/executor_features.rs - capability_vocabulary::operating_system, architecture
+    - crates/ah-rest-server/src/enrollment/svid.rs - serial first-octet fix
+    - crates/ah-cli/src/executor/discovery.rs - parse_required_features
+    - crates/ah-cli/src/common_agent_flags.rs, crates/ah-cli/src/agent/start.rs - --requires
+    - crates/ah-cli/src/rest_cli.rs - describe_rest_client_error
+    - crates/ah-rest-client/src/client.rs - error_for_status (status kept for non-problem error bodies)
+    - crates/ah-cli/tests/common/oss_hub_harness.rs - shared real-hub / enrollment-daemon harness (M3 and M4 suites)
 
 ** M5: Session commands authenticate to OSS servers
    :PROPERTIES:
@@ -276,6 +389,8 @@
 *** Deliverables
     - [ ] agent start, session list, view, attach, prompt and stop accept --server <NAME|URL> and resolve catalog entries.
     - [ ] They authenticate with the entry's session or ApiKey, including the session attach WebSocket.
+    - [ ] The CLI renews a stored OSS session through the refresh_token grant (POST /api/v1/auth/token, grant_type=refresh_token; AH-M1 outstanding task) instead of the hosted platform's /api/v1/auth/refresh, so a session command keeps working past the 1h access token without re-running ah login.
+    - [ ] An enrolled executor authenticates its own REST calls to an OSS (API-key) hub, starting with the recording upload (POST /api/v1/sessions/{id}/recording/append and /finalize), with a credential its enrollment provides. Today the uploader (crates/ah-server/src/uploader.rs) reads only AH_REST_TOKEN / AH_REST_BEARER, so on an API-key hub the upload is refused with 401 and a placed session's recording stays on the executor. Since M4 the refusal is terminal and the session still completes; this item makes the recording reach the hub.
 
 *** Verification
     - test_name: test_session_attach_sends_authorization
@@ -283,6 +398,12 @@
       status: pending
     - test_name: test_session_commands_resolve_catalog_server
       description: Each session command addressed with --server <name> reaches the catalog URL with the catalog credentials
+      status: pending
+    - test_name: test_cli_renews_oss_session_with_refresh_token
+      description: A session command whose stored OSS access token has expired renews it through the refresh_token grant at /api/v1/auth/token and succeeds; a refused refresh fails with a message that names ah login
+      status: pending
+    - test_name: test_placed_session_recording_reaches_oss_hub
+      description: A session placed on a daemon-enrolled executor of an API-key hub, with no AH_REST_TOKEN in the executor's environment, uploads its recording (the hub's recordings index acknowledges the final seq) and completes
       status: pending
 
 ** M6: Attach placement in the user's multiplexer

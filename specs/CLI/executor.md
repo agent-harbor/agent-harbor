@@ -126,7 +126,28 @@ Naming an executor on `ah branch create` routes the creation through the
 server's `POST /api/v1/branches?executorId=<id>`, which refuses a target the
 caller may not use before provisioning the branch. On a session launch the
 target rides the `agentHarbor.executorId` placement label, which hosted
-placement already reads.
+placement already reads, and which a single-user server with BYO executors
+reads too ([Self-Hosted-Fleet.md §3.4](../Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)).
+
+`ah agent start --requires <feature>[@<semver-req>]` (repeatable; also on the
+per-agent launchers) asks for any executor advertising the feature instead of
+a named one, e.g. `--requires os.linux`. It is sent as the task's `requires`
+and needs a server (`--api-base-url`). When nothing connected matches, the
+launch fails before any session exists and lists the connected executors with
+their advertised features:
+
+```text
+Error: creating task on remote server http://127.0.0.1:8080
+
+Caused by:
+    409 Conflict: Cannot place this session: no connected executor satisfies the
+    required features (os.windows: no advertised feature with this name).
+    Connected executors (with what each advertises in `connectedExecutors`):
+    byo-…-laptop, byo-…-mini.
+      connectedExecutors: byo-…-laptop [container.docker, os.linux, …]
+      connectedExecutors: byo-…-mini [os.macos, …]
+      unmet: os.windows: no advertised feature with this name
+```
 
 ### ah executor provision
 

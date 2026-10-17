@@ -294,6 +294,21 @@ pub struct CommonAgentFlags {
     #[arg(long = "executor", value_name = "ID")]
     pub executor: Option<String>,
 
+    /// Run this session on an executor that advertises this feature, e.g.
+    /// `os.linux` or `gpu.cuda@>=12`. Repeatable; every one must be met.
+    ///
+    /// The name is an executor-feature catalog name
+    /// (`specs/Executor-Enrollment.md` §6.8), optionally followed by `@` and a
+    /// semver requirement on the advertised feature version. Sent as the
+    /// task's `requires`, which the server matches against the features its
+    /// connected executors advertised at enrollment: the session lands on a
+    /// matching executor, or the launch is refused naming what is unmet and
+    /// which executors are connected (`specs/Self-Hosted-Fleet.md` §3.4).
+    /// Needs a server (`--api-base-url`); combined with `--executor`, the
+    /// named executor must meet them.
+    #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
+    pub requires: Vec<String>,
+
     /// Select this role's system prompt from the registry
     /// (`ah-lib/roles/<role>/`, overridable under `[prompts.roles.<role>]`).
     ///
@@ -715,6 +730,7 @@ impl CommonAgentFlags {
             non_interactive: self.non_interactive,
             branch: self.branch,
             executor: self.executor,
+            requires: self.requires,
             role: self.role,
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
@@ -2025,6 +2041,7 @@ mod tests {
             model: None,
             grok_model: None,
             executor: None,
+            requires: Vec::new(),
             cloud: false,
             acp: false,
             no_sandbox: false,

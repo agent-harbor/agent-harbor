@@ -690,6 +690,35 @@ mod tests {
         }
     }
 
+    /// Self-Hosted-Fleet M4: an enrolled executor's platform is projected from
+    /// its usable `os.*` feature, and an unavailable one projects nothing.
+    #[test]
+    fn operating_system_and_architecture_come_from_the_usable_os_feature() {
+        use capability_vocabulary::{architecture, operating_system};
+        let os = |health: FeatureHealth| FeatureDescriptor {
+            name: FeatureName::new("os.linux").unwrap(),
+            version: "1.0.0".to_string(),
+            attributes: BTreeMap::from([
+                ("family".to_string(), json!("linux")),
+                ("arch".to_string(), json!("aarch64")),
+            ]),
+            scope: FeatureScope::SystemWide,
+            health,
+        };
+        let usable = vec![sample_descriptor(), os(FeatureHealth::Available)];
+        assert_eq!(operating_system(&usable).as_deref(), Some("linux"));
+        assert_eq!(architecture(&usable).as_deref(), Some("aarch64"));
+
+        let withdrawn = vec![os(FeatureHealth::Unavailable {
+            reason: "withdrawn".to_string(),
+        })];
+        assert_eq!(operating_system(&withdrawn), None);
+        assert_eq!(architecture(&withdrawn), None);
+
+        assert_eq!(operating_system(&[sample_descriptor()]), None);
+        assert_eq!(architecture(&[]), None);
+    }
+
     #[test]
     fn feature_name_validation() {
         assert_eq!(FeatureName::new(""), Err(FeatureNameError::Empty));
@@ -1167,6 +1196,44 @@ pub mod capability_vocabulary {
         providers.sort();
         providers.dedup();
         providers
+    }
+
+    /// The group the always-emitted operating-system feature lives under
+    /// (`os.linux`, `os.macos`, `os.windows`; §6.8 catalog, "Always emitted
+    /// (one per executor)").
+    pub const OS_GROUP: &str = "os";
+
+    /// The usable `os.*` feature of this feature set, if any.
+    fn usable_os_feature(features: &[FeatureDescriptor]) -> Option<&FeatureDescriptor> {
+        features
+            .iter()
+            .filter(|feature| feature.name.group() == OS_GROUP)
+            .filter(|feature| is_usable(feature))
+            .min_by(|a, b| a.name.as_str().cmp(b.name.as_str()))
+    }
+
+    /// The operating system this feature set advertises (`linux` for a usable
+    /// `os.linux`), or `None` when it advertises no usable `os.*` feature.
+    ///
+    /// This is the durable evidence of an enrolled executor's platform: the
+    /// access point persists the feature inventory a `Hello` carries, and not
+    /// its display labels. An advertised-but-unavailable OS feature yields
+    /// `None`, the same answer the matcher gives a requirement on it.
+    #[must_use]
+    pub fn operating_system(features: &[FeatureDescriptor]) -> Option<String> {
+        usable_os_feature(features).map(|feature| feature.name.name().to_string())
+    }
+
+    /// The CPU architecture the usable `os.*` feature reports in its `arch`
+    /// attribute (the executor's `std::env::consts::ARCH`), if any.
+    #[must_use]
+    pub fn architecture(features: &[FeatureDescriptor]) -> Option<String> {
+        usable_os_feature(features)
+            .and_then(|feature| feature.attributes.get("arch"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|arch| !arch.is_empty())
+            .map(str::to_string)
     }
 
     /// The sandbox profiles a session on this executor could select.

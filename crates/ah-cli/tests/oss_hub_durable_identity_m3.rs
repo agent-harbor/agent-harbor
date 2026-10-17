@@ -45,19 +45,16 @@
 //! `svid_serial` still equal to the one issued in phase 1, and that column is
 //! written from the serial on the *verified* QUIC peer certificate.
 
-use std::net::{TcpListener, UdpSocket};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+#[path = "common/oss_hub_harness.rs"]
+mod oss_hub_harness;
 
-use ah_cli::daemon::DaemonPidFile;
-use anyhow::{Context, Result, bail, ensure};
+use std::path::Path;
+use std::time::Duration;
 
-/// First start opens SQLite and runs every migration; the host may be loaded.
-const READY_TIMEOUT: Duration = Duration::from_secs(240);
-/// Redemption + the QUIC handshake, including the daemon's reconnect backoff
-/// after a hub restart.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(240);
+use anyhow::{Context, Result};
+use oss_hub_harness::{ExecutorHost, Hub, TestLog, server_db, wait_for_connection};
+
+const SUITE: &str = "oss-hub-durable-identity-m3";
 
 /// How long an orderly (SIGTERM) hub stop may take, closing the fleet
 /// connections included; systemd's default stop timeout is 90 s.
@@ -65,258 +62,6 @@ const HUB_STOP_GRACE: Duration = Duration::from_secs(90);
 
 const EXECUTOR_DISPLAY_ID: &str = "hub-m3-executor";
 const SECOND_EXECUTOR_DISPLAY_ID: &str = "hub-m3-second";
-
-fn ah_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_ah"))
-}
-
-fn reserve_udp_port() -> Result<u16> {
-    let socket = UdpSocket::bind("127.0.0.1:0").context("reserve a UDP port")?;
-    Ok(socket.local_addr()?.port())
-}
-
-fn reserve_tcp_port() -> Result<u16> {
-    let listener = TcpListener::bind("127.0.0.1:0").context("reserve a TCP port")?;
-    Ok(listener.local_addr()?.port())
-}
-
-struct TestLog {
-    path: PathBuf,
-    file: std::fs::File,
-}
-
-impl TestLog {
-    fn create(test_name: &str) -> Result<Self> {
-        let dir = std::env::current_dir()
-            .context("current dir")?
-            .join("target")
-            .join("test-logs")
-            .join("ah-cli")
-            .join("oss-hub-durable-identity-m3");
-        std::fs::create_dir_all(&dir).context("create test log directory")?;
-        let path = dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
-        let file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .with_context(|| format!("create test log {}", path.display()))?;
-        Ok(Self { path, file })
-    }
-
-    fn record(&mut self, line: impl AsRef<str>) {
-        use std::io::Write as _;
-        let _ = writeln!(self.file, "{}", line.as_ref());
-    }
-
-    fn context(&self) -> String {
-        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        format!("log={} ({size} bytes)", self.path.display())
-    }
-
-    /// A sibling log file for one process (`AH_LOG_FILE`), recorded in the
-    /// test log so a failure points at it.
-    fn process_log(&mut self, label: &str) -> PathBuf {
-        let stem = self
-            .path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let path = self.path.with_file_name(format!("{stem}-{label}.log"));
-        self.record(format!("process log {label}: {}", path.display()));
-        path
-    }
-
-    fn stdio(&self) -> Result<Stdio> {
-        Ok(Stdio::from(
-            self.file.try_clone().context("clone test log")?,
-        ))
-    }
-}
-
-/// Kill-on-drop guard for the processes this test starts (and only those).
-struct ChildGuard(Option<std::process::Child>);
-
-impl ChildGuard {
-    fn stop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-
-    /// Stop the process the way a service manager does: SIGTERM, then wait up
-    /// to `grace` for it to exit on its own. Fails (after SIGKILLing it) if it
-    /// does not, or if it exits unsuccessfully.
-    fn terminate(&mut self, grace: Duration, log: &TestLog) -> Result<()> {
-        let Some(child) = self.0.as_mut() else {
-            return Ok(());
-        };
-        let pid = libc::pid_t::try_from(child.id()).context("pid fits pid_t")?;
-        // SAFETY: `kill` takes no pointers; `pid` is our own live child.
-        ensure!(
-            unsafe { libc::kill(pid, libc::SIGTERM) } == 0,
-            "SIGTERM failed: {}",
-            std::io::Error::last_os_error()
-        );
-        let deadline = Instant::now() + grace;
-        loop {
-            if let Some(status) = child.try_wait().context("wait for child")? {
-                self.0 = None;
-                ensure!(
-                    status.success(),
-                    "process exited with {status} after SIGTERM; {}",
-                    log.context()
-                );
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                self.stop();
-                bail!("process ignored SIGTERM for {grace:?}; {}", log.context());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    fn is_running(&mut self) -> bool {
-        self.0.as_mut().is_some_and(|child| child.try_wait().ok().flatten().is_none())
-    }
-}
-
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-/// Everything one hub start needs; identical across restarts except the
-/// identity flags.
-struct Hub {
-    ah_home: PathBuf,
-    db_path: PathBuf,
-    rest_port: u16,
-    fleet_port: u16,
-    api_key: String,
-}
-
-impl Hub {
-    fn rest_base(&self) -> String {
-        format!("http://127.0.0.1:{}", self.rest_port)
-    }
-
-    fn fleet_url(&self) -> String {
-        format!("https://127.0.0.1:{}", self.fleet_port)
-    }
-
-    async fn start(
-        &self,
-        identity_args: &[String],
-        log: &mut TestLog,
-        phase: &str,
-    ) -> Result<ChildGuard> {
-        let pid_file = self.ah_home.join("daemon.pid");
-        let _ = std::fs::remove_file(&pid_file);
-        log.record(format!("=== {phase}: ah server start {identity_args:?}"));
-        let mut command = Command::new(ah_bin());
-        command
-            .env(
-                "AH_LOG_FILE",
-                log.process_log(&format!(
-                    "server-{}",
-                    phase.split_whitespace().take(2).collect::<Vec<_>>().join("-")
-                )),
-            )
-            .env("RUST_LOG", "info")
-            .args(["server", "start", "--rest-port"])
-            .arg(self.rest_port.to_string())
-            .arg("--fleet-listen")
-            .arg(format!("127.0.0.1:{}", self.fleet_port))
-            .arg("--db-path")
-            .arg(&self.db_path)
-            .args([
-                "--acp-standard-agents=false",
-                "--acp-agent-cmd",
-                "/bin/echo",
-                "--acp-uds",
-            ])
-            .arg(self.ah_home.join("acp.sock"))
-            .args(identity_args)
-            .env("AH_HOME", &self.ah_home)
-            .env("AH_DAEMON_PID_FILE", &pid_file)
-            .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("daemon.sock"))
-            .env("AH_DAEMON_DB_PATH", &self.db_path)
-            .env("AH_SOCKET_DIR", self.ah_home.join("sockets"))
-            .env("AH_API_KEY", &self.api_key)
-            .env("AH_BYO_EXECUTOR_ENABLED", "1")
-            .env("AH_EXECUTOR_GATEWAY_URL", self.fleet_url())
-            .env("AH_PREWARM_ENABLED", "false")
-            .env_remove("AH_JWT_SECRET")
-            .env_remove("AH_API_KEY_FILE")
-            .env_remove("AH_API_KEYS_DIR")
-            .env_remove("AH_PLATFORM_BOT_TOKEN")
-            .env_remove("AH_PLATFORM_BOT_TOKEN_FILE")
-            .stdin(Stdio::null())
-            .stdout(log.stdio()?)
-            .stderr(log.stdio()?);
-        let mut guard =
-            ChildGuard(Some(command.spawn().with_context(|| {
-                format!("spawn ah server start; {}", log.context())
-            })?));
-
-        let deadline = Instant::now() + READY_TIMEOUT;
-        loop {
-            ensure!(
-                guard.is_running(),
-                "{phase}: ah server start exited early; {}",
-                log.context()
-            );
-            let ready = std::fs::read_to_string(&pid_file)
-                .ok()
-                .and_then(|raw| serde_json::from_str::<DaemonPidFile>(&raw).ok())
-                .is_some_and(|pid| pid.rest.is_some() && pid.fleet.is_some());
-            if ready
-                && reqwest::get(format!("{}/api/v1/healthz", self.rest_base()))
-                    .await
-                    .is_ok_and(|r| r.status().is_success())
-            {
-                return Ok(guard);
-            }
-            ensure!(
-                Instant::now() < deadline,
-                "{phase}: hub never became ready; {}",
-                log.context()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    async fn mint_token(&self, executor_display_id: &str) -> Result<(String, String)> {
-        let response = reqwest::Client::new()
-            .post(format!("{}/api/v1/executors/bootstrap-token", self.rest_base()))
-            .header(reqwest::header::AUTHORIZATION, format!("ApiKey {}", self.api_key))
-            .json(&serde_json::json!({ "executor_id": executor_display_id, "expires_in_seconds": 900 }))
-            .send()
-            .await
-            .context("POST bootstrap-token")?;
-        ensure!(
-            response.status().is_success(),
-            "mint failed: {}",
-            response.status()
-        );
-        let body: serde_json::Value = response.json().await.context("decode mint")?;
-        let token = body["bootstrap_token"].as_str().context("bootstrap_token")?.to_string();
-        let executor_id = body["executor_id"].as_str().context("executor_id")?.to_string();
-        Ok((token, executor_id))
-    }
-}
-
-async fn server_db(db_path: &Path) -> Result<sqlx::AnyPool> {
-    sqlx::any::install_default_drivers();
-    sqlx::any::AnyPoolOptions::new()
-        .max_connections(1)
-        .connect(&format!("sqlite:{}?mode=ro", db_path.display()))
-        .await
-        .with_context(|| format!("open server database {}", db_path.display()))
-}
 
 /// `(serial, count)` of the executor's live issued SVIDs.
 async fn issued_svids(db_path: &Path, executor_id: &str) -> Result<(Option<String>, i64)> {
@@ -335,43 +80,6 @@ async fn issued_svids(db_path: &Path, executor_id: &str) -> Result<(Option<Strin
 /// Wait until the executor holds a gateway lease with `epoch > after_epoch`
 /// on the given SVID serial (any serial when `serial` is `None`); returns
 /// `(serial, epoch)`.
-async fn wait_for_connection(
-    db_path: &Path,
-    executor_id: &str,
-    serial: Option<&str>,
-    after_epoch: i64,
-    log: &mut TestLog,
-) -> Result<(String, i64)> {
-    let deadline = Instant::now() + CONNECT_TIMEOUT;
-    let mut last = None;
-    while Instant::now() < deadline {
-        if let Ok(pool) = server_db(db_path).await {
-            let row: Option<(Option<String>, Option<String>, i64)> = sqlx::query_as(
-                "SELECT owner_node, svid_serial, epoch FROM executor_gateways WHERE executor_id = ?",
-            )
-            .bind(executor_id)
-            .fetch_optional(&pool)
-            .await
-            .ok()
-            .flatten();
-            pool.close().await;
-            if let Some((Some(_owner), Some(row_serial), epoch)) = &row {
-                if *epoch > after_epoch && serial.is_none_or(|expected| expected == row_serial) {
-                    log.record(format!("connected: serial={row_serial} epoch={epoch}"));
-                    return Ok((row_serial.clone(), *epoch));
-                }
-            }
-            last = row;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    bail!(
-        "executor never (re)connected past epoch {after_epoch}; last row {last:?}; {}",
-        log.context()
-    )
-}
-
-/// Write a CA pair the way an operator provisioned one for the pre-M3
 /// `--server-identity files` setup (generated here, never printed).
 fn provision_operator_ca(cert_path: &Path, key_path: &Path) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt as _;
@@ -411,76 +119,28 @@ fn mode(path: &Path) -> u32 {
 }
 
 /// Run `ah enroll install` for the executor from a token file.
-fn enroll_install(
-    enroll_state: &Path,
-    control_sock: &Path,
-    hub: &Hub,
-    token_file: &Path,
-    log: &TestLog,
-) -> Result<String> {
-    let output = Command::new(ah_bin())
-        .arg("enroll")
-        .arg("--state-dir")
-        .arg(enroll_state)
-        .arg("--control-socket")
-        .arg(control_sock)
-        .arg("install")
-        .arg("--remote-server")
-        .arg(hub.rest_base())
-        .arg("--fleet-url")
-        .arg(hub.fleet_url())
-        .args([
-            "--name",
-            "hub",
-            "--identity-provider",
-            "spiffe",
-            "--default",
-            "--unless-enrolled",
-        ])
-        .arg("--bootstrap-token-file")
-        .arg(token_file)
-        .env("AH_HOME", &hub.ah_home)
-        .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
-        .stdin(Stdio::null())
-        .output()
-        .context("run ah enroll install")?;
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    ensure!(
-        output.status.success(),
-        "ah enroll install failed: {}; {}",
-        String::from_utf8_lossy(&output.stderr),
-        log.context()
-    );
-    Ok(stdout)
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn test_oss_hub_restart_keeps_enrollments() -> Result<()> {
-    let mut log = TestLog::create("test_oss_hub_restart_keeps_enrollments")?;
+    let mut log = TestLog::create(SUITE, "test_oss_hub_restart_keeps_enrollments")?;
     let tmp = tempfile::tempdir().context("tempdir")?;
     let ah_home = tmp.path().join("hub-home");
     let identity_dir = tmp.path().join("hub-identity");
-    let enroll_state = tmp.path().join("enrollment-daemon");
-    let enroll_sock = tmp.path().join("enroll.sock");
-    for dir in [
-        &ah_home,
-        &ah_home.join("sockets"),
-        &identity_dir,
-        &enroll_state,
-    ] {
+    // The executor shares the hub's AH_HOME, as on a one-machine deployment.
+    let executor_host = ExecutorHost {
+        home: ah_home.clone(),
+        state_dir: tmp.path().join("enrollment-daemon"),
+        control_sock: tmp.path().join("enroll.sock"),
+        pid_file: tmp.path().join("enroll.pid"),
+    };
+    let enroll_state = executor_host.state_dir.clone();
+    for dir in [&identity_dir, &enroll_state] {
         std::fs::create_dir_all(dir)?;
     }
     let ca_cert = identity_dir.join("executor-ca.crt");
     let ca_key = identity_dir.join("executor-ca.key");
     let token_key = identity_dir.join("token-signing.key");
-    let hub = Hub {
-        db_path: ah_home.join("daemon.sqlite"),
-        ah_home: ah_home.clone(),
-        rest_port: reserve_tcp_port()?,
-        fleet_port: reserve_udp_port()?,
-        api_key: format!("sk-hub-m3-{}", uuid::Uuid::new_v4().simple()),
-    };
+    let hub = Hub::new(ah_home.clone(), "hub-m3")?;
     log.record(format!(
         "rest={} fleet={}",
         hub.rest_base(),
@@ -507,34 +167,9 @@ async fn test_oss_hub_restart_keeps_enrollments() -> Result<()> {
     let (token, executor_id) = hub.mint_token(EXECUTOR_DISPLAY_ID).await?;
     let token_file = tmp.path().join("bootstrap-token");
     std::fs::write(&token_file, format!("{token}\n"))?;
-    enroll_install(&enroll_state, &enroll_sock, &hub, &token_file, &log)?;
+    executor_host.enroll_install(&hub, &token_file, &log)?;
 
-    let spawn_daemon = |log: &mut TestLog, label: &str| -> Result<ChildGuard> {
-        Ok(ChildGuard(Some(
-            Command::new(ah_bin())
-                .args(["server", "enrollment-agent", "--state-dir"])
-                .arg(&enroll_state)
-                .arg("--control-socket")
-                .arg(&enroll_sock)
-                .args([
-                    "--dev-mode-allow-missing-groups",
-                    "--idle-shutdown",
-                    "never",
-                    "--pid-file",
-                ])
-                .arg(tmp.path().join("enroll.pid"))
-                .env("AH_HOME", &ah_home)
-                .env("AH_INSECURE_TLS", "1")
-                .env("AH_LOG_FILE", log.process_log(label))
-                .env("RUST_LOG", "info")
-                .stdin(Stdio::null())
-                .stdout(log.stdio()?)
-                .stderr(log.stdio()?)
-                .spawn()
-                .context("spawn ah server enrollment-agent")?,
-        )))
-    };
-    let mut daemon = spawn_daemon(&mut log, "enrollment-agent-1")?;
+    let mut daemon = executor_host.spawn_daemon(&mut log, "enrollment-agent-1", &[])?;
 
     let (serial, epoch1) =
         wait_for_connection(&hub.db_path, &executor_id, None, 0, &mut log).await?;
@@ -627,7 +262,7 @@ async fn test_oss_hub_restart_keeps_enrollments() -> Result<()> {
 
     // The declarative install (what the NixOS module runs at every boot) does
     // not touch an enrolled identity, even with a spent token.
-    let rerun = enroll_install(&enroll_state, &enroll_sock, &hub, &token_file, &log)?;
+    let rerun = executor_host.enroll_install(&hub, &token_file, &log)?;
     assert!(rerun.contains("left unchanged"), "{rerun}");
     assert_eq!(std::fs::read(&executor_cert)?, executor_cert_before);
 

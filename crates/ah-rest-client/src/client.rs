@@ -958,13 +958,7 @@ impl RestClient {
         let status = response.status();
         if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
             let text = response.text().await?;
-            return match serde_json::from_str::<ProblemDetails>(&text) {
-                Ok(problem) => Err(RestClientError::ServerError {
-                    status,
-                    details: Box::new(problem),
-                }),
-                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
-            };
+            return Err(error_for_status(status, text));
         }
 
         let headers = response.headers().clone();
@@ -1237,13 +1231,7 @@ impl RestClient {
         let status = response.status();
         if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
             let text = response.text().await?;
-            return match serde_json::from_str::<ProblemDetails>(&text) {
-                Ok(problem) => Err(RestClientError::ServerError {
-                    status,
-                    details: Box::new(problem),
-                }),
-                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
-            };
+            return Err(error_for_status(status, text));
         }
 
         let headers = response.headers().clone();
@@ -1395,13 +1383,7 @@ impl RestClient {
         let status = response.status();
         if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
             let text = response.text().await?;
-            return match serde_json::from_str::<ProblemDetails>(&text) {
-                Ok(problem) => Err(RestClientError::ServerError {
-                    status,
-                    details: Box::new(problem),
-                }),
-                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
-            };
+            return Err(error_for_status(status, text));
         }
 
         let headers = response.headers().clone();
@@ -1488,13 +1470,7 @@ impl RestClient {
         }
         if !status.is_success() {
             let text = response.text().await?;
-            return match serde_json::from_str::<ProblemDetails>(&text) {
-                Ok(problem) => Err(RestClientError::ServerError {
-                    status,
-                    details: Box::new(problem),
-                }),
-                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
-            };
+            return Err(error_for_status(status, text));
         }
         Ok(Some(response.bytes().await?.to_vec()))
     }
@@ -2330,13 +2306,7 @@ impl RestClient {
         response: Response,
     ) -> RestClientResult<ConversationExportDocument> {
         let text = response.text().await?;
-        match serde_json::from_str::<ProblemDetails>(&text) {
-            Ok(problem) => Err(RestClientError::ServerError {
-                status,
-                details: Box::new(problem),
-            }),
-            Err(_) => Err(RestClientError::UnexpectedResponse(text)),
-        }
+        Err(error_for_status(status, text))
     }
 
     async fn recording_append_binary(
@@ -2510,13 +2480,7 @@ impl RestClient {
             }
         } else {
             let text = response.text().await?;
-            match serde_json::from_str::<ProblemDetails>(&text) {
-                Ok(problem) => Err(RestClientError::ServerError {
-                    status,
-                    details: Box::new(problem),
-                }),
-                Err(_) => Err(RestClientError::UnexpectedResponse(text)),
-            }
+            Err(error_for_status(status, text))
         }
     }
 
@@ -2546,16 +2510,53 @@ fn header_to_string(headers: &HeaderMap, name: &str) -> Option<String> {
     headers.get(name).and_then(|value| value.to_str().ok()).map(ToOwned::to_owned)
 }
 
+/// The longest non-problem error body kept as a synthesized problem's
+/// `detail`; an HTML error page from a proxy can be large.
+const MAX_SYNTHESIZED_DETAIL_BYTES: usize = 2048;
+
+/// The error for a non-success response with body `text`.
+///
+/// A problem document (RFC 9457, <https://www.rfc-editor.org/rfc/rfc9457>)
+/// becomes [`RestClientError::ServerError`] as is. Any other body (the auth
+/// middleware's `{"error":"unauthorized",…}`, a proxy's HTML page, an empty
+/// body) still becomes a `ServerError` carrying the real status, with the
+/// RFC's default `about:blank` problem whose title is the status phrase
+/// (RFC 9457 §4.2.1) and whose detail is the body.
+///
+/// It used to become [`RestClientError::UnexpectedResponse`], which drops the
+/// status. A caller that decides by status then could not tell a refusal from
+/// a transport hiccup: the AHR uploader retried a `401` forever as transient,
+/// which held a placed session's result past its dispatch window and ended a
+/// session that had run successfully as `failed` (Self-Hosted-Fleet M4).
+fn error_for_status(status: StatusCode, text: String) -> RestClientError {
+    let details = serde_json::from_str::<ProblemDetails>(&text).unwrap_or_else(|_| {
+        let mut detail = text.trim().to_string();
+        if detail.len() > MAX_SYNTHESIZED_DETAIL_BYTES {
+            let mut end = MAX_SYNTHESIZED_DETAIL_BYTES;
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            detail.truncate(end);
+            detail.push('…');
+        }
+        ProblemDetails {
+            problem_type: "about:blank".to_string(),
+            title: status.canonical_reason().unwrap_or("HTTP error").to_string(),
+            status: Some(status.as_u16()),
+            detail,
+            errors: Default::default(),
+        }
+    });
+    RestClientError::ServerError {
+        status,
+        details: Box::new(details),
+    }
+}
+
 async fn response_to_client_error(response: Response) -> RestClientError {
     let status = response.status();
     match response.text().await {
-        Ok(text) => match serde_json::from_str::<ProblemDetails>(&text) {
-            Ok(problem) => RestClientError::ServerError {
-                status,
-                details: Box::new(problem),
-            },
-            Err(_) => RestClientError::UnexpectedResponse(text),
-        },
+        Ok(text) => error_for_status(status, text),
         Err(err) => RestClientError::Http(err),
     }
 }
@@ -2912,6 +2913,96 @@ mod tests {
             axum::serve(listener, app).await.expect("branch server");
         });
         (format!("http://{addr}"), captured)
+    }
+
+    /// Regression (Self-Hosted-Fleet M4): a refusal whose body is not a
+    /// problem document — what the auth middleware answers an unauthenticated
+    /// upload — keeps its status, so the uploader can tell a terminal `401`
+    /// from a retryable failure; a real problem document passes through.
+    #[tokio::test]
+    async fn non_problem_error_bodies_keep_their_status() {
+        async fn unauthorized() -> impl IntoResponse {
+            (
+                AxumStatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "unauthorized",
+                    "message": "Missing or invalid Authorization header.",
+                })),
+            )
+        }
+        async fn problem() -> impl IntoResponse {
+            (
+                AxumStatusCode::CONFLICT,
+                Json(ProblemDetails {
+                    problem_type: "https://docs.example.com/errors/x".to_string(),
+                    title: "Conflict".to_string(),
+                    status: Some(409),
+                    detail: "real problem".to_string(),
+                    errors: Default::default(),
+                }),
+            )
+        }
+        async fn bad_gateway() -> impl IntoResponse {
+            (AxumStatusCode::BAD_GATEWAY, "x".repeat(10_000))
+        }
+        let app = Router::new()
+            .route("/api/v1/sessions/:id/recording/append", post(unauthorized))
+            .route("/api/v1/sessions/:id/recording/finalize", post(problem))
+            .route("/api/v1/sessions/:id", get(bad_gateway));
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind error server");
+        let addr = listener.local_addr().expect("error server addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("error server");
+        });
+        let client =
+            RestClient::from_url(&format!("http://{addr}"), AuthConfig::default()).unwrap();
+
+        let err = client
+            .recording_append(
+                "session-1",
+                &RecordingAppendRequest {
+                    frames: vec![1, 0, 0, 0, 42],
+                    last_event_seq: 1,
+                },
+            )
+            .await
+            .expect_err("unauthenticated append is refused");
+        let RestClientError::ServerError { status, details } = err else {
+            panic!("a non-problem 401 must keep its status, got {err:?}");
+        };
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(details.problem_type, "about:blank");
+        assert_eq!(details.title, "Unauthorized");
+        assert_eq!(details.status, Some(401));
+        assert!(
+            details.detail.contains("Missing or invalid Authorization"),
+            "{details:?}"
+        );
+
+        let err = client
+            .recording_finalize(
+                "session-1",
+                &RecordingFinalizeRequest { final_event_seq: 1 },
+            )
+            .await
+            .expect_err("conflict");
+        let RestClientError::ServerError { status, details } = err else {
+            panic!("a problem document is a ServerError, got {err:?}");
+        };
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(details.detail, "real problem");
+
+        let err = client.get_session("session-1").await.expect_err("bad gateway");
+        let RestClientError::ServerError { status, details } = err else {
+            panic!("a plain-text 502 must keep its status, got {err:?}");
+        };
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert!(
+            details.detail.len() <= MAX_SYNTHESIZED_DETAIL_BYTES + '…'.len_utf8(),
+            "a large body is bounded: {} bytes",
+            details.detail.len()
+        );
     }
 
     #[tokio::test]

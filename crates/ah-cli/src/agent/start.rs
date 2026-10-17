@@ -2283,6 +2283,11 @@ pub struct AgentStartArgs {
     #[arg(long = "executor", value_name = "ID")]
     pub executor: Option<String>,
 
+    /// Run on an executor advertising this feature
+    /// (`crate::common_agent_flags::CommonAgentFlags::requires`). Repeatable.
+    #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
+    pub requires: Vec<String>,
+
     /// Select this role's system prompt from the registry
     /// ([`crate::role_prompt`]).
     #[arg(long = "role", value_name = "NAME")]
@@ -5730,7 +5735,10 @@ impl AgentStartArgs {
             },
             webhooks: vec![],
             fleet: None,
-            requires: Vec::new(),
+            // Self-Hosted-Fleet M4: `--requires` is the task's `requires`,
+            // which the server's placement matches against the features its
+            // connected executors advertised.
+            requires: crate::executor::discovery::parse_required_features(&self.requires)?,
             from_snapshot: None,
             context_files: None,
             task_context_files: None,
@@ -5762,7 +5770,7 @@ impl AgentStartArgs {
             .rest_client()
             .create_task(&request)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(|e| anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&e)))
             .with_context(|| format!("creating task on remote server {base_url}"))
     }
 
@@ -8531,6 +8539,21 @@ impl AgentStartArgs {
         // provisioned, if the provisioning succeeded at all. A name that is not
         // a role is a typo, and a typo must cost nothing.
         self.resolve_role_prompt()?;
+
+        // `--requires`: a requirement only a server's placement can meet. A
+        // local launch would run here whatever this machine advertises, so it
+        // is refused rather than ignored, and a malformed value is refused
+        // before anything is sent.
+        if !self.requires.is_empty() {
+            crate::executor::discovery::parse_required_features(&self.requires)?;
+            if self.direct_remote_base_url().is_none() {
+                anyhow::bail!(
+                    "--requires places the session on a server's enrolled executor that \
+                     advertises the feature, and this launch has no server: pass \
+                     --api-base-url <URL> (or set AH_API_BASE_URL)"
+                );
+            }
+        }
 
         // Validate task executor configuration
         let task_executor_config = self.build_task_executor_config()?;

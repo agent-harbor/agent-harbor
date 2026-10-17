@@ -409,20 +409,6 @@ pub(crate) async fn list_executors_legacy(
             .as_wire_str()
             .map(str::to_string);
 
-            // A provenance-less registry/presence entry for the same id already
-            // exists: fill in its authoritative provenance instead of dropping
-            // this gateway row. A new id falls through to the full projection.
-            if !known_ids.insert(gateway.executor_id.clone()) {
-                if let Some(existing) =
-                    all_executors.iter_mut().find(|executor| executor.id == gateway.executor_id)
-                {
-                    if existing.source.is_none() {
-                        existing.source = source.clone();
-                    }
-                }
-                continue;
-            }
-
             // The executor's own advertised capabilities (Executor-Enrollment
             // §6.8), read in the SAME signed transaction as the gateway lease
             // so the capability list and the lease cannot describe different
@@ -444,6 +430,44 @@ pub(crate) async fn list_executors_legacy(
                         Vec::new()
                     }
                 };
+            // Gateway ownership does not durably persist the Hello platform
+            // labels, but the feature inventory it persists carries the
+            // always-emitted `os.*` feature (Executor-Enrollment §6.8), whose
+            // name is the OS and whose `arch` attribute is the architecture
+            // (Self-Hosted-Fleet M4). Without one the platform is unknown.
+            let os = ah_domain_types::executor_features::capability_vocabulary::operating_system(
+                &features,
+            );
+            let arch =
+                ah_domain_types::executor_features::capability_vocabulary::architecture(&features);
+
+            // A registry/presence entry for the same id already exists (on a
+            // single-user hub, the live executor is both): fill in what only
+            // the gateway row knows instead of dropping it — the authoritative
+            // provenance, and (Self-Hosted-Fleet M4) the capabilities its
+            // advertised features project, which the registry entry, holding
+            // only an OS label, cannot. Its entitlement verdict is kept.
+            // A new id falls through to the full projection.
+            if !known_ids.insert(gateway.executor_id.clone()) {
+                if let Some(existing) =
+                    all_executors.iter_mut().find(|executor| executor.id == gateway.executor_id)
+                {
+                    if existing.source.is_none() {
+                        existing.source = source.clone();
+                    }
+                    let projected = project_executor_capabilities(
+                        existing.capabilities.os.as_deref().or(os.as_deref()),
+                        existing.capabilities.arch.as_deref().or(arch.as_deref()),
+                        &features,
+                        Ok(()),
+                    );
+                    existing.capabilities.os = projected.os;
+                    existing.capabilities.arch = projected.arch;
+                    existing.capabilities.snapshot_providers = projected.snapshot_providers;
+                    existing.capabilities.sandbox_profiles = projected.sandbox_profiles;
+                }
+                continue;
+            }
 
             let binding = ExecutorBinding {
                 org_id: Some(org_id),
@@ -451,23 +475,19 @@ pub(crate) async fn list_executors_legacy(
             };
             all_executors.push(Executor {
                 id: gateway.executor_id,
-                // Gateway ownership does not yet durably persist the
-                // Hello platform labels. Keep those display-only fields
-                // honest instead of guessing from the REST server host.
-                //
-                // Agentic-UX M9: `capabilities` turns that honesty into
-                // something a machine can act on. The display fields keep the
-                // literal `"unknown"` their readers expect; the projection
-                // OMITS the field, because a matcher cannot tell a sentinel
-                // from a value.
+                // Agentic-UX M9: `capabilities` is what a machine acts on. The
+                // display fields keep the literal `"unknown"` their readers
+                // expect when the platform is not known; the projection OMITS
+                // the field, because a matcher cannot tell a sentinel from a
+                // value.
                 capabilities: project_executor_capabilities(
-                    None,
-                    None,
+                    os.as_deref(),
+                    arch.as_deref(),
                     &features,
                     executor_use_entitlement(&entitlement, caller, binding),
                 ),
-                os: "unknown".to_string(),
-                arch: "unknown".to_string(),
+                os: os.unwrap_or_else(|| "unknown".to_string()),
+                arch: arch.unwrap_or_else(|| "unknown".to_string()),
                 snapshot_capabilities: vec![],
                 health: "healthy".to_string(),
                 overlay: None,

@@ -141,6 +141,30 @@ pub enum ServerError {
         unmet: Vec<ah_local_db::placement::UnmetFeatureReason>,
     },
 
+    /// A single-user server could not place work on any of its connected
+    /// enrolled executors (`specs/Self-Hosted-Fleet.md` §3.4: "an
+    /// unsatisfiable request fails listing the connected executors").
+    ///
+    /// Separate from [`ServerError::NoMatchingExecutor`] on purpose. That
+    /// refusal names requirements and never executors, because in a hosted
+    /// deployment the candidate set is an organization's or a team's fleet and
+    /// the refusal must not disclose it. A single-user deployment has one
+    /// principal who owns every executor, and for that person the list of what
+    /// IS connected, and what each advertises, is the remedy: it says whether
+    /// to fix the request or enroll a machine. Rendered as a `409` problem
+    /// document whose `errors` carry the list as data
+    /// (`connectedExecutors`, `unmet`).
+    #[error("{detail}")]
+    ExecutorPlacementRefused {
+        /// One human sentence naming what was asked and what is connected.
+        detail: String,
+        /// `<executor id> [<feature>, …]` per connected executor, sorted.
+        connected_executors: Vec<String>,
+        /// `<feature>: <reason>` per unmet requirement (empty when the
+        /// request named an executor that is not connected).
+        unmet: Vec<String>,
+    },
+
     /// Admission refused the launch's execution contract
     /// (`specs/Execution-Profiles.md` § "Admission"): a dependency outside the
     /// repository grant, a credential the contract does not release, an
@@ -430,6 +454,24 @@ impl ServerError {
                 status: Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
                 detail: crate::admission::describe(diagnostics),
                 errors: Default::default(),
+            },
+            ServerError::ExecutorPlacementRefused {
+                detail,
+                connected_executors,
+                unmet,
+            } => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/no-matching-executor".to_string(),
+                title: "No Matching Executor".to_string(),
+                status: Some(StatusCode::CONFLICT.as_u16()),
+                detail: detail.clone(),
+                errors: [
+                    ("connectedExecutors", connected_executors),
+                    ("unmet", unmet),
+                ]
+                .into_iter()
+                .filter(|(_, values)| !values.is_empty())
+                .map(|(key, values)| (key.to_string(), values.clone()))
+                .collect(),
             },
             // The real body is rendered by `IntoResponse` below, which carries
             // the unmet list as data rather than as prose.
