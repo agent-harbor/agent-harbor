@@ -1041,6 +1041,21 @@ fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
     Ok(())
 }
 
+/// Every environment variable [`resolve_auth`] reads a REST credential from,
+/// in its precedence order: `AH_API_KEY` (ApiKey), `AH_JWT` and `AH_BEARER`
+/// (Bearer), `AH_REST_TOKEN` (ApiKey), `AH_REST_BEARER` (Bearer).
+///
+/// A command that hands its credential to a child `ah` (`ah exec`'s workflow
+/// scripts) clears all of them before setting one, so the child presents
+/// exactly that credential and not an inherited one of higher precedence.
+pub(crate) const REST_CREDENTIAL_ENV_VARS: [&str; 5] = [
+    "AH_API_KEY",
+    "AH_JWT",
+    "AH_BEARER",
+    "AH_REST_TOKEN",
+    "AH_REST_BEARER",
+];
+
 /// Resolve the credential a REST call should present.
 ///
 /// `pub(crate)` so the task surface can use it: `launch_task_via_rest` built
@@ -1050,45 +1065,43 @@ fn validate_auth_args(args: &RestTargetArgs) -> Result<()> {
 /// server does — then refused the task with "Missing or invalid Authorization
 /// header", and no flag the user could pass would have helped.
 pub(crate) fn resolve_auth(args: &RestTargetArgs) -> AuthConfig {
-    let cfg = if let Some(key) = args.api_key.clone().or_else(|| env_nonempty("AH_API_KEY")) {
-        AuthConfig {
-            method: AuthMethod::api_key(key),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
-    } else if let Some(token) = args
-        .bearer_token
-        .clone()
-        .or_else(|| env_nonempty("AH_JWT"))
-        .or_else(|| env_nonempty("AH_BEARER"))
+    resolve_auth_with(args, env_nonempty)
+}
+
+/// [`resolve_auth`] reading the environment through `env` (a variable's
+/// non-empty value, or `None`), so a caller can tell what a child process
+/// given some environment would present.
+pub(crate) fn resolve_auth_with(
+    args: &RestTargetArgs,
+    env: impl Fn(&str) -> Option<String>,
+) -> AuthConfig {
+    let [
+        api_key_var,
+        jwt_var,
+        bearer_var,
+        rest_token_var,
+        rest_bearer_var,
+    ] = REST_CREDENTIAL_ENV_VARS;
+    let method = if let Some(key) = args.api_key.clone().or_else(|| env(api_key_var)) {
+        AuthMethod::api_key(key)
+    } else if let Some(token) =
+        args.bearer_token.clone().or_else(|| env(jwt_var)).or_else(|| env(bearer_var))
     {
-        AuthConfig {
-            method: AuthMethod::bearer(token),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
-    } else if let Some(key) = env_nonempty("AH_REST_TOKEN") {
-        AuthConfig {
-            method: AuthMethod::api_key(key),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
-    } else if let Some(token) = env_nonempty("AH_REST_BEARER") {
-        AuthConfig {
-            method: AuthMethod::bearer(token),
-            org_id: None,
-            team_id: None,
-            user_id: None,
-        }
+        AuthMethod::bearer(token)
+    } else if let Some(key) = env(rest_token_var) {
+        AuthMethod::api_key(key)
+    } else if let Some(token) = env(rest_bearer_var) {
+        AuthMethod::bearer(token)
     } else {
-        AuthConfig::default()
+        AuthMethod::None
+    };
+    let cfg = AuthConfig {
+        method,
+        ..AuthConfig::default()
     };
     // Org-Team OT2: the active-team default — `--team` flag or `AH_TEAM` env.
     // Sent as `X-AH-Team`; the server re-verifies it against live membership.
-    match args.team.clone().or_else(|| env_nonempty("AH_TEAM")) {
+    match args.team.clone().or_else(|| env("AH_TEAM")) {
         Some(team) => cfg.with_team_id(team),
         None => cfg,
     }

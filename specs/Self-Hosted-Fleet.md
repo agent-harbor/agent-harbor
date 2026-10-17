@@ -210,6 +210,25 @@ the entry's session or API key, including the attach WebSocket.
   twice. A refused refresh fails the command with
   "… could not be renewed (…); run `ah login --server <NAME|URL>` to sign in
   again", and the stored session is left as it was.
+  Every request of the command renews this way, not only its JSON calls: the
+  session event stream (`session view`, `attach`, `logs --follow`), whose
+  `401` on connecting, or on a caller's reconnect, renews once and connects
+  again from the same cursor; the file, blob, export and download endpoints;
+  and the attach WebSocket upgrade. The renewal names the credential the
+  refused request actually presented, so concurrent requests renew once.
+- **`ah exec` and its workflow scripts.** A workflow script is handed
+  `AH_SDK_TOKEN`, the task-scoped credential its SDK calls need, and
+  `AH_REST_BASE_URL`. A REST credential is handed down only when the user gave
+  `ah exec` one explicitly (`--api-key`, `--bearer-token` or one of their
+  environment variables), in the variable of its scheme: an API key as
+  `AH_API_KEY`, a bearer token as `AH_BEARER`, with the other credential
+  variables cleared so the script's `ah` presents exactly that one. The
+  session `ah login` stored and the catalog entry's API key are not handed
+  down (Credential-Threat-Model.md T4b-4): an `ah` sub-tool the script runs
+  resolves them itself for `AH_REST_BASE_URL`, with renewal, while a copy in
+  the environment would be readable by every process of the run (including
+  programs an agent authored) and could not be renewed. To hand a script a
+  credential anyway, give it explicitly.
 
 **The executor's recording credential.** A session placed on an enrolled
 executor (§3.4) records there and uploads its recording to the hub

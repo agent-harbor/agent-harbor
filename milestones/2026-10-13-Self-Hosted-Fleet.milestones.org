@@ -421,6 +421,22 @@
       file: crates/ah-rest-client/src/client.rs
       description: A 401 renews the credential once and retries; later requests reuse it; a credential known to be expired is renewed before it is presented; a refused renewal surfaces its message
       status: passing
+    - test_name: event_stream_renews_its_credential_on_unauthorized
+      file: crates/ah-rest-client/src/client.rs
+      description: A session event stream whose request is refused with 401 renews once, naming the refused credential, and delivers the session's events over the renewed connection; a renewed credential refused again ends the stream with the 401 after that one renewal
+      status: passing
+    - test_name: download_renews_its_credential_on_unauthorized
+      file: crates/ah-rest-client/src/client.rs
+      description: An AHR download, and a session file read, whose first attempt is refused with 401 renew once, naming the refused credential, and succeed with the renewed one
+      status: passing
+    - test_name: an_explicit_credential_reaches_the_child_under_its_own_scheme
+      file: crates/ah-cli/src/exec_cmd.rs
+      description: An explicit bearer token reaches the ah exec workflow child as AH_BEARER (never AH_API_KEY) and the child's ah presents it as Bearer even with an inherited AH_JWT; an explicit API key stays ApiKey; the credential is redacted in Debug
+      status: passing
+    - test_name: no_credential_is_handed_down_without_an_explicit_one
+      file: crates/ah-cli/src/exec_cmd.rs
+      description: Without an explicit credential the workflow child gets no REST credential variable, only AH_REST_BASE_URL and AH_SDK_TOKEN; a recording-upload token is never handed down
+      status: passing
     - test_name: tokens_are_issued_and_accepted_only_for_sessions_placed_on_the_executor
       file: crates/ah-rest-server/src/recording_upload_auth.rs
       description: The gateway issues a recording-upload token only for a session placed on the asking executor; the handlers' re-check refuses another session and a session placed elsewhere
@@ -506,10 +522,33 @@
       (RestClient::renew_after_rejecting), so concurrent requests renew once; an attach whose
       reconnect is refused and cannot be renewed ends with a message instead of retrying
       forever.
-    - Known gaps, not M5 deliverables: the typed client's raw helpers (SSE event streams, file
-      and download endpoints) present the current credential but do not renew on 401;
-      ah exec exports the resolved REST credential to its workflow child as AH_API_KEY (as it
-      did for flag/env credentials before); the other executor-to-hub REST calls named in
+    - Follow-up (closed after a106c730a): the typed client's raw helpers now renew too. Every
+      request of RestClient goes through one private send path, send_authenticated: renew
+      first when the credential is known to be expired, send, and on a 401 renew once with
+      renew_after_rejecting naming the credential that request presented (read once with its
+      headers), then resend a try_clone of the request. The JSON path, the binary recording
+      append, the file/blob/stash/branch-file endpoints, the AHR and export downloads, the
+      feedback content read and the share join/drive/suggest calls (attribution header added
+      by attributed) all use it. The session event stream (SessionEventStream::connect_after
+      now takes the RestClient) prepares its first connection under ensure_fresh_credential;
+      its task gets a 401 back from the eventsource answer before any event was forwarded,
+      renews once per stream, and connects again from the same after cursor; a second 401
+      ends the stream with it, a refused renewal with RestClientError::Auth. A caller's
+      reconnect calls connect_after again and renews the same way. The st-token permalink
+      stream stays credential-less.
+    - Follow-up (closed after a106c730a): ah exec hands its workflow child only a credential
+      the user gave explicitly (rest_cli::resolve_auth: --api-key, --bearer-token or their
+      environment variables), in the variable of its scheme (ChildRestCredential: ApiKey as
+      AH_API_KEY, Bearer as AH_BEARER, all of rest_cli::REST_CREDENTIAL_ENV_VARS cleared
+      first so an inherited AH_JWT cannot shadow it). Before, a bearer token was exported as
+      AH_API_KEY, which the child presented as "ApiKey <jwt>" and the server refused as an
+      invalid API key. The stored session and the catalog key that --server resolved are not
+      handed down (least privilege, Credential-Threat-Model.md T4b-4): the child's ah
+      sub-tools resolve them themselves from AH_REST_BASE_URL through the same catalog and
+      session store, with renewal, and the SDK half uses AH_SDK_TOKEN; the opt-in is to pass
+      the credential explicitly. Documented in Self-Hosted-Fleet.md §3.5; the ah-lib
+      authored-program guard (credentialObjection) also treats AH_BEARER as a live credential.
+    - Known gaps, not M5 deliverables: the other executor-to-hub REST calls named in
       Executor-Enrollment.md §6 (timeline/log stream_tokens) do not exist on the OSS path today
       and will follow the same mechanism. Per-agent launchers (ah claude, …) and ah session new
       keep launching locally; remote placement from them is an M14 deliverable.
@@ -530,7 +569,10 @@
     - crates/ah-cli/src/session_cmd.rs - attach/join/view use the shared resolver and credential
     - crates/ah-cli/src/agent/start.rs - ah agent start --server
     - crates/ah-cli/src/executor/mint_token.rs - shared resolver
-    - crates/ah-rest-client/src/auth.rs, crates/ah-rest-client/src/client.rs - CredentialRenewal, AuthMethod::RecordingUpload, renewal on 401
+    - crates/ah-rest-client/src/auth.rs, crates/ah-rest-client/src/client.rs - CredentialRenewal, AuthMethod::RecordingUpload, renewal on 401 (send_authenticated, the one send path)
+    - crates/ah-rest-client/src/sse.rs - session event stream renewal on 401
+    - crates/ah-cli/src/exec_cmd.rs - ChildRestCredential (what ah exec hands its workflow child)
+    - crates/ah-cli/src/rest_cli.rs - resolve_auth_with, REST_CREDENTIAL_ENV_VARS
     - crates/ah-rest-server/src/recording_upload_auth.rs - token signer/verifier, issue_recording_upload_token, authorize_recording_upload
     - crates/ah-rest-server/src/middleware/tenant.rs - AhRecordingToken scheme
     - crates/ah-rest-server/src/handlers/recording.rs - placement re-check
