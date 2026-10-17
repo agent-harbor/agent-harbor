@@ -94,6 +94,17 @@ DESCRIPTION
   Default selection: picks the first service in the configured preference
   list that has an authenticated browser profile.
 
+  Answer format: the answer (stdout, `-o`, and `content` in `--json`) is the
+  service's reply as GitHub-flavoured Markdown, keeping headings, lists,
+  tables, code fences and formulas (as TeX, once). For ChatGPT it is what
+  ChatGPT's own Copy action produces for the answer turn, falling back to a
+  conversion of the rendered answer when that action is unavailable;
+  citation chips for attached files are omitted and web citations are kept
+  as links. With `--session` / `--continue-session`, only the answer to the
+  new question is returned, never the conversation's previous answer, and the
+  command waits (bounded) for the conversation's composer to become usable
+  instead of failing while the thread is still rendering.
+
   `ah ask` can also trigger the managed login-acquisition workflow.
   `--allow-login` permits selecting a browser-backed service even when its
   profile is not already authenticated. On Linux, if a selected browser service
