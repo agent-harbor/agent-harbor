@@ -499,7 +499,7 @@ Surface repository LLM policy resolution, session =associated_account= lineage, 
 - test_name: test_rest_and_tui_surface_associated_account_and_rate_limit_wait_countdown
   file: crates/ah-tui/src/viewer.rs
   description: TUI and REST contract test verifying that a session undergoing a 5-hour rate-limit wait-out and a subsequent account switch renders its bound associated_account badge, live rate_limit_wait countdown (reset_at and remaining_seconds), and account_lineage switch badge in the TUI session viewer and REST SessionEvent DTOs.
-  status: pending
+  status: passing
   vacuity_guard: Feeds SessionStarted("company-a-primary"), SessionWaitingForRateLimitReset(remaining=480s), and SessionAccountSwitched("company-a-primary" -> "company-a-backup") into the viewer model and asserts the rendered frame contains "company-a-primary", the countdown text, and the switched badge "company-a-backup".
   negative_control: Verifies that when SessionRateLimitWaitCompleted is received, the waiting countdown badge is cleared from the active session header.
   falsifying_mutation: Ignoring SessionWaitingForRateLimitReset or SessionAccountSwitched in the TUI view model causes the rendered frame assertions to fail.

@@ -619,3 +619,223 @@ impl ViewerEventLoop {
         }
     }
 }
+
+/// What a session's account binding and rate-limit wait look like in the
+/// viewer (`RAR6`): the account it is bound to, the account it switched away
+/// from, and a live countdown while it waits out a 5-hour limit.
+///
+/// Built from the durable session events rather than from a snapshot, so a
+/// viewer that joins mid-session reaches the same state by replaying them --
+/// which is also what makes it testable without a server.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionAccountIndicators {
+    bound_account: Option<String>,
+    switched_from: Option<String>,
+    wait: Option<RateLimitWaitIndicator>,
+}
+
+/// A live 5-hour limit wait, held as the reset instant the event carried.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RateLimitWaitIndicator {
+    account: String,
+    reset_at_ms: u64,
+}
+
+impl SessionAccountIndicators {
+    /// Fold one durable session event in.
+    ///
+    /// Unknown events are ignored rather than refused: the viewer must keep
+    /// rendering a session whose log carries events it does not surface.
+    pub fn apply(&mut self, event: &ah_rest_api_contract::SessionEvent) {
+        use ah_rest_api_contract::SessionEvent;
+        fn text(raw: &[u8]) -> String {
+            String::from_utf8_lossy(raw).into_owned()
+        }
+        match event {
+            SessionEvent::SessionStarted(started) => {
+                self.bound_account = started.associated_account.as_deref().map(text);
+            }
+            SessionEvent::SessionWaitingForRateLimitReset(waiting) => {
+                self.wait = Some(RateLimitWaitIndicator {
+                    account: text(&waiting.account),
+                    reset_at_ms: waiting.reset_at_ms,
+                });
+            }
+            SessionEvent::SessionRateLimitWaitCompleted(_) => {
+                // However it ended -- resumed on the same account or switched
+                // away -- the session is no longer waiting, so the countdown
+                // goes. A badge that outlived its wait would be a lie.
+                self.wait = None;
+            }
+            SessionEvent::SessionAccountSwitched(switched) => {
+                self.switched_from = switched.from_account.as_deref().map(text);
+                self.bound_account = Some(text(&switched.to_account));
+            }
+            _ => {}
+        }
+    }
+
+    /// The header line, as of `now_ms`.
+    ///
+    /// The countdown is derived from the reset instant every time it renders,
+    /// never stored: a stored remainder would be wrong the moment the frame
+    /// was not redrawn, which for a five-hour wait is most of the time.
+    pub fn render(&self, now_ms: u64) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(account) = &self.bound_account {
+            parts.push(format!("account {account}"));
+        }
+        if let Some(from) = &self.switched_from {
+            parts.push(format!("switched from {from}"));
+        }
+        if let Some(wait) = &self.wait {
+            let remaining = wait.reset_at_ms.saturating_sub(now_ms) / 1_000;
+            parts.push(format!(
+                "waiting on {} {}",
+                wait.account,
+                format_countdown(remaining)
+            ));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// A countdown, rendered so hours read as hours.
+///
+/// The 5-hour limit means the remainder is routinely hours; `format_duration`
+/// in `fleet_status` measures *elapsed* time and would render four hours as
+/// `252m 0s`.
+fn format_countdown(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}h {minutes:02}m")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[cfg(test)]
+mod rar6_tests {
+    use super::*;
+    use ah_rest_api_contract::{
+        SessionAccountSwitchedEvent, SessionEvent, SessionRateLimitWaitCompletedEvent,
+        SessionStartedEvent, SessionWaitingForRateLimitResetEvent,
+    };
+
+    const NOW_MS: u64 = 1_700_000_000_000;
+
+    fn started(account: &str) -> SessionEvent {
+        SessionEvent::SessionStarted(SessionStartedEvent {
+            associated_account: Some(account.as_bytes().to_vec()),
+            associated_provider: Some(b"anthropic".to_vec()),
+            llm_policy: None,
+            timestamp: NOW_MS / 1_000,
+        })
+    }
+
+    /// `wait_seconds` is set alongside `reset_at_ms` because the real event
+    /// carries both -- and the indicator deliberately reads the instant, since
+    /// `wait_seconds` is only the remainder at the moment of emission.
+    fn waiting(account: &str, remaining_secs: u64) -> SessionEvent {
+        SessionEvent::SessionWaitingForRateLimitReset(SessionWaitingForRateLimitResetEvent {
+            account: account.as_bytes().to_vec(),
+            provider: Some(b"anthropic".to_vec()),
+            limit_window: Some(b"5h".to_vec()),
+            reset_at_ms: NOW_MS + remaining_secs * 1_000,
+            wait_seconds: remaining_secs,
+            mode: b"wait".to_vec(),
+            timestamp: NOW_MS / 1_000,
+        })
+    }
+
+    fn switched(from: &str, to: &str) -> SessionEvent {
+        SessionEvent::SessionAccountSwitched(SessionAccountSwitchedEvent {
+            from_account: Some(from.as_bytes().to_vec()),
+            to_account: to.as_bytes().to_vec(),
+            provider: Some(b"anthropic".to_vec()),
+            reason: b"rate-limit".to_vec(),
+            timestamp: NOW_MS / 1_000,
+        })
+    }
+
+    fn completed(account: &str) -> SessionEvent {
+        SessionEvent::SessionRateLimitWaitCompleted(SessionRateLimitWaitCompletedEvent {
+            account: account.as_bytes().to_vec(),
+            outcome: b"resumed_same_account".to_vec(),
+            timestamp: NOW_MS / 1_000,
+        })
+    }
+
+    /// `RAR6`: a session that waits out a 5-hour limit and then switches
+    /// account shows its bound account, the countdown, and where it came from.
+    #[test]
+    fn test_rest_and_tui_surface_associated_account_and_rate_limit_wait_countdown() {
+        let mut indicators = SessionAccountIndicators::default();
+        indicators.apply(&started("company-a-primary"));
+        let bound = indicators.render(NOW_MS);
+        assert!(
+            bound.contains("company-a-primary"),
+            "the bound account is shown: {bound}"
+        );
+
+        indicators.apply(&waiting("company-a-primary", 480));
+        let frame = indicators.render(NOW_MS);
+        assert!(
+            frame.contains("company-a-primary"),
+            "the account stays visible while waiting: {frame}"
+        );
+        assert!(
+            frame.contains("8m 00s"),
+            "the countdown reads as the 480 s that remain, not as a raw instant: {frame}"
+        );
+
+        indicators.apply(&switched("company-a-primary", "company-a-backup"));
+        let switched_frame = indicators.render(NOW_MS);
+        assert!(
+            switched_frame.contains("company-a-backup"),
+            "the newly bound account is shown: {switched_frame}"
+        );
+        assert!(
+            switched_frame.contains("company-a-primary"),
+            "and where it switched from, as an audit trail: {switched_frame}"
+        );
+    }
+
+    /// The negative control: the countdown is cleared when the wait ends, so a
+    /// badge cannot outlive the wait it describes.
+    #[test]
+    fn a_completed_wait_clears_the_countdown() {
+        let mut indicators = SessionAccountIndicators::default();
+        indicators.apply(&started("company-a-primary"));
+        indicators.apply(&waiting("company-a-primary", 480));
+        assert!(indicators.render(NOW_MS).contains("8m 00s"), "waiting first");
+
+        indicators.apply(&completed("company-a-primary"));
+        let cleared = indicators.render(NOW_MS);
+        assert!(
+            !cleared.contains("waiting on"),
+            "the waiting badge is gone: {cleared}"
+        );
+        assert!(
+            cleared.contains("company-a-primary"),
+            "the bound account remains: {cleared}"
+        );
+    }
+
+    /// The countdown derives from the reset instant on every render, so a
+    /// frame drawn later shows less time without any event arriving.
+    #[test]
+    fn the_countdown_follows_the_clock_not_a_stored_remainder() {
+        let mut indicators = SessionAccountIndicators::default();
+        indicators.apply(&waiting("company-a-primary", 4 * 3600 + 12 * 60));
+        assert!(indicators.render(NOW_MS).contains("4h 12m"), "hours read as hours");
+        assert!(
+            indicators.render(NOW_MS + 3600 * 1_000).contains("3h 12m"),
+            "an hour later, without a new event"
+        );
+    }
+}
