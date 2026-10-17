@@ -23,6 +23,7 @@ import {
 } from 'electron';
 import { createInterface, Interface } from 'readline';
 import { createDecipheriv, createHmac, randomUUID } from 'crypto';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 // `node:sqlite` is loaded lazily at call time (see loadDatabaseSyncCtor). It is a
 // Node.js 22.5+ / 24 stable builtin and does NOT exist in the Node.js runtime
@@ -72,6 +73,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import vm from 'node:vm';
 import { chromium, type Browser, type BrowserContext, type Frame, type Page } from 'playwright';
 import { type AutomationShell } from './browser-automation/automation-shell';
+import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
   ChatServiceAdapter,
   ChatError,
@@ -86,6 +88,16 @@ import {
   detectAutomationBrowserRuntime,
   isSupportedAutomationBrowserRuntime,
 } from './browser-automation/adapters';
+import {
+  backfillChatGpt,
+  backfillClaude,
+  backfillGrok,
+  backfillThroughPage,
+  type BackfillContext,
+  type BackfillResult,
+  type BackfillThread,
+  type DiscoveredThread,
+} from './browser-automation/chat-history/backfill';
 
 // ============================================================================
 // JSON-RPC 2.0 Types
@@ -201,7 +213,7 @@ export const TEMPORARY_CHAT_URLS: Partial<Record<ProviderType, string>> = {
 
 const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
 const PROVIDER_URL_OVERRIDES_ENV = 'AH_AUTOMATION_PROVIDER_URL_OVERRIDES';
-const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_]{0,62}$/;
+const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_@.]{0,62}$/;
 const DEFAULT_BROWSER_VIEWPORT_WIDTH = 1280;
 const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;
 const MAX_BROWSER_VIEWPORT_DIMENSION = 8192;
@@ -638,6 +650,7 @@ interface BrowserAutomationInstance {
   chromiumProfilePath: string;
   electronSession: Session;
   window: BrowserWindow;
+  childWindows: BrowserWindow[];
   /** Playwright Page attached over CDP for script-level page operations. */
   page?: Page;
   startedAt: Date;
@@ -659,6 +672,7 @@ interface ChromiumCookieRow {
   hasExpires: boolean;
   value: string;
   encryptedValueHex: string;
+  sameSite?: number;
 }
 
 // ============================================================================
@@ -673,6 +687,32 @@ type RpcMethodHandler = (params: unknown) => Promise<unknown>;
 // ============================================================================
 // AutomationRpcServer Class
 // ============================================================================
+
+/**
+ * Upper bound on a graceful automation shutdown before the process is forced
+ * to exit (see {@link AutomationRpcServer.shutdown}).
+ */
+const DEFAULT_SHUTDOWN_DEADLINE_MS = 10_000;
+
+/** Exit code when the shutdown deadline forces the process down. */
+const SHUTDOWN_DEADLINE_EXIT_CODE = 75; // EX_TEMPFAIL
+
+/** Construction options for {@link AutomationRpcServer}. */
+export interface AutomationRpcServerOptions {
+  /** The stdio protocol link; defaults to one over `process.stdout`/`stderr`. */
+  stdio?: AutomationStdioLink;
+  /** Hard process exit used by the shutdown deadline; defaults to `app.exit`. */
+  exit?: (code: number) => void;
+  /** Graceful-shutdown deadline in milliseconds. */
+  shutdownDeadlineMs?: number;
+}
+
+function defaultAutomationExit(code: number): void {
+  // `app.exit` skips `before-quit`/window-close handlers, which is the point of
+  // the fallback. Unit tests bundle a minimal Electron mock without it.
+  const exit = (app as Partial<Pick<typeof app, 'exit'>>).exit;
+  exit?.call(app, code);
+}
 
 /**
  * JSON-RPC 2.0 server for controlling Electron automation sessions.
@@ -694,8 +734,15 @@ export class AutomationRpcServer {
   private readline: Interface | null = null;
   private isShuttingDown = false;
   private methods: Map<string, RpcMethodHandler>;
+  private readonly stdio: AutomationStdioLink;
+  private readonly exitProcess: (code: number) => void;
+  private readonly shutdownDeadlineMs: number;
 
-  constructor() {
+  constructor(options: AutomationRpcServerOptions = {}) {
+    this.stdio = options.stdio ?? new AutomationStdioLink();
+    this.exitProcess = options.exit ?? defaultAutomationExit;
+    this.shutdownDeadlineMs = options.shutdownDeadlineMs ?? DEFAULT_SHUTDOWN_DEADLINE_MS;
+
     // Register all RPC methods
     this.methods = new Map<string, RpcMethodHandler>([
       ['ping', this.handlePing.bind(this)],
@@ -715,6 +762,7 @@ export class AutomationRpcServer {
       ['awaitLogin', this.handleAwaitLogin.bind(this)],
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
+      ['backfillThreads', this.handleBackfillThreads.bind(this)],
     ]);
   }
 
@@ -742,15 +790,25 @@ export class AutomationRpcServer {
       });
     });
 
-    // Handle stdin close (parent process died or pipe closed)
+    // Handle stdin close (parent process died or pipe closed). The parent can
+    // no longer send requests, so nothing can read our output either: mark it
+    // gone before shutting down so the shutdown path never writes into a pipe
+    // without a reader (an asynchronous EPIPE).
     this.readline.on('close', () => {
       if (!this.isShuttingDown) {
-        console.error('[AutomationRpcServer] stdin closed, initiating shutdown');
-        this.shutdown().catch((err: unknown) => {
-          console.error('[AutomationRpcServer] Error during shutdown:', err);
-        });
+        this.stdio.writeDiagnostic('[AutomationRpcServer] stdin closed, initiating shutdown');
+        this.stdio.markParentGone('stdin closed');
       }
     });
+
+    // Every parent-loss signal (stdin EOF, EPIPE on stdout/stderr, the parent
+    // pid watchdog) converges on one time-bounded shutdown.
+    this.stdio.onParentGone(() => {
+      this.shutdown().catch((err: unknown) => {
+        this.stdio.writeDiagnostic(`[AutomationRpcServer] Error during shutdown: ${String(err)}`);
+      });
+    });
+    this.stdio.attach();
 
     // Signal that the server is ready
     this.sendNotification('ready', { pid: process.pid });
@@ -892,14 +950,14 @@ export class AutomationRpcServer {
       method,
       params,
     };
-    process.stdout.write(JSON.stringify(notification) + '\n');
+    this.stdio.writeLine(JSON.stringify(notification));
   }
 
   /**
-   * Write a response to stdout.
+   * Write a response to stdout. Dropped once the parent is gone.
    */
   private sendResponse(response: JsonRpcResponse): void {
-    process.stdout.write(JSON.stringify(response) + '\n');
+    this.stdio.writeLine(JSON.stringify(response));
   }
 
   // ==========================================================================
@@ -1494,14 +1552,23 @@ export class AutomationRpcServer {
     adapter: ChatServiceAdapter,
     frame: Frame,
     provider: string,
-  ): Promise<void> {
+  ): Promise<{ status: 'authenticated'; username?: string }> {
     let loginStatus = await adapter
       .verifyLogin(frame)
       .catch(() => ({ status: 'unknown' as const }));
-    const deadline = Date.now() + 25000;
+    let notAuthCount = loginStatus.status === 'not_authenticated' ? 1 : 0;
+    const deadline = Date.now() + 20000;
     while (loginStatus.status !== 'authenticated' && Date.now() < deadline) {
+      if (notAuthCount >= 2) {
+        break;
+      }
       await new Promise(resolve => setTimeout(resolve, 1500));
       loginStatus = await adapter.verifyLogin(frame).catch(() => ({ status: 'unknown' as const }));
+      if (loginStatus.status === 'not_authenticated') {
+        notAuthCount++;
+      } else {
+        notAuthCount = 0;
+      }
     }
     if (loginStatus.status !== 'authenticated') {
       throw new RpcError(
@@ -1510,6 +1577,128 @@ export class AutomationRpcServer {
         { provider, loginStatus },
       );
     }
+    return {
+      status: 'authenticated',
+      username: 'username' in loginStatus ? loginStatus.username : undefined,
+    };
+  }
+
+  /**
+   * Backfill conversation threads and their full turn history for a `(provider, profile)`
+   * within a SINGLE authenticated browser window.
+   */
+  private async handleBackfillThreads(params: unknown): Promise<{
+    provider: string;
+    accountEmail?: string;
+    username?: string;
+    discoveredThreads: DiscoveredThread[];
+    threads: BackfillThread[];
+  }> {
+    const req = this.validateBackfillThreadsRequest(params);
+    const timeoutMs = Math.max(30000, (req.timeout ?? 600) * 1000);
+    const maxThreads = req.limit !== undefined && req.limit > 0 ? req.limit : 2000;
+    const skipSet = new Set<string>(req.skipSessionIds ?? []);
+    const adapter = this.createAdapter(req.provider);
+
+    const instance = await this.openBrowserAutomationInstance(req.profilePath, {
+      closeOnTimeout: false,
+      headless: true,
+      startUrl: providerUrlFor(req.provider),
+      timeout: timeoutMs,
+      width: 1600,
+      height: 1000,
+    });
+
+    try {
+      const page = await this.attachPlaywrightToBrowserInstance(instance, timeoutMs);
+      this.defeatBackgroundThrottling(instance, page);
+      await preparePageForProviderChecks(page, timeoutMs);
+      const frame = page.mainFrame();
+
+      const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
+      let accountEmail: string | undefined =
+        authInfo.username && authInfo.username.includes('@') ? authInfo.username : undefined;
+
+      const ctx: BackfillContext = {
+        frame,
+        page,
+        adapter,
+        maxThreads,
+        skip: skipSet,
+        log: line => this.stdio.writeDiagnostic(line),
+      };
+      let result: BackfillResult;
+      switch (req.provider) {
+        case 'chatgpt':
+          result = await backfillChatGpt(ctx);
+          break;
+        case 'claude':
+          result = await backfillClaude(ctx);
+          break;
+        case 'grok':
+          result = await backfillGrok(ctx);
+          break;
+        default:
+          result = await backfillThroughPage(ctx, req.provider);
+          break;
+      }
+      accountEmail = result.accountEmail ?? accountEmail;
+
+      // Gemini exposes the signed-in account only in the page chrome.
+      if (!accountEmail && req.provider === 'gemini') {
+        accountEmail = await frame
+          .evaluate(() => {
+            const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+            const candidates = Array.from(
+              document.querySelectorAll(
+                'button[aria-label*="Google Account"], a[aria-label*="Google Account"], [data-email]',
+              ),
+            );
+            for (const el of candidates) {
+              const attr = el.getAttribute('data-email') || el.getAttribute('aria-label') || '';
+              const m = attr.match(emailRegex);
+              if (m) return m[0].toLowerCase();
+            }
+            return undefined;
+          })
+          .catch(() => undefined);
+      }
+
+      return {
+        provider: req.provider,
+        accountEmail,
+        username: authInfo.username,
+        discoveredThreads: result.discovered,
+        threads: result.threads,
+      };
+    } finally {
+      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
+    }
+  }
+
+  private validateBackfillThreadsRequest(params: unknown): {
+    provider: ProviderType;
+    profilePath: string;
+    limit?: number;
+    skipSessionIds?: string[];
+    timeout?: number;
+  } {
+    const base = this.validateThreadsRequest(params, 'backfillThreads', false);
+    const obj = params as Record<string, unknown>;
+    let skipSessionIds: string[] | undefined;
+    if (obj.skipSessionIds !== undefined) {
+      if (
+        !Array.isArray(obj.skipSessionIds) ||
+        !obj.skipSessionIds.every(item => typeof item === 'string')
+      ) {
+        throw new RpcError(
+          JsonRpcErrorCode.InvalidParams,
+          'skipSessionIds must be an array of strings',
+        );
+      }
+      skipSessionIds = obj.skipSessionIds as string[];
+    }
+    return { ...base, skipSessionIds };
   }
 
   /**
@@ -1589,6 +1778,20 @@ export class AutomationRpcServer {
     const profileSession = usesManagedDefaultSession
       ? electronSession.defaultSession
       : electronSession.fromPath(electronSessionProfilePath);
+    const defaultProfilePath = resolveManagedExistingDirectoryChild(
+      chromiumProfilePath,
+      chromiumProfilePath,
+      'Default',
+    );
+    if (
+      defaultProfilePath !== null &&
+      resolve(defaultProfilePath) !== resolve(electronSessionProfilePath)
+    ) {
+      await primeLinuxChromiumCookiesIntoSession(
+        profileSession,
+        resolveManagedChromiumCookieDbPath(defaultProfilePath, chromiumProfilePath),
+      );
+    }
     await primeLinuxChromiumCookiesIntoSession(
       profileSession,
       resolveManagedChromiumCookieDbPath(electronSessionProfilePath, chromiumProfilePath),
@@ -1616,7 +1819,23 @@ export class AutomationRpcServer {
       },
     });
     window.setContentSize(width, height);
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    window.webContents.setWindowOpenHandler(() => ({
+      action: 'allow',
+      overrideBrowserWindowOptions: {
+        show: !headless,
+        width: Math.min(width, 640),
+        height: Math.min(height, 560),
+        useContentSize: true,
+        paintWhenInitiallyHidden: true,
+        webPreferences: {
+          session: profileSession,
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+          offscreen: headless,
+        },
+      },
+    }));
 
     const instance: BrowserAutomationInstance = {
       id: instanceId,
@@ -1624,12 +1843,18 @@ export class AutomationRpcServer {
       chromiumProfilePath,
       electronSession: profileSession,
       window,
+      childWindows: [],
       startedAt: new Date(),
       timeout,
       network: [],
       networkStartedAt: Date.now(),
       pendingRequests: new Map(),
     };
+
+    window.webContents.on('did-create-window', childWindow => {
+      childWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      instance.childWindows.push(childWindow);
+    });
 
     this.browserInstances.set(instanceId, instance);
     this.attachBrowserInstanceObservers(instance);
@@ -1970,6 +2195,7 @@ export class AutomationRpcServer {
             approvedUrl,
             operationTimeout(opts?.timeout),
             'navigation timed out',
+            opts?.waitUntil,
           );
           await this.installBrowserPageEventBridge(instance);
           return { url: webContents.getURL(), status: 200 };
@@ -2055,6 +2281,40 @@ export class AutomationRpcServer {
             ? `(${jsExprOrFn.toString()})(...${JSON.stringify(args)})`
             : String(jsExprOrFn);
         return runInPage<unknown>(`Promise.resolve(${source})`);
+      },
+      popups: async () => {
+        instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
+        return instance.childWindows.map((w, index) => ({
+          index,
+          url: w.webContents.getURL(),
+          title: typeof w.getTitle === 'function' ? w.getTitle() : '',
+        }));
+      },
+      evaluatePopup: async (
+        indexOrExpr: number | string | ((...args: unknown[]) => unknown),
+        maybeExpr?: string | ((...args: unknown[]) => unknown),
+        ...args: unknown[]
+      ) => {
+        instance.childWindows = instance.childWindows.filter(w => !w.isDestroyed());
+        const index =
+          typeof indexOrExpr === 'number' ? indexOrExpr : instance.childWindows.length - 1;
+        const expr = typeof indexOrExpr === 'number' ? maybeExpr : indexOrExpr;
+        const popup = instance.childWindows[index];
+        if (!popup || popup.isDestroyed()) {
+          throw browserError('SELECTOR_NOT_FOUND', `popup window not found at index ${index}`);
+        }
+        const source =
+          typeof expr === 'function'
+            ? `(${expr.toString()})(...${JSON.stringify(args)})`
+            : String(expr);
+        try {
+          return await popup.webContents.executeJavaScript(`Promise.resolve(${source})`, true);
+        } catch (error) {
+          throw browserError(
+            errorCodeFromMessage(error, 'EVAL_ERROR'),
+            error instanceof Error ? error.message : String(error),
+          );
+        }
       },
       fetch: async (url: string, init?: RequestInit) => {
         const approvedUrl = validateAutomationFetchUrl(url);
@@ -2239,14 +2499,42 @@ export class AutomationRpcServer {
     url: string,
     timeoutMs: number,
     timeoutMessage: string,
+    waitUntil?: string,
   ): Promise<void> {
+    const webContents = instance.window.webContents;
     let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    let domReady = false;
+    let resolveEarly: (() => void) | undefined;
+    const waitForDomOnly = waitUntil === 'domcontentloaded' || waitUntil === 'commit';
+    const onDomReady = (): void => {
+      domReady = true;
+      resolveEarly?.();
+    };
+    webContents.on('dom-ready', onDomReady);
     try {
-      await Promise.race([
-        instance.window.loadURL(url),
-        new Promise<never>((_, reject) => {
+      const loadPromise = instance.window.loadURL(url).catch(async (error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        const errno = (error as { errno?: number } | null)?.errno;
+        if (errno === -3 || message.includes('ERR_ABORTED')) {
+          if (domReady) {
+            return;
+          }
+          await new Promise<void>(resolve => {
+            resolveEarly = resolve;
+          });
+          return;
+        }
+        throw error;
+      });
+      const candidates: Promise<void>[] = [
+        loadPromise,
+        new Promise<void>((resolve, reject) => {
           timeoutHandle = setTimeout(
             () => {
+              if (domReady) {
+                resolve();
+                return;
+              }
               if (!instance.window.isDestroyed()) {
                 instance.window.webContents.stop();
               }
@@ -2255,11 +2543,24 @@ export class AutomationRpcServer {
             Math.max(1, timeoutMs),
           );
         }),
-      ]);
+      ];
+      if (waitForDomOnly) {
+        candidates.push(
+          new Promise<void>(resolve => {
+            if (domReady) {
+              resolve();
+              return;
+            }
+            resolveEarly = resolve;
+          }),
+        );
+      }
+      await Promise.race(candidates);
     } finally {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);
       }
+      webContents.removeListener('dom-ready', onDomReady);
     }
   }
 
@@ -2339,14 +2640,18 @@ export class AutomationRpcServer {
     // via `AH_BROWSER_HEADED=1` to run on the nested display the automation
     // process already inherits (WAYLAND_DISPLAY / XDG_RUNTIME_DIR). Default stays
     // headless so a normal invocation needs no display.
-    const headed = process.env.AH_BROWSER_HEADED === '1';
+    const headed =
+      process.env.AH_BROWSER_HEADED === '1' ||
+      (process.platform === 'linux' &&
+        Boolean(process.env.WAYLAND_DISPLAY) &&
+        process.env.AH_BROWSER_HEADED !== '0');
 
     // `--password-store=basic` matches the login flow so Chromium does not block
     // on a system keyring; the next two suppress first-run/default-browser
     // interstitials. Headed on Wayland needs the Ozone platform explicitly,
     // otherwise Chromium tries X11 and aborts with "Missing X server".
     const args = ['--password-store=basic', '--no-first-run', '--no-default-browser-check'];
-    if (headed) {
+    if (headed && process.platform === 'linux' && process.env.WAYLAND_DISPLAY) {
       args.push('--ozone-platform=wayland', '--enable-features=UseOzonePlatform');
     }
 
@@ -2362,6 +2667,7 @@ export class AutomationRpcServer {
     });
 
     try {
+      await primePlaywrightContextCookiesFromManagedProfile(context, directive.userDataDir);
       const page = context.pages()[0] ?? (await context.newPage());
       // Apply the same stealth/visibility init script the Electron path uses so
       // navigator.webdriver stealth and Page Visibility spoofing are consistent.
@@ -3397,6 +3703,13 @@ export class AutomationRpcServer {
       clearTimeout(instance.timeoutHandle);
     }
 
+    for (const childWindow of instance.childWindows) {
+      if (!childWindow.isDestroyed()) {
+        childWindow.close();
+      }
+    }
+    instance.childWindows = [];
+
     if (!instance.window.isDestroyed()) {
       instance.window.close();
     }
@@ -3443,6 +3756,16 @@ export class AutomationRpcServer {
 
     this.isShuttingDown = true;
 
+    // Closing browser sessions can stall (a wedged renderer, a CDP call that
+    // never settles). Bound the whole shutdown so a lost parent can never leave
+    // this process behind; `app.quit()` below normally wins the race.
+    armShutdownDeadline(this.shutdownDeadlineMs, () => {
+      this.stdio.writeDiagnostic(
+        `[AutomationRpcServer] graceful shutdown exceeded ${this.shutdownDeadlineMs}ms; forcing exit`,
+      );
+      this.exitProcess(SHUTDOWN_DEADLINE_EXIT_CODE);
+    });
+
     // Close readline interface
     if (this.readline) {
       this.readline.close();
@@ -3468,7 +3791,10 @@ export class AutomationRpcServer {
       }
     }
 
-    // Notify about shutdown
+    // Notify about shutdown (sendNotification drops it when the parent is
+    // gone). The stream error listeners stay attached until exit: this write
+    // may still fail asynchronously if the parent exits right after
+    // requesting shutdown.
     this.sendNotification('shutdown', {});
 
     // Quit the app
@@ -4096,7 +4422,7 @@ function resolveAgentBrowserProfilePath(profilePath: string): string {
   const baseDir = resolveAgentBrowserProfilesBaseDir();
   const resolvedProfilePath = resolve(profilePath);
   const profileName = assertDirectProfileChild(baseDir, resolvedProfilePath);
-  if (!PROFILE_NAME_PATTERN.test(profileName)) {
+  if (!PROFILE_NAME_PATTERN.test(profileName) || profileName.includes('..')) {
     throw new RpcError(
       JsonRpcErrorCode.InvalidParams,
       'profilePath must resolve to a valid Agent Browser Profile name',
@@ -4171,27 +4497,40 @@ function readSqliteCookieRowCount(cookieDbPath: string): number | null {
     return null;
   }
   const DatabaseSync = loadDatabaseSyncCtor();
-  if (!DatabaseSync) {
-    return null;
+  if (DatabaseSync) {
+    try {
+      const db = new DatabaseSync(cookieDbPath, { readOnly: true });
+      try {
+        const row = db.prepare('SELECT COUNT(*) AS count FROM cookies').get() as
+          | { count: number }
+          | undefined;
+        return row?.count ?? 0;
+      } finally {
+        db.close();
+      }
+    } catch {
+      return null;
+    }
   }
 
   try {
-    const db = new DatabaseSync(cookieDbPath, { readOnly: true });
-    try {
-      const row = db.prepare('SELECT COUNT(*) AS count FROM cookies').get() as
-        | { count: number }
-        | undefined;
-      return row?.count ?? 0;
-    } finally {
-      db.close();
+    const out = execFileSync(
+      'sqlite3',
+      ['-json', cookieDbPath, 'SELECT COUNT(*) AS count FROM cookies'],
+      { encoding: 'utf8', timeout: 5000 },
+    ).trim();
+    if (!out) {
+      return 0;
     }
+    const parsed = JSON.parse(out) as Array<{ count?: number }>;
+    return Number(parsed[0]?.count ?? 0);
   } catch {
     return null;
   }
 }
 
 function decryptLinuxBasicChromiumCookieValue(encryptedHex: string): string | null {
-  if (!encryptedHex) {
+  if (!encryptedHex || process.platform !== 'linux') {
     return null;
   }
 
@@ -4212,60 +4551,132 @@ function decryptLinuxBasicChromiumCookieValue(encryptedHex: string): string | nu
   return value.toString('utf8');
 }
 
+function mapRawCookieRows(rows: Record<string, unknown>[]): ChromiumCookieRow[] {
+  return rows.map(row => ({
+    hostKey: String(row.hostKey ?? ''),
+    name: String(row.name ?? ''),
+    path: String(row.path ?? '/'),
+    isSecure: Boolean(row.isSecure),
+    isHttpOnly: Boolean(row.isHttpOnly),
+    expiresUtc: BigInt(String(row.expiresUtc ?? '0')),
+    hasExpires: Boolean(row.hasExpires),
+    value: String(row.value ?? ''),
+    encryptedValueHex: String(row.encryptedValueHex ?? ''),
+    sameSite:
+      row.sameSite !== undefined && row.sameSite !== null ? Number(row.sameSite) : undefined,
+  }));
+}
+
+function electronSameSiteFromChromium(
+  sameSite: number | undefined,
+): 'unspecified' | 'no_restriction' | 'lax' | 'strict' | undefined {
+  switch (sameSite) {
+    case 0:
+      return 'no_restriction';
+    case 1:
+      return 'lax';
+    case 2:
+      return 'strict';
+    case -1:
+      return 'unspecified';
+    default:
+      return undefined;
+  }
+}
+
+function playwrightSameSiteFromChromium(
+  sameSite: number | undefined,
+): 'None' | 'Lax' | 'Strict' | undefined {
+  switch (sameSite) {
+    case 0:
+      return 'None';
+    case 1:
+      return 'Lax';
+    case 2:
+      return 'Strict';
+    default:
+      return undefined;
+  }
+}
+
 function readLinuxChromiumCookieRows(cookieDbPath: string): ChromiumCookieRow[] {
   if (!isReasonableChromiumCookieDb(cookieDbPath)) {
     return [];
   }
+  const sqlWithSameSite = [
+    'SELECT',
+    'host_key AS hostKey,',
+    'name,',
+    'path,',
+    'is_secure AS isSecure,',
+    'is_httponly AS isHttpOnly,',
+    'CAST(expires_utc AS TEXT) AS expiresUtc,',
+    'has_expires AS hasExpires,',
+    'value,',
+    'hex(encrypted_value) AS encryptedValueHex,',
+    'samesite AS sameSite',
+    'FROM cookies',
+    `LIMIT ${MAX_CHROMIUM_COOKIE_ROWS}`,
+  ].join(' ');
+  const sqlFallback = [
+    'SELECT',
+    'host_key AS hostKey,',
+    'name,',
+    'path,',
+    'is_secure AS isSecure,',
+    'is_httponly AS isHttpOnly,',
+    'CAST(expires_utc AS TEXT) AS expiresUtc,',
+    'has_expires AS hasExpires,',
+    'value,',
+    'hex(encrypted_value) AS encryptedValueHex',
+    'FROM cookies',
+    `LIMIT ${MAX_CHROMIUM_COOKIE_ROWS}`,
+  ].join(' ');
+
   const DatabaseSync = loadDatabaseSyncCtor();
-  if (!DatabaseSync) {
-    return [];
+  if (DatabaseSync) {
+    try {
+      const db = new DatabaseSync(cookieDbPath, { readOnly: true });
+      try {
+        try {
+          const rows = db.prepare(sqlWithSameSite).all() as Record<string, unknown>[];
+          return mapRawCookieRows(rows);
+        } catch {
+          const rows = db.prepare(sqlFallback).all() as Record<string, unknown>[];
+          return mapRawCookieRows(rows);
+        }
+      } finally {
+        db.close();
+      }
+    } catch {
+      return [];
+    }
   }
 
-  try {
-    const db = new DatabaseSync(cookieDbPath, { readOnly: true });
+  for (const sql of [sqlWithSameSite, sqlFallback]) {
     try {
-      const rows = db
-        .prepare(
-          [
-            'SELECT',
-            'host_key AS hostKey,',
-            'name,',
-            'path,',
-            'is_secure AS isSecure,',
-            'is_httponly AS isHttpOnly,',
-            'CAST(expires_utc AS TEXT) AS expiresUtc,',
-            'has_expires AS hasExpires,',
-            'value,',
-            'hex(encrypted_value) AS encryptedValueHex',
-            'FROM cookies',
-            `LIMIT ${MAX_CHROMIUM_COOKIE_ROWS}`,
-          ].join(' '),
-        )
-        .all() as Record<string, unknown>[];
-      return rows.map(row => ({
-        hostKey: String(row.hostKey ?? ''),
-        name: String(row.name ?? ''),
-        path: String(row.path ?? '/'),
-        isSecure: Boolean(row.isSecure),
-        isHttpOnly: Boolean(row.isHttpOnly),
-        expiresUtc: BigInt(String(row.expiresUtc ?? '0')),
-        hasExpires: Boolean(row.hasExpires),
-        value: String(row.value ?? ''),
-        encryptedValueHex: String(row.encryptedValueHex ?? ''),
-      }));
-    } finally {
-      db.close();
+      const out = execFileSync('sqlite3', ['-json', cookieDbPath, sql], {
+        encoding: 'utf8',
+        timeout: 5000,
+        maxBuffer: 32 * 1024 * 1024,
+      }).trim();
+      if (!out) {
+        return [];
+      }
+      const rows = JSON.parse(out) as Record<string, unknown>[];
+      return Array.isArray(rows) ? mapRawCookieRows(rows) : [];
+    } catch {
+      // Fall back to query without samesite if column does not exist
     }
-  } catch {
-    return [];
   }
+  return [];
 }
 
 async function primeLinuxChromiumCookiesIntoSession(
   profileSession: Session,
   cookieDbPath: string,
 ): Promise<void> {
-  if (process.platform !== 'linux' || typeof profileSession.cookies?.set !== 'function') {
+  if (typeof profileSession.cookies?.set !== 'function') {
     return;
   }
 
@@ -4308,16 +4719,28 @@ async function primeLinuxChromiumCookiesIntoSession(
       continue;
     }
 
+    const isHostPrefix = row.name.startsWith('__Host-');
+    const isSecurePrefix = row.name.startsWith('__Secure-');
+    const effectiveSecure = row.isSecure || isHostPrefix || isSecurePrefix;
+    const effectivePath = isHostPrefix ? '/' : row.path || '/';
+    const rawSameSite = electronSameSiteFromChromium(row.sameSite);
+    const sameSite =
+      rawSameSite === 'no_restriction' && !effectiveSecure ? 'unspecified' : rawSameSite;
     await profileSession.cookies
       .set({
-        url: cookieUrlForChromiumRow(row),
+        url: cookieUrlForChromiumRow({
+          ...row,
+          isSecure: effectiveSecure,
+          path: effectivePath,
+        }),
         name: row.name,
         value,
-        domain: row.hostKey.startsWith('.') ? row.hostKey : undefined,
-        path: row.path,
-        secure: row.isSecure,
+        domain: !isHostPrefix && row.hostKey.startsWith('.') ? row.hostKey : undefined,
+        path: effectivePath,
+        secure: effectiveSecure,
         httpOnly: row.isHttpOnly,
         expirationDate: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : undefined,
+        ...(sameSite !== undefined ? { sameSite } : {}),
       })
       .catch(error => {
         writeProtocolSafeDiagnostic(
@@ -4330,6 +4753,112 @@ async function primeLinuxChromiumCookiesIntoSession(
     await profileSession.cookies.flushStore();
   } catch {
     // Best effort only; the in-memory session jar is enough for verifyLogin.
+  }
+}
+
+async function primePlaywrightContextCookiesFromManagedProfile(
+  context: BrowserContext,
+  userDataDir: string,
+): Promise<void> {
+  if (typeof context.addCookies !== 'function') {
+    return;
+  }
+  const candidatePaths = [
+    join(userDataDir, 'Default', 'Network', 'Cookies'),
+    join(userDataDir, 'Default', 'Cookies'),
+    join(userDataDir, 'Network', 'Cookies'),
+    join(userDataDir, 'Cookies'),
+  ].filter(p => existsSync(p));
+  if (candidatePaths.length === 0) {
+    return;
+  }
+  const mergedRows = new Map<string, ChromiumCookieRow>();
+  for (const cookieDbPath of candidatePaths) {
+    for (const rawRow of readLinuxChromiumCookieRows(cookieDbPath)) {
+      let resolvedValue = rawRow.value;
+      if (!resolvedValue && rawRow.encryptedValueHex) {
+        try {
+          resolvedValue = decryptLinuxBasicChromiumCookieValue(rawRow.encryptedValueHex) ?? '';
+        } catch {
+          resolvedValue = '';
+        }
+      }
+      const row: ChromiumCookieRow = { ...rawRow, value: resolvedValue };
+      const key = `${row.hostKey}\0${row.name}\0${row.path}`;
+      const existing = mergedRows.get(key);
+      if (
+        !existing ||
+        (row.value && !existing.value) ||
+        (Boolean(row.value) === Boolean(existing.value) && row.expiresUtc >= existing.expiresUtc)
+      ) {
+        mergedRows.set(key, row);
+      }
+    }
+  }
+  const cookiesToAdd: Array<{
+    name: string;
+    value: string;
+    domain?: string;
+    path?: string;
+    url?: string;
+    expires?: number;
+    httpOnly?: boolean;
+    secure?: boolean;
+    sameSite?: 'Strict' | 'Lax' | 'None';
+  }> = [];
+
+  for (const row of mergedRows.values()) {
+    if (row.hasExpires && isExpiredChromiumCookie(row.expiresUtc)) {
+      continue;
+    }
+    if (!isValidChromiumCookieName(row.name) || !isValidChromiumCookieHost(row.hostKey)) {
+      continue;
+    }
+    const value = row.value;
+    if (!value || Buffer.byteLength(value, 'utf8') > MAX_CHROMIUM_COOKIE_VALUE_BYTES) {
+      continue;
+    }
+    const isHostPrefix = row.name.startsWith('__Host-');
+    const isSecurePrefix = row.name.startsWith('__Secure-');
+    const effectiveSecure = row.isSecure || isHostPrefix || isSecurePrefix;
+    const rawSameSite = playwrightSameSiteFromChromium(row.sameSite);
+    const sameSite = rawSameSite === 'None' && !effectiveSecure ? undefined : rawSameSite;
+    if (isHostPrefix) {
+      cookiesToAdd.push({
+        name: row.name,
+        value,
+        url: cookieUrlForChromiumRow({ ...row, isSecure: true, path: '/' }),
+        expires: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : -1,
+        httpOnly: row.isHttpOnly,
+        secure: true,
+        ...(sameSite !== undefined ? { sameSite } : {}),
+      });
+    } else {
+      cookiesToAdd.push({
+        name: row.name,
+        value,
+        domain: row.hostKey,
+        path: row.path || '/',
+        expires: row.hasExpires ? chromiumUtcToUnixSeconds(row.expiresUtc) : -1,
+        httpOnly: row.isHttpOnly,
+        secure: effectiveSecure,
+        ...(sameSite !== undefined ? { sameSite } : {}),
+      });
+    }
+  }
+
+  if (cookiesToAdd.length > 0) {
+    try {
+      await context.addCookies(cookiesToAdd);
+    } catch {
+      for (const cookie of cookiesToAdd) {
+        await context.addCookies([cookie]).catch(error => {
+          writeProtocolSafeDiagnostic(
+            `[AutomationRpcServer] Failed to prime Playwright cookie ${cookie.name}: ${formatUnknownError(error)}`,
+          );
+        });
+      }
+    }
   }
 }
 
@@ -4739,8 +5268,10 @@ export class RpcError extends Error {
  *
  * This is the main entry point for automation mode.
  */
-export async function startAutomationRpcServer(): Promise<AutomationRpcServer> {
-  const server = new AutomationRpcServer();
+export async function startAutomationRpcServer(
+  options: AutomationRpcServerOptions = {},
+): Promise<AutomationRpcServer> {
+  const server = new AutomationRpcServer(options);
   await server.start();
   return server;
 }

@@ -76,6 +76,7 @@ Local Mode persists metadata in an embedded SQLite database (`state.db`) located
   - `tasks`: Task definitions, status, targets, and spend ceilings.
   - `sessions`: Session instances, execution handles, and liveness states (`Live`, `Dormant`, `Resuming`).
   - `recordings_index`: Catalog of session recording files, event counts, byte sizes, and timestamps.
+  - `chat_sessions`, `chat_blind_index`, `chat_fts_snapshots`, `chat_backfill_cursors`, `chat_history_meta`: Unified encrypted session & chat history store (`zstd` + key-committing AEAD payloads and HMAC-SHA-256 blind token/trigram index) covering both coding sessions (`session_kind = 'coding'`) and interactive/backfilled chat sessions (`session_kind = 'chat'`; see [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md)).
   - `credentials`: Local encrypted credentials and API tokens.
   - `suggestions`: Pending and resolved agent suggestions and human answers.
 
@@ -94,13 +95,13 @@ All runtime activity within the local daemon flows through a unified in-memory e
 
 ### 3.4 Recording Engine (`ah-recorder`)
 
-Every local session is recorded with byte-perfect fidelity:
+Every local session is recorded with byte-perfect fidelity and encrypted at rest:
 
 - **Session Event Log**: Stored at `<recordings_dir>/<session_id>/events.ahr`.
-- **Raw PTY Stream**: Stored at `<recordings_dir>/<session_id>/recording.ahr` (compressed via Brotli).
-- **Index Synchronization**: The daemon updates `recordings_index` in SQLite upon frame ingestion, enabling fast session hydration and catch-up during TUI connection.
+- **Raw PTY Stream**: Stored at `<recordings_dir>/<session_id>/recording.ahr` (compressed via Brotli into `AHRC` blocks and sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`, with transparent read passthrough for legacy `AHRC` files).
+- **Index Synchronization & Unified Search**: The daemon updates `recordings_index` in SQLite upon frame ingestion and indexes normalized prompts, turns, and command summaries into `EncryptedChatHistoryStore` (`session_kind = 'coding'`), enabling fast session hydration and unified keyword search across coding and chat sessions.
 
-See [`ah-agent-record.md`](ah-agent-record.md) for recording details.
+See [`ah-agent-record.md`](ah-agent-record.md) and [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md) for recording and encryption details.
 
 ### 3.5 Local Agent Execution
 

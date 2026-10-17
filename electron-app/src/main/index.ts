@@ -3,13 +3,14 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, ipcMain, shell } from 'electron';
 import { join, dirname, resolve } from 'path';
 import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
 import Store from 'electron-store';
 import { automationShell } from './browser-automation/automation-shell';
 import { resolveManagedAutomationUserDataDir, startAutomationRpcServer } from './automation-rpc';
+import { AutomationStdioLink, installAutomationCrashHandlers } from './automation-stdio';
 import {
   startAhWebui,
   stopAhWebui,
@@ -51,6 +52,7 @@ import {
 // import { buildInfo, longVersionString } from './build-info';
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
+import { routeWindowOpensToBrowser } from './external-links';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -188,6 +190,28 @@ function clearStaleDevToolsActivePort(userDataDir: string): void {
   }
 }
 
+// Automation mode is a headless child of `ah`, speaking JSON-RPC over stdio.
+// Install the parent-link supervision first: an uncaught exception would
+// otherwise raise Electron's modal error dialog, which nobody can dismiss and
+// which keeps the process alive after its parent is gone. The crash log lands
+// in the automation profile's userData once that path is resolved below.
+let automationStdio: AutomationStdioLink | null = null;
+let automationCrashLogPath: string | null = null;
+let automationEarlyExitUnsubscribe: (() => void) | null = null;
+if (isAutomationMode) {
+  const stdio = new AutomationStdioLink();
+  automationStdio = stdio;
+  installAutomationCrashHandlers({
+    link: stdio,
+    exit: code => app.exit(code),
+    logFilePath: () => automationCrashLogPath,
+  });
+  // Until the RPC server subscribes (after app.whenReady), losing the parent
+  // simply ends the process.
+  automationEarlyExitUnsubscribe = stdio.onParentGone(() => app.exit(0));
+  stdio.attach();
+}
+
 // In automation mode, set userData from --profile-path early (before app.whenReady)
 // so that Chromium's DevToolsActivePort file is created in the profile directory.
 // This is needed for CDP self-connection via --remote-debugging-port=0.
@@ -223,14 +247,21 @@ if (isAutomationMode) {
   //      Chromium that performed the login. Present a plain Chrome UA instead.
   app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
   const chromeMajor = process.versions.chrome?.split('.')[0] ?? '131';
+  const uaPlatform =
+    process.platform === 'darwin'
+      ? 'Macintosh; Intel Mac OS X 10_15_7'
+      : process.platform === 'win32'
+        ? 'Windows NT 10.0; Win64; x64'
+        : 'X11; Linux x86_64';
   app.userAgentFallback =
-    `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) ` +
+    `Mozilla/5.0 (${uaPlatform}) AppleWebKit/537.36 (KHTML, like Gecko) ` +
     `Chrome/${chromeMajor}.0.0.0 Safari/537.36`;
 
   const profilePath = getProfilePathFromArgs();
   if (profilePath) {
     const userDataDir = resolveManagedAutomationUserDataDir(profilePath);
     app.setPath('userData', userDataDir);
+    automationCrashLogPath = join(userDataDir, 'automation-main-errors.log');
     clearStaleDevToolsActivePort(userDataDir);
   }
 }
@@ -329,6 +360,11 @@ function createMainWindow(): void {
     },
     show: false, // Don't show until ready-to-show
   });
+
+  // Links the WebUI opens in a new window (transcript citations, "Open in
+  // provider") go to the system browser. This replaces the deny-all handler
+  // the `web-contents-created` hook installed, for this window only.
+  routeWindowOpensToBrowser(mainWindow.webContents, url => shell.openExternal(url));
 
   // Restore maximized state
   if (windowState?.isMaximized) {
@@ -878,7 +914,11 @@ app.whenReady().then(async () => {
 
     // Start the JSON-RPC server over stdio
     try {
-      await startAutomationRpcServer();
+      // The server takes over the parent-gone handling (graceful, bounded
+      // shutdown of its browser sessions) from the early-exit fallback.
+      automationEarlyExitUnsubscribe?.();
+      automationEarlyExitUnsubscribe = null;
+      await startAutomationRpcServer({ stdio: automationStdio ?? undefined });
       // Server is now running and listening on stdin
     } catch (error) {
       console.error('[Automation Mode] Failed to start RPC server:', error);

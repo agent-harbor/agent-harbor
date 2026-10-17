@@ -30,6 +30,7 @@ export const grokSelectors = {
    * Grok uses a contenteditable div with aria-label for the input field.
    */
   input: selector('div[role="textbox"][aria-label="Ask Grok anything"]')
+    .withFallback('div[role="combobox"][aria-label="Ask Grok anything"]')
     .withFallback('[contenteditable="true"]')
     .withFallback('[data-testid="prompt-textarea"]')
     .withDescription('Main prompt input (contenteditable)'),
@@ -40,6 +41,7 @@ export const grokSelectors = {
    */
   submit: selector('button[aria-label="Submit"]')
     .withFallback('[data-testid="send-button"]')
+    .withFallback('button[type="submit"]')
     .withFallback('button:has-text("Submit")')
     .withDescription('Submit message button'),
 
@@ -56,6 +58,7 @@ export const grokSelectors = {
    * Contains the response content from Grok.
    */
   responseContainer: selector('[data-message-role="assistant"]')
+    .withFallback('[data-testid="assistant-message"]')
     .withFallback('.grok-response')
     .withFallback('[data-testid="response-container"]')
     .withDescription('Grok response container'),
@@ -147,10 +150,11 @@ export const grokHistorySelectors = {
   /**
    * Individual chat item in the sidebar.
    * Each represents a conversation.
-   * Grok uses /chat/{id} URLs.
+   * Grok uses /chat/{id} or /c/{id} URLs.
    */
   chatItem: selector('[data-testid="conversation-item"]')
     .withFallback('a[href^="/chat/"]')
+    .withFallback('a[href^="/c/"]')
     .withDescription('Individual chat item in sidebar'),
 
   /**
@@ -158,6 +162,7 @@ export const grokHistorySelectors = {
    * Creates a fresh conversation.
    */
   newChat: selector('[data-testid="new-chat-button"]')
+    .withFallback('[data-testid="new-chat"]')
     .withFallback('a[href="/"]')
     .withFallback('button:has-text("New chat")')
     .withDescription('New chat button'),

@@ -30,6 +30,8 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import responder as live
+
 AGENTS = {
     "claude": ["claude-code-acp"],
     "codex": ["codex-acp"],
@@ -231,7 +233,75 @@ def last_user_text(messages):
     return " ".join(text for text in reversed(trailing) if text)
 
 
-def make_handler(agent):
+def conversation(messages):
+    """The request's user/assistant turns as alternating text messages."""
+    out = []
+    for message in messages:
+        role = message.get("role")
+        if role not in ("user", "assistant"):
+            continue  # the client's own system prompt; the responder has its own
+        text = message_text(message).strip()
+        if not text:
+            continue
+        if out and out[-1]["role"] == role:
+            out[-1]["content"] += " " + text
+        else:
+            out.append({"role": role, "content": text})
+    while out and out[0]["role"] != "user":
+        out.pop(0)
+    return out
+
+
+class Brain:
+    """The agent, optionally behind a live responder."""
+
+    def __init__(self, agent, responder, name, cwd):
+        self.agent = agent
+        self.responder = responder
+        self.lock = threading.Lock()
+        repos = sorted(d for d in os.listdir(cwd) if os.path.isdir(os.path.join(cwd, d)) and not d.startswith("."))
+        self.system = live.system_prompt(name, cwd, repos)
+
+    def respond(self, messages, text):
+        """Yield the spoken reply to the user's latest words, `text`."""
+        if self.responder is None:
+            yield from self.agent.turn(text)
+            return
+        started = time.time()
+        task, said = None, False
+        # One responder generation at a time: an interrupted turn's generator
+        # stops at its next chunk, so the next turn waits only briefly.
+        with self.lock:
+            first = None
+            prefill = live.ROUTE if self.responder.prefills else ""
+            reply = self.responder.stream(self.system, conversation(messages), prefill=prefill)
+            if prefill:
+                reply = itertools.chain([prefill], reply)
+            for kind, value in live.split_decision(reply):
+                if first is None:
+                    first = time.time() - started
+                    log(f"responder first output in {first:.2f}s")
+                if kind == "agent":
+                    task = value
+                    log(f"responder hands to the agent: {task!r}")
+                else:
+                    said = True
+                    yield value
+        if task is None:
+            return
+        if not said:
+            yield "Let me check."
+        yield " "
+        agent_started = time.time()
+        first_agent = None
+        for piece in self.agent.turn(f"{task}\n\n(The user said: \"{text}\")"):
+            if first_agent is None:
+                first_agent = time.time() - agent_started
+                log(f"agent first words {first_agent:.2f}s after the hand-off")
+            yield piece
+
+
+def make_handler(brain):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -256,15 +326,19 @@ def make_handler(agent):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
             text = last_user_text(body.get("messages", []))
-            if not text.strip():
-                self._json(400, {"error": {"message": "no user message"}})
-                return
             started = time.time()
-            log(f"user: {text!r}")
+            if not text.strip():
+                # Turn detection can end a "turn" on noise that transcribes to
+                # nothing. An error here makes clients (Pipecat) give up on the
+                # LLM for good, so answer with an empty reply instead.
+                log("empty user turn: replying with nothing")
+                text = None
+            else:
+                log(f"user: {text!r}")
             if self.path.endswith("/chat/completions"):
                 self._openai(body, text, started)
             elif self.path.endswith("/messages"):
-                reply = "".join(agent.turn(text))
+                reply = "".join(brain.respond(body.get("messages", []), text) if text is not None else iter(()))
                 log(f"reply in {time.time() - started:.2f}s: {reply!r}")
                 self._json(200, {
                     "id": f"msg_{uuid.uuid4().hex}",
@@ -289,8 +363,11 @@ def make_handler(agent):
                     "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
                 }
 
+            def pieces():
+                return brain.respond(body.get("messages", []), text) if text is not None else iter(())
+
             if not body.get("stream"):
-                reply = "".join(agent.turn(text))
+                reply = "".join(pieces())
                 self._json(200, {
                     "id": completion_id,
                     "object": "chat.completion",
@@ -314,7 +391,7 @@ def make_handler(agent):
             reply = []
             try:
                 send(json.dumps(chunk({"role": "assistant", "content": ""})))
-                for piece in agent.turn(text):
+                for piece in pieces():
                     if first is None:
                         first = time.time() - started
                     reply.append(piece)
@@ -325,7 +402,7 @@ def make_handler(agent):
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError):
                 # The client hung up (barge-in): stop the agent's turn too.
-                agent.cancel()
+                brain.agent.cancel()
             log(f"reply first chunk {first if first is None else round(first, 2)}s, "
                 f"total {time.time() - started:.2f}s: {''.join(reply)!r}")
 
@@ -337,6 +414,10 @@ def main():
     parser.add_argument("--agent", choices=sorted(AGENTS), default="claude")
     parser.add_argument("--cwd", default=os.path.expanduser("~/ah/dev"), help="workspace the agent works in")
     parser.add_argument("--port", type=int, default=8787)
+    parser.add_argument("--responder", default="local",
+                        help="live responder in front of the agent: local[:mlx-model], anthropic[:model], "
+                             "openai:model[@base-url], or none (the agent answers every turn itself)")
+    parser.add_argument("--name", default="Harbor", help="the Manager's name, as the responder calls itself")
     parser.add_argument("--model", help="model for the agent, e.g. haiku or sonnet (Claude: ANTHROPIC_MODEL)")
     parser.add_argument("--allow-all", action="store_true",
                         help="let the agent edit files and run commands without asking (default: read-only tools only)")
@@ -348,10 +429,16 @@ def main():
         # take their own settings.
         env["ANTHROPIC_MODEL"] = args.model
     agent = AcpAgent(AGENTS[args.agent], args.cwd, args.allow_all, env)
+    responder = None if args.responder == "none" else live.make_responder(args.responder)
+    if responder is not None:
+        started = time.time()
+        warm = "".join(responder.stream("Reply with one word.", [{"role": "user", "content": "Ready?"}], max_tokens=4))
+        log(f"live responder {args.responder} ({responder.model_id}) warm in {time.time() - started:.1f}s: {warm.strip()!r}")
     agent.start(args.cwd)
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(agent))
+    brain = Brain(agent, responder, args.name, args.cwd)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(brain))
     log(f"{args.agent} brain on http://127.0.0.1:{args.port}/v1 (cwd {args.cwd}, "
-        f"{'all tools' if args.allow_all else 'read-only tools'})")
+        f"{'all tools' if args.allow_all else 'read-only tools'}, responder {args.responder})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

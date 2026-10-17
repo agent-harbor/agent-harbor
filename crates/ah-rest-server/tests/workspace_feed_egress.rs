@@ -49,7 +49,11 @@ use ah_local_db::{Database, PoolConfig, WorkspaceFeedStore};
 use ah_rest_server::outbound_address::{HostResolver, OutboundAllowList};
 use ah_rest_server::workspace_feed::{CommitProducer, RepositoryUrlPolicy, TrackedRepository};
 use failure_log::FailureLog;
-use git_http_server::{GitHttpServer, ServerOptions, bare_repository, push_commit};
+use git_http_server::{GitHttpServer, ServerOptions, bare_repository};
+// Only the Linux-gated sandbox cell pushes a commit; ungated, the import is
+// unused on macOS and `-D warnings` fails the test build there.
+#[cfg(target_os = "linux")]
+use git_http_server::push_commit;
 
 const ORG: &str = "00000000-0000-0000-0000-000000000000";
 

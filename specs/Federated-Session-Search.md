@@ -159,12 +159,12 @@ data: {"total_hits":3,"completed_nodes":4,"timed_out_nodes":0,"elapsed_ms":142}
 
 ### 3.2 Tier 1: Client / Local Daemon to Local Node & Upstream Servers
 
-The developer issues a search from the CLI (`ah search --sessions <query>`, `ah session search <query>`), the TUI filter bar, or WebUI. The request travels to the local resident daemon via the Unix domain socket or named pipe.
+The developer issues a search from the CLI (`ah search --sessions <query>`, `ah session search <query>`, `ah threads search <query>`), the TUI filter bar, Slint UI, or WebUI. The request travels to the local resident daemon via the Unix domain socket, named pipe, or local REST endpoint.
 
 The local daemon initiates parallel streaming searches across:
 
 1. **Local Node Provider**:
-   - **AH Native Search**: Queries local Agent Harbor sessions. When optional search indices are present (full-text SQLite FTS5 index and `ah-semantic-index` vector embeddings), it queries them for sub-millisecond candidate retrieval; otherwise, it falls back to standard SQLite session records.
+   - **Unified Encrypted AH Session & Chat History Search (`EncryptedChatHistoryStore`)**: Queries both local Agent Harbor **coding sessions** (`SessionKind::Coding`, indexed from `.ahr` recordings and supervised tasks) and **chat sessions** (`SessionKind::Chat`, interactive human chats, backfilled web threads from ChatGPT/Claude/Gemini/Grok, and `ah ask` consultations) using the HMAC-SHA-256 blind token/trigram index (`chat_blind_index`), encrypted warm BM25 snapshot (`chat_fts_snapshots`), and optional `ah-semantic-index` vector embeddings (see [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)), with `SessionKindFilter` (`All | Coding | Chat`) and `ChatOriginFilter` (`HumanOnly | AgentAskOnly | All`).
    - **Local Native Scanner**: Runs format-optimized scans across the local workstation's filesystem (`~/.claude/projects`, `~/.codex/sessions`, Goose SQLite, OpenCode multi-file, etc.).
 2. **Upstream Servers**:
    - Every connected upstream server in parallel over persistent HTTP/2 or HTTP/3 streaming connections (`GET /api/v1/search/sessions?stream=true`).
@@ -238,13 +238,13 @@ Local search (and executor search) is tailored to the exact storage format of ea
    - Scans session files in `~/.gemini/history/`, `~/.copilot/session-state/`, `~/.cursor/sessions/`.
    - Targets message arrays and user interaction objects.
 
-### 4.2 Agent Harbor Native Search & Optional Indices
+### 4.2 Agent Harbor Unified Encrypted Session & Chat History Index
 
-For native Agent Harbor sessions, local search leverages the optional search indices maintained by Agent Harbor:
+For managed Agent Harbor coding sessions and chat conversations, local search uses the **Unified Encrypted Session & Chat History Index** (`crates/ah-local-db/src/chat_history.rs`, specified in [`Encrypted-Chat-History-Database.md`](./Encrypted-Chat-History-Database.md)):
 
-1. **SQLite FTS5 Index**: When enabled in `ah-local-db`, full-text BM25 ranking is evaluated across all recorded session turns, prompt inputs, and tool outputs with sub-millisecond execution.
-2. **Semantic Vector Index**: When `ah-semantic-index` is enabled (see `specs/Semantic-Index.md`), semantic embeddings match conceptual queries (e.g. "auth failure retry loop") even when exact keywords differ.
-3. **Graceful Fallback**: If indices are not built or are temporarily disabled, search falls back directly to SQLite `sessions` metadata and turn text scans without error.
+1. **HMAC-SHA-256 Blind Index + Encrypted BM25 Ranking (`chat_sessions`, `chat_blind_index`, `chat_fts_snapshots`)**: Both coding sessions (`SessionKind::Coding`, populated from `.ahr` recordings and `SessionStore`) and chat sessions (`SessionKind::Chat`, populated from interactive chats, backfilled web threads, and `ah ask`) are `zstd`-compressed and sealed with key-committing AEAD (`AES-256-GCM` / `XChaCha20-Poly1305`) at rest, indexed via 128-bit keyed HMAC-SHA-256 word and trigram tokens (`K_idx`), and ranked with BM25 in memory after AEAD verification. Callers can filter by `SessionKindFilter` (`All`, `Coding`, `Chat`) and `ChatOriginFilter` (`HumanOnly`, `AgentAskOnly`, `All`).
+2. **Semantic Vector Index**: When `ah-semantic-index` is enabled (see `specs/Semantic-Index.md`), semantic embeddings match conceptual queries (e.g. "auth failure retry loop") even when exact keywords differ, with vector shards sealed under `K_fts` at rest.
+3. **Graceful Fallback**: If encrypted index snapshots are cold, Tier 1 (`chat_blind_index`) narrows candidates in $O(1)$ B-tree lookups and Tier 2 decrypts only matching candidate rows alongside standard `sessions` metadata.
 
 ---
 

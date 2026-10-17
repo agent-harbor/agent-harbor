@@ -7,6 +7,9 @@
 @source '../../shared/src';
 
 @import './styles/tom-select.css';
+/* Global, not imported by the component: the CSR build only links the client
+ * entry's stylesheet, so CSS imported from a route-level chunk never loads. */
+@import './components/markdown/markdown.css';
 
 /* =============================================================================
  * Semantic Color Tokens — Dark Theme (default)

@@ -82,20 +82,6 @@ fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(target_os = "macos")]
-async fn home_has_valid_oauth_credentials(home: &Path) -> bool {
-    for rel_path in credential_paths() {
-        let path = home.join(rel_path);
-        if let Ok(content) = tokio::fs::read_to_string(&path).await {
-            if is_valid_oauth_credentials_json(&content) {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
 async fn home_has_native_claude_config(home: &Path) -> bool {
     let path = home.join(".claude.json");
     let Ok(content) = tokio::fs::read_to_string(&path).await else {
@@ -115,7 +101,11 @@ async fn home_has_native_claude_config(home: &Path) -> bool {
             .is_some_and(|key| !key.trim().is_empty())
 }
 
-#[cfg(target_os = "macos")]
+// Since the managed home stopped projecting the developer's interactive login,
+// launch no longer materializes keychain credentials; only the projected-file
+// regression test still drives this path, so it is compiled for tests alone
+// (otherwise it is dead code on macOS and `-D warnings` fails the crate).
+#[cfg(all(target_os = "macos", test))]
 async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
     let mut cmd = Command::new("/usr/bin/security");
     cmd.args([
@@ -150,7 +140,11 @@ async fn retrieve_macos_keychain_credentials_json() -> Option<String> {
     is_valid_oauth_credentials_json(&json_str).then_some(json_str)
 }
 
-#[cfg(target_os = "macos")]
+// Since the managed home stopped projecting the developer's interactive login,
+// launch no longer materializes keychain credentials; only the projected-file
+// regression test still drives this path, so it is compiled for tests alone
+// (otherwise it is dead code on macOS and `-D warnings` fails the crate).
+#[cfg(all(target_os = "macos", test))]
 async fn materialize_macos_keychain_credentials(session_home: &Path) -> AgentResult<bool> {
     let json_str = if let Ok(path) = std::env::var(AH_CLAUDE_CREDENTIALS_JSON_FILE_ENV) {
         match fs::read_to_string(&path).await {

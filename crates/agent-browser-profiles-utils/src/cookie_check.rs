@@ -84,8 +84,53 @@ fn cookie_spec_for_service(service: &str) -> Option<ServiceCookieSpec> {
         }),
         "Grok" => Some(ServiceCookieSpec {
             host_keys: &[".x.com", "x.com", ".twitter.com", ".grok.com", "grok.com"],
-            session_cookie_names: &["auth_token", "ct0"],
+            session_cookie_names: &["auth_token", "ct0", "sso", "sso-rw"],
             min_matches: 1,
+        }),
+        "Gmail" => Some(ServiceCookieSpec {
+            host_keys: &[".google.com", "mail.google.com"],
+            session_cookie_names: &[
+                "OSID",
+                "__Secure-OSID",
+                "GMAIL_AT",
+                "SID",
+                "HSID",
+                "SSID",
+                "APISID",
+                "SAPISID",
+            ],
+            min_matches: 2,
+        }),
+        "Yahoo" => Some(ServiceCookieSpec {
+            host_keys: &[
+                ".yahoo.com",
+                "mail.yahoo.com",
+                ".login.yahoo.com",
+                "login.yahoo.com",
+            ],
+            session_cookie_names: &["Y", "T", "F", "PH", "ySID", "A3"],
+            min_matches: 2,
+        }),
+        "Outlook" => Some(ServiceCookieSpec {
+            host_keys: &[
+                ".live.com",
+                "outlook.live.com",
+                ".login.live.com",
+                "login.live.com",
+                ".account.live.com",
+                "account.microsoft.com",
+                "outlook.office.com",
+            ],
+            session_cookie_names: &[
+                "DefaultAnchorMailbox",
+                "MSPAuth",
+                "MSPProf",
+                "WLSSC",
+                "__Host-MSAAUTH",
+                "AMRPSSecAuth",
+                "AMCAccessToken",
+            ],
+            min_matches: 2,
         }),
         _ => None,
     }
@@ -134,7 +179,8 @@ fn check_service_cookies(conn: &Connection, spec: &ServiceCookieSpec) -> CookieV
 ///
 /// The `profile_path` should be the root profile directory (e.g.,
 /// `~/.local/share/agent-browser-profiles/chatgpt-main`). The Cookies
-/// database is expected at `{profile_path}/browsers/chromium/Default/Cookies`.
+/// database is expected at `{profile_path}/browsers/chromium/Default/Cookies`
+/// (falling back to `{profile_path}/browsers/chromium/Cookies`).
 ///
 /// Returns a vec of `(service_name, verification_result)` for each service
 /// that was checked.
@@ -142,8 +188,14 @@ pub fn verify_profile_cookies(
     profile_path: &Path,
     services: &[&str],
 ) -> Vec<(String, CookieVerification)> {
-    let cookie_db_path =
+    let default_db_path =
         profile_path.join("browsers").join("chromium").join("Default").join("Cookies");
+    let root_db_path = profile_path.join("browsers").join("chromium").join("Cookies");
+    let cookie_db_path = if default_db_path.exists() {
+        default_db_path
+    } else {
+        root_db_path
+    };
 
     if !cookie_db_path.exists() {
         return services
@@ -308,5 +360,24 @@ mod tests {
         assert_eq!(results[0].1, CookieVerification::Verified); // ChatGPT
         assert_eq!(results[1].1, CookieVerification::NoSessionCookies); // Claude
         assert_eq!(results[2].1, CookieVerification::Verified); // Gemini
+    }
+
+    #[test]
+    fn test_webmail_services_verified() {
+        let dir = TempDir::new().unwrap();
+        let db_path = create_test_cookie_db(dir.path());
+        let conn = Connection::open(&db_path).unwrap();
+        insert_cookie(&conn, "mail.google.com", "OSID");
+        insert_cookie(&conn, ".google.com", "SID");
+        insert_cookie(&conn, ".yahoo.com", "Y");
+        insert_cookie(&conn, ".yahoo.com", "T");
+        insert_cookie(&conn, "outlook.live.com", "DefaultAnchorMailbox");
+        insert_cookie(&conn, ".live.com", "MSPAuth");
+        drop(conn);
+
+        let results = verify_profile_cookies(dir.path(), &["Gmail", "Yahoo", "Outlook"]);
+        assert_eq!(results[0].1, CookieVerification::Verified);
+        assert_eq!(results[1].1, CookieVerification::Verified);
+        assert_eq!(results[2].1, CookieVerification::Verified);
     }
 }

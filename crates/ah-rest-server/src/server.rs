@@ -1995,6 +1995,19 @@ impl Server {
                 "/semantic-search/status",
                 get(handlers::semantic_search::status),
             )
+            // Unified encrypted session & chat history index
+            .route(
+                "/chat-history/status",
+                get(handlers::chat_history::get_status),
+            )
+            .route(
+                "/chat-history/sessions",
+                get(handlers::chat_history::list_or_search_sessions),
+            )
+            .route(
+                "/chat-history/sessions/:id",
+                get(handlers::chat_history::get_session_detail),
+            )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)

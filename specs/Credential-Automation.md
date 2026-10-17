@@ -120,15 +120,23 @@ refresh, and DBSC cookies cannot authenticate on another device's TPM. Observed:
 `test_device_bound_session_flagged_non_migratable` and vault-bridge opt-in gating for rotating
 credentials.
 
-### CRED-AREQ7: Provable correctness against hermetic and gated live suites
+### CRED-AREQ7: Provable correctness across hermetic CI, cached-soft/hard live CI, and interactive `ah ask` verification
 
-Every automated login, factor enrollment, session migration, and sync flow is verified
-end-to-end against a deterministic hermetic mock provider (`ah-cred-test-server`) in standard CI,
-and against dedicated live provider accounts in a secret-gated suite (`AH_LIVE_CRED_TESTS=1`) with
-retry and three-valued quarantine (`Ok` / `Quarantined` / `HardFailure`). Rationale: provider DOMs
-and anti-bot heuristics drift outside CI, while live credentials cannot run in untrusted PR builds.
-Observed: hermetic test suites pass offline; gated live suite self-skips without secrets and never
-treats a quarantined provider as a silent pass.
+Every automated login, factor enrollment, session migration, and sync flow is verified across three
+layers: (1) deterministic hermetic mock-provider tests (`ah-cred-test-server`) persisted as default
+CI hard gates; (2) secret-gated live CI (`AH_LIVE_CRED_TESTS=1`) split into a **cached
+soft-credential & cross-host propagation gate** (Tier 2a, which syncs cached `SessionBundle`s and
+CLI tokens between CI hosts/executors without exposing account-takeover hard credentials and
+verifies them with `ah ask` / authenticated probes) and a **hard-credential unattended recovery
+gate** (Tier 2b, wrapped in `ah_cred_test_server::quarantine`); and (3) interactive end-to-end
+verification against real operator accounts captured into the local workstation vault, synced to a
+self-hosted OSS server, and exercised via `ah ask` (both `--service` browser chat and
+`--only-agents` CLI tokens). Rationale: cached soft credentials in CI test the real cross-host vault
+sync and `SessionBundle` injection paths while minimizing hard-credential blast radius and provider
+anti-bot rate limits, while interactive `ah ask` runs prove real-world usability across the
+operator's fleet. Observed: hermetic test suites pass offline; gated live suite separates
+`soft_secret_refs` from `hard_secret_refs` and self-skips without secrets; interactive `ah ask`
+acceptance validates both local and synced remote credentials.
 
 ### CRED-AREQ8: Scope boundaries (non-goals)
 
@@ -483,14 +491,44 @@ expose only the blind ciphertext endpoints `/api/v1/vault/objects*`):
 
 Serves: CRED-AREQ7.
 
-- **Tier 1 — Hermetic mock provider (CI default).** `ah-cred-test-server` serves scriptable
-  per-provider-class login pages (username/password, TOTP, WebAuthn, OAuth loopback, email
-  magic-link), token-mint endpoints, and reset simulation. Real Chromium drives them end-to-end
-  offline with no live secrets.
-- **Tier 2 — Gated live accounts (nightly / pre-release).** Dedicated provider accounts with
-  age-encrypted secrets in the `infra` repository run under `AH_LIVE_CRED_TESTS=1` on trusted
-  self-hosted runners, wrapped in `ah_cred_test_server::quarantine` (`Ok` / `Quarantined` /
-  `HardFailure`), and self-skip when secrets are absent.
+- **Tier 1 — Hermetic mock provider (persisted CI hard gate on every PR/commit).**
+  `ah-cred-test-server` serves scriptable per-provider-class login pages (username/password, TOTP,
+  WebAuthn, OAuth loopback, email magic-link), web-mail forwarding settings pages, token-mint
+  endpoints, and reset simulation. Real Chromium and an in-process blind vault relay drive them
+  end-to-end offline with no live secrets.
+- **Tier 2a — Gated live CI with cached soft credentials & cross-host propagation (lightweight live
+  CI gate).** Rather than requiring every live CI run to hold account-takeover hard credentials and
+  execute cold-start logins from CI IPs, `test-accounts.toml` separates `soft_secret_refs` (cached
+  `LongLivedIssuedToken` `claude-setup-token`, `StaticKey`, `RotatingToken` lineages, and portable
+  `SessionBundle`s such as `claude-browser-session`, `chatgpt-browser-session`,
+  `cursor-browser-session`, `grok-browser-session`) from `hard_secret_refs` (`*-totp-seed`,
+  soft-passkeys, email channels). On a trusted runner with `AH_LIVE_CRED_TESTS=1`, Tier 2a seals the
+  cached soft credentials on Host/Executor A, pushes them through the blind vault relay to
+  Host/Executor B, materializes the credential registry and Agent Browser Profiles on Host B, and
+  runs a lightweight `ah ask` verification (`ah ask --service <provider> --browser-profile <profile>`
+  for browser sessions and `ah ask --only-agents --include <agent>` for CLI tokens). This limits
+  hard-credential blast radius in CI while directly testing soft-credential usage and cross-host
+  propagation.
+- **Tier 2b — Gated live CI with hard-credential unattended recovery (scheduled / on-expiry).**
+  Dedicated provider accounts with `hard_secret_refs` decrypted only on a locked-down `cred-live`
+  runner exercise full unattended re-login (in
+  [`e2e_live_fullstack_m15.rs`](../crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs)),
+  wrapped in `ah_cred_test_server::quarantine` (`Ok` / `Quarantined` / `HardFailure`), and refresh
+  the cached Tier-2a soft credentials when they approach expiry. Both Tier 2a and Tier 2b self-skip
+  cleanly when their respective secret refs are absent.
+- **Tier 3 — Interactive end-to-end verification via `ah ask` (Workstation → Self-Hosted OSS
+  Server).** Every milestone that touches credential capture, browser-profile import, token minting,
+  or vault sync pairs its persisted CI hard gates with an interactive verification step using the
+  operator's real accounts:
+  1. Capture/import credentials from the operator's personal browser profiles into the local
+     workstation vault (`ah credentials scan --browsers` → `ah credentials import --from-browser`).
+  2. Verify local usability with interactive `ah ask` runs (`ah ask --service <provider>
+--browser-profile <account>` for browser-chat sessions and `ah ask --only-agents --include
+<agent>` for CLI tokens).
+  3. Synchronize the local vault with the self-hosted OSS server (`ah credentials push --server
+<server>` → `ah credentials pull --server <server>`).
+  4. Verify remote usability by running interactive `ah ask` sessions against the synced accounts on
+     the self-hosted OSS server / fleet executors.
 
 ## Planned Changes
 

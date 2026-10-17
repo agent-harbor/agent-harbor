@@ -14,10 +14,17 @@
 #   MOSHI_VOICE=moshiko|moshika   male / female voice (default moshiko)
 #   MOSHI_PORT=8998          web UI port
 #   MOSHI_STEPS=7500         frames per server run (12.5 frames/s, so ~10 min)
+#   MOSHI_TIMING=0           the stock server, without the live timing readout
 #   MOSHI_PAD_SECONDS=12     silence appended to the input in file mode
+#
+# uv and Python come from the dev shell in ../flake.nix (../.envrc); the
+# script enters it through direnv when started outside it.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${PORTAUDIO_LIB:-}" ]] || ! command -v uv >/dev/null; then
+  exec direnv exec "${HERE}/.." "$0" "$@"
+fi
 CACHE="${HOME}/.cache/agent-harbor/voice-poc/moshi"
 QUANT="${MOSHI_QUANT:-4}"
 VOICE="${MOSHI_VOICE:-moshiko}"
@@ -27,22 +34,13 @@ REPO="kyutai/${VOICE}-mlx-q${QUANT}"
 
 export UV_PROJECT_ENVIRONMENT="${CACHE}/venv"
 export UV_CACHE_DIR="${CACHE}/uv-cache"
-export UV_PYTHON_INSTALL_DIR="${CACHE}/python"
 export HF_HOME="${CACHE}/hf"
 export HF_HUB_DISABLE_TELEMETRY=1
 export PYTHONUNBUFFERED=1
 mkdir -p "${CACHE}"
 
-uv_cmd() {
-  if command -v uv >/dev/null 2>&1; then
-    uv "$@"
-  else
-    nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#uv -c uv "$@"
-  fi
-}
-
 # Create/refresh the venv from uv.lock (fast no-op when already in sync).
-uv_cmd sync --project "${HERE}" --frozen --python 3.12 --python-preference only-managed --quiet
+uv sync --project "${HERE}" --frozen --quiet
 PY="${UV_PROJECT_ENVIRONMENT}/bin/python"
 
 download() {
@@ -86,7 +84,9 @@ web)
   download >/dev/null
   echo "Moshi (${REPO}) -> open http://localhost:${PORT} and allow the microphone."
   echo "Use headphones: Moshi has no echo cancellation of its own. Ctrl-C to stop."
-  exec "${PY}" -m moshi_mlx.local_web -q "${QUANT}" --hf-repo "${REPO}" \
+  # timed_web.py: the stock server plus a live timing readout (MOSHI_TIMING=0 for the stock one).
+  if [ "${MOSHI_TIMING:-1}" = 0 ]; then server=(-m moshi_mlx.local_web); else server=("${HERE}/timed_web.py"); fi
+  exec "${PY}" "${server[@]}" -q "${QUANT}" --hf-repo "${REPO}" \
     --port "${PORT}" --steps "${STEPS}" --no-browser
   ;;
 file)
@@ -137,7 +137,7 @@ stats("mimi encode", enc); stats("mimi decode", dec); stats(f"LM step q{q}", ste
 EOF
   ;;
 *)
-  sed -n '2,16p' "$0"
+  sed -n '5,17p' "$0"
   exit 2
   ;;
 esac

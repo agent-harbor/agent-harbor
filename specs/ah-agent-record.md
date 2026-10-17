@@ -54,7 +54,8 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
   - `events.ahr`: Canonical append-only stream of structured session activity and lifecycle events ([`Session-Events.md`](Session-Events.md)).
   - `recording.ahr`: Byte-perfect compressed raw PTY output stream.
   - `{session_id}.ahr`: Used in standalone single-file CLI runs or backward-compatible single-file mode.
-  - In addition, the daemon maintains an index of all recorded sessions in the SQLite `recordings_index` table (recording paths, event counts, byte sizes, and timestamps) for instant lookup and hydration.
+  - **At-Rest Encryption (`AHRE` v1) & Unified Encrypted Search Indexing:** `.ahr` files are compressed on the fly using Brotli (`AHRC` block stream) and sealed at rest inside an `AHRE` v1 key-committing AEAD envelope (`AES-256-GCM` / `XChaCha20-Poly1305`) using a per-session DEK derived from the OS Keychain Master Key (`K_ahr` → `K_ahr_dek`), with transparent read-path passthrough for legacy unencrypted `AHRC` files (see [`Encrypted-Chat-History-Database.md` §3.2](Encrypted-Chat-History-Database.md#32-ahr-recording-archive-encryption-at-rest-ahre-v1-envelope)).
+  - In addition, the daemon maintains an index of all recorded sessions in the SQLite `recordings_index` table (recording paths, event counts, byte sizes, and timestamps) for instant lookup and hydration, and indexes normalized prompts, assistant turns, and tool/command summaries into the **Unified Encrypted Session & Chat History Index** (`chat_sessions` + `chat_blind_index` with `session_kind = 'coding'`; see [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md)).
   - `{recordings_dir}` defaults to `{AH_HOME}/recordings` where `{AH_HOME}` follows the same location logic as the local SQLite database (see [`State-Persistence.md`](State-Persistence.md)).
 - `--out-branch-points <file>`: Optional JSON file with the session branch points (the output produced by the `branch-points` command).
 - `--brotli-q <0..11>`: Brotli level (default: 4 for fast/compact balance).
@@ -66,7 +67,7 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 
 ### `replay`
 
-- Replays the `.ahr` file using the same unified pipeline as recording, but sources events from the stored AHR file instead of live PTY/IPC input. Events are first fed through TerminalState (containing the single vt100 parser instance), then to the viewer for display. This ensures identical behavior between live recording and replay.
+- Replays the `.ahr` file using the same unified pipeline as recording, but sources events from the stored AHR file instead of live PTY/IPC input (transparently opening the `AHRE` v1 AEAD envelope when encrypted at rest, or reading legacy `AHRC` blocks directly). Events are first fed through TerminalState (containing the single vt100 parser instance), then to the viewer for display. This ensures identical behavior between live recording and replay.
 
 #### `--fast`
 
@@ -126,8 +127,8 @@ Replay Pipeline:
 - **Live updates:** The viewer renders directly from TerminalState; storage is not consulted during live recording.
 - **Pipeline capture:** The command-trace shim records every shell pipeline (`cmd1 | cmd2 | …`) by emitting `REC_PIPELINE_*` records that describe the pipeline id, each step’s command/argv, PID, start/end timestamps, and byte offsets into the parent execution. Each child process’ stdout/stderr range is tagged so higher-level tools can stream an individual step without replaying the whole execution. This metadata feeds both the REST/ACP APIs and the SessionViewer pipeline explorer.
 - **Session/follower sockets:** `ah agent record --passthrough` keeps two sockets alive: `--parent-recorder-socket` (used by the session recorder to persist `.ahr`) and `--session-socket` (allows multiple followers to attach, receive backlog output, stream live bytes, and inject input back into the PTY).
-- **Write to local database:** Storage consists of one compressed recording blob.
-- On shutdown (child exit, SIGINT), we flush/finish the last Brotli block and store it in the database and then fsync.
+- **Write to local database & encrypted archive:** Storage consists of the Brotli-compressed `.ahr` recording blob (sealed at rest in an `AHRE` v1 AEAD envelope under `K_ahr_dek`) plus an encrypted full-text summary/turn entry in `chat_sessions` + `chat_blind_index` (`session_kind = 'coding'`).
+- On shutdown (child exit, SIGINT), we flush/finish the last Brotli block, seal/persist the `.ahr` archive and unified encrypted search index entry, and then fsync.
 
 ---
 
@@ -136,7 +137,7 @@ Replay Pipeline:
 ### 5.1 Recording blob: `session.ahr`
 
 - **Purpose:** Durable, minimal, replayable stream of PTY output (+ resize markers) with timestamps.
-- **Layout:** Sequence of **independent blocks**. Each block has a tiny uncompressed header followed by a standalone **Brotli stream** of an uncompressed **Records Segment**.
+- **Layout:** Sequence of **independent blocks**. Each block has a tiny uncompressed header followed by a standalone **Brotli stream** of an uncompressed **Records Segment**. When sealed at rest via `encrypt_ahr_archive` ([`Encrypted-Chat-History-Database.md` §3.2](Encrypted-Chat-History-Database.md#32-ahr-recording-archive-encryption-at-rest-ahre-v1-envelope)), the `AHRC` block stream is wrapped in a 5-byte `AHRE\x01` header followed by an `AV\x01` key-committing AEAD envelope (`AES-256-GCM` or `XChaCha20-Poly1305`) bound to `aad = "AH/chat-history/ahr-v1|{session_id}"`. Readers invoke `decrypt_ahr_archive_or_passthrough`, which transparently decrypts `AHRE\x01` envelopes and passes legacy unencrypted `AHRC` files through unchanged.
 - **Crash safety:** Each block is self-describing (lengths included). A truncated final block is detectable and ignorable.
 
 #### 5.1.1 Block Header (little-endian)

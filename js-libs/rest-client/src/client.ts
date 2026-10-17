@@ -4631,6 +4631,13 @@ export class ApiClient {
   // credential health/urgency/expiry (NEVER plaintext) and drive Refresh-now /
   // Verify / 2FA / browser-session / reset.
 
+  private credentialOwnerHeaders(): Record<string, string> {
+    if (this.headers['X-User-Id'] || this.headers['x-user-id']) {
+      return {};
+    }
+    return { 'X-User-Id': 'local-operator' };
+  }
+
   /**
    * Lists per-executor credential health for the calling principal.
    *
@@ -4638,7 +4645,9 @@ export class ApiClient {
    * never any token, cookie, or seed bytes.
    */
   async listCredentialHealth(): Promise<CredentialHealthView[]> {
-    return this.request('/credentials');
+    return this.request('/credentials', {
+      headers: this.credentialOwnerHeaders(),
+    });
   }
 
   /**
@@ -4647,7 +4656,9 @@ export class ApiClient {
    * `GET /api/v1/credentials/{id}`.
    */
   async getCredentialHealth(id: string): Promise<CredentialHealthView> {
-    return this.request(`/credentials/${encodeURIComponent(id)}`);
+    return this.request(`/credentials/${encodeURIComponent(id)}`, {
+      headers: this.credentialOwnerHeaders(),
+    });
   }
 
   /**
@@ -4658,6 +4669,7 @@ export class ApiClient {
   async verifyCredential(id: string): Promise<CredentialVerifyOutcome> {
     return this.request(`/credentials/${encodeURIComponent(id)}/verify`, {
       method: 'POST',
+      headers: this.credentialOwnerHeaders(),
     });
   }
 
@@ -4671,6 +4683,7 @@ export class ApiClient {
     const query = executor ? `?executor=${encodeURIComponent(executor)}` : '';
     return this.request(`/credentials/${encodeURIComponent(id)}/refresh${query}`, {
       method: 'POST',
+      headers: this.credentialOwnerHeaders(),
     });
   }
 
@@ -4682,6 +4695,7 @@ export class ApiClient {
   async deleteCredentialHealth(id: string): Promise<void> {
     await this.request(`/credentials/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      headers: this.credentialOwnerHeaders(),
     });
   }
 
@@ -4692,7 +4706,9 @@ export class ApiClient {
    * `GET /api/v1/credentials/{id}/2fa`.
    */
   async listCredentialFactors(id: string): Promise<CredentialFactorView[]> {
-    return this.request(`/credentials/${encodeURIComponent(id)}/2fa`);
+    return this.request(`/credentials/${encodeURIComponent(id)}/2fa`, {
+      headers: this.credentialOwnerHeaders(),
+    });
   }
 
   /**
@@ -4708,6 +4724,7 @@ export class ApiClient {
     return this.request(`/credentials/${encodeURIComponent(id)}/2fa`, {
       method: 'POST',
       body: JSON.stringify(data),
+      headers: this.credentialOwnerHeaders(),
     });
   }
 
@@ -4719,7 +4736,7 @@ export class ApiClient {
   async deleteCredentialFactor(id: string, factorId: string): Promise<void> {
     await this.request(
       `/credentials/${encodeURIComponent(id)}/2fa/${encodeURIComponent(factorId)}`,
-      { method: 'DELETE' },
+      { method: 'DELETE', headers: this.credentialOwnerHeaders() },
     );
   }
 
@@ -4730,7 +4747,9 @@ export class ApiClient {
    * `GET /api/v1/credentials/{id}/browser-session`.
    */
   async getCredentialBrowserSession(id: string): Promise<CredentialBrowserSessionView | null> {
-    return this.request(`/credentials/${encodeURIComponent(id)}/browser-session`);
+    return this.request(`/credentials/${encodeURIComponent(id)}/browser-session`, {
+      headers: this.credentialOwnerHeaders(),
+    });
   }
 
   /**
@@ -4745,6 +4764,7 @@ export class ApiClient {
     return this.request(`/credentials/${encodeURIComponent(id)}/browser-session`, {
       method: 'POST',
       body: JSON.stringify(data),
+      headers: this.credentialOwnerHeaders(),
     });
   }
 
@@ -4757,6 +4777,7 @@ export class ApiClient {
   async resetCredential(id: string): Promise<CredentialResetOutcome> {
     return this.request(`/credentials/${encodeURIComponent(id)}/reset`, {
       method: 'POST',
+      headers: this.credentialOwnerHeaders(),
     });
   }
 

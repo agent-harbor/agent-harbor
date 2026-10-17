@@ -2419,6 +2419,7 @@ dependencies = [
  "ah-domain-types",
  "ah-recorder",
  "ah-rest-api-contract",
+ "ah-vault",
  "ah-vault-crypto",
  "anyhow",
  "async-trait",
@@ -2428,6 +2429,7 @@ dependencies = [
  "dashmap 6.2.1",
  "fs2",
  "hex",
+ "keyring-core",
  "semver 1.0.28",
  "serde",
  "serde_json",
@@ -2439,6 +2441,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wait-timeout",
+ "zstd",
 ]
 
 [[package]]

@@ -9,6 +9,7 @@
 pub mod active_team;
 pub mod admission;
 pub mod branch_workspaces;
+pub mod chat_history;
 pub mod command_journal;
 pub mod commands;
 pub mod compaction_events;
@@ -641,6 +642,22 @@ pub use active_team::{
 pub use vm_lifecycle::{
     VmAttemptState, VmLifecycleEvent, VmLifecycleStore, VmProvisioningAttempt, apply_cv14_schema,
     open_in_memory_cv14_only,
+};
+
+/// Encrypted and `zstd`-compressed chat & coding session history store, `.ahr`
+/// archive encryption at rest, HMAC-SHA-256 blind-index search, and background
+/// backfill cursor state machine ([`specs/Encrypted-Chat-History-Database.md`]).
+pub use chat_history::{
+    AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
+    ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
+    ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
+    ChatSearchHit, ChatSearchQuery, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals,
+    ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
+    EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
+    INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
+    compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,
+    decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
+    load_or_provision_keychain_master_key,
 };
 
 #[cfg(test)]

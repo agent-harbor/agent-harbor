@@ -206,7 +206,7 @@ Collector B imports sessions from one or many personal browser profiles into Age
 
 ## Injector (`SessionBundle` → Target Executor Profile)
 
-Serves: CRED-AREQ2, CRED-AREQ3.
+Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ7.
 
 When an executor pulls a `Migratable` `SessionBundle` from the vault (via `ah credentials pull` or
 daemon background sync):
@@ -216,11 +216,13 @@ daemon background sync):
    `Fingerprint` and `authenticatedOrigins`.
 2. It seeds the profile's Chromium cookie store (`browsers/chromium/Cookies` in `--password-store=basic`
    plaintext/v10 mode) and `localStorage` / `IndexedDB` state.
-3. On first session use or explicit `ah credentials verify --method web`, it runs the provider
-   adapter's `verifyLogin`. If the provider rejects the migrated session, `VerifyStatus::Failed` is
-   recorded, the injected session is discarded, and the account transitions to re-authentication
-   (unattended if hard credentials are enrolled under `StoredFactors`, or raising a `LoginRequest`
-   under `HumanAlways`).
+3. On first session use, explicit `ah credentials verify --method web`, or interactive / CI
+   verification via `ah ask --service <chatgpt|claude|gemini|grok> --browser-profile <account-slug>`,
+   it runs the provider adapter's `verifyLogin` (and, for `ah ask`, executes a real prompt in the
+   already-authenticated web session without a login ceremony). If the provider rejects the migrated
+   session, `VerifyStatus::Failed` is recorded, the injected session is discarded, and the account
+   transitions to re-authentication (unattended if hard credentials are enrolled under
+   `StoredFactors`, or raising a `LoginRequest` under `HumanAlways`).
 
 ## Security
 
@@ -247,7 +249,8 @@ Tracked in
   batch token minting (`claude setup-token`, `codex login`).
 - ☐ **M21**: Wire `SessionBundle` vault objects (`acct/<account>/<provider>:browser-session`) into
   `vault_bridge` push/pull reconciliation so `ah credentials push` and `pull` sync portable browser
-  sessions alongside CLI tokens.
+  sessions alongside CLI tokens, verified end-to-end with `ah ask` locally and on a self-hosted OSS
+  server.
 
 ---
 
@@ -272,6 +275,11 @@ Tracked in
 - [`crates/browser-credentials-migration/tests/session_migration.rs`](../crates/browser-credentials-migration/tests/session_migration.rs):
   verifies `SessionBundle` capture from Playwright `storageState`, vault envelope seal/unseal,
   target profile injection, verify-failure discard, and DBSC refusal for Google/Microsoft origins.
+- [`crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs`](../crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs):
+  Tier-2a/2b gated live tests (`e2e_live_session_migration_non_device_bound` and
+  `e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask`) verifying that cached
+  `SessionBundle`s and CLI tokens propagate across hosts via the vault relay and serve authenticated
+  `ah ask` queries without requiring hard credentials on the target executor.
 - [`crates/browser-credentials-migration/src/chromium.rs`](../crates/browser-credentials-migration/src/chromium.rs):
   unit tests for Chromium cookie domain filtering, `v10` decryption, and `0600` permission
   hardening.

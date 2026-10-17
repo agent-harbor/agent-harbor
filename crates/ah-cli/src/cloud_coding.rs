@@ -1145,6 +1145,74 @@ mod electron_rpc_timeout_tests {
         path
     }
 
+    /// Dropping the client must take the whole automation process group down,
+    /// not only the direct child: Chromium helpers would otherwise linger.
+    /// A shell script stands in for Electron (it needs no display or
+    /// profile); it forks a grandchild into its process group and reports the
+    /// grandchild's pid through the file named by its first argument.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_client_kills_the_automation_process_group() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("fake-electron.sh");
+        let pid_file = dir.path().join("helper.pid");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             sleep 300 &\n\
+             echo $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n\
+             echo '{\"jsonrpc\":\"2.0\",\"method\":\"ready\",\"params\":{}}'\n\
+             exec sleep 300\n",
+        )
+        .expect("write fake electron");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake electron");
+
+        let config = ElectronLaunchConfig {
+            binary_path: script,
+            pre_args: vec![pid_file.display().to_string()],
+        };
+        #[cfg(target_os = "linux")]
+        let display = crate::display_session::DisplaySession::for_test_wayland("wayland-test-drop");
+        #[cfg(not(target_os = "linux"))]
+        let display = crate::display_session::DisplaySession::ensure().expect("display session");
+
+        let mut client =
+            ElectronRpcClient::spawn(&config, dir.path(), &display).expect("spawn fake electron");
+        client.wait_for_ready(Duration::from_secs(10)).expect("fake electron ready");
+        let helper_pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+            .expect("helper pid file")
+            .trim()
+            .parse()
+            .expect("helper pid");
+        // SAFETY: signal 0 only checks for existence.
+        assert_eq!(
+            unsafe { libc::kill(helper_pid, 0) },
+            0,
+            "helper should be running"
+        );
+
+        drop(client);
+
+        // The helper was re-parented and is reaped by init; poll until gone.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while unsafe { libc::kill(helper_pid, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let still_alive = unsafe { libc::kill(helper_pid, 0) } == 0;
+        if still_alive {
+            unsafe {
+                libc::kill(helper_pid, libc::SIGKILL);
+            }
+        }
+        assert!(
+            !still_alive,
+            "helper {helper_pid} survived dropping the client"
+        );
+    }
+
     #[test]
     fn electron_stdout_receive_times_out_when_process_stays_silent() {
         let log_path = test_log_path("electron_stdout_receive_times_out_when_process_stays_silent");
@@ -1316,6 +1384,85 @@ pub(crate) struct GetThreadResponse {
     #[serde(default)]
     pub(crate) url: Option<String>,
     pub(crate) content: String,
+}
+
+/// One extracted turn from the `backfillThreads` RPC.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillExtractedTurn {
+    pub(crate) role: String,
+    pub(crate) content: String,
+    #[serde(default)]
+    pub(crate) created_at: Option<String>,
+    /// The turn time as the Electron handler actually sends it (ISO 8601).
+    /// Kept separate from `created_at` rather than as a serde alias so a
+    /// payload carrying both keys does not fail with a duplicate-field error.
+    #[serde(default)]
+    pub(crate) timestamp: Option<String>,
+    /// Model that produced an assistant turn, when the provider reports it.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    /// Sources the turn cites, numbered as the `[n]` markers in `content`.
+    #[serde(default)]
+    pub(crate) citations: Vec<ah_local_db::ChatCitation>,
+}
+
+impl BackfillExtractedTurn {
+    /// The provider's time for this turn, whichever key carried it.
+    pub(crate) fn time(&self) -> Option<&str> {
+        self.created_at
+            .as_deref()
+            .or(self.timestamp.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+/// One extracted thread from the `backfillThreads` RPC.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillExtractedThread {
+    pub(crate) id: String,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
+    /// When the provider says the conversation started (ISO 8601).
+    #[serde(default)]
+    pub(crate) created_at: Option<String>,
+    /// The provider's last-activity time for the conversation (ISO 8601).
+    #[serde(default)]
+    pub(crate) updated_at: Option<String>,
+    /// Where `created_at`/`updated_at` came from: absent or `"provider"` for
+    /// times reported by the provider, `"sidebar_rank"` for approximate times
+    /// synthesized from the provider sidebar's recency order when the
+    /// provider exposed none.
+    #[serde(default)]
+    pub(crate) timestamp_source: Option<String>,
+    #[serde(default)]
+    pub(crate) url: Option<String>,
+    #[serde(default)]
+    pub(crate) turns: Vec<BackfillExtractedTurn>,
+    #[serde(default)]
+    pub(crate) markdown: String,
+    /// Model of the conversation's newest reply, when the provider reports it.
+    #[serde(default)]
+    pub(crate) model: Option<String>,
+    /// The provider's raw conversation payload (absent for page-scraped threads).
+    #[serde(default)]
+    pub(crate) source: Option<ah_local_db::ChatSourceCapture>,
+}
+
+/// Response from the `backfillThreads` RPC.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillThreadsResponse {
+    #[serde(default)]
+    pub(crate) provider: Option<String>,
+    #[serde(default)]
+    pub(crate) account_email: Option<String>,
+    #[serde(default)]
+    pub(crate) discovered_threads: Vec<ThreadSummary>,
+    #[serde(default)]
+    pub(crate) threads: Vec<BackfillExtractedThread>,
 }
 
 fn append_cdp_loopback_flags(cmd: &mut Command) {
@@ -1761,6 +1908,33 @@ impl ElectronRpcClient {
         )
     }
 
+    /// Discover and extract multiple conversation threads in a single browser
+    /// session (`backfillThreads` RPC).
+    pub(crate) fn call_backfill_threads(
+        &mut self,
+        provider: &str,
+        profile_path: &std::path::Path,
+        limit: Option<u64>,
+        skip_session_ids: &[String],
+        timeout: Duration,
+    ) -> Result<BackfillThreadsResponse> {
+        let mut params = serde_json::json!({
+            "provider": provider,
+            "profilePath": profile_path.to_string_lossy(),
+            "skipSessionIds": skip_session_ids,
+            "timeout": timeout.as_secs(),
+        });
+        if let Some(limit) = limit {
+            params["limit"] = serde_json::json!(limit);
+        }
+        self.call_rpc(
+            "backfillThreads",
+            params,
+            timeout,
+            "Timed out waiting for backfillThreads response",
+        )
+    }
+
     /// Open a profile-bound browser session through the M2 `sessionOpen` RPC.
     pub(crate) fn call_session_open(
         &mut self,
@@ -2177,17 +2351,45 @@ impl ElectronRpcClient {
         std::thread::sleep(Duration::from_millis(500));
 
         // Force kill if still running
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.terminate_and_reap();
 
         Ok(())
+    }
+
+    /// Kill the Electron automation host (if still running) and reap it.
+    ///
+    /// `spawn` makes Electron the leader of its own process group on Unix, so
+    /// the whole group is killed: Chromium helpers (GPU, network, renderer)
+    /// share stdout/stderr with the main process and must not outlive it.
+    /// The group is only signalled while the child is still unreaped, so its
+    /// pid (= pgid) cannot have been recycled by an unrelated process.
+    fn terminate_and_reap(&mut self) {
+        match self.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(err) => debug!(error = %err, "Could not poll Electron automation host"),
+        }
+
+        #[cfg(unix)]
+        if let Ok(pgid) = libc::pid_t::try_from(self.child.id()) {
+            // SAFETY: plain syscall; a negative pid targets the process group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 impl Drop for ElectronRpcClient {
     fn drop(&mut self) {
-        // Try to kill the child process if it's still running
-        let _ = self.child.kill();
+        // Runs on every early return / `?` / unwinding panic between `spawn`
+        // and `shutdown`. Abnormal termination of `ah` itself (SIGKILL, a
+        // default-action SIGINT, `panic = "abort"`) skips this; the automation
+        // host then detects the closed stdin / broken pipes / re-parenting
+        // itself and exits (see `electron-app/src/main/automation-stdio.ts`).
+        self.terminate_and_reap();
     }
 }
 
@@ -2463,7 +2665,7 @@ fn query_chat_service_once(
     result
 }
 
-fn is_authentication_error(error: &anyhow::Error) -> bool {
+pub(crate) fn is_authentication_error(error: &anyhow::Error) -> bool {
     let message = error.to_string();
     message.contains("Not authenticated") || message.contains("AuthenticationFailed")
 }
@@ -2536,6 +2738,23 @@ pub(crate) fn get_thread(
     let timeout = Duration::from_secs(timeout_secs);
     with_ready_electron_client(profile_path, display_session, |client| {
         client.call_get_thread(&provider, profile_path, session_id, timeout)
+    })
+}
+
+/// Discover and extract multiple conversation threads in a single browser
+/// session (`backfillThreads` RPC).
+pub(crate) fn backfill_threads(
+    service: ChatService,
+    profile_path: &std::path::Path,
+    limit: Option<u64>,
+    skip_session_ids: &[String],
+    timeout_secs: u64,
+    display_session: &crate::display_session::DisplaySession,
+) -> Result<BackfillThreadsResponse> {
+    let provider = service.to_provider_string();
+    let timeout = Duration::from_secs(timeout_secs);
+    with_ready_electron_client(profile_path, display_session, |client| {
+        client.call_backfill_threads(&provider, profile_path, limit, skip_session_ids, timeout)
     })
 }
 
