@@ -4,9 +4,9 @@
 :PROPERTIES:
 :status: in_progress
 :last_updated: 2026-10-16
-:current_milestone: RAR6
+:current_milestone: RAR6 (completed)
 :executive_summary: Repository-scoped LLM provider and account routing across Manager-reduced workspaces (with cumulative history taint), durable session-to-account affinity across fork/crash/migration for prompt-cache preservation, and configurable 5-hour session limit wait-out before runtime credential switching.
-:next_steps: RAR1-RAR5 are completed. Execute RAR6: surface the persisted affinity (associated_account, account_lineage, effective policy), the active rate_limit_wait (reset_at_ms and remaining seconds from AccountLineageReplay::active_wait / ah_local_db::active_rate_limit_wait) and account-switch audit trails in the CLI (ah credentials resolve, ah session show, ah execution-profile preview), REST DTOs, TUI and WebUI, and make the server-side execution-profile preview resolve the repository LLM policy.
+:next_steps: RAR1-RAR6 are completed. The repository LLM policy now resolves on all three server paths that held =repo_llm_policy: None= (launch admission, =POST /execution-profiles/preview=, publish), the account inventory reaches them over the wire, =SessionView.accountAffinity= carries the affinity and any live wait, and =ah credentials resolve=, =ah session show=, the TUI session indicators and the WebUI session card surface them. Both named tests pass. Remaining for the campaign, none of it RAR work: the twelve pre-existing =ah-rest-server= failures recorded in =issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org= (three families, one of which shows the 2026-10-14 AgentHarborFS store issue is not Windows-only).
 :END:
 
 * Introduction
@@ -473,7 +473,7 @@ Implement configurable rate/usage-limit wait-out (=wait-out-session-limit-up-to 
 
 ** RAR6: CLI, REST, TUI, and WebUI Surfacing & End-to-End Acceptance
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: RAR4, RAR5
 :complexity: medium
 :END:
@@ -482,8 +482,8 @@ Surface repository LLM policy resolution, session =associated_account= lineage, 
 
 *** Deliverables
 
-- [ ] **CLI Inspection & Preview Commands (=crates/ah-cli= & =crates/ah-execution-profiles=)**: Implement =ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]=, and update =ah execution-profile preview= and =ah session show <session-id> [--json]= to display governed repositories ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), per-repository LLM policy origins, intersected =allowed_providers= / =allowed_accounts=, =associated_account=, =account_lineage=, live =concurrent_sessions=, and active =rate_limit_wait= countdowns.
-- [ ] **REST, TUI, and WebUI Surfacing (=crates/ah-rest-api-contract=, =crates/ah-tui=, =webui/=)**: Make the server-side =POST /api/v1/execution-profiles/preview= (and =publish=) resolve the repository LLM policy (=PreviewContext::repo_llm_policy= is =None= there since =RAR3=: the server holds no credential account registry and no view of the executor's session root, so it needs the executor's configured accounts and the closure's =[repositories.<id>.llm-policy]= / DB repo layers to build =RepoLlmPolicyInputs=); include =associated_account=, =account_lineage=, =effective_allowed_accounts=, and active =rate_limit_wait= state in REST session DTOs, and render bound account badges, wait-out countdown indicators, and account-switch audit trails in TUI (=crates/ah-tui/src/viewer.rs=) and WebUI session views.
+- [x] **CLI Inspection & Preview Commands (=crates/ah-cli= & =crates/ah-execution-profiles=)**: Implement =ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]=, and update =ah execution-profile preview= and =ah session show <session-id> [--json]= to display governed repositories ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), per-repository LLM policy origins, intersected =allowed_providers= / =allowed_accounts=, =associated_account=, =account_lineage=, live =concurrent_sessions=, and active =rate_limit_wait= countdowns.
+- [x] **REST, TUI, and WebUI Surfacing (=crates/ah-rest-api-contract=, =crates/ah-tui=, =webui/=)**: Make the server-side =POST /api/v1/execution-profiles/preview= (and =publish=) resolve the repository LLM policy (=PreviewContext::repo_llm_policy= is =None= there since =RAR3=: the server holds no credential account registry and no view of the executor's session root, so it needs the executor's configured accounts and the closure's =[repositories.<id>.llm-policy]= / DB repo layers to build =RepoLlmPolicyInputs=); include =associated_account=, =account_lineage=, =effective_allowed_accounts=, and active =rate_limit_wait= state in REST session DTOs, and render bound account badges, wait-out countdown indicators, and account-switch audit trails in TUI (=crates/ah-tui/src/viewer.rs=) and WebUI session views.
 
 *** Verification
 
