@@ -695,8 +695,78 @@ struct DaemonSpawnLock {
     _file: File,
 }
 
+/// Path of the lock a client holds while it discovers, spawns or respawns the
+/// daemon for `pid_file` (`server.pid` → `server.pid.lock`); see
+/// [`ensure_daemon_running`].
+pub fn daemon_spawn_lock_path(pid_file: &Path) -> PathBuf {
+    pid_file.with_extension("pid.lock")
+}
+
+/// What a process waiting for something a daemon will publish — a socket it
+/// binds, a PID file it writes — can learn about that daemon without talking
+/// to it: from the daemon's instance lock, the clients' spawn lock and the PID
+/// file. See [`observe_daemon_start`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonStartState {
+    /// A daemon is running for the PID file: it holds the instance lock (from
+    /// any PID namespace), or, for a daemon that predates the lock, the PID
+    /// file's process is alive. `published` is its PID file once it has
+    /// written one; a daemon writes it only after binding its sockets.
+    Running {
+        published: Option<crate::pidfile::DaemonPidFile>,
+    },
+    /// No daemon runs, but a client holds the spawn lock: it is starting one,
+    /// or backing off between respawns of one that died during
+    /// initialisation ([`ensure_daemon_running`] holds the lock throughout).
+    Starting,
+    /// No daemon runs and nobody is starting one.
+    Absent,
+    /// Neither lock file exists, so this process cannot tell "nobody ever
+    /// started a daemon here" from "the daemon's state directory is not
+    /// visible from here" (a sandbox that hides it). Callers must not read
+    /// this as [`DaemonStartState::Absent`].
+    Unobservable,
+}
+
+/// Observe whether a daemon for `pid_file` is running, being started, or
+/// neither. Cheap and side-effect free apart from momentary shared-lock
+/// probes, which a client taking the spawn lock rides out like any other
+/// contention.
+pub fn observe_daemon_start(pid_file: &Path) -> DaemonStartState {
+    let published = read_pid_file_opt(pid_file).ok().flatten();
+    let instance_lock = crate::pidfile::instance_lock_path(pid_file);
+    let pid_running = published.as_ref().is_some_and(|published| {
+        published.pid != std::process::id()
+            && is_pid_alive(published.pid)
+            && !is_zombie(published.pid)
+    });
+    if daemon_instance_running(pid_file) || pid_running {
+        return DaemonStartState::Running { published };
+    }
+    let spawn_lock = daemon_spawn_lock_path(pid_file);
+    match lock_is_held(&spawn_lock) {
+        Some(true) => DaemonStartState::Starting,
+        Some(false) => DaemonStartState::Absent,
+        None if instance_lock.exists() => DaemonStartState::Absent,
+        None => DaemonStartState::Unobservable,
+    }
+}
+
+/// Whether another open file description holds an exclusive lock on `path`;
+/// `None` when the file cannot be opened.
+fn lock_is_held(path: &Path) -> Option<bool> {
+    let file = OpenOptions::new().read(true).open(path).ok()?;
+    match FileExt::try_lock_shared(&file) {
+        Ok(()) => {
+            let _ = FileExt::unlock(&file);
+            Some(false)
+        }
+        Err(err) => Some(is_lock_contention(&err)),
+    }
+}
+
 async fn acquire_daemon_spawn_lock(pid_file: &Path, deadline: Instant) -> Result<DaemonSpawnLock> {
-    let lock_path = pid_file.with_extension("pid.lock");
+    let lock_path = daemon_spawn_lock_path(pid_file);
     if let Some(parent) = lock_path.parent() {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
@@ -881,6 +951,60 @@ mod tests {
     use std::sync::Arc;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `observe_daemon_start` tells a running daemon (instance lock held), a
+    /// daemon being started (spawn lock held), neither (once the lock files
+    /// exist) and "cannot tell" (no lock file is visible) apart — what a
+    /// process waiting for the daemon's socket decides on.
+    #[tokio::test]
+    async fn observe_daemon_start_reads_the_daemon_and_spawn_locks() {
+        let directory = tempfile::tempdir().expect("daemon directory");
+        let pid_file = directory.path().join("server.pid");
+        let deadline = || std::time::Instant::now() + Duration::from_secs(5);
+
+        assert_eq!(
+            observe_daemon_start(&pid_file),
+            DaemonStartState::Unobservable
+        );
+
+        let spawning =
+            acquire_daemon_spawn_lock(&pid_file, Instant::now() + Duration::from_secs(5))
+                .await
+                .expect("take the spawn lock");
+        assert_eq!(observe_daemon_start(&pid_file), DaemonStartState::Starting);
+
+        let daemon = crate::pidfile::acquire_instance_lock(&pid_file, deadline())
+            .await
+            .expect("take the instance lock")
+            .expect("no other daemon holds it");
+        assert_eq!(
+            observe_daemon_start(&pid_file),
+            DaemonStartState::Running { published: None }
+        );
+        drop(spawning);
+        let published = crate::pidfile::DaemonPidFile {
+            pid: std::process::id(),
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: directory.path().join("control.sock"),
+            rest: None,
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: Some(directory.path().join("task-manager.sock")),
+        };
+        crate::pidfile::write_pid_file_atomic(&pid_file, &published).expect("publish");
+        assert_eq!(
+            observe_daemon_start(&pid_file),
+            DaemonStartState::Running {
+                published: Some(published.clone())
+            }
+        );
+
+        // The daemon exits: its PID file names this very process, which is
+        // never the daemon, so only the released lock speaks.
+        drop(daemon);
+        assert_eq!(observe_daemon_start(&pid_file), DaemonStartState::Absent);
+    }
 
     /// A real contended `try_lock_exclusive` must be classified as contention on
     /// every platform, and a genuine failure must not be.
