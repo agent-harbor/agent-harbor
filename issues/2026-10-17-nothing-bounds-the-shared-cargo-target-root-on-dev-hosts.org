@@ -1,0 +1,199 @@
+#+TITLE: Nothing bounds the shared cargo-target root on dev hosts, and on ZFS hosts deleting from it frees nothing for three days
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: `agents` @ eddac6358 (source); hosts running dev-shell builds from many checkouts, host reaper `agent-harbor-0.6.7` on nixos-ci-bare-004
+  :area: `nix/devshell.nix` (`_ah_ws_id`), `scripts/sweep-cargo-target.sh`, `scripts/sweep-cargo-deps.sh`, `crates/ah-agents/src/claude.rs` (snapshot hook), `ah agent fs snapshot`, `ah gc zfs-snapshots`
+  :END:
+
+* Observed
+
+  On 2026-10-17 at about 04:40 EEST, four hosts were full or close to full. In
+  each case the space was in =~/.cache/ah/cargo-target/<workspace-id>/=. Agent
+  sessions on these hosts were failing on writes, and on nixos-ci-bare-004 every
+  write failed.
+
+  | host              | volume                            | before | free before | cargo-target before            | hash dirs |
+  |-------------------+-----------------------------------+--------+-------------+--------------------------------+-----------|
+  | nixos-ci-bare-004 | ZFS =zfs_root/root/home=, 1.3 T   | 100 %  | 0 B (pool)  | 1.12 TB                        |         8 |
+  | arch              | btrfs zstd =/@home=, 953 G        | 99 %   | 13 G        | 255 GB logical (~101 G on disk) |         1 |
+  | m3                | APFS, 1858 G                      | 94 %   | 117 G       | 191 GB                         |         5 |
+  | gpu-server-001    | ZFS =zfs_root/root/home=, 698 G   | 91 %   | 70 G        | 120 GB                         |         4 |
+
+  Each =<workspace-id>= was mapped to a checkout with the =nix/devshell.nix=
+  formula (=printf %s "$(pwd -P)" | sha256sum | cut -c1-16=). Where the checkout
+  no longer exists, the owner was read from the absolute source paths in the
+  dep-info (=*.d=) files:
+
+  | host              | id                 | size   | owner                                                                     | state                                                         |
+  |-------------------+--------------------+--------+---------------------------------------------------------------------------+---------------------------------------------------------------|
+  | nixos-ci-bare-004 | =959fa8e115d0dd28= | 824 GB | =~/ah/agent-harbor=                                                       | live; *the user's Claude hooks run =debug/ah= from here*      |
+  | nixos-ci-bare-004 | 7 others           | 297 GB | not recorded before deletion; last fingerprint writes Oct 9 to Oct 15 19:57 | idle, no process referencing them                             |
+  | arch              | =dd58b402a3382b74= | 255 GB | =~/ah/dev/agent-harbor=                                                   | live; 15 processes (60 to 71 days old) exec its =debug/ah=    |
+  | m3                | =f21964a9c0929bb8= | 83 GB  | =~/ah/rar-session-affinity=                                               | live                                                          |
+  | m3                | =52ed573aa3e65add= | 74 GB  | =~/ah/session-migration/agent-harbor=                                     | live                                                          |
+  | m3                | =423e349d8008c3e3= | 23 GB  | =/private/tmp/claude-508/.../scratchpad/baseline= (deleted)               | orphan: an agent's scratchpad clone                           |
+  | m3                | =f29b3676d3d00311= | 10 GB  | =~/ah/stabilize-agent-harbor=                                             | live (=ah server start= running for 7 days)                   |
+  | m3                | =28d0bbb0efd5ce13= | 1 GB   | =/private/tmp/claude-508/-Users-zahary-dotfiles/.../scratchpad/land=      | agent scratchpad clone                                        |
+  | gpu-server-001    | =288184c97229805d= | 109 GB | =~/ah/anti-halting-channel/agent-harbor=                                  | live                                                          |
+  | gpu-server-001    | =38eecf452414ac80= | 7 GB   | =~/m/dev/ah/agent-harbor=                                                 | idle since 2026-10-14                                         |
+  | gpu-server-001    | =59d3f0a4d4e2dc53= | 2 GB   | =~/m/stabilize-harbor-platform-20261014/ah/agent-harbor=                  | idle since 2026-10-14                                         |
+  | gpu-server-001    | =33c6fa9158b1dbe9= | 2 GB   | =/tmp/claude-1003/.../scratchpad/head-wt= (deleted)                       | orphan: an agent's scratchpad worktree                        |
+
+  What a manual cleanup (whole idle or orphan dirs, plus finalized incremental
+  sessions older than 6 h in live dirs) recovered:
+
+  #+begin_example
+  arch            99 % -> 88 %   (+100 G; debug/deps + debug/incremental of the single dir;
+                                  du saw 250 G logical, zstd made it ~100 G physical)
+  m3              94 % -> 89 %   (+105 G)
+  gpu-server-001  91 % -> 86 %   (+34 G)
+  nixos-ci-bare-004 100 % -> 100 %   (+0 G; 297 GB deleted)
+  #+end_example
+
+** On ZFS, deleting freed nothing
+
+  On nixos-ci-bare-004, deleting 297 GB of idle hash dirs moved the space from
+  =usedbydataset= to =usedbysnapshots= and freed nothing:
+
+  #+begin_example
+  $ zfs get -H -o property,value usedbydataset,usedbysnapshots zfs_root/root/home
+  # before the rm                  # after the rm
+  usedbydataset   1.24T            usedbydataset   975G
+  usedbysnapshots 747G             usedbysnapshots 1.01T
+  $ zfs list -H -t snapshot -r zfs_root/root/home | wc -l
+  3769          # all ah_snapshot_retained-snapshot-ah_<pid>_<nanos>_0
+                # created 2026-10-14 05:32 .. 2026-10-16 04:02, stopping when the pool filled
+  $ zfs destroy -nvp 'zfs_root/root/home@<oldest>%<newest>'     # dry run, before the rm
+  reclaim 801844777984
+  #+end_example
+
+  The snapshots come from the =ah agent fs snapshot= PostToolUse hook: one per
+  file-changing Claude tool call, about 2,500 on 2026-10-15 alone. Each snapshot
+  covers the whole home dataset, and =~/.cache/ah/cargo-target= is on that
+  dataset. Build output therefore ends up in snapshots, and every incremental
+  session or test binary that a build later replaces stays pinned on disk.
+
+  The host's =ah-reap-expired-zfs-resources.timer= works. It runs
+  =ah gc zfs-snapshots --apply --include-session-snapshots --min-age-hours 72=
+  hourly, and its 04:10 run destroyed 5 snapshots. Because of the 72 h minimum
+  age, though, anything deleted from cargo-target becomes free space only 72 h
+  after the newest snapshot that covers it. Under agent load the root grows by
+  about 100 GB/day (=docs/contributors/Cargo-Target-Disk-Policy.md=, "Measured,
+  2026-09-23"), so a ZFS host needs at least three days of build output as
+  headroom. With the cleanup above, this host gets its space back around
+  2026-10-19 05:00, unless an operator reaps sooner.
+
+** The hook makes the target dir both undeletable and fragile
+
+  On nixos-ci-bare-004 and m3, and reportedly m1, the user-level
+  =~/.claude/settings.json= contains hooks of this form:
+
+  #+begin_example
+  "command": "<home>/.cache/ah/cargo-target/<id>/debug/ah agent fs snapshot 2>/dev/null || true"
+  #+end_example
+
+  This is the hook that =crates/ah-agents/src/claude.rs= writes for
+  =--home-isolation host= launches. On =stable= that path writes into the real
+  home. =agents= stopped doing so in e33b89f81, but hooks already written stay.
+  This ties a user-global setting to one checkout's build output:
+
+  - On nixos-ci-bare-004 the 824 GB dir (=959fa8e115d0dd28=) cannot be cleaned:
+    a =cargo clean= of =~/ah/agent-harbor= would make every Claude tool call on
+    the host run a missing binary.
+  - On m3 the hook's target, =35074382290185b5= (=/Users/zahary/ah/dev/agent-harbor=,
+    a checkout that still exists), has already been deleted. The hook now runs a
+    missing binary on every tool call. Its =2>/dev/null || true= hides the
+    failure, so snapshots silently stopped on that host and nothing reported it.
+  - The hook also runs whatever =ah= that checkout last built, including
+    half-built or experimental binaries, on every tool call in every session.
+
+* Expected
+
+  [[file:../docs/contributors/Cargo-Target-Disk-Policy.md][Cargo-Target-Disk-Policy.md]] § 1 states that the root "is bounded by free
+  space" and sets a sweep threshold of 100 GiB free. § 3 states "Unbounded growth
+  is NOT accepted, and hand-sweeping is NOT the plan". On dev hosts, though:
+
+  1. *No automatic trigger exists.* =sweep-cargo-target= runs only in CI
+     workflows (=nix-ci.yml=, =release.yml=, =gui-tests.yml=, =benchmarks.yml=,
+     =cloud-adapter-mocks.yml=). =sweep-cargo-deps= runs nowhere, including
+     CI, and it is the one that reaches =debug/deps=, which held 83 % of the
+     measured dir. =run-test-suite.sh= only refuses to start below 20 GiB. No
+     shellHook, daemon or timer sweeps on dev hosts, so hand-sweeping is the
+     only plan in practice.
+  2. *Every checkout path, including an agent's throwaway scratchpad clone,
+     starts a fresh full target dir* (=_ah_ws_id= hashes =pwd -P= and nothing
+     else). On m3 and gpu-server-001, three of the nine hash dirs belonged to
+     =/tmp/claude-*/.../scratchpad/...= clones that no longer exist.
+     =--orphans= cannot see them: it enumerates only =git worktree list= of the
+     repo it runs from, then also waits 14 idle days. Nothing records which path
+     owns an id, so mapping ids to owners needs the formula, or reading
+     dep-info files once the checkout is gone.
+  3. *Freed space is not free on ZFS hosts* while the snapshot hook snapshots a
+     dataset that contains the cache. Neither the disk policy nor the sweep
+     scripts mention this.
+  4. *Hooks that run =<cargo-target>/debug/ah= turn a cache into a dependency.*
+     Per the policy, deleting a target dir should only cost a rebuild.
+
+  Related, already recorded: [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org][expired retained ZFS snapshots are never
+  reaped]] (the 72 h host reaper is that issue's mitigation) and [[file:2026-10-12-cargo-deps-sweep-rejects-documented-dry-run.org][cargo-deps sweep
+  rejects documented --dry-run]].
+
+* Suggested direction (proposed cleanup policy)
+
+  1. *Run the sweep automatically, gated by =df=, on every host.* Add a
+     host-level timer next to =mcl.agentHarbor.reapExpiredZfsResources=, plus a
+     cheap =df= check in the dev-shell entry and in the =run-test-suite.sh=
+     pre-flight, that runs =sweep-cargo-target --free-floor-gb=100 --orphans=
+     and, below the floor, =sweep-cargo-deps --apply --maxsize=<per-dir budget>=.
+     The =df= check costs nothing above the floor.
+  2. *Record ownership in the dir.* The shellHook writes =<id>/.ah-owner=
+     (canonical checkout path, last entered). A dir is an orphan when that path
+     no longer exists, regardless of which repo the sweep runs from. Orphans
+     whose owner is under a temp or scratchpad root (=/tmp=, =/private/tmp=,
+     =$TMPDIR=) can go after 24 h idle. The 14-day rule still covers other
+     missing owners and dirs without =.ah-owner=.
+  3. *Cap the root as a whole, LRU over whole dirs.* Below the free floor, evict
+     whole =<id>= dirs by last fingerprint write until the floor is met. Skip a
+     dir that a live process references through =CARGO_TARGET_DIR=, cwd, exe or
+     maps, or that a hook points into. Evict before trimming live dirs'
+     =deps/=.
+  4. *Keep build caches out of retained snapshots.* Put
+     =~/.cache/ah/cargo-target= (and =cargo-home=) on a child dataset that
+     =ah agent fs snapshot= excludes. Alternatively, have the snapshot command
+     refuse to snapshot a dataset that contains the cargo-target root. Until
+     then, the host reaper should lower =--min-age-hours= when pool free space
+     is below the floor, and the sweep should warn that reclaim on ZFS is
+     delayed by the reaper age.
+  5. *Never point long-lived config at a cargo-target binary.* Hooks should run
+     an installed =ah= (Nix profile or =~/.local/bin=). =claude.rs= should
+     refuse to write a hook whose path is under =$CARGO_TARGET_DIR=, and should
+     not fall back to =2>/dev/null || true= in a way that hides a missing
+     binary. Cleaning up hooks already written into real =~/.claude/settings.json=
+     files is an open operator decision and is not covered here.
+
+  Per AGENTS.md, the fixes should ship with tests: an =.ah-owner=-based orphan
+  test in =tests/sweep-cargo-target-test=, and a =claude.rs= test that rejects a
+  hook path under the target dir.
+
+* Evidence
+
+  - Measurements: =df=, =du -s --block-size=1G=, =zfs get=, =zfs list -t
+    snapshot=, =zfs destroy -nvp= (dry run), =/proc/<pid>/{environ,cwd,exe,maps,fd}=
+    on Linux, and =ps -E= / =lsof= on macOS, all taken 2026-10-17 04:40 to
+    05:20 EEST.
+  - The 7 dirs deleted on nixos-ci-bare-004: =1e297c47a1b19027= (6 G),
+    =33221ac54de6c505= (1 G), =6706c58775441934= (190 G), =68379995124aa892=
+    (2 G), =74eeacf92d02cf46= (88 G), =ddbf7299e88d118f= (5 G),
+    =e4509eda724220b5= (5 G).
+  - Reaper journal, nixos-ci-bare-004, 2026-10-17 04:10:26: =Destroyed: 5=; the
+    rest were "protected: creation time ... is newer than --min-age-hours".
+
+* Related
+
+  - [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org]]
+  - [[file:2026-10-12-cargo-deps-sweep-rejects-documented-dry-run.org]]
+  - [[file:../docs/contributors/Cargo-Target-Disk-Policy.md]]
+  - =agents= e33b89f81, "fix(claude): never write the snapshot hook into the user's real ~/.claude"
