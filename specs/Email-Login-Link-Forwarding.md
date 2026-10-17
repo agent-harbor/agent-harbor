@@ -49,7 +49,7 @@ alternative** and its **automated multi-provider setup**:
 | `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                              |
 | IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                                |
 | Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4)             |
-| Hosted adapter: Cloudflare Email Routing + Email Worker on `mail.agent-harbor.com`                                                | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                       |
+| Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                       |
 | Login addresses registered and pending logins opened by the running credential broker                                             | ☐      | No login driver uses `AppState::inbound_login_mailboxes` yet. Entry point drafted in [§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point) (awaiting review; Inbound Email M3B, M23 / CM5) |
 | Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                 |
 | `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                  |
@@ -569,7 +569,7 @@ Tracked in
   Postmark) on the same verification and dispatch path, into the database-backed login mailboxes
   (Inbound Email M8; setup in
   [docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)).
-- ☐ **M23 (CM4)**: The hosted Cloudflare Email Worker adapter (Inbound Email M6/M7) and
+- ☐ **M23 (CM4)**: The hosted Amazon SES receiving adapter (Inbound Email M6/M7) and
   `ForwardingSetupSession`.
 - ☐ **Inbound Email M3B (M23 / CM5 broker wiring)**: the production login-mailbox entry point —
   owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding
