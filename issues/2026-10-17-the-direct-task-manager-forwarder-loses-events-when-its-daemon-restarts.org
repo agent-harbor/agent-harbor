@@ -1,0 +1,191 @@
+#+TITLE: The direct task-manager forwarder loses events when its daemon restarts
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ fix-acp-direct-socket (working tree on origin/agents 01d0758ea2), ah-tui unit test built from that tree
+  :area: crates/ah-tui/src/acp_client.rs (spawn_direct_socket_forwarder), crates/ah-server/src/recorder.rs (DaemonSessionClient::flush_pending)
+  :END:
+
+* Observed
+
+  The Harbor ACP client's direct task-manager route (=spawn_direct_socket_forwarder=) has
+  no recovery from a daemon that accepts its connection and then dies. A unit test
+  (under Evidence) sets this up. A listener accepts the forwarder's connection, closes
+  it without reading, and a replacement listener binds the same path. Then the client
+  queues a =model_selected= event, and later another one:
+
+  #+begin_example
+  the model selection reaches the daemon that replaced the one that died: queued=true later_send=refused (forwarder task exited) replacement_frames=0 models=[]
+  #+end_example
+
+  The event is accepted into the forwarder's channel (=queued=true=), and its write fails
+  on the dead connection. The forwarder task logs =direct socket forwarder: write failed;
+  exiting= at debug level and leaves its loop on that first write error. It never
+  reconnects, so the replacement daemon receives no frames at all, and every later event
+  is refused because the channel's receiver is gone. Nothing reaches the session, and
+  nothing above debug level says so.
+
+  Frames written before the close are also lost: a successful =write_to= only means the
+  bytes reached the socket buffer of a daemon that may never read them. The forwarder
+  keeps nothing to resend. That half is inferred from the code, not measured.
+
+  The recorder's own event path has the same "written means durable" model.
+  =DaemonSessionClient::flush_pending= sets =confirmed_seq= and pops each event as soon as
+  =write_all= returns (its doc: "bytes flushed = durable enough"). It does reconnect, but
+  it resends only what had not been written, so an event written to a daemon that died
+  before reading it is not resent either. That is also inferred from the code.
+
+  This predates the =fix-acp-direct-socket= change. That change only adds the wait for
+  the socket before the first connect. The forwarding loop and its =break= on the first
+  write error came with 4d8d7f4253 (2026-05-10) and are the same on origin/agents.
+  2013cea4d5 moved the =model_selected= event of recorded ACP launches onto this route
+  (on =fix-acp-direct-socket=, only for launches whose recorder reports to the daemon's
+  own socket). Since then the defect can also lose the model of those sessions.
+
+  This is a candidate cause of a lost model selection that a reviewer saw twice in
+  about 45 runs that started with a stale daemon PID file. That link is unconfirmed:
+  those runs were not reproduced or traced for this record.
+
+* Expected
+
+  - =specs/Daemon-Hot-Upgrades.md=, "Goals": "Preserve all session events with no
+    duplicates visible to consumers."
+  - Same spec, "Session Runners Survive Daemons": the process producing a session's
+    events owns "Reconnect logic to the daemon's =task_manager_sock=".
+  - Same spec, "Frame Sequencing": "Unlike =DaemonSessionClient='s current
+    producer-side confirmation model ("bytes flushed = durable enough"), hot-upgrade
+    runners need explicit daemon acks. [...] If the daemon dies after reading a frame
+    but before acknowledging it, the runner sends the frame again and the new daemon
+    deduplicates by =frame_seq=."
+  - =specs/Configuration.md=, "Quality-first model defaults": "ACP emits a durable
+    =model_selected= orchestration event".
+
+  So an event the client produced must reach the daemon that serves the session, even
+  across a daemon restart, and must arrive exactly once.
+
+* Evidence
+
+  Add this test to =mod tests= in =crates/ah-tui/src/acp_client.rs= on the
+  =fix-acp-direct-socket= tree. It only needs a temporary directory, not a daemon,
+  database or network. On origin/agents, call =spawn_direct_socket_forwarder= with the
+  first two arguments only, because that tree has no =DirectSocketWait=.
+
+  #+begin_src rust
+  /// A daemon accepts the direct forwarder's connection and dies without
+  /// reading; a replacement binds the same path. The model selection sent
+  /// after the restart should reach the replacement.
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+  async fn repro_direct_forwarder_loses_events_across_a_daemon_restart() {
+      let dir = tempfile::tempdir().expect("socket directory");
+      let socket = dir.path().join("task-manager.sock");
+      // The first daemon: accepts the runner's connection, then dies
+      // without reading anything.
+      let mut first = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("bind");
+      let sender = super::spawn_direct_socket_forwarder(
+          socket.to_string_lossy().into_owned(),
+          "restart-session".to_string(),
+          super::DirectSocketWait::new(super::DirectSocketOwner::Caller, tokio::time::Instant::now()),
+      )
+      .await
+      .expect("connect while the first daemon runs");
+      drop(first.accept().await.expect("accept the runner"));
+      drop(first);
+      let _ = std::fs::remove_file(&socket);
+      // The replacement daemon binds the same path and counts what arrives.
+      let mut second = ah_core::task_manager_ipc::IpcListener::bind(&socket).expect("rebind");
+      let replacement = tokio::spawn(async move {
+          let mut frames = Vec::new();
+          if let Ok(Ok(mut stream)) =
+              tokio::time::timeout(Duration::from_secs(5), second.accept()).await
+          {
+              while let Ok(Ok(frame)) = tokio::time::timeout(
+                  Duration::from_secs(2),
+                  TaskManagerMessage::read_from(&mut stream),
+              )
+              .await
+              {
+                  frames.push(frame);
+              }
+          }
+          frames
+      });
+      let queued = sender.send(CoreSessionEvent::Orchestration {
+          kind: ah_domain_types::OrchestrationKind::ModelSelected,
+          target_session_id: Some("restart-session".into()),
+          description: Some("Agent acknowledged its selected model".into()),
+          payload: Some(serde_json::json!({"model": "lost-model"})),
+          ts: Utc::now(),
+      });
+      tokio::time::sleep(Duration::from_millis(500)).await;
+      let later = sender.send(CoreSessionEvent::Orchestration {
+          kind: ah_domain_types::OrchestrationKind::ModelSelected,
+          target_session_id: Some("restart-session".into()),
+          description: Some("a later event".into()),
+          payload: Some(serde_json::json!({"model": "later-model"})),
+          ts: Utc::now(),
+      });
+      let frames = replacement.await.expect("replacement task");
+      let models: Vec<_> = frames
+          .iter()
+          .filter_map(|frame| match frame {
+              TaskManagerMessage::SessionEvent(SessionEvent::Orchestration(event))
+                  if event.kind == b"model_selected" =>
+              {
+                  event.payload.as_deref().map(|raw| String::from_utf8_lossy(raw).into_owned())
+              }
+              _ => None,
+          })
+          .collect();
+      assert!(
+          models.iter().any(|model| model.contains("lost-model")),
+          "the model selection reaches the daemon that replaced the one that died: \
+           queued={} later_send={} replacement_frames={} models={models:?}",
+          queued.is_ok(),
+          if later.is_ok() { "accepted" } else { "refused (forwarder task exited)" },
+          frames.len()
+      );
+  }
+  #+end_src
+
+  Then run it inside =nix develop=:
+
+  #+begin_src sh
+  just test-rust-package-focused ah-tui repro_direct_forwarder_loses_events_across_a_daemon_restart
+  #+end_src
+
+  It fails with the assertion quoted under Observed. On a fixed tree it passes. Remove
+  the test after running it, or keep it as the regression test of the fix.
+
+* Suggested direction
+
+  A correct fix needs an acknowledge-and-resume protocol for the unsequenced frames this
+  route carries. Blind resending after a reconnect is not enough. These frames are
+  unsequenced on purpose: the outer recorder owns the session's sequence counter, and a
+  second sequenced producer would have its events dropped as replays. So the daemon has
+  no key to deduplicate a resent frame by, and resending everything not known to be read
+  would duplicate the events a dead daemon had already persisted. Options:
+
+  - Give each unsequenced frame a producer-side id. The daemon acknowledges the ids it
+    has durably applied and ignores ids it has already seen. The forwarder keeps the
+    unacknowledged frames, reconnects with the daemon-discovery rules it already uses
+    to wait for the socket, and resends them. This fixes the direct route on its own.
+  - Route the client's events through the recorder, as "ACP Agents Wrapped by Recorder"
+    in =specs/Daemon-Hot-Upgrades.md= intends ("The ACP client should connect to the
+    runner-local bus"). Then only one producer talks to the daemon, and it can resume.
+    For that to close this issue, the recorder's =DaemonSessionClient= also needs the
+    explicit acks from "Frame Sequencing".
+
+  Either way the forwarder should at least report a lost connection above debug level,
+  so a launch that stops forwarding does not look healthy.
+
+* Related
+
+  - =specs/Daemon-Hot-Upgrades.md=, "Implementation Plan", "M3: Sequenced Runner
+    Frames". That milestone covers persisted ack cursors and lossless reconnect for the
+    runner's sequenced frames, not the unsequenced frames of this direct route.
+  - =issues/2026-10-17-a-local-task-create-never-records-the-model-its-acp-agent-selected.org=
+    and
+    =issues/2026-10-17-session-show-keeps-the-placeholder-model-of-a-standalone-recorded-acp-session.org=
+    describe other ways the same =model_selected= metadata goes missing.
