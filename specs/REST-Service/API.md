@@ -1388,6 +1388,8 @@ Task-level lifecycle control fans out to every active session belonging to the t
 
 A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent.
 
+Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job.
+
 Request body (pause):
 
 ```json

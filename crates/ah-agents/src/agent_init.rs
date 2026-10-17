@@ -178,6 +178,13 @@ pub struct AgentInitResult {
     /// The agent subprocess handle
     pub child: Child,
 
+    /// The agent's process group, registered for retirement when this
+    /// process is told to terminate
+    /// ([`crate::agent_process_group`]). Dropping it only unregisters the
+    /// group; keep it for as long as the agent is owned.
+    #[cfg(unix)]
+    pub process_group: crate::agent_process_group::ProcessGroupRegistration,
+
     /// The parsed initialize response (as JSON)
     /// This contains the agent's capabilities and protocol version
     pub init_response: Value,
@@ -263,17 +270,6 @@ pub async fn spawn_and_initialize(
         cmd.env_remove(key);
     }
 
-    // ACP binaries are frequently distribution wrappers (Bubblewrap, npm
-    // launchers, shell scripts) rather than the long-lived protocol process
-    // itself. Give the wrapper and every payload it spawns a dedicated process
-    // group so session shutdown can terminate the whole tree even when the
-    // payload reparents away from the direct `Child` handle.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.as_std_mut().process_group(0);
-    }
-
     // SSH-Remote-Sessions: the command-trace passthrough shim rewrites the agent's
     // exec/posix_spawn to route commands to the REMOTE command-exec service. That is
     // correct only for agents that SELF-EXEC their tool command (codex). ACP-delegating
@@ -328,12 +324,29 @@ pub async fn spawn_and_initialize(
         ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, working_dir);
     }
 
-    let mut child = cmd.spawn().with_context(|| {
+    // ACP binaries are frequently distribution wrappers (Bubblewrap, npm
+    // launchers, shell scripts) rather than the long-lived protocol process
+    // itself. Give the wrapper and every payload it spawns a dedicated process
+    // group so session shutdown can terminate the whole tree even when the
+    // payload reparents away from the direct `Child` handle. Nothing that ends
+    // THIS process (a signal to its own group or session) reaches that group,
+    // so it is registered for retirement when this process is told to
+    // terminate (`crate::agent_process_group`). On Windows the launch's Job
+    // object contains the agent instead.
+    #[cfg(unix)]
+    let spawned = crate::agent_process_group::global().spawn(&mut cmd);
+    #[cfg(not(unix))]
+    let spawned = cmd.spawn();
+    let spawned = spawned.with_context(|| {
         format!(
             "Failed to spawn agent process: {}",
             command.to_command_string()
         )
     })?;
+    #[cfg(unix)]
+    let (mut child, process_group) = spawned;
+    #[cfg(not(unix))]
+    let mut child = spawned;
 
     // Extract stdin/stdout from the child process
     let stdin = child.stdin.take().context("Failed to get agent stdin")?;
@@ -391,6 +404,8 @@ pub async fn spawn_and_initialize(
         stdin_writer,
         stdout_reader,
         child,
+        #[cfg(unix)]
+        process_group,
         init_response,
         agent_capabilities,
     })

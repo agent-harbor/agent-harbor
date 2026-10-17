@@ -141,6 +141,7 @@ pub mod acp_session;
 pub mod agent_compaction;
 pub mod agent_fork;
 pub mod agent_init;
+pub mod agent_process_group;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;

@@ -649,6 +649,33 @@ fn unfinishing_profile(env: &Environment, scenario: &Path) -> Value {
     profile
 }
 
+/// [`unfinishing_profile`] whose agent is stubborn as well as slow: it
+/// ignores `SIGTERM`, `SIGHUP` and `SIGINT`, never reads its input, and
+/// leaves a helper (as busy as a long tool call, and as deaf) in its process
+/// group. Both pids are appended to `slow-agent.pids` ([`slow_agents`]).
+/// Only `SIGKILL` stops either; both give up once the test's directory is
+/// gone, so neither outlives its test.
+fn stubborn_profile(env: &Environment, scenario: &Path) -> Value {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = env.dir().join("stubborn-agent");
+    let dir = env.dir().display().to_string();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n# An ACP agent that ignores end of input and the polite signals.\n\
+             trap '' TERM HUP INT\n/bin/sh -c 'echo $$ >> \"{dir}/slow-agent.pids\"; while [ -d \
+             \"{dir}\" ]; do sleep 1; done' &\necho $$ >> '{dir}/slow-agent.pids'\nwhile [ -d \
+             '{dir}' ]; do sleep 1; done\nexit 1\n"
+        ),
+    )
+    .expect("stubborn agent");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut profile = triage_profile(env, scenario);
+    profile["agents"][0]["acp_stdio_launch_command"]["binary"] =
+        json!(script.display().to_string());
+    profile
+}
+
 fn launch_of(profile: &str, extra: Value) -> Value {
     let mut request = json!({
         "prompt": "go",
@@ -2390,6 +2417,70 @@ fn slow_agents(env: &Environment) -> Vec<i32> {
         .collect()
 }
 
+/// Whether `pid` names a live process: present in `/proc` and neither a
+/// zombie nor dead. A cancelled agent is reparented when its parent goes, so
+/// it may linger as a zombie until its new parent reaps it; it no longer runs.
+fn process_running(pid: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+        stat.rsplit_once(") ")
+            .and_then(|(_, fields)| fields.chars().next())
+            .is_some_and(|state| state != 'Z' && state != 'X')
+    })
+}
+
+/// How each of `pids` sits in the process tree (`state ppid pgid sid`), for
+/// the test log: the evidence of which process group a survivor escaped to.
+fn process_placement(pids: &[i32]) -> String {
+    pids.iter()
+        .map(|pid| {
+            let placement = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let (_, fields) = stat.rsplit_once(") ")?;
+                    let fields: Vec<&str> = fields.split_ascii_whitespace().collect();
+                    Some(format!(
+                        "state {} ppid {} pgid {} sid {}",
+                        fields.first()?,
+                        fields.get(1)?,
+                        fields.get(2)?,
+                        fields.get(3)?
+                    ))
+                })
+                .unwrap_or_else(|| "gone".to_string());
+            format!("{pid}: {placement}")
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Require that the cancelled session's agent processes stop: a cancel
+/// terminates the agent's whole process group, not only the launcher that
+/// started it (`specs/REST-Service/API.md` § "Task-level Pause / Resume /
+/// Stop"). The slow agent is busy in a `sleep` loop and never reads its
+/// stdin, so only a signal stops it.
+async fn wait_agents_stopped(env: &mut Environment, agents: &[i32]) {
+    assert!(!agents.is_empty(), "vacuity: no agent pid was recorded");
+    env.log.line(format!(
+        "agents at the cancel: {}",
+        process_placement(agents)
+    ));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let survivors: Vec<i32> =
+            agents.iter().copied().filter(|pid| process_running(*pid)).collect();
+        if survivors.is_empty() {
+            env.log.line(format!("agents stopped: {agents:?}"));
+            return;
+        }
+        if Instant::now() >= deadline {
+            let placement = process_placement(&survivors);
+            env.log.line(format!("agents survived the cancel: {placement}"));
+            panic!("the cancelled session's agent processes kept running: {placement}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// A task launched under the slow `triage` profile; its id and its session.
 async fn launch_slow_triage(env: &Environment, server: &RunningServer) -> (String, String) {
     let scenario = env.reply_scenario("cancel", 120_000);
@@ -2432,9 +2523,10 @@ async fn durable_status(server: &RunningServer, session: &str) -> String {
 /// The cancel is issued once the agent process really runs (it recorded its
 /// pid): a session reads `running` before its agent is spawned, so waiting
 /// for the status alone cancelled a launch rather than a running agent
-/// (the launch cases are the `the_task_cancel_*` tests below). That the
-/// agent process itself outlives the cancel is
-/// `issues/2026-10-17-a-cancelled-sessions-acp-agent-keeps-running.org`.
+/// (the launch cases are the `the_task_cancel_*` tests below). The agent
+/// process itself stops too, although it leads a process group of its own
+/// (`issues/2026-10-17-a-cancelled-sessions-acp-agent-keeps-running.org`,
+/// retired with its fix).
 #[test]
 fn the_scheduled_dispatcher_cancels_a_runs_task_in_process() {
     use ah_scheduled_tasks_runtime::FireDispatcher as _;
@@ -2482,8 +2574,86 @@ fn the_scheduled_dispatcher_cancels_a_runs_task_in_process() {
             after, "cancelled",
             "the session ended because it was cancelled"
         );
+        wait_agents_stopped(&mut env, &agents).await;
         // A task that no longer exists is not an error.
         dispatcher.cancel(ORG, Some("no-such-task")).await.expect("an absent task");
+
+        drop(server);
+        daemon.cleanup().expect("daemon cleanup");
+    });
+}
+
+/// `DELETE /api/v1/tasks/{id}` of a running session whose agent ignores end
+/// of input and `SIGTERM`, and keeps a busy helper in its process group: the
+/// cancel kills the whole group, the helper included
+/// (`issues/2026-10-17-a-cancelled-sessions-acp-agent-keeps-running.org`).
+/// The ACP client gives the group a second after `SIGTERM`, then `SIGKILL`s
+/// it (`ah_agents::agent_process_group`); before that the agent and its
+/// helper ran on, reparented to init.
+#[test]
+fn a_cancel_kills_an_agent_group_that_ignores_term() {
+    let mut env = Environment::new("a_cancel_kills_an_agent_group_that_ignores_term");
+    runtime().block_on(async {
+        let mut daemon =
+            ScopedTestDaemonEnvironment::install(env.dir(), env.ah.clone()).expect("daemon scope");
+        launch_repository(&env.launch_dir());
+        env.resolve_source().await;
+        let probe = HeldLaunch::at(None);
+        let server = start_server_with_probe(
+            env.dir(),
+            &env.materializer_dir(),
+            None,
+            Some(Arc::clone(&probe) as Arc<dyn LaunchProbe>),
+        )
+        .await;
+        env.enroll(&server).await;
+        let scenario = env.reply_scenario("cancel", 120_000);
+        set_profiles(
+            &server,
+            json!({ "triage": stubborn_profile(&env, &scenario) }),
+        )
+        .await;
+        let driver = Driver { server: &server };
+        let (status, created) = driver.manual(&launch_of("triage", json!({})), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let task_id = created["task_id"].as_str().expect("task").to_string();
+        let (_, sessions) = send(
+            reqwest::Method::GET,
+            &server.api(&format!("/sessions?task_id={task_id}")),
+            None,
+            &[],
+        )
+        .await;
+        let session = sessions["items"][0]["id"].as_str().expect("session").to_string();
+        assert!(
+            probe.ended_for(&session).await,
+            "the launch started no agent"
+        );
+        // The agent and its helper both run.
+        wait_until(
+            Duration::from_secs(90),
+            "the agent and its helper to run",
+            || async { slow_agents(&env).len() >= 2 },
+        )
+        .await;
+        let agents = slow_agents(&env);
+        env.log.line(format!("running agent and helper {agents:?}"));
+        assert!(
+            agents.iter().all(|pid| process_running(*pid)),
+            "the agent and its helper run before the cancel"
+        );
+
+        let (status, cancelled) = send(
+            reqwest::Method::DELETE,
+            &server.api(&format!("/tasks/{task_id}")),
+            None,
+            &[],
+        )
+        .await;
+        env.log.line(format!("cancel: {status} {cancelled}"));
+        assert!(status.is_success(), "{cancelled}");
+        wait_cancelled(&server, &session).await;
+        wait_agents_stopped(&mut env, &agents).await;
 
         drop(server);
         daemon.cleanup().expect("daemon cleanup");
@@ -2788,6 +2958,7 @@ fn a_replace_fire_cancels_the_previous_runs_running_task() {
         store.update_task(&task).await.expect("make the schedule due");
 
         wait_cancelled(&server, &session).await;
+        wait_agents_stopped(&mut env, &agents).await;
         let run = store.get_run(ORG, &previous).await.expect("read").expect("the previous run");
         env.log.line(format!("previous run: {run:?}"));
         assert_eq!(
@@ -2832,6 +3003,7 @@ fn a_timed_out_run_cancels_its_running_task() {
             seed_running_run(&server, &schedule, &task_id, chrono::Duration::seconds(60)).await;
 
         wait_cancelled(&server, &session).await;
+        wait_agents_stopped(&mut env, &agents).await;
         let store = ah_local_db::ScheduledTasksStore::new(server.db().pool());
         let run = store.get_run(ORG, &run_id).await.expect("read").expect("the run");
         env.log.line(format!("the run: {run:?}"));

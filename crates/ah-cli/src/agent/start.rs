@@ -11546,6 +11546,21 @@ impl AgentStartArgs {
         };
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
 
+        // This process runs the ACP agent itself (`AcpAgentSession`), in a
+        // process group of the agent's own, which none of the signals that
+        // end this launcher reaches (the executor's retirement of the launch,
+        // the recorder's termination of its PTY child, a hang-up). So a
+        // launcher told to terminate retires the agent's group first:
+        // SIGTERM, a second's grace, SIGKILL (`specs/REST-Service/API.md`
+        // § "Task-level Pause / Resume / Stop"). Installed before the agent is
+        // spawned, so its startup is covered too.
+        if let Err(error) = ah_agents::agent_process_group::retire_agents_on_termination_signals() {
+            tracing::warn!(
+                %error,
+                "Could not install ACP agent retirement on termination signals"
+            );
+        }
+
         let socket_path = self.task_manager_socket.as_ref().unwrap();
         // Use the passed session ID, or generate a new one if not provided
         let session_id = self

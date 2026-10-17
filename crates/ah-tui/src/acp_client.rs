@@ -2682,6 +2682,20 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         libc::signal(libc::SIGTTIN, libc::SIG_IGN);
     }
 
+    // The agent leads a process group of its own, which none of the signals
+    // that end this client reaches (the executor's retirement of the launch,
+    // the recorder's termination of its PTY child, a hang-up). So a client
+    // told to terminate retires the agent's group first: SIGTERM, a second's
+    // grace, SIGKILL (`specs/REST-Service/API.md` § "Task-level Pause /
+    // Resume / Stop"). Installed before the agent is spawned, so its startup
+    // is covered too.
+    if let Err(error) = ah_agents::agent_process_group::retire_agents_on_termination_signals() {
+        tracing::warn!(
+            %error,
+            "Could not install ACP agent retirement on termination signals"
+        );
+    }
+
     // Test/watchdog helper: when set, hard-exit after the given duration to
     // prevent harness timeouts while we stabilize ACP client lifecycle inside
     // the recorder. This is only enabled in tests via an explicit env var.
