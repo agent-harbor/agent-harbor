@@ -1,6 +1,19 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// The sandbox cells in this file are `#[cfg(target_os = "linux")]`, but the
+// helpers they call -- `Ledger::dir`, `run_hook`, `socket_dir_visible_to_the_sandbox`,
+// `AH`, `POST_TOOL_USE` -- are compiled on every platform. rustc's dead-code
+// pass therefore walks the whole chain on macOS and reports each one unused,
+// which `-D warnings` turns into a failure of the entire `ah-cli` test build
+// there, blocking every commit from a macOS checkout.
+//
+// A file-level allow rather than an attribute per item: the dead set is one
+// connected cluster behind those cells, and gating the items instead breaks the
+// build, because the code referencing them is compiled even where it is
+// unreachable.
+#![allow(dead_code)]
+
 //! The notification hook's **drain endpoint**, over a real Unix socket, a real
 //! notification store and — for the regression cell — a real static Linux
 //! sandbox (`specs/Agent-Notification-Channel.md` § "The drain endpoint";
