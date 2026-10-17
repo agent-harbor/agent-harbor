@@ -1,0 +1,34 @@
+#+TITLE: ah-cli can import the developer's ~/.claude subscription OAuth as an account and refresh it, logging out their interactive login
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor fix/managed-home-own-setup-token 7f1a5b6d48 (host security review of the symlink fix)
+  :area: crates/ah-cli/src/agent/start.rs (external_host_credential_candidate_paths ~10352, read_external_host_credentials_if_fresher ~10717), crates/ah-agents/src/claude.rs (projected_claude_auth_token → refresh_oauth_token_if_expired)
+  :END:
+
+* Observed
+
+  The managed-home symlink channel is fixed (7f1a5b6d48), but a second, pre-existing channel remains.
+  `external_host_credential_candidate_paths` lists the developer's real-home
+  =~/.claude/.credentials.json= as an import source for a Claude *account*. When a configured Claude
+  account is backed by a claude.ai subscription credential (=claudeAiOauth=) and the host copy is
+  "fresher" and identity-matches, =read_external_host_credentials_if_fresher= imports it into the
+  account and copies it into the agent home; =projected_claude_auth_token= then
+  =refresh_oauth_token_if_expired='s it when expired. A claude.ai subscription refresh token is
+  single-use, so that refresh rotates it server-side and invalidates the developer's interactive
+  Claude Code login (and concurrent agents) — the same user-visible breakage as the symlink bug, via
+  the account channel. The same candidate list also feeds the remote-executor credential flow
+  (=remote_credentials_for_config=), which has the same single-use-refresh hazard when it sends and
+  later refreshes the host subscription token.
+
+* Expected
+
+  Per specs/Credentials-Management.md ("Claude Code: an independent setup token, never the interactive
+  OAuth credential"): AH must not adopt the developer's interactive =~/.claude= subscription OAuth as
+  an account source, and must never refresh a claude.ai subscription token it does not exclusively
+  own. A dedicated agent account is enrolled through the registry or a setup token. A scoped fix must
+  distinguish "AH-owned account token" from "the developer's shared interactive token" rather than
+  removing the candidate paths wholesale (that would also break the legitimate remote-executor
+  fallback). Needs its own tests, including the remote flow.
