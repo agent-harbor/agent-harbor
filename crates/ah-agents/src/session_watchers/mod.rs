@@ -1144,10 +1144,10 @@ mod tests {
     #[test]
     fn test_infer_agent_type_antigravity_roots_and_transcripts() {
         for path in [
-            "/home/user/.gemini/antigravity-cli/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript.jsonl",
-            "/home/user/.gemini/antigravity-cli/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript_full.jsonl",
-            "/home/user/.gemini/antigravity/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript_full.jsonl",
-            "/home/user/.gemini/custom-root/brain/6a974f5f-ab37-43c9-954a-a7a8c08405f8/.system_generated/logs/transcript.jsonl",
+            "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/.system_generated/logs/transcript.jsonl",
+            "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/.system_generated/logs/transcript_full.jsonl",
+            "/home/user/.gemini/antigravity/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/.system_generated/logs/transcript_full.jsonl",
+            "/home/user/.gemini/custom-root/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/.system_generated/logs/transcript.jsonl",
         ] {
             assert_eq!(
                 infer_agent_type_from_path(Path::new(path)),
@@ -1157,7 +1157,7 @@ mod tests {
         }
         for path in [
             "/home/user/.gemini/antigravity/brain/x/.system_generated/logs/chunks.jsonl",
-            "/home/user/.gemini/antigravity/conversations/6a974f5f-ab37-43c9-954a-a7a8c08405f8.db",
+            "/home/user/.gemini/antigravity/conversations/c875e7a8-ca15-4b83-9e96-6498b7d3e0db.db",
         ] {
             assert!(
                 matches!(
