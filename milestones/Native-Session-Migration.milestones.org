@@ -373,6 +373,10 @@ for AntiGravity and resolved by its ID.
   file: crates/ah-cli/tests/session_migration_cli.rs
   description: An AntiGravity conversation (UUID ID) converted to OpenCode gets a fresh ses_<26 alphanumerics> ID, reported as generated with the replaced UUID, used for the file name and the session row of the written opencode.db; a UUID --session-id is refused for OpenCode
   status: passing 2026-10-17
+- test_name: test_r3_opencode_output_is_named_after_its_sqlite_store
+  file: crates/ah-cli/tests/session_migration_cli.rs
+  description: A conversion to OpenCode into a directory writes <session-id>.db (the writer's SQLite store, as opencode's own opencode.db), not <session-id>.json; the file is SQLite, and ah's OpenCode reader reads it back with the same ses_ ID (from the path) and a non-zero entry count
+  status: passing 2026-10-17
 - test_name: opencode_target_needs_a_ses_id_and_replaces_a_uuid
   file: crates/ah-agents/src/session_identity.rs
   description: Library-level OpenCode rule: a UUID source ID (or none) gets a fresh opencode-shaped ID, generated, with the replaced ID in the text report; a ses_ ID from metadata or --session-id is kept; a UUID --session-id is a SessionIdFlagMisfit naming the format
@@ -561,6 +565,11 @@ Spec interpretation:
     back =ORDER BY part.id=, and the earlier random =prt_<hex>= IDs could
     shuffle a message's text and tool parts
     (=test_message_and_part_ids_sort_in_written_order=).
+  - Directory outputs for OpenCode were named =<id>.json= although the
+    writer produces SQLite; ah's own reader then took them for legacy JSON
+    sessions. They are now =<id>.db=, the extension of opencode's own
+    =opencode.db= (fixed 2026-10-17,
+    =test_r3_opencode_output_is_named_after_its_sqlite_store=).
 - R4's "error for any target keyed by working directory" covers the =Keyed=
   targets. =Recorded= targets write an empty cwd with a warning, so the
   process cwd is never substituted. The existence check applies to every

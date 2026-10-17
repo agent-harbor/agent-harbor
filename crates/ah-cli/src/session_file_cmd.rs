@@ -2536,12 +2536,17 @@ impl SessionFileAgent {
         }
     }
 
+    /// The extension of a converted file (`<session-id>.<ext>`, R3); it must
+    /// match the format the writer produces.
     fn default_extension(self) -> &'static str {
         match self {
             SessionFileAgent::ClaudeCode => "jsonl",
             SessionFileAgent::Codex => "rollout.jsonl",
             SessionFileAgent::Goose => "jsonl",
-            SessionFileAgent::Opencode => "json",
+            // The writer produces a SQLite store, like opencode's own
+            // `opencode.db` (or `opencode-<channel>.db`). A `.json` name would
+            // also send ah's reader down the legacy single-JSON path.
+            SessionFileAgent::Opencode => "db",
             SessionFileAgent::Grok => "jsonl",
             SessionFileAgent::Gemini => "jsonl",
             SessionFileAgent::Qwen => "jsonl",

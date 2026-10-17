@@ -1780,6 +1780,90 @@ fn test_r3_opencode_target_gets_a_reported_ses_id() {
     );
 }
 
+/// R3 names a directory output `<session-id>.<ext>`, with the extension of
+/// the format written. The OpenCode writer produces a SQLite store (opencode's
+/// own is `opencode.db`), so the output is `<id>.db`, not `<id>.json`; under
+/// the old `.json` name ah's own reader took the file for a legacy JSON
+/// session and parsed nothing from it.
+#[test]
+fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r3-opencode-db-name");
+
+    let out = env.out_dir("r3-opencode-db");
+    let output = env.ah(
+        &mut log,
+        "convert",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "opencode",
+            "--output",
+            path_str(&out),
+        ],
+    );
+    assert!(output.status.success(), "conversion to opencode succeeds");
+    let json = stdout_json(&output);
+    let id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let db = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(
+        db,
+        out.join(format!("{id}.db")),
+        "the output is <session-id>.db"
+    );
+    let bytes = std::fs::read(&db).expect("read the written store");
+    assert!(
+        bytes.starts_with(b"SQLite format 3\0"),
+        "{} is a SQLite database",
+        db.display()
+    );
+
+    // ah's own OpenCode reader reads the written database back (opencode
+    // message/part IDs and all) and keeps its ses_ ID: it fits the target, so
+    // it is taken from the path, not replaced. --cwd is needed because the
+    // reader does not surface the session row's directory (issues/
+    // 2026-10-18-an-opencode-source-loses-its-session-id-and-directory.org).
+    let back = env.out_dir("r3-opencode-read-back");
+    let output = env.ah(
+        &mut log,
+        "read-back",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "opencode",
+            path_str(&db),
+            "--to",
+            "opencode",
+            "--output",
+            path_str(&back),
+            "--cwd",
+            path_str(&out),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "the written opencode store reads back"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["session_id"], id.as_str());
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "path");
+    assert!(
+        json[0]["fidelity"]["parsed_entry_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "the read-back parses entries: {}",
+        json[0]["fidelity"]
+    );
+}
+
 /// `--cwd` wins over the recorded workspace; a `--cwd` that does not exist
 /// is refused unless `--allow-missing-cwd`.
 #[test]
