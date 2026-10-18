@@ -27,6 +27,19 @@
 //!
 //! - Codex CLI source: https://github.com/openai/codex
 //! - Rollout format based on reverse engineering of Codex CLI session files
+//!
+//! # `cli_version`
+//!
+//! The `session_meta` header records the Codex CLI version, and there is no
+//! placeholder (`specs/Native-Session-Migration.md` R5):
+//!
+//! - converters ([`CodexSessionWriter::new`]) stamp the version they were
+//!   given: the installed `codex --version` ([`super::installed_version`]) or
+//!   an explicit `--target-version`;
+//! - the time-travel forker ([`CodexSessionWriter::for_forks`]) stamps the
+//!   `cli_version` recorded in the session it forks
+//!   ([`SessionMetadata::agent_version`]), else the version of the Codex the
+//!   fork launches, and refuses to write when neither is known.
 
 use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
@@ -36,6 +49,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 /// MIME type for JSONL files.
@@ -43,9 +57,6 @@ const JSONL_MIME_TYPE: &str = "application/x-jsonlines";
 
 /// File extension for Codex rollout session files.
 const FILE_EXTENSION: &str = "rollout.jsonl";
-
-/// Default Codex CLI version string used when version is unknown.
-const DEFAULT_VERSION: &str = "0.1.0";
 
 /// Default originator identifier for Codex CLI sessions.
 const DEFAULT_ORIGINATOR: &str = "codex-cli";
@@ -307,19 +318,79 @@ fn dirs_home() -> PathBuf {
 /// use ah_agents::codex::CodexSessionWriter;
 /// use ah_core::AgentType;
 ///
-/// let writer = CodexSessionWriter::new("0.1.0".to_string());
+/// let writer = CodexSessionWriter::new("0.130.0".to_string());
 /// assert_eq!(writer.agent_type(), AgentType::Codex);
 /// assert_eq!(writer.file_extension(), "rollout.jsonl");
 /// ```
 #[derive(Debug, Clone)]
 pub struct CodexSessionWriter {
-    /// Codex CLI version string for session entries.
-    version: String,
+    /// Where the `cli_version` stamped on the `session_meta` header comes
+    /// from.
+    version: VersionStamp,
 }
 
-impl Default for CodexSessionWriter {
-    fn default() -> Self {
-        Self::new(DEFAULT_VERSION.to_string())
+/// Where a [`CodexSessionWriter`] gets the `cli_version` it stamps. There is
+/// deliberately no default version.
+#[derive(Debug, Clone)]
+enum VersionStamp {
+    /// A version the caller resolved (`--target-version`, or the installed
+    /// `codex --version` the CLI probed).
+    Fixed(String),
+    /// A fork: the forked session's recorded `cli_version`, else the
+    /// installed Codex's.
+    Inherited(Arc<InstalledVersion>),
+}
+
+/// A function that reports the installed Codex version.
+type InstalledVersionProbe = dyn Fn() -> Result<String, String> + Send + Sync;
+
+/// The installed Codex version, asked for at most once successfully per
+/// writer, and only when a forked session records no version of its own. A
+/// failed probe is not cached, so a fork after `codex` is installed works.
+struct InstalledVersion {
+    probe: Box<InstalledVersionProbe>,
+    cached: OnceLock<String>,
+}
+
+impl std::fmt::Debug for InstalledVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstalledVersion").field("cached", &self.cached.get()).finish()
+    }
+}
+
+impl InstalledVersion {
+    fn get(&self) -> Result<String, String> {
+        if let Some(version) = self.cached.get() {
+            return Ok(version.clone());
+        }
+        let version = (self.probe)()?;
+        Ok(self.cached.get_or_init(|| version).clone())
+    }
+}
+
+impl VersionStamp {
+    /// The `cli_version` for a session whose metadata is `metadata`.
+    fn resolve(&self, metadata: &SessionMetadata) -> AhResult<String> {
+        match self {
+            Self::Fixed(version) => Ok(version.clone()),
+            Self::Inherited(installed) => {
+                if let Some(recorded) = metadata
+                    .agent_version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|version| !version.is_empty())
+                {
+                    return Ok(recorded.to_string());
+                }
+                installed.get().map_err(|cause| {
+                    ah_core::Error::generic(format!(
+                        "cannot stamp a Codex cli_version on the forked session: the session \
+                         being forked records none, and the installed Codex version is unknown \
+                         ({cause})"
+                    ))
+                })
+            }
+        }
     }
 }
 
@@ -335,10 +406,44 @@ impl CodexSessionWriter {
     /// ```rust
     /// use ah_agents::codex::CodexSessionWriter;
     ///
-    /// let writer = CodexSessionWriter::new("0.1.0".to_string());
+    /// let writer = CodexSessionWriter::new("0.130.0".to_string());
     /// ```
     pub fn new(version: String) -> Self {
-        Self { version }
+        Self {
+            version: VersionStamp::Fixed(version),
+        }
+    }
+
+    /// The writer the time-travel forker registers
+    /// ([`crate::register_production_session_writers`]).
+    ///
+    /// A fork continues an existing Codex session, so the generated
+    /// `session_meta` carries the `cli_version` that session recorded
+    /// ([`SessionMetadata::agent_version`]). When it recorded none, it carries
+    /// the version of the Codex the fork launches (the binary `CodexAgent`
+    /// resolves: `AH_CODEX_BINARY`, a user-local install, then `PATH`). When
+    /// that cannot be determined either, generating fails with an error
+    /// saying so; no placeholder is ever stamped
+    /// (`specs/Native-Session-Migration.md` R5).
+    pub fn for_forks() -> Self {
+        Self::for_forks_with_installed_version(|| {
+            super::installed_version::launch_codex_version_blocking()
+                .map(|(_, version)| version)
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    /// [`Self::for_forks`] with the installed-version lookup supplied, for
+    /// callers (and tests) that already know how to ask for it.
+    pub fn for_forks_with_installed_version(
+        probe: impl Fn() -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            version: VersionStamp::Inherited(Arc::new(InstalledVersion {
+                probe: Box::new(probe),
+                cached: OnceLock::new(),
+            })),
+        }
     }
 
     /// Serialize rollout lines to JSONL bytes.
@@ -405,13 +510,17 @@ impl CodexSessionWriter {
     /// # Returns
     ///
     /// A [`CodexRolloutLine`] containing the session_meta header.
-    fn create_session_meta_header(&self, session_metadata: &SessionMetadata) -> CodexRolloutLine {
+    fn create_session_meta_header(
+        &self,
+        session_metadata: &SessionMetadata,
+        cli_version: &str,
+    ) -> CodexRolloutLine {
         let meta = CodexMeta {
             id: session_metadata.session_id.clone(),
             timestamp: format_timestamp(session_metadata.started_at),
             cwd: session_metadata.cwd.to_string_lossy().to_string(),
             originator: DEFAULT_ORIGINATOR.to_string(),
-            cli_version: self.version.clone(),
+            cli_version: cli_version.to_string(),
             instructions: None,
         };
 
@@ -453,11 +562,12 @@ impl CodexSessionWriter {
         timeline: &ObservedEventTimeline,
         up_to_event_index: usize,
         session_metadata: &SessionMetadata,
+        cli_version: &str,
     ) -> Vec<CodexRolloutLine> {
         let mut lines: Vec<CodexRolloutLine> = Vec::new();
 
         // Always start with the session_meta header
-        lines.push(self.create_session_meta_header(session_metadata));
+        lines.push(self.create_session_meta_header(session_metadata, cli_version));
 
         for event in timeline.events.iter().take(up_to_event_index) {
             match &event.kind {
@@ -662,8 +772,11 @@ impl AgentSessionWriter for CodexSessionWriter {
             )));
         }
 
+        let cli_version = self.version.resolve(session_metadata)?;
+
         // Convert observed events to rollout lines
-        let lines = self.events_to_lines(timeline, up_to_event_index, session_metadata);
+        let lines =
+            self.events_to_lines(timeline, up_to_event_index, session_metadata, &cli_version);
 
         // Serialize to JSONL
         let bytes = self.lines_to_jsonl(lines.iter()).map_err(|e| {
@@ -846,7 +959,7 @@ mod tests {
     /// Verification requirement: test_codex_session_meta_format
     #[test]
     fn test_codex_session_meta_format() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         let content = writer
@@ -866,7 +979,7 @@ mod tests {
                 assert_eq!(payload.meta.id, "test-session-001");
                 assert_eq!(payload.meta.cwd, "/home/user/project");
                 assert_eq!(payload.meta.originator, "codex-cli");
-                assert_eq!(payload.meta.cli_version, "0.1.0");
+                assert_eq!(payload.meta.cli_version, "0.130.0");
                 assert!(payload.meta.instructions.is_none());
 
                 // Verify git state
@@ -887,7 +1000,7 @@ mod tests {
     /// Verification requirement: test_codex_rollout_item_types
     #[test]
     fn test_codex_rollout_item_types() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         let content = writer
@@ -944,7 +1057,7 @@ mod tests {
     /// Verification requirement: test_codex_local_shell_call_format
     #[test]
     fn test_codex_local_shell_call_format() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         let content = writer
@@ -1007,7 +1120,7 @@ mod tests {
     /// Verification requirement: test_codex_function_call_format
     #[test]
     fn test_codex_function_call_format() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         let content = writer
@@ -1061,7 +1174,7 @@ mod tests {
     /// Test that CodexSessionWriter generates valid session files.
     #[test]
     fn test_codex_session_writer_generation() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         // Generate session file with all events
@@ -1093,7 +1206,7 @@ mod tests {
 
     #[test]
     fn test_codex_session_writer_preserves_user_messages() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let metadata = SessionMetadata::new(
             "test-session-user-message".to_string(),
             PathBuf::from("/home/user/project"),
@@ -1134,7 +1247,7 @@ mod tests {
     /// Test trimming to event index works correctly.
     #[test]
     fn test_codex_session_writer_trim_to_event() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         // Generate full session first
@@ -1164,7 +1277,7 @@ mod tests {
     /// Test message injection works correctly.
     #[test]
     fn test_codex_session_writer_inject_message() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         // Generate a session file
@@ -1220,7 +1333,7 @@ mod tests {
     /// Test generating partial session file.
     #[test]
     fn test_generate_partial_session() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         // Generate session with only first event
@@ -1237,7 +1350,7 @@ mod tests {
     /// Test generating empty session file (just header).
     #[test]
     fn test_generate_empty_session() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         // Generate session with no events (just header)
@@ -1262,7 +1375,7 @@ mod tests {
     /// Test error handling for out-of-bounds event index.
     #[test]
     fn test_generate_session_out_of_bounds() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         // Try to generate with index beyond timeline length
@@ -1276,14 +1389,14 @@ mod tests {
     /// Test file extension.
     #[test]
     fn test_file_extension() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         assert_eq!(writer.file_extension(), "rollout.jsonl");
     }
 
     /// Test storage pattern.
     #[test]
     fn test_storage_pattern() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
 
         // Should end with .codex/sessions
@@ -1299,30 +1412,144 @@ mod tests {
     /// Test agent type.
     #[test]
     fn test_agent_type() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
-        assert_eq!(writer.agent_type(), AgentType::Codex);
-    }
-
-    /// Test Default implementation.
-    #[test]
-    fn test_default() {
-        let writer: CodexSessionWriter = Default::default();
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         assert_eq!(writer.agent_type(), AgentType::Codex);
     }
 
     /// Test Clone implementation.
     #[test]
     fn test_clone() {
-        let writer1 = CodexSessionWriter::new("0.1.0".to_string());
+        let writer1 = CodexSessionWriter::new("0.130.0".to_string());
         let writer2 = writer1.clone();
         assert_eq!(writer1.agent_type(), writer2.agent_type());
-        assert_eq!(writer1.version, writer2.version);
+        let timeline = create_test_timeline();
+        let header = |writer: &CodexSessionWriter| {
+            session_meta_cli_version(
+                &writer
+                    .generate_session_file(&timeline, timeline.len(), &timeline.session)
+                    .expect("generate")
+                    .bytes,
+            )
+        };
+        assert_eq!(header(&writer1), header(&writer2));
+    }
+
+    // ========================================================================
+    // cli_version (R5): no placeholder
+    // ========================================================================
+
+    /// The `cli_version` of the `session_meta` header in `bytes`.
+    fn session_meta_cli_version(bytes: &[u8]) -> String {
+        let text = std::str::from_utf8(bytes).expect("UTF-8");
+        let first = text.lines().next().expect("a session_meta header");
+        let line: CodexRolloutLine = serde_json::from_str(first).expect("parse header");
+        match line.item {
+            CodexRolloutItem::SessionMeta { payload } => payload.meta.cli_version,
+            other => panic!("expected session_meta first, got {other:?}"),
+        }
+    }
+
+    /// A fork writer whose installed-version lookup answers `answer` and
+    /// counts how often it was asked.
+    fn fork_writer(
+        answer: Result<&'static str, &'static str>,
+    ) -> (CodexSessionWriter, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let writer = CodexSessionWriter::for_forks_with_installed_version(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer.map(str::to_string).map_err(str::to_string)
+        });
+        (writer, calls)
+    }
+
+    #[test]
+    fn a_fork_keeps_the_cli_version_its_source_session_recorded() {
+        let (writer, calls) = fork_writer(Ok("0.999.0"));
+        let mut timeline = create_test_timeline();
+        timeline.session = timeline.session.clone().with_agent_version("0.128.0");
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(session_meta_cli_version(&content.bytes), "0.128.0");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the installed codex is not asked when the source records a version"
+        );
+    }
+
+    #[test]
+    fn a_fork_without_a_recorded_cli_version_gets_the_installed_one_asked_once() {
+        let (writer, calls) = fork_writer(Ok("0.131.0"));
+        let timeline = create_test_timeline();
+        assert_eq!(timeline.session.agent_version, None);
+        for _ in 0..2 {
+            let content = writer
+                .generate_session_file(&timeline, timeline.len(), &timeline.session)
+                .expect("generate");
+            assert_eq!(session_meta_cli_version(&content.bytes), "0.131.0");
+        }
+        // A blank recorded version counts as none.
+        let mut blank = timeline.clone();
+        blank.session.agent_version = Some("  ".to_string());
+        let content = writer
+            .generate_session_file(&blank, blank.len(), &blank.session)
+            .expect("generate");
+        assert_eq!(session_meta_cli_version(&content.bytes), "0.131.0");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the installed version is cached by the writer"
+        );
+    }
+
+    #[test]
+    fn a_fork_with_no_cli_version_anywhere_is_refused_and_never_stamps_a_placeholder() {
+        let (writer, calls) = fork_writer(Err("`codex` was not found on PATH"));
+        let timeline = create_test_timeline();
+        let err = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect_err("no version to stamp");
+        let message = err.to_string();
+        assert!(message.contains("records none"), "{message}");
+        assert!(message.contains("not found on PATH"), "{message}");
+        assert!(!message.contains("0.1.0"), "{message}");
+        // A failure is not cached: the next attempt asks again.
+        assert!(writer.generate_session_file(&timeline, 0, &timeline.session).is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    /// A fork writer whose installed-version lookup runs a stand-in `codex`
+    /// (as [`CodexSessionWriter::for_forks`] runs the launch binary) stamps
+    /// that binary's version; the retired `0.1.0` placeholder never appears.
+    #[cfg(unix)]
+    #[test]
+    fn a_fork_writer_probing_a_stand_in_codex_stamps_its_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().expect("temp dir");
+        let codex = temp.path().join("codex");
+        std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.177.0'\n").expect("write codex");
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let writer = CodexSessionWriter::for_forks_with_installed_version(move || {
+            crate::installed_version::version_of_blocking(
+                &codex,
+                crate::installed_version::VERSION_PROBE_TIMEOUT,
+            )
+            .map_err(|err| err.to_string())
+        });
+        let timeline = create_test_timeline();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(session_meta_cli_version(&content.bytes), "0.177.0");
+        assert!(!content.as_str().expect("UTF-8").contains("\"0.1.0\""));
     }
 
     /// Test thinking messages are preserved.
     #[test]
     fn test_thinking_messages_preserved() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
 
         let metadata =
             SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
@@ -1389,7 +1616,7 @@ mod tests {
     /// Test error tool result format.
     #[test]
     fn test_error_tool_result() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
 
         let metadata =
             SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
@@ -1436,7 +1663,7 @@ mod tests {
     /// Test injecting message into session with only header.
     #[test]
     fn test_inject_into_header_only_session() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         let mut content = writer
@@ -1467,7 +1694,7 @@ mod tests {
     /// Test trimming with fewer entries than requested.
     #[test]
     fn test_trim_with_fewer_entries() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         // Create a file with header + 1 event
@@ -1493,7 +1720,7 @@ mod tests {
     /// Test trimming file that doesn't exist.
     #[test]
     fn test_trim_nonexistent_file() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
 
         let result = writer.trim_session_file(
@@ -1546,7 +1773,7 @@ mod tests {
     /// Test TerminalCommand mapping to LocalShellCall.
     #[test]
     fn test_terminal_command_mapping() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
 
         let metadata =
             SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
@@ -1597,7 +1824,7 @@ mod tests {
                         timestamp: "2025-01-01T12:00:00.000Z".to_string(),
                         cwd: "/workspace".to_string(),
                         originator: "codex-cli".to_string(),
-                        cli_version: "0.1.0".to_string(),
+                        cli_version: "0.130.0".to_string(),
                         instructions: None,
                     },
                     git: Some(CodexGitState {
@@ -1652,7 +1879,7 @@ mod tests {
     /// Test FileModification events are skipped (not represented in Codex format).
     #[test]
     fn test_file_modification_events_skipped() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
 
         let metadata =
             SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));
@@ -1694,7 +1921,7 @@ mod tests {
                         timestamp: "2025-01-01T00:00:00.000Z".to_string(),
                         cwd: "/workspace".to_string(),
                         originator: "codex-cli".to_string(),
-                        cli_version: "0.1.0".to_string(),
+                        cli_version: "0.130.0".to_string(),
                         instructions: None,
                     },
                     git: None,
@@ -1740,7 +1967,7 @@ mod tests {
     /// Test that completed FunctionCall generation does not fabricate an error output.
     #[test]
     fn test_completed_function_call_does_not_synthesize_error_output() {
-        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let writer = CodexSessionWriter::new("0.130.0".to_string());
 
         let metadata =
             SessionMetadata::new("test-session".to_string(), PathBuf::from("/workspace"));

@@ -639,8 +639,9 @@ going to Claude Code); `inspect` has no target and leaves it null.
 
 `convert` is a file-to-file primitive. To install a converted session where
 the target agent resumes it, use [`ah session migrate`](#ah-session-migrate).
-`--target-version` defaults, for a Claude Code target, to the installed
-`claude --version`; there is no fixed placeholder version.
+`--target-version` defaults, for a Claude Code (Codex) target, to the
+installed `claude --version` (`codex --version`); there is no fixed
+placeholder version.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is

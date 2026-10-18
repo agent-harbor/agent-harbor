@@ -2375,6 +2375,100 @@ fn test_r5_missing_or_failing_claude_names_target_version() {
     assert!(records.iter().all(|r| r["version"] == "2.1.5"));
 }
 
+/// A converted Codex session records the `cli_version` of the installed
+/// `codex` (the first on `PATH`), or `--target-version`; with neither it
+/// fails naming `--target-version`. The retired `0.1.0` placeholder is never
+/// stamped (R5).
+#[test]
+fn test_r5_codex_target_is_stamped_with_the_installed_codex_version() {
+    const FAKE_CODEX_VERSION: &str = "0.199.0";
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-codex-version");
+    let codex_bin = env.root.join("codex-bin");
+    std::fs::create_dir_all(&codex_bin).expect("create codex bin");
+    let codex = codex_bin.join("codex");
+    std::fs::write(
+        &codex,
+        format!("#!/bin/sh\necho 'codex-cli {FAKE_CODEX_VERSION}'\n"),
+    )
+    .expect("write stand-in codex");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
+            .expect("make stand-in codex executable");
+    }
+    let empty_bin = env.root.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).expect("create empty bin");
+    for dir in ["/usr/bin", "/bin"] {
+        assert!(
+            !Path::new(dir).join("codex").exists(),
+            "precondition: no codex in {dir}"
+        );
+    }
+    let cli_version = |file: &Path| -> String {
+        let text = std::fs::read_to_string(file).expect("read rollout");
+        let header: Value =
+            serde_json::from_str(text.lines().next().expect("a header")).expect("JSON header");
+        assert_eq!(header["type"], "session_meta");
+        header["payload"]["meta"]["cli_version"]
+            .as_str()
+            .expect("cli_version")
+            .to_string()
+    };
+    let convert = |log: &mut FailureLog, label: &str, path: &str, extra: &[&str]| {
+        let out = env.out_dir(&format!("r5-codex-{label}"));
+        let mut args = vec![
+            "--json",
+            "session-file",
+            "convert",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "codex",
+            "--output",
+            path_str(&out),
+        ];
+        args.extend_from_slice(extra);
+        let output = env.ah_with_path(log, label, &args, path);
+        (output, out)
+    };
+
+    let codex_path = format!("{}:/usr/bin:/bin", codex_bin.display());
+    let (output, _) = convert(&mut log, "installed", &codex_path, &[]);
+    assert!(output.status.success(), "convert with an installed codex");
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["target_version"]["version"], FAKE_CODEX_VERSION);
+    assert_eq!(json[0]["target_version"]["source"], "installed");
+    let rollout = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(cli_version(&rollout), FAKE_CODEX_VERSION);
+    let text = std::fs::read_to_string(&rollout).expect("read rollout");
+    assert!(!text.contains("\"0.1.0\""), "no placeholder version");
+
+    let no_codex_path = format!("{}:/usr/bin:/bin", empty_bin.display());
+    let (output, out) = convert(&mut log, "missing", &no_codex_path, &[]);
+    assert!(!output.status.success(), "convert without codex fails");
+    let text = combined(&output);
+    assert!(text.contains("--target-version"), "names --target-version");
+    assert!(text.contains("not found on PATH"), "says why");
+    assert_eq!(
+        std::fs::read_dir(&out).expect("read out").count(),
+        0,
+        "nothing written"
+    );
+
+    let (output, _) = convert(
+        &mut log,
+        "flag",
+        &no_codex_path,
+        &["--target-version", "0.128.0"],
+    );
+    assert!(output.status.success(), "--target-version needs no codex");
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["target_version"]["source"], "flag");
+    let rollout = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(cli_version(&rollout), "0.128.0");
+}
+
 /// The printed resume command is a correct POSIX shell command for a
 /// working directory with spaces, a single quote and `$`: it splits into
 /// `cd <cwd> && claude --resume <id>`, and its `cd` part really enters the

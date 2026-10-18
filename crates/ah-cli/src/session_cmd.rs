@@ -867,8 +867,9 @@ pub struct ExportArgs {
     #[command(flatten)]
     pub identity: SessionIdentityArgs,
     /// Agent version to stamp when the format carries one. claude-code
-    /// defaults to the installed `claude --version` (the first claude on
-    /// PATH) and fails when that cannot be determined.
+    /// (codex) defaults to the installed `claude --version` (`codex
+    /// --version`) of the first claude (codex) on PATH, and fails when that
+    /// cannot be determined.
     #[arg(long = "target-version", value_name = "VERSION")]
     pub target_version: Option<String>,
 }

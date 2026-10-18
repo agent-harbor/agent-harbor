@@ -794,7 +794,8 @@ CLI (=ah-cli=):
   =resolve_target_version=: =--target-version= wins; a Claude Code target
   otherwise gets =installed_claude_version()= or fails naming
   =--target-version=; Codex keeps its writer default (=0.1.0=, not part of
-  R5). =writer_for_agent= no longer has a Claude Code fallback.
+  R5). =writer_for_agent= no longer has a Claude Code fallback. (Since
+  removed for Codex too; see the note on the Codex =cli_version= below.)
   =NativeSessionConvertResult= gains =target_version {version, source:
   flag|installed, binary}=. =ah session export= gains =--target-version= and
   the same default. The convert subcommand's long help points to
@@ -849,6 +850,24 @@ Code, which is the binary the fork then runs; the fork fails only on a
 machine that cannot run =claude --version= at all, where it could not
 resume the fork either. A message injected into an empty fork (no forked
 entries to read a version from) also takes the installed version.
+
+Codex =cli_version= (residual fix, 2026-10-18): the =0.1.0= default is gone
+as well (=DEFAULT_VERSION= and =impl Default for CodexSessionWriter=
+deleted). Conversions follow the Claude Code rule: =--target-version=, else
+the first =codex= on =PATH= (=codex_session::installed_version=), else the
+command fails naming =--target-version=. Forks use
+=CodexSessionWriter::for_forks()= in both registries: the forked session's
+recorded =cli_version= (=SessionMetadata::agent_version=, which the rollout
+hook sets from =session_meta=), else the launch binary's
+(=AH_CODEX_BINARY=, a user-local install, then =PATH=), else the fork fails
+before writing anything. The =--version= probe is now agent-neutral
+(=ah_agents::installed_version=); the Claude Code module keeps its API on
+top of it (=test_r5_codex_target_is_stamped_with_the_installed_codex_version=,
+=codex_forks_stamp_the_recorded_cli_version_else_the_installed_one=, and
+=codex_resume_keeps_the_recorded_cli_version= for the =ah-rest-server=
+registry). A fork that cannot be stamped fails the REST resume with
+"session fork failed; ...: cannot stamp a Codex cli_version on the forked
+session ... (`codex` was not found on PATH)".
 
 The slug has one implementation: =ah_core::agent_paths::claude_project_dir_name=
 (per UTF-16 unit, 200-character cap plus hash), which

@@ -13,124 +13,35 @@
 //! asks the binary the fork launches ([`launch_claude_version_blocking`]).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use regex::Regex;
+use crate::installed_version as probe;
 
-/// How long `claude --version` may take. A native build answers in
-/// milliseconds and an npm install in a second or two on a cold cache; past
-/// this the probe is abandoned (and the child killed) with an error.
-pub const CLAUDE_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long `claude --version` may take ([`probe::VERSION_PROBE_TIMEOUT`]).
+pub const CLAUDE_VERSION_PROBE_TIMEOUT: Duration = probe::VERSION_PROBE_TIMEOUT;
 
 /// Why the installed Claude Code version could not be determined.
-#[derive(Debug, thiserror::Error)]
-pub enum ClaudeVersionError {
-    #[error("`claude` was not found on PATH")]
-    NotFound,
-
-    #[error("failed to run `{} --version`: {source}", .binary.display())]
-    Spawn {
-        binary: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("`{} --version` did not answer within {}s", .binary.display(), .timeout.as_secs())]
-    TimedOut { binary: PathBuf, timeout: Duration },
-
-    #[error("`{} --version` failed ({status}){}", .binary.display(), output_note(.output))]
-    Failed {
-        binary: PathBuf,
-        status: String,
-        output: String,
-    },
-
-    #[error("`{} --version` printed no version{}", .binary.display(), output_note(.output))]
-    Unparseable { binary: PathBuf, output: String },
-}
-
-fn output_note(output: &str) -> String {
-    let trimmed = output.trim();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        // Keep the message one readable line.
-        let first: String = trimmed.lines().next().unwrap_or_default().chars().take(200).collect();
-        format!(": {first}")
-    }
-}
-
-/// A version number in `claude --version` output: `X.Y.Z`, optionally with a
-/// SemVer pre-release and build suffix, not glued to a longer dotted number
-/// (a sentence-ending period is allowed).
-fn version_regex() -> &'static Regex {
-    static VERSION: OnceLock<Regex> = OnceLock::new();
-    VERSION.get_or_init(|| {
-        Regex::new(
-            r"(?:^|[^0-9A-Za-z.])v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?(?:\+[0-9A-Za-z][0-9A-Za-z.-]*)?)\.?(?:$|[^0-9A-Za-z.])",
-        )
-        .expect("static version regex compiles")
-    })
-}
+pub type ClaudeVersionError = probe::VersionProbeError;
 
 /// The version in `claude --version` output, e.g. `2.1.5` from
-/// `2.1.5 (Claude Code)`, `claude version 2.1.5` or `v2.1.5`. The first
-/// line that carries a version wins, so a warning printed before it does not
-/// matter. `None` when no line carries one.
+/// `2.1.5 (Claude Code)`, `claude version 2.1.5` or `v2.1.5`
+/// ([`probe::parse_version`]).
 pub fn parse_claude_version(output: &str) -> Option<String> {
-    output
-        .lines()
-        .find_map(|line| version_regex().captures(line.trim()).map(|caps| caps[1].to_string()))
+    probe::parse_version(output)
 }
 
 /// The first `claude` on `PATH`.
 pub fn claude_on_path() -> Result<PathBuf, ClaudeVersionError> {
-    which::which("claude").map_err(|_| ClaudeVersionError::NotFound)
+    probe::program_on_path("claude")
 }
 
-/// The version `binary --version` reports, bounded by `timeout`.
-///
-/// The output is read from stdout, then stderr (some wrappers print there).
-/// A non-zero exit, no version in the output, a spawn failure or a timeout is
-/// an error; nothing is guessed.
+/// The version `binary --version` reports, bounded by `timeout`
+/// ([`probe::version_of`]); nothing is guessed.
 pub async fn claude_version_of(
     binary: &Path,
     timeout: Duration,
 ) -> Result<String, ClaudeVersionError> {
-    let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
-    command.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
-    let output = match tokio::time::timeout(timeout, command.output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(source)) => {
-            return Err(ClaudeVersionError::Spawn {
-                binary: binary.to_path_buf(),
-                source,
-            });
-        }
-        Err(_) => {
-            return Err(ClaudeVersionError::TimedOut {
-                binary: binary.to_path_buf(),
-                timeout,
-            });
-        }
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let combined = format!("{stdout}\n{stderr}");
-    if !output.status.success() {
-        return Err(ClaudeVersionError::Failed {
-            binary: binary.to_path_buf(),
-            status: output.status.to_string(),
-            output: combined,
-        });
-    }
-    parse_claude_version(&stdout)
-        .or_else(|| parse_claude_version(&stderr))
-        .ok_or_else(|| ClaudeVersionError::Unparseable {
-            binary: binary.to_path_buf(),
-            output: combined,
-        })
+    probe::version_of(binary, timeout).await
 }
 
 /// The installed Claude Code: the first `claude` on `PATH` and the version it
@@ -150,43 +61,16 @@ pub async fn installed_claude_version() -> Result<(PathBuf, String), ClaudeVersi
 /// The CLI's conversions ask [`claude_on_path`] instead, because the resume
 /// command they print runs the first `claude` on `PATH`.
 pub fn launch_claude_binary() -> Result<PathBuf, ClaudeVersionError> {
-    let resolved = crate::binary_resolver::resolve_preferred_binary("claude", "AH_CLAUDE_BINARY");
-    match resolved.source {
-        crate::binary_resolver::ResolvedBinarySource::Fallback => Err(ClaudeVersionError::NotFound),
-        _ => Ok(PathBuf::from(resolved.path)),
-    }
+    probe::launch_binary("claude", "AH_CLAUDE_BINARY")
 }
 
-/// [`claude_version_of`] for synchronous callers such as a session writer.
-///
-/// The probe runs on a private single-threaded runtime in its own thread, so
-/// it is safe to call from inside an async runtime (where blocking on that
-/// runtime would panic) as well as outside one. It blocks the calling thread
-/// for at most `timeout` plus process teardown.
+/// [`claude_version_of`] for synchronous callers such as a session writer
+/// ([`probe::version_of_blocking`]).
 pub fn claude_version_of_blocking(
     binary: &Path,
     timeout: Duration,
 ) -> Result<String, ClaudeVersionError> {
-    let binary = binary.to_path_buf();
-    let spawn_error = |source| ClaudeVersionError::Spawn {
-        binary: binary.clone(),
-        source,
-    };
-    let probe_binary = binary.clone();
-    std::thread::Builder::new()
-        .name("claude-version-probe".to_string())
-        .spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-            Ok(runtime.block_on(claude_version_of(&probe_binary, timeout)))
-        })
-        .map_err(spawn_error)?
-        .join()
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::other(
-                "the claude --version probe thread panicked",
-            ))
-        })
-        .map_err(spawn_error)?
+    probe::version_of_blocking(binary, timeout)
 }
 
 /// The Claude Code a launch runs ([`launch_claude_binary`]) and the version

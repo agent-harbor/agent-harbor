@@ -108,6 +108,9 @@
 // Backwards-compatible alias for consuming modules expecting `ah_extras`
 pub use ah_extensions as ah_extras;
 
+// `<agent> --version` probing for version-stamped session formats
+pub mod installed_version;
+
 // Claude Code session writer
 pub mod claude_code;
 

@@ -32,6 +32,7 @@ use ah_agents::agy_session::source::{
     self as agy_source, AgyDataRoots, AgyResolveOptions, AgySourceError, LossyFallback,
 };
 use ah_agents::claude_code::installed_version as claude_installed_version;
+use ah_agents::codex_session::installed_version as codex_installed_version;
 use ah_agents::session_identity::{
     self, CwdSource, FidelityReport, IdentityOverrides, LiveStateItem, ResolvedIdentity,
     SessionIdSource, SourceIdentity, TargetIdentityRules,
@@ -58,7 +59,7 @@ use ah_recorder::format::{
 };
 use ah_recorder::{AhrEvent, AhrReader, AhrWriter, Record, WriterConfig};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -205,8 +206,9 @@ pub struct SessionFileConvertArgs {
     #[arg(long = "message")]
     pub message: Option<String>,
     /// Agent version to stamp when the target format carries one. A Claude
-    /// Code target defaults to the installed `claude --version` (the first
-    /// claude on PATH) and fails when that cannot be determined.
+    /// Code (Codex) target defaults to the installed `claude --version`
+    /// (`codex --version`) of the first claude (codex) on PATH, and fails
+    /// when that cannot be determined.
     #[arg(long = "target-version", value_name = "VERSION")]
     pub target_version: Option<String>,
     /// Replace existing output files.
@@ -521,8 +523,9 @@ pub(crate) struct PrepareConversionOptions<'a> {
     pub(crate) lossy_fallback: Option<LossyFallback>,
     pub(crate) up_to_event_index: Option<usize>,
     pub(crate) message: Option<&'a str>,
-    /// `--target-version`; without it a Claude Code target is stamped with
-    /// the installed `claude --version` ([`resolve_target_version`]).
+    /// `--target-version`; without it a Claude Code (Codex) target is stamped
+    /// with the installed `claude --version` (`codex --version`)
+    /// ([`resolve_target_version`]).
     pub(crate) target_version: Option<&'a str>,
 }
 
@@ -878,11 +881,11 @@ pub(crate) fn print_identity_warnings(identity: &ResolvedIdentity) {
 
 /// The version a `target` session is stamped with (R5, T10).
 ///
-/// `--target-version` wins. Otherwise a Claude Code target gets the version
-/// of the installed `claude` (the first on `PATH`, the one the printed
-/// `claude --resume` runs); when that cannot be determined the conversion
-/// fails, naming `--target-version`, rather than stamping a placeholder.
-/// Codex keeps its writer's default; the other writers stamp no version.
+/// `--target-version` wins. Otherwise a Claude Code (Codex) target gets the
+/// version of the installed `claude` (`codex`): the first on `PATH`, the one
+/// the printed resume command runs. When that cannot be determined the
+/// conversion fails, naming `--target-version`, rather than stamping a
+/// placeholder. The other writers stamp no version.
 pub(crate) async fn resolve_target_version(
     target: SessionFileAgent,
     flag: Option<&str>,
@@ -898,22 +901,35 @@ pub(crate) async fn resolve_target_version(
             binary: None,
         }));
     }
-    if target != SessionFileAgent::ClaudeCode {
-        return Ok(None);
-    }
-    match claude_installed_version::installed_claude_version().await {
-        Ok((binary, version)) => Ok(Some(TargetVersion {
-            version,
-            source: TargetVersionSource::Installed,
-            binary: Some(binary),
-        })),
-        Err(err) => bail!(
-            "cannot determine the installed Claude Code version: {err}. A converted Claude Code \
-             session is stamped with the version of the `claude` that will resume it; install \
-             Claude Code, or pass --target-version <version> (the `claude --version` of the \
-             machine that will resume it)"
-        ),
-    }
+    let installed = match target {
+        SessionFileAgent::ClaudeCode => {
+            claude_installed_version::installed_claude_version().await.map_err(|err| {
+                anyhow!(
+                    "cannot determine the installed Claude Code version: {err}. A converted \
+                     Claude Code session is stamped with the version of the `claude` that will \
+                     resume it; install Claude Code, or pass --target-version <version> (the \
+                     `claude --version` of the machine that will resume it)"
+                )
+            })?
+        }
+        SessionFileAgent::Codex => {
+            codex_installed_version::installed_codex_version().await.map_err(|err| {
+                anyhow!(
+                    "cannot determine the installed Codex version: {err}. A converted Codex \
+                     session records the `cli_version` of the `codex` that will resume it; \
+                     install Codex, or pass --target-version <version> (the `codex --version` \
+                     of the machine that will resume it)"
+                )
+            })?
+        }
+        _ => return Ok(None),
+    };
+    let (binary, version) = installed;
+    Ok(Some(TargetVersion {
+        version,
+        source: TargetVersionSource::Installed,
+        binary: Some(binary),
+    }))
 }
 
 /// Resolve the converted session's ID and working directory for `target`
@@ -2102,9 +2118,13 @@ fn writer_for_agent(
             };
             Box::new(ClaudeCodeSessionWriter::new(version))
         }
-        SessionFileAgent::Codex => Box::new(CodexSessionWriter::new(
-            version.unwrap_or_else(|| "0.1.0".to_string()),
-        )),
+        SessionFileAgent::Codex => {
+            // Likewise: the installed `codex --version` or --target-version.
+            let Some(version) = version else {
+                bail!("no Codex version to stamp; pass --target-version <version>")
+            };
+            Box::new(CodexSessionWriter::new(version))
+        }
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
         SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
@@ -3441,7 +3461,7 @@ mod tests {
             "codex",
             Some(&output),
             &IdentityOverrides::default(),
-            None,
+            Some("0.128.0"),
         )
         .await
         .expect("export AHR");
@@ -3563,7 +3583,7 @@ mod tests {
                 allow_missing_cwd: true,
                 ..IdentityOverrides::default()
             },
-            None,
+            Some("0.128.0"),
         )
         .await
         .expect("export imported AHR");
