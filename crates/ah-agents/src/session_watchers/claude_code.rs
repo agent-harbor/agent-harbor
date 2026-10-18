@@ -10,11 +10,12 @@
 //!
 //! Claude Code session files are stored at:
 //! ```text
-//! ~/.claude/projects/<encoded-path>/<session-id>.jsonl
+//! $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl   (CLAUDE_CONFIG_DIR defaults to ~/.claude)
 //! ```
 //!
-//! The path is encoded by replacing `/` with `-`, e.g., `/home/user/project`
-//! becomes `-home-user-project`.
+//! `<slug>` replaces every character of the working directory other than an
+//! ASCII letter or digit with `-`, e.g. `/home/user/project` becomes
+//! `-home-user-project` ([`crate::claude_code::session_store::claude_project_slug`]).
 //!
 //! # Entry Format
 //!

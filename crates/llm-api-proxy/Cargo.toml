@@ -103,13 +103,17 @@ tokio = { version = "1.0", features = ["full"] }
 tokio-rustls = "0.26"
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+# Remote proxy: the [credentials] table of an Agent Harbor configuration file
+# (`serve-remote --credentials-config`, src/remote/injection.rs).
+toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
 
 # Logging and tracing
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-uuid = { version = "1.0", features = ["v4", "serde"] }
+# v7: remote-proxy capture session ids (time-ordered, src/remote/capture.rs).
+uuid = { version = "1.0", features = ["v4", "v7", "serde"] }
 # Remote proxy CA inspection: read back the name-constraints extension, validity
 # and basicConstraints of a CA certificate (src/remote/ca.rs). Same version rcgen
 # uses for its own x509-parser feature.

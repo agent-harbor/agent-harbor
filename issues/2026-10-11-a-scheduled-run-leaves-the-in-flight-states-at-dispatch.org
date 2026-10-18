@@ -52,6 +52,9 @@
 
 * Related
 
-  [[file:2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org]],
+  issue `2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing`, fixed in `5d3f6de9de`
+  (retired: its cancel reaches the task; the tests that a `Replace` and a
+  `timeout_secs` expiry cancel a running task seed the in-flight run this
+  issue would leave),
   [[file:2026-10-11-a-scheduled-runs-started-at-is-never-saved.org]].
   `milestones/2026-10-06-Enabled-Practices.milestones.org` EP5.

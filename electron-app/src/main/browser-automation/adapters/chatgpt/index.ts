@@ -17,7 +17,7 @@
  * @see ChatGPT.status.md for the full design specification and milestones
  */
 
-import type { Frame } from 'playwright';
+import type { ElementHandle, Frame } from 'playwright';
 import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
 import type { Selector } from '../selector.js';
 import {
@@ -40,6 +40,7 @@ import {
   chatGptFeatureSelectors,
 } from './selectors.js';
 import { ChatError } from '../errors.js';
+import { chooseChatGptAnswer, markChatGptPriorAnswers, readChatGptAnswer } from './answer-dom.js';
 
 /**
  * ChatGPT adapter for browser automation.
@@ -317,6 +318,218 @@ export class ChatGptAdapter extends ChatServiceAdapter {
   private static readonly LARGE_PROMPT_PASTE_THRESHOLD = 12000;
 
   /**
+   * Upper bound for the composer to appear and become editable. Opening an
+   * existing conversation (`ah ask --session`) renders the whole thread first;
+   * a thread holding a long Pro answer and a multi-megabyte attachment was
+   * measured at ~10s to DOMContentLoaded alone, and on a loaded host (e.g. right
+   * after the previous `ah ask` released the browser) the composer showed up
+   * later than the selector's default 10s wait, failing with "Element not
+   * found: Main prompt input textarea". Waiting is cheap when the composer is
+   * already there.
+   */
+  private static readonly COMPOSER_READY_TIMEOUT_MS = 90000;
+
+  /**
+   * Upper bound for entering the message text. The text is inserted in one
+   * operation, so this only has to cover the page being busy (e.g. still
+   * ingesting a multi-megabyte pasted attachment), not per-key round-trips.
+   */
+  private static readonly COMPOSER_INPUT_TIMEOUT_MS = 120000;
+
+  /**
+   * Attribute set on the assistant turns that exist before a prompt is sent,
+   * so the answer read afterwards is the new one, never the previous answer of
+   * a continued conversation.
+   */
+  private static readonly PRIOR_ANSWER_MARKER = 'data-ah-prior-answer';
+
+  /**
+   * Wait until the composer exists, is visible and accepts input, and return it.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param timeoutMs - How long to wait before failing
+   * @throws ChatError ElementNotFound when the composer never becomes editable
+   */
+  private async waitForComposerReady(
+    frame: Frame,
+    timeoutMs: number = ChatGptAdapter.COMPOSER_READY_TIMEOUT_MS,
+  ): Promise<ElementHandle> {
+    const builder = this.inputSelector() as import('../selector.js').SelectorBuilder;
+    const deadline = Date.now() + timeoutMs;
+    let lastState = 'not present';
+    while (Date.now() < deadline) {
+      const input = await builder.findOn(frame).catch(() => null);
+      if (input) {
+        const state = await input
+          .evaluate(el => {
+            const node = el as HTMLElement;
+            const editable =
+              node.getAttribute('contenteditable') === 'true' ||
+              node.tagName === 'TEXTAREA' ||
+              node.tagName === 'INPUT';
+            const disabled =
+              (node as HTMLTextAreaElement).disabled === true ||
+              node.getAttribute('aria-disabled') === 'true';
+            const visible = node.getClientRects().length > 0;
+            if (!visible) return 'hidden';
+            if (!editable) return 'not editable';
+            if (disabled) return 'disabled';
+            return 'ready';
+          })
+          .catch(() => 'detached');
+        if (state === 'ready') return input;
+        lastState = state;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw ChatError.elementNotFound(builder.all().join(', '), 'Main prompt input textarea', {
+      waitedMs: timeoutMs,
+      lastState,
+    });
+  }
+
+  /**
+   * Put `text` into the composer in a single operation and confirm it landed.
+   *
+   * Playwright's `fill` inserts the whole string as one input event (and also
+   * works on the contenteditable composer), after waiting for the element to
+   * be visible, enabled and editable. Typing key by key is the fallback only:
+   * with a large attachment being processed the page answers each keystroke
+   * slowly, and a 290-character question timed out after 60s that way, and a
+   * typed newline is an Enter key press, which sends the message early.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param text - The message to enter
+   */
+  private async enterComposerText(frame: Frame, text: string): Promise<void> {
+    const input = await this.waitForComposerReady(frame);
+    const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
+    const expected = normalize(text).slice(0, 64);
+    const landed = async () => {
+      const current = await input
+        .evaluate(el => (el as HTMLElement).innerText ?? el.textContent ?? '')
+        .catch(() => '');
+      return normalize(current).includes(expected);
+    };
+    try {
+      await input.fill(text, { timeout: ChatGptAdapter.COMPOSER_INPUT_TIMEOUT_MS });
+      if (await landed()) return;
+    } catch (error) {
+      console.warn('[ChatGptAdapter] composer fill failed, falling back to typing:', error);
+    }
+    await this.typeIntoInput(frame, text);
+  }
+
+  /**
+   * How long to keep trying to send before reporting that the message is
+   * stuck in the composer. ChatGPT keeps the send button disabled while a
+   * pasted attachment is still being processed, which can take minutes for a
+   * multi-megabyte buffer; without this check a click on the disabled button
+   * went unnoticed and the poll then waited out the whole `--timeout`.
+   */
+  private static readonly SEND_CONFIRM_TIMEOUT_MS = 180000;
+
+  /** Interval between send attempts while the message is still unsent. */
+  private static readonly SEND_RETRY_INTERVAL_MS = 10000;
+
+  /**
+   * Click send (Enter as fallback) and wait until the message has left the
+   * composer or a response has started, retrying the send meanwhile.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @param text - The message that was entered
+   * @throws ChatError StreamingError when the message is still unsent at the deadline
+   */
+  private async sendAndConfirm(frame: Frame, text: string): Promise<void> {
+    const builder = this.inputSelector() as import('../selector.js').SelectorBuilder;
+    const normalize = (s: string) => s.replace(/\s+/g, ' ').trim();
+    const expected = normalize(text).slice(0, 64);
+    const send = async () => {
+      try {
+        await this.clickSubmit(frame);
+      } catch {
+        await frame
+          .page()
+          .keyboard.press('Enter')
+          .catch(() => undefined);
+      }
+    };
+    const stillInComposer = async () => {
+      const input = await builder.findOn(frame).catch(() => null);
+      if (!input) return false;
+      const current = await input
+        .evaluate(el => (el as HTMLElement).innerText ?? el.textContent ?? '')
+        .catch(() => '');
+      return expected.length > 0 && normalize(current).includes(expected);
+    };
+
+    await send();
+    const deadline = Date.now() + ChatGptAdapter.SEND_CONFIRM_TIMEOUT_MS;
+    let nextAttempt = Date.now() + ChatGptAdapter.SEND_RETRY_INTERVAL_MS;
+    while (Date.now() < deadline) {
+      if (!(await stillInComposer()) || (await this.isStreaming(frame))) return;
+      if (Date.now() >= nextAttempt) {
+        nextAttempt = Date.now() + ChatGptAdapter.SEND_RETRY_INTERVAL_MS;
+        await send();
+      }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    throw ChatError.streamingError(
+      `The message was not sent: it is still in the ChatGPT composer after ${Math.round(
+        ChatGptAdapter.SEND_CONFIRM_TIMEOUT_MS / 1000,
+      )}s of send attempts (the send button stays disabled while an attachment is processed).`,
+      true,
+    );
+  }
+
+  /**
+   * The part of a new answer snapshot to print as a `text_delta`.
+   *
+   * Snapshots are Markdown converted from the DOM, and the conversion closes a
+   * code block that is still streaming, so a later snapshot is not a prefix of
+   * an earlier one and naive deltas reprinted the whole answer each time a
+   * code block grew. A trailing closing fence is therefore held back until
+   * more follows it. When a snapshot does not continue what was printed (the
+   * page re-rendered), nothing is printed for it; the final answer is
+   * authoritative either way.
+   *
+   * @param streamed - What has been printed so far
+   * @param content - The new snapshot
+   * @returns the text to print and the new printed total
+   */
+  static streamDelta(streamed: string, content: string): { text: string; streamed: string } {
+    const printable = content.replace(/\n`{3,}\s*$/, '');
+    if (printable.startsWith(streamed)) {
+      return { text: printable.slice(streamed.length), streamed: printable };
+    }
+    return { text: '', streamed: printable };
+  }
+
+  /**
+   * Read the final answer once the turn has settled: ChatGPT's own Copy output
+   * when it is plausible, otherwise the DOM-to-Markdown conversion.
+   *
+   * @param frame - The Playwright Frame containing the ChatGPT UI
+   * @returns the answer as Markdown, or '' when no answer is on the page
+   */
+  private async readFinalAnswer(frame: Frame): Promise<string> {
+    const read = await frame
+      .evaluate(readChatGptAnswer, {
+        copy: true,
+        priorMarker: ChatGptAdapter.PRIOR_ANSWER_MARKER,
+      })
+      .catch(error => {
+        console.warn('[ChatGptAdapter] reading the final answer failed:', error);
+        return null;
+      });
+    if (!read) return '';
+    if (read.copyError) {
+      console.warn(`[ChatGptAdapter] using the DOM conversion: ${read.copyError}`);
+    }
+    return chooseChatGptAnswer(read);
+  }
+
+  /**
    * Paste a large buffer into the composer so ChatGPT converts it to a file
    * attachment. A synthetic `paste` event carrying a `DataTransfer` is dispatched
    * (no dependency on the OS clipboard, which may be unavailable on a headless
@@ -326,8 +539,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
    * @param text - The content to attach
    */
   private async pasteAsAttachment(frame: Frame, text: string): Promise<void> {
-    const builder = this.inputSelector() as import('../selector.js').SelectorBuilder;
-    const input = await builder.waitOn(frame);
+    const input = await this.waitForComposerReady(frame);
     await input.focus();
     await input.evaluate((el, payload) => {
       const dt = new DataTransfer();
@@ -423,6 +635,11 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     const startTime = Date.now();
     const timeout = options?.timeout ?? 120000;
 
+    // The page may still be rendering (a continued conversation renders its
+    // whole history first). Wait, bounded, for a usable composer before any
+    // interaction instead of failing on the first look.
+    await this.waitForComposerReady(frame);
+
     // ChatGPT remembers the last-used intelligence/reasoning mode across sessions,
     // so the requested mode must be selected explicitly on every submit. Without
     // this the query silently runs in whatever mode was last active.
@@ -434,6 +651,7 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // the message textarea (and would blow the context if it did), so paste it —
     // ChatGPT converts a large pasted buffer into a file attachment. A short
     // instruction is then typed as the actual message referencing it.
+    let sentText = prompt;
     if (prompt.length > ChatGptAdapter.LARGE_PROMPT_PASTE_THRESHOLD) {
       // `ah ask -f <file> "<question>"` (and `--attach-bundle`) joins sections
       // with "\n\n---\n\n", placing the question at the end. Also support
@@ -462,17 +680,21 @@ export class ChatGptAdapter extends ChatServiceAdapter {
           ? lead
           : 'Please review the attached content thoroughly and report your findings in detail.';
       await this.pasteAsAttachment(frame, attachmentText);
-      await this.typeIntoInput(frame, messageText);
+      await this.enterComposerText(frame, messageText);
+      sentText = messageText;
     } else {
-      await this.typeIntoInput(frame, prompt);
+      await this.enterComposerText(frame, prompt);
     }
 
-    // Step 2: Click the send button, fall back to pressing Enter
-    try {
-      await this.clickSubmit(frame);
-    } catch {
-      await frame.page().keyboard.press('Enter');
-    }
+    // Remember which answers were already on the page (a continued
+    // conversation), so only the answer to this prompt is ever read.
+    await frame
+      .evaluate(markChatGptPriorAnswers, ChatGptAdapter.PRIOR_ANSWER_MARKER)
+      .catch(() => 0);
+
+    // Step 2: Click the send button, fall back to pressing Enter, and make sure
+    // the message actually left the composer.
+    await this.sendAndConfirm(frame, sentText);
 
     // Step 3: Yield 'started' event
     yield { event: 'started', timestamp: new Date() } as ChatStreamEvent;
@@ -480,6 +702,8 @@ export class ChatGptAdapter extends ChatServiceAdapter {
     // Step 4: Poll the DOM directly for response content.
     // This is more resilient to UI changes than MutationObserver.
     let lastContent = '';
+    // What the `text_delta` events have printed so far (see `streamDelta`).
+    let streamed = '';
     let lastChangeTime = Date.now();
     let responseAppeared = false;
     // Tracks the most recent moment we observed an in-progress ("streaming")
@@ -527,17 +751,14 @@ export class ChatGptAdapter extends ChatServiceAdapter {
 
       if (content && content !== prompt && !prompt.startsWith(content)) {
         if (content !== lastContent) {
-          const delta =
-            lastContent && content.startsWith(lastContent)
-              ? content.substring(lastContent.length)
-              : content;
-
           if (!responseAppeared) {
             responseAppeared = true;
           }
 
-          if (delta.trim()) {
-            yield { event: 'text_delta', content: delta } as ChatStreamEvent;
+          const delta = ChatGptAdapter.streamDelta(streamed, content);
+          streamed = delta.streamed;
+          if (delta.text.trim()) {
+            yield { event: 'text_delta', content: delta.text } as ChatStreamEvent;
           }
 
           lastContent = content;
@@ -580,16 +801,33 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       await new Promise(resolve => setTimeout(resolve, pollMs));
     }
 
-    const durationMs = Date.now() - startTime;
-    // Emit the last full snapshot as the authoritative response. Polling yields
+    // Emit the final answer as the authoritative response. Polling yields
     // `text_delta` events for live display, but a slow response can re-render so
     // that a later snapshot is not a prefix of the earlier one; accumulating the
     // deltas would then duplicate text. The consumer prefers this `content`.
-    yield { event: 'completed', durationMs, content: lastContent } as ChatStreamEvent;
+    // Once the turn has settled, read it one last time as Markdown, preferring
+    // ChatGPT's own Copy serialization (see `answer-dom.ts`).
+    let finalContent = lastContent;
+    if (responseAppeared && !options?.deepResearch) {
+      const answer = await this.readFinalAnswer(frame);
+      if (answer && answer !== prompt) {
+        finalContent = answer;
+      }
+    }
+    // Print the rest of the answer (e.g. a code block's closing fence that
+    // `streamDelta` held back) when it continues what was streamed.
+    if (finalContent.startsWith(streamed) && finalContent.length > streamed.length) {
+      yield {
+        event: 'text_delta',
+        content: finalContent.slice(streamed.length),
+      } as ChatStreamEvent;
+    }
+    const durationMs = Date.now() - startTime;
+    yield { event: 'completed', durationMs, content: finalContent } as ChatStreamEvent;
   }
 
   /**
-   * Extract the text content of the last assistant response from the DOM.
+   * Extract the last assistant response from the DOM, as Markdown.
    */
   private async extractLastResponseContent(
     frame: Frame,
@@ -628,102 +866,13 @@ export class ChatGptAdapter extends ChatServiceAdapter {
       }
     }
 
-    return frame.evaluate(() => {
-      // Read the visible text of an assistant message subtree, minus the UI
-      // chrome ChatGPT renders inside it: the collapsed reasoning disclosure
-      // ("Thinking" / "Thought for 5s" / "Reasoned…"), screen-reader headings
-      // ("ChatGPT said:"), and source-citation chips (e.g. "Pasted markdown").
-      // Operates on a clone so the live DOM is untouched.
-      const cleanText = (el: Element): string => {
-        const labelRe =
-          /^(Thinking|Thought\b|Thought for\b|Thought about\b|Reasoned\b|Reasoning\b|ChatGPT said:|You said:)/i;
-        const clone = el.cloneNode(true) as HTMLElement;
-        clone
-          .querySelectorAll('.result-thinking, .sr-only, [data-conversation-role]')
-          .forEach(e => e.remove());
-        clone.querySelectorAll('button, summary, h1, h2, h3, h4, span, div, a').forEach(e => {
-          if (e.querySelector('*') !== null) return; // leaf elements only
-          const t = (e.textContent || '').trim();
-          // Reasoning disclosure header, or a citation chip ("Pasted markdown" / "Pasted text").
-          if (
-            t &&
-            t.length <= 60 &&
-            (labelRe.test(t) || t === 'Pasted markdown' || t === 'Pasted text')
-          ) {
-            e.remove();
-          }
-        });
-        let text = (clone.textContent || '').trim();
-        // Backstops for labels still glued on after leaf removal.
-        text = text.replace(/^(?:ChatGPT said:\s*|Thinking(?=\S))/i, '').trim();
-        text = text.replace(/\s*\bPasted (?:markdown|text)\b\s*/g, ' ').trim();
-        return text;
-      };
-
-      // Strategy 1: ChatGPT's data-message-author-role attribute or current
-      // data-markdown-text-style / data-chatgpt-search-unit-key attributes
-      const assistantMessages = document.querySelectorAll(
-        '[data-message-author-role="assistant"], [data-markdown-text-style="assistant-message"], [data-chatgpt-search-unit-key$=":assistant"], [data-content-search-unit-key$=":assistant"]',
-      );
-      if (assistantMessages.length > 0) {
-        const last = assistantMessages[assistantMessages.length - 1];
-        // A reasoning ("Thinking") model renders its reasoning summary in a
-        // `.markdown.result-thinking` block and the actual answer in a separate
-        // `.markdown`. Prefer the LAST non-reasoning markdown so we return the
-        // answer, not the reasoning preamble. While the model is still thinking
-        // there is no such block yet → return '' and let the caller keep polling.
-        const rawAnswerBlocks = Array.from(
-          last.querySelectorAll(
-            '.markdown:not(.result-thinking), [class*="markdown"]:not(.result-thinking), [class*="MarkdownRoot-"]:not(.result-thinking), [data-markdown-copy="contents"]:not(.result-thinking), .prose:not(.result-thinking)',
-          ),
-        ) as HTMLElement[];
-        const answerBlocks = rawAnswerBlocks.filter(
-          el => !rawAnswerBlocks.some(other => other !== el && other.contains(el)),
-        );
-        for (let i = answerBlocks.length - 1; i >= 0; i--) {
-          const text = cleanText(answerBlocks[i]);
-          if (text) return text;
-        }
-        // No answer block yet, but if the only content is a reasoning block,
-        // don't fall through to whole-message text (that would capture the
-        // reasoning preamble). Only use the whole-message text when there is no
-        // reasoning block in flight.
-        if (!last.querySelector('.result-thinking')) {
-          const text = cleanText(last);
-          if (text) return text;
-        }
-      }
-
-      // Strategy 2: Look for assistant response containers
-      const responseSelectors = [
-        '[data-testid="conversation-turn-response"]',
-        '[data-markdown-text-style="assistant-message"]',
-        '[class*="DilResponseRoot-"]',
-        '[class*="MarkdownRoot-"]',
-        '.agent-turn .markdown',
-        '.group\\/conversation-turn .markdown',
-      ];
-      for (const sel of responseSelectors) {
-        const elements = document.querySelectorAll(sel);
-        if (elements.length > 0) {
-          const last = elements[elements.length - 1];
-          const text = cleanText(last);
-          if (text) return text;
-        }
-      }
-
-      // Strategy 3: Last markdown content block
-      const markdownBlocks = document.querySelectorAll(
-        '.markdown, .prose, [class*="MarkdownRoot-"]',
-      );
-      if (markdownBlocks.length > 0) {
-        const last = markdownBlocks[markdownBlocks.length - 1];
-        const text = cleanText(last);
-        if (text) return text;
-      }
-
-      return '';
-    });
+    // The newest answer (never one that predates the current prompt), converted
+    // to Markdown. See `answer-dom.ts` for the page structure this reads and
+    // why citation chips are not answer blocks.
+    const read = await frame
+      .evaluate(readChatGptAnswer, { priorMarker: ChatGptAdapter.PRIOR_ANSWER_MARKER })
+      .catch(() => null);
+    return read?.markdown ?? '';
   }
 
   /**

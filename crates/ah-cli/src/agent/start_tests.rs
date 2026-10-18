@@ -3,6 +3,7 @@
 
 use super::*;
 use clap::Parser;
+use std::collections::HashMap;
 
 /// The agent-home credential-ownership check must not log the credential
 /// registry's *source* when the registry fails to load.
@@ -405,7 +406,7 @@ fn eg3_network_isolated_launch_allows_only_its_llm_endpoint() {
 }
 
 /// The measured case from
-/// `issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`:
+/// issue `2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress`, closed in `2ef5b1a7f4`:
 /// a default launch (no `--allow-network`) whose agent's LLM endpoint is
 /// known. The planner gives that sandbox a restricted uplink, so a failure
 /// in it — the one measured was a missing `slirp4netns` — must not be
@@ -1835,20 +1836,21 @@ fn minted_claude_setup_token_account_is_a_subscription_credential() {
         "token_kind": "setup-token",
         "expires_at": "2027-10-12T00:00:00Z",
     });
-    let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Claude,
-        &credentials,
-    )
-    .expect("setup-token account should yield a proxy credential");
+    let (provider_kind, credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Claude,
+            &credentials,
+        )
+        .expect("setup-token account should yield a proxy credential");
     assert_eq!(provider_kind, ProxyProviderKind::Anthropic);
     assert_eq!(credential.token, "sk-ant-oat01-minted");
     assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(
-        AgentStartArgs::claude_setup_token(&credentials).as_deref(),
+        ah_credentials::provider_headers::claude_setup_token(&credentials).as_deref(),
         Some("sk-ant-oat01-minted")
     );
     assert!(
-        AgentStartArgs::claude_setup_token(
+        ah_credentials::provider_headers::claude_setup_token(
             &serde_json::json!({"claudeAiOauth": {"accessToken": "a"}})
         )
         .is_none()
@@ -1911,18 +1913,19 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
         }
     });
 
-    let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Codex,
-        &credentials,
-    )
-    .expect("codex credential should be extracted");
+    let (provider_kind, credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Codex,
+            &credentials,
+        )
+        .expect("codex credential should be extracted");
 
     assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
     assert_eq!(credential.token, "codex-access-token");
     assert_eq!(credential.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(credential.chatgpt_account_id.as_deref(), Some("acct_123"));
 
-    let headers = AgentStartArgs::proxy_headers_for_credential("openai", &credential);
+    let headers = ah_credentials::provider_headers::provider_headers("openai", &credential);
     assert_eq!(
         headers.get("authorization").map(String::as_str),
         Some("Bearer codex-access-token")
@@ -1940,7 +1943,7 @@ fn proxy_credential_info_extracts_codex_subscription_account() {
         }
     });
     let (_provider_kind, native_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Codex,
             &native_credentials,
         )
@@ -2012,7 +2015,7 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
             "accessToken": "sk-ant-oat01-test"
         }
     });
-    let (oauth_provider, oauth) = AgentStartArgs::proxy_credential_from_stored_credentials(
+    let (oauth_provider, oauth) = ah_credentials::provider_headers::credential_info_from_stored(
         AgentSoftware::Claude,
         &oauth_credentials,
     )
@@ -2020,7 +2023,7 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
     assert_eq!(oauth_provider, ProxyProviderKind::Anthropic);
     assert_eq!(oauth.auth_mode, AgentAuthMode::OAuthSubscription);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("anthropic", &oauth)
+        ah_credentials::provider_headers::provider_headers("anthropic", &oauth)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer sk-ant-oat01-test")
@@ -2029,15 +2032,16 @@ fn proxy_credential_info_extracts_claude_oauth_and_api_key_headers() {
     let api_key_credentials = serde_json::json!({
         "ANTHROPIC_API_KEY": "sk-ant-api03-test"
     });
-    let (api_key_provider, api_key) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::Claude,
-        &api_key_credentials,
-    )
-    .expect("claude api key should be extracted");
+    let (api_key_provider, api_key) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::Claude,
+            &api_key_credentials,
+        )
+        .expect("claude api key should be extracted");
     assert_eq!(api_key_provider, ProxyProviderKind::Anthropic);
     assert_eq!(api_key.auth_mode, AgentAuthMode::ApiKey);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("anthropic", &api_key)
+        ah_credentials::provider_headers::provider_headers("anthropic", &api_key)
             .get("x-api-key")
             .map(String::as_str),
         Some("sk-ant-api03-test")
@@ -2115,11 +2119,11 @@ fn proxy_credential_info_covers_open_source_agent_auth_schemes() {
         ),
     ] {
         let (provider_kind, credential) =
-            AgentStartArgs::proxy_credential_from_stored_credentials(agent, &credentials)
+            ah_credentials::provider_headers::credential_info_from_stored(agent, &credentials)
                 .expect("credential should be extracted");
         assert_eq!(provider_kind, expected_provider);
         let headers =
-            AgentStartArgs::proxy_headers_for_credential(provider_kind.name(), &credential);
+            ah_credentials::provider_headers::provider_headers(provider_kind.name(), &credential);
         assert_eq!(
             headers.get(expected_header.0).map(String::as_str),
             Some(expected_header.1),
@@ -2159,11 +2163,12 @@ fn proxy_credential_info_extracts_grok_api_keys_and_oauth_bearers() {
     ];
 
     for (credentials, expected_mode, expected_token) in cases {
-        let (provider_kind, credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-            AgentSoftware::Grok,
-            &credentials,
-        )
-        .expect("Grok credential should be extracted");
+        let (provider_kind, credential) =
+            ah_credentials::provider_headers::credential_info_from_stored(
+                AgentSoftware::Grok,
+                &credentials,
+            )
+            .expect("Grok credential should be extracted");
         assert_eq!(provider_kind, ProxyProviderKind::OpenAi);
         assert_eq!(credential.auth_mode, expected_mode);
         assert_eq!(credential.token, expected_token);
@@ -2178,7 +2183,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
         "cursorAuth/apiKey": "cursor-metered-api-key"
     });
     let (cursor_provider, cursor_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::CursorCli,
             &cursor_credentials,
         )
@@ -2187,18 +2192,19 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
     assert_eq!(cursor_credential.auth_mode, AgentAuthMode::BearerToken);
     assert_eq!(cursor_credential.token, "cursor-access-token");
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("cursor", &cursor_credential)
+        ah_credentials::provider_headers::provider_headers("cursor", &cursor_credential)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer cursor-access-token")
     );
 
     let cursor_api_key = serde_json::json!({"apiKey": "cursor-api-key"});
-    let (_, cursor_api_key_credential) = AgentStartArgs::proxy_credential_from_stored_credentials(
-        AgentSoftware::CursorCli,
-        &cursor_api_key,
-    )
-    .expect("cursor api key should be extracted");
+    let (_, cursor_api_key_credential) =
+        ah_credentials::provider_headers::credential_info_from_stored(
+            AgentSoftware::CursorCli,
+            &cursor_api_key,
+        )
+        .expect("cursor api key should be extracted");
     assert_eq!(cursor_api_key_credential.auth_mode, AgentAuthMode::ApiKey);
 
     let copilot_credentials = serde_json::json!({
@@ -2211,7 +2217,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
         }
     });
     let (copilot_provider, copilot_credential) =
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Copilot,
             &copilot_credentials,
         )
@@ -2219,7 +2225,7 @@ fn proxy_credential_info_preserves_closed_source_subscription_bearers() {
     assert_eq!(copilot_provider, ProxyProviderKind::GitHub);
     assert_eq!(copilot_credential.auth_mode, AgentAuthMode::BearerToken);
     assert_eq!(
-        AgentStartArgs::proxy_headers_for_credential("github", &copilot_credential)
+        ah_credentials::provider_headers::provider_headers("github", &copilot_credential)
             .get("authorization")
             .map(String::as_str),
         Some("Bearer github-copilot-token")
@@ -2239,7 +2245,7 @@ fn gemini_code_assist_oauth_credentials_fail_closed_for_proxy_switching() {
     });
 
     assert!(
-        AgentStartArgs::proxy_credential_from_stored_credentials(
+        ah_credentials::provider_headers::credential_info_from_stored(
             AgentSoftware::Gemini,
             &oauth_credentials,
         )
@@ -4775,8 +4781,11 @@ async fn managed_proxy_local_selected_claude_refreshes_before_provider_capture()
                     .context("refreshed projection should be re-readable")?,
             )
             .context("refreshed projection should remain valid JSON")?;
-            AgentStartArgs::json_string_at(&credentials, &["claudeAiOauth", "accessToken"])
-                .context("captured projection should contain an access token")
+            ah_credentials::provider_headers::json_string_at(
+                &credentials,
+                &["claudeAiOauth", "accessToken"],
+            )
+            .context("captured projection should contain an access token")
         },
     )
     .await
@@ -6656,6 +6665,8 @@ async fn test_mcp_config_tilde_expansion() {
         non_interactive: false,
         branch: None,
         executor: None,
+        requires: Vec::new(),
+        server: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -6712,6 +6723,7 @@ async fn test_mcp_config_tilde_expansion() {
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        passthrough_args: Vec::new(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -6780,6 +6792,8 @@ async fn test_mcp_config_absolute_path() {
         non_interactive: false,
         branch: None,
         executor: None,
+        requires: Vec::new(),
+        server: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -6836,6 +6850,7 @@ async fn test_mcp_config_absolute_path() {
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        passthrough_args: Vec::new(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -9617,6 +9632,8 @@ fn vm_orch_test_args(
         non_interactive: false,
         branch: None,
         executor: None,
+        requires: Vec::new(),
+        server: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -9673,6 +9690,7 @@ fn vm_orch_test_args(
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        passthrough_args: Vec::new(),
         no_record: true,
         no_monitoring: false,
         no_viewer: false,
@@ -12037,4 +12055,307 @@ fn the_sandbox_env_keeps_the_tenant_and_only_this_launchs_hook_binding() {
         explicit.get(BOUND_ENDPOINT_ENV).map(String::as_str),
         Some("/run/child/drain.sock")
     );
+}
+
+// -----------------------------------------------------------------------
+// Host-Home Launch Composition HL2: arguments after `--` reach the agent.
+//
+// These drive the real `AgentStartArgs::build_agent_config` and each real
+// adapter's `prepare_launch`, which builds the agent `Command` without spawning
+// it, so no agent CLI has to be installed and no provider is contacted. No mock
+// stands in for either layer. The one test double is the credential: fake,
+// non-secret API keys passed through `--agent-flags KEY=VALUE` so the adapters'
+// launch-time auth checks pass inside an isolated, empty home.
+// -----------------------------------------------------------------------
+
+/// One HL2 case: the agent, the model option its CLI documents, and the fake
+/// credential its `prepare_launch` needs in an empty home.
+struct PassthroughCase {
+    agent: AgentSoftware,
+    model_spellings: &'static [&'static str],
+    fake_credential: &'static str,
+}
+
+const PASSTHROUGH_CASES: &[PassthroughCase] = &[
+    PassthroughCase {
+        agent: AgentSoftware::Claude,
+        model_spellings: &["--model"],
+        fake_credential: "ANTHROPIC_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Codex,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "OPENAI_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Gemini,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "GEMINI_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Grok,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "XAI_API_KEY=test-key-not-a-real-credential",
+    },
+    PassthroughCase {
+        agent: AgentSoftware::Opencode,
+        model_spellings: &["--model", "-m"],
+        fake_credential: "OPENAI_API_KEY=test-key-not-a-real-credential",
+    },
+];
+
+/// Build `agent`'s launch through the real config builder and adapter, and
+/// return the prepared argv.
+///
+/// `ah_flags` are `ah agent start` flags; `passthrough` is what a direct
+/// launcher received after `--`. Non-interactive with a prompt, because that
+/// is the mode in which every listed adapter passes a model at all (interactive
+/// Grok passes none), and because it routes Claude, Codex and Gemini through
+/// their Unix `sh -c '… "$@" < prompt'` stdin wrapper, which the arguments must
+/// survive as separate elements.
+async fn prepared_passthrough_argv(
+    agent: AgentSoftware,
+    fake_credential: &str,
+    ah_flags: &[&str],
+    passthrough: &[&str],
+) -> Vec<String> {
+    use super::super::account_resolution::ResolvedCredentials;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let home = tempfile::tempdir().expect("temp HOME");
+    let work = tempfile::tempdir().expect("temp cwd");
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+    let cwd = work.path().to_str().expect("utf-8 cwd").to_string();
+    let mut argv = vec![
+        "cmd",
+        "--agent",
+        agent.cli_arg(),
+        "--home-isolation",
+        "isolated",
+        "--working-copy",
+        "in-place",
+        "--cwd",
+        &cwd,
+        "--prompt",
+        "hello",
+        "--non-interactive",
+        "--agent-flags",
+        fake_credential,
+    ];
+    argv.extend_from_slice(ah_flags);
+    let mut wrapper = Wrapper::parse_from(argv);
+    wrapper.args.passthrough_args = passthrough.iter().map(|arg| (*arg).to_string()).collect();
+
+    let config = wrapper
+        .args
+        .build_agent_config(agent, &ResolvedCredentials::EnvironmentFallback)
+        .await
+        .unwrap_or_else(|error| panic!("{agent:?}: config builds: {error:#}"));
+    let executor = ah_agents::agent_by_name(agent.cli_arg())
+        .unwrap_or_else(|| panic!("{agent:?}: adapter is compiled in"));
+    let cmd = executor
+        .prepare_launch(config)
+        .await
+        .unwrap_or_else(|error| panic!("{agent:?}: launch prepares: {error}"));
+    cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+}
+
+/// Every model argument in `argv`, as `(option, value)`, for the spellings
+/// given. Counted independently of `ah_agents::passthrough_args`, the code
+/// under test, so the assertion cannot share its blind spots.
+fn model_arguments<'a>(argv: &'a [String], spellings: &[&str]) -> Vec<(&'a str, &'a str)> {
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < argv.len() {
+        let arg = argv[index].as_str();
+        if arg == "--" {
+            break;
+        }
+        if spellings.contains(&arg) {
+            found.push((arg, argv.get(index + 1).map(String::as_str).unwrap_or("")));
+            index += 1;
+        } else if let Some((option, value)) = arg.split_once('=') {
+            if spellings.contains(&option) {
+                found.push((option, value));
+            }
+        }
+        index += 1;
+    }
+    found
+}
+
+/// HL2: a `--model` given after `--` is the only model argument the agent
+/// receives — whether Agent Harbor would otherwise have added its policy
+/// default or an explicit `--model` of its own.
+///
+/// Fails on the pre-HL2 code twice over: the passthrough `--model` never
+/// reached the argv at all, and Agent Harbor's own model argument did.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn passthrough_model_argument_suppresses_policy_model() {
+    for case in PASSTHROUGH_CASES {
+        for spelling in case.model_spellings {
+            for ah_flags in [&[][..], &["--model", "ah-explicit-model"][..]] {
+                let passthrough = [*spelling, "operator-model", "--verbose"];
+                let argv = prepared_passthrough_argv(
+                    case.agent,
+                    case.fake_credential,
+                    ah_flags,
+                    &passthrough,
+                )
+                .await;
+                assert_eq!(
+                    model_arguments(&argv, case.model_spellings),
+                    vec![(*spelling, "operator-model")],
+                    "{:?} with AH flags {ah_flags:?}: the operator's model must be the only \
+                     model argument; argv: {argv:?}",
+                    case.agent
+                );
+                assert!(
+                    argv.windows(passthrough.len()).any(|window| window == passthrough),
+                    "{:?}: passthrough arguments must appear verbatim and in order; argv: {argv:?}",
+                    case.agent
+                );
+            }
+        }
+
+        // The inline `--model=value` form is the same choice.
+        let argv = prepared_passthrough_argv(
+            case.agent,
+            case.fake_credential,
+            &["--model", "ah-explicit-model"],
+            &["--model=operator-model"],
+        )
+        .await;
+        assert_eq!(
+            model_arguments(&argv, case.model_spellings),
+            vec![("--model", "operator-model")],
+            "{:?}: `--model=value` after `--` must suppress Agent Harbor's model; argv: {argv:?}",
+            case.agent
+        );
+    }
+}
+
+/// HL2 negative control: passthrough arguments that choose no model leave
+/// Agent Harbor's explicit `--model` in place, and a `--model` that follows an
+/// inner `--` is a positional for the agent, not a model choice.
+///
+/// Without this, `passthrough_model_argument_suppresses_policy_model` would
+/// also pass if model injection were simply broken.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn passthrough_without_model_keeps_agent_harbor_model() {
+    for case in PASSTHROUGH_CASES {
+        for passthrough in [
+            &["--verbose"][..],
+            &["--", "--model", "positional-text"][..],
+        ] {
+            let argv = prepared_passthrough_argv(
+                case.agent,
+                case.fake_credential,
+                &["--model", "ah-explicit-model"],
+                passthrough,
+            )
+            .await;
+            let models = model_arguments(&argv, case.model_spellings);
+            assert_eq!(
+                models.len(),
+                1,
+                "{:?} with passthrough {passthrough:?}: Agent Harbor's model must still be \
+                 passed exactly once; argv: {argv:?}",
+                case.agent
+            );
+            assert!(
+                models[0].1.ends_with("ah-explicit-model"),
+                "{:?}: the model passed must be Agent Harbor's; argv: {argv:?}",
+                case.agent
+            );
+        }
+    }
+}
+
+/// HL2: passthrough arguments reach the agent's argv as single, unmodified
+/// elements — including the shapes the old join-and-split path mangled — and
+/// none of them becomes an environment variable. `--agent-flags` keeps its
+/// `KEY=VALUE` environment behaviour alongside.
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn passthrough_args_reach_argv_verbatim_and_never_the_environment() {
+    let passthrough = [
+        "--permission-mode",
+        "plan",
+        "--flag=value",
+        "HL2_PASSTHROUGH_PROBE=from-passthrough",
+        "two words",
+        "quote\"d 'arg'",
+        "--",
+        "after-inner-separator",
+    ];
+    for case in PASSTHROUGH_CASES {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let home = tempfile::tempdir().expect("temp HOME");
+        let work = tempfile::tempdir().expect("temp cwd");
+        let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", home.path());
+        let mut wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            case.agent.cli_arg(),
+            "--home-isolation",
+            "isolated",
+            "--working-copy",
+            "in-place",
+            "--cwd",
+            work.path().to_str().expect("utf-8 cwd"),
+            "--prompt",
+            "hello",
+            "--non-interactive",
+            "--agent-flags",
+            case.fake_credential,
+        ]);
+        wrapper.args.passthrough_args = passthrough.iter().map(|arg| (*arg).to_string()).collect();
+        let config = wrapper
+            .args
+            .build_agent_config(case.agent, &ResolvedCredentials::EnvironmentFallback)
+            .await
+            .expect("config builds");
+
+        // `--agent-flags KEY=VALUE` is still an environment variable…
+        let (credential_key, _) = case.fake_credential.split_once('=').unwrap();
+        assert!(
+            config.env_vars.iter().any(|(key, _)| key == credential_key),
+            "{:?}: --agent-flags KEY=VALUE must still set the environment",
+            case.agent
+        );
+        // …but nothing after `--` is, in any of the shapes that used to be.
+        for (key, _) in &config.env_vars {
+            assert!(
+                key != "HL2_PASSTHROUGH_PROBE" && !key.starts_with('-'),
+                "{:?}: passthrough token exported as environment variable {key:?}",
+                case.agent
+            );
+        }
+
+        let executor = ah_agents::agent_by_name(case.agent.cli_arg()).expect("adapter");
+        let cmd = executor.prepare_launch(config).await.expect("launch prepares");
+        let argv: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(
+            argv.windows(passthrough.len()).any(|window| window == passthrough),
+            "{:?}: passthrough arguments must appear verbatim, contiguous and in order; \
+             argv: {argv:?}",
+            case.agent
+        );
+    }
 }

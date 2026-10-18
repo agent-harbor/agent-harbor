@@ -1,0 +1,52 @@
+#+TITLE: mock-agent implements no session/set_model, so every harness that names test-model fails its sessions at startup
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ 3843d502c
+  :area: crates/mock-agent/src/executor.rs, crates/ah-tui/src/acp_client.rs (start_session_and_configure_model), tests/e2e-tests/acp-client-runs-scenario/src/{rest_task_harness,local_task_harness}.rs, tests/ide-e2e
+  :END:
+
+* Observed
+
+  =mock-agent= (the scripted ACP agent the e2e suites run) has no handler for
+  =session/set_model= (=crates/mock-agent/src/executor.rs= implements
+  =initialize=, =new_session=, =prompt=, =cancel=, =load_session= and
+  =set_session_mode= only), so it answers JSON-RPC =-32601=. Since
+  =2013cea4d= ("preserve model choices"), =ah acp client= treats a rejected
+  model the launch named explicitly as fatal
+  (=start_session_and_configure_model= tolerates =-32601= only for an implicit
+  model). The shared harnesses name =test-model= explicitly
+  (=rest_task_harness::model_for_acp_launch_command=, the local and native-TUI
+  harnesses, the IDE harnesses), so their sessions end =failed= with
+  =ACP session/set_model rejected test-model: Method not found (JSON-RPC code
+  -32601)= before the scenario plays.
+
+  In a full reduced-concurrency run at =3843d502c= that message appears 184
+  times, in (among others) =matrix_harness_parity=, =matrix_llm_response=,
+  =matrix_agent_actions=, =matrix_session=, =matrix_user_actions=,
+  =matrix_permission_file=, =sandboxed_matrix_fs_isolation=,
+  =codetracer_contract_m0=, and the =ide-e2e-vim=, =ide-e2e-emacs= and
+  =ide-e2e-harness= scenarios: a large share of that run's 269 failures has
+  this one cause. The WA5 admission e2e tests (=wa5_admission_e2e.rs=) had the
+  same defect and passed anyway, because they asserted on contracts and never
+  on the sessions completing; they now name no model and assert completion
+  (=wait_task_completed=).
+
+* Expected
+
+  A scripted agent the harnesses select a model on accepts the selection: the
+  scenario format already has =acp.models= (=build_model_state=) and a
+  =setModel= timeline event, so =mock-agent= should implement
+  =session/set_model= (accepting a model its scenario lists, or any model when
+  the scenario lists none), or the harnesses should stop naming a model the
+  agent cannot select. The strict behaviour of =ah acp client= for an
+  explicitly named model is intended (=2013cea4d=) and should stay.
+
+* Evidence
+
+  2026-10-17: the WA5 e2e logs of the uncommitted slice 2 show every session
+  launched with =model: "test-model"= ending =failed= with the message above;
+  with the model left empty the same sessions complete. =grep= of the HEAD
+  full-run log attributes the message to the suites listed.

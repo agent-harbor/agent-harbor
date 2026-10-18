@@ -363,12 +363,26 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   task creation, sub-session creation and the executor's launch. Rows are
 ///   immutable (an UPDATE/DELETE trigger refuses any writer), so the request
 ///   role gets SELECT and INSERT only. Its text key has no sequence.
+/// * `binding_budgets`: binding spend ceilings (Execution-Profiles.md
+///   "Binding budgets"). `BindingBudgets` reads, sets (upsert), tops up and
+///   removes a ceiling in the owning org's signed tenant transaction, from
+///   admission and the binding-budget routes, so the request role gets
+///   SELECT, INSERT, UPDATE and DELETE. Its text key has no sequence.
+/// * `conversation_dispatches`: inbound conversation messages dispatched
+///   onto tasks (External-Conversation-Routing.md "Conversation dispatch").
+///   `ConversationDispatches` records a dispatch, advances its state (task,
+///   reply, draft decision, delivery receipt) and reads it, each in the
+///   owning org's signed tenant transaction; nothing deletes one, so the
+///   request role gets SELECT, INSERT and UPDATE. Its text key has no
+///   sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 12] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 14] = [
+    ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
+    ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
     ("drafts", "SELECT, INSERT, UPDATE, DELETE"),
     ("events", "SELECT"),
     ("execution_contracts", "SELECT, INSERT"),

@@ -377,7 +377,7 @@ export interface CreateTaskRequest {
    * Per-task Extra overrides (`--with` / `--without`, EX13). Carries the
    * structured `with` selectors (with optional per-task `options`) and the
    * `without` removals the launch dialog assembles from its per-task Extras
-   * toggles. Omitted (default) falls through to the layered `[extras] default`
+   * toggles. Omitted (default) falls through to the layered `[extensions] default`
    * set, exactly like the Rust `CreateTaskRequest.extras` field.
    */
   extras?: ExtrasRequest;
@@ -2104,7 +2104,7 @@ export interface ExtrasMutationResponse {
   scope: string;
   /** The Extra reference that was added/removed. */
   reference: string;
-  /** The resulting `[extras] default` list at the edited scope. */
+  /** The resulting `[extensions] default` list at the edited scope. */
   default: string[];
   /** An honest warning when a privileged Extra is added at an untrusted scope. */
   floorWarning?: string;
@@ -2232,7 +2232,7 @@ export interface ExtrasWithEntry {
  * Per-task Extra overrides carried on {@link CreateTaskRequest.extras} — the REST
  * surface of the `--with` / `--without` launch flags, mirroring the Rust
  * `ExtrasRequest` (`crates/ah-rest-api-contract/src/types.rs`). Resolved on the
- * executor AFTER the layered `[extras] default` merges:
+ * executor AFTER the layered `[extensions] default` merges:
  * `effective = (layered_default ∪ with) \ without`. Only `affects_sessions = true`
  * Extras are eligible here — a `[[ui_plugins]]`-only Extra is a workspace surface,
  * not a per-task session toggle. Each `with` entry is a structured
@@ -2940,7 +2940,8 @@ export type DiagnosticCode =
   | 'credential-not-released'
   | 'grant-revoked'
   | 'not-authorized'
-  | 'disjoint-repository-llm-policy';
+  | 'disjoint-repository-llm-policy'
+  | 'binding-budget-exhausted';
 
 /** One field-level diagnostic of an execution profile resolution. */
 export interface FieldDiagnostic {
@@ -3075,7 +3076,8 @@ export type LaunchCallerKind =
   | 'schedule'
   | 'delegated-agent'
   | 'sub-session'
-  | 'operation';
+  | 'operation'
+  | 'conversation';
 
 /** One repository of an admitted contract's closure, pinned. */
 export interface ContractRepository {
@@ -3137,7 +3139,101 @@ export interface ExecutionContractRecord {
   sessionId?: string;
   parentContractId?: string;
   idempotencyKey?: string;
+  /** The binding that started the launch (`schedule:<id>`, `conversation:<channel-id>`); a child's is its parent's */
+  binding?: string;
   createdAt: string;
+}
+
+/** `PUT /api/v1/binding-budgets/{binding}`: a binding's lifetime spend ceiling. */
+export interface PutBindingBudgetRequest {
+  unit?: 'tokens' | 'usd';
+  /** Positive; raising it is the top-up */
+  total: number;
+}
+
+/** One session of a binding's task, as the ledger counts it. */
+export interface BindingLedgerSession {
+  sessionId: string;
+  status: string;
+  /** A child session (SDK sub-session, operation session) */
+  child: boolean;
+  spent: number;
+  terminal: boolean;
+}
+
+/** One task a binding admitted. */
+export interface BindingLedgerTask {
+  taskId: string;
+  contractId: string;
+  spent: number;
+  childSpent: number;
+  sessions: BindingLedgerSession[];
+}
+
+/** A session of a binding's task that has not finished. */
+export interface UnfinishedObligation {
+  taskId: string;
+  sessionId: string;
+  status: string;
+  child: boolean;
+}
+
+/** `GET /api/v1/binding-budgets/{binding}`: the binding's ledger. */
+export interface BindingLedger {
+  binding: string;
+  unit: 'tokens' | 'usd';
+  total?: number;
+  spent: number;
+  childSpent: number;
+  remaining?: number;
+  /** Further launches are refused (`binding-budget-exhausted`) */
+  exhausted: boolean;
+  unpricedSessions: number;
+  tasks: BindingLedgerTask[];
+  unfinishedObligations: UnfinishedObligation[];
+}
+
+/** Where a conversation dispatch is. */
+export type ConversationDispatchState =
+  | 'launching'
+  | 'running'
+  | 'refused'
+  | 'ready'
+  | 'draft'
+  | 'approved'
+  | 'rejected'
+  | 'delivered';
+
+/** An inbound conversation message dispatched onto a task. */
+export interface ConversationDispatch {
+  /** `cdp_…` */
+  id: string;
+  /**
+   * The channel that received the message and posts its reply (its
+   * `channels` row, or the channel type of a registration without one); its
+   * binding is `conversation:<channelId>`
+   */
+  channelId: string;
+  channelType: string;
+  conversationId: string;
+  /** Its position in the conversation: replies are delivered in this order */
+  seq: number;
+  /** `autonomous` or `draft` */
+  approval: string;
+  state: ConversationDispatchState;
+  taskId?: string;
+  reply?: string;
+  refusal?: string;
+  decidedBy?: string;
+  /** The delivery receipt: the outbound `channel_messages` row */
+  outboundMessageId?: number;
+  deliveredAt?: string;
+  createdAt: string;
+}
+
+/** `GET /api/v1/conversation-dispatches`. */
+export interface ConversationDispatchList {
+  items: ConversationDispatch[];
 }
 // =============================================================================
 // Auth Types

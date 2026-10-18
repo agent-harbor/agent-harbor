@@ -399,7 +399,8 @@ order, so the migration is a mechanical rename rather than a content change.
 > the number is **2**, and both are `Narrowed`. `Step`, `Key`, `Launch`, `Class`
 > and `Holder of the handle` are **column headers of evidence tables in the
 > body**, not header-table rows, in e.g.
-> `issues/2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target.md:18`
+> issue `2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target`
+> (line 18; fixed in `4989e26d95`)
 > and
 > `issues/2026-10-06-a-sessions-fork-capability-does-not-reach-every-launch-path.org:22`.
 > The header table's adherence is therefore stronger than the research reported,

@@ -232,6 +232,12 @@ pub async fn run_conformance(
     let preparer_options = PreparerOptions {
         isolation: options.isolation,
         fall_back_to_unconfined: false,
+        // The suite checks the protocol contract, and its filesystem diff
+        // must see what `resolve` and `materialize` would do on their own:
+        // confined, a write outside the cache fails before it can be seen.
+        // Confinement is the preparer's policy, held by its own end-to-end
+        // test (`e2e_wa5_materializer_fetches_are_confined`).
+        fetch_isolation: Isolation::Unconfined,
         ..PreparerOptions::default()
     };
     // A fresh preparer over the same directories is a restarted preparer.

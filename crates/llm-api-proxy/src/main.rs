@@ -1203,6 +1203,47 @@ struct ServeRemoteArgs {
     /// Extra CA certificate PEM trusted only by the upstream client.
     #[arg(long = "upstream-ca-cert")]
     upstream_ca_cert: Option<PathBuf>,
+
+    /// Agent Harbor configuration file whose `[credentials]` table
+    /// (`storage-path`, `default-accounts`) locates this host's credential
+    /// registry and names the default account per agent. Re-read for every
+    /// new connection. Without it: the host's standard credentials directory
+    /// and no default accounts.
+    #[arg(long = "credentials-config", value_name = "FILE")]
+    credentials_config: Option<PathBuf>,
+
+    /// This host's credential registry directory (the directory holding
+    /// `accounts.toml`); overrides `storage-path` of `--credentials-config`.
+    #[arg(long = "credentials-dir", value_name = "DIR")]
+    credentials_dir: Option<PathBuf>,
+
+    /// Seconds a capture session may go unused before it expires.
+    #[arg(
+        long = "capture-session-idle-ttl",
+        value_name = "SECONDS",
+        default_value_t = llm_api_proxy::remote::CaptureSessionLimits::DEFAULT_IDLE_TTL.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    capture_session_idle_ttl: u64,
+
+    /// Seconds after which a capture session expires however busy it is.
+    #[arg(
+        long = "capture-session-max-age",
+        value_name = "SECONDS",
+        default_value_t = llm_api_proxy::remote::CaptureSessionLimits::DEFAULT_MAX_AGE.as_secs(),
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    capture_session_max_age: u64,
+
+    /// Most capture sessions one device holds; issuing one more evicts the
+    /// device's least recently used session.
+    #[arg(
+        long = "capture-sessions-per-device",
+        value_name = "COUNT",
+        default_value_t = llm_api_proxy::remote::CaptureSessionLimits::DEFAULT_MAX_PER_DEVICE as u64,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    capture_sessions_per_device: u64,
 }
 
 /// `serve-remote` maintenance actions.
@@ -1224,7 +1265,9 @@ enum ServeRemoteAction {
 
 /// Run `serve-remote` until the process is stopped.
 async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::error::Error>> {
-    use llm_api_proxy::remote::{RemoteProxyConfig, RemoteProxyServer, StaticTokenVerifier};
+    use llm_api_proxy::remote::{
+        RegistryCredentialSource, RemoteProxyConfig, RemoteProxyServer, StaticTokenVerifier,
+    };
 
     let state_dir = args.state_dir.ok_or("serve-remote requires --state-dir")?;
     let token_file = args.device_tokens.ok_or("serve-remote requires --device-tokens")?;
@@ -1232,6 +1275,19 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     if verifier.is_empty() {
         tracing::warn!("device token file lists no tokens; every proxied request will be refused");
     }
+    // Upstream credentials come from this host's own registry (never from
+    // the requests). A configuration that does not load is a start failure,
+    // not a proxy that later refuses everything.
+    let credentials = RegistryCredentialSource::new(args.credentials_config, args.credentials_dir);
+    let credentials_config = credentials.load_config()?;
+    tracing::info!(
+        registry = %credentials_config
+            .storage_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_else(|_| "<unresolved>".to_string()),
+        default_accounts = credentials_config.default_accounts.len(),
+        "serve-remote injects credentials from this host's registry"
+    );
     let server = RemoteProxyServer::bind(RemoteProxyConfig {
         listen_addr: args.listen,
         state_dir,
@@ -1239,6 +1295,12 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         route_overrides: args.routes,
         upstream_ca_cert_path: args.upstream_ca_cert,
         verifier: Arc::new(verifier),
+        credentials: Arc::new(credentials),
+        capture_session_limits: llm_api_proxy::remote::CaptureSessionLimits {
+            idle_ttl: Duration::from_secs(args.capture_session_idle_ttl),
+            max_age: Duration::from_secs(args.capture_session_max_age),
+            max_per_device: usize::try_from(args.capture_sessions_per_device).unwrap_or(usize::MAX),
+        },
     })
     .await?;
     let addr = server.local_addr()?;
@@ -1278,9 +1340,23 @@ fn run_rotate_ca(
     Ok(())
 }
 
+/// Log targets that would print upstream credentials at `trace`, capped at
+/// `debug` whatever `RUST_LOG` says. tungstenite's client handshake traces
+/// the whole upgrade request, `Authorization` header included
+/// (`tungstenite::handshake::client`, "Request: ..."), and the MITM forwards
+/// WebSocket upgrades carrying the injected or rewritten account credential.
+const CREDENTIAL_BEARING_LOG_TARGETS: &[&str] = &["tungstenite::handshake::client=debug"];
+
 fn init_tracing() {
-    let env_filter = EnvFilter::try_from_default_env()
+    let mut env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
+    // The directives are constants checked by
+    // `credential_bearing_log_targets_parse`; a failed parse is impossible.
+    for directive in CREDENTIAL_BEARING_LOG_TARGETS {
+        if let Ok(directive) = directive.parse() {
+            env_filter = env_filter.add_directive(directive);
+        }
+    }
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(env_filter)
@@ -2247,6 +2323,16 @@ async fn run_raw_tls_mitm_launch(
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
         .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+    // An Agent Harbor launcher started this process to run the agent (it
+    // marked it, `ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`): the agent
+    // this starts is marked as started by this process, the agent's actual
+    // parent, so a live Anti-Halting Monitor never takes it for a command.
+    if std::env::var_os(ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV).is_some() {
+        child.env(
+            ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV,
+            std::process::id().to_string(),
+        );
+    }
     if strip_cmdtrace_skip_guard {
         // NATIVE-TUI request capture (single wrapper hop: this proxy launches the
         // AGENT directly, NO intermediate `ah tui acp-client`). The command-trace
@@ -9669,6 +9755,16 @@ timeline:
     /// `serve-remote` requires its listener options, and `serve-remote
     /// rotate-ca` needs only the state directory and public names (and
     /// refuses listener options).
+    #[test]
+    fn credential_bearing_log_targets_parse() {
+        for directive in super::CREDENTIAL_BEARING_LOG_TARGETS {
+            assert!(
+                directive.parse::<tracing_subscriber::filter::Directive>().is_ok(),
+                "{directive}"
+            );
+        }
+    }
+
     #[test]
     fn serve_remote_cli_parses_listener_and_rotate_ca() {
         let cli = Cli::try_parse_from([

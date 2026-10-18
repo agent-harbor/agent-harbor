@@ -81,4 +81,4 @@
 * Related
 
   - `specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Development Mode (Worktree Isolation)"
-  - `issues/2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay.org`
+  - issue `2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay`, closed in `35425c1f9e`

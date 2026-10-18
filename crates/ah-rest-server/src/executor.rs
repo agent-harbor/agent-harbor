@@ -1222,11 +1222,28 @@ fn resolve_shared_fskit_mount() -> Option<PathBuf> {
     )
 }
 
-fn append_direct_launcher_agent_flag(extra_cli_args: &mut Vec<String>, flag: String) {
-    if !extra_cli_args.iter().any(|arg| arg == "--") {
-        extra_cli_args.push("--".to_string());
-    }
-    extra_cli_args.push(flag);
+/// The environment variable the Grok adapter reads its non-interactive turn
+/// limit from (`ah-agents` `grok.rs`).
+const GROK_MAX_TURNS_ENV: &str = "AH_GROK_MAX_TURNS";
+
+/// Hand a Grok session's `max_turns` agent setting to the launched agent as
+/// [`GROK_MAX_TURNS_ENV`] in its environment, replacing any inherited value.
+/// Returns the applied value, or `None` when the session sets none.
+///
+/// The value travels in the environment, which the `ah grok` launcher carries
+/// to the adapter (Grok's forwarded variables in `ah-cli`'s
+/// `agent_launchers.rs`). It must not be a `KEY=VALUE` argument after `--`:
+/// those arguments are handed to the Grok CLI verbatim
+/// (`specs/CLI/direct-launchers.md` §"Arguments after `--`"), so the setting
+/// would become a stray Grok argument and never reach the adapter.
+fn apply_grok_max_turns_env(
+    session: &Session,
+    env_vars: &mut Vec<(String, String)>,
+) -> Option<u64> {
+    let max_turns = grok_max_turns_setting(session)?;
+    env_vars.retain(|(key, _)| key != GROK_MAX_TURNS_ENV);
+    env_vars.push((GROK_MAX_TURNS_ENV.to_string(), max_turns.to_string()));
+    Some(max_turns)
 }
 
 fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
@@ -1756,6 +1773,13 @@ pub struct TaskExecutor {
     session_store: Arc<DatabaseSessionStore>,
     running_tasks: Arc<RwLock<HashMap<String, AgentProcessHandle>>>,
     resuming_tasks: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// The launches in progress, which a stop or cancel that arrives before
+    /// the agent process is registered in [`Self::running_tasks`] records
+    /// itself on (`crate::launch_fence`).
+    launch_fences: Arc<crate::launch_fence::LaunchFences>,
+    /// Test-support seam into each launch (`crate::launch_fence::LaunchProbe`).
+    #[cfg(feature = "test-support")]
+    launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
     /// Cleanup ownership returned by local workspace provisioning, retained
     /// until an explicit stop/cancel releases the task's isolated workspace.
     provisioned_workspace_cleanups: Arc<Mutex<HashMap<String, ProvisionedWorkspaceCleanup>>>,
@@ -1879,9 +1903,83 @@ pub struct TaskExecutor {
     /// the command registry, the execution lease and this executor's identity
     /// in the leases it renews.
     execution_settings: crate::operation_execution::ExecutionSettings,
+    /// The SQLite file this server keeps its sessions (and their agent
+    /// notification queues) in, when it is one. Handed to each session's
+    /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
+    /// organization as `AH_TENANT_ID`: the recorder runs the session's live
+    /// Anti-Halting Monitor and publishes its conclusions to the session's
+    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// have to name this file, not whatever the recorder's environment would
+    /// otherwise default to.
+    session_database_path: Option<PathBuf>,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
+}
+
+// Set on a session's recorder when this server's database is not a SQLite
+// file, so the recorder's live Anti-Halting Monitor publishes nowhere rather
+// than into a default database the session's readers do not open.
+use ah_notification_routing::agent_session_anti_halting::NOTIFICATION_QUEUE_UNAVAILABLE_ENV;
+
+/// The environment that lets a session's recorder publish its live
+/// Anti-Halting Monitor's conclusions to the session's notification queue:
+/// the organization, and the server's session database when it is a file —
+/// or, when it is not, the statement that there is no queue.
+fn anti_halting_recorder_env(
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) -> Vec<(String, String)> {
+    let mut env = vec![("AH_TENANT_ID".to_string(), org_id.to_string())];
+    match session_database {
+        Some(database) => env.push((
+            "AH_DAEMON_DB_PATH".to_string(),
+            database.to_string_lossy().into_owned(),
+        )),
+        None => env.push((
+            NOTIFICATION_QUEUE_UNAVAILABLE_ENV.to_string(),
+            "the server's database is not a SQLite file (PostgreSQL or in memory), and agent \
+             notification queues are kept only in SQLite"
+                .to_string(),
+        )),
+    }
+    env
+}
+
+/// Put [`anti_halting_recorder_env`] into a session's recorder environment,
+/// replacing what an operator's `agent_env_overrides` set for the same
+/// names: the session's organization and database are the session's, and an
+/// override naming another is ignored, with a warning.
+fn apply_anti_halting_recorder_env(
+    env_vars: &mut Vec<(String, String)>,
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) {
+    for (key, value) in anti_halting_recorder_env(session_database, org_id) {
+        env_vars.retain(|(existing, existing_value)| {
+            if *existing != key {
+                return true;
+            }
+            if *existing_value != value {
+                warn!(
+                    key = %key,
+                    overridden = %existing_value,
+                    used = %value,
+                    "An agent environment override names another value for a session-scoped \
+                     variable; the session's own is used"
+                );
+            }
+            false
+        });
+        env_vars.push((key, value));
+    }
+    // A database override is meaningless once the server states there is no
+    // queue, and a "no queue" statement once there is one.
+    if session_database.is_some() {
+        env_vars.retain(|(key, _)| key != NOTIFICATION_QUEUE_UNAVAILABLE_ENV);
+    } else {
+        env_vars.retain(|(key, _)| key != "AH_DAEMON_DB_PATH");
+    }
 }
 
 /// A single tool call the LLM proxy observed in a model response, captured for
@@ -1976,6 +2074,9 @@ impl TaskExecutor {
             session_store,
             running_tasks: Arc::new(RwLock::new(HashMap::new())),
             resuming_tasks: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            launch_fences: Arc::default(),
+            #[cfg(feature = "test-support")]
+            launch_probe: None,
             provisioned_workspace_cleanups: Arc::new(Mutex::new(HashMap::new())),
             handed_over_workspaces: Arc::new(Mutex::new(HashSet::new())),
             max_concurrent_tasks: 5, // Default max concurrent tasks
@@ -2019,9 +2120,101 @@ impl TaskExecutor {
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
                 crate::config::DEFAULT_OPERATION_EXECUTION_LEASE,
             ),
+            session_database_path: None,
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
+    }
+
+    /// Install a [`crate::launch_fence::LaunchProbe`] (tests that stop or
+    /// cancel a session at a chosen point of its launch only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn with_launch_probe(mut self, probe: Arc<dyn crate::launch_fence::LaunchProbe>) -> Self {
+        self.launch_probe = Some(probe);
+        self
+    }
+
+    /// Tell the launch probe, if one is installed, that `session_id`'s launch
+    /// reached `stage`.
+    async fn launch_reached(&self, session_id: &str, stage: crate::launch_fence::LaunchStage) {
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.launch_probe {
+            probe.reached(session_id, stage).await;
+        }
+        #[cfg(not(feature = "test-support"))]
+        let _ = (session_id, stage);
+    }
+
+    /// End a launch that a stop or cancel reached before its agent process
+    /// was started (`crate::launch_fence`): release what the launch acquired
+    /// so far and leave the session in `status`.
+    ///
+    /// `status` is `None` when the launch only saw the session moved to
+    /// `stopping` by a stop or cancel still in progress: that caller writes
+    /// the terminal status itself. Otherwise the status is written here even
+    /// when the canceller already wrote it, because the launch's own earlier
+    /// writes (made from its copy of the session) may have replaced it.
+    async fn abandon_withdrawn_launch(
+        &self,
+        session_id: &str,
+        status: Option<SessionStatus>,
+    ) -> Result<()> {
+        info!(
+            %session_id,
+            ?status,
+            "stopped or cancelled before its agent started; abandoning the launch"
+        );
+        self.cleanup_session_socket(session_id).await;
+        self.cleanup_command_trace_bridge(session_id).await;
+        if let Some(session) = self.session_store.get_session(session_id).await? {
+            self.cleanup_session_snapshots(&session.session).await?;
+        }
+        self.cleanup_provisioned_workspace(session_id).await?;
+        self.cleanup_provider_native_image_launch(session_id).await?;
+        if let Some(status) = status {
+            self.transition_session_status(session_id, status, Some(chrono::Utc::now()))
+                .await?;
+        }
+        let _ = self
+            .session_store
+            .add_session_event(
+                session_id,
+                SessionEvent::log(
+                    SessionLogLevel::Info,
+                    "the session was stopped or cancelled before its agent started; it was not \
+                     started"
+                        .to_string(),
+                    None,
+                    chrono::Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await;
+        Ok(())
+    }
+
+    /// [`Self::abandon_withdrawn_launch`] for an operation's execution
+    /// session: its operation learns the program did not start
+    /// (`ExecutionOutcome::NotStarted`), and its prepared run directory is
+    /// removed.
+    async fn abandon_withdrawn_execution(
+        &self,
+        session_id: &str,
+        target: &crate::operation_execution::ExecutionTarget,
+        run_dir: &Path,
+        withdrawal: crate::launch_fence::Withdrawal,
+    ) -> Result<()> {
+        let _ = std::fs::remove_dir_all(run_dir);
+        crate::operation_execution::record_report(
+            self.db.as_ref(),
+            target,
+            crate::task_operations::ExecutionOutcome::NotStarted {
+                detail: "the session was stopped or cancelled before its program started"
+                    .to_string(),
+            },
+        )
+        .await?;
+        self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await
     }
 
     /// Configure how this executor runs operation execution sessions: the
@@ -2058,6 +2251,13 @@ impl TaskExecutor {
     /// path failed to place is never run on the hosted server.
     pub fn with_local_execution_allowed(mut self, allowed: bool) -> Self {
         self.local_execution_allowed = allowed;
+        self
+    }
+
+    /// The SQLite file this server keeps its sessions in, when it is one —
+    /// see the `session_database_path` field.
+    pub fn with_session_database(mut self, path: Option<PathBuf>) -> Self {
+        self.session_database_path = path;
         self
     }
 
@@ -2218,6 +2418,9 @@ impl TaskExecutor {
             session_store: Arc::clone(&self.session_store),
             running_tasks: Arc::clone(&self.running_tasks),
             resuming_tasks: Arc::clone(&self.resuming_tasks),
+            launch_fences: Arc::clone(&self.launch_fences),
+            #[cfg(feature = "test-support")]
+            launch_probe: self.launch_probe.clone(),
             provisioned_workspace_cleanups: Arc::clone(&self.provisioned_workspace_cleanups),
             handed_over_workspaces: Arc::clone(&self.handed_over_workspaces),
             max_concurrent_tasks: self.max_concurrent_tasks,
@@ -2255,6 +2458,7 @@ impl TaskExecutor {
             entitlement_source: Arc::clone(&self.entitlement_source),
             local_execution_allowed: self.local_execution_allowed,
             execution_settings: self.execution_settings.clone(),
+            session_database_path: self.session_database_path.clone(),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -3249,13 +3453,18 @@ impl TaskExecutor {
             .await
             .insert(session_id.to_string(), session_socket_path.clone());
 
+        // A resumed agent continues its restored session and gets no initial
+        // prompt. An agent that cannot resume is restored by prompt replay
+        // (`ah_core::agent_restore_support`): it starts fresh with the replayed
+        // turns as its initial prompt.
+        let replay_prompt = launch_config.replay_prompt().unwrap_or_default();
         let handle = match self
             .agent_executor
             .spawn_agent_process_with_env_scrubbed(
                 session_id,
                 &agent_type,
                 "",
-                "",
+                &replay_prompt,
                 WorkingCopyMode::InPlace,
                 Some(&launch_config.workspace_path),
                 None,
@@ -3651,6 +3860,11 @@ impl TaskExecutor {
     pub async fn start_task(&self, session_id: &str) -> Result<()> {
         self.ensure_local_execution_allowed(session_id)?;
         let result = self.start_task_inner(session_id).await;
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = &self.launch_probe {
+            let agent_started = self.running_tasks.read().await.contains_key(session_id);
+            probe.ended(session_id, agent_started).await;
+        }
         if result.is_err() {
             self.cleanup_provisioned_workspace(session_id).await.with_context(|| {
                 format!(
@@ -3926,6 +4140,7 @@ impl TaskExecutor {
         &self,
         session_id: &str,
         mut internal_session: InternalSession,
+        fence: crate::launch_fence::LaunchFence,
     ) -> Result<()> {
         use crate::operation_execution::{
             ExecutionTarget, LeaseState, Planned, build_command, outcome_of, plan,
@@ -4036,6 +4251,14 @@ impl TaskExecutor {
             sandbox.as_ref(),
         );
 
+        // Stopped or cancelled before its program started: the operation
+        // learns it did not start, and nothing runs (`crate::launch_fence`).
+        if let Some(withdrawal) = fence.withdrawn().await {
+            return self
+                .abandon_withdrawn_execution(session_id, &target, &files.dir, withdrawal)
+                .await;
+        }
+
         internal_session.session.status = SessionStatus::Running;
         internal_session.session.started_at = Some(chrono::Utc::now());
         self.session_store.update_session(session_id, &internal_session).await?;
@@ -4071,6 +4294,17 @@ impl TaskExecutor {
                 ),
             )
             .await;
+
+        // Held across the spawn and the registration, as in an agent launch
+        // (`start_task_inner`): a stop or cancel either reaches the launch
+        // here and the program never runs, or retires the registered process.
+        let held = fence.hold().await;
+        if let Some(withdrawal) = *held {
+            drop(held);
+            return self
+                .abandon_withdrawn_execution(session_id, &target, &files.dir, withdrawal)
+                .await;
+        }
 
         let finish_store = Arc::clone(&self.session_store);
         let finish_db = Arc::clone(&self.db);
@@ -4140,6 +4374,8 @@ impl TaskExecutor {
             }
         });
         self.running_tasks.write().await.insert(session_id.to_string(), handle.clone());
+        drop(held);
+        drop(fence);
 
         // Renew the lease while the program runs; a lost lease fences the run
         // out — its operation settled or moved on — and stops it.
@@ -4188,15 +4424,40 @@ impl TaskExecutor {
 
         // EXCLUSIVE: of two executors over one database, exactly one claims
         // the queued session (a compare-and-swap of its durable status) and
-        // starts it — whichever way it runs.
+        // starts it — whichever way it runs. A session stopped or cancelled
+        // while queued is no longer `queued`, so it is never claimed.
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Queued).await;
         if !self.session_store.claim_queued_session(session_id).await? {
             debug!(%session_id, "queued session already claimed by another executor");
             return Ok(());
         }
+        // From the claim until the agent process is registered, a stop or
+        // cancel records itself on the launch's fence (`crate::launch_fence`).
+        let fence = self.launch_fences.open(session_id);
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Claimed).await;
 
         let Some(mut internal_session) = self.session_store.get_session(session_id).await? else {
             return Ok(()); // Session not found
         };
+        // A stop or cancel that landed between the claim and the fence moved
+        // the session on (to `stopping` or a terminal status); the copy read
+        // here is the last one this launch writes from without checking, so
+        // the check is here.
+        match &internal_session.session.status {
+            SessionStatus::Queued | SessionStatus::Provisioning => {}
+            status if status.is_terminal() => {
+                let status = status.clone();
+                return self.abandon_withdrawn_launch(session_id, Some(status)).await;
+            }
+            SessionStatus::Stopping => {
+                let status = fence.withdrawn().await.map(|withdrawal| withdrawal.status());
+                return self.abandon_withdrawn_launch(session_id, status).await;
+            }
+            _ => {}
+        }
+        if let Some(withdrawal) = fence.withdrawn().await {
+            return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
+        }
         // The durable launch labels are the authority on how the session runs.
         // A view of the session that lacks one (read before its parameters were
         // visible) takes it from them, so the decision below never rests on a
@@ -4213,7 +4474,7 @@ impl TaskExecutor {
             .labels
             .contains_key(crate::task_operations::EXECUTION_LABEL)
         {
-            return self.start_execution_session(session_id, internal_session).await;
+            return self.start_execution_session(session_id, internal_session, fence).await;
         }
 
         // Defence in depth: whatever its labels say, a session the database
@@ -4461,6 +4722,14 @@ impl TaskExecutor {
             return Err(error);
         }
 
+        // Stopped or cancelled while it was provisioning: the workspace is
+        // released (its cleanup is registered above) and nothing starts.
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Provisioned)
+            .await;
+        if let Some(withdrawal) = fence.withdrawn().await {
+            return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
+        }
+
         // Transition to running and start the process
         internal_session.session.status = SessionStatus::Running;
         internal_session.session.started_at = Some(chrono::Utc::now());
@@ -4557,6 +4826,26 @@ impl TaskExecutor {
             "AH_SOCKET_DIR".to_string(),
             child_socket_dir.to_string_lossy().to_string(),
         ));
+
+        // M10: the session's `ah agent record` runs its live Anti-Halting
+        // Monitor (on the bridge the shim in the agent's commands reports to;
+        // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
+        // concluded stall to this session's notification queue. It resolves
+        // that queue the way `ah agent monitor` does — the daemon database
+        // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
+        // names — so it is told this server's database and the session's
+        // organization. The evidence directory follows `--repo` (the
+        // session's workspace) and `[anti_halting]` comes with `--config`.
+        let session_org = internal_session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            self.session_database_path.as_deref(),
+            &session_org,
+        );
 
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
@@ -4814,11 +5103,8 @@ impl TaskExecutor {
         // execution significantly, but clap rejects duplicate --fs-snapshots flags.
         ensure_fs_snapshots_arg(&mut extra_cli_args, "disable");
 
-        if let Some(max_turns) = grok_max_turns_setting(&internal_session.session) {
-            append_direct_launcher_agent_flag(
-                &mut extra_cli_args,
-                format!("AH_GROK_MAX_TURNS={max_turns}"),
-            );
+        if let Some(max_turns) = apply_grok_max_turns_env(&internal_session.session, &mut env_vars)
+        {
             info!(
                 session_id = %session_id,
                 max_turns,
@@ -4883,6 +5169,20 @@ impl TaskExecutor {
         // agent's credentials and no others (`envelope_launch`).
         let env_remove = envelope.env_remove;
 
+        // The last check, held across the spawn and the registration: a stop
+        // or cancel either reached the launch before this point, and the agent
+        // is never started, or waits here until the process is registered in
+        // `running_tasks`, where it retires it. Any status this launch wrote
+        // above from its own copy of the session (`running`) is replaced by
+        // the withdrawal's.
+        self.launch_reached(session_id, crate::launch_fence::LaunchStage::Starting)
+            .await;
+        let held = fence.hold().await;
+        if let Some(withdrawal) = *held {
+            drop(held);
+            return self.abandon_withdrawn_launch(session_id, Some(withdrawal.status())).await;
+        }
+
         self.side_effects.record(crate::side_effects::SideEffect::ScriptExecution);
         let handle = self
             .agent_executor
@@ -4907,6 +5207,8 @@ impl TaskExecutor {
 
         // Store the running task handle
         self.running_tasks.write().await.insert(session_id.to_string(), handle);
+        drop(held);
+        drop(fence);
 
         // Native discovery is owned exclusively by the recorder process. It
         // forwards the same ownership-proven event to AHR fusion and this
@@ -5622,9 +5924,11 @@ impl TaskExecutor {
         });
 
         // Create and start the bridge
-        let config = CommandTraceBridgeConfig {
-            socket_path: socket_path.clone(),
-        };
+        // No Anti-Halting Monitor here: the executor launches every session
+        // through `ah agent record`, whose recorder runs the session's live
+        // monitor on the bridge its shim reports to (this bridge only sees
+        // commands when the recorder does not inject the shim itself).
+        let config = CommandTraceBridgeConfig::new(socket_path.clone());
         let bridge = CommandTraceBridge::start(config, event_tx).await?;
 
         // Store the bridge so it stays alive and can be cleaned up later
@@ -6620,6 +6924,13 @@ impl TaskExecutor {
             self.transition_session_status(session_id, SessionStatus::Stopping, None)
                 .await?;
         }
+        // A launch still in progress has no process to retire yet: it learns
+        // of the stop from its fence and never starts the agent
+        // (`crate::launch_fence`). Waits while the launch is spawning, after
+        // which the process is registered and retired below.
+        self.launch_fences
+            .withdraw(session_id, crate::launch_fence::Withdrawal::Stopped)
+            .await;
 
         let daemon_owned = self.running_tasks.read().await.contains_key(session_id);
         retire_registered_agent_process(session_id, &self.running_tasks).await?;
@@ -6663,7 +6974,7 @@ impl TaskExecutor {
     /// daemon's recording aggregator — where its recorder connects — keeps no
     /// control channel back to it. So `stop` and `cancel` marked the row and
     /// left every process running
-    /// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+    /// (issue `2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running`, fixed in `2466217bd8`).
     ///
     /// The launcher records that child's pid as the session's `pid_agent`, and
     /// the child is a `setsid` session leader, so its process **group** is the
@@ -6761,6 +7072,11 @@ impl TaskExecutor {
             self.transition_session_status(session_id, SessionStatus::Stopping, None)
                 .await?;
         }
+        // As in `stop_task`: a launch in progress learns of the cancel from
+        // its fence and never starts the agent.
+        self.launch_fences
+            .withdraw(session_id, crate::launch_fence::Withdrawal::Cancelled)
+            .await;
 
         #[cfg(unix)]
         let _runtime_signalled = if terminal {
@@ -7906,7 +8222,7 @@ async fn build_session_link_resolver(
 /// ([`TaskExecutor::serve_prompt_subscriber`]). Before, that socket refused the
 /// frame ("expected RegisterSession"), so no session launched from the CLI
 /// could ever be driven by `ah session prompt`
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
 async fn serve_registered_prompt_subscriber(
     mut stream: BoxedIpcStream,
     session_id: String,
@@ -9903,6 +10219,74 @@ fn starting_point_filesystem_snapshot_reference(
 mod tests {
     use super::*;
     use ah_core::agent_executor::AgentProcessOutcome;
+
+    /// M10: the executor hands a session's recorder the organization and the
+    /// session database its live Anti-Halting Monitor publishes to — the
+    /// pair `ah agent monitor` resolves the session's queue from — and only
+    /// the organization when the server's database is not a file another
+    /// process could open.
+    #[test]
+    fn anti_halting_recorder_env_names_the_session_queue() {
+        let env = anti_halting_recorder_env(Some(Path::new("/srv/ah/daemon.sqlite")), "org-7");
+        assert_eq!(
+            env,
+            vec![
+                ("AH_TENANT_ID".to_string(), "org-7".to_string()),
+                (
+                    "AH_DAEMON_DB_PATH".to_string(),
+                    "/srv/ah/daemon.sqlite".to_string()
+                ),
+            ]
+        );
+        let without = anti_halting_recorder_env(None, "org-7");
+        assert_eq!(
+            without[0],
+            ("AH_TENANT_ID".to_string(), "org-7".to_string())
+        );
+        assert_eq!(without.len(), 2);
+        assert_eq!(
+            without[1].0, NOTIFICATION_QUEUE_UNAVAILABLE_ENV,
+            "a server without a SQLite database says there is no queue"
+        );
+
+        // The session's organization and database win over an operator's
+        // overrides, and a stale database override goes with a missing one.
+        let mut env_vars = vec![
+            ("AH_TENANT_ID".to_string(), "org-operator".to_string()),
+            (
+                "AH_DAEMON_DB_PATH".to_string(),
+                "/elsewhere.sqlite".to_string(),
+            ),
+            ("HOME".to_string(), "/home/agent".to_string()),
+        ];
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            Some(Path::new("/srv/ah/daemon.sqlite")),
+            "org-7",
+        );
+        let value = |env: &[(String, String)], key: &str| {
+            env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(value(&env_vars, "AH_TENANT_ID"), ["org-7"]);
+        assert_eq!(
+            value(&env_vars, "AH_DAEMON_DB_PATH"),
+            ["/srv/ah/daemon.sqlite"]
+        );
+        assert_eq!(value(&env_vars, "HOME"), ["/home/agent"]);
+        let mut postgres_env = vec![(
+            "AH_DAEMON_DB_PATH".to_string(),
+            "/home/op/.ah/daemon.sqlite".to_string(),
+        )];
+        apply_anti_halting_recorder_env(&mut postgres_env, None, "org-7");
+        assert!(
+            value(&postgres_env, "AH_DAEMON_DB_PATH").is_empty(),
+            "never another database than the server's"
+        );
+        assert_eq!(
+            value(&postgres_env, NOTIFICATION_QUEUE_UNAVAILABLE_ENV).len(),
+            1
+        );
+    }
 
     /// Existing bookkeeping fixtures own no OS workload. Keep their original
     /// abort-and-join/Drop assertions while adapting to the cooperative handle:
@@ -13460,6 +13844,7 @@ mod tests {
                 request_digest: None,
                 principal: None,
                 scope_workspace: None,
+                binding: None,
             },
         )
         .await?;
@@ -14406,6 +14791,57 @@ mod tests {
             "ordinary AgentHarborFS base snapshots are not starting-point records"
         );
 
+        Ok(())
+    }
+
+    /// A Grok session's `max_turns` reaches the agent through its environment.
+    ///
+    /// It used to ride after the launcher's `--` as `AH_GROK_MAX_TURNS=<n>`,
+    /// which only worked while the launcher re-read `KEY=VALUE` tokens there
+    /// as environment variables. Since arguments after `--` reach the Grok CLI
+    /// verbatim (Host-Home Launch Composition HL2), that token would be a
+    /// stray Grok argument and the limit would be lost.
+    #[tokio::test]
+    async fn grok_max_turns_setting_is_passed_in_the_agent_environment() -> anyhow::Result<()> {
+        let store = InMemorySessionStore::new();
+        let mut request = make_request();
+        request.agents[0].agent.software = AgentSoftware::Grok;
+        request.agents[0]
+            .settings
+            .insert("max_turns".to_string(), serde_json::json!(12));
+        let session_id = store.create_session(&request).await?.pop().expect("session id");
+        let grok = store.get_session(&session_id).await?.expect("cached session");
+
+        // An inherited value is replaced, not duplicated.
+        let mut env_vars = vec![
+            ("OTHER".to_string(), "kept".to_string()),
+            (GROK_MAX_TURNS_ENV.to_string(), "3".to_string()),
+        ];
+        assert_eq!(
+            apply_grok_max_turns_env(&grok.session, &mut env_vars),
+            Some(12)
+        );
+        assert_eq!(
+            env_vars,
+            vec![
+                ("OTHER".to_string(), "kept".to_string()),
+                (GROK_MAX_TURNS_ENV.to_string(), "12".to_string()),
+            ]
+        );
+
+        // The setting means nothing to any other agent: its environment is untouched.
+        let mut other_request = make_request();
+        other_request.agents[0]
+            .settings
+            .insert("max_turns".to_string(), serde_json::json!(12));
+        let other_id = store.create_session(&other_request).await?.pop().expect("session id");
+        let other = store.get_session(&other_id).await?.expect("cached session");
+        let mut env_vars = Vec::new();
+        assert_eq!(
+            apply_grok_max_turns_env(&other.session, &mut env_vars),
+            None
+        );
+        assert!(env_vars.is_empty(), "{env_vars:?}");
         Ok(())
     }
 

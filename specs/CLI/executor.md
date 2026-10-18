@@ -39,11 +39,23 @@ OPTIONS
   --snapshot-provider <NAME>  Only executors advertising this snapshot provider
                               (`zfs`, `btrfs`, `agentharborfs`, `git`, ...).
   --entitled                  Only executors this caller may use.
-  --remote-server <URL>       Agent Harbor REST service base URL.
+  --server <NAME|URL>         Target server (catalog name or URL); wins over
+                              --remote-server. See below.
+  --remote-server <NAME|URL>  Agent Harbor REST service (URL or catalog name).
   --api-key <API_KEY>         API key for `Authorization: ApiKey ...`.
   --bearer-token <TOKEN>      Bearer token for `Authorization: Bearer ...`.
   --team <TEAM>               Active team id for team-scoped requests.
 ```
+
+Both discovery commands accept `--server <NAME|URL>`, like every REST-backed
+`ah session` command ([session.md](session.md#ah-session-list)): the value is a
+`[servers.<name>]` catalog name or a URL, resolved exactly as `ah login --server`
+resolves it, and authenticated with the session `ah login` stored for that server
+(renewed when it has expired or is refused) or else the catalog entry's API key.
+An explicit `--api-key` / `--bearer-token` wins
+([Self-Hosted-Fleet.md §3.5](../Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)).
+With no global `--api-base-url`, no `--server`, no `--remote-server` and no
+configured remote server, they ask the local resident daemon.
 
 WITH `--json`, each executor carries a `capabilities` object whose every field
 is an enumerable value or a list of them, never prose:
@@ -96,7 +108,9 @@ DESCRIPTION
   a PAGED window says so rather than claiming the executor is unknown.
 
 OPTIONS
-  --remote-server <URL>       Agent Harbor REST service base URL.
+  --server <NAME|URL>         Target server (catalog name or URL); wins over
+                              --remote-server. See `ah executor list`.
+  --remote-server <NAME|URL>  Agent Harbor REST service (URL or catalog name).
   --api-key <API_KEY>         API key for `Authorization: ApiKey ...`.
   --bearer-token <TOKEN>      Bearer token for `Authorization: Bearer ...`.
   --team <TEAM>               Active team id for team-scoped requests.
@@ -126,7 +140,32 @@ Naming an executor on `ah branch create` routes the creation through the
 server's `POST /api/v1/branches?executorId=<id>`, which refuses a target the
 caller may not use before provisioning the branch. On a session launch the
 target rides the `agentHarbor.executorId` placement label, which hosted
-placement already reads.
+placement already reads, and which a single-user server with BYO executors
+reads too ([Self-Hosted-Fleet.md §3.4](../Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)).
+
+`ah agent start --requires <feature>[@<semver-req>]` (repeatable; also on the
+per-agent launchers) asks for any executor advertising the feature instead of
+a named one, e.g. `--requires os.linux`. It is sent as the task's `requires`
+and needs a server (`--server <NAME|URL>` or `--api-base-url`). `ah agent start
+--server <NAME|URL>` names that server as a `[servers.<name>]` catalog entry or
+a URL and authenticates with the session `ah login` stored for it or the
+entry's API key ([Self-Hosted-Fleet.md §3.5](../Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement));
+`--api-base-url` wins when both are given. When nothing connected matches, the
+launch fails before any session exists and lists the connected executors with
+their advertised features:
+
+```text
+Error: creating task on remote server http://127.0.0.1:8080
+
+Caused by:
+    409 Conflict: Cannot place this session: no connected executor satisfies the
+    required features (os.windows: no advertised feature with this name).
+    Connected executors (with what each advertises in `connectedExecutors`):
+    byo-…-laptop, byo-…-mini.
+      connectedExecutors: byo-…-laptop [container.docker, os.linux, …]
+      connectedExecutors: byo-…-mini [os.macos, …]
+      unmet: os.windows: no advertised feature with this name
+```
 
 ### ah executor provision
 

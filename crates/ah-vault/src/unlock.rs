@@ -344,9 +344,14 @@ pub fn install_native_keystore() -> Result<()> {
     }
     #[cfg(all(native_keystore, not(any(target_os = "macos", windows))))]
     {
-        // On Linux prefer the Secret Service (libsecret) — it survives reboots —
-        // over the kernel keyutils session keyring.
-        keyring::use_native_store(true).map_err(|e| VaultError::Keystore(e.to_string()))
+        // On Linux and FreeBSD use the Secret Service (libsecret) — it survives
+        // reboots, unlike the kernel keyutils session keyring. This is the store
+        // `keyring::use_native_store(true)` selects there, constructed directly
+        // (see the `os-keychain-native` comment in Cargo.toml for why).
+        let store = dbus_secret_service_keyring_store::Store::new()
+            .map_err(|e| VaultError::Keystore(e.to_string()))?;
+        keyring_core::set_default_store(store);
+        Ok(())
     }
     #[cfg(not(native_keystore))]
     {

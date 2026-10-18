@@ -12,11 +12,12 @@
 # `nix-collect-garbage --delete-older-than AGE` (default 2d). With enough
 # space it collects nothing.
 #
-# Why not collect unconditionally, as every workflow used to: the self-hosted
-# runners share their host's /nix/store. Bare-metal runners use the host
-# daemon directly, and the GARM guests route every store operation through it
-# (NIX_REMOTE=daemon), including garbage collection, which the daemon accepts
-# from any client. So each job's "local" GC was a full walk of the host's
+# Why not collect unconditionally, as every workflow used to: the bare-metal
+# runners share their host's /nix/store and daemon, and the GARM guests are
+# meant to (infra PM2, NIX_REMOTE=daemon; lost at the central-GARM cutover,
+# see metacraft-pm issues/2026-10-17-central-garm-linux-runners-lost-the-
+# shared-host-build-stores.md). The daemon accepts garbage collection from
+# any client. So each job's "local" GC was a full walk of the host's
 # whole store (~400k paths on high-mem-server), run by the daemon as root at
 # normal priority. Nix lets one collector hold the GC lock at a time, so
 # concurrent jobs queued behind each other in this step, and every pass also

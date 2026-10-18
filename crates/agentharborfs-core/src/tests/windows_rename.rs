@@ -13,7 +13,7 @@
 //! workspace file, a directory replaced an empty directory, a replacing
 //! rename replaced a read-only or an open file, and a case-only rename of a
 //! file removed its backstore copy, so it could no longer be read
-//! (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.md`).
+//! (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`).
 
 use super::windows_links::Session;
 use super::*;

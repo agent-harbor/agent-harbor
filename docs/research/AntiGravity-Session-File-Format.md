@@ -28,7 +28,7 @@ Re-run the extraction in
 | `~/.gemini/<root>/conversations/<conversation-id>.db`                                   | SQLite trajectory store (authoritative)             |
 | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript_full.jsonl` | Complete transcript mirror (what conversion parses) |
 | `~/.gemini/<root>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl`      | **Lossy** transcript mirror: long fields elided     |
-| `~/.gemini/<root>/presence/<conversation-id>.lock`                                      | Held while an `agy` process owns the conversation   |
+| `~/.gemini/<root>/presence/<conversation-id>.lock`                                      | `flock`ed while an `agy` owns the conversation      |
 | `~/.gemini/antigravity-cli/cache/onboarding.json`                                       | Onboarding completion flags                         |
 | `~/.gemini/config/config.json`                                                          | User settings (`{"userSettings": {...}}`)           |
 | `~/.gemini/config/mcp_config.json`                                                      | MCP server registrations                            |
@@ -63,8 +63,43 @@ the elided names in `truncated_fields`; `transcript_full.jsonl` keeps the
 complete content. For one real conversation they were 8.1 MB and 17.7 MB with
 the same 4,003 steps. Conversion and migration therefore read
 `transcript_full.jsonl` and fall back to `transcript.jsonl` only with a
-lossy-input warning (`--require-full` refuses the fallback). The live recorder
-(`session_watchers/recorder_ingest.rs`) still tails `transcript.jsonl`.
+lossy-input warning (`--require-full` refuses the fallback).
+
+The live recorder (`session_watchers/recorder_ingest.rs`) applies the same
+precedence when it picks the file to tail: `transcript_full.jsonl` when its
+discovery scan finds it, else `transcript.jsonl` with a lossy-recording
+warning. Ownership is proved the same way for either file, and a scan keeps
+one transcript per conversation, so the second file is never a second session.
+A `transcript_full.jsonl` that appears only after the recorder started tailing
+`transcript.jsonl` is reported and ignored: the recorder finishes on the lossy
+file rather than switch, because the other file's watcher would replay every
+step already recorded.
+
+The in-VM guest upload (`crates/ah-cli/src/server/in_vm_local_services.rs`,
+`find_vm_native_session_files`) follows the same rules through the shared
+`keep_one_transcript_per_conversation` helper in
+`crates/ah-agents/src/agy_session/source.rs`. Both file names are accepted, and
+each conversation is uploaded once: from `transcript_full.jsonl` when it is
+present, otherwise from `transcript.jsonl`. A transcript whose events the live
+watchers already uploaded is pinned, and the final replay sweep reads that same
+file rather than its sibling. When the sweep runs in the dropped-privilege
+reader child, the parent passes the pinned paths with `--pinned-path`. Every
+path is uploaded as its own event stream, deduplicated by
+`(path, byte offset)`, so uploading both siblings would count every step
+twice.
+
+Write pacing was observed structurally (file metadata and line counts only)
+on 2026-10-17, on the only conversation with transcripts in a local macOS
+`agy` installation (a two-step conversation written 2026-10-15):
+`transcript.jsonl` was created 0.4 ms before `transcript_full.jsonl`, the two
+were last modified 1.3 ms apart (lossy first), and they held the same number
+of lines. That is consistent with `agy` writing each step to the lossy file
+and then to the full one. The recorder polls every 150 ms and needs two
+consecutive scans with the same file identity before it tails a file, so with
+that pacing it sees both files and tails the full one. The late-appearance
+path covers a release that does not keep the two in step. A live session with
+a long tool output, where the full line is much larger than the elided one,
+has not been measured.
 
 `<conversation-id>` is a v4 UUID. It is _not_ derived from the working
 directory — unlike Claude Code or Grok, `agy` does not encode the cwd into the
@@ -82,6 +117,45 @@ the transcript UUID through that log transition to the project registry. It can
 also use the metadata cache or prompt history when a release writes them; all
 vendor-owned sources that are present must agree. A recent transcript timestamp
 or a model-supplied tool `Cwd` is never accepted as ownership proof.
+
+#### Forks
+
+An AntiGravity fork written by the session forker
+(`crates/ah-core/src/session_forker.rs`) is named `transcript_full.jsonl`.
+The session writer elides nothing, so the fork is a complete transcript, not a
+lossy fallback. Naming it `transcript.jsonl` would make every AH reader report
+it as lossy and `--require-full` refuse it.
+
+The name does not change how `agy` resumes. This was checked on 2026-10-17
+against the strings of the local `agy` 1.3.6 binary (structure only: no session
+was started, and `agy --help` hung under an empty `HOME` the way
+`agy --version` did, so it was killed):
+
+- resuming is by ID. The flag help reads "Resume a previous conversation by
+  ID", the launcher formats `agy --conversation=%s`, and an unknown ID yields
+  "Conversation %s not found, ignoring --conversation flag". No help text
+  describes resuming from a file or directory path.
+- both transcript names appear only as mirrors. They show up in the
+  `<appDataDir>/brain/<conversation-id>/.system_generated/logs/…` paths and in
+  the instructions that tell the model to read `transcript.jsonl` first and
+  then `transcript_full.jsonl` for lines with `truncated_fields`. Nothing points
+  to a resume path that loads a conversation from either file. The trajectory
+  comes from `conversations/<id>.db` (below).
+
+So a fork that carries only a transcript was never resumable by a real `agy`,
+whatever the file is named. A fork that a real `agy` could resume would need a
+`conversations/<id>.db` trajectory, which AH does not write (see "Two
+representations of the same session").
+
+AH therefore declares AntiGravity `stateless` in the forker's restore catalog
+(`ah_core::agent_restore_support`). A restore of an AntiGravity session still
+writes the transcript, so AH's readers keep the history, but it launches `agy`
+fresh with no resume flag. The user turns up to the fork point, followed by the
+queued turns, are replayed as its initial prompt, and the restore logs and
+returns a warning that it fell back to prompt replay
+(`specs/Agent-Time-Travel.md`, "Restarting the agent from a SessionMoment").
+Forks used to launch `agy --resume <transcript path>`, a flag `agy` does not
+have.
 
 ## Two representations of the same session
 
@@ -281,6 +355,54 @@ Completed At: 2026-07-17T14:59:59+03:00
 Leading tabs are literal. `Completed At:` is the terminal-state marker — it is
 absent (or `unspecified`) while `status` is `RUNNING`.
 
+## Live state: schedules, background tasks, presence
+
+What `ah session migrate` reads to report a conversation's still-active
+work and whether it is still live (`specs/Native-Session-Migration.md` R6,
+R7; `crates/ah-agents/src/agy_session/live_state.rs` and `live_source.rs`).
+Structure only, from `agy` 1.3.6 (2026-10).
+
+**Schedules.** A `schedule` tool call takes either `CronExpression`
+(recurring) or `DurationSeconds` (one-shot, usually with a `TimerCondition`
+naming a background task ID), plus `Prompt`. `agy` answers it with a
+`GENERIC` step whose content contains `background task with task id: <id>`.
+That step stays `RUNNING` while the task lives; `manage_task` with
+`Action` `kill` and `TaskId` `<id>` ends it. Whether the kill also flips the
+announcing step's status is not established, so a later kill is checked
+explicitly (the synthetic fixture keeps the killed task's step `RUNNING`).
+A `run_command` that goes to the background answers with a `RUN_COMMAND`
+step that stays `RUNNING` (`Completed At: unspecified`) and says
+`… running in the background with task id: <id>`. Steps carry no call IDs:
+the calls of one `PLANNER_RESPONSE` are answered, in call order, by the
+non-system steps up to the next planner or user step.
+
+**Step status.** `steps.status` in the conversation database holds
+`CortexStepStatus` (1 PENDING, 2 RUNNING, 3 DONE, 6 CANCELED, 7 ERROR, from
+the descriptor embedded in the binary); `steps.idx` equals the transcript's
+`step_index`. The transcripts mirror the status as a string and can lag the
+database, so liveness reads `steps.status` when the database is readable and
+the transcript otherwise.
+
+**Presence lock.** `<root>/presence/<conversation-id>.lock` lives in the
+same data root as the conversation's `brain/` and `conversations/` (observed:
+a conversation under `antigravity-cli` has its lock under
+`antigravity-cli/presence/`). The binary's `jetski/presence` package
+(`Acquire`, `HeldElsewhere`, `tryLockExclusive`, `unlockFile`, `Release`,
+`LockPath`) vendors `gofrs/flock`, reports `presence: held by another
+process`, and `presence: cannot remove %q` on release. So `agy` takes an
+exclusive non-blocking `flock(2)` while it owns the conversation and deletes
+the file when it lets go. A file can outlive its owner: an empty, mode-0600
+lock two days old was observed with no process holding it (an `agy` that
+was killed or crashed). Whether a conversation is live is therefore decided
+by whether another process holds the lock, never by the file existing.
+AH asks without locking, so it cannot make an `agy` that is acquiring the
+lock fail: on macOS `fcntl(F_GETLK)` reports `flock` locks (one lock list);
+on Linux, where it does not, `/proc/locks` lists them by device and inode.
+
+**Processes.** A `--hub` `agy` hosts conversations without naming them in
+its arguments (only the presence lock reveals them); `agy --conversation
+<id>` names its conversation.
+
 ## Credentials
 
 `~/.gemini/antigravity-cli/antigravity-oauth-token` is a JSON object with a
@@ -381,6 +503,10 @@ confined to one module and gated on a tested-version allowlist.
 - `has_subtrajectory` / `parent_references` model sub-agent trajectories. The
   transcript mirror flattens them into `INVOKE_SUBAGENT` entries, so AH sees the
   dispatch but not the sub-agent's own steps.
+- `AgentLaunchConfig::to_cli_args` passes an AntiGravity fork as
+  `--resume <transcript path>`. The 1.3.6 binary documents only
+  `--conversation <ID>` and `--continue` for resuming, so that spelling is not
+  known to work with a real `agy`.
 - `truncated_fields` marks content elided in `transcript.jsonl`. A session
   converted or forked from it is lossy; prefer `transcript_full.jsonl`, which
   carries the same steps without elision.

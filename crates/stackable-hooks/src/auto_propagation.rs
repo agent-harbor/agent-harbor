@@ -425,45 +425,90 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
 
             new_envp
         }
-        None => {
-            if !has_inject_var {
-                return std::ptr::null_mut();
-            }
-            let replacement = match disabled_injection_replacement(source_envp, inject_var_index) {
-                Some(replacement) => replacement,
-                None => return std::ptr::null_mut(),
-            };
+        None => strip_from(source_envp, count, has_inject_var, inject_var_index),
+    }
+}
 
-            let new_size = if replacement.is_some() {
-                (count + 1) as usize
-            } else {
-                count as usize
-            };
-            let new_envp = libc::malloc(new_size * core::mem::size_of::<*mut libc::c_char>())
-                as *mut *mut libc::c_char;
-            if new_envp.is_null() {
-                return std::ptr::null_mut();
+/// An environment array without this process's registered stackable-hooks
+/// libraries in the injection variable — for a child that must not receive
+/// them (see `image_compat`): unrelated entries are kept, and the variable is
+/// dropped when nothing else is in it.
+///
+/// Returns NULL when there is nothing to strip (the caller then passes its
+/// environment unchanged), or when allocation fails.
+///
+/// # Safety
+///
+/// As [`modify_envp_with_injection`]; free the result with
+/// [`free_modified_envp`].
+pub unsafe fn strip_registered_injection(envp: *const *mut libc::c_char) -> *mut *mut libc::c_char {
+    let source_envp = if envp.is_null() {
+        environ
+    } else {
+        envp as *mut *mut libc::c_char
+    };
+    let mut count = 0;
+    let mut has_inject_var = false;
+    let mut inject_var_index = 0;
+    if !source_envp.is_null() {
+        while !(*source_envp.offset(count)).is_null() {
+            let entry = CStr::from_ptr(*source_envp.offset(count)).to_bytes();
+            if entry.starts_with(INJECT_VAR_NAME.as_bytes())
+                && entry.get(INJECT_VAR_NAME.len()) == Some(&b'=')
+            {
+                has_inject_var = true;
+                inject_var_index = count;
             }
-
-            let mut dest_idx = 0;
-            let mut src_idx = 0;
-            while src_idx < count {
-                if src_idx == inject_var_index {
-                    if let Some(entry) = replacement.as_ref() {
-                        *new_envp.offset(dest_idx) = libc::strdup(entry.as_ptr());
-                        dest_idx += 1;
-                    }
-                } else {
-                    *new_envp.offset(dest_idx) = libc::strdup(*source_envp.offset(src_idx));
-                    dest_idx += 1;
-                }
-                src_idx += 1;
-            }
-            *new_envp.offset(dest_idx) = std::ptr::null_mut();
-
-            new_envp
+            count += 1;
         }
     }
+    strip_from(source_envp, count, has_inject_var, inject_var_index)
+}
+
+/// The environment `source_envp` (of `count` entries) with the registered
+/// libraries removed from the injection variable at `inject_var_index`.
+unsafe fn strip_from(
+    source_envp: *mut *mut libc::c_char,
+    count: isize,
+    has_inject_var: bool,
+    inject_var_index: isize,
+) -> *mut *mut libc::c_char {
+    if !has_inject_var {
+        return std::ptr::null_mut();
+    }
+    let replacement = match disabled_injection_replacement(source_envp, inject_var_index) {
+        Some(replacement) => replacement,
+        None => return std::ptr::null_mut(),
+    };
+
+    let new_size = if replacement.is_some() {
+        (count + 1) as usize
+    } else {
+        count as usize
+    };
+    let new_envp = libc::malloc(new_size * core::mem::size_of::<*mut libc::c_char>())
+        as *mut *mut libc::c_char;
+    if new_envp.is_null() {
+        return std::ptr::null_mut();
+    }
+
+    let mut dest_idx = 0;
+    let mut src_idx = 0;
+    while src_idx < count {
+        if src_idx == inject_var_index {
+            if let Some(entry) = replacement.as_ref() {
+                *new_envp.offset(dest_idx) = libc::strdup(entry.as_ptr());
+                dest_idx += 1;
+            }
+        } else {
+            *new_envp.offset(dest_idx) = libc::strdup(*source_envp.offset(src_idx));
+            dest_idx += 1;
+        }
+        src_idx += 1;
+    }
+    *new_envp.offset(dest_idx) = std::ptr::null_mut();
+
+    new_envp
 }
 
 /// Free an environment array created by `modify_envp_with_injection`.

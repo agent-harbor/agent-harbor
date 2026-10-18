@@ -73,7 +73,10 @@ impl MacosClassifier {
             return Ok(None);
         }
         std::thread::sleep(wait);
-        ProcessSnapshot::capture(first.pid).map(Some)
+        // Compared with `first` only if it is the same process: the pid may
+        // have been recycled during the wait.
+        let second = ProcessSnapshot::capture(first.pid)?;
+        first.continued_by(second).map(Some)
     }
 }
 

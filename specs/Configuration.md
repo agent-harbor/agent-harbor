@@ -263,6 +263,15 @@ cheaply — but it makes the diagnostic load-bearing, because the user's own
 belief about their configuration is now wrong in a way nothing about the
 resolved values reveals.
 
+A **retired key** — one renamed without a read alias — also makes its layer
+invalid, with a fault that names the key and its replacement. Without that, the
+old spelling would load cleanly and configure nothing. The retired keys are
+`extras.default`, `extras.trust.unsigned` and `extras.trust.require-signature`,
+now `extensions.default`, `extensions.trust.unsigned` and
+`extensions.trust.require-signature` ([Extensions](Extensions.md)). A table at
+`extras.default` is still read as the per-Extension keys of an Extension named
+`default`.
+
 Two policies, by **who chose the file**:
 
 - **A discovered layer** (system, user, workspace file, repo, repo-user) is **loaded if it can

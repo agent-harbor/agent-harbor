@@ -50,7 +50,7 @@
 //! whose key nothing resolves would only grow the database. That case is a
 //! `debug` line rather than an absence, because the absence is what made a
 //! two-hour run's silence take a database query to explain
-//! (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
+//! (issue `2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself`, fixed in `d5bb1517ba`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -87,7 +87,7 @@ pub const ENV_SESSION_ID: &str = "AH_SESSION_ID";
 /// while every process a session bootstrap launches directly has them equal, a
 /// launcher that gives its child a session of its own does not. One variable
 /// cannot carry both, so this is the second one
-/// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+/// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
 ///
 /// It is exported by the component that displaces the child's inheritance —
 /// `agent_launchers::recording_infrastructure_env_vars_for_session` — through
@@ -726,7 +726,7 @@ pub struct Recipient {
 ///     bootstrap starts directly, and [`ENV_SUPERVISOR_SESSION_ID`] once a
 ///     launcher has given the child a recording id of its own. That is the
 ///     whole of
-///     `issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`:
+///     issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`:
 ///     a reviewer's confirmation was keyed by the reviewer, in a database
 ///     nobody had open.
 ///   * *a run is its own session.* Since M8 of the notification campaign — and
@@ -737,7 +737,7 @@ pub struct Recipient {
 ///     open because the row exists.
 ///
 /// The fallback is the whole of
-/// `issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`: a
+/// issue `2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself`, fixed in `d5bb1517ba`: a
 /// detached three-reviewer run crossed its one-hour soft threshold and
 /// published no `session.slow` at all, because the environment was the only
 /// source and the launching shell had named no session. The case that most
@@ -1017,7 +1017,7 @@ mod tests {
     /// the environment and nothing else, so a run that had registered a session
     /// of its own published nothing when no enclosing session was named — which
     /// is what silently disabled the slow detector for a detached run
-    /// (`issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`).
+    /// (issue `2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself`, fixed in `d5bb1517ba`).
     /// The fourth combination is the other half of the rule and the one a
     /// well-meaning fix gets backwards: with both sources present the enclosing
     /// session still wins, because it is the reader that cannot poll and

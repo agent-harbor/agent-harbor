@@ -95,13 +95,14 @@ environment rebuilt from an allowlist, so `AH_LOG_*` does not reach them and the
 write no log of their own. What they print lands in the run's **detached log**,
 which `ah session report <id> --artifacts` names.
 
-**For a CLI-launched session, `ah session logs` and the terminal stream are
-currently empty** — the recorder writes the activity only to its own recording
-files (Agent Harbor issues
-`2026-10-12-a-cli-launched-sessions-agent-activity-is-recorded-only-where-rest-never-reads`
-and `2026-10-12-the-per-user-daemon-drops-a-cli-launched-sessions-terminal-stream`).
-Until those are fixed, the fallbacks are the detached log above and the
-[recording](#recordings).
+**A CLI-launched session's `ah session logs` and terminal stream come from the
+daemon.** The session's recorder streams its activity and terminal output to the
+per-user daemon. They used to be empty because the recorder wrote them only to its
+own recording files (Agent Harbor issues
+`2026-10-12-a-cli-launched-sessions-agent-activity-is-recorded-only-where-rest-never-reads`,
+fixed in `e5af5550ea`, and
+`2026-10-12-the-per-user-daemon-drops-a-cli-launched-sessions-terminal-stream`,
+fixed in `f1b062e13c`).
 
 **Filter every read.** `capture-pane -S -20 | tail`, `grep -oE` with a bounded
 pattern; never a bare `cat` of a coordinator log.

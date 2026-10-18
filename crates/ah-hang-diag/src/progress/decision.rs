@@ -197,7 +197,8 @@ pub fn should_timeout(window: &ProgressWindow) -> TimeoutDecision {
     if score.total > 0.0 {
         // Some activity but below threshold - might be slow progress
         // Give it a bit more time before diagnosing
-        if score.total > config.progress_threshold * 0.5 {
+        let stuck_threshold = config.stuck_threshold.unwrap_or(config.progress_threshold * 0.5);
+        if score.total > stuck_threshold {
             // Marginal progress - extend with minimum duration
             return TimeoutDecision::ExtendDeadline(Duration::from_secs(MIN_EXTENSION_SECS));
         }
@@ -257,6 +258,39 @@ impl Default for DecisionConfig {
 mod tests {
     use super::*;
     use crate::progress::{ProgressSample, ScoringConfig};
+
+    /// `[anti_halting.timeouts] stuck_threshold`: below it, a command short
+    /// of progress is diagnosed; between it and `progress_threshold`, it is
+    /// given a short extension. Unset, it is half of `progress_threshold`.
+    #[test]
+    fn test_stuck_threshold_separates_marginal_progress_from_a_stall() {
+        let decide = |stuck: Option<f64>| {
+            let mut window = ProgressWindow::new(ScoringConfig {
+                progress_threshold: 1.0,
+                stuck_threshold: stuck,
+                ..ScoringConfig::default()
+            });
+            window.push(ProgressSample::builder().io_bytes(0).build());
+            window.push(ProgressSample::builder().io_bytes(4096).build());
+            assert!(window.compute_score().total > 0.0, "some activity");
+            should_timeout(&window)
+        };
+        assert_eq!(
+            decide(Some(0.0)),
+            TimeoutDecision::ExtendDeadline(Duration::from_secs(MIN_EXTENSION_SECS)),
+            "above the stuck threshold: marginal progress"
+        );
+        assert_eq!(
+            decide(Some(1.0)),
+            TimeoutDecision::TriggerDiagnosis,
+            "below it: diagnose"
+        );
+        assert_eq!(
+            decide(None),
+            TimeoutDecision::TriggerDiagnosis,
+            "half of 1.0 is above the score"
+        );
+    }
 
     #[test]
     fn test_insufficient_samples() {

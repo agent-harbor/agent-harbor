@@ -1,0 +1,41 @@
+#+TITLE: A channel update fails with BUSY_SNAPSHOT while other writers commit, and answers 500
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-16
+  :observed_in: agent-harbor @ 3843d502c plus the uncommitted WA5 slice 2 (Workspace-and-Execution-Profiles)
+  :area: crates/ah-bot-manager/src/store.rs (DbChannelStore::update), crates/ah-rest-server/src/handlers/manager_channels.rs
+  :END:
+
+* Observed
+
+  =PATCH /api/v1/manager/channels/{id}= answered =500= on a local (SQLite)
+  server while agent sessions were writing their events. The server logged
+  =channel store error: error returned from database: (code: 517) database is
+  locked=. Code 517 is =SQLITE_BUSY_SNAPSHOT=: =DbChannelStore::update= opens a
+  deferred transaction, reads the row (=fetch_masked_in_tx=), then writes it;
+  when another connection commits between the read and the write, SQLite
+  refuses to upgrade the read snapshot to a write and fails at once — the busy
+  timeout does not apply to this case. The handler maps it to an internal
+  error.
+
+  Seen in =test_message_text_cannot_select_profile_tenant_or_credential=
+  (=tests/e2e-tests/acp-client-runs-scenario/tests/wa5_admission_e2e.rs=),
+  whose PATCH ran while the conversation's tasks were still writing session
+  events; the test now changes the configuration once the conversation is
+  quiet, so it no longer depends on this.
+
+* Expected
+
+  An authenticated configuration change succeeds under ordinary concurrent
+  load: the read-modify-write either starts as a write transaction
+  (=BEGIN IMMEDIATE= on SQLite) or is retried on =BUSY_SNAPSHOT=. Not specified
+  explicitly; =specs/State-Persistence.md= assumes the local SQLite store
+  serves concurrent writers.
+
+* Evidence
+
+  The log lines above, from a run of the WA5 e2e suite on 2026-10-16. The
+  read-then-write shape of =DbChannelStore::update= is in the source at the
+  commit above.

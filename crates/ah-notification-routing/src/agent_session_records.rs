@@ -163,7 +163,7 @@ pub const STATUS_RECLAIMED: &str = "reclaimed";
 /// it is the *parent's* work and publishes in the parent's stream. Treating
 /// `finished` as [`SessionLifecycle::Live`] would strand `ah agent monitor` on
 /// a child that has already exited — which is the defect
-/// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+/// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
 /// recorded in its other direction, where the child lied about `running`
 /// instead.
 ///

@@ -22,11 +22,15 @@
 #[cfg(feature = "propagation-hooks-env-control")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::auto_propagation::strip_registered_injection;
 use crate::auto_propagation::{free_modified_envp, modify_envp_with_injection};
 #[allow(unused_imports)]
 use crate::{call_next, hook};
 
 // Import SIP rewriting on macOS
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use crate::env_script_rewrite::EnvScriptRewrite;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::sip_rewrite::SipRewriteState;
 
@@ -73,6 +77,54 @@ fn propagation_hooks_enabled() -> bool {
     true
 }
 
+/// macOS: create, at load and so before this process forks, the table the
+/// exec targets' pointer-authentication observations are cached in. A shell
+/// judges each program it runs in the child it forks for it; with the table
+/// made here, what one child observes reaches the shell and its later
+/// children, and `/bin/date` run a thousand times is observed once
+/// (`exec_image_compat::share_observations_with_forked_children`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[ctor::ctor]
+fn share_exec_image_observations_with_forked_children() {
+    crate::image_compat::share_observations_with_forked_children();
+}
+
+/// macOS: the environment for a child that runs `target` (after any SIP
+/// rewrite), given `injected` — the environment
+/// [`modify_envp_with_injection`] built from `envp`.
+///
+/// dyld terminates a process whose inserted library it cannot load: an image
+/// without a slice of this architecture, an `arm64e` image the kernel runs
+/// with pointer authentication enabled (`/usr/bin/env`, `git`, `ls`, … —
+/// but not the shells, which run with it disabled and load the libraries),
+/// or a Node.js single executable application (`crate::image_compat`). For
+/// such a target the propagated environment is replaced by `envp` with the
+/// registered libraries removed: the child runs untraced instead of being
+/// killed. `search`: `target` is a `posix_spawnp` file, looked up in `PATH`
+/// as that call does; otherwise it is the path the kernel is given
+/// (`execve`, `posix_spawn`: a bare name is relative to the working
+/// directory). Returns the environment to use and free (NULL: use `envp`
+/// unchanged).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+unsafe fn withhold_from_incompatible_image(
+    target: *const libc::c_char,
+    search: bool,
+    envp: *const *mut libc::c_char,
+    injected: *mut *mut libc::c_char,
+) -> *mut *mut libc::c_char {
+    if injected.is_null() || target.is_null() {
+        return injected;
+    }
+    let target = std::ffi::CStr::from_ptr(target);
+    let resolved = search.then(|| crate::image_compat::resolve_executable(target)).flatten();
+    let image = resolved.as_deref().unwrap_or(target);
+    if crate::image_compat::can_load_injected_libraries(image) {
+        return injected;
+    }
+    free_modified_envp(injected);
+    strip_registered_injection(envp)
+}
+
 // execve: int execve(const char *pathname, char *const argv[], char *const envp[])
 //
 // Reference: https://man7.org/linux/man-pages/man2/execve.2.html
@@ -90,11 +142,18 @@ hook! {
         // Modify the environment to include library injection
         let modified_envp = modify_envp_with_injection(envp);
 
-        // Use modified environment if available, otherwise use original
-        let final_envp = if !modified_envp.is_null() {
-            modified_envp as *const *mut libc::c_char
+        // On macOS a `#!/usr/bin/env NAME` script runs through `NAME`
+        // directly, so the libraries reach it (`EnvScriptRewrite`).
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let env_script = if !modified_envp.is_null() {
+            EnvScriptRewrite::for_exec(pathname, argv, envp)
         } else {
-            envp
+            None
+        };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let (pathname, argv) = match &env_script {
+            Some(rewrite) => (rewrite.path(), rewrite.argv()),
+            None => (pathname, argv),
         };
 
         // On macOS, if we're propagating libraries (modified_envp is non-null),
@@ -112,6 +171,17 @@ hook! {
 
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let final_pathname = pathname;
+
+        // ... and never into an image that cannot load them.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let modified_envp = withhold_from_incompatible_image(final_pathname, false, envp, modified_envp);
+
+        // Use modified environment if available, otherwise use original
+        let final_envp = if !modified_envp.is_null() {
+            modified_envp as *const *mut libc::c_char
+        } else {
+            envp
+        };
 
         // Call the next hook in the chain
         let result = call_next!(final_pathname, argv, final_envp);
@@ -258,10 +328,17 @@ hook! {
         }
         let modified_envp = modify_envp_with_injection(envp);
 
-        let final_envp = if !modified_envp.is_null() {
-            modified_envp as *const *mut libc::c_char
+        // A `#!/usr/bin/env NAME` script runs through `NAME` directly.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let env_script = if !modified_envp.is_null() {
+            EnvScriptRewrite::for_exec(path, argv, envp)
         } else {
-            envp
+            None
+        };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let (path, argv) = match &env_script {
+            Some(rewrite) => (rewrite.path(), rewrite.argv()),
+            None => (path, argv),
         };
 
         // On macOS, if we're propagating libraries, try SIP path rewriting
@@ -277,6 +354,16 @@ hook! {
 
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let final_path = path;
+
+        // Never into an image that cannot load the propagated libraries.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let modified_envp = withhold_from_incompatible_image(final_path, false, envp, modified_envp);
+
+        let final_envp = if !modified_envp.is_null() {
+            modified_envp as *const *mut libc::c_char
+        } else {
+            envp
+        };
 
         let result = call_next!(pid, final_path, file_actions, attrp, argv, final_envp);
 
@@ -311,10 +398,18 @@ hook! {
         }
         let modified_envp = modify_envp_with_injection(envp);
 
-        let final_envp = if !modified_envp.is_null() {
-            modified_envp as *const *mut libc::c_char
+        // A `#!/usr/bin/env NAME` script (found in PATH) runs through `NAME`
+        // directly; posix_spawnp takes the interpreter's absolute path as is.
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let env_script = if !modified_envp.is_null() {
+            EnvScriptRewrite::for_spawnp(file, argv, envp)
         } else {
-            envp
+            None
+        };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let (file, argv) = match &env_script {
+            Some(rewrite) => (rewrite.path(), rewrite.argv()),
+            None => (file, argv),
         };
 
         // On macOS, if we're propagating libraries, try SIP path rewriting
@@ -331,6 +426,17 @@ hook! {
 
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let final_file = file;
+
+        // Never into an image that cannot load the propagated libraries
+        // (`file` is looked up in PATH, as posix_spawnp does).
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let modified_envp = withhold_from_incompatible_image(final_file, true, envp, modified_envp);
+
+        let final_envp = if !modified_envp.is_null() {
+            modified_envp as *const *mut libc::c_char
+        } else {
+            envp
+        };
 
         let result = call_next!(pid, final_file, file_actions, attrp, argv, final_envp);
 

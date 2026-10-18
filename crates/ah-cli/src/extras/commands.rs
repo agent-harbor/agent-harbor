@@ -19,10 +19,10 @@ use ah_extras::{ExtraRef, OrgContext, PublisherIdentity, RevocationList, load_ex
 
 use crate::config::ConfigResult;
 
-/// Resolve the install-time trust policy from the merged `[extras.trust]`
+/// Resolve the install-time trust policy from the merged `[extensions.trust]`
 /// config (EX7), falling back to the engine default (`warn` on unsigned).
 fn trust_policy(config: &ConfigResult) -> TrustPolicy {
-    let trust = config.config.extras().and_then(|e| e.trust());
+    let trust = config.config.extensions().and_then(|e| e.trust());
     TrustPolicy::from_tokens(
         trust.and_then(|t| t.unsigned).map(|u| u.as_token()),
         trust.and_then(|t| t.require_signature),
@@ -592,7 +592,7 @@ fn report_mutation(
         return;
     }
     println!(
-        "Extra '{reference}' {verb} the [extras] default set at the {} scope.",
+        "Extra '{reference}' {verb} the [extensions] default set at the {} scope.",
         scope.as_str()
     );
     if outcome.default.is_empty() {

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Admitted execution contracts (`specs/Execution-Profiles.md` § "Admission";
-//! campaign milestone WA5; migration `20261016000100_execution_contracts`).
+//! campaign milestone WA5; migrations `20261016000100_execution_contracts`
+//! and `20261017000100_conversation_dispatch_and_binding_budgets`, which adds
+//! the `conversation` caller and the caller-owned `binding`).
 //!
 //! Every launch path persists the contract it admitted **before** dispatch:
 //! a task's own contract (written before the task row, so a launch that stops
@@ -32,6 +34,7 @@ pub const CALLER_KINDS: &[&str] = &[
     "delegated-agent",
     "sub-session",
     "operation",
+    "conversation",
 ];
 
 /// One stored contract.
@@ -67,6 +70,8 @@ pub struct StoredContract {
     pub scope_workspace: Option<String>,
     /// When it was admitted.
     pub created_at: String,
+    /// The binding that started the launch, inherited by its children.
+    pub binding: Option<String>,
 }
 
 /// A contract to store.
@@ -100,6 +105,8 @@ pub struct NewContract<'a> {
     pub principal: Option<&'a str>,
     /// The configuration-scope workspace.
     pub scope_workspace: Option<&'a str>,
+    /// The binding that started the launch.
+    pub binding: Option<&'a str>,
 }
 
 /// Why a contract was not stored.
@@ -119,7 +126,7 @@ pub struct ExecutionContracts;
 
 const COLUMNS: &str = "contract_id, team_key, digest, document, origins, caller_kind, caller_ref, \
      task_id, session_id, parent_contract_id, idempotency_key, request_digest, principal, \
-     scope_workspace, created_at";
+     scope_workspace, created_at, binding";
 
 impl ExecutionContracts {
     fn map(row: &sqlx::any::AnyRow) -> crate::Result<StoredContract> {
@@ -139,6 +146,7 @@ impl ExecutionContracts {
             principal: row.try_get("principal")?,
             scope_workspace: row.try_get("scope_workspace")?,
             created_at: row.try_get("created_at")?,
+            binding: row.try_get("binding")?,
         })
     }
 
@@ -179,8 +187,8 @@ impl ExecutionContracts {
             "INSERT INTO execution_contracts \
                (org_id, contract_id, team_key, digest, document, origins, caller_kind, \
                 caller_ref, task_id, session_id, parent_contract_id, idempotency_key, \
-                request_digest, principal, scope_workspace, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                request_digest, principal, scope_workspace, created_at, binding) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT DO NOTHING",
         );
         let inserted = sqlx::query(&sql)
@@ -200,6 +208,7 @@ impl ExecutionContracts {
             .bind(new.principal)
             .bind(new.scope_workspace)
             .bind(&now)
+            .bind(new.binding)
             .execute(&mut *conn)
             .await?
             .rows_affected()
@@ -280,6 +289,26 @@ impl ExecutionContracts {
             ),
         );
         let rows = sqlx::query(&sql).bind(org_id).bind(task_id).fetch_all(&mut *conn).await?;
+        rows.iter().map(Self::map).collect()
+    }
+
+    /// The task contracts (not the children's) admitted under `binding`,
+    /// oldest first: the tasks a binding's budget ledger counts. Children are
+    /// found through their task.
+    pub async fn tasks_for_binding(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        binding: &str,
+    ) -> crate::Result<Vec<StoredContract>> {
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "SELECT {COLUMNS} FROM execution_contracts \
+                 WHERE org_id = ? AND binding = ? AND task_id IS NOT NULL AND session_id IS NULL \
+                 ORDER BY created_at, contract_id"
+            ),
+        );
+        let rows = sqlx::query(&sql).bind(org_id).bind(binding).fetch_all(&mut *conn).await?;
         rows.iter().map(Self::map).collect()
     }
 }

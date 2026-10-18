@@ -127,6 +127,7 @@ pub fn agent_type_for_name(name: &str) -> AgentType {
         "codex" => AgentType::Codex,
         "goose" => AgentType::Goose,
         "opencode" => AgentType::OpenCode,
+        "agy" => AgentType::AntiGravity,
         "mock" | "mock-agent" => AgentType::MockAgent,
         other => AgentType::Unknown(other.to_string()),
     }
@@ -793,13 +794,16 @@ impl ProductionResumeMachinery {
 /// Additional writers (e.g. the test-only mock-agent writer) are layered on via
 /// [`ProductionResumeMachinery::register_writer`].
 fn register_default_writers(forker: &mut SessionForker) {
+    // Stamped with the resumed session's Claude Code version (Codex
+    // `cli_version`), else the installed one (`for_forks`); never a
+    // placeholder.
     forker.register_writer(
         AgentType::ClaudeCode,
-        Arc::new(ah_agents::ClaudeCodeSessionWriter::default()),
+        Arc::new(ah_agents::ClaudeCodeSessionWriter::for_forks()),
     );
     forker.register_writer(
         AgentType::Codex,
-        Arc::new(ah_agents::CodexSessionWriter::default()),
+        Arc::new(ah_agents::CodexSessionWriter::for_forks()),
     );
     forker.register_writer(
         AgentType::Goose,
@@ -808,6 +812,13 @@ fn register_default_writers(forker: &mut SessionForker) {
     forker.register_writer(
         AgentType::OpenCode,
         Arc::new(ah_agents::OpenCodeSessionWriter::new()),
+    );
+    // `agy` cannot resume a fork, so the forker restores it by prompt replay
+    // (`ah_core::agent_restore_support`); the transcript it writes keeps the
+    // history readable by Agent Harbor.
+    forker.register_writer(
+        AgentType::AntiGravity,
+        Arc::new(ah_agents::AntiGravitySessionWriter::new()),
     );
 }
 

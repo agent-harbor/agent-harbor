@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start HL2 (forward arguments after `--` to the agent) and HL3 (per-agent capture compatibility); HL4 flips capture on by default only after HL3 lands.
-  :last_updated: 2026-10-16
-  :current_milestone: HL2
-  :executive_summary: HL1 survey done. 9 gaps block host-home, in-place, recorded `ah <agent>` launches with managed credentials; nothing is fixed yet.
+  :next_steps: Start HL3 (per-agent capture compatibility); HL4 flips capture on by default only after HL3 lands. HL8 can now start (HL2 done).
+  :last_updated: 2026-10-17
+  :current_milestone: HL3
+  :executive_summary: HL1 survey and HL2 done: arguments after `--` reach all agents verbatim. 8 of 9 gaps (G1-G6, G8, G9) remain.
   :END:
 
 * Introduction
@@ -214,44 +214,112 @@
 
 ** HL2: Forward arguments after `--` to the agent
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL1
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Arguments after =--= reach the agent's argv verbatim and in order, for
+    - [X] Arguments after =--= reach the agent's argv verbatim and in order, for
       all seven launchers, on both the recorded and the =--no-record= paths.
-      Do this by carrying them as a list from =AgentLaunch= to the adapter, not
-      by joining them with spaces.
-    - [ ] Keep the existing =KEY=VALUE= environment behaviour of
-      =--agent-flags= unchanged for =ah agent start=.
-    - [ ] When the passthrough arguments already pick a model, Agent Harbor
-      must not inject a conflicting =--model= argument
-      (specs/Configuration.md:2856-2858). Passthrough arguments do not
-      suppress the permission bypass; HL8 covers its de-duplication.
+      They are carried as a list from =AgentLaunch= to the adapter
+      (=AgentStartArgs::passthrough_args= → =AgentLaunchConfig::passthrough_args=),
+      never joined with spaces. All eleven CLI adapters append them, not only the
+      seven of this plan.
+    - [X] The existing =KEY=VALUE= environment behaviour of =--agent-flags= is
+      unchanged for =ah agent start=. A =KEY=VALUE= token after =--= is now an
+      agent argument and never an environment variable.
+    - [X] When the passthrough arguments already pick a model, Agent Harbor
+      injects no =--model= of its own, neither the policy model nor an explicit
+      one (specs/Configuration.md §"Quality-first model defaults"). Passthrough
+      arguments do not suppress the permission bypass; HL8 covers its
+      de-duplication and can reuse =ah_agents::passthrough_args::contains_option=.
 
 *** Verification
     - test_name: launcher_forwards_passthrough_args_verbatim
-      description: `ah claude ... -- --permission-mode plan --verbose` against a stand-in agent binary (`AH_CLAUDE_BINARY`) records both arguments, in order, in the agent argv. Repeated for codex, gemini, agy, grok, opencode and amp with their binary overrides.
+      description: `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host -- --permission-mode plan --verbose …` against `fake_agent_cli` installed through each agent's binary override records the arguments, in order and as single elements (including `--flag=value`, a `KEY=VALUE` token, spaces, quotes and a literal `--`), for claude, codex, gemini, agy, grok, opencode and amp, on the recorded and `--no-record` paths; the `KEY=VALUE` token does not reach the agent environment.
       file: tests/e2e-tests/launcher-commands/tests/launcher_basic.rs
-      status: pending
+      status: passing 2026-10-17; fails with the old join-into-agent_flags handover restored
     - test_name: passthrough_model_argument_suppresses_policy_model
-      description: A `--model` given after `--` is the only model argument the agent receives.
+      description: A `--model` given after `--` (also `-m` and `--model=`) is the only model argument the agent receives, with or without an explicit AH `--model`, for claude, codex, gemini, grok and opencode.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
+      status: passing 2026-10-17
+    - test_name: passthrough_without_model_keeps_agent_harbor_model
+      description: Negative control. Passthrough arguments that choose no model (or a `--model` after an inner `--`) leave AH's explicit model in place, exactly once.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-17
+    - test_name: passthrough_args_reach_argv_verbatim_and_never_the_environment
+      description: Through the real config builder and adapters, passthrough arguments reach argv verbatim while `--agent-flags KEY=VALUE` still sets the environment and no passthrough token does.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-17
+    - test_name: every_cli_adapter_forwards_passthrough_args_verbatim
+      description: All eleven CLI adapters' `prepare_launch` put the passthrough arguments on argv contiguously and in order, including through the Unix `sh -c` stdin-prompt wrapper.
+      file: crates/ah-agents/src/lib.rs
+      status: passing 2026-10-17
+    - test_name: passthrough_args_are_refused_only_without_an_agent_command_line
+      description: Arguments after `--` are refused for ACP, `--cloud` and Direct API launches, accepted otherwise, and the refusal never echoes them.
+      file: crates/ah-cli/src/common_agent_flags.rs
+      status: passing 2026-10-17
 
 *** Implementation Details
     Run: =just test-rust-package launcher-commands-e2e launcher_forwards_passthrough_args_verbatim=
-    and =just test-rust-package-focused ah-cli passthrough_model_argument_suppresses_policy_model=.
+    and =just test-rust-package-focused ah-cli passthrough=.
+
+    - =crates/ah-agents/src/passthrough_args.rs= (new): =append= (placement is
+      each adapter's call), an option recogniser (=contains_option=,
+      =option_values=; =--name=, =--name=v=, =-x=, =-x=v=, =-xv=; stops at an
+      inner =--=) and =selects_model= with per-agent model spellings (=-m= only
+      for codex, gemini, qwen, grok and opencode; codex also =-c model=…=).
+    - =crates/ah-agents/src/traits.rs=: =AgentLaunchConfig::passthrough_args=,
+      builder and =passthrough_selects_model=.
+    - Adapters (claude, codex, gemini, antigravity, grok, opencode, amp, copilot,
+      cursor, qwen, goose): append before any trailing prompt, adapter-emitted
+      =--= or project directory, and before the =sh -c= stdin wrapper. OpenCode
+      also withholds its synthesized =local/…= =--model= when passthrough picks
+      a model.
+    - =crates/ah-cli/src/agent/start.rs=: =#[arg(skip)] passthrough_args= (no
+      new CLI flag); =build_agent_config= forwards it and skips both the explicit
+      and the policy model when it selects one (with a warning for an explicit
+      one). =--agent-flags= parsing is untouched.
+    - =crates/ah-cli/src/agent_launchers.rs=, =crates/ah-cli/src/code.rs=: hand
+      the list over instead of joining it into =agent_flags=; refuse it for ACP
+      (including the empty-start ACP selection), =--cloud= and Direct API
+      launches via =common_agent_flags::passthrough_args_refusal=, which states
+      the count, never the arguments. =ah session new= inherits this through
+      =AgentLaunch=. =ah acp client= keeps its old behaviour (out of scope).
+    - The recorded path needed no change: the recorder re-executes the original
+      argv, which still holds the =--= arguments.
+    - =crates/ah-rest-server/src/executor.rs= (found in review): the REST
+      executor passed a Grok session's =max_turns= as =-- AH_GROK_MAX_TURNS=<n>=,
+      relying on the old =KEY=VALUE= reading. It now sets =AH_GROK_MAX_TURNS= in
+      the launched agent's environment (=apply_grok_max_turns_env=, test
+      =grok_max_turns_setting_is_passed_in_the_agent_environment=). The
+      dormant-session relaunch (=resumed_agent_cli_args=) already put the agent's
+      native resume arguments after =--=; until HL2 they were dropped, now they
+      reach the agent as that code intends.
+    - Spec: specs/CLI/direct-launchers.md §"Arguments after `--`".
+    - Package suites (2026-10-17, =just test-rust-package <crate>= in the dev
+      shell): ah-agents 1314/1316, launcher-commands-e2e 23/25, ah-cli 4067/4102.
+      Every failure is outside the changed paths: none passes arguments after
+      =--= to a launcher, and with an empty list every changed path is a no-op.
+      They are ZFS, SSH, VM, sandbox, AgentHarborFS-interpose and mock-ACP
+      environment tests, plus the already recorded
+      =test_codex_stored_account_api_key_preserves_…= and
+      =test_list_models_for_grok=. Review re-ran every one of them with the
+      HL2 change stashed on this host, and each failed there too. Clippy on
+      the changed packages (all targets) is clean, and prek passes on every
+      changed file.
+    - Found on the way and filed: issues/2026-10-16-interactive-claude-launch-puts-mcp-config-after-the-prompt-separator.org
+      and issues/2026-10-16-executor-passes-agent-flags-to-direct-launchers-that-reject-it.org.
 
 *** Key Source Files
-    - crates/ah-cli/src/agent_launchers.rs - =AgentLaunch::run= joins =extra_args=.
-    - crates/ah-cli/src/agent/start.rs - =agent_flags= consumption in =build_agent_config=.
+    - crates/ah-agents/src/passthrough_args.rs - Placement helper, option recogniser, model detection.
+    - crates/ah-cli/src/agent_launchers.rs - =AgentLaunch= hands the list over and refuses unforwardable routes.
+    - crates/ah-cli/src/agent/start.rs - =passthrough_args= field and model suppression in =build_agent_config=.
     - crates/ah-agents/src/ - Adapters that build the agent argv.
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - [ ] None for HL2. HL8 adds bypass de-duplication on top of =contains_option=.
 
 ** HL3: Per-agent capture compatibility and honest capability reporting
    :PROPERTIES:

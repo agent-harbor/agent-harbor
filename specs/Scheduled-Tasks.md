@@ -431,10 +431,17 @@ pub enum ScheduledTaskSpec {
 ```
 
 A `task` fire records the created task on the run row (`target_task_id`); a
-`delegated_agent_inbound` fire posts
+`delegated_agent_inbound` fire delivers
 `{"scope_key": …, "inbound_payload": <inbound_payload_json>, "origin": "scheduled_task"}`
-to `POST /api/v1/delegated-agents/{agent_id}/inbound` and records the session
-it reached (`target_session_id`). The one-off `override_prompt` of
+as `POST /api/v1/delegated-agents/{agent_id}/inbound` would and records the
+session it reached (`target_session_id`). ✓ (WA5) The server's runner
+dispatches every target in process: a `task` through admission, a
+`delegated_agent_inbound` through the inbound route's body (the agent's
+engagement gateway, then its session), and a cancel through the task-cancel
+route's body (`DELETE /api/v1/tasks/{id}`), so no loopback URL, port or
+credential is involved. A schedule is a [binding](Execution-Profiles.md#binding-budgets)
+(`schedule:<id>`): an occurrence of a schedule whose budget ledger is exhausted
+fails with `binding-budget-exhausted` and creates no task. The one-off `override_prompt` of
 [`trigger`](#lifecycle-controls) replaces `task_payload_json.prompt`.
 
 ☐ **Planned: `workflow`.** [Extension-owned schedules](#planned-changes-extension-owned-schedules)

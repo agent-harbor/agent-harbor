@@ -158,7 +158,7 @@ fn expected_session_directory(path: &Path) -> String {
 /// Create a comprehensive test timeline with multiple event types.
 fn create_comprehensive_opencode_timeline(workspace_path: &Path) -> ObservedEventTimeline {
     let metadata = SessionMetadata::new(
-        "opencode-e2e-test-session-001".to_string(),
+        "ses_e2eTestSession001".to_string(),
         workspace_path.to_path_buf(),
     )
     .with_git_branch("main")
@@ -230,7 +230,7 @@ fn create_comprehensive_opencode_timeline(workspace_path: &Path) -> ObservedEven
 /// Create a timeline with thinking messages to test their exclusion.
 fn create_opencode_timeline_with_thinking(workspace_path: &Path) -> ObservedEventTimeline {
     let metadata = SessionMetadata::new(
-        "opencode-thinking-test".to_string(),
+        "ses_e2eThinkingTest".to_string(),
         workspace_path.to_path_buf(),
     )
     .with_model("openai/gpt-4")
@@ -270,7 +270,7 @@ fn create_opencode_timeline_with_thinking(workspace_path: &Path) -> ObservedEven
 /// Create a timeline with multiple tool types for tool name mapping tests.
 fn create_multi_tool_opencode_timeline(workspace_path: &Path) -> ObservedEventTimeline {
     let metadata = SessionMetadata::new(
-        "opencode-multi-tool-test".to_string(),
+        "ses_e2eMultiToolTest".to_string(),
         workspace_path.to_path_buf(),
     )
     .with_model("openai/gpt-4");
@@ -323,12 +323,13 @@ fn e2e_opencode_session_root_structure() {
     assert!(content.verify_checksum());
 
     let (session_id, directory, messages) = read_session(&content.bytes);
-    assert_eq!(session_id, "opencode-e2e-test-session-001");
+    assert_eq!(session_id, "ses_e2eTestSession001");
     assert_eq!(directory, expected_session_directory(temp.path()));
     assert!(!messages.is_empty(), "session should have messages");
 }
 
-/// The session id is the caller-provided id verbatim.
+/// A caller-provided opencode session ID (`ses_…`) is kept verbatim; the
+/// writer replaces only IDs opencode would refuse (see the writer unit tests).
 #[test]
 fn e2e_opencode_session_id_format() {
     init_logging();
@@ -338,7 +339,7 @@ fn e2e_opencode_session_id_format() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("generate");
     let (session_id, _, _) = read_session(&content.bytes);
-    assert_eq!(session_id, "opencode-e2e-test-session-001");
+    assert_eq!(session_id, "ses_e2eTestSession001");
 }
 
 /// Message `data` carries integer millisecond timestamps under `time.created`.
@@ -649,7 +650,7 @@ fn e2e_opencode_empty_session() {
         .generate_session_file(&timeline, 0, &timeline.session)
         .expect("generate empty");
     let (session_id, _, messages) = read_session(&content.bytes);
-    assert_eq!(session_id, "opencode-e2e-test-session-001");
+    assert_eq!(session_id, "ses_e2eTestSession001");
     assert!(messages.is_empty());
 }
 

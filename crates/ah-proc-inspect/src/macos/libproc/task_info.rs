@@ -195,6 +195,43 @@ pub fn task_snapshot(pid: u32) -> Result<TaskSnapshot, InspectError> {
     })
 }
 
+/// When `pid`'s process started (`proc_pidinfo(PROC_PIDTBSDINFO)`
+/// `pbi_start_tvsec`/`pbi_start_tvusec`, microsecond resolution) — the
+/// identity that tells two processes that held the same pid apart.
+///
+/// # Errors
+///
+/// As [`task_snapshot`].
+pub fn start_time_of(pid: u32) -> Result<SystemTime, InspectError> {
+    // SAFETY: `proc_bsdinfo` is plain data; PROC_PIDTBSDINFO fills it.
+    let info: libc::proc_bsdinfo =
+        unsafe { pidinfo_struct(pid, libc::PROC_PIDTBSDINFO, 0, "PROC_PIDTBSDINFO") }?;
+    Ok(start_time(info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// Confirm that `pid` still names the process that started at `started`.
+///
+/// libproc is read one call at a time, and nothing stops the process from
+/// exiting — and the kernel from handing its pid to a new process — between
+/// two calls. A reading assembled from several calls (a task record, then its
+/// threads, then its descriptors; or two snapshots a level apart) is only
+/// about one process if the pid's start time is the same at the end as it was
+/// at the start. A different start time means the process that was being read
+/// exited during the reading: [`InspectError::ProcessExited`], so callers
+/// abort the reading exactly as they do for a process that is simply gone.
+///
+/// # Errors
+///
+/// [`InspectError::ProcessExited`] when the pid now names another process;
+/// otherwise as [`start_time_of`].
+pub fn ensure_same_process(pid: u32, started: SystemTime) -> Result<(), InspectError> {
+    if start_time_of(pid)? == started {
+        Ok(())
+    } else {
+        Err(InspectError::ProcessExited(pid))
+    }
+}
+
 /// The fields of `PROC_PIDT_SHORTBSDINFO`: readable for **any** user's
 /// process, so it is what a caller degrades to when [`task_snapshot`] is
 /// refused.

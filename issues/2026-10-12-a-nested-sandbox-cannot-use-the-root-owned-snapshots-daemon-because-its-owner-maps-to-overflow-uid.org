@@ -39,6 +39,6 @@
 
 * Related
 
-  - =2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody.org=:
+  - issue =2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody=, fixed in =8ecab3b70b=:
     the same overflow-uid owner, refused by a different ownership check (the
     scoped task-manager socket path).

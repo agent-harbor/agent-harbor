@@ -32,6 +32,9 @@ pub struct StackPlan {
     pub samples: usize,
     /// Time between samples.
     pub interval: Duration,
+    /// Stack samples required before a stable stack (the same code path in
+    /// every sample) is read as one ([`super::EngineConfig::stable_stack_samples`]).
+    pub stable_samples: usize,
 }
 
 /// What one level found.

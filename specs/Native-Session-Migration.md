@@ -1,10 +1,12 @@
 ---
 title: Native Session Migration Between Agents
-status: Draft
-last_updated: 2026-10-16
+status: Implemented
+last_updated: 2026-10-17
 ---
 
 # Native Session Migration Between Agents
+
+<!-- cspell:ignore txcript -->
 
 ## Summary
 
@@ -29,6 +31,20 @@ It refines the `ah session-file` row of
 reuse required by [Agent-Session-Supervision.md](Agent-Session-Supervision.md)
 §"AhrImportCapability". The AntiGravity on-disk layout is described in
 [docs/research/AntiGravity-Session-File-Format.md](../docs/research/AntiGravity-Session-File-Format.md).
+
+## Implementation Status
+
+| Component                                                     | Status | Notes                                                              |
+| ------------------------------------------------------------- | ------ | ------------------------------------------------------------------ |
+| R1 source resolution, R2 input sniffing                       | ✓      | AntiGravity references; `convert`, `inspect`, `list`, `migrate`    |
+| R3 session identity, R4 working directory, R8 fidelity report | ✓      | Every writer's ID and cwd rules; `generated` as a fourth ID source |
+| R5 `ah session migrate`, installed-version stamp, `--verify`  | ✓      | Install target: Claude Code only                                   |
+| R6 live-source warning, R7 live state and re-arm prompt       | ✓      | Extractor: AntiGravity sources; dispositions: Claude Code targets  |
+
+User guide:
+[Migrating a session to another agent](../docs/guides/migrating-sessions.md).
+The campaign that implemented it is
+[Native-Session-Migration.milestones.org](../milestones/Native-Session-Migration.milestones.org).
 
 ## Observed traps (2026-10-16)
 
@@ -128,7 +144,9 @@ It is never taken from a generic file stem such as `transcript`,
 `transcript_full`, `chat_history` or `events`. A target that requires a UUID
 session ID (Claude Code; check each writer) keeps the source ID when it is a
 UUID, and otherwise gets a fresh v4 UUID that is reported in the output and the
-JSON result. When `--output` names a directory, the file is named
+JSON result. OpenCode, which refuses a session ID without the `ses` prefix,
+gets the same treatment with a fresh `ses_…` ID made the way opencode makes
+one. When `--output` names a directory, the file is named
 `<session-id>.<ext>`. When it names a file for a target whose store is keyed by
 file stem (Claude Code), a stem that differs from the session ID is an error.
 
@@ -177,11 +195,43 @@ Rules:
 - `--dry-run` prints everything above without writing anything.
 - The writer stamps the target agent's installed version (`claude --version`)
   unless `--target-version` is given. The fixed `1.0.0` default is removed.
+- Every assistant record the Claude Code writer emits carries
+  `message.model`: the source's model when it records one, otherwise
+  `"<synthetic>"`, the value Claude Code itself stamps on assistant messages
+  no model produced (a real model name is never invented). Claude Code
+  2.1.195 hangs forever resuming a session in which an assistant record lacks
+  `message.model`; 2.1.300 does not.
 - `--verify` runs the target agent non-interactively against the installed
   file, without persisting anything, and requires that it loads the history.
   For Claude Code that is `claude -p --resume <id> --fork-session
---no-session-persistence <probe>`. Verification can cost model tokens on a
-  large session, so it is opt-in and the help text says so.
+--no-session-persistence <probe>`. Verification is opt-in, and the help text
+  says it may cost model tokens.
+
+  For Claude Code, verification judges `claude`'s own behavior and never a
+  model's answer. The bytes to be installed are placed into a temporary
+  store (same `projects/<slug>/<id>.jsonl` placement), and `claude` runs in
+  the session's working directory with that store as `CLAUDE_CONFIG_DIR`, a
+  temporary `HOME`, a cleared environment, a dummy API key, and its model
+  endpoint (`ANTHROPIC_BASE_URL`, also passed through `--settings` so that
+  project settings cannot override it) pointed at a loopback endpoint in
+  `ah` that answers every request with a fixed reply. Every proxy variable
+  points at a blocking proxy in `ah` that refuses any destination but
+  loopback. Administrator-managed settings cannot be switched off, so
+  verification refuses to run when the managed settings files (or, on
+  macOS, the managed preferences) set model routing, credentials or proxies,
+  or cannot be read. The session verifies when `claude` exits successfully
+  and a request it sent carries both the first and the last message of the
+  session, each starting a text of the request other than the probe.
+  `No conversation found`, a failure, a request refused by the blocking
+  proxy, no request at all, a request missing either message, or a `claude`
+  still running after a bounded time (180 s; it is killed) fails the
+  command. Verification runs before installing, so a failure installs
+  nothing, and it also works with `--dry-run`. After a real install, the
+  installed file is read back and must equal the verified bytes. Nothing is
+  sent to a model, except through managed settings `ah` cannot read (such
+  as a Windows registry policy) that also set a proxy; then the check fails,
+  and that request may cost tokens.
+
 - `ah session-file convert` gains the R1–R4 behavior but stays a file-to-file
   primitive. Its help text points to `ah session migrate` for installing.
 
@@ -269,3 +319,54 @@ fixture provides:
 The resume test runs the real `claude` binary against a temporary
 `CLAUDE_CONFIG_DIR`, pointed at the repository's scenario mock LLM server, so
 that it costs no tokens.
+
+## Implementation
+
+All in this repository:
+
+- Source resolution, data roots and running-`agy` detection (R1):
+  [agy_session/source.rs](../crates/ah-agents/src/agy_session/source.rs).
+  Conversation metadata (workspace URIs, step statuses):
+  [agy_session/metadata.rs](../crates/ah-agents/src/agy_session/metadata.rs).
+- Identity, working directory and the fidelity report (R3, R4, R8):
+  [session_identity.rs](../crates/ah-agents/src/session_identity.rs).
+- Live state (R7):
+  [agy_session/live_state.rs](../crates/ah-agents/src/agy_session/live_state.rs)
+  and [session_live_state.rs](../crates/ah-agents/src/session_live_state.rs).
+  Live source (R6):
+  [agy_session/live_source.rs](../crates/ah-agents/src/agy_session/live_source.rs).
+- Claude Code store, slug, install and resume command (R5):
+  [claude_code/session_store.rs](../crates/ah-agents/src/claude_code/session_store.rs).
+  Installed version:
+  [claude_code/installed_version.rs](../crates/ah-agents/src/claude_code/installed_version.rs).
+  Verification:
+  [claude_code/session_verify.rs](../crates/ah-agents/src/claude_code/session_verify.rs).
+- CLI: [session_file_cmd.rs](../crates/ah-cli/src/session_file_cmd.rs)
+  (`ah session-file`: resolution, sniffing, conversion) and
+  [session_migrate_cmd.rs](../crates/ah-cli/src/session_migrate_cmd.rs)
+  (`ah session migrate`).
+
+## Key Integration Tests
+
+All in
+[session_migration_cli.rs](../crates/ah-cli/tests/session_migration_cli.rs),
+against the real `ah` binary and the synthetic fixture
+[agy_fixture.rs](../crates/ah-cli/tests/common/agy_fixture.rs), each with a
+temporary `HOME` and `CLAUDE_CONFIG_DIR`:
+
+- `test_t1_*` to `test_t10_*`: one test per trap, asserting the behavior the
+  matching requirement demands.
+- `test_r1_*` to `test_r8_*` and `test_migrate_*`: the requirement details no
+  trap covers, such as bare-ID errors, sniffing exemptions, identity
+  precedence, `--dry-run`, shell quoting, the presence lock and the re-arm
+  prompt file.
+- `e2e_migrated_agy_session_resumes_in_real_claude`: migrates the fixture
+  and resumes it with the real `claude -p --resume <id> --fork-session
+--no-session-persistence <probe>` against the scenario mock LLM
+  (`llm-api-proxy test-server`). It asserts that the logged request carries
+  the fixture's first user message and a tool result before the probe. Its
+  negative control is a file whose stem differs from its `sessionId`, which
+  `claude` does not find.
+- `test_r5_verify_*`: `--verify` with the real `claude`, both passing and
+  given a truncated copy, and with a stand-in that does not find the
+  session.

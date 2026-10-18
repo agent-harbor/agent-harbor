@@ -25,8 +25,10 @@
 //!
 //! The [`Clock`] and [`FireDispatcher`] traits are abstracted so that
 //! the S.4 / S.5 / S.6 / S.7 tests can drive the Runner without a
-//! real clock or REST surface.  Production wiring uses
-//! [`SystemClock`] + [`fire_dispatcher::RestFireDispatcher`].
+//! real clock or REST surface.  The REST server runs it with
+//! [`SystemClock`] and its own in-process dispatcher
+//! (`ah_rest_server::scheduled_launch::AdmittingFireDispatcher`); an
+//! out-of-process runner can use [`fire_dispatcher::RestFireDispatcher`].
 //!
 //! See [`specs/Scheduled-Tasks.md`] §"Scheduler runtime" for the
 //! design rationale and the spec's multi-host-coordination notes.

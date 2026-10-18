@@ -160,7 +160,7 @@ describe('verify_launch_dialog_extras_reach_create_task_request', () => {
 
     expect(created).not.toBeNull();
     // An empty extras request stays OFF the payload so the server keeps using the
-    // layered `[extras] default` set unchanged.
+    // layered `[extensions] default` set unchanged.
     expect(created!.extras).toBeUndefined();
   });
 });

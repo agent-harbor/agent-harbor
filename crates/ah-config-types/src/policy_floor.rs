@@ -713,20 +713,22 @@ security_critical_keys! {
         // absent floor: no ordering over command text.
         AbsentFloor::LowerScopeStands,
         GrantFloor::ConfiguredScopesOnly { refusal: FloorRefusalKind::ThirdPartyRepoHookForbidden };
-    /// `[extras] default` / `[extensions] default` (EX3).
-    ExtrasDefault => "extras.default",
+    /// `[extensions] default` (EX3).
+    ExtensionsDefault => "extensions.default",
         Monotonicity::GrowIsRelaxing,
         // absent floor: `ah_extensions::floor` owns this key at Extra-name granularity.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
-    /// `[extras.trust] unsigned` (EX7).
-    ExtrasTrustUnsigned => "extras.trust.unsigned",
-        Monotonicity::Ladder(&["allow", "warn", "deny"]),
+    /// `[extensions.trust] unsigned` (EX7). The rungs are the config tokens of
+    /// [`crate::extensions::UnsignedTrustPolicy`], weakest first; a rung spelled
+    /// differently from its token is off the ladder and silently unordered.
+    ExtensionsTrustUnsigned => "extensions.trust.unsigned",
+        Monotonicity::Ladder(&["allow", "warn", "refuse"]),
         // absent floor: the install-trust default is not the strictest rung.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
-    /// `[extras.trust] require-signature` (EX7).
-    ExtrasTrustRequireSignature => "extras.trust.require-signature",
+    /// `[extensions.trust] require-signature` (EX7).
+    ExtensionsTrustRequireSignature => "extensions.trust.require-signature",
         Monotonicity::BoolSafe(true),
         // absent floor: signature enforcement is opt-in.
         AbsentFloor::LowerScopeStands,
@@ -1971,7 +1973,7 @@ mod tests {
         // (mode, profile, allow-network, debug, containers, vm, allow-kvm,
         // rw-paths, overlay-paths, blacklist-paths), 3 secret-shielding
         // (mode, patterns, secrets), 3 monitoring (profile, plaintext-artifacts,
-        // record-llm-bodies), 1 session trust class, 2 branch hooks, 3 extras
+        // record-llm-bodies), 1 session trust class, 2 branch hooks, 3 extensions
         // (default, trust.unsigned, trust.require-signature), 1 network, 3
         // credentials (storage, broker-isolation, native-projection — TPWI M18),
         // 1 agent-session-user, 5 repo.llm-policy (allowed-providers,
@@ -2312,6 +2314,56 @@ mod tests {
         assert!(matches!(constraint, Constraint::ClampedToScopeFloor { .. }));
     }
 
+    /// Regression: the `extensions.trust.unsigned` ladder is spelled in the
+    /// config's own tokens.
+    ///
+    /// Its strictest rung used to be `deny`, a token the `[extensions.trust]`
+    /// parser never produces (it accepts `refuse`). A value off the ladder is
+    /// unordered, so a user's `refuse` set no floor at all and a repository's
+    /// `allow` relaxed it unclamped. The rungs are compared against
+    /// [`crate::extensions::UnsignedTrustPolicy::as_token`] so the two
+    /// transcriptions cannot drift apart again.
+    #[test]
+    fn t_extensions_trust_unsigned_ladder_uses_the_config_tokens() {
+        use crate::extensions::UnsignedTrustPolicy;
+
+        let Monotonicity::Ladder(rungs) = SecurityCriticalKey::ExtensionsTrustUnsigned.lattice()
+        else {
+            panic!("extensions.trust.unsigned must be a ladder");
+        };
+        let tokens: Vec<&str> = [
+            UnsignedTrustPolicy::Allow,
+            UnsignedTrustPolicy::Warn,
+            UnsignedTrustPolicy::Refuse,
+        ]
+        .into_iter()
+        .map(UnsignedTrustPolicy::as_token)
+        .collect();
+        assert_eq!(rungs, tokens.as_slice(), "ladder rungs, weakest first");
+
+        // User says `refuse`, repo says `allow` → clamped back to `refuse`.
+        let relax = KeyRequest {
+            key: SecurityCriticalKey::ExtensionsTrustUnsigned,
+            history: vec![
+                (configured("user"), SecurityValue::text("refuse")),
+                (untrusted("repo"), SecurityValue::text("allow")),
+            ],
+        };
+        let (value, constraint) = apply_scope_floor(&relax);
+        assert_eq!(value, Some(SecurityValue::text("refuse")));
+        assert!(matches!(constraint, Constraint::ClampedToScopeFloor { .. }));
+
+        // The key is spelled under `[extensions]`, not the retired `[extras]`.
+        assert_eq!(
+            classify_key("extensions.trust.unsigned"),
+            KeyClass::SecurityCritical(SecurityCriticalKey::ExtensionsTrustUnsigned)
+        );
+        assert_eq!(
+            classify_key("extras.trust.unsigned"),
+            KeyClass::OrdinaryPreference
+        );
+    }
+
     /// **The absent-floor table, swept over the whole closed key set.**
     ///
     /// The table is a per-key security decision, so it gets an exhaustive sweep
@@ -2352,10 +2404,10 @@ mod tests {
             (K::SessionTrustClass, AbsentFloor::LowerScopeStands),
             (K::BranchPreCreate, AbsentFloor::LowerScopeStands),
             (K::BranchPostCreate, AbsentFloor::LowerScopeStands),
-            (K::ExtrasDefault, AbsentFloor::LowerScopeStands),
-            (K::ExtrasTrustUnsigned, AbsentFloor::LowerScopeStands),
+            (K::ExtensionsDefault, AbsentFloor::LowerScopeStands),
+            (K::ExtensionsTrustUnsigned, AbsentFloor::LowerScopeStands),
             (
-                K::ExtrasTrustRequireSignature,
+                K::ExtensionsTrustRequireSignature,
                 AbsentFloor::LowerScopeStands,
             ),
             (

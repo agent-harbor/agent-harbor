@@ -98,9 +98,14 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// ([`validate_real_hosted_task_wait_events_posture`]). The execution profile
 /// relations (published revisions, bindings, binding revisions) are immutable
 /// history: SELECT and INSERT only, and their text keys have no sequence; so
-/// are the execution contracts admission persists before dispatch.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 12] = [
+/// are the execution contracts admission persists before dispatch. Binding
+/// budgets are set, topped up and removed by their routes (all four
+/// privileges); conversation dispatches advance through their states and are
+/// never deleted (no DELETE). Neither has a sequence.
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
+    ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
+    ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
     ("drafts", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("events", "SELECT", ""),
     ("execution_contracts", "INSERT,SELECT", ""),
@@ -3650,6 +3655,27 @@ async fn validate_real_hosted_ported_background_worker(
     Ok(())
 }
 
+/// The file a SQLite `database_path` names (`/path/db.sqlite`,
+/// `sqlite:/path/db.sqlite`, `sqlite:///path/db.sqlite?mode=rwc`), or `None`
+/// for an in-memory or PostgreSQL database — nothing another process could
+/// open.
+fn sqlite_database_file(database_path: &str) -> Option<std::path::PathBuf> {
+    let trimmed = database_path.trim();
+    if trimmed.is_empty()
+        || trimmed == ":memory:"
+        || trimmed.starts_with("postgres:")
+        || trimmed.starts_with("postgresql:")
+    {
+        return None;
+    }
+    let path = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
+    let path = path.split('?').next().unwrap_or(path);
+    (!path.is_empty() && path != ":memory:").then(|| std::path::PathBuf::from(path))
+}
+
 fn background_database_path(config: &ServerConfig, real_hosted: bool) -> Result<&str> {
     if real_hosted {
         config.platform.worker_database_url.as_deref().ok_or_else(|| {
@@ -3733,12 +3759,61 @@ async fn build_enrollment_service(
     }
 }
 
+/// How [`DefaultServerDependencies::build`] wires the instance.
+struct BuildOptions {
+    /// Whether the task executor runs. A read-only replay server must not pick
+    /// up queued persisted sessions.
+    start_executor: bool,
+    /// Test-support seam into the executor's launches.
+    #[cfg(feature = "test-support")]
+    launch_probe: Option<Arc<dyn crate::launch_fence::LaunchProbe>>,
+}
+
+impl BuildOptions {
+    fn serving() -> Self {
+        Self {
+            start_executor: true,
+            #[cfg(feature = "test-support")]
+            launch_probe: None,
+        }
+    }
+
+    fn read_only() -> Self {
+        Self {
+            start_executor: false,
+            ..Self::serving()
+        }
+    }
+}
+
+/// The future of [`DefaultServerDependencies::build`], on the heap.
+///
+/// Awaited unboxed, `build`'s state machine would be embedded in its caller's
+/// future and in its caller's caller's, and in an unoptimized build each of
+/// their poll frames keeps stack slots for it as well. Server start-up is
+/// already deep (see [`crate::server::ServerFuture`]), so every public
+/// constructor returns this boxed future and its callers hold only a pointer.
+type BuildFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<DefaultServerDependencies>> + Send>>;
+
 impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
-    pub fn new(
+    pub fn new(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::serving())
+    }
+
+    /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
+    /// the task executor (tests that stop or cancel a session at a chosen
+    /// point of its launch only).
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn new_with_launch_probe(
         config: ServerConfig,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'static>> {
-        Box::pin(async move { Self::build(config, true).await })
+        probe: Arc<dyn crate::launch_fence::LaunchProbe>,
+    ) -> BuildFuture {
+        let mut options = BuildOptions::serving();
+        options.launch_probe = Some(probe);
+        Self::build_boxed(config, options)
     }
 
     /// Build dependencies for read-only replay/inspection.
@@ -3746,11 +3821,17 @@ impl DefaultServerDependencies {
     /// This wires the same database and session-store stack as `new()`, but does
     /// not start the task executor. Historical replay servers must not pick up
     /// queued persisted sessions and execute them as fresh work.
-    pub async fn new_read_only(config: ServerConfig) -> Result<Self> {
-        Self::build(config, false).await
+    pub fn new_read_only(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::read_only())
     }
 
-    async fn build(config: ServerConfig, start_executor: bool) -> Result<Self> {
+    /// [`Self::build`] behind a pointer ([`BuildFuture`]).
+    fn build_boxed(config: ServerConfig, options: BuildOptions) -> BuildFuture {
+        Box::pin(Self::build(config, options))
+    }
+
+    async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
+        let start_executor = options.start_executor;
         // Notification-Routing A.1 wires its own SqlitePool against the
         // same database URL (sqlite only — postgres support lands later).
         // Captured here so we can build the store after the main DB.
@@ -4196,23 +4277,27 @@ impl DefaultServerDependencies {
                     None,
                 ),
             );
-            let task_executor = Arc::new(
-                build_default_task_executor(
-                    Arc::clone(&background_db),
-                    Arc::clone(&background_session_store),
-                    &config,
-                    background_database_path,
-                    Arc::clone(&branch_maintenance_service),
-                )
-                // Admission reads (the session's contract, and the grants it is
-                // re-authorized against at dispatch) run in the session's org's
-                // signed REQUEST transaction: on a real hosted cell
-                // `background_db` is the worker login, which holds no grant on
-                // `execution_contracts`, `workspaces` or `team_members`.
-                .with_admission_database(Arc::clone(&db))
-                .with_handoff_feedback_relay(feedback_relay)
-                .with_side_effects(Arc::clone(&side_effects)),
-            );
+            let task_executor = build_default_task_executor(
+                Arc::clone(&background_db),
+                Arc::clone(&background_session_store),
+                &config,
+                background_database_path,
+                Arc::clone(&branch_maintenance_service),
+            )
+            // Admission reads (the session's contract, and the grants it is
+            // re-authorized against at dispatch) run in the session's org's
+            // signed REQUEST transaction: on a real hosted cell
+            // `background_db` is the worker login, which holds no grant on
+            // `execution_contracts`, `workspaces` or `team_members`.
+            .with_admission_database(Arc::clone(&db))
+            .with_handoff_feedback_relay(feedback_relay)
+            .with_side_effects(Arc::clone(&side_effects));
+            #[cfg(feature = "test-support")]
+            let task_executor = match options.launch_probe {
+                Some(probe) => task_executor.with_launch_probe(probe),
+                None => task_executor,
+            };
+            let task_executor = Arc::new(task_executor);
             let executor_abort_handle = task_executor.start();
             let task_controller: Arc<dyn TaskController> = task_executor.clone();
             (Some(task_controller), Some(executor_abort_handle))
@@ -4756,7 +4841,8 @@ fn build_default_task_executor(
     .with_operation_execution(
         Arc::new(config.operations.clone()),
         config.operation_execution_lease,
-    );
+    )
+    .with_session_database(sqlite_database_file(background_database_path));
     let executor = match config.execution.max_concurrent_sessions {
         Some(max) => executor.with_max_concurrent_tasks(max),
         None => executor,
@@ -5422,6 +5508,35 @@ mod tests {
         Mutex,
         atomic::{AtomicBool, Ordering},
     };
+
+    /// The executor hands a session's recorder the server's session database
+    /// only when it is a file: a SQLite path in any of its spellings, never an
+    /// in-memory or PostgreSQL database.
+    #[test]
+    fn sqlite_database_file_names_only_a_file() {
+        for (path, file) in [
+            ("/srv/ah/daemon.sqlite", Some("/srv/ah/daemon.sqlite")),
+            (
+                "sqlite:/srv/ah/daemon.sqlite",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (
+                "sqlite:///srv/ah/daemon.sqlite?mode=rwc",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (":memory:", None),
+            ("sqlite::memory:", None),
+            ("postgres://worker@db/ah", None),
+            ("postgresql://worker@db/ah", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                sqlite_database_file(path),
+                file.map(std::path::PathBuf::from),
+                "{path}"
+            );
+        }
+    }
 
     struct TestLog {
         path: PathBuf,
@@ -6099,6 +6214,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(4),
             recording_frame(4, &running),
         )
@@ -6116,6 +6232,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             Json(RecordingFinalizeRequest { final_event_seq: 4 }),
         )
         .await
@@ -6136,6 +6253,7 @@ mod tests {
             Extension(tenant),
             State(state),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(5),
             recording_frame(5, &SessionEvent::status(SessionStatus::Running, 4)),
         )

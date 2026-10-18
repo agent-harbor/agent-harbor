@@ -1184,7 +1184,7 @@ function ExtrasSettings() {
         <h2 class="text-lg font-bold text-heading">Extras</h2>
         <p class="mt-1 text-sm text-secondary">
           Manage the default Extras applied to new tasks. Adds and removes edit the user-scoped{' '}
-          <code>[extras] default</code> set.
+          <code>[extensions] default</code> set.
         </p>
       </div>
 

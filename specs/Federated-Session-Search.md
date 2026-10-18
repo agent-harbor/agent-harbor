@@ -1,7 +1,7 @@
 ---
 title: Federated Session Search and Native Session Ingestion
 status: Draft
-last_updated: 2026-09-25
+last_updated: 2026-10-17
 ---
 
 # Federated Session Search and Native Session Ingestion
@@ -20,7 +20,7 @@ All native search hits delivered—whether originating from the local workstatio
 | Component                                                 | Status | Notes                                                                                            |
 | --------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------ |
 | Native Format Watchers & Parsers (`ah-agents`)            | ✓      | Watchers exist for Claude Code, Codex, OpenCode, Gemini, Goose, Grok, Qwen, Copilot, AntiGravity |
-| Native Session File CLI (`ah session-file`)               | ✓      | Local path-based inspection, list, and conversion                                                |
+| Native Session File CLI (`ah session-file`)               | ✓      | Inspect, list, convert, `ah session migrate` ([spec](Native-Session-Migration.md))               |
 | Local Node Native Session Scanner                         | ☐      | Planned (Ripgrep/metadata indexer over local `~/.claude`, `~/.codex`, etc.)                      |
 | Server-to-Executor Fan-out RPC                            | ☐      | Planned (`SearchNativeSessionsRequest` over executor QUIC/gRPC)                                  |
 | Executor Native Session Scanner                           | ☐      | Planned (Reuses local scanner across enrolled fleet executors)                                   |
@@ -211,7 +211,7 @@ Every node in Agent Harbor—whether the local developer workstation running the
 | **Grok (xAI)**         | `~/.grok/sessions/*.jsonl`                                                        | JSONL         |
 | **Qwen Code**          | `~/.qwen/sessions/*.jsonl`                                                        | JSONL         |
 | **GitHub Copilot CLI** | `~/.copilot/session-state/*.json`                                                 | JSON          |
-| **AntiGravity**        | `~/.gemini/antigravity-cli/brain/*/transcript.jsonl`                              | JSONL         |
+| **AntiGravity**        | `~/.gemini/antigravity{,-cli}/brain/*/…/transcript{_full,}.jsonl`                 | JSONL         |
 | **Cursor CLI**         | `~/.cursor/sessions/`<br>`<repo>/.cursor/`                                        | JSON          |
 
 ### 4.1 Format-Optimized Search Strategies
@@ -232,8 +232,8 @@ Local search (and executor search) is tailored to the exact storage format of ea
    - Uses a memory-mapped, buffer-efficient line scanner that targets `"text"`, `"content"`, `"name"`, and `"prompt"` JSON properties.
    - Fast short-circuit: stops evaluating a line once a match is found and extracts snippet context.
 4. **AntiGravity Transcripts**:
-   - Scans `~/.gemini/antigravity-cli/brain/*/transcript.jsonl`.
-   - Reads compact `transcript.jsonl` matching user turns and planner responses, reading `transcript_full.jsonl` only when hit snippets require expansion.
+   - Scans `<root>/brain/*/.system_generated/logs/transcript.jsonl` under both data roots, `~/.gemini/antigravity` (written with `--app_data_dir=antigravity`) and `~/.gemini/antigravity-cli` (where `brain/<id>` may be a symlink into the former), reporting each conversation once.
+   - Reads compact `transcript.jsonl` matching user turns and planner responses, reading `transcript_full.jsonl` only when hit snippets require expansion. Conversion, inspection and migration always resolve to `transcript_full.jsonl` when it exists, since `transcript.jsonl` elides long fields ([Native-Session-Migration.md](Native-Session-Migration.md) R1).
 5. **Gemini CLI, GitHub Copilot, Cursor (JSON)**:
    - Scans session files in `~/.gemini/history/`, `~/.copilot/session-state/`, `~/.cursor/sessions/`.
    - Targets message arrays and user interaction objects.

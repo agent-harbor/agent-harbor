@@ -55,7 +55,7 @@
 
 * Related
 
-  - =issues/2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody.org=
+  - issue =2026-10-12-a-recorded-launch-inside-an-ah-sandbox-refuses-its-socket-because-root-is-owned-by-nobody=, fixed in =8ecab3b70b=
     — why this was tried: inside an AH sandbox the recorded path cannot run at all, and
     =--no-record= is the obvious workaround, which then never settles.
 

@@ -1839,6 +1839,151 @@
           }
         }
       },
+      "BindingLedger": {
+        "type": "object",
+        "description": "`GET /api/v1/binding-budgets/{binding}`: the ceiling, what the binding's\ntasks spent (children included), and what is still unfinished.",
+        "required": [
+          "binding",
+          "unit",
+          "spent",
+          "childSpent",
+          "exhausted",
+          "unpricedSessions",
+          "tasks",
+          "unfinishedObligations"
+        ],
+        "properties": {
+          "binding": {
+            "type": "string",
+            "description": "The binding."
+          },
+          "childSpent": {
+            "type": "number",
+            "format": "double",
+            "description": "What child sessions spent (included in `spent`)."
+          },
+          "exhausted": {
+            "type": "boolean",
+            "description": "Whether further launches are refused (`remaining <= 0`)."
+          },
+          "remaining": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`total - spent`; absent without a ceiling."
+          },
+          "spent": {
+            "type": "number",
+            "format": "double",
+            "description": "What every session of every task spent."
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BindingLedgerTask"
+            },
+            "description": "The binding's tasks, oldest first."
+          },
+          "total": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "The ceiling; absent when the binding has none."
+          },
+          "unfinishedObligations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnfinishedObligation"
+            },
+            "description": "Sessions of the binding's tasks that have not finished."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetUnit",
+            "description": "The unit of every amount."
+          },
+          "unpricedSessions": {
+            "type": "integer",
+            "description": "Sessions whose usage could not be priced in the unit.",
+            "minimum": 0
+          }
+        }
+      },
+      "BindingLedgerSession": {
+        "type": "object",
+        "description": "One session of a binding's task, as the ledger counts it.",
+        "required": [
+          "sessionId",
+          "status",
+          "child",
+          "spent",
+          "terminal"
+        ],
+        "properties": {
+          "child": {
+            "type": "boolean",
+            "description": "Whether it is a child session (an SDK sub-session or an operation's\nsession) rather than the task's own."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session."
+          },
+          "spent": {
+            "type": "number",
+            "format": "double",
+            "description": "What it spent, in the ledger's unit."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus",
+            "description": "Its status."
+          },
+          "terminal": {
+            "type": "boolean",
+            "description": "Whether it has finished, as far as spend is concerned."
+          }
+        }
+      },
+      "BindingLedgerTask": {
+        "type": "object",
+        "description": "One task a binding admitted, with its sessions.",
+        "required": [
+          "taskId",
+          "contractId",
+          "spent",
+          "childSpent",
+          "sessions"
+        ],
+        "properties": {
+          "childSpent": {
+            "type": "number",
+            "format": "double",
+            "description": "What its children spent (included in `spent`)."
+          },
+          "contractId": {
+            "type": "string",
+            "description": "The contract it was admitted under."
+          },
+          "sessions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BindingLedgerSession"
+            },
+            "description": "Its sessions."
+          },
+          "spent": {
+            "type": "number",
+            "format": "double",
+            "description": "What its sessions spent, children included."
+          },
+          "taskId": {
+            "type": "string",
+            "description": "The task."
+          }
+        }
+      },
       "BranchFsConflictMetadata": {
         "type": "object",
         "description": "Current-vs-expected metadata used in stale BranchFS write failures.",
@@ -2893,6 +3038,128 @@
           }
         }
       },
+      "ConversationDispatch": {
+        "type": "object",
+        "description": "One inbound conversation message dispatched onto task creation.",
+        "required": [
+          "id",
+          "channelId",
+          "channelType",
+          "conversationId",
+          "seq",
+          "approval",
+          "state",
+          "createdAt"
+        ],
+        "properties": {
+          "approval": {
+            "type": "string",
+            "description": "`autonomous`, or `draft` (a reply waits for approval)."
+          },
+          "channelId": {
+            "type": "string",
+            "description": "The channel that received the message and posts its reply: its\n`channels` row (`/api/v1/manager/channels/{id}`), or the channel type\nof a registration that has none. Its binding is\n`conversation:<channelId>`."
+          },
+          "channelType": {
+            "type": "string",
+            "description": "The network (`telegram`, `email`, …)."
+          },
+          "conversationId": {
+            "type": "string",
+            "description": "The conversation on that network, as this channel sees it."
+          },
+          "createdAt": {
+            "type": "string",
+            "description": "When the message was dispatched."
+          },
+          "decidedBy": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who approved or rejected the draft."
+          },
+          "deliveredAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the reply was delivered."
+          },
+          "id": {
+            "type": "string",
+            "description": "`cdp_…`."
+          },
+          "outboundMessageId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The receipt of the delivered reply: its `channel_messages` row."
+          },
+          "refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why admission refused the task."
+          },
+          "reply": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reply (the task's answer, or the refusal)."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Its position in the conversation: replies are delivered in this order."
+          },
+          "state": {
+            "$ref": "#/components/schemas/ConversationDispatchState",
+            "description": "Where it is."
+          },
+          "taskId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task the message created."
+          }
+        }
+      },
+      "ConversationDispatchList": {
+        "type": "object",
+        "description": "`GET /api/v1/conversation-dispatches`.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConversationDispatch"
+            },
+            "description": "The dispatches, oldest first."
+          }
+        }
+      },
+      "ConversationDispatchState": {
+        "type": "string",
+        "description": "Where a conversation dispatch is.",
+        "enum": [
+          "launching",
+          "running",
+          "refused",
+          "ready",
+          "draft",
+          "approved",
+          "rejected",
+          "delivered"
+        ]
+      },
       "ConversationExportQuery": {
         "type": "object",
         "description": "Query parameters for conversation export",
@@ -3597,7 +3864,7 @@
               },
               {
                 "$ref": "#/components/schemas/ExtrasRequest",
-                "description": "Per-task Extra overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extra overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extras] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Extras.md`.\n\nExample:\n```json\n{\n  \"extras\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
+                "description": "Per-task Extra overrides (`--with` / `--without`).\n\nThe REST surface of the launch-time Extra overrides. Carries `with` /\n`without` reference lists, resolved on the executor after the layered\n`[extensions] default` merges under the monotonic policy floor. Omitting it\n(serde default) falls through to the layered defaults. See\n`specs/Extras.md`.\n\nExample:\n```json\n{\n  \"extras\": { \"with\": [\"figma-wireframing\"], \"without\": [\"spec-review\"] }\n}\n```"
               }
             ]
           },
@@ -4069,7 +4336,8 @@
           "credential-not-released",
           "grant-revoked",
           "not-authorized",
-          "disjoint-repository-llm-policy"
+          "disjoint-repository-llm-policy",
+          "binding-budget-exhausted"
         ]
       },
       "DiagnosticSeverity": {
@@ -4826,6 +5094,13 @@
           "createdAt"
         ],
         "properties": {
+          "binding": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The binding that started the launch (`schedule:<id>`,\n`conversation:<channel-id>`), inherited by every\nchild launch; its budget ledger counts the launch\n(`specs/Execution-Profiles.md` § \"Binding budgets\")."
+          },
           "caller": {
             "$ref": "#/components/schemas/LaunchCaller",
             "description": "Who launched."
@@ -4931,6 +5206,17 @@
             "type": "boolean",
             "description": "Whether the contract has no error diagnostic."
           },
+          "llmPolicy": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ContractLlmPolicy",
+                "description": "The repository LLM policy the preview resolved (`RAR6`): the governed\nrepositories, the intersected providers and accounts, and the account a\nlaunch would bind. `None` when no policy applies, or when the caller\nreported no account inventory -- without this field a server-side\nresolution is invisible to the caller that asked for it."
+              }
+            ]
+          },
           "origins": {
             "type": "object",
             "description": "Every resolved field's origins (several for grants and narrowed\nfields, which every contributing layer constrains).",
@@ -4990,6 +5276,16 @@
         "type": "object",
         "description": "`POST /api/v1/execution-profiles/preview`.",
         "properties": {
+          "configuredAccounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PreviewConfiguredAccount"
+            },
+            "description": "The caller's configured credential accounts (`RAR6`), so the preview can\nresolve the repository LLM policy the server cannot see by itself.\n\nLabels only, never secret material. Omitted or empty leaves the policy\nunresolved, as before: with no inventory no account could be bound and\nevery governed repository would read as refused.\n\nNote that this struct is `deny_unknown_fields`, so a client that sends\nthis to a server predating it is refused rather than silently ignored."
+          },
           "launch": {
             "oneOf": [
               {
@@ -5597,7 +5893,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The resulting `[extras] default` list at the edited scope."
+            "description": "The resulting `[extensions] default` list at the edited scope."
           },
           "floorWarning": {
             "type": [
@@ -5618,7 +5914,7 @@
       },
       "ExtrasRequest": {
         "type": "object",
-        "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extras] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{\n  \"with\": [\n    \"figma-wireframing\",\n    { \"name\": \"repo-stats\", \"version\": \"1.2.0\", \"options\": { \"window\": \"30d\" } }\n  ],\n  \"without\": [\"spec-review\"]\n}\n```\n\nEach `with` entry is either a bare `name[@version]` string (the shorthand,\npreserved for backward compatibility) or a structured selector carrying an\nexplicit `name`, an optional `version`, and an optional per-task `options`\nmap (EX13). The per-task option map layers OVER the resolved scope options\nfor that one task (EX12 override layering).",
+        "description": "Per-task Extra overrides — the REST surface of the `--with` / `--without`\nlaunch flags (`specs/Extras.md` §\"Layering, Defaults & Per-Task\nOverrides\").\n\nCarried on `CreateTaskRequest.extras`. Resolved on the executor **after** the\nlayered `[extensions] default` merges (and passes through the monotonic policy\nfloor): `effective = (layered_default ∪ with) \\ without`. Omitting the field\n(serde default) falls through to the layered defaults, exactly as\n`manager.autoAnswer` is carried and defaulted.\n\n## Example JSON\n```json\n{\n  \"with\": [\n    \"figma-wireframing\",\n    { \"name\": \"repo-stats\", \"version\": \"1.2.0\", \"options\": { \"window\": \"30d\" } }\n  ],\n  \"without\": [\"spec-review\"]\n}\n```\n\nEach `with` entry is either a bare `name[@version]` string (the shorthand,\npreserved for backward compatibility) or a structured selector carrying an\nexplicit `name`, an optional `version`, and an optional per-task `options`\nmap (EX13). The per-task option map layers OVER the resolved scope options\nfor that one task (EX12 override layering).",
         "properties": {
           "roles": {
             "type": "object",
@@ -7207,7 +7503,8 @@
           "schedule",
           "delegated-agent",
           "sub-session",
-          "operation"
+          "operation",
+          "conversation"
         ]
       },
       "LaunchExecutionProfile": {
@@ -8995,6 +9292,32 @@
           }
         }
       },
+      "PreviewConfiguredAccount": {
+        "type": "object",
+        "description": "One credential account a preview caller reports (`RAR6`): the agent\nspelling, the account label, and the upstream provider when the caller\nknows it. Deliberately not a credential -- nothing here can authenticate.",
+        "required": [
+          "agent",
+          "name"
+        ],
+        "properties": {
+          "agent": {
+            "type": "string",
+            "description": "The agent software spelling (`claude`, `codex`, …) that qualifies the\naccount token (`claude:company-a`)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The account label."
+          },
+          "provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The upstream provider, when the caller knows it."
+          }
+        },
+        "additionalProperties": false
+      },
       "PreviewConnections": {
         "type": "object",
         "description": "Connections the run needs.",
@@ -9170,6 +9493,16 @@
         "type": "object",
         "description": "`POST /api/v1/execution-profiles/{name}/publish`.",
         "properties": {
+          "configuredAccounts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/PreviewConfiguredAccount"
+            },
+            "description": "The caller's configured credential accounts (`RAR6`), as on\n[`ExecutionProfilePreviewRequest::configured_accounts`]: labels only, so\nthe published contract's repository LLM policy resolves against the same\ninventory a preview would."
+          },
           "workspace": {
             "type": [
               "string",
@@ -9231,6 +9564,25 @@
             "description": "The signed version identity (`name@version+blake3:hash`)."
           }
         }
+      },
+      "PutBindingBudgetRequest": {
+        "type": "object",
+        "description": "`PUT /api/v1/binding-budgets/{binding}`: set (or top up) a binding's\nlifetime spend ceiling.",
+        "required": [
+          "total"
+        ],
+        "properties": {
+          "total": {
+            "type": "number",
+            "format": "double",
+            "description": "The ceiling, positive. Raising it is the top-up."
+          },
+          "unit": {
+            "$ref": "#/components/schemas/BudgetUnit",
+            "description": "What the ceiling counts (`tokens` by default)."
+          }
+        },
+        "additionalProperties": false
       },
       "ReclaimSessionFsSnapshotsRequest": {
         "type": "object",
@@ -17737,6 +18089,34 @@
           "status": {
             "$ref": "#/components/schemas/LoginStatus",
             "description": "New status."
+          }
+        }
+      },
+      "UnfinishedObligation": {
+        "type": "object",
+        "description": "Work a binding admitted that has not finished: it keeps running when the\nbudget is exhausted (the failure mode is \"the next launch is refused\",\nnever \"the running work is killed\"), and it stays listed here so an\noperator can see what is still owed.",
+        "required": [
+          "taskId",
+          "sessionId",
+          "status",
+          "child"
+        ],
+        "properties": {
+          "child": {
+            "type": "boolean",
+            "description": "Whether it is a child session."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The unfinished session."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus",
+            "description": "Its status."
+          },
+          "taskId": {
+            "type": "string",
+            "description": "The task."
           }
         }
       },

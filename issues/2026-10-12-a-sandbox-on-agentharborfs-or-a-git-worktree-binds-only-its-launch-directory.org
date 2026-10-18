@@ -11,7 +11,7 @@
 * Observed
 
   The closed issue
-  =2026-10-12-a-sandbox-snapshots-only-its-launch-directory-so-a-repository-whose-git-dir-lies-outside-it-breaks=
+  =2026-10-12-a-sandbox-snapshots-only-its-launch-directory-so-a-repository-whose-git-dir-lies-outside-it-breaks=, fixed in =927b693b31=
   is fixed for ZFS and Btrfs: the snapshot is bound at its dataset root, so a
   =.git= link into =../.repo= and the repository's siblings are the snapshot's
   copies. Its inferred half remains for the other providers. An AgentHarborFS

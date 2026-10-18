@@ -138,6 +138,14 @@ pub struct ScoringConfig {
 
     /// Number of consecutive zero-activity samples to indicate a stall.
     pub stall_sample_threshold: usize,
+
+    /// Progress score below which a command is diagnosed rather than given
+    /// a short extension (`[anti_halting.timeouts] stuck_threshold`). `None`
+    /// is half of [`Self::progress_threshold`], the decision's calibrated
+    /// band; scores between this and `progress_threshold` are marginal
+    /// progress.
+    #[serde(default)]
+    pub stuck_threshold: Option<f64>,
 }
 
 impl Default for ScoringConfig {
@@ -154,6 +162,7 @@ impl Default for ScoringConfig {
             busyloop_syscall_threshold: 100,
             stable_stack_threshold: 3,
             stall_sample_threshold: 3,
+            stuck_threshold: None,
         }
     }
 }

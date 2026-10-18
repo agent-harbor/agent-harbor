@@ -7,7 +7,7 @@
 //! This drives the **real `ah` binary end-to-end** so the production launch
 //! path (`AgentStartArgs::run` → `apply_launch_extras`) performs the full
 //! EX4a machinery for real: resolve the effective Extra set from the layered
-//! `[extras] default` config under the EX3 monotonic floor, materialize the
+//! `[extensions] default` config under the EX3 monotonic floor, materialize the
 //! per-agent native artifacts on the local executor, inject the `figma-pat`
 //! vault credential into the launched agent's session sandbox, record
 //! effective-set provenance, and (finally) launch a **real agent** whose LLM
@@ -20,7 +20,7 @@
 //!    `$AH_HOME/extras/` — a skill + the hermetic stdio fixture MCP server
 //!    (`extras_fixture_mcp`, advertising `extras_fixture_probe`) + a
 //!    `figma-pat` credential injected as env `FIGMA_API_KEY`. It is configured
-//!    as a **trusted user-scope default** (`[extras] default` in
+//!    as a **trusted user-scope default** (`[extensions] default` in
 //!    `$AH_HOME/config.toml`) — a privileged, credential-bearing Extra can only
 //!    be a default at a trusted scope; a repo/workspace scope self-granting it
 //!    is clamped by the EX3 monotonic floor (that fail-closed guarantee is
@@ -151,7 +151,7 @@ use tracing::info;
 /// signal that the materialized skill (not something else) surfaced.
 const FIXTURE_SKILL_NAME: &str = "extras-fixture-skill-ex4b";
 
-/// The Extra's name (its store directory + the `[extras] default` reference).
+/// The Extra's name (its store directory + the `[extensions] default` reference).
 const EXTRA_NAME: &str = "figma-wireframing";
 
 /// The sealed figma-pat secret. Distinctive so a repo-tree grep is meaningful.
@@ -432,7 +432,7 @@ fn tree_contains_secret(root: &Path, secret: &str) -> bool {
 
 /// Drive one real `ah <agent>` launch end-to-end through the proxy and return
 /// the captured LLM request bodies. `ah_home` carries the extras store, the
-/// vault, and the user-scope `[extras] default`. `without` requests
+/// vault, and the user-scope `[extensions] default`. `without` requests
 /// `--without <EXTRA_NAME>`.
 async fn drive_ah_launch(
     agent: AgentType,
@@ -574,7 +574,7 @@ async fn run_cell(agent: AgentType, mcp_bin: &Path, surface: CellSurface) -> Res
     // --- Trusted user-scope default (survives the monotonic floor) ---
     std::fs::write(
         ah_home.join("config.toml"),
-        format!("[extras]\ndefault = [\"{EXTRA_NAME}\"]\n"),
+        format!("[extensions]\ndefault = [\"{EXTRA_NAME}\"]\n"),
     )
     .context("write user config")?;
 

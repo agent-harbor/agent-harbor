@@ -3129,7 +3129,7 @@ pub(super) fn deferred_unlink_via_daemon(
 // account for every kernel32 duplication twice (two announcements, two
 // close-source drops). Until 2026-10-07 the hook was on `DuplicateHandle`
 // only, and a duplication through `NtDuplicateObject` left the map stale
-// (`issues/2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map.md`).
+// (issue `2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map`, fixed in `a755c24c41`).
 stackable_hooks::hook! {
     unsafe fn NtDuplicateObject(
         SourceProcessHandle: HANDLE,
@@ -3363,7 +3363,7 @@ mod tests {
     /// `MOVEFILE_REPLACE_EXISTING`; the C runtime's `rename`
     /// (`MOVEFILE_COPY_ALLOWED`) and `MoveFileW` (no flags) may not. Until
     /// 2026-10-07 the hooks dropped the flags and every move replaced
-    /// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+    /// (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`).
     #[test]
     fn a_move_replaces_only_with_movefile_replace_existing() {
         const MOVEFILE_COPY_ALLOWED: u32 = 0x2;
@@ -3494,8 +3494,8 @@ mod tests {
     /// `DUPLICATE_CLOSE_SOURCE` — through `DuplicateHandle` or directly
     /// through `NtDuplicateObject` — leaves no entry at its value, and an
     /// object opened there later is not taken for it
-    /// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`,
-    /// `issues/2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map.md`).
+    /// (issue `2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map`, fixed in `2873ec5119`,
+    /// issue `2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map`, fixed in `a755c24c41`).
     #[test]
     fn a_handle_moved_away_with_close_source_leaves_no_entry() {
         for (api, move_with) in DUPLICATORS {
@@ -3807,7 +3807,7 @@ mod tests {
     /// hook passed only `dwFileFlags`, so a file it created had none of the
     /// attributes it asked for and a hidden file could not be replaced by a
     /// `CreateFile2` naming it hidden
-    /// (`issues/2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes.org`).
+    /// (issue `2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes`, fixed in `a484de5629`).
     /// And a `dwSize` smaller than the structure fails
     /// `ERROR_INVALID_PARAMETER`, as `CreateFile2` fails it.
     #[test]
@@ -3890,7 +3890,7 @@ mod tests {
 
     /// `CreateFileW`'s last-error value on success: `ERROR_ALREADY_EXISTS`
     /// exactly when `CREATE_ALWAYS` or `OPEN_ALWAYS` found the file, zero
-    /// otherwise (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`:
+    /// otherwise (issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`:
     /// the shim set no value on success).
     #[test]
     fn a_successful_open_reports_whether_it_found_the_file() {
@@ -4247,7 +4247,7 @@ mod tests {
     /// asked for a non-directory (`opens_a_directory_as_a_file`): every C
     /// runtime open of a workspace directory succeeded, where the host
     /// refuses it `EACCES` / `ERROR_ACCESS_DENIED`
-    /// (`issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`).
+    /// (issue `2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity`, fixed in `02611dea4f`).
     #[test]
     fn a_directory_is_not_opened_as_a_file() {
         let reply =
@@ -4276,7 +4276,7 @@ mod tests {
     /// the open asked for of the handle: inheritability and removal at the
     /// last close. msvcrt.dll's `_open` / `_wopen` reached the daemon through
     /// a route of their own that recorded no identity and no delete-on-close
-    /// (`issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`).
+    /// (issue `2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity`, fixed in `02611dea4f`).
     #[test]
     fn a_forwarded_open_records_everything_its_reply_says() {
         use super::super::handle_map::HandleKind;

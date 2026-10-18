@@ -151,9 +151,26 @@ pub struct BoundServer {
     product_worker_pool: sqlx::AnyPool,
 }
 
+/// A [`Server`] construction or bind step, on the heap.
+///
+/// Building a server is deep in an unoptimized build: the boot `async fn`,
+/// `build_app` and the axum/tower layering under it take close to a megabyte
+/// of stack (measured October 2026). On top of that, every caller's poll
+/// frame keeps stack slots for each future it awaits, a few hundred kilobytes
+/// per test helper or test body that awaits these steps inline. Tests that
+/// start servers from their body on a 2 MiB test thread overflowed it. These
+/// steps therefore hand their callers a pointer instead of a state machine to
+/// embed, like [`DefaultServerDependencies::new`].
+pub type ServerFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ServerResult<T>> + Send>>;
+
 impl Server {
     /// Create a new server instance
-    pub async fn new(config: ServerConfig) -> ServerResult<Self> {
+    pub fn new(config: ServerConfig) -> ServerFuture<Self> {
+        Box::pin(Self::new_unboxed(config))
+    }
+
+    async fn new_unboxed(config: ServerConfig) -> ServerResult<Self> {
         // Real-hosted credential/config rejection must happen before dependency
         // construction opens the product database. `with_state` repeats the
         // check for callers that inject their own state.
@@ -164,8 +181,12 @@ impl Server {
     }
 
     /// Construct a server from an already-built app state (used for custom dependencies)
-    pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
-        Self::with_state_and_dependency_tasks(config, state, Vec::new()).await
+    pub fn with_state(config: ServerConfig, state: AppState) -> ServerFuture<Self> {
+        Box::pin(Self::with_state_and_dependency_tasks(
+            config,
+            state,
+            Vec::new(),
+        ))
     }
 
     async fn with_state_and_dependency_tasks(
@@ -508,24 +529,20 @@ impl Server {
             let pool = state.background_db.pool().clone();
             // Phase F.13: attach the system-task handler so the
             // dispatcher routes audit-log-reap sentinel payloads to the
-            // in-process reaper instead of POSTing to /api/v1/tasks.
+            // in-process reaper.
             let system_task_handler: std::sync::Arc<
                 dyn ah_scheduled_tasks_runtime::fire_dispatcher::SystemTaskHandler,
             > = std::sync::Arc::new(
                 crate::scheduled_task_system_handlers::AuditLogReapHandler::new(pool.clone()),
             );
-            let rest_dispatcher = ah_scheduled_tasks_runtime::RestFireDispatcher::new(
-                format!("http://127.0.0.1:{}/api/v1", state.server_port.unwrap_or(0)),
-                None,
-            )
-            .with_system_task_handler(system_task_handler);
-            // WA5: a `Task` target is created through admission in process,
-            // with the occurrence as its caller and idempotency key and the
-            // schedule's `timeout_secs` as its `max-runtime`.
-            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(
-                state.clone(),
-                rest_dispatcher,
-            );
+            // WA5: every target is dispatched in process — a `Task` target
+            // through admission (the occurrence as its caller and
+            // idempotency key, `timeout_secs` as its `max-runtime`), a
+            // delegated-agent inbound through the inbound route's body, a
+            // cancel through the task-cancel route's body. The runner is
+            // spawned before the server binds, so it has no port to call.
+            let dispatcher = crate::scheduled_launch::AdmittingFireDispatcher::new(state.clone())
+                .with_system_task_handler(system_task_handler);
             let clock = ah_scheduled_tasks_runtime::SystemClock::new();
             let cfg = ah_scheduled_tasks_runtime::RunnerConfig {
                 poll_interval: std::time::Duration::from_secs(5),
@@ -623,9 +640,9 @@ impl Server {
     }
 
     /// Replace the per-bot worker [`MessageHandler`] with a custom one
-    /// (production deployments use [`crate::channel_inbound::AckHandler`]
-    /// or [`crate::channel_inbound::RealAgentHandler`]; integration tests
-    /// inject a scripted handler).
+    /// (production deployments use [`crate::channel_inbound::AckHandler`] or
+    /// conversation dispatch, `crate::conversation_dispatch`; integration
+    /// tests inject a scripted handler).
     ///
     /// The handler is stored on the server and applied to every per-bot
     /// worker spawned by [`ah_bot_manager::BotSupervisor`] when
@@ -661,12 +678,20 @@ impl Server {
         auth_config.log_startup_summary();
 
         // Build tenant middleware config
+        // Self-Hosted-Fleet M5: the signer the embedding process shares with
+        // its fleet gateway, else the one derived from the session secret.
+        let recording_upload_tokens =
+            crate::recording_upload_auth::RecordingUploadTokens::for_server(
+                config.recording_upload_tokens.as_ref(),
+                auth_config.jwt_secret.as_deref(),
+            );
         let tenant_config = TenantMiddlewareConfig {
             deployment_mode: config.deployment_mode,
             auth_config,
             hosted_platform: Some(state.hosted_platform.clone()),
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
+            recording_upload_tokens,
         };
         let novnc_tenant_config = tenant_config.clone();
 
@@ -1790,6 +1815,25 @@ impl Server {
                 "/sessions/:id/execution-contract",
                 get(handlers::execution_profiles::get_session_execution_contract),
             )
+            // Binding budgets and conversation dispatch (WA5)
+            .route(
+                "/binding-budgets/:binding",
+                get(handlers::bindings::get_binding_budget)
+                    .put(handlers::bindings::put_binding_budget)
+                    .delete(handlers::bindings::delete_binding_budget),
+            )
+            .route(
+                "/conversation-dispatches",
+                get(handlers::bindings::list_conversation_dispatches),
+            )
+            .route(
+                "/conversation-dispatches/:id/approve",
+                post(handlers::bindings::approve_conversation_dispatch),
+            )
+            .route(
+                "/conversation-dispatches/:id/reject",
+                post(handlers::bindings::reject_conversation_dispatch),
+            )
             // Drafts
             .route("/drafts", get(handlers::drafts::list_drafts))
             .route("/drafts", post(handlers::drafts::create_draft))
@@ -2796,7 +2840,11 @@ impl Server {
     ///
     /// bound.serve().await?;
     /// ```
-    pub async fn bind(mut self) -> ServerResult<BoundServer> {
+    pub fn bind(self) -> ServerFuture<BoundServer> {
+        Box::pin(self.bind_unboxed())
+    }
+
+    async fn bind_unboxed(mut self) -> ServerResult<BoundServer> {
         let addr = self.config.bind_addr;
         info!("Binding server to {}", addr);
 
@@ -2845,7 +2893,14 @@ impl Server {
     /// must discover the concrete address before constructing the server. The
     /// configured address must exactly match the listener so security and URL
     /// derivation never describe a different interface than the one served.
-    pub async fn bind_with_listener(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
+    pub fn bind_with_listener(self, listener: TcpListener) -> ServerFuture<BoundServer> {
+        Box::pin(self.bind_with_listener_unboxed(listener))
+    }
+
+    async fn bind_with_listener_unboxed(
+        mut self,
+        listener: TcpListener,
+    ) -> ServerResult<BoundServer> {
         let configured_addr = self.config.bind_addr;
         let actual_addr = match listener.local_addr() {
             Ok(actual_addr) => actual_addr,
@@ -3923,19 +3978,11 @@ async fn start_bot_supervisor_from_state(
         DefaultHandlerFactory, DispatcherBotFactory, HandlerFactory, StaticHandlerFactory,
     };
     use crate::channel_inbound::PlatformBotHooks;
-    use std::path::PathBuf;
     use std::sync::Arc;
-
-    let workspace_root = config
-        .workspace_root
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
     let handler_factory: Arc<dyn HandlerFactory> = match pending_handler {
         Some(handler) => Arc::new(StaticHandlerFactory(handler)),
-        None => Arc::new(DefaultHandlerFactory {
-            workspace_root: workspace_root.clone(),
-        }),
+        None => Arc::new(DefaultHandlerFactory),
     };
 
     // M2 + M5: build the deep-link onboarding hooks unconditionally so
@@ -4000,7 +4047,9 @@ async fn start_bot_supervisor_from_state(
         handler_factory,
         telegram_api_override: state.platform_telegram_client.clone(),
         telegram_api_per_row: supervisor_per_row,
-        workspace_root,
+        // WA5: a row that names an agent or an execution profile dispatches
+        // its messages onto tasks through this server's admission.
+        conversation_state: Some(state.clone()),
         webhook_inboxes: state.webhook_inboxes.clone(),
     };
 
@@ -4045,10 +4094,9 @@ async fn build_default_chat_dispatcher(
     state: &AppState,
 ) -> Option<crate::channel_inbound::ChannelInboundDispatcher> {
     use crate::channel_inbound::{
-        AckHandler, MessageHandler, PlatformBotHooks, RealAgentHandler, dispatcher_from_state,
+        AckHandler, MessageHandler, PlatformBotHooks, dispatcher_from_state,
     };
     use ah_local_db::{TenantContext, TenantId};
-    use std::path::PathBuf;
 
     // Build a transient ChannelRegistry snapshot from the DB.  This is
     // the same snapshot that built the shared channel_router at startup;
@@ -4119,32 +4167,17 @@ async fn build_default_chat_dispatcher(
         Err(_) => TenantContext::default(),
     };
 
-    // Pick the handler based on the first registration's `agent` field.
-    // Today: one registration → one handler.  Multi-channel-with-different-
-    // agents wiring lands in M3.
-    let workspace_root = config
-        .workspace_root
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let handler: std::sync::Arc<dyn MessageHandler> = registry
-        .channels
-        .values()
-        .find_map(|reg| reg.agent().map(str::to_string))
-        .map(|agent_name| {
-            let agent_workspace = registry
-                .channels
-                .values()
-                .find_map(|reg| reg.workspace().map(PathBuf::from))
-                .unwrap_or_else(|| workspace_root.clone());
-            info!(
-                agent = %agent_name,
-                workspace = %agent_workspace.display(),
-                "chat dispatcher will invoke real agent per message"
-            );
-            std::sync::Arc::new(RealAgentHandler::for_agent(&agent_name, agent_workspace))
-                as std::sync::Arc<dyn MessageHandler>
-        })
-        .unwrap_or_else(|| std::sync::Arc::new(AckHandler) as std::sync::Arc<dyn MessageHandler>);
+    // A registration that names an agent or an execution profile dispatches
+    // its messages onto tasks through admission (WA5 conversation dispatch);
+    // otherwise the bundled acknowledgement handler answers.
+    let conversation_dispatch = registry.channels.values().any(|reg| {
+        reg.agent().is_some()
+            || reg
+                .config
+                .get(crate::conversation_dispatch::EXECUTION_PROFILE_KEY)
+                .is_some_and(|value| !value.trim().is_empty())
+    });
+    let handler: std::sync::Arc<dyn MessageHandler> = std::sync::Arc::new(AckHandler);
 
     // Determine which channel types carry the M2 `purpose = "platform"`
     // marker so the dispatcher knows to route those by binding lookup.
@@ -4167,6 +4200,11 @@ async fn build_default_chat_dispatcher(
         dispatcher_tenant,
         handler,
     )?;
+    let dispatcher = if conversation_dispatch {
+        dispatcher.with_conversation_dispatch(state.clone())
+    } else {
+        dispatcher
+    };
 
     let dispatcher = platform_channel_types
         .iter()

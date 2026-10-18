@@ -27,11 +27,16 @@
 
 * Expected
 
-  The self-hosted runners share their host's /nix/store. The bare-metal
-  runners use the host daemon directly. The GARM guests route every store
-  operation through it with `NIX_REMOTE=daemon`, as infra's
-  `services/garm-incus-runners.nix` (PM2) records. The host manages that
-  store itself. infra's `machines/server/high-mem-server/configuration.nix`
+  The bare-metal runners (`high-mem-server-agent-harbor-00N`,
+  `gpu-server-00N-agent-harbor-00N`) use their host's /nix/store and daemon
+  directly. The `garm-*` guests were meant to as well: infra's
+  `services/garm-incus-runners.nix` (PM2) routed them through the host
+  daemon with `NIX_REMOTE=daemon`. Since the central-GARM cutover they do
+  not. Attempt 1's Linux packages job (116891892951, on `garm-uaccpjievyqx`)
+  installed Nix itself and downloaded 1,933 store paths
+  (metacraft-pm `issues/2026-10-17-central-garm-linux-runners-lost-the-shared-host-build-stores.md`).
+  So today this defect costs the bare-metal runners, and it would cost the
+  guests again once PM2 is restored. The host manages its store itself. infra's `machines/server/high-mem-server/configuration.nix`
   sets a weekly `nix-gc` at `IOSchedulingClass = idle`, with the comment "a
   full walk of a ~400k-path store; never let it compete with CI or the
   Windows guest", and a daemon `min-free`/`max-free` floor of 100/300 GiB.
@@ -41,8 +46,9 @@
 
 * Cause
 
-  `nix-collect-garbage` sends the collection to the daemon, which accepts it
-  from any client and runs it as root at normal priority. `--delete-older-than`
+  On a bare-metal runner, `nix-collect-garbage` sends the collection to the
+  host daemon, which accepts it from any client and runs it as root at
+  normal priority. `--delete-older-than`
   only ages out profile generations. The collection that follows removes every
   unreferenced store path, whatever its age. So every CI and release job ran
   the full-store walk that the host schedules for Sunday at idle priority.
@@ -59,6 +65,9 @@
   This is very likely a large part of why the host ran about 12× slower, but
   the share has not been measured. The host could not be inspected:
   `zahary` has no authorized key on high-mem-server from gpu-server-001.
+  Attempt 2 shows the cost directly: Build Linux packages ran on the
+  bare-metal `high-mem-server-agent-harbor-002` and spent 4h45m (02:19 to
+  07:04 UTC) in this step before building anything.
 
 * Resolution
 

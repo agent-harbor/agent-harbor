@@ -70,6 +70,11 @@ pub struct AttachRequest {
     /// The attaching viewport, which joins the smallest-viewport negotiation.
     pub cols: u16,
     pub rows: u16,
+    /// The client whose credential authenticates the WebSocket upgrade (the
+    /// stored session or catalog API key `--server` resolved to,
+    /// Self-Hosted-Fleet.md §3.5), renewed through it when refused. `None`
+    /// presents no credential (this machine's own daemon).
+    pub client: Option<ah_rest_client::RestClient>,
 }
 
 impl AttachRequest {
@@ -122,16 +127,89 @@ impl AttachRequest {
 /// The first connection is NOT retried. A server that refuses the very first
 /// attach is telling the user something — no such session, not permitted, that
 /// machine is offline — and silently retrying would turn a clear refusal into
-/// a hang.
+/// a hang. The one exception is a refused credential that can be renewed (a
+/// stored session): it is renewed once and the upgrade retried.
 pub async fn connect(request: AttachRequest) -> Result<DuplexStream> {
     let url = request.url()?;
-    let (socket, _) = connect_async(&url)
-        .await
-        .with_context(|| format!("attach to {} at {url}", request.session_id))?;
+    let client = request.client.clone();
+    if let Some(client) = client.as_ref() {
+        client.ensure_fresh_credential().await.map_err(|err| {
+            anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&err))
+        })?;
+    }
+    let socket = match open(&url, client.as_ref()).await {
+        Ok(socket) => socket,
+        Err(err) if is_unauthorized(&err) => {
+            let renewed = match client.as_ref() {
+                Some(client) => client.renew_after_unauthorized().await.map_err(|err| {
+                    anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&err))
+                })?,
+                None => false,
+            };
+            if !renewed {
+                bail!("{}", unauthorized_attach_message(&request));
+            }
+            match open(&url, client.as_ref()).await {
+                Ok(socket) => socket,
+                Err(err) if is_unauthorized(&err) => {
+                    bail!("{}", unauthorized_attach_message(&request))
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("attach to {} at {url}", request.session_id));
+                }
+            }
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("attach to {} at {url}", request.session_id));
+        }
+    };
 
     let (follower_side, pump_side) = tokio::io::duplex(DUPLEX_BUFFER);
-    tokio::spawn(pump(socket, pump_side, url));
+    tokio::spawn(pump(socket, pump_side, url, client));
     Ok(follower_side)
+}
+
+/// Open the terminal WebSocket at `url`, presenting `client`'s current
+/// credential on the upgrade request (Executor-Enrollment.md §3.4: "For
+/// WebSocket, token in `Authorization` header during upgrade").
+async fn open(
+    url: &str,
+    client: Option<&ah_rest_client::RestClient>,
+) -> std::result::Result<Socket, tokio_tungstenite::tungstenite::Error> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let mut request = url.into_client_request()?;
+    if let Some(client) = client {
+        let headers = client.effective_auth().headers().map_err(|err| {
+            tokio_tungstenite::tungstenite::Error::Io(std::io::Error::other(err.to_string()))
+        })?;
+        request.headers_mut().extend(headers);
+    }
+    connect_async(request).await.map(|(socket, _)| socket)
+}
+
+/// Whether the upgrade was refused with `401 Unauthorized`.
+fn is_unauthorized(err: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        err,
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if response.status() == tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED
+    )
+}
+
+/// The message for a refused attach: what was presented and how to fix it.
+fn unauthorized_attach_message(request: &AttachRequest) -> String {
+    let presented = match request.client.as_ref().map(|client| client.effective_auth().method) {
+        None | Some(ah_rest_client::AuthMethod::None) => "no credential was presented",
+        Some(_) => "the credential presented was refused",
+    };
+    format!(
+        "the server at {} refused the attach to {} (HTTP 401 Unauthorized): {presented}. Sign in \
+         with `ah login --server <NAME|URL>`, or give its `[servers.<name>]` entry an \
+         `api_key_file`",
+        request.server.trim_end_matches('/'),
+        request.session_id
+    )
 }
 
 type Socket =
@@ -152,7 +230,12 @@ type Socket =
 /// With the halves owned by uncancellable tasks, the only thing a drop can
 /// interrupt is a WebSocket message, which is framed by the transport and
 /// therefore either arrives whole or not at all.
-async fn pump(socket: Socket, stream: DuplexStream, url: String) {
+async fn pump(
+    socket: Socket,
+    stream: DuplexStream,
+    url: String,
+    client: Option<ah_rest_client::RestClient>,
+) {
     let (mut reader, mut writer) = tokio::io::split(stream);
 
     // Follower → server. Complete frames only: the re-chunking happens here,
@@ -187,7 +270,7 @@ async fn pump(socket: Socket, stream: DuplexStream, url: String) {
 
     let mut socket = socket;
     let mut delay = BASE_RECONNECT_DELAY;
-    loop {
+    'attached: loop {
         match carry(socket, &mut outbound_rx, &inbound_tx).await {
             // The follower side closed: the user detached. Reconnecting would
             // resurrect a terminal they have already left.
@@ -201,10 +284,43 @@ async fn pump(socket: Socket, stream: DuplexStream, url: String) {
         loop {
             tokio::time::sleep(delay).await;
             delay = (delay * 2).min(MAX_RECONNECT_DELAY);
-            if let Ok((reconnected, _)) = connect_async(&url).await {
-                socket = reconnected;
-                delay = BASE_RECONNECT_DELAY;
-                break;
+            match open(&url, client.as_ref()).await {
+                Ok(reconnected) => {
+                    socket = reconnected;
+                    delay = BASE_RECONNECT_DELAY;
+                    break;
+                }
+                // The credential expired while we were away: renew it (a
+                // stored session) and let the next attempt present it. A
+                // credential that cannot be renewed (a refused refresh, a
+                // revoked API key) will never be accepted again: end the
+                // attachment instead of retrying it forever behind a frozen
+                // terminal.
+                Err(err) if is_unauthorized(&err) => {
+                    let renewal = match client.as_ref() {
+                        Some(client) => client
+                            .renew_after_unauthorized()
+                            .await
+                            .map_err(|err| crate::rest_cli::describe_rest_client_error(&err)),
+                        None => Ok(false),
+                    };
+                    match renewal {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::error!(
+                                url = %url,
+                                "the server refused the reattach (HTTP 401 Unauthorized); sign in \
+                                 with `ah login --server <NAME|URL>` and attach again"
+                            );
+                            break 'attached;
+                        }
+                        Err(message) => {
+                            tracing::error!(url = %url, "the reattach was refused: {message}");
+                            break 'attached;
+                        }
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
@@ -293,6 +409,7 @@ mod tests {
             backlog: None,
             cols: 120,
             rows: 40,
+            client: None,
         }
         .url()
         .expect("url");
@@ -314,6 +431,7 @@ mod tests {
             backlog: Some("none".into()),
             cols: 80,
             rows: 24,
+            client: None,
         }
         .url()
         .expect("url");
@@ -333,6 +451,7 @@ mod tests {
             backlog: None,
             cols: 80,
             rows: 24,
+            client: None,
         }
         .url()
         .expect_err("no scheme must be refused");

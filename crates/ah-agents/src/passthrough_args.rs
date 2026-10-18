@@ -1,0 +1,309 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Arguments the operator passed to the agent CLI after `--`.
+//!
+//! `ah <agent> [OPTIONS] -- AGENT_ARGS...` promises that everything after `--`
+//! is "passed verbatim to the underlying agent CLI"
+//! (`specs/CLI/direct-launchers.md`). The list travels unchanged from the
+//! launcher to the adapter in [`crate::AgentLaunchConfig::passthrough_args`]:
+//! it is never joined into one string and re-split, so an argument containing
+//! spaces, quotes, `=` or a literal `--` reaches the agent as the same single
+//! argv element the operator typed.
+//!
+//! This module holds the two pieces of shared knowledge about that list:
+//!
+//! - **Where it goes.** Every adapter calls [`append`] at the point in its argv
+//!   where operator options still parse as options: after Agent Harbor's own
+//!   flags, before a trailing positional prompt or a `--` the adapter emits
+//!   itself, and before the command is wrapped for stdin prompt delivery. The
+//!   position is per-adapter, which is why it is a call each adapter makes and
+//!   not something done to the finished command.
+//! - **What it already decides.** When the operator chose a model after `--`,
+//!   Agent Harbor must not add a `--model` of its own (`specs/Configuration.md`
+//!   §"Quality-first model defaults": native choices are not displaced by a
+//!   policy model). [`selects_model`] answers that per agent, using the same
+//!   option scanner ([`contains_option`]) that de-duplicating Agent Harbor's
+//!   own flags against the passthrough arguments needs.
+//!
+//! The scanner is deliberately a *recogniser*, not a parser of each agent's
+//! grammar: it cannot know which of the operator's options take values, so a
+//! value that happens to look like `--model` (`--append-system-prompt
+//! --model`) is reported as present. That direction of error is the safe one
+//! for its callers — it only ever makes Agent Harbor add *less* to the argv.
+
+use ah_domain_types::AgentSoftware;
+use tokio::process::Command;
+
+/// The spellings of one agent CLI option.
+///
+/// `long` is matched as `--name` and `--name=value`. `short`, when set, is
+/// matched as `-x`, `-x=value` and the attached form `-xvalue`, which is how
+/// clap (Codex, Grok) and yargs (Gemini CLI, OpenCode, Qwen Code) parse a
+/// value-taking short option. Only declare `short` for an option that takes a
+/// value, since for a boolean flag `-xyz` would be a cluster of three flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OptionSpelling {
+    /// The long name without its leading `--`.
+    pub long: &'static str,
+    /// The short name, if the agent defines one.
+    pub short: Option<char>,
+}
+
+/// The options the agent CLI parses: every argument before the first bare
+/// `--` in `args`.
+///
+/// An operator who writes `ah claude -- --verbose -- --model` hands Claude a
+/// literal `--model` *positional*, not a model option, so nothing after that
+/// inner separator may be read as one.
+fn option_region(args: &[String]) -> &[String] {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    &args[..end]
+}
+
+/// Whether `arg` spells `option`, in any of the forms [`OptionSpelling`]
+/// documents. Returns the inline value when the token carries one
+/// (`--name=value`, `-x=value`, `-xvalue`), and `Some(None)` for a bare
+/// `--name` / `-x` whose value, if any, is the next argument.
+fn match_option<'a>(arg: &'a str, option: &OptionSpelling) -> Option<Option<&'a str>> {
+    if let Some(rest) = arg.strip_prefix("--") {
+        if rest == option.long {
+            return Some(None);
+        }
+        return rest.strip_prefix(option.long).and_then(|tail| tail.strip_prefix('=')).map(Some);
+    }
+    let short = option.short?;
+    let rest = arg.strip_prefix('-')?.strip_prefix(short)?;
+    if rest.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(rest.strip_prefix('=').unwrap_or(rest)))
+    }
+}
+
+/// Whether the operator's passthrough arguments contain `option`, in any of
+/// its spellings, before the first bare `--`.
+pub fn contains_option(args: &[String], option: &OptionSpelling) -> bool {
+    option_region(args).iter().any(|arg| match_option(arg, option).is_some())
+}
+
+/// The values the operator gave `option` (inline, or as the following
+/// argument), before the first bare `--`.
+///
+/// A bare `--name` at the very end of the region has no value and contributes
+/// nothing; the agent CLI will report that itself.
+pub fn option_values<'a>(args: &'a [String], option: &OptionSpelling) -> Vec<&'a str> {
+    let region = option_region(args);
+    let mut values = Vec::new();
+    let mut index = 0;
+    while index < region.len() {
+        match match_option(&region[index], option) {
+            Some(Some(inline)) => values.push(inline),
+            Some(None) => {
+                if let Some(next) = region.get(index + 1) {
+                    values.push(next.as_str());
+                    index += 1;
+                }
+            }
+            None => {}
+        }
+        index += 1;
+    }
+    values
+}
+
+const MODEL_LONG_ONLY: OptionSpelling = OptionSpelling {
+    long: "model",
+    short: None,
+};
+
+const MODEL_WITH_SHORT_M: OptionSpelling = OptionSpelling {
+    long: "model",
+    short: Some('m'),
+};
+
+/// Codex's generic configuration override, `-c key=value` /
+/// `--config key=value`, which selects a model with `-c model=…`
+/// (<https://github.com/openai/codex/blob/main/docs/config.md>).
+const CODEX_CONFIG_OVERRIDE: OptionSpelling = OptionSpelling {
+    long: "config",
+    short: Some('c'),
+};
+
+/// The model option of `agent`'s CLI, as the operator would spell it.
+///
+/// Short `-m` is listed only where the agent's own CLI documents it as the
+/// model option: Codex (`-m, --model`), Gemini CLI and its fork Qwen Code
+/// (`-m, --model`), Grok (`-m`, which is also the spelling Agent Harbor
+/// emits) and OpenCode (`-m, --model`). Claude Code, Copilot, Cursor, Goose
+/// and AntiGravity are matched on `--model` alone.
+fn model_option(agent: AgentSoftware) -> OptionSpelling {
+    match agent {
+        AgentSoftware::Codex
+        | AgentSoftware::Gemini
+        | AgentSoftware::Qwen
+        | AgentSoftware::Grok
+        | AgentSoftware::Opencode => MODEL_WITH_SHORT_M,
+        _ => MODEL_LONG_ONLY,
+    }
+}
+
+/// Whether the operator's passthrough arguments already choose the model for
+/// `agent`, in which case Agent Harbor must not add a `--model` of its own.
+///
+/// Recognised: the agent's model option ([`model_option`]) and, for Codex,
+/// a `-c`/`--config` override of the `model` key.
+pub fn selects_model(agent: AgentSoftware, args: &[String]) -> bool {
+    if contains_option(args, &model_option(agent)) {
+        return true;
+    }
+    agent == AgentSoftware::Codex
+        && option_values(args, &CODEX_CONFIG_OVERRIDE)
+            .into_iter()
+            .any(|value| value.split_once('=').is_some_and(|(key, _)| key.trim() == "model"))
+}
+
+/// Append the operator's passthrough arguments to `cmd`, verbatim and in
+/// order.
+///
+/// Each adapter calls this at the argv position described in the module
+/// documentation. It is a no-op for an empty list, so adapters call it
+/// unconditionally.
+pub fn append(cmd: &mut Command, args: &[String]) {
+    cmd.args(args);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| (*arg).to_string()).collect()
+    }
+
+    #[test]
+    fn long_option_is_found_in_separate_and_inline_forms() {
+        let option = MODEL_LONG_ONLY;
+        assert!(contains_option(&args(&["--model", "x"]), &option));
+        assert!(contains_option(&args(&["--model=x"]), &option));
+        assert!(contains_option(&args(&["--verbose", "--model"]), &option));
+        // A longer option sharing the prefix is a different option.
+        assert!(!contains_option(&args(&["--models", "x"]), &option));
+        assert!(!contains_option(
+            &args(&["--model-reasoning=high"]),
+            &option
+        ));
+        // Positional text that merely mentions the option is not the option.
+        assert!(!contains_option(&args(&["use --model x"]), &option));
+        assert!(!contains_option(&args(&[]), &option));
+    }
+
+    #[test]
+    fn short_option_is_found_in_separate_inline_and_attached_forms() {
+        let option = MODEL_WITH_SHORT_M;
+        assert!(contains_option(&args(&["-m", "x"]), &option));
+        assert!(contains_option(&args(&["-m=x"]), &option));
+        assert!(contains_option(&args(&["-mx"]), &option));
+        assert!(!contains_option(&args(&["-v"]), &option));
+        // Without a declared short, `-m` means nothing to the scanner.
+        assert!(!contains_option(&args(&["-m", "x"]), &MODEL_LONG_ONLY));
+    }
+
+    #[test]
+    fn nothing_after_an_inner_separator_is_an_option() {
+        let option = MODEL_WITH_SHORT_M;
+        assert!(!contains_option(
+            &args(&["--verbose", "--", "--model", "x"]),
+            &option
+        ));
+        assert!(!contains_option(&args(&["--", "-m"]), &option));
+        assert!(contains_option(
+            &args(&["--model", "x", "--", "rest"]),
+            &option
+        ));
+    }
+
+    #[test]
+    fn option_values_reads_inline_and_following_values() {
+        let option = CODEX_CONFIG_OVERRIDE;
+        let list = args(&[
+            "-c",
+            "model=a",
+            "--config=model_provider=b",
+            "-cmodel=c",
+            "--config",
+            "d=e",
+            "-c",
+        ]);
+        assert_eq!(
+            option_values(&list, &option),
+            vec!["model=a", "model_provider=b", "model=c", "d=e"]
+        );
+    }
+
+    #[test]
+    fn model_selection_is_recognised_per_agent() {
+        // Claude Code has no `-m`; only `--model` selects its model.
+        assert!(selects_model(
+            AgentSoftware::Claude,
+            &args(&["--model", "x"])
+        ));
+        assert!(selects_model(AgentSoftware::Claude, &args(&["--model=x"])));
+        assert!(!selects_model(AgentSoftware::Claude, &args(&["-m", "x"])));
+
+        for agent in [
+            AgentSoftware::Codex,
+            AgentSoftware::Gemini,
+            AgentSoftware::Grok,
+            AgentSoftware::Opencode,
+        ] {
+            assert!(selects_model(agent, &args(&["-m", "x"])), "{agent:?}");
+            assert!(selects_model(agent, &args(&["--model", "x"])), "{agent:?}");
+        }
+
+        // Codex also takes the model as a configuration override.
+        assert!(selects_model(
+            AgentSoftware::Codex,
+            &args(&["-c", "model=x"])
+        ));
+        assert!(selects_model(
+            AgentSoftware::Codex,
+            &args(&["--config", "model = \"x\""])
+        ));
+        assert!(!selects_model(
+            AgentSoftware::Codex,
+            &args(&["-c", "model_provider=x"])
+        ));
+        assert!(!selects_model(
+            AgentSoftware::Claude,
+            &args(&["-c", "model=x"])
+        ));
+
+        assert!(!selects_model(
+            AgentSoftware::Claude,
+            &args(&["--permission-mode", "plan", "--verbose"])
+        ));
+    }
+
+    #[test]
+    fn append_preserves_every_argument_verbatim_and_in_order() {
+        let list = args(&[
+            "--permission-mode",
+            "plan",
+            "--flag=value",
+            "KEY=VALUE",
+            "two words",
+            "quote\"d 'arg'",
+            "--",
+            "after",
+            "",
+        ]);
+        let mut cmd = Command::new("agent");
+        cmd.arg("--own-flag");
+        append(&mut cmd, &list);
+        let argv: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(argv[0], "--own-flag");
+        assert_eq!(&argv[1..], list.as_slice());
+    }
+}

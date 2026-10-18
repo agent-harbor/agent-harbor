@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 placement on a SingleUser server; desktop interface M13-M17 after the session commands
-  :last_updated: 2026-10-15
-  :current_milestone: M4
+  :next_steps: M6 attach placement in the user's multiplexer; desktop interface M13-M17
+  :last_updated: 2026-10-17
+  :current_milestone: M6
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
@@ -87,7 +87,7 @@
     - crates/ah-cli/src/login/mod.rs - resolve_login_target, catalog-name resolution, --api-key-file
 
 *** Outstanding Tasks
-    - [ ] The CLI does not yet renew a stored OSS session through the refresh_token grant (its existing refresh path calls the hosted platform's /api/v1/auth/refresh); re-running ah login re-exchanges the key. Wire it in the milestone that first needs a session to outlive its 1h access token.
+    - [X] The CLI renews a stored OSS session through the refresh_token grant (done in M5: login::renewal::StoredSessionRenewal, test_cli_renews_oss_session_with_refresh_token).
 
 ** M2: Operator enrollment ergonomics
    :PROPERTIES:
@@ -247,43 +247,345 @@
 
 ** M4: Feature advertisement and placement on a SingleUser server
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] Daemon-enrolled executors advertise the executor-feature catalog (os.linux, os.macos, os.windows, …) at Hello.
-    - [ ] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors. Today the enrolled-executor placement in handlers/tasks.rs runs only for hosted deployments and fleet.required_hosts checks an in-memory registry that enrolled executors never join; ah task create --api-base-url --executor runs locally.
+    - [X] Daemon-enrolled executors advertise the executor-feature catalog (os.linux, os.macos, os.windows, …) at Hello.
+    - [X] On a SingleUser server ah agent start --executor <id> places the session on that executor; --requires <feature> places it on a matching executor; an unsatisfiable request fails listing the connected executors. Today the enrolled-executor placement in handlers/tasks.rs runs only for hosted deployments and fleet.required_hosts checks an in-memory registry that enrolled executors never join; ah task create --api-base-url --executor runs locally.
 
 *** Verification
     - test_name: test_single_user_executor_placement
+      file: crates/ah-cli/tests/single_user_executor_placement_m4.rs
       description: With two enrolled in-process executors, --executor selects each one and --requires os.linux selects the matching one
-      status: pending
+      status: passing
     - test_name: test_daemon_enrollment_advertises_os_feature
+      file: crates/ah-cli/tests/single_user_executor_placement_m4.rs
       description: The server records the os.* feature for a daemon-enrolled executor
-      status: pending
+      status: passing
+    - test_name: recorded_serial_matches_the_certificate_for_every_leading_byte
+      file: crates/ah-rest-server/src/enrollment/svid.rs
+      description: Regression for the SVID serial mismatch the placement test found; the recorded serial_hex equals the serial read off the issued certificate for every leading octet (fails on the unfixed code)
+      status: passing
+    - test_name: non_problem_error_bodies_keep_their_status
+      file: crates/ah-rest-client/src/client.rs
+      description: A non-problem error body (the auth middleware 401, a plain-text 502) keeps its HTTP status as a ServerError; a problem document passes through (fails on the unfixed code)
+      status: passing
+    - test_name: shutdown_flush_gives_up_at_once_on_an_unauthenticated_upload
+      file: crates/ah-server/tests/uploader_flush_block.rs
+      description: The executor shutdown flush treats an unauthenticated upload as terminal and returns at once instead of retrying until its deadline (fails on the unfixed code)
+      status: passing
+
+*** Implementation Details
+    - Advertisement: the enrollment pool (server/enrollment_pool.rs advertised_features) runs the
+      default ah-executor-features probe set, each probe bounded by its own timeout, merges the
+      operator manifest (AH_EXECUTOR_FEATURES_MANIFEST, else the platform default path) and
+      sends the result with Hello::with_features (features plus feature_set_hash). A malformed
+      manifest is logged and the probed set is advertised alone. The access point already
+      persisted a Hello's features (executor_features, stamped with the SVID's organization)
+      and clears them on disconnect; that path is unchanged. FeatureAdvertiser (one per
+      enrollment task) makes only the first Hello wait for the probes: later Hellos send the
+      cached inventory at once and start a background re-probe for the next one, so a reconnect
+      is not delayed (enrollment_daemon_reconnect allows 5 s) and a change is advertised from
+      the reconnect after that. The heartbeat hash/re-announce frames (M8.e) are still not sent
+      by the daemon (Executor-Enrollment.md §6.8 updated).
+    - Placement reuses the hosted path, no second implementation:
+      hosted_placement::single_user_places_on_enrolled_executor is true for a SingleUser server
+      with platform.byo_executor_enabled, a native task, and agentHarbor.executorId or a
+      non-empty requires. handlers/tasks.rs then sets hosted_byo_request, so the request takes
+      the existing choose_executor -> place_session -> spawn_jobs flow (durable
+      hosted_executor_assignments row, dispatch through the command queue the hub's fleet
+      service already runs, local executor skips placed sessions). The owner scope is
+      executor_enrollment::owner_principal, i.e. the deployment's single-user principal the
+      self-enroll mint anchors to. Other tasks still run on the hub. An orchestrated
+      (agent-harbor / manager-harness) task naming an executor is refused (400) instead of
+      silently running on the hub; its requires keeps bounding its sub-sessions as before.
+      taskContextFiles on a placed task are refused (501), like hosted. Hosted behavior is
+      unchanged: the connected-and-owner-admitted read is factored out of choose_executor
+      (connected_admitted_executors_on) with the same order and filters.
+    - Refusal: single_user_refusal maps a PlacementRefusal to
+      ServerError::ExecutorPlacementRefused, a 409 problem document whose detail names the
+      request and the connected executor ids and whose errors carry connectedExecutors
+      (<id> [features], unavailable/degraded marked) and unmet. Hosted refusals still name no
+      executor. The CLI renders problem documents as detail plus errors lines
+      (rest_cli::describe_rest_client_error) instead of a Debug dump.
+    - CLI: ah agent start --requires <feature>[@<semver-req>] (repeatable, also on the per-agent
+      launchers through CommonAgentFlags) is parsed by executor::discovery::parse_required_features
+      through the REST wire form and sent as CreateTaskRequest.requires. A launch without a
+      server refuses --requires; --executor keeps riding agentHarbor.executorId.
+    - ah executor list: a gateway row's OS and architecture are projected from the usable os.*
+      feature (capability_vocabulary::operating_system/architecture) instead of "unknown"; when
+      the same executor is also in the hub's in-memory registry, the registry entry gets the
+      feature-derived capabilities (snapshot providers, sandbox profiles, arch) as well.
+    - Bug found by the placement test and fixed: SvidIssuer::issue_leaf recorded all 16 random
+      serial octets, but rcgen encodes the serial as a minimal DER INTEGER, so a zero first
+      octet followed by one below 0x80 (1 in 256 issuances) put a 15-octet serial in the
+      certificate. The access point identifies the SVID by the certificate's serial, so the
+      issued_svids row never matched: on SQLite the Hello-time revocation lookup treated the
+      SVID as out of band and admitted it, and the gateway lease never joined issued_svids, so
+      the executor connected but was never listed or placed. The first octet is now kept in
+      0x01..=0x7f. SVIDs already issued with such a serial keep the mismatch until the executor
+      re-enrolls.
+    - The milestone's remark that ah task create --api-base-url --executor runs locally is about
+      ah task, which always sends the agent-harbor (orchestrated) engine and names executors
+      through fleet.required_hosts, checked against the in-memory host registry. M4's
+      deliverable is ah agent start; orchestrated tasks on enrolled executors would need the
+      loop driver to run on the executor, which the hosted path does not offer either
+      (AGENT_HARBOR_ENGINE_NOT_HOSTED), so it is not part of this milestone.
+    - Fixed in review: a placed session that ran successfully could be reported failed on an
+      API-key hub. The executor's recording uploader (ah-server uploader.rs) authenticates only
+      from AH_REST_TOKEN / AH_REST_BEARER, so POST /sessions/{id}/recording/append answers 401.
+      That 401 body is the auth middleware's {"error": ...} JSON, not a problem document, and
+      ah-rest-client turned every such body into UnexpectedResponse, which drops the status. The
+      uploader treats only a 4xx ServerError as terminal, so it retried the refusal until the
+      30 s shutdown flush ran out. That held the ExecuteAgent reply past the dispatch window,
+      and the redelivered command came back outcome_unknown. ah-rest-client now keeps the status
+      of every non-success response (error_for_status: an RFC 9457 about:blank problem with
+      the body as detail, bounded to 2 KiB). The uploader gives up at once and the session
+      completes. The recording then stays on the executor. Getting it to an API-key hub needs
+      an executor credential, which is an M5 deliverable. The placement test now runs its
+      executors with no REST credential (the harness removes AH_REST_TOKEN / AH_REST_BEARER)
+      and still requires every placed session to complete. Regression tests:
+      non_problem_error_bodies_keep_their_status (ah-rest-client) and
+      shutdown_flush_gives_up_at_once_on_an_unauthenticated_upload
+      (ah-server/tests/uploader_flush_block.rs).
+    - Fixed in a separate commit before this one: SessionEventStore::append and append_fenced
+      (ah-local-db) read MAX(seq) in a deferred SQLite transaction and then inserted. Once a
+      concurrent writer committed in between, the read snapshot could not be promoted, and the
+      insert failed at once with SQLITE_BUSY (database is locked), whatever the busy timeout.
+      Under host load this produced a 500 for a placement that overlapped the previous placed
+      session's writes. Both now write first (State-Persistence.md, "A transaction that will
+      write must write first"). Regression test:
+      concurrent_appends_to_one_session_all_succeed_on_sqlite. The placement test still waits
+      for each placed session to complete before the next placement, because it counts runs
+      per executor.
+    - Migration: no schema change.
+
+*** Key Source Files
+    - crates/ah-cli/src/server/enrollment_pool.rs - advertised_features, Hello::with_features
+    - crates/ah-rest-server/src/hosted_placement.rs - single_user_places_on_enrolled_executor, single_user_refusal, connected_admitted_executors_on
+    - crates/ah-rest-server/src/handlers/tasks.rs - single-user placement switch in create_task
+    - crates/ah-rest-server/src/error.rs - ServerError::ExecutorPlacementRefused
+    - crates/ah-rest-server/src/handlers/capabilities.rs - OS/arch projection from os.* features
+    - crates/ah-domain-types/src/executor_features.rs - capability_vocabulary::operating_system, architecture
+    - crates/ah-rest-server/src/enrollment/svid.rs - serial first-octet fix
+    - crates/ah-cli/src/executor/discovery.rs - parse_required_features
+    - crates/ah-cli/src/common_agent_flags.rs, crates/ah-cli/src/agent/start.rs - --requires
+    - crates/ah-cli/src/rest_cli.rs - describe_rest_client_error
+    - crates/ah-rest-client/src/client.rs - error_for_status (status kept for non-problem error bodies)
+    - crates/ah-cli/tests/common/oss_hub_harness.rs - shared real-hub / enrollment-daemon harness (M3 and M4 suites)
 
 ** M5: Session commands authenticate to OSS servers
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] agent start, session list, view, attach, prompt and stop accept --server <NAME|URL> and resolve catalog entries.
-    - [ ] They authenticate with the entry's session or ApiKey, including the session attach WebSocket.
+    - [X] agent start, session list, view, attach, prompt and stop accept --server <NAME|URL> and resolve catalog entries.
+    - [X] They authenticate with the entry's session or ApiKey, including the session attach WebSocket.
+    - [X] The CLI renews a stored OSS session through the refresh_token grant (POST /api/v1/auth/token, grant_type=refresh_token; AH-M1 outstanding task) instead of the hosted platform's /api/v1/auth/refresh, so a session command keeps working past the 1h access token without re-running ah login.
+    - [X] An enrolled executor authenticates its own REST calls to an OSS (API-key) hub, starting with the recording upload (POST /api/v1/sessions/{id}/recording/append and /finalize), with a credential its enrollment provides. Today the uploader (crates/ah-server/src/uploader.rs) reads only AH_REST_TOKEN / AH_REST_BEARER, so on an API-key hub the upload is refused with 401 and a placed session's recording stays on the executor. Since M4 the refusal is terminal and the session still completes; this item makes the recording reach the hub.
 
 *** Verification
     - test_name: test_session_attach_sends_authorization
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
       description: session attach against an API-key server connects; without credentials it fails with a clear 401 message
-      status: pending
+      status: passing
     - test_name: test_session_commands_resolve_catalog_server
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
       description: Each session command addressed with --server <name> reaches the catalog URL with the catalog credentials
-      status: pending
+      status: passing
+    - test_name: test_cli_renews_oss_session_with_refresh_token
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
+      description: A session command whose stored OSS access token has expired renews it through the refresh_token grant at /api/v1/auth/token and succeeds; a refused refresh fails with a message that names ah login
+      status: passing
+    - test_name: test_placed_session_recording_reaches_oss_hub
+      file: crates/ah-cli/tests/single_user_executor_placement_m4.rs
+      description: A session placed on a daemon-enrolled executor of an API-key hub, with no AH_REST_TOKEN in the executor's environment, uploads its recording (the hub's recordings index acknowledges the final seq) and completes
+      status: passing
+    - test_name: test_session_view_terminal_upgrade_carries_credential
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
+      description: session view --server <name> presents the catalog API key on the terminal WebSocket upgrade request itself (recorded by a stand-in server); without a credential it presents none and the 401 message says so
+      status: passing
+    - test_name: a_hub_without_a_session_secret_signs_with_a_per_process_key
+      file: crates/ah-rest-server/src/recording_upload_auth.rs
+      description: Without a session secret an in-process hub signs recording-upload tokens with a per-process key that verifies only its own tokens; a dedicated gateway without one issues none (the middleware side is in recording_upload_tokens_reach_only_their_sessions_recording_routes, the end-to-end side in test_single_user_executor_placement)
+      status: passing
+    - test_name: unauthorized_renews_once_and_later_requests_reuse_the_renewal
+      file: crates/ah-rest-client/src/client.rs
+      description: A 401 renews the credential once and retries; later requests reuse it; a credential known to be expired is renewed before it is presented; a refused renewal surfaces its message
+      status: passing
+    - test_name: event_stream_renews_its_credential_on_unauthorized
+      file: crates/ah-rest-client/src/client.rs
+      description: A session event stream whose request is refused with 401 renews once, naming the refused credential, and delivers the session's events over the renewed connection; a renewed credential refused again ends the stream with the 401 after that one renewal
+      status: passing
+    - test_name: download_renews_its_credential_on_unauthorized
+      file: crates/ah-rest-client/src/client.rs
+      description: An AHR download, and a session file read, whose first attempt is refused with 401 renew once, naming the refused credential, and succeed with the renewed one
+      status: passing
+    - test_name: an_explicit_credential_reaches_the_child_under_its_own_scheme
+      file: crates/ah-cli/src/exec_cmd.rs
+      description: An explicit bearer token reaches the ah exec workflow child as AH_BEARER (never AH_API_KEY) and the child's ah presents it as Bearer even with an inherited AH_JWT; an explicit API key stays ApiKey; the credential is redacted in Debug
+      status: passing
+    - test_name: no_credential_is_handed_down_without_an_explicit_one
+      file: crates/ah-cli/src/exec_cmd.rs
+      description: Without an explicit credential the workflow child gets no REST credential variable, only AH_REST_BASE_URL and AH_SDK_TOKEN; a recording-upload token is never handed down
+      status: passing
+    - test_name: tokens_are_issued_and_accepted_only_for_sessions_placed_on_the_executor
+      file: crates/ah-rest-server/src/recording_upload_auth.rs
+      description: The gateway issues a recording-upload token only for a session placed on the asking executor; the handlers' re-check refuses another session and a session placed elsewhere
+      status: passing
+    - test_name: recording_upload_tokens_reach_only_their_sessions_recording_routes
+      file: crates/ah-rest-server/src/middleware/tenant.rs
+      description: The AhRecordingToken scheme is accepted only on its session's append/finalize routes of a single-user server with a session secret, and never validates as a bearer session
+      status: passing
+
+*** Implementation Details
+    - One resolver: RestTargetArgs gained --server <NAME|URL> (wins over --remote-server, which
+      now also takes a catalog name; --api-base-url still wins over both). Every remote target is
+      resolved by server_access::resolve_server_access, which calls login::resolve_named_server,
+      the function ah login --server uses (a URL is matched against the catalog by URL). The
+      credential is, in order: an explicit --api-key/--bearer-token or their environment
+      variables, the session ah login stored for the URL, the catalog entry's ApiKey, none.
+      ah agent start gained --server (DirectRemote dispatch through the same resolver);
+      session attach and session join lost their private --server copies and use the
+      RestTargetArgs one; ah executors mint-token uses the resolver instead of its own copy (the
+      stored session now wins over the entry's ApiKey, as everywhere). Commands that receive only
+      the typed Config find the catalog and session store through Config::server_access, which
+      config resolution records (serde-skipped, not a configuration key).
+    - Attach: the server lookup and the terminal WebSocket upgrade carry the resolved client's
+      credential (Authorization header on the upgrade request, also on reconnects). A 401 from the
+      lookup or the upgrade fails with "the server at X refused … (HTTP 401 Unauthorized): no
+      credential was presented. Sign in with `ah login --server <NAME|URL>` …" instead of "no such
+      session". session view's terminal WebSocket presents the same credential.
+    - Renewal: ah-rest-client gained CredentialRenewal and RestClient::with_credential_renewal[_due]:
+      a 401 on the shared JSON path (and the binary recording append) renews once and retries;
+      the renewed credential is shared by the client's clones; a credential known to be expired
+      is renewed before the first request. login::renewal::StoredSessionRenewal dispatches on the
+      stored SessionKind (new field kind: oss_api_key from the API-key exchange, platform from the
+      OAuth sign-in): the OSS refresh_token grant, or the hosted /api/v1/auth/refresh; a session
+      stored before kind existed is OSS when its refresh token carries token_use=oss_refresh
+      (SessionEntry::effective_kind; an OSS server answers /api/v1/auth/refresh with 401, so
+      the response cannot tell), else it tries the platform endpoint and falls back to the
+      grant on 404/405. Expiry is the recorded expiry, else the token's exp claim. The renewal re-reads the
+      store under an exclusive flock (session.json.lock), skips the refresh when another command
+      already replaced the refused token, and writes the new pair with the store's atomic
+      write-then-rename. A refused refresh fails with "… could not be renewed (…); run `ah login
+      --server <hint>` to sign in again" and leaves the stored session as it was. SessionEntry no
+      longer renders its tokens in Debug.
+    - Executor recording credential (design choice, documented in Self-Hosted-Fleet.md §3.5 and
+      Credential-Threat-Model.md control 10): a hub-issued token bound to the SVID-authenticated
+      fleet connection, not mTLS on the REST upload (the REST listener does not verify client
+      certificates and may sit behind TLS termination). When a placed run starts, the executor
+      sends ControlMessage::IssueRecordingUploadToken { sessionId } on a fresh bidi stream of its
+      enrollment connection (read from the enrollment's live slot, so a run that outlives a
+      reconnect asks over the current one). The gateway (access_point.rs) takes executor id and
+      organization from the verified certificate and issues only when hosted_executor_assignments
+      places that session on that executor; refusals are uniform to the peer and audited. The
+      token is an HS256 JWT (scope recording_upload, sid, executor_id, org_id, 1 h) signed with
+      HMAC-SHA256(session secret, "ah-recording-upload-token-v1"); the session secret is the one
+      daemon::runtime::session_signing_secret resolves for both REST and gateway (AH_JWT_SECRET, or
+      derived from --server-token-key on an API-key hub). The executor presents it as
+      Authorization: AhRecordingToken <token> (new AuthMethod::RecordingUpload). The tenant
+      middleware resolves the scheme before every other credential and accepts it only on a
+      single-user server, only on POST /api/v1/sessions/{id}/recording/{append,finalize} for the
+      token's session; the append/finalize handlers re-check the placement row at use time. The
+      uploader (AhrUploader::new_with_renewal) re-requests the token on a 401, and a refused
+      renewal (RestClientError::Auth) is now terminal, so a hub without a session secret still
+      costs one round trip, not the 30 s shutdown flush.
+    - A hub without a session secret (no --server-token-key, no AH_JWT_SECRET; review decision):
+      ah server start resolves the recording-upload signer once
+      (AccessPointArgs::recording_upload_tokens, RecordingUploadTokens::for_hub) and hands the
+      same value to its fleet gateway and, through UnifiedServerConfig and
+      ServerConfig::recording_upload_tokens, to the tenant middleware. With a session secret it
+      is derived from it; without one, when REST runs in the same process as the gateway, it is
+      a per-process random key (logged at startup): recordings still reach the hub, tokens
+      issued before a restart are refused after it and the executor asks again. A dedicated
+      gateway with no in-process REST and no secret issues none and warns at startup. The M4
+      placement test's hub is exactly this configuration, and test_single_user_executor_placement
+      now also asserts that its first placed session's recording is finalized on the hub. The
+      M5 placement test runs the hub with --server-token-key and places the session with
+      ah agent start --server <catalog name> (API key from the catalog only, no AH_API_KEY, no
+      AH_REST_TOKEN anywhere).
+    - Review hardening: the refresh and its store write run on a detached task, so a caller
+      dropped mid-renewal (session view's attach timeout) cannot lose a pair the server already
+      rotated; ah login (both paths) and ah logout write the store through
+      SessionStore::update under the same lock as the renewal; save fsyncs the temp file and
+      the directory; the refresh client follows no redirects (the body carries the refresh
+      token); a 401 renewal names the credential the refused request presented
+      (RestClient::renew_after_rejecting), so concurrent requests renew once; an attach whose
+      reconnect is refused and cannot be renewed ends with a message instead of retrying
+      forever.
+    - Follow-up (closed after a106c730a): the typed client's raw helpers now renew too. Every
+      request of RestClient goes through one private send path, send_authenticated: renew
+      first when the credential is known to be expired, send, and on a 401 renew once with
+      renew_after_rejecting naming the credential that request presented (read once with its
+      headers), then resend a try_clone of the request. The JSON path, the binary recording
+      append, the file/blob/stash/branch-file endpoints, the AHR and export downloads, the
+      feedback content read and the share join/drive/suggest calls (attribution header added
+      by attributed) all use it. The session event stream (SessionEventStream::connect_after
+      now takes the RestClient) prepares its first connection under ensure_fresh_credential;
+      its task gets a 401 back from the eventsource answer before any event was forwarded,
+      renews once per stream, and connects again from the same after cursor; a second 401
+      ends the stream with it, a refused renewal with RestClientError::Auth. A caller's
+      reconnect calls connect_after again and renews the same way. The st-token permalink
+      stream stays credential-less.
+    - Follow-up (closed after a106c730a): ah exec hands its workflow child only a credential
+      the user gave explicitly (rest_cli::resolve_auth: --api-key, --bearer-token or their
+      environment variables), in the variable of its scheme (ChildRestCredential: ApiKey as
+      AH_API_KEY, Bearer as AH_BEARER, all of rest_cli::REST_CREDENTIAL_ENV_VARS cleared
+      first so an inherited AH_JWT cannot shadow it). Before, a bearer token was exported as
+      AH_API_KEY, which the child presented as "ApiKey <jwt>" and the server refused as an
+      invalid API key. The stored session and the catalog key that --server resolved are not
+      handed down (least privilege, Credential-Threat-Model.md T4b-4): the child's ah
+      sub-tools resolve them themselves from AH_REST_BASE_URL through the same catalog and
+      session store, with renewal, and the SDK half uses AH_SDK_TOKEN; the opt-in is to pass
+      the credential explicitly. Documented in Self-Hosted-Fleet.md §3.5; the ah-lib
+      authored-program guard (credentialObjection) also treats AH_BEARER as a live credential.
+    - Known gaps, not M5 deliverables: the other executor-to-hub REST calls named in
+      Executor-Enrollment.md §6 (timeline/log stream_tokens) do not exist on the OSS path today
+      and will follow the same mechanism. Per-agent launchers (ah claude, …) and ah session new
+      keep launching locally; remote placement from them is an M14 deliverable.
+    - Migration: no schema change. session.json gains an optional kind; entries without it keep
+      working: an M1-era OSS session is recognised by its refresh token's token_use marker and
+      renewed through the grant (found in review: the first version tried the platform endpoint,
+      got 401 from the OSS server and never fell back;
+      a_legacy_oss_session_is_renewed_through_the_grant_by_its_token_marker), any other one tries
+      the platform endpoint first, then the OSS grant.
+
+*** Key Source Files
+    - crates/ah-cli/src/server_access.rs - resolve_server_access, ServerAccessContext, ServerAccess::rest_client
+    - crates/ah-cli/src/login/mod.rs - resolve_named_server (shared resolver)
+    - crates/ah-cli/src/login/renewal.rs - StoredSessionRenewal (OSS grant / platform refresh, locked atomic store)
+    - crates/ah-cli/src/login/session.rs - SessionKind, effective expiry, find_for_url, SessionStore::lock, redacted Debug
+    - crates/ah-cli/src/rest_cli.rs - --server on RestTargetArgs, for_server, send_authorized
+    - crates/ah-cli/src/session_attach.rs - authenticated WebSocket upgrade, 401 renewal and message
+    - crates/ah-cli/src/session_cmd.rs - attach/join/view use the shared resolver and credential
+    - crates/ah-cli/src/agent/start.rs - ah agent start --server
+    - crates/ah-cli/src/executor/mint_token.rs - shared resolver
+    - crates/ah-rest-client/src/auth.rs, crates/ah-rest-client/src/client.rs - CredentialRenewal, AuthMethod::RecordingUpload, renewal on 401 (send_authenticated, the one send path)
+    - crates/ah-rest-client/src/sse.rs - session event stream renewal on 401
+    - crates/ah-cli/src/exec_cmd.rs - ChildRestCredential (what ah exec hands its workflow child)
+    - crates/ah-cli/src/rest_cli.rs - resolve_auth_with, REST_CREDENTIAL_ENV_VARS
+    - crates/ah-rest-server/src/recording_upload_auth.rs - token signer/verifier, issue_recording_upload_token, authorize_recording_upload
+    - crates/ah-rest-server/src/middleware/tenant.rs - AhRecordingToken scheme
+    - crates/ah-rest-server/src/handlers/recording.rs - placement re-check
+    - crates/ah-connectivity/src/control_messages.rs - IssueRecordingUploadToken / RecordingUploadTokenIssued / RecordingUploadTokenRefused
+    - crates/ah-cli/src/agent/access_point.rs - gateway issuance on the SVID-authenticated connection
+    - crates/ah-cli/src/daemon/runtime.rs - session_signing_secret shared by REST and gateway
+    - crates/ah-cli/src/server/recording_credentials.rs - executor-side token request and renewal
+    - crates/ah-cli/src/server/in_vm_local_services.rs, crates/ah-cli/src/server/enrollment_pool.rs - uploader wired to the enrollment's credential
+    - crates/ah-server/src/uploader.rs - new_with_renewal; Auth errors terminal
+    - crates/ah-cli/tests/oss_session_commands_m5.rs, crates/ah-cli/tests/single_user_executor_placement_m4.rs - acceptance tests
+
+*** Outstanding Tasks
+    - None.
 
 ** M6: Attach placement in the user's multiplexer
    :PROPERTIES:
@@ -528,6 +830,7 @@
 
 *** Deliverables
     - [ ] A task started on the workstation (CLI, TUI, local WebUI) with a fleet target is created on the hub through the local daemon and placed per M4 (executor or required features).
+    - [ ] The per-agent launchers (ah claude, ah codex, ah goose, ah grok, ah opencode, …) and ah session new accept --server <NAME|URL> (and --executor / required features) and resolve it through the M5 resolver (server_access::resolve_server_access), so they place on the fleet with the catalog entry's session or ApiKey exactly as ah agent start --server does since M5; today they launch locally only.
     - [ ] The local WebUI new-task form offers the fleet target, an executor picker and required features; sessions show their server and executor.
     - [ ] The hub's executor summary counts enrolled executors in single-user mode.
     - [ ] Tasks without a repository get a real scratch workspace.
@@ -536,6 +839,9 @@
 *** Verification
     - test_name: test_workstation_launches_on_chosen_fleet_executor
       description: A task launched from the workstation's local WebUI with an executor selected runs on that enrolled executor of the hub and appears with its origin
+      status: pending
+    - test_name: test_agent_launchers_and_session_new_place_on_fleet_server
+      description: ah claude (one per-agent launcher) and ah session new, each addressed with --server <name> and --executor, create the session on the catalog hub with its credentials and it runs on the chosen enrolled executor
       status: pending
     - test_name: test_executor_summary_counts_enrolled_single_user
       description: The executor summary on a single-user hub counts a healthy enrolled executor

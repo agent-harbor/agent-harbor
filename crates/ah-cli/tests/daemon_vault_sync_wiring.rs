@@ -56,6 +56,7 @@ fn make_host(with_vault: bool, with_session: bool) -> (TempDir, std::path::PathB
             refresh_token: "refresh-token".to_string(),
             access_token_expires_at: None,
             device_name: Some("test-device".to_string()),
+            kind: None,
         });
         store.save(&SessionStore::path_in(&creds)).expect("write session");
     }

@@ -1092,13 +1092,15 @@ impl Extra {
     }
 }
 
-/// The add-from-file primitive: read an `extra.toml` **plus its payload** from
+/// The add-from-file primitive: read an `extension.toml` (or the legacy
+/// `extra.toml`) **plus its payload** from
 /// a local directory into the typed [`Extra`] model.
 ///
 /// This is the first-class primitive EX5 `--from` and the EX6 Marketplace
 /// download reduce to (fetch to a dir, then add from it). It:
 ///
-/// 1. reads and parses `<dir>/extra.toml` (parse-then-validate);
+/// 1. reads and parses `<dir>/extension.toml`, or `<dir>/extra.toml` when that
+///    is the only manifest, refusing a directory with both (parse-then-validate);
 /// 2. captures declared skills, readme and complete UI trees through bounded,
 ///    no-follow handle-relative reads (never executing a plugin);
 /// 3. folds the captured bytes and portable executable intent into the address.

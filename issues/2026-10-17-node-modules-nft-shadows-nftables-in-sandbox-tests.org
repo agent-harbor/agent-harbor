@@ -1,0 +1,42 @@
+#+TITLE: The dev environment's node_modules/.bin/nft shadows nftables, so sandbox egress tests fail in the checkout
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ 3843d502c (and the uncommitted WA5 slice 2 on top of it)
+  :area: crates/sandbox-core/src/process/mod.rs, crates/sandbox-core/src/process/dns_filter.rs, the repro dev environment's PATH
+  :END:
+
+* Observed
+
+  Inside =repro exec=, =PATH= starts with the checkout's =node_modules/.bin=,
+  where =which nft= resolves to =node_modules/@vercel/nft/out/cli.js= (a
+  JavaScript dependency tracer), not to nftables. The sandbox installs its
+  egress firewall with =StdCommand::new("nft")= (=process/mod.rs=,
+  =process/dns_filter.rs=), resolved through the inherited =PATH=. When the
+  checkout is visible inside the sandbox, that resolves to the JavaScript CLI
+  and the firewall setup exits non-zero (codes 11/12), so the five
+  =sandbox-core::egress_allowlist_e2e= tests and
+  =tests::test_sandbox_reaches_only_the_host_loopback_ports_it_names= fail
+  deterministically in the checkout at =/home/.../agent-harbor=. The same
+  tests pass from a worktree below =/tmp= (the sandbox's private =/tmp= hides
+  that =node_modules=, so the lookup falls through to
+  =/run/current-system/sw/bin/nft=), and they pass in the checkout once
+  =node_modules= is removed from =PATH=.
+
+* Expected
+
+  The sandbox runs the system's nftables, whatever a project's =PATH= holds:
+  resolve =nft= (and =ip=) from trusted system locations or an absolute path
+  configured for the sandbox, never from the workload's inherited =PATH=.
+  Not specified explicitly; =specs/Sandboxing/Sandbox-Spec.md= assumes the
+  firewall is installed by the host's nftables.
+
+* Evidence
+
+  2026-10-17: =readlink -f $(which nft)= inside =repro exec= in the checkout
+  gives the =@vercel/nft= CLI; the six tests fail with it and pass with
+  =node_modules= filtered out of =PATH= (same build, same machine, minutes
+  apart). This is why the "sandbox-core egress_allowlist_e2e x5" entry of the
+  known-failure list fails in the checkout.

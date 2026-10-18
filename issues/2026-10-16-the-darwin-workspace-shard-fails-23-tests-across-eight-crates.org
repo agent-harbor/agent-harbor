@@ -64,7 +64,7 @@
   before this shard ran: ten failures at 6cf3f1eb3, two at d2bdfe353, and zero now. The same
   pattern has held throughout this promotion -- each fixed layer uncovers the next -- and it is
   a direct consequence of =agents= never having been exercised by CI (see
-  =issues/2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-breakage-invisibly.org=).
+  issue =2026-10-15-no-workflow-runs-on-the-agents-branch-so-it-accumulates-breakage-invisibly=, fixed in =6f9769efa5=).
 
 * One mechanism confirmed, as a sample
 

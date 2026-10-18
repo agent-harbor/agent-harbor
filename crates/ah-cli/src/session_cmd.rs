@@ -195,6 +195,21 @@ pub enum SessionCommands {
     Recording(SessionRecordingArgs),
     /// Export an AHR recording to a native agent session file.
     Export(ExportArgs),
+    /// Migrate a native session from one agent to another and install it
+    /// where the target agent resumes it.
+    ///
+    /// Resolves the source (an AntiGravity conversation ID,
+    /// conversations/<id>.db, brain/<id>/ or a transcript), takes the session
+    /// ID and working directory from it, converts it, and installs it into
+    /// the target agent's own store: for Claude Code,
+    /// $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl
+    /// (CLAUDE_CONFIG_DIR defaults to ~/.claude). Prints the installed path,
+    /// the exact command that resumes it, and the fidelity report. An
+    /// existing session with the same ID is never overwritten. --verify
+    /// first checks that the installed claude resumes it with its whole
+    /// history. Guide: docs/guides/migrating-sessions.md ("Migrating a
+    /// session to another agent"); design: specs/Native-Session-Migration.md.
+    Migrate(crate::session_migrate_cmd::SessionMigrateArgs),
     /// Import a native agent session file into AHR format.
     Import(ImportArgs),
     /// Local AHR resume placeholder retained under an explicit name.
@@ -445,10 +460,6 @@ pub struct SessionJoinArgs {
     /// Share token, when it is not already embedded in the `<TARGET>` URL.
     #[arg(long = "token", visible_alias = "st", value_name = "TOKEN")]
     pub token: Option<String>,
-    /// Explicit server origin to reach a remote share/session at. An alias of
-    /// `--remote-server`; when both are given, `--server` wins.
-    #[arg(long = "server", value_name = "URL")]
-    pub server: Option<String>,
     /// Mode to exercise on the shared session (`view` | `suggest` | `drive`),
     /// passed to classification as a hint.
     #[arg(long = "mode", value_enum)]
@@ -511,10 +522,6 @@ pub struct SessionAttachArgs {
     /// read-only attachment regardless of what any intermediary believes.
     #[arg(long = "read-only", default_value_t = false)]
     pub read_only: bool,
-    /// Server origin to ask about fleet sessions. Defaults to the configured
-    /// / logged-in server.
-    #[arg(long = "server", value_name = "NAME|URL")]
-    pub server: Option<String>,
     /// How much of the current screen to repaint before live output:
     /// `screen` (default), a byte count, or `none`.
     #[arg(long = "backlog", value_name = "screen|N|none")]
@@ -859,6 +866,12 @@ pub struct ExportArgs {
     pub output: Option<PathBuf>,
     #[command(flatten)]
     pub identity: SessionIdentityArgs,
+    /// Agent version to stamp when the format carries one. claude-code
+    /// (codex) defaults to the installed `claude --version` (`codex
+    /// --version`) of the first claude (codex) on PATH, and fails when that
+    /// cannot be determined.
+    #[arg(long = "target-version", value_name = "VERSION")]
+    pub target_version: Option<String>,
 }
 
 #[derive(Args)]
@@ -1392,6 +1405,7 @@ pub async fn handle_session_command(
                 &args.format,
                 args.output.as_deref(),
                 &args.identity.overrides(),
+                args.target_version.as_deref(),
             )
             .await?;
             if json {
@@ -1400,6 +1414,7 @@ pub async fn handle_session_command(
                 write_stdout(format_convert_result(&result))
             }
         }
+        SessionCommands::Migrate(args) => args.run(json).await,
         SessionCommands::Import(args) => {
             tracing::info!("Importing {}", args.session_file.display());
             let agent = if let Some(agent) = &args.agent {
@@ -1529,6 +1544,7 @@ fn session_id_slots(
         | SessionCommands::List(_)
         | SessionCommands::Join(_)
         | SessionCommands::Export(_)
+        | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
         | SessionCommands::ResumeAhr(_)
         // `cost` reads an AHR recording named by path, not a session id.
@@ -1578,11 +1594,7 @@ fn session_id_slots(
             }
         }
         SessionCommands::Attach(a) => {
-            let mut rest = a.rest.clone();
-            if a.server.is_some() {
-                rest.remote_server = a.server.clone();
-            }
-            slots.push((rest, LocalFirst, &mut a.session_id));
+            slots.push((a.rest.clone(), LocalFirst, &mut a.session_id));
         }
         SessionCommands::Snapshots(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Snapshot(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -1751,7 +1763,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // `--server`, `--remote-server`, and the configured default. It routes the
     // terminal WebSocket straight at the named server with no local daemon.
     let server = crate::rest_cli::direct_api_base_url_for(&args.rest)
-        .or_else(|| args.server.clone())
+        .or_else(|| args.rest.server.clone())
         .or_else(|| args.rest.remote_server.clone())
         .or_else(|| config.startup().remote_server.clone());
 
@@ -1772,14 +1784,26 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // single endpoint behind both `ah session attach` … and the WebUI").
     // Without this step such a session was "No session … here or in your
     // fleet" on the very machine running it.
+    //
+    // Self-Hosted-Fleet M5: a named server resolves through the catalog like
+    // every other `--server`, and the client it yields — carrying the stored
+    // session or the catalog API key — authenticates both the lookup and the
+    // terminal WebSocket upgrade.
     let mut via_local_daemon = false;
+    let mut fleet_client: Option<ah_rest_client::RestClient> = None;
     let (server, fleet_has_it) = if local_socket.is_some() {
-        (server, false)
+        (
+            server.map(|value| resolve_server_origin(config, &value).unwrap_or(value)),
+            false,
+        )
     } else {
         match &server {
-            Some(origin) => {
-                let has_it = session_exists_in_fleet(config, &args, origin).await;
-                (server, has_it)
+            Some(value) => {
+                let target = args.rest.client_for_server(value, config)?;
+                let origin = target.base_url().as_str().trim_end_matches('/').to_string();
+                let has_it = session_exists_in_fleet(&target, &args.session_id, &origin).await?;
+                fleet_client = Some(target.rest_client().clone());
+                (Some(origin), has_it)
             }
             None => match local_daemon_origin_holding(config, &args).await {
                 Some(origin) => {
@@ -1833,6 +1857,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 backlog: args.backlog.clone(),
                 cols,
                 rows,
+                client: fleet_client.clone(),
             })
             .await?;
             run_attached_terminal(
@@ -1897,17 +1922,51 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
 /// the session does not exist, but it IS a reason to fall through to the share
 /// path rather than fail here — the next step produces a message that names
 /// the real problem.
-async fn session_exists_in_fleet(config: &Config, args: &SessionAttachArgs, origin: &str) -> bool {
-    // `--server` is the origin for this command specifically, so it has to
-    // reach the REST client too. Without this the lookup would silently go to
-    // whatever `--remote-server`/config named, and `--server` would appear to
-    // work while asking a different fleet.
-    let mut rest = args.rest.clone();
-    rest.remote_server = Some(origin.to_string());
-    let Ok(target) = rest.client_or_observe_local_daemon(config).await else {
-        return false;
+///
+/// A server that refuses the credential is different: it was reached, and
+/// "no such session" would send the user looking for the wrong problem. That
+/// fails here, naming how to authenticate (Self-Hosted-Fleet.md §3.5).
+async fn session_exists_in_fleet(
+    target: &crate::rest_cli::RestTarget,
+    session_id: &str,
+    origin: &str,
+) -> Result<bool> {
+    use ah_rest_client::RestClientError;
+    match target.rest_client().get_session(session_id).await {
+        Ok(_) => Ok(true),
+        Err(RestClientError::ServerError { status, .. })
+            if status == reqwest::StatusCode::UNAUTHORIZED =>
+        {
+            bail!("{}", unauthorized_message(origin, target.rest_client()))
+        }
+        // A renewal that could not produce a credential says why itself (it
+        // names `ah login`).
+        Err(RestClientError::Auth(message)) => bail!("{message}"),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The message for a `401` from `origin`: what was presented, and how to fix it.
+fn unauthorized_message(origin: &str, client: &ah_rest_client::RestClient) -> String {
+    let presented = match client.effective_auth().method {
+        ah_rest_client::AuthMethod::None => "no credential was presented",
+        _ => "the credential presented was refused",
     };
-    target.rest_client().get_session(&args.session_id).await.is_ok()
+    format!(
+        "the server at {origin} refused the request (HTTP 401 Unauthorized): {presented}. Sign in \
+         with `ah login --server <NAME|URL>`, or give its `[servers.<name>]` entry an \
+         `api_key_file`"
+    )
+}
+
+/// The origin URL `value` (a `[servers.<name>]` catalog name or a raw URL)
+/// names, resolved as every `--server` is ([`crate::server_access`]).
+fn resolve_server_origin(config: &Config, value: &str) -> Result<String> {
+    if value.starts_with("http://") || value.starts_with("https://") {
+        return Ok(value.to_string());
+    }
+    let ctx = crate::server_access::ServerAccessContext::for_config(config);
+    Ok(crate::server_access::resolve_server_access(value, &ctx)?.url)
 }
 
 /// The origin of this machine's daemon when it holds `args.session_id`.
@@ -1933,11 +1992,16 @@ async fn handle_session_join(config: &Config, args: SessionJoinArgs) -> Result<(
 
     // Resolve the server hint for classification: an explicit `--server` wins,
     // then the flattened `--remote-server`, then the configured remote-server.
+    // A catalog name resolves to its URL here, as it does for every other
+    // `--server` (Self-Hosted-Fleet.md §3.5); the join arms need an origin.
     let server = args
+        .rest
         .server
         .clone()
         .or_else(|| args.rest.remote_server.clone())
-        .or_else(|| config.startup().remote_server.clone());
+        .or_else(|| config.startup().remote_server.clone())
+        .map(|server| resolve_server_origin(config, &server))
+        .transpose()?;
 
     let flags = JoinFlags {
         token: args.token.clone(),
@@ -2011,7 +2075,6 @@ pub async fn join_from_open_url(config: &Config, url: String) -> Result<()> {
         rest: RestTargetArgs::default(),
         target: url,
         token: None,
-        server: None,
         mode: None,
         read_only: false,
         session_socket: None,
@@ -2444,6 +2507,9 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
     // The local daemon is the last route to the session's terminal: a session
     // launched directly from a terminal has no session socket to discover.
     let terminal_server = Some(target.base_url().as_str().trim_end_matches('/').to_string());
+    // Self-Hosted-Fleet M5: the terminal WebSocket presents the same credential
+    // (stored session or catalog API key) as the REST target.
+    let terminal_client = Some(target.rest_client().clone());
     // The follower reports whether it reached the session BEFORE the viewer
     // starts. Otherwise a failure was only a log line and the viewer opened
     // over a terminal that would never receive a byte — indistinguishable from
@@ -2464,13 +2530,15 @@ async fn handle_session_view(config: &Config, args: SessionViewArgs) -> Result<(
                 }
             };
             rt.block_on(async move {
-                let resolved = resolve_session_view_stream(
+                let resolved = resolve_session_view_stream_authorized(
+                    SESSION_VIEW_ATTACH_TIMEOUT,
                     &session_id,
                     session_socket,
                     execution_id.as_deref(),
                     remote_via_daemon,
                     daemon_socket,
                     terminal_server,
+                    terminal_client,
                 )
                 .await;
                 let (stream, transport) = match resolved {
@@ -2628,6 +2696,36 @@ pub async fn resolve_session_view_stream_within(
     ah_core::task_manager_ipc::BoxedIpcStream,
     crate::show_execution::PredictionTransport,
 )> {
+    resolve_session_view_stream_authorized(
+        timeout,
+        session_id,
+        session_socket,
+        execution_id,
+        remote_via_daemon,
+        daemon_socket,
+        terminal_server,
+        None,
+    )
+    .await
+}
+
+/// [`resolve_session_view_stream_within`], authenticating the terminal
+/// WebSocket upgrade with `terminal_client`'s credential (the stored session
+/// or catalog API key `--server` resolved to, Self-Hosted-Fleet.md §3.5).
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_session_view_stream_authorized(
+    timeout: std::time::Duration,
+    session_id: &str,
+    session_socket: Option<PathBuf>,
+    execution_id: Option<&str>,
+    remote_via_daemon: bool,
+    daemon_socket: Option<PathBuf>,
+    terminal_server: Option<String>,
+    terminal_client: Option<ah_rest_client::RestClient>,
+) -> Result<(
+    ah_core::task_manager_ipc::BoxedIpcStream,
+    crate::show_execution::PredictionTransport,
+)> {
     if remote_via_daemon {
         let execution = execution_id.context("--remote-via-daemon requires --id <EXECUTION_ID>")?;
         let daemon_sock = if let Some(p) = daemon_socket {
@@ -2687,6 +2785,7 @@ pub async fn resolve_session_view_stream_within(
         backlog: None,
         cols,
         rows,
+        client: terminal_client,
     });
     let stream = match tokio::time::timeout(timeout, attach).await {
         Ok(attached) => attached,
@@ -4124,7 +4223,7 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
 /// non-zero (`specs/CLI/README.md` § "General Exit Codes") with the stable code
 /// **and** the cause on stderr. Exiting 0 with `rejected: <code>` on stdout was
 /// how a caller came to believe an undelivered prompt had been delivered
-/// (`issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`).
+/// (issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`).
 /// Under `--json` the document has already been printed; the exit status is the
 /// same either way, so a machine caller can branch on it without parsing.
 fn prompt_outcome(session_id: &str, response: &SessionPromptResponse) -> Result<()> {

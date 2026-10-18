@@ -41,7 +41,7 @@
 use regex::Regex;
 use std::sync::LazyLock;
 
-use super::bundle::{HangEvidenceBundle, OutputSample};
+use super::bundle::HangEvidenceBundle;
 
 /// Redaction patterns and their replacements.
 ///
@@ -94,7 +94,7 @@ const REDACTION_PATTERNS: &[(&str, &str)] = &[
     ),
     // URL credentials (https://user:password@host)
     // Captures the protocol and replaces user:pass portion
-    (r"(https?://)[^:]+:[^@]+@", "$1[CREDENTIALS]@"),
+    (URL_CREDENTIALS_PATTERN, "$1[CREDENTIALS]@"),
     // Azure connection strings
     (
         r"(?i)(DefaultEndpointsProtocol|AccountKey|SharedAccessSignature)\s*=\s*[^;]+",
@@ -122,6 +122,10 @@ const REDACTION_PATTERNS: &[(&str, &str)] = &[
         "$1[BASIC_AUTH_REDACTED]",
     ),
 ];
+
+/// The pattern for credentials in a URL (`https://user:password@host`), the
+/// one [`RedactionPolicy::redact_credentials_in_urls`] can switch off.
+const URL_CREDENTIALS_PATTERN: &str = r"(https?://)[^:]+:[^@]+@";
 
 /// Compiled redaction patterns for efficient repeated use.
 ///
@@ -178,6 +182,194 @@ pub fn redact_string(input: &str) -> String {
     result
 }
 
+/// Replacement for a private network address when
+/// [`RedactionPolicy::redact_private_ips`] is on.
+pub const PRIVATE_IP_REDACTED: &str = "[PRIVATE_IP]";
+
+/// Private-address patterns in free text, applied only under
+/// [`RedactionPolicy::redact_private_ips`] (`specs/Agent-Anti-Halting.md`
+/// § "Evidence Redaction Policy": "Private IPs/hostnames (optional,
+/// configurable)"). The spec lists `10/8` and `192.168/16`; the rest of
+/// RFC 1918 (`172.16/12`), IPv4 link-local, carrier-grade NAT (RFC 6598) and
+/// IPv6 unique-local / link-local addresses identify the same private
+/// networks and are redacted with them.
+///
+/// References: RFC 1918 <https://www.rfc-editor.org/rfc/rfc1918>, RFC 6598
+/// <https://www.rfc-editor.org/rfc/rfc6598>, RFC 4193
+/// <https://www.rfc-editor.org/rfc/rfc4193>.
+const PRIVATE_IP_PATTERNS: &[&str] = &[
+    r"\b10\.\d{1,3}\.\d{1,3}\.\d{1,3}\b",
+    r"\b192\.168\.\d{1,3}\.\d{1,3}\b",
+    r"\b172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}\b",
+    r"\b169\.254\.\d{1,3}\.\d{1,3}\b",
+    r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b",
+    r"(?i)\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]*[0-9a-f]\b",
+];
+
+static COMPILED_PRIVATE_IP_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    PRIVATE_IP_PATTERNS
+        .iter()
+        .filter_map(|pattern| Regex::new(pattern).ok())
+        .collect()
+});
+
+/// A project-specific redaction (`[anti_halting.redaction] custom_patterns`):
+/// every match of the regular expression `pattern` is replaced by
+/// `replacement` (which may refer to capture groups, `$1`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CustomRedactionPattern {
+    /// The regular expression (<https://docs.rs/regex/latest/regex/#syntax>).
+    pub pattern: String,
+    /// What a match becomes.
+    pub replacement: String,
+}
+
+/// What [`redact_evidence_bundle_with`] redacts beyond the credential
+/// patterns, secret-carrying arguments and credential-file paths it always
+/// redacts — `[anti_halting.redaction]` in the configuration.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RedactionPolicy {
+    /// Replace private network addresses — in socket endpoints and in free
+    /// text — with [`PRIVATE_IP_REDACTED`]. Off by default: the spec keeps
+    /// them because they are often what a network hang is diagnosed by.
+    pub redact_private_ips: bool,
+    /// Redact credentials in URLs (`https://user:password@host`). Default
+    /// true.
+    pub redact_credentials_in_urls: bool,
+    /// Project-specific patterns, applied after the built-in ones. One that
+    /// is not a valid regular expression is skipped (the configuration
+    /// layer reports it).
+    pub custom_patterns: Vec<CustomRedactionPattern>,
+    /// Path fragments that, beside the built-in ones (`.env`,
+    /// `credentials`, `id_rsa`, …), mark a path as naming a secret: such a
+    /// path is withheld ([`SENSITIVE_PATH_REDACTED`]). Compared
+    /// case-insensitively.
+    pub sensitive_paths: Vec<String>,
+}
+
+impl Default for RedactionPolicy {
+    fn default() -> Self {
+        Self {
+            redact_private_ips: false,
+            redact_credentials_in_urls: true,
+            custom_patterns: Vec::new(),
+            sensitive_paths: Vec::new(),
+        }
+    }
+}
+
+impl RedactionPolicy {
+    /// The policy with private addresses redacted.
+    #[must_use]
+    pub fn with_private_ips_redacted(mut self, redact: bool) -> Self {
+        self.redact_private_ips = redact;
+        self
+    }
+
+    /// The policy with `pattern` redacted to `replacement` as well.
+    #[must_use]
+    pub fn with_custom_pattern(
+        mut self,
+        pattern: impl Into<String>,
+        replacement: impl Into<String>,
+    ) -> Self {
+        self.custom_patterns.push(CustomRedactionPattern {
+            pattern: pattern.into(),
+            replacement: replacement.into(),
+        });
+        self
+    }
+
+    /// The policy with paths containing `fragment` withheld as well.
+    #[must_use]
+    pub fn with_sensitive_path(mut self, fragment: impl Into<String>) -> Self {
+        self.sensitive_paths.push(fragment.into());
+        self
+    }
+
+    /// The custom patterns that compile, with their replacements.
+    fn compiled_custom_patterns(&self) -> Vec<(Regex, &str)> {
+        self.custom_patterns
+            .iter()
+            .filter_map(|custom| {
+                Regex::new(&custom.pattern)
+                    .ok()
+                    .map(|regex| (regex, custom.replacement.as_str()))
+            })
+            .collect()
+    }
+}
+
+/// [`redact_string`] under `policy`: the built-in patterns (the URL
+/// credentials one unless switched off), the custom patterns, and the
+/// private-address patterns when `policy` asks.
+pub fn redact_text(input: &str, policy: &RedactionPolicy) -> String {
+    let mut result = input.to_string();
+    for (pattern, replacement) in COMPILED_PATTERNS.iter() {
+        if !policy.redact_credentials_in_urls && pattern.as_str() == URL_CREDENTIALS_PATTERN {
+            continue;
+        }
+        result = pattern.replace_all(&result, *replacement).into_owned();
+    }
+    for (pattern, replacement) in policy.compiled_custom_patterns() {
+        result = pattern.replace_all(&result, replacement).into_owned();
+    }
+    if policy.redact_private_ips {
+        for pattern in COMPILED_PRIVATE_IP_PATTERNS.iter() {
+            result = pattern.replace_all(&result, PRIVATE_IP_REDACTED).into_owned();
+        }
+    }
+    result
+}
+
+/// Whether `ip` belongs to a private network (see [`PRIVATE_IP_PATTERNS`]).
+/// Loopback and public addresses are not private: loopback names no network
+/// and a public address is already public.
+pub fn is_private_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_private() || v4.is_link_local() || (a == 100 && (64..=127).contains(&b))
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_private_ip(&std::net::IpAddr::V4(mapped));
+            }
+            let first = v6.segments()[0];
+            // fc00::/7 (unique local) and fe80::/10 (link-local).
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// Redact one socket endpoint as it is recorded in a bundle: an `ip:port` or
+/// `[ip6]:port` Internet endpoint, or a Unix socket path.
+///
+/// An Internet endpoint carries no credential, so only its address can be
+/// redacted, and only under `policy` — the port is kept, since it is what
+/// says which service the command was blocked on. A Unix socket path is a
+/// path like any other: a credential-looking one is withheld and the rest go
+/// through the credential patterns.
+pub fn redact_socket_endpoint(endpoint: &str, policy: &RedactionPolicy) -> String {
+    if let Ok(address) = endpoint.parse::<std::net::SocketAddr>() {
+        if policy.redact_private_ips && is_private_ip(&address.ip()) {
+            return format!("{PRIVATE_IP_REDACTED}:{}", address.port());
+        }
+        return endpoint.to_string();
+    }
+    if let Ok(ip) = endpoint.parse::<std::net::IpAddr>() {
+        if policy.redact_private_ips && is_private_ip(&ip) {
+            return PRIVATE_IP_REDACTED.to_string();
+        }
+        return endpoint.to_string();
+    }
+    if looks_like_secret_path_with(endpoint, policy) {
+        return SENSITIVE_PATH_REDACTED.to_string();
+    }
+    redact_text(endpoint, policy)
+}
+
 /// Redacts sensitive information from an evidence bundle in place.
 ///
 /// This function modifies the bundle directly, redacting sensitive data from:
@@ -204,63 +396,96 @@ pub fn redact_string(input: &str) -> String {
 /// assert!(!bundle.command.unwrap().contains("secret123"));
 /// ```
 pub fn redact_evidence_bundle(bundle: &mut HangEvidenceBundle) {
-    // Redact command
+    redact_evidence_bundle_with(bundle, &RedactionPolicy::default());
+}
+
+/// [`redact_evidence_bundle`] under `policy` (`[anti_halting.redaction]`).
+///
+/// Everything a bundle quotes from the stalled command or its machine goes
+/// through the credential patterns: the command, the output sample, the
+/// classification's evidence and thread details, degradation reasons, the
+/// process tree's arguments, descriptor paths, runtime dumps, level outcomes,
+/// stack frames — and the **socket endpoints** of L3's network diagnostics and
+/// of the focus process's descriptors, which a phase-1 bundle persisted as
+/// captured. A credential-looking executable, descriptor or Unix socket path
+/// is withheld. With [`RedactionPolicy::redact_private_ips`] private network
+/// addresses are replaced too, in endpoints and in free text alike.
+pub fn redact_evidence_bundle_with(bundle: &mut HangEvidenceBundle, policy: &RedactionPolicy) {
+    let text = |value: &str| redact_text(value, policy);
+
     if let Some(ref command) = bundle.command {
-        bundle.command = Some(redact_string(command));
+        bundle.command = Some(text(command));
     }
 
-    // Redact output sample
     if let Some(ref mut output) = bundle.output_sample {
-        redact_output_sample(output);
-    }
-
-    // Redact classification evidence
-    for evidence in &mut bundle.classification.evidence {
-        *evidence = redact_string(evidence);
-    }
-
-    // Redact thread details
-    for thread in &mut bundle.classification.threads {
-        if let Some(ref details) = thread.details {
-            thread.details = Some(redact_string(details));
+        for line in output.head.iter_mut().chain(output.tail.iter_mut()) {
+            *line = text(line);
         }
     }
 
-    // Redact degradation reasons (they might contain paths or other sensitive info)
+    for evidence in &mut bundle.classification.evidence {
+        *evidence = text(evidence);
+    }
+
+    for thread in &mut bundle.classification.threads {
+        if let Some(ref details) = thread.details {
+            thread.details = Some(text(details));
+        }
+    }
+
+    // Degradation reasons can quote paths and other process state.
     for reason in &mut bundle.degradation_reasons {
-        *reason = redact_string(reason);
+        *reason = text(reason);
     }
 
     // The process tree: arguments are where secrets are passed on a command
     // line, and executable paths can name credential files.
     for process in &mut bundle.process_tree {
-        process.cmdline = redact_args(&process.cmdline);
+        process.cmdline = redact_args_with(&process.cmdline, policy);
         let exe = process.exe.to_string_lossy().into_owned();
-        if looks_like_secret_path(&exe) {
+        if looks_like_secret_path_with(&exe, policy) {
             process.exe = SENSITIVE_PATH_REDACTED.into();
         }
     }
 
     // Descriptor paths: a credential file the command has open is named but
-    // not revealed.
+    // not revealed. A socket descriptor's endpoints are redacted as such.
     for fd in &mut bundle.descriptors {
         if let Some(path) = &fd.path {
-            fd.path = Some(if looks_like_secret_path(path) {
+            fd.path = Some(if looks_like_secret_path_with(path, policy) {
                 SENSITIVE_PATH_REDACTED.to_string()
             } else {
-                redact_string(path)
+                text(path)
             });
+        }
+        if let Some(socket) = &mut fd.socket_info {
+            for endpoint in [&mut socket.local_addr, &mut socket.remote_addr] {
+                if let Some(address) = endpoint.as_deref() {
+                    *endpoint = Some(redact_socket_endpoint(address, policy));
+                }
+            }
+        }
+    }
+
+    // L3's socket table.
+    if let Some(network) = &mut bundle.network {
+        for socket in &mut network.sockets {
+            for endpoint in [&mut socket.local, &mut socket.remote] {
+                if let Some(address) = endpoint.as_deref() {
+                    *endpoint = Some(redact_socket_endpoint(address, policy));
+                }
+            }
         }
     }
 
     // Runtime dumps quote program state, which can include credentials.
     for diagnostic in &mut bundle.runtime_diagnostics {
-        diagnostic.content = redact_string(&diagnostic.content);
+        diagnostic.content = text(&diagnostic.content);
     }
 
     // Level outcomes carry error text, which can quote paths and arguments.
     for level in &mut bundle.levels {
-        level.outcome = redact_string(&level.outcome);
+        level.outcome = text(&level.outcome);
     }
 
     // Stack frames are symbol names; a symbol never carries a credential,
@@ -268,7 +493,7 @@ pub fn redact_evidence_bundle(bundle: &mut HangEvidenceBundle) {
     if let Some(stacks) = &mut bundle.stacks {
         for thread in &mut stacks.threads {
             for frame in &mut thread.top_frames {
-                *frame = redact_string(frame);
+                *frame = text(frame);
             }
         }
     }
@@ -296,6 +521,20 @@ pub fn looks_like_secret_path(path: &str) -> bool {
     ];
     let lower = path.to_ascii_lowercase();
     SECRET_PATTERNS.iter().any(|pattern| lower.contains(pattern))
+}
+
+/// [`looks_like_secret_path`], or `path` contains one of `policy`'s
+/// [`RedactionPolicy::sensitive_paths`].
+pub fn looks_like_secret_path_with(path: &str, policy: &RedactionPolicy) -> bool {
+    if looks_like_secret_path(path) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    policy
+        .sensitive_paths
+        .iter()
+        .filter(|fragment| !fragment.is_empty())
+        .any(|fragment| lower.contains(&fragment.to_ascii_lowercase()))
 }
 
 /// Option names whose **next** argument is a secret value
@@ -327,6 +566,11 @@ const SECRET_FLAG_NAMES: &[&str] = &[
 /// (`--password <value>`) replaced outright, since a bare value matches no
 /// pattern.
 pub fn redact_args(args: &[String]) -> Vec<String> {
+    redact_args_with(args, &RedactionPolicy::default())
+}
+
+/// [`redact_args`] under `policy`.
+pub fn redact_args_with(args: &[String], policy: &RedactionPolicy) -> Vec<String> {
     let mut redacted = Vec::with_capacity(args.len());
     let mut hide_next = false;
     for arg in args {
@@ -337,19 +581,9 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
         }
         let name = arg.trim_start_matches('-').to_ascii_lowercase();
         hide_next = arg.starts_with('-') && SECRET_FLAG_NAMES.contains(&name.as_str());
-        redacted.push(redact_string(arg));
+        redacted.push(redact_text(arg, policy));
     }
     redacted
-}
-
-/// Redacts sensitive information from an output sample in place.
-fn redact_output_sample(sample: &mut OutputSample) {
-    for line in &mut sample.head {
-        *line = redact_string(line);
-    }
-    for line in &mut sample.tail {
-        *line = redact_string(line);
-    }
 }
 
 /// Creates a redacted copy of an evidence bundle.
@@ -375,6 +609,7 @@ mod tests {
     use super::*;
     use crate::BlockedCategory;
     use crate::classification::Classification;
+    use crate::evidence::OutputSample;
 
     #[test]
     fn test_redact_api_key() {
@@ -712,6 +947,97 @@ mod tests {
         );
     }
 
+    /// Socket endpoints are redacted like every other captured string: a
+    /// Unix socket path that names a credential is withheld, one carrying a
+    /// credential pattern is scrubbed, and Internet endpoints keep their
+    /// address unless `[anti_halting.redaction] redact_private_ips` asks —
+    /// then private addresses (IPv4, IPv4-mapped and IPv6 unique-local),
+    /// and private addresses in free text, become `[PRIVATE_IP]` while
+    /// public and loopback ones and the ports stay.
+    #[test]
+    fn test_redact_socket_endpoints_and_private_ips() {
+        use crate::network::{AddressFamily, NetworkDiagnostics, Protocol, SocketInfo};
+        use ah_proc_inspect::{FdInfo, FdType, SocketDomain, SocketInfo as FdSocketInfo};
+
+        fn bundle() -> HangEvidenceBundle {
+            let mut bundle =
+                HangEvidenceBundle::new(7, Classification::new(BlockedCategory::Network, 0.9))
+                    .with_command("curl http://10.1.2.3:8080/health");
+            let socket = |local: &str, remote: Option<&str>| {
+                let mut info = SocketInfo::new(AddressFamily::Inet, Protocol::Tcp);
+                info.local = Some(local.to_string());
+                info.remote = remote.map(str::to_string);
+                info
+            };
+            bundle.network = Some(NetworkDiagnostics::new(vec![
+                socket("192.168.1.20:51000", Some("10.0.0.5:5432")),
+                socket("[::ffff:172.16.4.4]:443", Some("[fd12:3456::1]:9000")),
+                socket("127.0.0.1:3000", Some("93.184.216.34:443")),
+                socket("/run/user/1000/secrets/agent.sock", None),
+                socket("/tmp/sock?token=abc123", None),
+            ]));
+            let mut fd = FdInfo::new(5, FdType::Socket);
+            fd.socket_info = Some(FdSocketInfo {
+                domain: SocketDomain::Inet,
+                socket_type: ah_proc_inspect::SocketType::Stream,
+                state: None,
+                local_addr: Some("10.9.8.7:40000".to_string()),
+                remote_addr: Some("8.8.8.8:53".to_string()),
+            });
+            bundle.descriptors.push(fd);
+            bundle
+        }
+
+        // Default policy: credentials go, addresses stay.
+        let mut kept = bundle();
+        redact_evidence_bundle(&mut kept);
+        let json = serde_json::to_string(&kept).expect("serialize");
+        assert!(
+            !json.contains("abc123"),
+            "a credential in a socket path survived: {json}"
+        );
+        assert!(
+            !json.contains("secrets/agent.sock"),
+            "a credential-looking socket path survived: {json}"
+        );
+        for address in ["10.0.0.5:5432", "192.168.1.20:51000", "10.9.8.7:40000"] {
+            assert!(
+                json.contains(address),
+                "private addresses are kept unless the policy redacts them ({address}): {json}"
+            );
+        }
+
+        // redact_private_ips: private addresses go, everything else stays.
+        let mut redacted = bundle();
+        redact_evidence_bundle_with(
+            &mut redacted,
+            &RedactionPolicy::default().with_private_ips_redacted(true),
+        );
+        let json = serde_json::to_string(&redacted).expect("serialize");
+        for address in [
+            "10.0.0.5",
+            "192.168.1.20",
+            "172.16.4.4",
+            "fd12:3456::1",
+            "10.9.8.7",
+            "10.1.2.3",
+        ] {
+            assert!(!json.contains(address), "{address} survived: {json}");
+        }
+        for kept in [
+            "[PRIVATE_IP]:5432",
+            "[PRIVATE_IP]:443",
+            "[PRIVATE_IP]:9000",
+            "[PRIVATE_IP]:40000",
+            "127.0.0.1:3000",
+            "93.184.216.34:443",
+            "8.8.8.8:53",
+            "http://[PRIVATE_IP]:8080/health",
+        ] {
+            assert!(json.contains(kept), "{kept} is expected in: {json}");
+        }
+    }
+
     #[test]
     fn test_compiled_patterns_valid() {
         // Ensure all patterns compile successfully
@@ -723,6 +1049,11 @@ mod tests {
             COMPILED_PATTERNS.len(),
             REDACTION_PATTERNS.len(),
             "Some patterns failed to compile"
+        );
+        assert_eq!(
+            COMPILED_PRIVATE_IP_PATTERNS.len(),
+            PRIVATE_IP_PATTERNS.len(),
+            "Some private-address patterns failed to compile"
         );
     }
 }

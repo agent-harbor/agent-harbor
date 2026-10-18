@@ -697,6 +697,7 @@ impl MitmInterceptor {
                 monitor_bootstrap: config.monitor_bootstrap,
                 pin_upstream_origin: false,
                 tunnel_host: None,
+                upstream_hooks: None,
             },
         })
     }
@@ -727,27 +728,40 @@ impl MitmInterceptor {
     /// The tunnel is bound to `host`: a TLS SNI naming another host closes
     /// the connection, and a request whose `Host` / `:authority` names
     /// another host is answered `421` without being forwarded.
-    pub(crate) async fn serve_connect_tunnel<S>(&self, stream: S, host: &str) -> Result<()>
+    ///
+    /// Every request in the tunnel goes upstream through `hooks` (see
+    /// [`UpstreamRequestHooks`]).
+    pub(crate) async fn serve_connect_tunnel<S>(
+        &self,
+        stream: S,
+        host: &str,
+        hooks: Arc<dyn UpstreamRequestHooks>,
+    ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let mut context = self.context.clone();
         context.tunnel_host = Some(normalize_host(host));
+        context.upstream_hooks = Some(hooks);
         handle_raw_tls_connection(stream, self.acceptor.clone(), context).await
     }
 
     /// Serve one HTTP/1.1 request the caller has already read from `stream`
     /// and addressed: its `host` names the routed origin and its `target` is
     /// the origin-form path to forward. The response is written to `stream`.
+    /// The request goes upstream through `hooks`.
     pub(crate) async fn serve_http11_request<S>(
         &self,
         stream: &mut S,
         request: RawHttpRequest,
+        hooks: Arc<dyn UpstreamRequestHooks>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        handle_http11_request(stream, request, self.context.clone()).await
+        let mut context = self.context.clone();
+        context.upstream_hooks = Some(hooks);
+        handle_http11_request(stream, request, context).await
     }
 }
 
@@ -1058,6 +1072,62 @@ struct MitmProxyContext {
     /// else is (`notification_injection::prepare_request`). `None` folds
     /// nothing.
     recorded_notes: Option<Arc<LedgerNotes>>,
+    /// The remote proxy's per-connection upstream rewriting (credential
+    /// injection and capture-session logging; see [`UpstreamRequestHooks`]).
+    /// When set it replaces the [`AccountCacheCapture`] rewrite. `None` (the
+    /// local listener) keeps the local behaviour unchanged.
+    upstream_hooks: Option<Arc<dyn UpstreamRequestHooks>>,
+}
+
+/// Per-connection rewriting of what an intercepted request presents upstream,
+/// installed by the remote proxy (`crate::remote`) on every connection it
+/// serves. The local listener installs none.
+///
+/// The hooks run at every request-forwarding site (HTTP/1.1, HTTP/2 and the
+/// WebSocket upgrade), so no transport bypasses them.
+pub(crate) trait UpstreamRequestHooks: Send + Sync {
+    /// Rewrite the upstream URL before it is dialed (the remote proxy drops
+    /// query-string credentials such as `?key=`).
+    fn rewrite_upstream_url(&self, url: &mut reqwest::Url);
+
+    /// The headers to send upstream for a request to `origin_host`, in place
+    /// of the agent's `headers`. An `Err` refuses the request with `502`
+    /// before anything is sent upstream; its text must be secret-free.
+    fn rewrite_upstream_headers(
+        &self,
+        origin_host: &str,
+        headers: &[(String, String)],
+    ) -> std::result::Result<Vec<(String, String)>, String>;
+
+    /// Observe one finished exchange (for per-capture-session logs).
+    fn record_exchange(&self, capture: &MitmCapture);
+}
+
+/// The headers a request is forwarded with: the remote proxy's injection
+/// when it installed one, else the local account-cache rewrite (RAR1).
+fn forwarded_request_headers(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    headers: &[(String, String)],
+) -> Result<RewrittenHeaders> {
+    match &context.upstream_hooks {
+        Some(hooks) => hooks
+            .rewrite_upstream_headers(origin_host, headers)
+            .map(|rewritten| (rewritten, None))
+            .map_err(|refusal| anyhow!(refusal)),
+        None => context.account_cache.rewrite(headers),
+    }
+}
+
+/// Hand a finished exchange to the capture channel and to the connection's
+/// upstream hooks.
+fn publish_capture(context: &MitmProxyContext, capture: &MitmCapture) {
+    if let Some(tx) = &context.capture_tx {
+        let _ = tx.send(capture.clone());
+    }
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.record_exchange(capture);
+    }
 }
 
 /// Whether a request for `origin_host` may be served on this connection
@@ -1150,8 +1220,11 @@ where
         .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
-    let (upstream_url, inference_endpoint) =
+    let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &request.method, &request.target)?;
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.rewrite_upstream_url(&mut upstream_url);
+    }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
     }
@@ -1223,7 +1296,7 @@ where
     // active-account file naming an unknown profile) fails the request closed
     // rather than forwarding the agent's own credential.
     let (forwarded_headers, active_credential) =
-        match context.account_cache.rewrite(&request.headers) {
+        match forwarded_request_headers(&context, &origin_host, &request.headers) {
             Ok(rewritten) => rewritten,
             Err(error) => {
                 write_error_response(
@@ -1339,9 +1412,7 @@ where
             rate_limit_wait_ms: 0,
         },
     };
-    if let Some(tx) = &context.capture_tx {
-        let _ = tx.send(capture.clone());
-    }
+    publish_capture(&context, &capture);
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -1441,8 +1512,11 @@ async fn handle_h2_request(
         .routes
         .get(&origin_host)
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
-    let (upstream_url, inference_endpoint) =
+    let (mut upstream_url, inference_endpoint) =
         upstream_url_for_request(route, &origin_host, &method, target)?;
+    if let Some(hooks) = &context.upstream_hooks {
+        hooks.rewrite_upstream_url(&mut upstream_url);
+    }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
     }
@@ -1512,7 +1586,7 @@ async fn handle_h2_request(
 
     // RAR1: see the HTTP/1.1 path.
     let (forwarded_headers, active_credential) =
-        match context.account_cache.rewrite(&request_headers) {
+        match forwarded_request_headers(&context, &origin_host, &request_headers) {
             Ok(rewritten) => rewritten,
             Err(error) => {
                 let body = format!("Account Credential Rewrite Failed: {error}");
@@ -1636,9 +1710,7 @@ async fn handle_h2_request(
             rate_limit_wait_ms: 0,
         },
     };
-    if let Some(tx) = &context.capture_tx {
-        let _ = tx.send(capture.clone());
-    }
+    publish_capture(&context, &capture);
     if let Some(tx) = context.event_tx.as_ref().filter(|_| inference_endpoint) {
         emit_mitm_events_with_state(
             tx,
@@ -1754,7 +1826,7 @@ where
     // RAR1: the upgrade request carries the account identity for the whole
     // socket, so the rewrite applies here exactly as on the HTTP paths.
     let (forwarded_headers, active_credential) =
-        match context.account_cache.rewrite(&request.headers) {
+        match forwarded_request_headers(&context, &origin_host, &request.headers) {
             Ok(rewritten) => rewritten,
             Err(error) => {
                 write_error_response(
@@ -1988,9 +2060,7 @@ where
         // window, so timing defaults to zero.
         timing: RequestTiming::default(),
     };
-    if let Some(tx) = &context.capture_tx {
-        let _ = tx.send(capture.clone());
-    }
+    publish_capture(&context, &capture);
     Ok(())
 }
 
@@ -6066,6 +6136,7 @@ mod tests {
             tunnel_host: None,
             notification_injector: None,
             recorded_notes: None,
+            upstream_hooks: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -6302,6 +6373,7 @@ mod tests {
             tunnel_host: None,
             notification_injector: None,
             recorded_notes: None,
+            upstream_hooks: None,
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -8741,6 +8813,7 @@ data: [DONE]
             tunnel_host: None,
             notification_injector: None,
             recorded_notes: None,
+            upstream_hooks: None,
         }
     }
 

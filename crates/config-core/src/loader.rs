@@ -174,12 +174,64 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
     let mut json = toml_to_json(toml);
     flatten_general_section(&mut json);
 
-    let faults = schema_faults(&json);
+    let mut faults = retired_key_faults(&json);
+    faults.extend(schema_faults(&json));
     if !faults.is_empty() {
         return Err(faults);
     }
 
     Ok(Layer { scope, json })
+}
+
+/// Keys that were renamed without a read alias, each with the key that
+/// replaced it, as JSON-pointer segments.
+///
+/// The Extensions rebrand moved the default set and the install-trust policy
+/// from `[extras]` to `[extensions]` with no alias
+/// (`milestones/2026-09-25-Extensions.milestones.org`, M2). The root schema
+/// leaves unknown top-level tables open, and `[extras]` stays a live table for
+/// the per-Extension `extras.<name>.*` keys, so without this list an old
+/// `[extras.trust] unsigned = "refuse"` would load cleanly and **silently stop
+/// applying** — a security-critical restriction quietly gone. A retired key is
+/// therefore a fault of the layer, reported by name with its replacement
+/// through the same path as a schema failure (`specs/Configuration.md`
+/// §"A layer that does not load"): refused under the strict policy, warned
+/// about loudly under the lenient one.
+const RETIRED_KEYS: &[(&[&str], &str)] = &[
+    (&["extras", "default"], "extensions.default"),
+    (
+        &["extras", "trust", "unsigned"],
+        "extensions.trust.unsigned",
+    ),
+    (
+        &["extras", "trust", "require-signature"],
+        "extensions.trust.require-signature",
+    ),
+];
+
+/// One [`crate::LayerFault`] per [`RETIRED_KEYS`] entry present in `json`.
+///
+/// `extras.default` is a fault only when it is not a table: a table there is
+/// the per-Extension key namespace of an Extension named `default`
+/// (`extras.default.enabled`), which is still read. The value itself is never
+/// quoted, for the same reason as [`schema_faults`].
+pub fn retired_key_faults(json: &J) -> Vec<crate::LayerFault> {
+    RETIRED_KEYS
+        .iter()
+        .filter_map(|(segments, replacement)| {
+            let mut value = json;
+            for segment in *segments {
+                value = value.get(segment)?;
+            }
+            if segments.len() == 2 && value.is_object() {
+                return None;
+            }
+            Some(crate::LayerFault::Key {
+                key: segments.join("."),
+                problem: format!("retired key; it is now {replacement}"),
+            })
+        })
+        .collect()
 }
 
 /// Hoist keys from the `[general]` TOML section to the root level.

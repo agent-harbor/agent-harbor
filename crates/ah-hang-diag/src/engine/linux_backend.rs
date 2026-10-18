@@ -24,7 +24,7 @@ use crate::network::{
 };
 use crate::progress::{LinuxProgressSampler, ProgressSampler};
 use crate::stack::linux::{LinuxStackSampler, StackSampleError};
-use crate::stack::{StackClassification, StackWindow, classify_from_window};
+use crate::stack::{StackClassification, StackWindow, classify_from_window_with};
 
 /// How many frames of a thread's stack the bundle records.
 const STACK_FRAMES_RECORDED: usize = 8;
@@ -170,7 +170,12 @@ impl LevelSession for LinuxSession {
         let mut threads = Vec::new();
         let mut verdicts = Vec::new();
         for (tid, window) in &windows {
-            let (class, confidence) = classify_from_window(window, cpu, window.has_futex_wait());
+            let (class, confidence) = classify_from_window_with(
+                window,
+                cpu,
+                window.has_futex_wait(),
+                plan.stable_samples,
+            );
             verdicts.push((*tid, class, confidence));
             threads.push(ThreadStackSummary {
                 thread_id: u64::from(*tid),

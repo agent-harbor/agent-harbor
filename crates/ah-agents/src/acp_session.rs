@@ -620,6 +620,10 @@ struct AgentProcessHandle {
     /// protocol pipes.
     #[cfg(unix)]
     process_group_id: Option<libc::pid_t>,
+    /// The group's registration for retirement when this process is told to
+    /// terminate (`crate::agent_process_group`), held as long as the handle.
+    #[cfg(unix)]
+    _process_group: Option<crate::agent_process_group::ProcessGroupRegistration>,
 }
 
 impl AgentProcessHandle {
@@ -627,15 +631,15 @@ impl AgentProcessHandle {
     fn with_dedicated_process_group(
         child: Child,
         stdin_writer: FramedWrite<tokio::process::ChildStdin, LinesCodec>,
+        #[cfg(unix)] process_group: crate::agent_process_group::ProcessGroupRegistration,
     ) -> Self {
-        #[cfg(unix)]
-        let process_group_id = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok());
-
         Self {
             child,
             stdin_writer,
             #[cfg(unix)]
-            process_group_id,
+            process_group_id: Some(process_group.group_id()),
+            #[cfg(unix)]
+            _process_group: Some(process_group),
         }
     }
 
@@ -650,6 +654,8 @@ impl AgentProcessHandle {
             stdin_writer,
             #[cfg(unix)]
             process_group_id: None,
+            #[cfg(unix)]
+            _process_group: None,
         }
     }
 
@@ -689,6 +695,24 @@ impl AgentProcessHandle {
             })?;
         }
         self.child.wait().await
+    }
+}
+
+/// A handle dropped while its agent still runs (an early return, a dropped
+/// session) takes the agent's whole group with it. `kill_on_drop` reaches
+/// only the direct child, and a wrapper's payload would run on in the group.
+#[cfg(unix)]
+impl Drop for AgentProcessHandle {
+    fn drop(&mut self) {
+        // `Child::id` is known until the leader is reaped, and an unreaped
+        // leader keeps the group's ID from naming any other group. A reaped
+        // leader's group was already cleaned up by whoever reaped it.
+        if let (Some(group), Some(_)) = (self.process_group_id, self.child.id()) {
+            // SAFETY: a signal to the group of this process's unreaped child.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
     }
 }
 
@@ -1594,6 +1618,8 @@ impl AcpAgentSession {
         *self.agent_process.lock().await = Some(AgentProcessHandle::with_dedicated_process_group(
             init_result.child,
             init_result.stdin_writer,
+            #[cfg(unix)]
+            init_result.process_group,
         ));
 
         // Update state to Active

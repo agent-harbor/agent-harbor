@@ -1,13 +1,16 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The on-disk Extra store: where an Extra's source tree (`extra.toml` plus its
-//! payload) lives, and how a reference name resolves to its directory.
+//! The on-disk Extra store: where an Extra's source tree (`extension.toml`, or
+//! the legacy `extra.toml`, plus its payload) lives, and how a reference name
+//! resolves to its directory.
 //!
 //! Shared by the launch path, the `ah extras` CLI, and the REST server so the
 //! store contract has one definition.
 
 use std::path::PathBuf;
+
+use ah_config_types::extensions::MANIFEST_FILENAMES;
 
 use crate::ExtraRef;
 
@@ -59,7 +62,9 @@ impl ExtensionStore for DirExtensionStore {
     fn extension_dir(&self, name: &str) -> Option<PathBuf> {
         for root in &self.roots {
             let dir = root.join(name);
-            if dir.join("extension.toml").is_file() || dir.join("extra.toml").is_file() {
+            // Either manifest spelling locates the directory; choosing between
+            // them, and refusing a directory with both, is the loader's job.
+            if MANIFEST_FILENAMES.iter().any(|manifest| dir.join(manifest).is_file()) {
                 return Some(dir);
             }
         }

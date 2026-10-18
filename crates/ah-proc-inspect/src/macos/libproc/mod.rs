@@ -56,7 +56,8 @@ pub use fd_info::{MacFdEntry, MacFdKind, VnodeType, list_fds};
 pub use procargs::process_args;
 pub use socket_info::MacSocketInfo;
 pub use task_info::{
-    BsdStatus, ResourceUsage, ShortBsdInfo, TaskSnapshot, resource_usage, short_info, task_snapshot,
+    BsdStatus, ResourceUsage, ShortBsdInfo, TaskSnapshot, ensure_same_process, resource_usage,
+    short_info, start_time_of, task_snapshot,
 };
 pub use thread_info::{MacThreadInfo, ThreadRunState, list_threads};
 

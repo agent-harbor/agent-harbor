@@ -27,6 +27,22 @@
 //! - `--fault slow-materialize`: `materialize` writes the repositories, then
 //!   sleeps for ten minutes before answering (to be killed).
 //!
+//! Confinement probes (`e2e_wa5_materializer_fetches_are_confined`): each
+//! fails its operation with a `probe:` error when the attempt fails, and lets
+//! the operation proceed when it succeeds.
+//!
+//! - `--fault write-outside-cache --probe-path <FILE>`: `resolve` writes
+//!   `FILE` (outside its cache).
+//! - `--fault write-outside-staging --probe-path <FILE>`: `materialize`
+//!   writes `FILE` (outside its staging directory).
+//! - `--fault network-during-resolve --connect <HOST:PORT>` and
+//!   `--fault network-during-materialize --connect <HOST:PORT>`: the
+//!   operation needs a TCP connection to `HOST:PORT`.
+//! - `--fault read-credential --credential-url <URL>` (`resolve`) and
+//!   `--fault read-credential-during-materialize --credential-url <URL>`:
+//!   the operation asks Git for the credential of `URL` (`git credential
+//!   fill`) and needs one.
+//!
 //! Any other argument is ignored, so a descriptor can pass arguments whose
 //! only purpose is to be recorded by `--marker`.
 
@@ -46,11 +62,65 @@ use std::path::{Path, PathBuf};
 struct Fixture {
     faults: BTreeSet<String>,
     connect: Option<String>,
+    probe_path: Option<PathBuf>,
+    credential_url: Option<String>,
 }
 
 impl Fixture {
     fn has(&self, fault: &str) -> bool {
         self.faults.contains(fault)
+    }
+
+    /// Open a TCP connection to `--connect`.
+    fn connect(&self, code: ErrorCode, during: &str) -> Result<(), ProtocolError> {
+        let address = self.connect.clone().unwrap_or_default();
+        let target: std::net::SocketAddr = address
+            .parse()
+            .map_err(|e| ProtocolError::new(code, format!("bad --connect: {e}")))?;
+        std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_secs(5))
+            .map(drop)
+            .map_err(|e| ProtocolError::new(code, format!("probe: {during} needs {address}: {e}")))
+    }
+
+    /// Write a file at `--probe-path`.
+    fn write_probe(&self, code: ErrorCode, during: &str) -> Result<(), ProtocolError> {
+        let path = self.probe_path.clone().unwrap_or_default();
+        std::fs::write(&path, format!("{during} wrote this")).map_err(|e| {
+            ProtocolError::new(code, format!("probe: cannot write {}: {e}", path.display()))
+        })
+    }
+
+    /// Ask Git for the credential of `--credential-url`
+    /// (`git credential fill`, <https://git-scm.com/docs/git-credential>).
+    /// Only whether one came back is reported, never the secret.
+    fn read_credential(&self, code: ErrorCode) -> Result<(), ProtocolError> {
+        let url = self.credential_url.clone().unwrap_or_default();
+        let mut child = std::process::Command::new("git")
+            .args(["credential", "fill"])
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| ProtocolError::new(code, format!("cannot run git credential: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = writeln!(stdin, "url={url}\n");
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| ProtocolError::new(code, format!("git credential: {e}")))?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        if output.status.success() && text.lines().any(|line| line.starts_with("password=")) {
+            Ok(())
+        } else {
+            Err(ProtocolError::new(
+                code,
+                format!(
+                    "probe: no credential for {url}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ),
+            ))
+        }
     }
 }
 
@@ -74,19 +144,22 @@ impl ProjectMaterializerAdapter for Fixture {
         config: &Value,
         params: ResolveParams,
     ) -> Result<ResolveResult, ProtocolError> {
+        let code = ErrorCode::ResolveFailed;
+        if self.has("write-outside-cache") {
+            self.write_probe(code, "resolve")?;
+        }
+        if self.has("network-during-resolve") {
+            self.connect(code, "resolve")?;
+        }
+        if self.has("read-credential") {
+            self.read_credential(code)?;
+        }
         GitMaterializer.resolve(config, params)
     }
 
     fn plan(&self, config: &Value, params: PlanParams) -> Result<Plan, ProtocolError> {
         if self.has("network-during-plan") {
-            let address = self.connect.clone().unwrap_or_default();
-            let target: std::net::SocketAddr = address.parse().map_err(|e| {
-                ProtocolError::new(ErrorCode::PlanFailed, format!("bad --connect: {e}"))
-            })?;
-            std::net::TcpStream::connect_timeout(&target, std::time::Duration::from_secs(5))
-                .map_err(|e| {
-                    ProtocolError::new(ErrorCode::PlanFailed, format!("plan needs {address}: {e}"))
-                })?;
+            self.connect(ErrorCode::PlanFailed, "plan")?;
         }
         if self.has("write-during-plan") {
             std::fs::write("plan-was-here", "a pure operation wrote this").map_err(|e| {
@@ -101,6 +174,16 @@ impl ProjectMaterializerAdapter for Fixture {
         config: &Value,
         params: MaterializeParams,
     ) -> Result<MaterializeResult, ProtocolError> {
+        let code = ErrorCode::MaterializeFailed;
+        if self.has("write-outside-staging") {
+            self.write_probe(code, "materialize")?;
+        }
+        if self.has("network-during-materialize") {
+            self.connect(code, "materialize")?;
+        }
+        if self.has("read-credential-during-materialize") {
+            self.read_credential(code)?;
+        }
         let destination = PathBuf::from(&params.destination);
         let first = params.plan.repositories.first().cloned();
         let mut result = GitMaterializer.materialize(config, params)?;
@@ -172,6 +255,8 @@ fn main() {
     let mut faults = BTreeSet::new();
     let mut marker = None;
     let mut connect = None;
+    let mut probe_path = None;
+    let mut credential_url = None;
     let mut index = 1;
     while index < argv.len() {
         match argv[index].as_str() {
@@ -181,6 +266,14 @@ fn main() {
             }
             "--connect" if index + 1 < argv.len() => {
                 connect = Some(argv[index + 1].clone());
+                index += 2;
+            }
+            "--probe-path" if index + 1 < argv.len() => {
+                probe_path = Some(PathBuf::from(&argv[index + 1]));
+                index += 2;
+            }
+            "--credential-url" if index + 1 < argv.len() => {
+                credential_url = Some(argv[index + 1].clone());
                 index += 2;
             }
             "--marker" if index + 1 < argv.len() => {
@@ -199,7 +292,12 @@ fn main() {
         record_marker(marker, &argv, &request);
     }
     let code = serve(
-        &Fixture { faults, connect },
+        &Fixture {
+            faults,
+            connect,
+            probe_path,
+            credential_url,
+        },
         request.as_bytes(),
         std::io::stdout().lock(),
     );

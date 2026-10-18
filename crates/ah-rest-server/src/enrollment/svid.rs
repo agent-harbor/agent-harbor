@@ -172,6 +172,23 @@ impl SvidIssuer {
         dns_names: &[String],
         ttl_secs: i64,
     ) -> Result<IssuedSvid> {
+        self.issue_leaf_from_random(
+            spiffe_id,
+            dns_names,
+            ttl_secs,
+            *uuid::Uuid::new_v4().as_bytes(),
+        )
+    }
+
+    /// [`Self::issue_leaf`] with the random serial material supplied, so the
+    /// serial encoding can be pinned for every possible leading byte.
+    fn issue_leaf_from_random(
+        &self,
+        spiffe_id: &str,
+        dns_names: &[String],
+        ttl_secs: i64,
+        random: [u8; 16],
+    ) -> Result<IssuedSvid> {
         let mut params = CertificateParams::new(dns_names.to_vec())
             .context("rcgen CertificateParams::new for leaf")?;
         params.is_ca = IsCa::ExplicitNoCa;
@@ -198,8 +215,18 @@ impl SvidIssuer {
         // shared hosted CA is loaded by more than one enrollment replica. UUID
         // bytes are positive once the high bit is cleared and remain unique
         // across replicas without coordinating on application memory.
-        let mut serial = *uuid::Uuid::new_v4().as_bytes();
-        serial[0] &= 0x7f;
+        //
+        // The first octet is also kept NON-ZERO (0x01..=0x7f). rcgen encodes
+        // the serial as a minimal DER INTEGER (X.690 §8.3.2), which drops a
+        // redundant leading zero octet, so a zero first octet put a shorter
+        // serial in the certificate than the 16 octets `serial_hex` records.
+        // The access point identifies a presented SVID by the certificate's
+        // serial, so that issuance row never matched it: the Hello-time
+        // revocation lookup missed it and the gateway lease never joined
+        // `issued_svids` (the executor connected but could not be placed).
+        // With 0x01..=0x7f first, the encoding is exactly these 16 octets.
+        let mut serial = random;
+        serial[0] = (serial[0] & 0x7f).max(1);
         params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
 
         let now = OffsetDateTime::now_utc();
@@ -283,6 +310,59 @@ mod tests {
         let b = issuer.issue_leaf("spiffe://ah.local/b", &[], 60).expect("b");
         assert_ne!(a.serial_hex, b.serial_hex);
         assert_eq!(a.serial_hex.len(), 32);
+    }
+
+    /// The recorded `serial_hex` is exactly the serial the access point reads
+    /// off the presented certificate (`access_point::ExecutorCertIdentity`:
+    /// the DER serial's content octets, lowercase hex, no separators), for
+    /// every leading byte of the random material.
+    ///
+    /// Regression: a random serial whose first byte cleared to zero and whose
+    /// second byte was below 0x80 (1 in 256 issuances) was recorded with its
+    /// leading `00` while the certificate carries the minimal DER integer
+    /// without it, so the issuance row never matched the presented
+    /// certificate. On SQLite the Hello-time revocation
+    /// lookup then treated the SVID as out-of-band and let it through, and the
+    /// gateway lease never joined `issued_svids`, so the executor connected
+    /// but could never be listed or placed (found by Self-Hosted-Fleet M4's
+    /// `test_single_user_executor_placement`).
+    #[test]
+    fn recorded_serial_matches_the_certificate_for_every_leading_byte() {
+        use x509_parser::prelude::*;
+        let issuer = SvidIssuer::new_self_signed_ca("test ca");
+        // A second octet below 0x80 makes a zero first octet redundant in the
+        // minimal DER INTEGER (X.690 §8.3.2), which is the encoding that drops
+        // it; a second zero octet drops two.
+        let mut cases: Vec<[u8; 16]> = [0x00u8, 0x01, 0x7f, 0x80, 0xff]
+            .into_iter()
+            .map(|leading| {
+                let mut random = [0x52u8; 16];
+                random[0] = leading;
+                random
+            })
+            .collect();
+        cases.push([0u8; 16]);
+        let mut two_zeros = [0x52u8; 16];
+        two_zeros[0] = 0;
+        two_zeros[1] = 0;
+        cases.push(two_zeros);
+        for random in cases {
+            let leading = random[0];
+            let svid = issuer
+                .issue_leaf_from_random("spiffe://ah.local/serial", &[], 60, random)
+                .expect("issue");
+            let (_, parsed) = X509Certificate::from_der(&svid.cert_der).expect("parse cert");
+            let presented = parsed.raw_serial_as_string().to_ascii_lowercase().replace(':', "");
+            assert_eq!(
+                svid.serial_hex, presented,
+                "leading random byte {leading:#04x}: recorded serial must equal the presented one"
+            );
+            assert_eq!(
+                svid.serial_hex.len(),
+                32,
+                "a 128-bit serial is always 16 octets"
+            );
+        }
     }
 
     #[test]

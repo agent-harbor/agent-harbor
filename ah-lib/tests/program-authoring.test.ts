@@ -513,6 +513,10 @@ describe('the authored program is a run artifact, not a repository file', () => 
     expect(credentialObjection("headers['x'] = 'ahk_9931aa77c1';", env)).toMatch(
       /embeds the literal value of AH_API_KEY/,
     );
+    // An explicit bearer token is handed down as `AH_BEARER` (its scheme).
+    expect(
+      credentialObjection("const t = 'eyJhbGciOi.bearer';", { AH_BEARER: 'eyJhbGciOi.bearer' }),
+    ).toMatch(/embeds the literal value of AH_BEARER/);
     // A short value is a fixture, not a secret; matching it would reject any
     // program containing that substring anywhere.
     expect(credentialObjection('const mode = "abc";', { AH_SDK_TOKEN: 'abc' })).toBeNull();

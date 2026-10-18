@@ -251,7 +251,11 @@ impl FireDispatcher for StubFireDispatcher {
         (self.outcome_fn)(task)
     }
 
-    async fn cancel(&self, target_task_id: Option<&str>) -> Result<(), DispatchError> {
+    async fn cancel(
+        &self,
+        _org_id: &str,
+        target_task_id: Option<&str>,
+    ) -> Result<(), DispatchError> {
         let mut guard = self.cancelled.lock().expect("StubFireDispatcher mutex");
         guard.push(target_task_id.map(|s| s.to_string()));
         Ok(())

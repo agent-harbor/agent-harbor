@@ -40,17 +40,20 @@ impl CodeArgs {
             .map(|r| r.config.llm_provider().to_vec())
             .unwrap_or_default();
         common.resolve_llm_api_alias(&presets)?;
+        // `ah code` is "like the direct agent launchers" (specs/CLI/code.md),
+        // so its arguments after `--` follow the same rule: refused where the
+        // launch has no agent command line, otherwise forwarded verbatim.
+        if let Some(refusal) = crate::common_agent_flags::passthrough_args_refusal(
+            &self.extra_args,
+            common.passthrough_route(),
+        ) {
+            anyhow::bail!(refusal);
+        }
         let mut args = common.into_agent_start_args(self.agent)?;
         if let Some(p) = self.prompt {
             args.prompt = Some(p);
         }
-        if !self.extra_args.is_empty() {
-            let extra = self.extra_args.join(" ");
-            args.agent_flags = Some(match args.agent_flags {
-                Some(existing) => format!("{existing} {extra}"),
-                None => extra,
-            });
-        }
+        args.passthrough_args = self.extra_args;
         args.run().await
     }
 }

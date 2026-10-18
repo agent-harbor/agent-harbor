@@ -607,10 +607,17 @@ impl AgentExecutor for OpenCode {
             (_, model) => model.clone(),
         };
 
-        // Add model specification if provided
+        // Add model specification if provided — unless the operator's
+        // arguments after `--` already choose one. `ah agent start` clears
+        // `config.model` in that case, but the custom-endpoint branch above
+        // synthesizes `local/local-default` even without one, and a second
+        // `--model` would displace the operator's choice
+        // (`specs/Configuration.md` §"Quality-first model defaults").
         if let Some(model) = &effective_model {
-            cmd.arg("--model");
-            cmd.arg(model);
+            if !config.passthrough_selects_model(ah_domain_types::AgentSoftware::Opencode) {
+                cmd.arg("--model");
+                cmd.arg(model);
+            }
         }
 
         // Add additional environment variables
@@ -630,6 +637,11 @@ impl AgentExecutor for OpenCode {
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
         }
+
+        // The operator's arguments after `--`, verbatim. They must precede the
+        // `-- <prompt>` of `opencode run` and the TUI's positional project
+        // directory below.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         // Add the prompt if provided. Non-interactive `opencode run` takes it
         // as the message after `--`; the top-level TUI uses `--prompt`.
@@ -800,6 +812,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 
