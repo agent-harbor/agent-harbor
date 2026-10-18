@@ -2378,7 +2378,20 @@ impl AgentLaunch {
                 .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false),
             remote_starting_point,
+            anti_halting: None,
         };
+        // M10: the session's live Anti-Halting Monitor (the recorder's
+        // command-trace bridge runs it over the agent's commands).
+        record_args.anti_halting = crate::live_anti_halting::setup_for_recording(
+            record_args.session_id.as_deref(),
+            record_args.no_monitoring,
+            record_args.repo.as_deref().map(std::path::Path::new),
+            &crate::live_anti_halting::settings_for(
+                record_args.repo.as_deref().map(std::path::Path::new),
+            ),
+        )
+        .await
+        .map(Box::new);
 
         if recording_backend == RecordingBackend::PassthroughApi {
             // Simple headless mode: use the passthrough API when the

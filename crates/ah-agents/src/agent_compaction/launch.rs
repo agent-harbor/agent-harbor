@@ -66,8 +66,14 @@ impl CompactionLaunch {
 /// single-quoted.
 pub fn hook_command(observer_log: &Path) -> String {
     let path = shell_words::quote(&observer_log.to_string_lossy()).into_owned();
-    format!("{{ printf '%s\\t' \"$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\"; cat; echo; }} >> {path}")
+    format!("{OBSERVER_HOOK_PREFIX}{path}")
 }
+
+/// What every observer hook command starts with, before its log path: the
+/// live Anti-Halting Monitor recognises Agent Harbor's own hook by it and
+/// never takes it for a command the agent runs.
+pub const OBSERVER_HOOK_PREFIX: &str =
+    "{ printf '%s\\t' \"$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)\"; cat; echo; } >> ";
 
 pub(crate) fn command_hook_group(command: &str) -> Value {
     json!([{ "hooks": [{ "type": "command", "command": command }] }])

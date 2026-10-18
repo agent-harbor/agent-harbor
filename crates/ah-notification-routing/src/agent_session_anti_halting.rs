@@ -79,6 +79,14 @@ use crate::agent_session_producers::{AgentSessionProgress, human_duration};
 /// stopped making progress.
 pub const STALL_CONCLUDED: &str = "stall.concluded";
 
+/// Set (by the REST executor) on a session's recorder when the session's
+/// server keeps no agent notification queue the recorder could publish to:
+/// the queue is a SQLite store, and a server whose database is PostgreSQL
+/// (or in memory) has none. The value says why. A producer that finds it
+/// publishes **nowhere** — never into a default database the session's
+/// readers do not open — and says so once.
+pub const NOTIFICATION_QUEUE_UNAVAILABLE_ENV: &str = "AH_NOTIFICATION_QUEUE_UNAVAILABLE";
+
 /// The command a `stall.concluded` event names in `follow_up`, before the
 /// bundle path: it prints the referenced evidence bundle, framed as external
 /// content.

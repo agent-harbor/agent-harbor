@@ -147,6 +147,74 @@ pub fn thread_window(thread: &SampledThread, max_samples: usize) -> StackWindow 
     window
 }
 
+/// How deep below a loop's own function its samples may land and still be
+/// the loop: a sampler interrupts a spinning loop anywhere in its body —
+/// the loop's function and the functions it calls. One frame: samples that
+/// go deeper, through different intermediate callers, are a program moving
+/// through its code, not one loop (they are judged by [`thread_window`]).
+pub const LOOP_BODY_FRAMES: usize = 1;
+
+/// The smallest share of a thread's samples the stacks counted in a window
+/// must cover for the window to describe the thread (stacks seen in under
+/// 5% of samples are left out of [`thread_window`]).
+const MIN_COVERED_SHARE: f32 = 0.9;
+
+/// `thread`'s samples as the loop they spin in, when they spin in one: the
+/// stacks [`thread_window`] counts (together at least 90% of the samples)
+/// all share the same outer frames — from the thread's entry down to the
+/// loop's function — and each ends at most [`LOOP_BODY_FRAMES`] frames below
+/// them. Every sample is then represented by those outer frames, so the
+/// window is as stable as the loop is, however the body's time divides
+/// between the loop's function and its callees: a busy loop that calls a
+/// function (`black_box`, a hash step) puts some samples in each, and how
+/// they divide shifts with timing and load — which made a window of the raw
+/// stacks read a spin as only 96% stable on a loaded host. `None` when the
+/// stacks part above that (normal execution moves through different
+/// callers), or share fewer than two frames.
+pub fn loop_window(thread: &SampledThread, max_samples: usize) -> Option<(StackWindow, usize)> {
+    let capacity = max_samples.max(1);
+    let total = thread.samples.max(1) as f32;
+    let counted: Vec<_> = thread
+        .paths
+        .iter()
+        .filter(|path| path.samples as f32 / total >= 0.05 && !path.frames.is_empty())
+        .collect();
+    let covered: u32 = counted.iter().map(|path| path.samples).sum();
+    if counted.is_empty() || (covered as f32 / total) < MIN_COVERED_SHARE {
+        return None;
+    }
+    // The outer frames all counted stacks share (frames are innermost first).
+    let outer = |path: &&SampledPath, depth: usize| {
+        path.frames[path.frames.len() - depth..]
+            .iter()
+            .map(SampledFrame::display)
+            .collect::<Vec<_>>()
+    };
+    let shallowest = counted.iter().map(|path| path.frames.len()).min()?;
+    let shared = (1..=shallowest)
+        .take_while(|depth| {
+            let first = outer(&counted[0], *depth);
+            counted.iter().all(|path| outer(path, *depth) == first)
+        })
+        .last()?;
+    if shared < 2 || counted.iter().any(|path| path.frames.len() - shared > LOOP_BODY_FRAMES) {
+        return None;
+    }
+    let thread_id = u32::try_from(thread.thread_id).unwrap_or(thread.thread_id as u32);
+    let mut window = StackWindow::new(capacity);
+    for path in &counted {
+        let share = path.samples as f32 / total;
+        let copies = ((share * capacity as f32).round() as usize).max(1);
+        let frames: Vec<StackFrame> =
+            path.frames[path.frames.len() - shared..].iter().map(function_frame).collect();
+        for _ in 0..copies {
+            window.push(StackSample::new(thread_id, frames.clone()));
+        }
+    }
+    let varying = counted.iter().map(|path| path.frames.len() - shared).max().unwrap_or(0);
+    Some((window, varying))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +306,73 @@ mod tests {
             observation.degraded_reason
         );
         assert!(!observation.report.threads.is_empty());
+    }
+
+    /// A busy loop calling a function puts its samples in both, in a
+    /// proportion timing and host load shift — here the 16/4 split of the run
+    /// that read the spin as 96% similar and concluded it at 0.84: the loop
+    /// window sees one loop, fully stable, and the classifier concludes a
+    /// busy loop above the documented 0.9. Stacks that part above the loop
+    /// (different callers), go deeper than its body, or share only the entry
+    /// frames are no loop; nor are samples spread over many rare stacks.
+    #[test]
+    fn test_a_loop_is_stable_however_its_samples_divide_between_its_frames() {
+        fn with(inner: &[&'static str]) -> Vec<&'static str> {
+            inner.iter().chain(["main", "lang_start", "start"].iter()).copied().collect()
+        }
+        let thread = |paths: Vec<SampledPath>| SampledThread {
+            thread_id: 7,
+            label: None,
+            samples: paths.iter().map(|path| path.samples).sum(),
+            paths,
+        };
+        let spin = thread(vec![
+            path(&with(&["black_box", "spin"]), 16),
+            path(&with(&["spin"]), 4),
+        ]);
+        let raw = thread_window(&spin, 10);
+        let (window, varying) = loop_window(&spin, 10).expect("one loop");
+        assert!(
+            raw.average_similarity() < 0.97,
+            "the raw stacks look unstable"
+        );
+        assert_eq!(varying, 1);
+        assert!(window.all_identical(), "the loop does not move");
+        let (class, confidence) = crate::stack::classify_from_window_with(&window, 100.0, false, 3);
+        assert_eq!(class, crate::stack::StackClassification::BusyLoop);
+        assert!(confidence >= 0.9, "{confidence}");
+
+        for (what, paths) in [
+            (
+                "different callers",
+                vec![
+                    path(&with(&["read_chunk", "compress"]), 10),
+                    path(&with(&["write", "flush"]), 10),
+                ],
+            ),
+            (
+                "deeper than a loop's body",
+                vec![
+                    path(&with(&["b", "a", "spin"]), 10),
+                    path(&with(&["spin"]), 10),
+                ],
+            ),
+            (
+                "only the entry shared",
+                vec![path(&["x", "start"], 10), path(&["y", "start"], 10)],
+            ),
+            (
+                "many rare stacks",
+                (0..25)
+                    .map(|n| {
+                        let leaf: &'static str = Box::leak(format!("f{n}").into_boxed_str());
+                        path(&with(&[leaf, "spin"]), 1)
+                    })
+                    .collect(),
+            ),
+        ] {
+            assert!(loop_window(&thread(paths), 10).is_none(), "{what}");
+        }
     }
 
     #[test]

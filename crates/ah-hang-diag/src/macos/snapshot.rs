@@ -46,6 +46,15 @@ pub(crate) fn diag_error(error: InspectError) -> DiagError {
     error.into()
 }
 
+/// [`diag_error`], reading a process that exited (or whose pid now names
+/// another process) during the read as gone.
+fn gone(error: InspectError) -> DiagError {
+    match error {
+        InspectError::ProcessExited(pid) => DiagError::ProcessNotFound(pid),
+        other => diag_error(other),
+    }
+}
+
 impl ProcessSnapshot {
     /// Observe `pid`.
     ///
@@ -65,6 +74,10 @@ impl ProcessSnapshot {
             Ok((fds, total)) => (fds, total, None),
             Err(error) => (Vec::new(), 0, Some(error.to_string())),
         };
+        // The task record, the threads and the descriptors are three reads;
+        // they are one process's only if its pid was not recycled between
+        // them. A recycled pid means the process being diagnosed is gone.
+        libproc::ensure_same_process(pid, task.start_time).map_err(gone)?;
         Ok(Self {
             pid,
             taken_at: Instant::now(),
@@ -74,6 +87,29 @@ impl ProcessSnapshot {
             fd_total,
             fds_unavailable,
         })
+    }
+
+    /// Whether `other` observed the same process: the same pid **and** the
+    /// same start time. A pid is recycled once its process is reaped, so two
+    /// snapshots of one pid taken a level apart can describe two different
+    /// processes, and comparing them would diagnose neither.
+    pub fn same_process(&self, other: &ProcessSnapshot) -> bool {
+        self.pid == other.pid && self.task.start_time == other.task.start_time
+    }
+
+    /// `later`, when it observed the same process as `self`; otherwise the
+    /// process `self` observed is gone and its pid was recycled
+    /// ([`DiagError::ProcessNotFound`]).
+    ///
+    /// # Errors
+    ///
+    /// [`DiagError::ProcessNotFound`] on a recycled pid.
+    pub fn continued_by(&self, later: ProcessSnapshot) -> Result<ProcessSnapshot, DiagError> {
+        if self.same_process(&later) {
+            Ok(later)
+        } else {
+            Err(DiagError::ProcessNotFound(self.pid))
+        }
     }
 
     /// The descriptor at `fd`, if described.

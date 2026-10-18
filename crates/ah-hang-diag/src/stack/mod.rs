@@ -101,7 +101,10 @@ mod similarity;
 mod window;
 
 // Re-export main types
-pub use classify::{DEFAULT_L2_BUDGET, StackClassification, classify_from_window, thresholds};
+pub use classify::{
+    DEFAULT_L2_BUDGET, StackClassification, classify_from_window, classify_from_window_with,
+    thresholds,
+};
 pub use fingerprint::StackFingerprint;
 pub use frame::{StackFrame, StackFrameBuilder};
 pub use sample::{StackSample, StackSampleBuilder};

@@ -6287,7 +6287,7 @@ fn goose_direct_child_trace(boundaries: &[GooseToolBoundary]) -> String {
         pending -= 1;
         writeln!(
             trace,
-            "[cmdtrace] END 0 key=0:pid:{pid} exit=Some(0) ACCEPTED(pending_remaining={pending})"
+            "[cmdtrace] END {pid} key={pid}:pid:{pid} exit=Some(0) ACCEPTED(pending_remaining={pending})"
         )
         .expect("write String trace");
     }
@@ -7376,20 +7376,28 @@ fn validate_shim_trace_log(
         );
     }
 
-    let reused_zero_snapshots: Vec<_> =
-        accepted.iter().filter(|snapshot| snapshot.execution_id == "0").collect();
+    // The shim names the process every message is about in its execution id
+    // (`ah_command_trace_proto::command_id_for_pid`), so an accepted
+    // direct-child snapshot's execution id is the pid of the direct child
+    // whose end completed it.
+    let process_named_snapshots: Vec<_> = accepted
+        .iter()
+        .filter(|snapshot| snapshot.execution_id == snapshot.pid.to_string())
+        .collect();
     if validation.uses_direct_child_commands() {
         anyhow::ensure!(
-            reused_zero_snapshots.len() >= expected_min_snapshots,
-            "expected reused command-trace execution_id=0 to be accepted with PID-disambiguated keys, observed {}\n{}",
-            reused_zero_snapshots.len(),
+            process_named_snapshots.len() >= expected_min_snapshots,
+            "expected accepted direct-child snapshots to carry the ended child's pid as their \
+             command-trace execution id, observed {} of {}\n{}",
+            process_named_snapshots.len(),
+            accepted.len(),
             diagnostic()
         );
-        let reused_zero_pids: std::collections::HashSet<u32> =
-            reused_zero_snapshots.iter().map(|snapshot| snapshot.pid).collect();
+        let named_pids: std::collections::HashSet<u32> =
+            process_named_snapshots.iter().map(|snapshot| snapshot.pid).collect();
         anyhow::ensure!(
-            reused_zero_pids.len() == reused_zero_snapshots.len(),
-            "reused execution_id=0 snapshots must be disambiguated by distinct direct-child PIDs\n{}",
+            named_pids.len() == process_named_snapshots.len(),
+            "direct-child snapshots must be one per distinct direct-child pid\n{}",
             diagnostic()
         );
     }
@@ -7469,13 +7477,13 @@ fn validates_goose_shim_trace_log_direct_child_ordering() -> anyhow::Result<()> 
 [cmdtrace] task started, agent_pid=Some(1000), has_notification_socket=true
 [expected #001] EXPECTED tool=developer__shell id=write may_modify_fs=true pending=1
 [cmdtrace] START exe=/bin/sh pid=2001 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2001 key=2001:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
 [expected #002] EXPECTED tool=developer__shell id=append may_modify_fs=true pending=1
 [cmdtrace] START exe=/bin/sh pid=2002 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2002 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2002 key=2002:pid:2002 exit=Some(0) ACCEPTED(pending_remaining=0)
 [expected #003] EXPECTED tool=developer__shell id=copy may_modify_fs=true pending=1
 [cmdtrace] START exe=/bin/sh pid=2003 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2003 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2003 key=2003:pid:2003 exit=Some(0) ACCEPTED(pending_remaining=0)
 ",
     )?;
 
@@ -7490,7 +7498,7 @@ fn validates_goose_direct_child_trace_with_native_tool_tail() -> anyhow::Result<
 [expected #001] EXPECTED tool=developer__tree id=tree may_modify_fs=true pending=1
 [expected #002] EXPECTED tool=developer__shell id=read may_modify_fs=true pending=2
 [cmdtrace] START exe=/bin/sh pid=2001 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=1)
+[cmdtrace] END 2001 key=2001:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=1)
 [expected #003] EXPECTED tool=developer__write id=write may_modify_fs=true pending=2
 [expected #004] EXPECTED tool=developer__edit id=edit may_modify_fs=true pending=3
 ",
@@ -7520,7 +7528,7 @@ fn rejects_goose_direct_child_trace_missing_shell_completion() -> anyhow::Result
 [expected #001] EXPECTED tool=developer__tree id=tree may_modify_fs=true pending=1
 [expected #002] EXPECTED tool=developer__shell id=read may_modify_fs=true pending=2
 [cmdtrace] START exe=/bin/sh pid=2001 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=1)
+[cmdtrace] END 2001 key=2001:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=1)
 [expected #003] EXPECTED tool=developer__shell id=test may_modify_fs=true pending=2
 [expected #004] EXPECTED tool=developer__write id=write may_modify_fs=true pending=3
 ",
@@ -7572,9 +7580,9 @@ fn rejects_goose_direct_child_started_before_its_shell_event() -> anyhow::Result
 [expected #001] EXPECTED tool=developer__shell id=first may_modify_fs=true pending=1
 [cmdtrace] START exe=/bin/bash pid=2001 ppid=Some(1000) direct=true
 [cmdtrace] START exe=/bin/bash pid=2002 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2001 key=2001:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
 [expected #002] EXPECTED tool=developer__shell id=second may_modify_fs=true pending=1
-[cmdtrace] END 0 key=0:pid:2002 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2002 key=2002:pid:2002 exit=Some(0) ACCEPTED(pending_remaining=0)
 ",
     );
 
@@ -7599,7 +7607,7 @@ fn validates_goose_direct_child_when_expected_trace_arrives_after_start() -> any
         "\
 [cmdtrace] START exe=/bin/bash pid=2001 ppid=Some(1000) direct=true
 [expected #001] EXPECTED tool=developer__shell id=first may_modify_fs=true pending=1
-[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2001 key=2001:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
 ",
     );
 
@@ -8242,7 +8250,7 @@ fn rejects_tool_result_trace_log_when_command_trace_consumes_pending() -> anyhow
 [cmdtrace] task started, agent_pid=Some(1000), has_notification_socket=true
 [expected #001] EXPECTED tool=exec_command id=codex-write-test may_modify_fs=true pending=1
 [cmdtrace] START exe=/bin/zsh pid=2001 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2001 key=2001:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
 [expected #002] TOOL_RESULT tool=function_call_output id=codex-write-test REJECTED(no_pending_expected)
 ",
     )?;
@@ -8723,7 +8731,7 @@ fn rejects_goose_shim_trace_log_when_pid_restarts_after_acceptance() -> anyhow::
         "\
 [expected #001] EXPECTED tool=developer__shell id=copy may_modify_fs=true pending=1
 [cmdtrace] START exe=/bin/zsh pid=2001 ppid=Some(1000) direct=true
-[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] END 2001 key=2001:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
 [cmdtrace] START exe=/bin/cp pid=2001 ppid=Some(1000) direct=true
 ",
     )?;

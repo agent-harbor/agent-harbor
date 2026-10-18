@@ -284,9 +284,7 @@ impl TestOrchestrator {
         info!("Using shim at: {}", shim_path.display());
 
         // Create bridge configuration
-        let bridge_config = CommandTraceBridgeConfig {
-            socket_path: socket_path.clone(),
-        };
+        let bridge_config = CommandTraceBridgeConfig::new(socket_path.clone());
 
         // Create a broadcast channel for events
         let (event_tx, event_rx) = broadcast::channel(1024);

@@ -176,3 +176,41 @@ fn test_sample_tool_fallback() {
         "the main thread is blocked in read(): {log}"
     );
 }
+
+/// A pid recycled between two levels' reads aborts the reading instead of
+/// comparing two different processes: L1's second snapshot (and L2's
+/// re-read) is accepted only if it observed the process L0 did — same pid,
+/// same start time — and otherwise the diagnosed process is reported gone.
+///
+/// Recycling cannot be forced, so the first snapshot is taken of a live
+/// fixture and its start time moved: to the check that is a snapshot of an
+/// earlier process that held the same pid.
+#[test]
+fn test_macos_pid_reuse_between_levels_aborts_the_reading() {
+    let mut log = TestLog::new("test_macos_pid_reuse_between_levels_aborts_the_reading");
+    let blocked = fixture("hang_stdin_block", FixtureStdin::Pty);
+    let first = ProcessSnapshot::capture(blocked.pid()).expect("L0 snapshot");
+    let budget = crate::budget::DiagnosticBudget::new(Duration::from_secs(5));
+
+    let same = MacosClassifier::second_snapshot(&first, Duration::from_millis(50), &budget);
+    log.line(format!(
+        "same process: {:?}",
+        same.as_ref().map(|s| s.is_some())
+    ));
+    assert!(
+        matches!(same, Ok(Some(ref second)) if first.same_process(second)),
+        "the same process is continued: {log}"
+    );
+
+    let mut earlier = first.clone();
+    earlier.task.start_time -= Duration::from_secs(30);
+    let recycled = MacosClassifier::second_snapshot(&earlier, Duration::from_millis(50), &budget);
+    log.line(format!(
+        "recycled: {:?}",
+        recycled.as_ref().map(|s| s.is_some())
+    ));
+    assert!(
+        matches!(recycled, Err(DiagError::ProcessNotFound(pid)) if pid == blocked.pid()),
+        "a pid that now names another process ends the reading as gone: {log}"
+    );
+}

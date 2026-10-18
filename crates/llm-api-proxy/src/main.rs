@@ -2323,6 +2323,16 @@ async fn run_raw_tls_mitm_launch(
         .stderr(stderr)
         .env("AH_RAW_TLS_MITM_CA_CERT", &ca_cert_path)
         .env("AH_RAW_TLS_MITM_OUT_DIR", &out_dir);
+    // An Agent Harbor launcher started this process to run the agent (it
+    // marked it, `ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`): the agent
+    // this starts is marked as started by this process, the agent's actual
+    // parent, so a live Anti-Halting Monitor never takes it for a command.
+    if std::env::var_os(ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV).is_some() {
+        child.env(
+            ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV,
+            std::process::id().to_string(),
+        );
+    }
     if strip_cmdtrace_skip_guard {
         // NATIVE-TUI request capture (single wrapper hop: this proxy launches the
         // AGENT directly, NO intermediate `ah tui acp-client`). The command-trace

@@ -308,6 +308,7 @@ members = [
   "crates/cloud-automation-core",
   "crates/cloud-providers",
   "crates/config-core",
+  "crates/exec-image-compat",
   # LLM API proxy
   "crates/libah-expected-events-notifier",
   "crates/llm-api-proxy",
@@ -580,6 +581,7 @@ e2e-shim-a = { path = "./tests/e2e-shim-a" }
 e2e-shim-b = { path = "./tests/e2e-shim-b" }
 e2e-stackable-hooks = { path = "./tests/e2e-stackable-hooks" }
 e2e-stackable-hooks-b = { path = "./tests/e2e-stackable-hooks-b" }
+exec-image-compat = { path = "./crates/exec-image-compat" }
 fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
 libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
 llm-api-proxy = { path = "./crates/llm-api-proxy" }

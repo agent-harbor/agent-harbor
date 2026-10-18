@@ -194,6 +194,62 @@ pub struct AgentInitResult {
     pub agent_capabilities: AcpAgentCapabilities,
 }
 
+/// How to start the ACP agent `command`: the program, the `argv[0]` to give
+/// it (`None`: the program as given), and the arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgentLaunch {
+    program: std::path::PathBuf,
+    argv0: Option<String>,
+    args: Vec<String>,
+}
+
+/// How to start the ACP agent `command`, given the environment it gets
+/// (`env_vars` over what it inherits, whose `DYLD_INSERT_LIBRARIES` is
+/// `inherited_injection`): a `#!/usr/bin/env NAME` agent that is to load the
+/// command-trace shim starts as `env` would start it — the interpreter `env`
+/// would find, with `argv[0]` `NAME` (`crate::env_script_launch`) — because
+/// `/usr/bin/env` cannot take the shim (dyld would terminate it, or drop the
+/// shim), so the agent would run untraced, or not at all, even when this
+/// process does not load the shim and so cannot rewrite the exec itself.
+/// Otherwise `command` as given.
+fn agent_launch_command(
+    command: &AcpLaunchCommand,
+    env_vars: &[(String, String)],
+    inherited_injection: Option<&std::ffi::OsStr>,
+) -> AgentLaunch {
+    let explicit = env_vars
+        .iter()
+        .find(|(key, _)| key == "DYLD_INSERT_LIBRARIES")
+        .map(|(_, value)| !value.is_empty());
+    let traced =
+        explicit.unwrap_or_else(|| inherited_injection.is_some_and(|value| !value.is_empty()));
+    let child_path = env_vars
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| std::ffi::OsString::from(value));
+    traced
+        .then(|| {
+            crate::env_script_launch(
+                &command.binary.to_string_lossy(),
+                &command.args,
+                child_path.as_deref(),
+            )
+        })
+        .flatten()
+        .map_or_else(
+            || AgentLaunch {
+                program: command.binary.clone(),
+                argv0: None,
+                args: command.args.clone(),
+            },
+            |launch| AgentLaunch {
+                program: std::path::PathBuf::from(launch.interpreter),
+                argv0: Some(launch.argv0),
+                args: launch.args,
+            },
+        )
+}
+
 /// Spawn an agent process and perform the ACP initialize handshake.
 ///
 /// This function handles the common initialization pattern:
@@ -238,9 +294,17 @@ pub async fn spawn_and_initialize(
     command: &AcpLaunchCommand,
     config: &AgentInitConfig,
 ) -> Result<AgentInitResult> {
+    let inherited_injection = std::env::var_os("DYLD_INSERT_LIBRARIES");
+    let launch = agent_launch_command(command, &config.env_vars, inherited_injection.as_deref());
+
     // Spawn the agent subprocess with piped stdin/stdout
-    let mut cmd = Command::new(&command.binary);
-    cmd.args(&command.args)
+    let mut cmd = Command::new(&launch.program);
+    #[cfg(unix)]
+    if let Some(argv0) = &launch.argv0 {
+        use std::os::unix::process::CommandExt as _;
+        cmd.as_std_mut().arg0(argv0);
+    }
+    cmd.args(&launch.args)
         .envs(config.env_vars.iter().cloned())
         // The command-trace passthrough skip-guard (`AH_CMDTRACE_SKIP_REWRITE`)
         // may be set on THIS wrapper process (`ah tui acp-client`) so the shim
@@ -269,6 +333,12 @@ pub async fn spawn_and_initialize(
     for key in ah_core::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS {
         cmd.env_remove(key);
     }
+    // This process launches the agent: mark it so (overriding the mark this
+    // process itself inherited), so the session's live Anti-Halting Monitor
+    // takes it — and a wrapper it is launched through — for the agent, never
+    // for a command. Every ACP launch (the ACP client, the in-process direct
+    // session, the pool, the access point) spawns here.
+    crate::prompt_stdin::mark_agent_launch(cmd.as_std_mut());
 
     // SSH-Remote-Sessions: the command-trace passthrough shim rewrites the agent's
     // exec/posix_spawn to route commands to the REMOTE command-exec service. That is
@@ -915,5 +985,83 @@ mod agent_capabilities_tests {
         }));
         assert!(!explicit_false.load_session);
         assert!(!explicit_false.session.fork && !explicit_false.session.close);
+    }
+}
+
+/// macOS only: elsewhere no injected library is refused, and nothing is
+/// rewritten.
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod agent_launch_command_tests {
+    use super::{AcpLaunchCommand, AgentLaunch, agent_launch_command};
+
+    /// A `#!/usr/bin/env NAME` ACP agent that is to load the command-trace
+    /// shim — handed it explicitly, or inheriting it — starts through its
+    /// interpreter (found in the agent's own `PATH`), so neither dyld nor
+    /// `/usr/bin/env` stands between the shim and the agent; one that is not
+    /// to load it (or is handed an empty value) starts as given.
+    #[test]
+    fn an_env_shebang_acp_agent_that_loads_the_shim_starts_through_its_interpreter() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).expect("bin");
+        let interpreter = bin.join("ah-test-node");
+        std::fs::copy(std::env::current_exe().expect("exe"), &interpreter).expect("copy");
+        let script = dir.path().join("acp-agent");
+        std::fs::write(&script, "#!/usr/bin/env ah-test-node\n").expect("write");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let command = AcpLaunchCommand {
+            binary: script.clone(),
+            args: vec!["--acp".to_string()],
+        };
+        let path = (
+            "PATH".to_string(),
+            format!("/nonexistent:{}", bin.display()),
+        );
+        let shim = (
+            "DYLD_INSERT_LIBRARIES".to_string(),
+            "/opt/ah/libah_command_trace_shim.dylib".to_string(),
+        );
+        let through_interpreter = AgentLaunch {
+            program: interpreter.clone(),
+            argv0: Some("ah-test-node".to_string()),
+            args: vec![script.to_string_lossy().into_owned(), "--acp".to_string()],
+        };
+        let as_given = AgentLaunch {
+            program: script.clone(),
+            argv0: None,
+            args: vec!["--acp".to_string()],
+        };
+
+        assert_eq!(
+            agent_launch_command(&command, &[shim.clone(), path.clone()], None),
+            through_interpreter,
+            "the interpreter env would run, given the argv[0] env would give it"
+        );
+        assert_eq!(
+            agent_launch_command(
+                &command,
+                std::slice::from_ref(&path),
+                Some(std::ffi::OsStr::new("/opt/ah/shim.dylib"))
+            ),
+            through_interpreter,
+            "an inherited injection counts"
+        );
+        assert_eq!(
+            agent_launch_command(
+                &command,
+                &[
+                    ("DYLD_INSERT_LIBRARIES".to_string(), String::new()),
+                    path.clone()
+                ],
+                Some(std::ffi::OsStr::new("/opt/ah/shim.dylib"))
+            ),
+            as_given,
+            "an explicitly emptied injection is none"
+        );
+        assert_eq!(
+            agent_launch_command(&command, std::slice::from_ref(&path), None),
+            as_given
+        );
     }
 }

@@ -3491,6 +3491,11 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        // This process starts what `prepared` runs (the agent, or its launch
+        // wrapper) — directly, or through the request-capture wrapper below,
+        // which copies the environment and marks its own child: never a
+        // command of the agent's (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`).
+        ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
         if !capture_requested {
             return Ok((prepared, false));
         }
