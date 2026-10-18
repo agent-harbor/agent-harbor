@@ -1415,6 +1415,24 @@ async fn read_native_session(
     }
 
     let (mut watcher, source_agent) = create_watcher(path, options.source_agent).await?;
+    // An OpenCode SQLite store: its `session` row is the source's identity
+    // (R3, R4). Pin the parser to that session so the events and the identity
+    // come from the same one, even if the store changes while it is read.
+    let opencode_session = if source_agent == SessionFileAgent::Opencode
+        && path.extension().is_some_and(|extension| extension == "db")
+    {
+        let session = OpenCodeSessionWatcher::select_sqlite_session(path)
+            .with_context(|| format!("failed to read the session table of {}", path.display()))?;
+        if let Some(session) = &session {
+            watcher = Box::new(OpenCodeSessionWatcher::new_pinned(
+                path.to_path_buf(),
+                session.id.clone(),
+            ));
+        }
+        session
+    } else {
+        None
+    };
     // R2: refuse input that is not what a JSONL parser expects before it runs.
     let scan = if reads_jsonl(source_agent, path) {
         Some(scan_jsonl_input(path, source_agent, options.agy_data_dirs)?)
@@ -1467,9 +1485,13 @@ async fn read_native_session(
         }
     }
     // R3/R4: what the source says about its own identity. For AntiGravity
-    // that is the conversation database next to the transcript.
+    // that is the conversation database next to the transcript; for an
+    // OpenCode store, the session row read above.
     let agent_type = source_agent.to_agent_type();
     let mut identity = SourceIdentity::from_session_events(&agent_type, path, &events);
+    if let Some(session) = &opencode_session {
+        identity = identity.with_opencode_session(path, session);
+    }
     let mut agy_database = None;
     if source_agent == SessionFileAgent::AntiGravity {
         agy_database = options

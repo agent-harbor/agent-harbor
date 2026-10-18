@@ -570,6 +570,15 @@ Spec interpretation:
     sessions. They are now =<id>.db=, the extension of opencode's own
     =opencode.db= (fixed 2026-10-17,
     =test_r3_opencode_output_is_named_after_its_sqlite_store=).
+  - An OpenCode SQLite source now takes its session ID and working
+    directory from the selected =session= row (=id=, =directory=), so a
+    conversion needs no =--cwd= and the ID is no longer the store's file
+    stem (fixed 2026-10-18). =read_native_session= selects the session once
+    (=OpenCodeSessionWatcher::select_sqlite_session=: the most recently
+    updated, as the unpinned scan does), pins the parser to it, and adds the
+    row through =SourceIdentity::with_opencode_session=; a store with several
+    sessions adds a warning naming the one taken
+    (=test_r4_opencode_source_converts_to_claude_with_its_rows_directory=).
 - R4's "error for any target keyed by working directory" covers the =Keyed=
   targets. =Recorded= targets write an empty cwd with a warning, so the
   process cwd is never substituted. The existence check applies to every

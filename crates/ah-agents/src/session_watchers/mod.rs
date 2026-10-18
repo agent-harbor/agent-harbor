@@ -106,7 +106,7 @@ pub use copilot::CopilotSessionWatcher;
 pub use gemini::GeminiSessionWatcher;
 pub use goose::GooseSessionWatcher;
 pub use grok::GrokSessionWatcher;
-pub use opencode::OpenCodeSessionWatcher;
+pub use opencode::{OpenCodeSessionWatcher, OpenCodeSqliteSession};
 pub use qwen::QwenSessionWatcher;
 
 /// Maximum time to wait for file events before timing out.

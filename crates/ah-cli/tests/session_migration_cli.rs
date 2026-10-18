@@ -1824,11 +1824,12 @@ fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
         db.display()
     );
 
+    let cwd = json[0]["cwd"].as_str().expect("cwd").to_string();
+
     // ah's own OpenCode reader reads the written database back (opencode
-    // message/part IDs and all) and keeps its ses_ ID: it fits the target, so
-    // it is taken from the path, not replaced. --cwd is needed because the
-    // reader does not surface the session row's directory (issues/
-    // 2026-10-18-an-opencode-source-loses-its-session-id-and-directory.org).
+    // message/part IDs and all). It takes the ses_ ID and the working
+    // directory from the store's session row (R3, R4), so no --cwd is
+    // needed, and keeps the ID: it fits the target.
     let back = env.out_dir("r3-opencode-read-back");
     let output = env.ah(
         &mut log,
@@ -1844,8 +1845,6 @@ fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
             "opencode",
             "--output",
             path_str(&back),
-            "--cwd",
-            path_str(&out),
         ],
     );
     assert!(
@@ -1854,13 +1853,129 @@ fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
     );
     let json = stdout_json(&output);
     assert_eq!(json[0]["session_id"], id.as_str());
-    assert_eq!(json[0]["fidelity"]["session_id_source"], "path");
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "metadata");
+    assert_eq!(json[0]["cwd"], cwd.as_str());
+    assert_eq!(json[0]["fidelity"]["cwd_source"], "metadata");
     assert!(
         json[0]["fidelity"]["parsed_entry_count"]
             .as_u64()
             .is_some_and(|count| count > 0),
         "the read-back parses entries: {}",
         json[0]["fidelity"]
+    );
+}
+
+/// An OpenCode SQLite source converts to Claude Code without `--cwd`: the
+/// working directory is the one its `session` row records (R4), and its
+/// `ses_` ID, which Claude Code (UUIDs) cannot keep, is replaced and reported
+/// as the replaced metadata ID (R3), not the store's file name. A store with
+/// several sessions converts the most recently updated one and says so.
+#[test]
+fn test_r4_opencode_source_converts_to_claude_with_its_rows_directory() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r4-opencode-source-to-claude");
+
+    // An opencode store, written by ah from the synthetic conversation, and
+    // renamed to opencode's own store name (which names no session).
+    let staged = env.out_dir("r4-opencode-staged");
+    let output = env.ah(
+        &mut log,
+        "to-opencode",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "opencode",
+            "--output",
+            path_str(&staged),
+        ],
+    );
+    assert!(output.status.success(), "conversion to opencode succeeds");
+    let json = stdout_json(&output);
+    let ses_id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let cwd = json[0]["cwd"].as_str().expect("cwd").to_string();
+    let store_dir = env.out_dir("r4-opencode-store");
+    let store = store_dir.join("opencode.db");
+    std::fs::rename(json[0]["output"].as_str().expect("output path"), &store)
+        .expect("rename the store");
+
+    let convert_to_claude = |log: &mut FailureLog, label: &str| {
+        let out = env.out_dir(&format!("r4-opencode-{label}"));
+        let output = env.ah(
+            log,
+            label,
+            &[
+                "--json",
+                "session-file",
+                "convert",
+                "--from",
+                "opencode",
+                path_str(&store),
+                "--to",
+                "claude-code",
+                "--output",
+                path_str(&out),
+            ],
+        );
+        (output, out)
+    };
+
+    let (output, out) = convert_to_claude(&mut log, "to-claude");
+    assert!(
+        output.status.success(),
+        "an opencode source converts to claude-code without --cwd"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["cwd"], cwd.as_str());
+    assert_eq!(json[0]["fidelity"]["cwd_source"], "metadata");
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "generated");
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["session_id"],
+        ses_id.as_str(),
+        "the replaced ID is the session row's, not the store's file name"
+    );
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["source"],
+        "metadata"
+    );
+    let new_id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let (_, records) = single_converted(&out);
+    assert!(records.iter().all(|r| r["sessionId"] == new_id.as_str()));
+    assert!(records.iter().all(|r| r["cwd"] == cwd.as_str()));
+    assert!(
+        !combined(&output).contains("using the most recently updated one"),
+        "a one-session store needs no selection warning"
+    );
+
+    // A second, older session in the store: the newest is still the one
+    // converted, and the command says which it took.
+    {
+        let conn = rusqlite::Connection::open(&store).expect("open the store");
+        conn.execute(
+            "INSERT INTO session (id, directory, time_created, time_updated) \
+             VALUES ('ses_00000000000000000000000000', '/nonexistent/older', 0, 0)",
+            [],
+        )
+        .expect("insert an older session");
+    }
+    let (output, _) = convert_to_claude(&mut log, "to-claude-multi");
+    assert!(output.status.success(), "a multi-session store converts");
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["cwd"], cwd.as_str());
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["session_id"],
+        ses_id.as_str()
+    );
+    assert!(
+        combined(&output).contains(&format!(
+            "holds 2 sessions; using the most recently updated one, {ses_id}"
+        )),
+        "the selection is reported"
     );
 }
 

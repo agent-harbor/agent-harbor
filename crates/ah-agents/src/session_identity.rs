@@ -9,8 +9,10 @@
 //! `ah session-file convert`, `ah session export` and `ah session migrate`:
 //!
 //! - **Session ID** (R3), in order: the operator's `--session-id`; the
-//!   source's native metadata; a per-agent path rule (AntiGravity: the `<id>`
-//!   of `brain/<id>/` or `conversations/<id>.db`). A generic file stem such as
+//!   source's native metadata (OpenCode SQLite: the selected `session` row's
+//!   `id`, see [`SourceIdentity::with_opencode_session`]); a per-agent path
+//!   rule (AntiGravity: the `<id>` of `brain/<id>/` or
+//!   `conversations/<id>.db`). A generic file stem such as
 //!   `transcript_full` is never an ID ([`GENERIC_SESSION_FILE_STEMS`]). A
 //!   target whose IDs have a required format ([`SessionIdFormat`]: UUIDs, or
 //!   OpenCode's `ses_…`) keeps a source ID that fits and otherwise gets a
@@ -18,7 +20,8 @@
 //!   together with the ID it replaced.
 //! - **Working directory** (R4), in order: the operator's `--cwd`; the
 //!   source's native metadata (AntiGravity: the workspace `file://` URIs in
-//!   the conversation database, see [`crate::agy_session::metadata`]).
+//!   the conversation database, see [`crate::agy_session::metadata`];
+//!   OpenCode SQLite: the selected `session` row's `directory`).
 //!   Otherwise a target whose store is keyed by working directory gets an
 //!   error naming `--cwd`. The process working directory is never consulted.
 //!   Several recorded workspaces are an error that lists them; a directory
@@ -40,7 +43,7 @@ use serde::Serialize;
 use crate::agy_session::metadata::{AgyConversationMetadata, read_conversation_metadata};
 use crate::agy_session::source as agy_source;
 use crate::opencode_session::identifier as opencode_identifier;
-use crate::session_watchers::{SessionEntryType, SessionFileEvent};
+use crate::session_watchers::{OpenCodeSqliteSession, SessionEntryType, SessionFileEvent};
 
 /// File stems that name a kind of file, not a session. A session ID is never
 /// taken from one of these (R3, trap T4).
@@ -313,6 +316,42 @@ impl SourceIdentity {
         match read_conversation_metadata(database) {
             Ok(metadata) => self.merge_agy_metadata(metadata),
             Err(error) => self.warnings.push(error.to_string()),
+        }
+        self
+    }
+
+    /// Add what an OpenCode SQLite store's `session` row records for the
+    /// session read from `store`: its `id` and `directory` (R3, R4). When the
+    /// store holds several sessions, a warning says which one was taken.
+    pub fn with_opencode_session(mut self, store: &Path, session: &OpenCodeSqliteSession) -> Self {
+        let id = session.id.trim();
+        if !id.is_empty() {
+            // A store named after a session (`<ses_id>.db`, as ah writes it)
+            // that disagrees with its row; opencode's own `opencode.db`
+            // names no session, so it is not compared.
+            if let Some(path_id) = &self.path_session_id {
+                if opencode_identifier::is_session_id(path_id) && path_id != id {
+                    self.warnings.push(format!(
+                        "the store's session row names session {id}, but the path names \
+                         {path_id}; using {id} from the session row"
+                    ));
+                }
+            }
+            self.metadata_session_id = Some(id.to_string());
+        }
+        if let Some(directory) = &session.directory {
+            let directory = PathBuf::from(directory);
+            if !self.metadata_cwds.contains(&directory) {
+                self.metadata_cwds.push(directory);
+            }
+        }
+        if session.session_count > 1 {
+            self.warnings.push(format!(
+                "{} holds {} sessions; using the most recently updated one, {}",
+                store.display(),
+                session.session_count,
+                session.id
+            ));
         }
         self
     }
@@ -1144,6 +1183,55 @@ mod tests {
             ahr_path_session_id(Path::new("/r/session-abc/events.ahr")).as_deref(),
             Some("session-abc")
         );
+    }
+
+    /// An OpenCode SQLite store's selected `session` row supplies the
+    /// metadata ID and working directory; opencode's own `opencode.db` name is
+    /// not compared with it, a `<ses_id>.db` that disagrees is warned about,
+    /// and a store with several sessions says which one was taken.
+    #[test]
+    fn an_opencode_session_row_is_the_source_metadata() {
+        let row = |session_count| OpenCodeSqliteSession {
+            id: "ses_0123456789abcdefghijklmnop".to_string(),
+            directory: Some("/work/project".to_string()),
+            session_count,
+        };
+        let store = Path::new("/data/opencode/opencode.db");
+        let native = SourceIdentity::from_session_events(&AgentType::OpenCode, store, &[])
+            .with_opencode_session(store, &row(1));
+        assert_eq!(
+            native.metadata_session_id.as_deref(),
+            Some("ses_0123456789abcdefghijklmnop")
+        );
+        assert_eq!(native.metadata_cwds, vec![PathBuf::from("/work/project")]);
+        assert!(native.warnings.is_empty(), "{:?}", native.warnings);
+
+        let named = Path::new("/out/ses_zzzzzzzzzzzzzzzzzzzzzzzzzz.db");
+        let mismatched = SourceIdentity::from_session_events(&AgentType::OpenCode, named, &[])
+            .with_opencode_session(named, &row(3));
+        assert_eq!(
+            mismatched.metadata_session_id.as_deref(),
+            Some("ses_0123456789abcdefghijklmnop")
+        );
+        assert!(
+            mismatched.warnings.iter().any(|w| w.contains("the path names")),
+            "{:?}",
+            mismatched.warnings
+        );
+        assert!(
+            mismatched.warnings.iter().any(|w| w.contains("holds 3 sessions")),
+            "{:?}",
+            mismatched.warnings
+        );
+
+        let no_directory = SourceIdentity::default().with_opencode_session(
+            store,
+            &OpenCodeSqliteSession {
+                directory: None,
+                ..row(1)
+            },
+        );
+        assert!(no_directory.metadata_cwds.is_empty());
     }
 
     #[test]
