@@ -205,3 +205,41 @@
   Pending that answer, treat the group as *unclassified* rather than as either "gate it away"
   or "fix the product" -- the two answers lead to opposite patches, and gating would hide a
   real bug if the resolver is meant to work.
+
+* 2026-10-18: the twenty-three reproduce exactly on a macOS workstation
+
+  Running the same shard locally -- =just test-rust-unit-shard 1 1= -- reproduces the CI list
+  crate for crate:
+
+  #+begin_example
+  16561 tests run: 16533 passed (5 slow), 27 failed, 1 timed out, 64 skipped
+
+  7 llm-api-proxy    4 ah-native-root        3 ah-cli         3 agentharborfs-core
+  2 ah-server        2 ah-credential-broker  1 ah-domain-types 1 agentharborfs-daemon
+  #+end_example
+
+  Those eight counts are the twenty-three, identical to the runner's. The four extras
+  (=exec-image-compat=, =ah-rest-server=, =ah-proc-inspect=, one =ah-hang-diag=) and the
+  timeout appeared at load average 49 on a host that also serves CI runners, so treat them as
+  local noise until seen on a quiet machine.
+
+  The practical point: *this layer does not need the runner*. Whoever owns these crates can
+  reproduce and debug on a Mac, which is the cheapest thing anyone can know about it.
+
+** A footgun worth avoiding on the way in
+
+  Build the fixture binaries first:
+
+  #+begin_src sh
+  just build-rust-test-binaries      # NOT build-rust-unit-test-binaries
+  just test-rust-unit-shard 1 1
+  #+end_src
+
+  =test-rust-unit-shard= depends on =build-rust-unit-test-binaries=, which does *not* build
+  =ah-hang-diag='s fixtures. Without the step above, twelve =ah-hang-diag= tests fail with
+  "Fixture binary 'hang_busyloop_cpu' not found" and the shard reports 47 failures rather than
+  27 -- eleven of them phantom. The error message names the right recipe, but only if you read
+  past the panic location.
+
+  Also note the recipe takes =shard total=. Invoked with neither, it runs nothing and prints
+  no summary, which greps as "no failures".
