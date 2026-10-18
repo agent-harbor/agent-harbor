@@ -815,3 +815,53 @@ view survives a reload and can be bookmarked.
 - WebUI tests in a real browser: completion of keys and values with the
   keyboard, the panel and text staying in sync both ways, tag clicks adding a
   filter, the URL round-trip, and the removed toggle.
+
+### ☐ Moving history between devices (`ah chat-history export` / `import`)
+
+Backfill needs the user's signed-in browser sessions. With managed browser
+profiles synced through the credentials vault
+([Credentials-Management.md](Credentials-Management.md)), any enrolled device
+can run the backfill. A slow or busy workstation can then leave the work to
+another machine, but the history it produces belongs in the database of the
+device where the user browses it. Each device's history is sealed under that
+device's own history key, which never leaves its OS store. So rows cannot be
+copied between databases as they are.
+
+```text
+ah chat-history export --to-device <device> [--service …] [--browser-profile …]
+                       [--since <RFC 3339>] --output <file.ahh>
+ah chat-history import <file.ahh> [--dry-run] [--json]
+```
+
+- **Recipient.** `--to-device` names an enrolled device of the vault. The
+  exporter takes the device's X25519 public key from the vault's device
+  registry, verified as for any vault wrap. A device that is not enrolled
+  cannot be a recipient. Nothing is exported unsealed, and there is no
+  passphrase mode.
+- **Bundle (`.ahh`).** The magic `AHH1`, a header (format version, source
+  device id, recipient device id, creation time, session count), and then
+  the body: each session's routing columns, its decrypted summary, payload
+  and source capture, zstd-compressed, then sealed with a fresh data key.
+  The data key is wrapped to the recipient with the vault's sealed-box wrap
+  (`ah-vault-crypto::wrap`), and the whole bundle is signed with the source
+  device's Ed25519 key. The bundle is safe to move over any channel (scp,
+  the server's blob storage).
+- **Import.**
+  1. Verify the signature against the source device's registered key.
+  2. Unwrap the data key with this device's private key.
+  3. Write each session through the same upsert path as a backfill: re-seal
+     under this device's history key, re-index, and apply the same precedence
+     rules. An entry with a newer `updated_at` replaces an older one. A
+     page-scraped copy never replaces a captured one.
+  4. Report inserted, updated and skipped counts.
+     Import is idempotent.
+- **Failure.** A bundle for another recipient, an unknown or revoked source
+  device, a bad signature, or a truncated body is rejected before anything is
+  written.
+- **Not a sync protocol.** One-way and explicit, for running a backfill
+  elsewhere. Continuous multi-device history sync is not specified here.
+
+Tests: a round trip between two devices of one test vault preserves turns,
+citations and source captures. Import into a third device fails. A
+tampered byte fails verification and writes nothing. Re-importing changes
+nothing. A captured row survives the import of a page-scraped copy.
