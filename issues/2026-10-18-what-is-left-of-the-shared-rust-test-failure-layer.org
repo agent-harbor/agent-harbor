@@ -1,0 +1,89 @@
+#+TITLE: What is left of the shared Rust test-failure layer, and what is known about each
+
+* Issue
+  :PROPERTIES:
+  :status: open -- a worklist, not a defect
+  :recorded: 2026-10-18
+  :observed_in: promotion PR #658, run 39134145983 (Linux 30 failures, darwin 44)
+  :END:
+
+* Why this exists
+
+  The =Rust tests= legs fail on a layer of tests in crates the plugin-host campaign does not
+  own. Seventeen of the Linux thirty are now fixed or gated; this records what is known about
+  the rest, so the next person starts from evidence rather than from the failure list.
+
+  Everything below was read from the Linux leg of run 39134145983 and its
+  =test-logs-x86_64-linux-1= artifact.
+
+* Fixed or gated already
+
+  | cause                                             |  n | where                                    |
+  |---------------------------------------------------+----+------------------------------------------|
+  | =iproute2= missing from the Linux dev shell        |  7 | nix/devshell.nix                         |
+  | =hidepid= /proc: no complete listing is possible   |  4 | ah-proc-contain, tracked skips           |
+  | hang-diag fixtures absent from the unit-shard build |  2 | Justfile                                 |
+  | stale model literals where a constant exists       |  2 | llm-api-proxy                            |
+  | literals matching a model prefix but naming none   |  1 | ah-domain-types                          |
+  | a doc comment read as a second encoding            |  1 | ah-cli                                   |
+
+* Left, with what is known
+
+** agentharborfs-core =windows_links= (3) -- needs the crate owner's intent
+
+   Fails on Linux AND macOS, so not platform-specific to either. Creation and =link_query=
+   work; only FOLLOWING an absolute NT-form target fails
+   (=s.read(..).unwrap()= -> =NotFound= at windows_links.rs:297). =win_host_object=, which
+   builds junction host objects, is =#[cfg(windows)]=, while the resolver =read= uses
+   (=vfs::resolve_path_impl=) is not gated. The open question is whether that resolver is
+   MEANT to follow an NT =\\??\\= target on a POSIX host. I classified this group twice, in
+   opposite directions, before the two-platform evidence; it wants an answer from whoever
+   owns =FsCore=, not a third guess.
+
+** ah-proc-contain (3) -- not the =hidepid= cause
+
+   - =retirement_filtered_stopped_child_receives_term_then_cont=: every step passes and only
+     =state == RetirementState::Complete= fails ("retired: Pending"). On Linux
+     =command_supervisor= sets =retired = empty= (the subreaper proof alone), so Pending means
+     a child really remains -- and the test deliberately keeps an EXCLUDED NEIGHBOUR alive.
+     That is a real tension between filtered retirement and "no child left", not the
+     environment.
+   - =a_stopped_leftover_is_continued_so_it_can_act_on_sigterm= and
+     =only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable=: no
+     per-test log in the artifact, so nothing is established. The second already carries a
+     =ci_skip_tracker::skip_void!= for absent user namespaces, so it reached its assertions.
+
+** ah-cli =test_list_models_for_grok= (1) -- traced, not solved
+
+   =`ah agent models --agent grok` must list the default Grok Build model=: the catalog loads
+   (=result.source == Some("catalog")= passes) but has no =grok-build=. =grok-build= is both a
+   model id and a Cargo FEATURE of =ah-agents=, and it IS in that crate's default feature
+   list, so the obvious explanation does not hold. Tracing it means following
+   =RemoteAgentCatalog::default_catalog= and the shard's feature resolution.
+
+** ah-background =fetches_the_tray_feedback_list= (1)
+
+   =feedback: Io(Connection reset by peer (os error 104))=. A socket the test expects to
+   serve it closed. Environmental or flaky rather than a logic failure, but unconfirmed.
+
+** ah-cli =sub_session_reporting_launch_contract=, =test_codex_stored_account_...= (2)
+
+   The codex one already has its own note:
+   =issues/2026-10-15-codex-stored-account-precedence-test-fails-on-agents.org=.
+
+** ah-agents =presence_lock_is_live_only_while_another_holder_has_it= (1)
+
+   No message captured in the job log beyond the failure line.
+
+* How to measure this layer without being misled
+
+  Three ways to get a wrong number, all of which caught me:
+
+  - =just test-rust-unit-shard= takes =shard total=. Invoked bare it runs NOTHING and prints
+    no summary, which greps as "no failures".
+  - A nextest filter with =|= is a literal substring, not an alternation:
+    =0 tests run: 0 passed, 588 skipped=.
+  - Load changes the answer. The darwin shard read 69 failed + 28 timed out while this host
+    also served the darwin CI leg, and 44 failed + 0 timed out when it did not.
+
+  Always read the "N tests run" count, not just the absence of FAIL lines.
