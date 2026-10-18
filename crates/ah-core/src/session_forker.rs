@@ -469,12 +469,26 @@ impl AgentLaunchConfig {
                         );
                     }
                     AgentType::Codex => {
+                        // Wrong: `codex` has no `--session`; it resumes with
+                        // `resume <uuid>` over a rollout it can find
+                        // (`issues/2026-10-18-codex-forks-launch-with-a-session-flag-codex-does-not-have.org`).
                         args.push("--session".to_string());
                         args.push(session_path.to_string_lossy().to_string());
                     }
                     AgentType::Goose => {
-                        args.push("--session".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
+                        // goose (`session` and `run` alike) resumes with
+                        // `-r, --resume`, naming the session by
+                        // `--session-id <id>` (the ID the writer stored in
+                        // `sessions.db`); it has no `--session` option, and
+                        // `--path` would take the ID from the file stem
+                        // (`sessions`). Without an ID it resumes the most
+                        // recent session, which in a fork's store is the only
+                        // one.
+                        args.push("--resume".to_string());
+                        if let Some(id) = &self.resume_identifier {
+                            args.push("--session-id".to_string());
+                            args.push(id.clone());
+                        }
                     }
                     AgentType::OpenCode => {
                         // opencode (TUI, `run` and `attach` alike) continues a
@@ -3252,14 +3266,29 @@ mod tests {
         let args = config.to_cli_args();
         assert!(args.contains(&"--session".to_string()));
 
-        // Goose uses --session flag
+        // Goose resumes with `--resume --session-id <id>`; it has no
+        // `--session` and is never handed the store's path.
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::Goose,
             PathBuf::from("/workspace"),
-            PathBuf::from("/workspace/.goose/session.jsonl"),
+            PathBuf::from("/workspace/.local/share/goose/sessions/sessions.db"),
         );
-        let args = config.to_cli_args();
-        assert!(args.contains(&"--session".to_string()));
+        assert_eq!(
+            config.to_cli_args(),
+            ["--resume", "--cwd", "/workspace"],
+            "without an ID goose resumes its only session"
+        );
+        let args = config.with_resume_identifier("20260101_1").to_cli_args();
+        assert_eq!(
+            args,
+            [
+                "--resume",
+                "--session-id",
+                "20260101_1",
+                "--cwd",
+                "/workspace"
+            ]
+        );
 
         // OpenCode continues a session by ID with `--session <id>`; it has
         // no `--resume` and no file-path form.

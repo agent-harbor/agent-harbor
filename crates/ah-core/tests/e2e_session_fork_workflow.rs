@@ -281,6 +281,9 @@ impl FsSnapshotProvider for MockSnapshotProvider {
 /// The session ID the mock writer reports for an OpenCode session.
 const MOCK_OPENCODE_SESSION_ID: &str = "ses_e2efork";
 
+/// The session ID the mock writer reports for a Goose session.
+const MOCK_GOOSE_SESSION_ID: &str = "20260101_7";
+
 /// Mock session writer for testing the forking workflow.
 ///
 /// This writer records calls and produces simple session content for verification.
@@ -343,12 +346,12 @@ impl ah_core::AgentSessionWriter for MockSessionWriter {
                 content.into_bytes(),
                 "application/x-jsonlines",
             );
-            // Like the real opencode writer, report the ID the session is
-            // stored under: opencode resumes by it.
-            Ok(if self.agent_type == AgentType::OpenCode {
-                content.with_native_session_id(MOCK_OPENCODE_SESSION_ID)
-            } else {
-                content
+            // Like the real opencode and goose writers, report the ID the
+            // session is stored under: those agents resume by it.
+            Ok(match self.agent_type {
+                AgentType::OpenCode => content.with_native_session_id(MOCK_OPENCODE_SESSION_ID),
+                AgentType::Goose => content.with_native_session_id(MOCK_GOOSE_SESSION_ID),
+                _ => content,
             })
         }
     }
@@ -828,11 +831,23 @@ async fn e2e_session_fork_workflow_goose_agent() {
         session_path_str
     );
 
-    // Verify CLI args for Goose
+    // Verify CLI args for Goose: `--resume --session-id <id>` with the ID
+    // the writer stored, never `--session` or the store's path.
     let cli_args = forked.launch_config.to_cli_args();
+    assert_eq!(
+        cli_args.get(..3),
+        Some(
+            &[
+                "--resume".to_string(),
+                "--session-id".to_string(),
+                MOCK_GOOSE_SESSION_ID.to_string()
+            ][..]
+        ),
+        "Goose resumes by session ID: {cli_args:?}"
+    );
     assert!(
-        cli_args.contains(&"--session".to_string()),
-        "Goose should have --session flag"
+        !cli_args.contains(&"--session".to_string()),
+        "Goose has no --session flag: {cli_args:?}"
     );
 }
 
@@ -1434,7 +1449,7 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
     let test_cases = vec![
         (AgentType::ClaudeCode, "--resume", false),
         (AgentType::Codex, "--session", false),
-        (AgentType::Goose, "--session", false),
+        (AgentType::Goose, "--resume", false),
         (AgentType::OpenCode, "--session", false),
         (AgentType::MockAgent, "--resume", false),
         (

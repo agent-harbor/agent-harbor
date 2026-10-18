@@ -655,10 +655,11 @@ impl AgentSessionWriter for GooseSessionWriter {
         let messages = self.events_to_messages(timeline, up_to_event_index, base_ts);
 
         let bytes = Self::build_database(&session_id, &working_dir, &messages)?;
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            SQLITE_MIME_TYPE,
-        ))
+        // goose resumes by this ID (`--resume --session-id <id>`).
+        Ok(
+            SessionFileContent::with_auto_checksum(bytes, SQLITE_MIME_TYPE)
+                .with_native_session_id(session_id),
+        )
     }
 
     fn trim_session_file(
@@ -693,10 +694,10 @@ impl AgentSessionWriter for GooseSessionWriter {
         }
 
         let bytes = Self::build_database(&session_id, &working_dir, &trimmed)?;
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            SQLITE_MIME_TYPE,
-        ))
+        Ok(
+            SessionFileContent::with_auto_checksum(bytes, SQLITE_MIME_TYPE)
+                .with_native_session_id(session_id),
+        )
     }
 
     fn inject_message(
@@ -731,6 +732,7 @@ impl AgentSessionWriter for GooseSessionWriter {
         let bytes = Self::build_database(&session_id, &working_dir, &messages)?;
         session_content.bytes = bytes;
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+        session_content.native_session_id = Some(session_id);
         Ok(())
     }
 
@@ -1149,6 +1151,39 @@ mod tests {
         let (_, msgs) = read_back(&trimmed.bytes);
         assert_eq!(msgs.len(), 3);
         assert!(trimmed.verify_checksum());
+    }
+
+    /// The forker resumes a goose fork with `--resume --session-id <id>`, so
+    /// the content reports the ID the `sessions` row is stored under —
+    /// derived when the recorded one is blank — through generate, inject and
+    /// trim.
+    #[test]
+    fn test_content_reports_the_stored_session_id() {
+        let writer = GooseSessionWriter::new();
+        let timeline = create_test_timeline();
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(content.native_session_id.as_deref(), Some("20260101_1"));
+        writer.inject_message(&mut content, "continue").expect("inject");
+        assert_eq!(content.native_session_id.as_deref(), Some("20260101_1"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("sessions.db");
+        std::fs::write(&path, &content.bytes).unwrap();
+        let trimmed = writer.trim_session_file(&path, 1, &timeline).expect("trim");
+        assert_eq!(trimmed.native_session_id.as_deref(), Some("20260101_1"));
+
+        let blank = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
+        let derived = writer
+            .generate_session_file(&timeline, timeline.len(), &blank)
+            .expect("generate under a derived ID");
+        let (stored_id, _) = read_back(&derived.bytes);
+        assert_eq!(
+            derived.native_session_id.as_deref(),
+            Some(stored_id.as_str())
+        );
+        assert!(stored_id.ends_with("_1"), "{stored_id}");
     }
 
     #[test]
