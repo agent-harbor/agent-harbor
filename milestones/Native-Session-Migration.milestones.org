@@ -601,8 +601,8 @@ red for M3, green since); =ah-agents= package 1343 passed; =ah-cli= =session_fil
 units 21 passed; =session_local_conversion_cli= 4 passed. Clippy
 =-D warnings= is clean on =ah-agents= (all targets) and on the =ah-cli=
 lib, bins and the two session test binaries. =--all-targets= on =ah-cli=
-fails only on the dead code already recorded in
-[[file:../issues/2026-10-16-ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code.org][ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code]].
+then failed only on dead code in the =notification_drain_endpoint= test
+binary, since fixed upstream (f9166d4c77, 6c57fe2556).
 
 *** Key Source Files
 - crates/ah-agents/src/session_identity.rs - R3/R4 resolution, per-target rules, path rules, FidelityReport and its text form
