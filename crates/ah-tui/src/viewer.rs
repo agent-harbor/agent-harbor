@@ -812,7 +812,10 @@ mod rar6_tests {
         let mut indicators = SessionAccountIndicators::default();
         indicators.apply(&started("company-a-primary"));
         indicators.apply(&waiting("company-a-primary", 480));
-        assert!(indicators.render(NOW_MS).contains("8m 00s"), "waiting first");
+        assert!(
+            indicators.render(NOW_MS).contains("8m 00s"),
+            "waiting first"
+        );
 
         indicators.apply(&completed("company-a-primary"));
         let cleared = indicators.render(NOW_MS);
@@ -832,7 +835,10 @@ mod rar6_tests {
     fn the_countdown_follows_the_clock_not_a_stored_remainder() {
         let mut indicators = SessionAccountIndicators::default();
         indicators.apply(&waiting("company-a-primary", 4 * 3600 + 12 * 60));
-        assert!(indicators.render(NOW_MS).contains("4h 12m"), "hours read as hours");
+        assert!(
+            indicators.render(NOW_MS).contains("4h 12m"),
+            "hours read as hours"
+        );
         assert!(
             indicators.render(NOW_MS + 3600 * 1_000).contains("3h 12m"),
             "an hour later, without a new event"
