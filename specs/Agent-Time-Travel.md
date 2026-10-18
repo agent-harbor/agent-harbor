@@ -126,7 +126,7 @@ Launch semantics for the new SessionBranch:
 
 Safety and validation:
 
-- Before launching, validate agent support level: `checkpoint | resume | stateless` using the per‑agent catalog; emit a clear warning when falling back to replay.
+- Before launching, validate agent support level: `checkpoint | resume | stateless` using the per‑agent catalog; emit a clear warning when falling back to replay. The catalog is `ah_core::agent_restore_support`. No integrated agent exposes checkpoints. AntiGravity and Copilot are `stateless`: `agy` resumes only from its own `conversations/<id>.db` store, which the forker does not write, and Agent Harbor has no Copilot session writer to produce a session for `copilot --resume=<id>`. Every other agent is `resume`. For a `stateless` agent the forker clears resume mode, carries the turns to replay on the launch config, and logs and returns the warning.
 - Verify that the selected FsSnapshot exists and mounts successfully; otherwise propose the nearest valid snapshot.
 - For resume/trim, operate only on copied artifacts in the SessionBranch. Maintain a backup of pre‑trim copies in the branch under `.ah/restore/` for diagnostics.
 

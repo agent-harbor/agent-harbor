@@ -68,6 +68,11 @@ pub struct SessionFileContent {
     pub mime_type: &'static str,
     /// SHA-256 hex checksum for validation
     pub checksum: String,
+    /// The agent-native session ID the content is stored under, when the
+    /// writer chose it and the agent resumes by it (opencode mints a fresh
+    /// `ses_…` ID when the recorded one does not fit). The forker passes it
+    /// to the agent's resume flag.
+    pub native_session_id: Option<String>,
 }
 
 impl SessionFileContent {
@@ -93,7 +98,14 @@ impl SessionFileContent {
             bytes,
             mime_type,
             checksum,
+            native_session_id: None,
         }
+    }
+
+    /// Record the agent-native session ID the content is stored under.
+    pub fn with_native_session_id(mut self, id: impl Into<String>) -> Self {
+        self.native_session_id = Some(id.into());
+        self
     }
 
     /// Create a new session file content, computing the checksum automatically.

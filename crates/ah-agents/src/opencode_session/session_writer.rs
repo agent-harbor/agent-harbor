@@ -851,10 +851,12 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
             base_ms,
             &messages,
         )?;
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            SQLITE_MIME_TYPE,
-        ))
+        // opencode resumes by this ID (`--session <id>`), which may be a fresh
+        // one rather than the caller's (see `resolve_session_id`).
+        Ok(
+            SessionFileContent::with_auto_checksum(bytes, SQLITE_MIME_TYPE)
+                .with_native_session_id(session_id),
+        )
     }
 
     fn trim_session_file(
@@ -888,10 +890,10 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
             0,
             trimmed,
         )?;
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            SQLITE_MIME_TYPE,
-        ))
+        Ok(
+            SessionFileContent::with_auto_checksum(bytes, SQLITE_MIME_TYPE)
+                .with_native_session_id(stored.session_id),
+        )
     }
 
     fn inject_message(
@@ -917,6 +919,7 @@ impl AgentSessionWriter for OpenCodeSessionWriter {
         )?;
         session_content.bytes = bytes;
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
+        session_content.native_session_id = Some(stored.session_id);
         Ok(())
     }
 
@@ -1335,6 +1338,38 @@ mod tests {
         let id = OpenCodeSessionWriter::resolve_session_id(&foreign);
         assert_ne!(id, uuid);
         assert!(identifier::is_session_id(&id), "{id}");
+    }
+
+    /// The forker resumes an opencode fork with `--session <id>`, so the
+    /// content reports the ID it is actually stored under — the fresh one
+    /// when the recorded ID does not fit — through generate, inject and trim.
+    #[test]
+    fn test_content_reports_the_stored_session_id() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(content.native_session_id.as_deref(), Some("ses_test001"));
+        writer.inject_message(&mut content, "continue").expect("inject");
+        assert_eq!(content.native_session_id.as_deref(), Some("ses_test001"));
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("opencode.db");
+        std::fs::write(&path, &content.bytes).unwrap();
+        let trimmed = writer.trim_session_file(&path, 1, &timeline).expect("trim");
+        assert_eq!(trimmed.native_session_id.as_deref(), Some("ses_test001"));
+
+        let foreign = SessionMetadata::new(
+            "0b6e8d8e-2a43-4b59-9d0c-5b6f5f0f2a11".to_string(),
+            PathBuf::from("/ws"),
+        );
+        let fresh = writer
+            .generate_session_file(&timeline, timeline.len(), &foreign)
+            .expect("generate under a fresh ID");
+        let (stored_id, _) = read_back(&fresh.bytes);
+        assert_eq!(fresh.native_session_id.as_deref(), Some(stored_id.as_str()));
+        assert!(identifier::is_session_id(&stored_id), "{stored_id}");
     }
 
     #[test]

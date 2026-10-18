@@ -55,6 +55,8 @@ Antigravity operates as a single-instance Electron application. Multiple workspa
 
 Surfaced conversations list historical turns in the side panel of the GUI. Standard TUI/CLI resume commands (`ah session prompt`) target the specific conversation UUID dynamically via the local HTTP `/_agentapi/` service.
 
+The `agy` CLI resumes a conversation only by ID (`--conversation=<id>`), from its `conversations/<id>.db` store. Agent Harbor does not write that store, so a time-travel restore or a resumed dormant session cannot resume `agy`: the forker declares AntiGravity `stateless` and restores it by prompt replay, with a warning (see [Agent-Time-Travel.md](../Agent-Time-Travel.md), "Restarting the agent from a SessionMoment", and [AntiGravity Session File Format](../../docs/research/AntiGravity-Session-File-Format.md), "Forks").
+
 ### Where are chat sessions stored?
 
 Antigravity stores nothing under `~/.antigravity`. Both the GUI and the `agy`

@@ -3453,13 +3453,18 @@ impl TaskExecutor {
             .await
             .insert(session_id.to_string(), session_socket_path.clone());
 
+        // A resumed agent continues its restored session and gets no initial
+        // prompt. An agent that cannot resume is restored by prompt replay
+        // (`ah_core::agent_restore_support`): it starts fresh with the replayed
+        // turns as its initial prompt.
+        let replay_prompt = launch_config.replay_prompt().unwrap_or_default();
         let handle = match self
             .agent_executor
             .spawn_agent_process_with_env_scrubbed(
                 session_id,
                 &agent_type,
                 "",
-                "",
+                &replay_prompt,
                 WorkingCopyMode::InPlace,
                 Some(&launch_config.workspace_path),
                 None,
