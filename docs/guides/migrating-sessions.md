@@ -146,7 +146,9 @@ in the session's working directory, against a temporary copy of the session
 store. The check passes only if `claude` exits successfully **and** the
 request it builds contains both the first and the last message of the
 session. A session that `claude` cannot find, or that it only partly loads,
-fails the check. A failed check installs nothing.
+fails the check, and so does a `claude` that has not finished after 180
+seconds: it is stopped and the session is reported as not verified. A failed
+check installs nothing.
 
 `claude`'s model endpoint is pointed at a loopback endpoint inside `ah`,
 which answers with a fixed reply, and any other destination is refused by a

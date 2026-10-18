@@ -1296,6 +1296,11 @@ conversion and doc-parity test binaries. The unrelated rustfmt drift in
   file: crates/ah-agents/src/claude_code/session_verify.rs
   description: Managed settings whose env sets ANTHROPIC_*, CLAUDE_CODE_USE_*, cloud-provider or proxy variables, or that are not a JSON object, are found, in managed-settings.json or a managed-settings.d drop-in, and (macOS) in a per-user managed-preferences plist converted with plutil; harmless managed settings (permissions, DISABLE_TELEMETRY) are not
   status: passing 2026-10-17 (M5 review)
+- test_name: a_hanging_claude_is_killed_at_the_timeout_and_fails_verification
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: A stand-in claude that never finishes (exec sleep 600) makes verification fail at the timeout as TimedOut, saying it was stopped and the session is not verified, and the stand-in process is killed
+  status: passing 2026-10-18 (Linux-verification follow-up)
+  allowed_mocks: A stand-in /bin/sh claude, as in the other session_verify unit tests
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: The whole migration suite is green after M5, with cli_doc_flag_parity and cli_help_snapshots

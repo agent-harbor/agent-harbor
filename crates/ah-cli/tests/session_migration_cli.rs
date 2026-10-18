@@ -205,7 +205,8 @@ impl MigrationEnv {
     /// [`Self::ah`] with an explicit `PATH`, for the cases where the
     /// stand-in `claude` must be absent or replaced.
     fn ah_with_path(&self, log: &mut FailureLog, label: &str, args: &[&str], path: &str) -> Output {
-        let output = Command::new(ah_bin())
+        let mut command = Command::new(ah_bin());
+        command
             .args(args)
             .current_dir(&self.unrelated_cwd)
             .env("HOME", &self.agy.home)
@@ -218,12 +219,90 @@ impl MigrationEnv {
             .env_remove("GEMINI_DIR")
             // Only the `claude` on `PATH` is consulted for the installed
             // version; keep an operator's launcher override out regardless.
-            .env_remove("AH_CLAUDE_BINARY")
-            .output()
-            .expect("run ah");
+            .env_remove("AH_CLAUDE_BINARY");
+        // Bounded: `--verify` runs the real `claude`, which ah itself stops
+        // after `CLAUDE_VERIFY_TIMEOUT`; this backstop is above that.
+        let output = output_within(command, AH_RUN_TIMEOUT, &format!("ah {}", args.join(" ")));
         log.note(&format!("ah {}", args.join(" ")));
         log.output(label, &output);
         output
+    }
+}
+
+/// How long one `ah` run in these tests may take before it is killed.
+/// Above ah's own `--verify` bound (`CLAUDE_VERIFY_TIMEOUT` plus the
+/// `--help` probe), so that bound is what a hanging `claude` hits first.
+const AH_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long one run of the real `claude` against the mock may take. A resume
+/// answers in seconds; Claude Code 2.1.195 hangs forever on a session with an
+/// assistant record that lacks `message.model`, and that must fail the test,
+/// not hang it.
+const REAL_CLAUDE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `command.output()` (stdin null, stdout and stderr captured), but killed,
+/// failing the test with whatever it printed so far, when it runs longer than
+/// `timeout`.
+fn output_within(mut command: Command, timeout: std::time::Duration, what: &str) -> Output {
+    use std::io::Read;
+    use wait_timeout::ChildExt;
+    // stdin null, as `output()` has it.
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|err| panic!("spawn {what}: {err}"));
+    // Drained on threads into shared buffers, so a full pipe cannot stall the
+    // child and a timed-out run still shows its partial output.
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buffer.clone();
+        let thread = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(read) = pipe.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                sink.lock().expect("output buffer").extend_from_slice(&chunk[..read]);
+            }
+        });
+        (buffer, thread)
+    };
+    let (stdout, stdout_thread) = drain(Box::new(child.stdout.take().expect("piped stdout")));
+    let (stderr, stderr_thread) = drain(Box::new(child.stderr.take().expect("piped stderr")));
+    let taken = |buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+        std::mem::take(&mut *buffer.lock().expect("output buffer"))
+    };
+    match child
+        .wait_timeout(timeout)
+        .unwrap_or_else(|err| panic!("wait for {what}: {err}"))
+    {
+        Some(status) => {
+            // A descendant that outlives the child could hold the pipes open;
+            // the child's exit is what counts, so join without waiting on it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !(stdout_thread.is_finished() && stderr_thread.is_finished())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Output {
+                status,
+                stdout: taken(&stdout),
+                stderr: taken(&stderr),
+            }
+        }
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "{what} did not finish within {}s and was killed\nstdout: {}\nstderr: {}",
+                timeout.as_secs(),
+                String::from_utf8_lossy(&taken(&stdout)),
+                String::from_utf8_lossy(&taken(&stderr)),
+            );
+        }
     }
 }
 
@@ -3939,7 +4018,7 @@ fn run_real_claude(
     ] {
         command.env(name, &proxy.url);
     }
-    command.output().expect("run the real claude")
+    output_within(command, REAL_CLAUDE_TIMEOUT, "the real claude")
 }
 
 /// Every string anywhere inside `value`.

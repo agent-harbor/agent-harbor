@@ -217,7 +217,8 @@ Rules:
   and a request it sent carries both the first and the last message of the
   session, each starting a text of the request other than the probe.
   `No conversation found`, a failure, a request refused by the blocking
-  proxy, no request at all, or a request missing either message fails the
+  proxy, no request at all, a request missing either message, or a `claude`
+  still running after a bounded time (180 s; it is killed) fails the
   command. Verification runs before installing, so a failure installs
   nothing, and it also works with `--dry-run`. After a real install, the
   installed file is read back and must equal the verified bytes. Nothing is
