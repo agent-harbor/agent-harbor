@@ -48,11 +48,12 @@ use ah_agents::AgentExecutor;
 use ah_agents::session::export_directory;
 use ah_core::{
     AgentLaunchConfig, AgentType, ForkedSession, ObservedEvent, ObservedEventKind,
-    ObservedEventTimeline, SessionForker, SessionMetadata,
+    ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata,
 };
 use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef};
 use ah_local_db::{Database, ResourceIntent, ResourceIntentStore};
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
+use ah_rest_api_contract::SessionLogLevel;
 use ah_running_agent::{
     AgentCapabilities, AgentInput, CommandRedirect, RunningAgent, RunningAgentError,
     RunningAgentResult, SharedRunningAgent,
@@ -118,6 +119,62 @@ impl ResumeContext {
             queued_messages,
         }
     }
+}
+
+/// The `kind` of the `Orchestration` event that records how a restore
+/// reconstructed the agent's conversation context.
+pub const CONTEXT_RECONSTRUCTION_EVENT_KIND: &str = "context_reconstruction";
+
+/// The durable session events that record a restore by prompt replay
+/// (`specs/Agent-Time-Travel.md`, "Restarting the agent from a
+/// SessionMoment"): an `Orchestration` event of kind
+/// [`CONTEXT_RECONSTRUCTION_EVENT_KIND`] whose payload
+/// `{"method": "replay", "warning": …}` the session exposes as
+/// `contextReconstruction` / `contextReconstructionWarning`, and a `warn` log
+/// that carries the warning to every reader of the session's events.
+///
+/// Empty for a restore that resumed the agent.
+pub fn context_reconstruction_events(
+    method: RestoreMethod,
+    warning: Option<&str>,
+    timestamp_ms: u64,
+) -> Vec<RestSessionEvent> {
+    if method != RestoreMethod::Replay {
+        return Vec::new();
+    }
+    let warning = warning.unwrap_or(
+        "the agent cannot resume a restored session; its conversation context was reconstructed \
+         by prompt replay, which is only approximate",
+    );
+    let payload = serde_json::json!({
+        "method": method.as_str(),
+        "warning": warning,
+    });
+    vec![
+        RestSessionEvent::orchestration(
+            CONTEXT_RECONSTRUCTION_EVENT_KIND.to_string(),
+            None,
+            Some(warning.to_string()),
+            Some(payload.to_string()),
+            timestamp_ms,
+        ),
+        RestSessionEvent::log(
+            SessionLogLevel::Warn,
+            warning.to_string(),
+            None,
+            timestamp_ms,
+        ),
+    ]
+}
+
+/// A resumed agent and the durable events recording how its context was
+/// restored ([`context_reconstruction_events`]), which the caller persists
+/// on the session once the resume has succeeded.
+pub struct ResumeOutcome {
+    /// The adopted handle.
+    pub handle: SharedRunningAgent,
+    /// Empty when the agent was resumed from its own session.
+    pub restore_events: Vec<RestSessionEvent>,
 }
 
 /// Map an agent CLI name (`AgentExecutor::name`) to the forker's [`AgentType`].
@@ -691,8 +748,17 @@ impl ProductionResumeMachinery {
     /// per-agent resume flags) → `import_session` the regenerated native
     /// session into the fork HOME → launch + adopt under the same session id.
     pub async fn resume(&self, ctx: ResumeContext) -> RunningAgentResult<SharedRunningAgent> {
+        Ok(self.resume_with_restore(ctx).await?.handle)
+    }
+
+    /// [`Self::resume`], also returning the events that record how the
+    /// agent's context was restored, for the caller to persist.
+    pub async fn resume_with_restore(
+        &self,
+        ctx: ResumeContext,
+    ) -> RunningAgentResult<ResumeOutcome> {
         let reservation = self.reserve(&ctx.session_id).await?;
-        self.resume_reserved(ctx, reservation).await
+        self.resume_reserved_with_restore(ctx, reservation).await
     }
 
     /// Reserve the complete production recipe before any durable attempt
@@ -709,8 +775,20 @@ impl ProductionResumeMachinery {
     pub async fn resume_reserved(
         &self,
         ctx: ResumeContext,
-        _reservation: crate::dependencies::ResumeTaskReservation,
+        reservation: crate::dependencies::ResumeTaskReservation,
     ) -> RunningAgentResult<SharedRunningAgent> {
+        Ok(self.resume_reserved_with_restore(ctx, reservation).await?.handle)
+    }
+
+    /// [`Self::resume_reserved`], also returning the events that record how
+    /// the agent's context was restored. An agent that cannot resume is
+    /// restored by prompt replay; its warning, logged by the forker, is
+    /// returned here so the caller records it on the session.
+    pub async fn resume_reserved_with_restore(
+        &self,
+        ctx: ResumeContext,
+        _reservation: crate::dependencies::ResumeTaskReservation,
+    ) -> RunningAgentResult<ResumeOutcome> {
         let (forker, zfs_ownership) =
             self.build_forker(&ctx.workspace_path, &ctx.session_id, &ctx.resume_generation)?;
 
@@ -782,9 +860,18 @@ impl ProductionResumeMachinery {
             )));
         }
         let ownership = zfs_ownership.lock().expect("ZFS resume ownership slot").take();
-        Ok(match ownership {
+        let handle = match ownership {
             Some(ownership) => ZfsOwnedRunningAgent::wrap(handle, ownership),
             None => handle,
+        };
+        let restore_events = context_reconstruction_events(
+            forked.restore_method,
+            forked.restore_warning.as_deref(),
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        );
+        Ok(ResumeOutcome {
+            handle,
+            restore_events,
         })
     }
 }
@@ -1381,4 +1468,5 @@ mod tests {
             "a later dormancy must receive a fresh identity"
         );
     }
+
 }

@@ -11,6 +11,7 @@ use ah_core::{AgentType, SessionForker};
 use ah_fs_snapshots_traits::FsSnapshotProvider;
 use std::sync::Arc;
 
+use crate::agy_session::AntiGravitySessionWriter;
 use crate::claude_code::ClaudeCodeSessionWriter;
 use crate::codex_session::CodexSessionWriter;
 use crate::gemini_session::GeminiSessionWriter;
@@ -39,6 +40,13 @@ pub fn register_production_session_writers(forker: &mut SessionForker) {
     forker.register_writer(AgentType::OpenCode, Arc::new(OpenCodeSessionWriter::new()));
     forker.register_writer(AgentType::Gemini, Arc::new(GeminiSessionWriter::new()));
     forker.register_writer(AgentType::Qwen, Arc::new(QwenSessionWriter::new()));
+    // `agy` cannot resume a fork, so the forker restores it by prompt replay
+    // (`ah_core::agent_restore_support`); the transcript it writes keeps the
+    // history readable by Agent Harbor.
+    forker.register_writer(
+        AgentType::AntiGravity,
+        Arc::new(AntiGravitySessionWriter::new()),
+    );
 
     #[cfg(feature = "grok-build")]
     forker.register_writer(AgentType::Grok, Arc::new(GrokSessionWriter::new()));
@@ -156,6 +164,7 @@ mod tests {
         assert!(forker.has_writer(&AgentType::OpenCode));
         assert!(forker.has_writer(&AgentType::Gemini));
         assert!(forker.has_writer(&AgentType::Qwen));
+        assert!(forker.has_writer(&AgentType::AntiGravity));
 
         #[cfg(feature = "grok-build")]
         {

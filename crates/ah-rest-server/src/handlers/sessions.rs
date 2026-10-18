@@ -603,8 +603,25 @@ fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
         AgentSoftware::Goose => Some(CoreAgentType::Goose),
         AgentSoftware::Opencode => Some(CoreAgentType::OpenCode),
         AgentSoftware::Grok => Some(CoreAgentType::Grok),
+        // `agy` cannot resume a fork; the forker writes its transcript and
+        // restores it by prompt replay (`ah_core::agent_restore_support`).
+        AgentSoftware::AntiGravity => Some(CoreAgentType::AntiGravity),
         _ => None,
     }
+}
+
+/// The native session the forker seeded for a branched session.
+#[derive(Debug)]
+struct SeededBranchSession {
+    /// The written session file.
+    session_file_path: PathBuf,
+    /// How the child's agent context is restored.
+    restore_method: ah_core::RestoreMethod,
+    /// The warning a replay fallback raises.
+    restore_warning: Option<String>,
+    /// For a replay fallback, the prompt that replays the parent's user turns
+    /// and then the injected message into the fresh child agent.
+    replay_prompt: Option<String>,
 }
 
 async fn seed_native_session_for_branch(
@@ -612,7 +629,7 @@ async fn seed_native_session_for_branch(
     snapshot: &SnapshotMetadata,
     workspace_path: &FsPath,
     injected_message: &str,
-) -> ServerResult<Option<PathBuf>> {
+) -> ServerResult<Option<SeededBranchSession>> {
     let Some(timeline) = parent.observed_timeline.as_ref() else {
         return Ok(None);
     };
@@ -649,7 +666,12 @@ async fn seed_native_session_for_branch(
             ))
         })?;
 
-    Ok(Some(forked.session_file_path))
+    Ok(Some(SeededBranchSession {
+        replay_prompt: forked.launch_config.replay_prompt(),
+        session_file_path: forked.session_file_path,
+        restore_method: forked.restore_method,
+        restore_warning: forked.restore_warning,
+    }))
 }
 
 fn seek_workspace_path(
@@ -1204,6 +1226,24 @@ impl LegacySessionEventSummary {
                             payload["model"].as_str().filter(|model| !model.trim().is_empty())
                         {
                             self.selected_model = Some(model.to_owned());
+                        }
+                    }
+                }
+            }
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice()
+                    == crate::resume_machinery::CONTEXT_RECONSTRUCTION_EVENT_KIND.as_bytes() =>
+            {
+                // How a restore or branch reconstructed the agent's context
+                // (`specs/Agent-Time-Travel.md`): the latest record wins.
+                if let Some(payload) = orchestration.payload.as_deref() {
+                    if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(payload) {
+                        if let Some(method) =
+                            payload["method"].as_str().filter(|method| !method.trim().is_empty())
+                        {
+                            self.activity.context_reconstruction = Some(method.to_owned());
+                            self.activity.context_reconstruction_warning =
+                                payload["warning"].as_str().map(str::to_owned);
                         }
                     }
                 }
@@ -4358,21 +4398,46 @@ async fn create_session_branch_from_request(
         .injected_message
         .as_ref()
         .map(|_| format!("msg-{}", uuid::Uuid::new_v4()));
-    let prompt = request
+    let mut prompt = request
         .injected_message
         .clone()
         .unwrap_or_else(|| parent.session.task.prompt.clone());
 
-    let seeded_native_session_path =
+    let seeded_native_session =
         seed_native_session_for_branch(&parent, &snapshot, &workspace_path, &prompt).await?;
-    if let Some(path) = seeded_native_session_path.as_ref() {
+    if let Some(seeded) = seeded_native_session.as_ref() {
         tracing::info!(
             parent_session_id = %parent_session_id,
             child_session_id = %child_session_id,
-            session_file_path = %path.display(),
+            session_file_path = %seeded.session_file_path.display(),
+            restore_method = seeded.restore_method.as_str(),
             "Seeded native agent session files for branched session"
         );
     }
+    // An agent that cannot resume the parent's session is launched fresh with
+    // the parent's user turns, then the injected message, replayed as its
+    // prompt; the branch records that (`contextReconstruction: "replay"`) and
+    // the warning (`specs/Agent-Time-Travel.md`).
+    let (context_reconstruction, context_reconstruction_warning, context_reconstruction_events) =
+        match seeded_native_session {
+            Some(SeededBranchSession {
+                restore_method: method @ ah_core::RestoreMethod::Replay,
+                restore_warning,
+                replay_prompt,
+                ..
+            }) => {
+                if let Some(replay_prompt) = replay_prompt {
+                    prompt = replay_prompt;
+                }
+                let events = crate::resume_machinery::context_reconstruction_events(
+                    method,
+                    restore_warning.as_deref(),
+                    now.timestamp_millis() as u64,
+                );
+                (Some(method.as_str().to_string()), restore_warning, events)
+            }
+            _ => (None, None, Vec::new()),
+        };
 
     // The ENVELOPE decides these two, and only for a branch admitted as work.
     // A human timeline fork continues the timeline it forked — its parent's
@@ -4430,7 +4495,11 @@ async fn create_session_branch_from_request(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: Some(head_snapshot.clone()),
-        activity: Default::default(),
+        activity: ah_rest_api_contract::types::SessionActivity {
+            context_reconstruction: context_reconstruction.clone(),
+            context_reconstruction_warning: context_reconstruction_warning.clone(),
+            ..Default::default()
+        },
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -4438,10 +4507,12 @@ async fn create_session_branch_from_request(
         },
     };
 
+    let mut child_events = vec![status_event];
+    child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
         session: child_session,
         logs: vec![],
-        events: vec![status_event],
+        events: child_events,
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
@@ -4543,6 +4614,8 @@ async fn create_session_branch_from_request(
         workspace_mount,
         status: SessionStatus::Queued,
         injected_message_id,
+        context_reconstruction,
+        context_reconstruction_warning,
     })
 }
 
@@ -12262,7 +12335,8 @@ mod tests {
         )
         .await
         .expect("seed native session")
-        .expect("grok session path");
+        .expect("grok session path")
+        .session_file_path;
 
         assert_eq!(
             seeded_path.file_name().and_then(|name| name.to_str()),

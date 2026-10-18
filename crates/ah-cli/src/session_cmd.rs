@@ -4421,6 +4421,20 @@ fn format_session_detail(session: &Session) -> String {
             session.id
         ));
     }
+    if let Some(method) = &session.activity.context_reconstruction {
+        // `specs/Agent-Time-Travel.md`: a session restored by prompt replay
+        // is annotated, and the annotation is surfaced with its warning.
+        out.push_str(&format!(
+            "Context:   reconstructed by {}{}\n",
+            crate::session_report::inert_text(method),
+            session
+                .activity
+                .context_reconstruction_warning
+                .as_deref()
+                .map(|warning| format!(" ({})", crate::session_report::inert_text(warning)))
+                .unwrap_or_default()
+        ));
+    }
     if let Some(tenant) = &session.org_id {
         out.push_str(&format!("Tenant:    {}\n", tenant));
     }
@@ -5072,6 +5086,24 @@ mod tests {
             format!("demo-repo/feature\t{:?}\toutcome: partial", session.status)
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
+    }
+
+    /// `ah session show` surfaces a restore by prompt replay with its
+    /// warning (`specs/Agent-Time-Travel.md`); a resumed session shows none.
+    #[test]
+    fn session_detail_surfaces_a_replay_reconstruction() {
+        let mut session = sample_session();
+        assert!(!format_session_detail(&session).contains("Context:"));
+        session.activity.context_reconstruction = Some("replay".to_string());
+        session.activity.context_reconstruction_warning =
+            Some("AntiGravity cannot resume a restored session".to_string());
+        assert!(
+            format_session_detail(&session).contains(
+                "Context:   reconstructed by replay (AntiGravity cannot resume a restored session)"
+            ),
+            "{}",
+            format_session_detail(&session)
+        );
     }
 
     #[test]

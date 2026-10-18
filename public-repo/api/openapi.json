@@ -11461,6 +11461,20 @@
             ],
             "description": "Explicit hook/request identity or a clearly labelled heuristic."
           },
+          "contextReconstruction": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "How the agent's conversation context was reconstructed when this\nsession was restored or branched, when it was not resumed from the\nagent's own session: `replay` when the agent could not resume and was\nlaunched fresh with the prior user turns replayed, which restores the\ncontext only approximately (`specs/Agent-Time-Travel.md`,\n\"Restarting the agent from a SessionMoment\"). Clients show it as a\nhint next to the session."
+          },
+          "contextReconstructionWarning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The warning raised with `contextReconstruction`: why the agent could\nnot resume, and what replay means for the session."
+          },
           "failure_reason": {
             "type": [
               "string",
@@ -11815,6 +11829,20 @@
           "branchId": {
             "type": "string",
             "description": "AgentHarborFS branch backing the child session."
+          },
+          "contextReconstruction": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`replay` when the child's agent cannot resume the parent's session, so\nthe child is launched fresh with the parent's user turns, then the\ninjected message, replayed as its prompt, which reconstructs the\nconversation context only approximately (`specs/Agent-Time-Travel.md`).\nAbsent when the child's context is not reconstructed by replay. The\nchild session reports the same value."
+          },
+          "contextReconstructionWarning": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The warning raised with `contextReconstruction`."
           },
           "headSnapshot": {
             "$ref": "#/components/schemas/SnapshotReference",
@@ -14011,6 +14039,13 @@
         "properties": {
           "endpoints": {
             "$ref": "#/components/schemas/SessionEndpoints"
+          },
+          "executorId": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The enrolled executor the server routes this session to, when it runs\non one (`None` for a server-resident session). Lets a client select\nsessions by executor (`ah session attach --running --executor <ID>`,\nSelf-Hosted-Fleet.md §3.5) without a listing filter of its own."
           },
           "fleet": {
             "$ref": "#/components/schemas/FleetInfo"
