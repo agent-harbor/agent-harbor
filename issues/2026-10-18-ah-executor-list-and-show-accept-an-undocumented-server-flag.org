@@ -1,0 +1,46 @@
+#+TITLE: =ah executor list= and =ah executor show= accept a =--server= flag the CLI spec does not declare
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ 8c2b5a370c (origin/agents, clean tree), found while running the Native-Session-Migration test set
+  :area: crates/ah-cli/src/executor/discovery.rs, specs/CLI/executor.md
+  :END:
+
+* Observed
+
+  The =cli_doc_flag_parity= test of =ah-cli= fails on a clean checkout of =agents=:
+
+  #+begin_example
+  the CLI spec and the binary disagree about which flags exist:
+
+  `ah executor list`: the binary accepts ["--server"] and the spec's block never declares them. Document them, or take them off the command.
+
+  `ah executor show`: the binary accepts ["--server"] and the spec's block never declares them. Document them, or take them off the command.
+  #+end_example
+
+  The flag most likely arrived with a106c730a9 (=feat(fleet): session commands authenticate to
+  OSS servers (Self-Hosted-Fleet M5)=), which gave session commands =--server <NAME|URL>= and
+  touched =crates/ah-cli/src/executor/discovery.rs=.
+
+* Expected
+
+  Every flag the binary accepts is declared in the command's block in the CLI spec, so
+  =cli_doc_flag_parity= passes on =agents=.
+
+* Evidence
+
+  =just test-rust-package-focused ah-cli -E 'binary(cli_doc_flag_parity)'= at 8c2b5a370c with
+  no local changes: 3 run, 2 passed, 1 failed
+  (=every_flag_cli_md_documents_is_accepted_and_every_flag_accepted_is_documented=).
+
+* Suggested direction
+
+  Add =--server <NAME|URL>= to the =ah executor list= and =ah executor show= blocks of
+  =specs/CLI/executor.md=, with the same wording as the session commands, or drop the flag
+  from those commands if it was not meant to be there.
+
+* Related
+
+  - [[file:../milestones/Native-Session-Migration.milestones.org][Native-Session-Migration.milestones.org]], whose test runs noticed it.
