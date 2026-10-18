@@ -335,6 +335,7 @@ fn write_json_atomically(path: &Path, value: &serde_json::Value) -> std::io::Res
 ///     resume_identifier: None,
 ///     resume_mode: true,
 ///     replay_turns: Vec::new(),
+///     pending_turn: Some("Continue from here".to_string()),
 ///     extra_args: vec!["--model".to_string(), "claude-sonnet-4-20250514".to_string()],
 ///     env_vars: Vec::new(),
 /// };
@@ -368,6 +369,22 @@ pub struct AgentLaunchConfig {
     /// ([`RestoreMethod::Replay`]). Empty in resume mode.
     pub replay_turns: Vec<String>,
 
+    /// The user turn the resumed agent receives as its launch prompt, in
+    /// resume mode: the last of the turns injected at the fork point (the
+    /// earlier ones are in the session file). It is not written to the session
+    /// file, so the agent records it once, when it takes the turn.
+    ///
+    /// A resumed agent does not act on a trailing user turn it finds in its
+    /// session: `codex exec resume <id>`, `claude -p --resume <id>`,
+    /// `gemini --resume <id>` and `opencode run --session <id>` refuse to
+    /// start without a prompt, and the interactive TUIs open the session and
+    /// wait for input. So the turn is delivered as the prompt, which every
+    /// launcher passes after the resume arguments ([`Self::to_cli_args`]
+    /// carries only those). `None` when nothing was injected, and always
+    /// `None` for a replay restore, whose turns are all in
+    /// [`Self::replay_turns`].
+    pub pending_turn: Option<String>,
+
     /// Additional CLI arguments to pass to the agent.
     /// These are appended to the base command line.
     pub extra_args: Vec<String>,
@@ -396,9 +413,70 @@ impl AgentLaunchConfig {
             resume_identifier: None,
             resume_mode: true,
             replay_turns: Vec::new(),
+            pending_turn: None,
             extra_args: Vec::new(),
             env_vars: Vec::new(),
         }
+    }
+
+    /// The launch configuration that resumes a session the forker wrote into
+    /// `workspace_path` (the fork's working directory, which doubles as the
+    /// agent's HOME): resume mode over `session_file_path`, resumed by
+    /// `resume_identifier` where the agent resumes by ID, and the environment
+    /// the agent needs to find the session there.
+    ///
+    /// It is a pure function of its inputs, so a caller that recorded them
+    /// (a session branch, whose child is launched later) rebuilds exactly the
+    /// configuration [`SessionForker::fork_session_with_messages`] returned.
+    pub fn for_resumed_fork(
+        agent_type: AgentType,
+        workspace_path: PathBuf,
+        session_file_path: PathBuf,
+        resume_identifier: Option<String>,
+    ) -> Self {
+        let workspace = workspace_path.to_string_lossy().to_string();
+        let mut config = Self::new_for_fork(agent_type, workspace_path.clone(), session_file_path);
+        config.resume_identifier = resume_identifier;
+        match config.agent_type {
+            AgentType::Grok => {
+                config = config
+                    .with_env_var(
+                        "GROK_HOME",
+                        workspace_path.join(GROK_HOME_DIR).to_string_lossy().to_string(),
+                    )
+                    .with_env_var("HOME", workspace.clone())
+                    .with_env_var("USERPROFILE", workspace);
+            }
+            AgentType::Gemini => {
+                config = config
+                    .with_env_var("HOME", workspace.clone())
+                    .with_env_var("USERPROFILE", workspace);
+            }
+            AgentType::Codex => {
+                // The rollout is under the workspace's `.codex`; name it as the
+                // fork's CODEX_HOME so a CODEX_HOME inherited by the launcher
+                // cannot point `codex` at a home without it. A launch that runs
+                // Codex in an isolated session CODEX_HOME (the user's projected
+                // credentials live there, never in the workspace) carries this
+                // thread's rollout into it (`ah_agents` Codex launcher).
+                config = config.with_env_var(
+                    "CODEX_HOME",
+                    workspace_path.join(".codex").to_string_lossy().to_string(),
+                );
+            }
+            _ => {}
+        }
+        config
+    }
+
+    /// The prompt the agent is launched with: the replayed turns for a replay
+    /// restore ([`Self::replay_prompt`]), else the [`Self::pending_turn`] a
+    /// resumed agent takes. `None` (launch without a prompt) when there is
+    /// neither, or the turn is empty.
+    pub fn launch_prompt(&self) -> Option<String> {
+        self.replay_prompt()
+            .or_else(|| self.pending_turn.clone())
+            .filter(|prompt| !prompt.is_empty())
     }
 
     /// The prompt that replays [`Self::replay_turns`] into a fresh agent: the
@@ -1001,7 +1079,7 @@ impl RestoreMethod {
 /// The prompt turns a replay restore feeds a fresh agent: the user turns of
 /// events `0..up_to_event_index`, then the queued turns injected at the fork
 /// point, in order.
-fn replay_turns(
+pub fn replay_turns(
     timeline: &ObservedEventTimeline,
     up_to_event_index: usize,
     injected_messages: &[String],
@@ -1235,13 +1313,21 @@ impl SessionForker {
         .await
     }
 
-    /// Fork a session and inject each queued user turn as a distinct native
-    /// session message, preserving durable inbox order.
+    /// Fork a session and deliver each queued user turn as a distinct turn,
+    /// preserving durable inbox order.
     ///
     /// Unlike joining queued inputs into one string, this retains turn
     /// boundaries in every [`AgentSessionWriter`] implementation. An empty
     /// slice performs a history-only continuation without inventing a blank
     /// user turn.
+    ///
+    /// For an agent that is resumed ([`RestoreMethod::Resume`]) every turn but
+    /// the last is injected into the session file, and the last is the
+    /// launch's [`AgentLaunchConfig::pending_turn`], the prompt the resumed
+    /// agent is launched with: a resumed agent never acts on a trailing user
+    /// turn in its session, and a turn both in the file and in the prompt
+    /// would be taken twice. For an agent restored by prompt replay every turn
+    /// is injected (the file is for Agent Harbor's readers) and replayed.
     pub async fn fork_session_with_messages(
         &self,
         snapshot_ref: &SnapshotRef,
@@ -1296,8 +1382,18 @@ impl SessionForker {
         let mut session_content =
             writer.generate_session_file(event_timeline, up_to_event_index, session_metadata)?;
 
-        // 4. Inject every queued user turn separately and in durable order.
-        for message in injected_messages {
+        // 4. Inject the queued user turns separately and in durable order. A
+        //    resumed agent takes the last one as its launch prompt instead
+        //    (`AgentLaunchConfig::pending_turn`), so it is left out of the file.
+        let restore_support = agent_restore_support(&agent_type);
+        let (file_turns, pending_turn) = match restore_support {
+            AgentRestoreSupport::Resume => match injected_messages.split_last() {
+                Some((last, earlier)) => (earlier, Some(last.clone())),
+                None => (injected_messages, None),
+            },
+            AgentRestoreSupport::Stateless { .. } => (injected_messages, None),
+        };
+        for message in file_turns {
             writer.inject_message(&mut session_content, message)?;
         }
 
@@ -1334,53 +1430,38 @@ impl SessionForker {
             )?;
         }
 
-        let mut launch_config = AgentLaunchConfig::new_for_fork(
-            agent_type,
-            workspace.exec_path.clone(),
-            session_file_path.clone(),
-        );
-        if let Some(fork_session_id) = grok_session_id {
-            let grok_home = grok_home_for_workspace(&workspace);
-            launch_config = launch_config
-                .with_resume_identifier(fork_session_id)
-                .with_env_var("GROK_HOME", grok_home.to_string_lossy().to_string())
-                .with_env_var("HOME", workspace.exec_path.to_string_lossy().to_string())
-                .with_env_var(
-                    "USERPROFILE",
-                    workspace.exec_path.to_string_lossy().to_string(),
-                );
-        } else if launch_config.agent_type == AgentType::Gemini {
-            launch_config = launch_config
-                .with_resume_identifier(session_metadata.session_id.clone())
-                .with_env_var("HOME", workspace.exec_path.to_string_lossy().to_string())
-                .with_env_var(
-                    "USERPROFILE",
-                    workspace.exec_path.to_string_lossy().to_string(),
-                );
-        } else if let Some(native_id) = session_content.native_session_id.clone() {
+        let resume_identifier = if let Some(fork_session_id) = grok_session_id {
+            Some(fork_session_id)
+        } else if agent_type == AgentType::Gemini {
+            Some(session_metadata.session_id.clone())
+        } else {
             // The writer chose the ID the session is stored under (opencode
             // mints a fresh `ses_…` ID when the recorded one does not fit,
             // Codex a fresh thread UUID).
-            launch_config = launch_config.with_resume_identifier(native_id);
-        }
-        if launch_config.agent_type == AgentType::Codex {
-            // The rollout is under the workspace's `.codex`; name it as the
-            // fork's CODEX_HOME so a CODEX_HOME inherited by the launcher
-            // cannot point `codex` at a home without it. A launch that runs
-            // Codex in an isolated session CODEX_HOME (the user's projected
-            // credentials live there, never in the workspace) carries this
-            // thread's rollout into it (`ah_agents` Codex launcher).
-            launch_config = launch_config.with_env_var(
-                "CODEX_HOME",
-                workspace.exec_path.join(".codex").to_string_lossy().to_string(),
-            );
+            session_content.native_session_id.clone()
+        };
+        let mut launch_config = AgentLaunchConfig::for_resumed_fork(
+            agent_type,
+            workspace.exec_path.clone(),
+            session_file_path.clone(),
+            resume_identifier,
+        );
+        launch_config.pending_turn = pending_turn;
+        // A fork before the first event with no earlier queued turn leaves a
+        // session with no conversation in it, which the agent cannot resume
+        // (`claude --resume <id>` of an empty transcript exits with "No
+        // conversation found"). There is no history to continue, so the agent
+        // is launched fresh, with the pending turn as its prompt.
+        if restore_support == AgentRestoreSupport::Resume
+            && up_to_event_index == 0
+            && file_turns.is_empty()
+        {
+            launch_config.resume_mode = false;
         }
 
         // 7. Validate the agent's restore support level and fall back to
         //    prompt replay, with a warning, when it cannot be resumed.
-        let (restore_method, restore_warning) = match agent_restore_support(
-            &launch_config.agent_type,
-        ) {
+        let (restore_method, restore_warning) = match restore_support {
             AgentRestoreSupport::Resume => (RestoreMethod::Resume, None),
             AgentRestoreSupport::Stateless { reason } => {
                 let agent = launch_config.agent_type.display_name();
@@ -2495,21 +2576,34 @@ mod tests {
         assert!(result.is_ok());
         let forked = result.unwrap();
 
-        // Verify inject_message was called with the correct message
+        // A resumed agent takes the injected message as its launch prompt, so
+        // it is not also written into the session file.
         let inject_calls = writer.get_inject_calls();
-        assert_eq!(inject_calls.len(), 1, "Should call inject_message once");
-        assert_eq!(inject_calls[0], test_message, "Should inject the message");
-
-        // Verify the message appears in the content
+        assert!(
+            inject_calls.is_empty(),
+            "the pending turn must not be injected into the file: {inject_calls:?}"
+        );
         let content_str = forked.session_content.as_str().expect("Content should be valid UTF-8");
         assert!(
-            content_str.contains(test_message),
-            "Content should contain injected message"
+            !content_str.contains(test_message),
+            "the session file must not carry the pending turn: {content_str}"
+        );
+        assert_eq!(
+            forked.launch_config.pending_turn.as_deref(),
+            Some(test_message)
+        );
+        assert_eq!(
+            forked.launch_config.launch_prompt().as_deref(),
+            Some(test_message)
         );
     }
 
     /// A resumed durable inbox must retain user-turn boundaries; concatenating
     /// two queued turns into one prompt changes the conversation semantics.
+    /// The earlier turns are injected into the session file in order, and the
+    /// last is the prompt the resumed agent is launched with: a resumed agent
+    /// does not act on a trailing user turn in its session, and a turn both in
+    /// the file and in the prompt would be taken twice.
     #[tokio::test]
     async fn queued_resume_messages_are_injected_as_distinct_ordered_turns() {
         let mut log = TestLog::new("queued_resume_messages_are_distinct");
@@ -2527,6 +2621,7 @@ mod tests {
         let queued = vec![
             "first queued turn".to_string(),
             "second queued turn".to_string(),
+            "third queued turn".to_string(),
         ];
 
         let result = forker
@@ -2546,8 +2641,9 @@ mod tests {
 
         let forked = result.expect("ordered multi-turn fork must succeed");
         assert_eq!(
-            inject_calls, queued,
-            "each queued turn must be injected once in order"
+            inject_calls,
+            queued[..2],
+            "each queued turn but the last must be injected once in order"
         );
         let content = forked.session_content.as_str().expect("mock session is UTF-8");
         let first = content.find("first queued turn").expect("first turn in native session");
@@ -2556,6 +2652,40 @@ mod tests {
             first < second,
             "native session must preserve durable queue order"
         );
+        assert!(
+            !content.contains("third queued turn"),
+            "the last queued turn is the launch prompt, not a turn in the file: {content}"
+        );
+        assert!(forked.launch_config.resume_mode);
+        assert_eq!(
+            forked.launch_config.launch_prompt().as_deref(),
+            Some("third queued turn")
+        );
+    }
+
+    /// A history-only continuation (nothing queued) injects nothing and is
+    /// launched without a prompt.
+    #[tokio::test]
+    async fn a_resume_with_nothing_queued_has_no_launch_prompt() {
+        let provider = Arc::new(MockSnapshotProvider::new(create_test_workspace()));
+        let mut forker = SessionForker::new(provider);
+        let writer = Arc::new(MockSessionWriter::new(AgentType::MockAgent));
+        forker.register_writer(AgentType::MockAgent, writer.clone());
+
+        let forked = forker
+            .fork_session_with_messages(
+                &create_test_snapshot(),
+                &create_test_timeline(),
+                2,
+                &[],
+                AgentType::MockAgent,
+            )
+            .await
+            .expect("history-only fork");
+
+        assert!(writer.get_inject_calls().is_empty());
+        assert_eq!(forked.launch_config.pending_turn, None);
+        assert_eq!(forked.launch_config.launch_prompt(), None);
     }
 
     // ==========================================================================
@@ -3552,6 +3682,14 @@ mod tests {
         assert_eq!(
             forked.launch_config.replay_prompt().as_deref(),
             Some("Read main.rs\n\nTry another approach")
+        );
+        assert_eq!(
+            forked.launch_config.pending_turn, None,
+            "a replay restore replays the injected turn rather than holding it back"
+        );
+        assert_eq!(
+            forked.launch_config.launch_prompt(),
+            forked.launch_config.replay_prompt()
         );
         assert!(
             forked.session_file_path.ends_with(ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME),

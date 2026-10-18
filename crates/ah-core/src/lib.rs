@@ -262,7 +262,7 @@ pub use session_forker::{
     AgentLaunchConfig, AgentRestoreSupport, ForkAccountAffinityRequest, ForkChildPolicy, ForkError,
     ForkedSession, InPlaceForkTarget, ReconstructedFork, RestoreMethod, SessionForker,
     agent_restore_support, in_place_fork_unsupported_reason, prepare_gemini_session_path,
-    resolve_fork_account_affinity,
+    replay_turns, resolve_fork_account_affinity,
 };
 
 /// Audit management for sandbox filesystem access logging.

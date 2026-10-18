@@ -15,9 +15,12 @@
 //!    [`SessionEvent`] stream + any accumulated `observed_timeline`), so the
 //!    resumed process continues from exactly the history the original produced.
 //! 2. **`SessionForker`** — restores the filesystem snapshot, regenerates the
-//!    agent's *native* session file from that timeline, and injects the queued
-//!    inbox messages, producing an [`AgentLaunchConfig`] whose CLI args carry
-//!    the per-agent resume arguments (`claude --resume <id>`, `codex resume <uuid>`, …).
+//!    agent's *native* session file from that timeline, and delivers the
+//!    queued inbox messages as distinct turns — every one but the last injected
+//!    into the file, the last as the launch prompt the resumed process takes
+//!    ([`AgentLaunchConfig::launch_prompt`]) — producing an
+//!    [`AgentLaunchConfig`] whose CLI args carry the per-agent resume
+//!    arguments (`claude --resume <id>`, `codex resume <uuid>`, …).
 //! 3. **[`AgentExecutor::import_session`]** — the durable agent state
 //!    (the regenerated native session file) is exported into a session archive
 //!    and imported into the resumed process's HOME, so the fresh process boots
@@ -88,8 +91,10 @@ pub struct ResumeContext {
     /// Any command-trace-observed timeline accumulated for this session, merged
     /// ahead of the reconstructed history when present.
     pub observed_timeline: Option<ObservedEventTimeline>,
-    /// The queued durable-inbox messages to inject at the fork point so the
-    /// resumed process consumes them on startup.
+    /// The queued durable-inbox messages delivered at the fork point, in
+    /// order: the earlier ones are injected into the regenerated session and
+    /// the last is the resumed process's launch prompt, so it consumes them on
+    /// startup.
     pub queued_messages: Vec<String>,
 }
 
@@ -807,9 +812,9 @@ impl ProductionResumeMachinery {
         let fork_at = timeline.len();
 
         // 2. SessionForker: restore snapshot + regenerate native session file +
-        //    inject each queued turn separately in durable delivery order,
-        //    producing the per-agent launch config with the correct
-        //    `--resume`/`--session` flag.
+        //    deliver each queued turn separately in durable delivery order (the
+        //    last as the launch prompt), producing the per-agent launch config
+        //    with the correct `--resume`/`--session` flag.
         let snapshot_ref = starting_snapshot_ref(&ctx);
         let forked = match forker
             .fork_session_with_messages(

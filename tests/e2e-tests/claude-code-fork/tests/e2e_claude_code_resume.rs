@@ -1330,13 +1330,19 @@ async fn e2e_claude_code_resume_fork_workflow() {
     // Should have entries
     assert!(!entries.is_empty(), "Forked session should have entries");
 
-    // Last entry should be the injected message
-    let last_msg = get_last_user_message(&entries);
-    assert!(last_msg.is_some(), "Should have user message");
+    // The injected message is the prompt `claude --resume` is launched with
+    // (a resumed Claude Code does not act on a trailing user turn, and
+    // `claude -p --resume` refuses to start without a prompt), so the session
+    // does not also carry it.
     assert_eq!(
-        last_msg.unwrap(),
-        injected_message,
-        "Last message should be injected"
+        get_last_user_message(&entries),
+        None,
+        "the injected message must not be a turn in the forked session"
+    );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(injected_message),
+        "the injected message is the launch prompt"
     );
 
     // Should be in resume mode

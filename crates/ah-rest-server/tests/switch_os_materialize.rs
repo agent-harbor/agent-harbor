@@ -534,7 +534,9 @@ async fn e2e_switch_os_session_continues_on_target() {
     assert!(resumed.is_running().await, "the target leader is live");
 
     // History continuity: the regenerated native session file holds the pre-dormant
-    // turns before the injected continuation, in order.
+    // turns, in order, and the queued continuation is the prompt the resumed
+    // process is launched with (the turn it takes next), not also a turn in
+    // the file.
     let (_lid, config) = launcher.launched.lock().unwrap()[0].clone();
     assert!(config.resume_mode, "resumed via the per-agent resume flag");
     let session_file =
@@ -544,10 +546,17 @@ async fn e2e_switch_os_session_continues_on_target() {
     let reply = contents
         .find("pre-migration agent reply")
         .expect("pre-dormant agent turn present");
-    let injected = contents.find("continue on the new OS").expect("continuation message present");
     assert!(
-        user < reply && reply < injected,
+        user < reply,
         "history is continuous across the OS boundary, got:\n{contents}"
+    );
+    assert!(
+        !contents.contains("continue on the new OS"),
+        "the continuation is the launch prompt, not a turn in the file:\n{contents}"
+    );
+    assert_eq!(
+        config.launch_prompt().as_deref(),
+        Some("continue on the new OS")
     );
 
     // The continued session serves the next turn on the target executor.

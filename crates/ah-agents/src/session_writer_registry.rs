@@ -352,7 +352,7 @@ mod tests {
                 &snapshot,
                 &timeline,
                 timeline.len(),
-                &["queued turn".to_string()],
+                &["earlier queued turn".to_string(), "queued turn".to_string()],
                 AgentType::Codex,
             )
             .await
@@ -393,7 +393,18 @@ mod tests {
             .find(|line| line["type"] == "response_item")
             .expect("a response item");
         assert_eq!(last_message["payload"]["role"], "user");
-        assert_eq!(last_message["payload"]["content"][0]["text"], "queued turn");
+        assert_eq!(
+            last_message["payload"]["content"][0]["text"],
+            "earlier queued turn"
+        );
+        // The last queued turn is the prompt `codex resume <uuid>` is launched
+        // with (`codex exec resume` refuses to start without one), so it is
+        // not also a turn of the rollout.
+        assert!(!written.contains("\"queued turn\""), "{written}");
+        assert_eq!(
+            forked.launch_config.launch_prompt().as_deref(),
+            Some("queued turn")
+        );
 
         let args = forked.launch_config.to_cli_args();
         assert_eq!(args[..2], ["resume".to_string(), thread_id.clone()]);
@@ -434,13 +445,17 @@ mod tests {
                     &snapshot,
                     &timeline,
                     timeline.len(),
-                    &["queued turn".to_string()],
+                    &["queued turn".to_string(), "launch prompt".to_string()],
                     AgentType::ClaudeCode,
                 )
                 .await
                 .expect("time-travel fork");
             let versions = file_versions(&forked.session_file_path);
-            assert_eq!(versions.len(), 3, "two forked entries and the queued turn");
+            assert_eq!(
+                versions.len(),
+                3,
+                "two forked entries and the earlier queued turn (the last is the launch prompt)"
+            );
             assert!(
                 versions.iter().all(|v| v == expected),
                 "{recorded:?}: {versions:?}"
