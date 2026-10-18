@@ -205,7 +205,8 @@ impl MigrationEnv {
     /// [`Self::ah`] with an explicit `PATH`, for the cases where the
     /// stand-in `claude` must be absent or replaced.
     fn ah_with_path(&self, log: &mut FailureLog, label: &str, args: &[&str], path: &str) -> Output {
-        let output = Command::new(ah_bin())
+        let mut command = Command::new(ah_bin());
+        command
             .args(args)
             .current_dir(&self.unrelated_cwd)
             .env("HOME", &self.agy.home)
@@ -218,12 +219,90 @@ impl MigrationEnv {
             .env_remove("GEMINI_DIR")
             // Only the `claude` on `PATH` is consulted for the installed
             // version; keep an operator's launcher override out regardless.
-            .env_remove("AH_CLAUDE_BINARY")
-            .output()
-            .expect("run ah");
+            .env_remove("AH_CLAUDE_BINARY");
+        // Bounded: `--verify` runs the real `claude`, which ah itself stops
+        // after `CLAUDE_VERIFY_TIMEOUT`; this backstop is above that.
+        let output = output_within(command, AH_RUN_TIMEOUT, &format!("ah {}", args.join(" ")));
         log.note(&format!("ah {}", args.join(" ")));
         log.output(label, &output);
         output
+    }
+}
+
+/// How long one `ah` run in these tests may take before it is killed.
+/// Above ah's own `--verify` bound (`CLAUDE_VERIFY_TIMEOUT` plus the
+/// `--help` probe), so that bound is what a hanging `claude` hits first.
+const AH_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long one run of the real `claude` against the mock may take. A resume
+/// answers in seconds; Claude Code 2.1.195 hangs forever on a session with an
+/// assistant record that lacks `message.model`, and that must fail the test,
+/// not hang it.
+const REAL_CLAUDE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `command.output()` (stdin null, stdout and stderr captured), but killed,
+/// failing the test with whatever it printed so far, when it runs longer than
+/// `timeout`.
+fn output_within(mut command: Command, timeout: std::time::Duration, what: &str) -> Output {
+    use std::io::Read;
+    use wait_timeout::ChildExt;
+    // stdin null, as `output()` has it.
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|err| panic!("spawn {what}: {err}"));
+    // Drained on threads into shared buffers, so a full pipe cannot stall the
+    // child and a timed-out run still shows its partial output.
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = buffer.clone();
+        let thread = std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            while let Ok(read) = pipe.read(&mut chunk) {
+                if read == 0 {
+                    break;
+                }
+                sink.lock().expect("output buffer").extend_from_slice(&chunk[..read]);
+            }
+        });
+        (buffer, thread)
+    };
+    let (stdout, stdout_thread) = drain(Box::new(child.stdout.take().expect("piped stdout")));
+    let (stderr, stderr_thread) = drain(Box::new(child.stderr.take().expect("piped stderr")));
+    let taken = |buffer: &std::sync::Arc<std::sync::Mutex<Vec<u8>>>| {
+        std::mem::take(&mut *buffer.lock().expect("output buffer"))
+    };
+    match child
+        .wait_timeout(timeout)
+        .unwrap_or_else(|err| panic!("wait for {what}: {err}"))
+    {
+        Some(status) => {
+            // A descendant that outlives the child could hold the pipes open;
+            // the child's exit is what counts, so join without waiting on it.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !(stdout_thread.is_finished() && stderr_thread.is_finished())
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Output {
+                status,
+                stdout: taken(&stdout),
+                stderr: taken(&stderr),
+            }
+        }
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "{what} did not finish within {}s and was killed\nstdout: {}\nstderr: {}",
+                timeout.as_secs(),
+                String::from_utf8_lossy(&taken(&stdout)),
+                String::from_utf8_lossy(&taken(&stderr)),
+            );
+        }
     }
 }
 
@@ -1824,11 +1903,12 @@ fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
         db.display()
     );
 
+    let cwd = json[0]["cwd"].as_str().expect("cwd").to_string();
+
     // ah's own OpenCode reader reads the written database back (opencode
-    // message/part IDs and all) and keeps its ses_ ID: it fits the target, so
-    // it is taken from the path, not replaced. --cwd is needed because the
-    // reader does not surface the session row's directory (issues/
-    // 2026-10-18-an-opencode-source-loses-its-session-id-and-directory.org).
+    // message/part IDs and all). It takes the ses_ ID and the working
+    // directory from the store's session row (R3, R4), so no --cwd is
+    // needed, and keeps the ID: it fits the target.
     let back = env.out_dir("r3-opencode-read-back");
     let output = env.ah(
         &mut log,
@@ -1844,8 +1924,6 @@ fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
             "opencode",
             "--output",
             path_str(&back),
-            "--cwd",
-            path_str(&out),
         ],
     );
     assert!(
@@ -1854,13 +1932,210 @@ fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
     );
     let json = stdout_json(&output);
     assert_eq!(json[0]["session_id"], id.as_str());
-    assert_eq!(json[0]["fidelity"]["session_id_source"], "path");
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "metadata");
+    assert_eq!(json[0]["cwd"], cwd.as_str());
+    assert_eq!(json[0]["fidelity"]["cwd_source"], "metadata");
     assert!(
         json[0]["fidelity"]["parsed_entry_count"]
             .as_u64()
             .is_some_and(|count| count > 0),
         "the read-back parses entries: {}",
         json[0]["fidelity"]
+    );
+}
+
+/// Like OpenCode, the Goose writer produces a SQLite store (goose's own is
+/// `sessions.db`), so a directory output is `<id>.db` (R3), not `<id>.jsonl`;
+/// under the old `.jsonl` name ah's own reader took the file for a legacy
+/// JSONL session.
+#[test]
+fn test_r3_goose_output_is_named_after_its_sqlite_store() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r3-goose-db-name");
+
+    let out = env.out_dir("r3-goose-db");
+    let output = env.ah(
+        &mut log,
+        "convert",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "goose",
+            "--output",
+            path_str(&out),
+        ],
+    );
+    assert!(output.status.success(), "conversion to goose succeeds");
+    let json = stdout_json(&output);
+    let id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let db = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(
+        db,
+        out.join(format!("{id}.db")),
+        "the output is <session-id>.db"
+    );
+    let bytes = std::fs::read(&db).expect("read the written store");
+    assert!(
+        bytes.starts_with(b"SQLite format 3\0"),
+        "{} is a SQLite database",
+        db.display()
+    );
+
+    // ah's own Goose reader reads the written database back, with its
+    // session ID and working directory.
+    let back = env.out_dir("r3-goose-read-back");
+    let output = env.ah(
+        &mut log,
+        "read-back",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "goose",
+            path_str(&db),
+            "--to",
+            "goose",
+            "--output",
+            path_str(&back),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "the written goose store reads back"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["session_id"], id.as_str());
+    assert_eq!(
+        PathBuf::from(json[0]["output"].as_str().expect("output path")),
+        back.join(format!("{id}.db"))
+    );
+    assert!(
+        json[0]["fidelity"]["parsed_entry_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "the read-back parses entries: {}",
+        json[0]["fidelity"]
+    );
+}
+
+/// An OpenCode SQLite source converts to Claude Code without `--cwd`: the
+/// working directory is the one its `session` row records (R4), and its
+/// `ses_` ID, which Claude Code (UUIDs) cannot keep, is replaced and reported
+/// as the replaced metadata ID (R3), not the store's file name. A store with
+/// several sessions converts the most recently updated one and says so.
+#[test]
+fn test_r4_opencode_source_converts_to_claude_with_its_rows_directory() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r4-opencode-source-to-claude");
+
+    // An opencode store, written by ah from the synthetic conversation, and
+    // renamed to opencode's own store name (which names no session).
+    let staged = env.out_dir("r4-opencode-staged");
+    let output = env.ah(
+        &mut log,
+        "to-opencode",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "opencode",
+            "--output",
+            path_str(&staged),
+        ],
+    );
+    assert!(output.status.success(), "conversion to opencode succeeds");
+    let json = stdout_json(&output);
+    let ses_id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let cwd = json[0]["cwd"].as_str().expect("cwd").to_string();
+    let store_dir = env.out_dir("r4-opencode-store");
+    let store = store_dir.join("opencode.db");
+    std::fs::rename(json[0]["output"].as_str().expect("output path"), &store)
+        .expect("rename the store");
+
+    let convert_to_claude = |log: &mut FailureLog, label: &str| {
+        let out = env.out_dir(&format!("r4-opencode-{label}"));
+        let output = env.ah(
+            log,
+            label,
+            &[
+                "--json",
+                "session-file",
+                "convert",
+                "--from",
+                "opencode",
+                path_str(&store),
+                "--to",
+                "claude-code",
+                "--output",
+                path_str(&out),
+            ],
+        );
+        (output, out)
+    };
+
+    let (output, out) = convert_to_claude(&mut log, "to-claude");
+    assert!(
+        output.status.success(),
+        "an opencode source converts to claude-code without --cwd"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["cwd"], cwd.as_str());
+    assert_eq!(json[0]["fidelity"]["cwd_source"], "metadata");
+    assert_eq!(json[0]["fidelity"]["session_id_source"], "generated");
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["session_id"],
+        ses_id.as_str(),
+        "the replaced ID is the session row's, not the store's file name"
+    );
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["source"],
+        "metadata"
+    );
+    let new_id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let (_, records) = single_converted(&out);
+    assert!(records.iter().all(|r| r["sessionId"] == new_id.as_str()));
+    assert!(records.iter().all(|r| r["cwd"] == cwd.as_str()));
+    assert!(
+        !combined(&output).contains("using the most recently updated one"),
+        "a one-session store needs no selection warning"
+    );
+
+    // A second, older session in the store: the newest is still the one
+    // converted, and the command says which it took.
+    {
+        let conn = rusqlite::Connection::open(&store).expect("open the store");
+        conn.execute(
+            "INSERT INTO session (id, directory, time_created, time_updated) \
+             VALUES ('ses_00000000000000000000000000', '/nonexistent/older', 0, 0)",
+            [],
+        )
+        .expect("insert an older session");
+    }
+    let (output, _) = convert_to_claude(&mut log, "to-claude-multi");
+    assert!(output.status.success(), "a multi-session store converts");
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["cwd"], cwd.as_str());
+    assert_eq!(
+        json[0]["identity"]["replaced_session_id"]["session_id"],
+        ses_id.as_str()
+    );
+    assert!(
+        combined(&output).contains(&format!(
+            "holds 2 sessions; using the most recently updated one, {ses_id}"
+        )),
+        "the selection is reported"
     );
 }
 
@@ -2375,6 +2650,100 @@ fn test_r5_missing_or_failing_claude_names_target_version() {
     assert!(records.iter().all(|r| r["version"] == "2.1.5"));
 }
 
+/// A converted Codex session records the `cli_version` of the installed
+/// `codex` (the first on `PATH`), or `--target-version`; with neither it
+/// fails naming `--target-version`. The retired `0.1.0` placeholder is never
+/// stamped (R5).
+#[test]
+fn test_r5_codex_target_is_stamped_with_the_installed_codex_version() {
+    const FAKE_CODEX_VERSION: &str = "0.199.0";
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r5-codex-version");
+    let codex_bin = env.root.join("codex-bin");
+    std::fs::create_dir_all(&codex_bin).expect("create codex bin");
+    let codex = codex_bin.join("codex");
+    std::fs::write(
+        &codex,
+        format!("#!/bin/sh\necho 'codex-cli {FAKE_CODEX_VERSION}'\n"),
+    )
+    .expect("write stand-in codex");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
+            .expect("make stand-in codex executable");
+    }
+    let empty_bin = env.root.join("empty-bin");
+    std::fs::create_dir_all(&empty_bin).expect("create empty bin");
+    for dir in ["/usr/bin", "/bin"] {
+        assert!(
+            !Path::new(dir).join("codex").exists(),
+            "precondition: no codex in {dir}"
+        );
+    }
+    let cli_version = |file: &Path| -> String {
+        let text = std::fs::read_to_string(file).expect("read rollout");
+        let header: Value =
+            serde_json::from_str(text.lines().next().expect("a header")).expect("JSON header");
+        assert_eq!(header["type"], "session_meta");
+        header["payload"]["meta"]["cli_version"]
+            .as_str()
+            .expect("cli_version")
+            .to_string()
+    };
+    let convert = |log: &mut FailureLog, label: &str, path: &str, extra: &[&str]| {
+        let out = env.out_dir(&format!("r5-codex-{label}"));
+        let mut args = vec![
+            "--json",
+            "session-file",
+            "convert",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "codex",
+            "--output",
+            path_str(&out),
+        ];
+        args.extend_from_slice(extra);
+        let output = env.ah_with_path(log, label, &args, path);
+        (output, out)
+    };
+
+    let codex_path = format!("{}:/usr/bin:/bin", codex_bin.display());
+    let (output, _) = convert(&mut log, "installed", &codex_path, &[]);
+    assert!(output.status.success(), "convert with an installed codex");
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["target_version"]["version"], FAKE_CODEX_VERSION);
+    assert_eq!(json[0]["target_version"]["source"], "installed");
+    let rollout = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(cli_version(&rollout), FAKE_CODEX_VERSION);
+    let text = std::fs::read_to_string(&rollout).expect("read rollout");
+    assert!(!text.contains("\"0.1.0\""), "no placeholder version");
+
+    let no_codex_path = format!("{}:/usr/bin:/bin", empty_bin.display());
+    let (output, out) = convert(&mut log, "missing", &no_codex_path, &[]);
+    assert!(!output.status.success(), "convert without codex fails");
+    let text = combined(&output);
+    assert!(text.contains("--target-version"), "names --target-version");
+    assert!(text.contains("not found on PATH"), "says why");
+    assert_eq!(
+        std::fs::read_dir(&out).expect("read out").count(),
+        0,
+        "nothing written"
+    );
+
+    let (output, _) = convert(
+        &mut log,
+        "flag",
+        &no_codex_path,
+        &["--target-version", "0.128.0"],
+    );
+    assert!(output.status.success(), "--target-version needs no codex");
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["target_version"]["source"], "flag");
+    let rollout = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(cli_version(&rollout), "0.128.0");
+}
+
 /// The printed resume command is a correct POSIX shell command for a
 /// working directory with spaces, a single quote and `$`: it splits into
 /// `cd <cwd> && claude --resume <id>`, and its `cd` part really enters the
@@ -2813,16 +3182,22 @@ fn test_r5_verify_with_real_claude_fails_on_a_truncated_session() {
     let wrapper_dir = env.root.join("truncating-bin");
     std::fs::create_dir_all(&wrapper_dir).expect("create wrapper dir");
     let wrapper = wrapper_dir.join("claude");
+    // `tail` and `mv` by absolute path: the wrapper runs with ah's PATH
+    // (`<wrapper dir>:/usr/bin:/bin`), and on NixOS those two directories
+    // hold only `env` and `sh`.
+    let tool = |name: &str| which::which(name).unwrap_or_else(|err| panic!("{name}: {err}"));
     std::fs::write(
         &wrapper,
         format!(
             "#!/bin/sh\n\
              case \"$1\" in --version|--help) exec '{claude}' \"$@\";; esac\n\
              for f in \"$CLAUDE_CONFIG_DIR\"/projects/*/*.jsonl; do\n\
-               tail -n +2 \"$f\" > \"$f.cut\" && mv \"$f.cut\" \"$f\"\n\
+               '{tail}' -n +2 \"$f\" > \"$f.cut\" && '{mv}' \"$f.cut\" \"$f\"\n\
              done\n\
              exec '{claude}' \"$@\"\n",
-            claude = claude.display()
+            claude = claude.display(),
+            tail = tool("tail").display(),
+            mv = tool("mv").display(),
         ),
     )
     .expect("write truncating wrapper");
@@ -3643,7 +4018,7 @@ fn run_real_claude(
     ] {
         command.env(name, &proxy.url);
     }
-    command.output().expect("run the real claude")
+    output_within(command, REAL_CLAUDE_TIMEOUT, "the real claude")
 }
 
 /// Every string anywhere inside `value`.

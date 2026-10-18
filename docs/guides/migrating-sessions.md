@@ -79,6 +79,11 @@ Add `--json` for the same information as one JSON object.
   tools, and the report says so.
 - The session ID and the working directory, so `claude --resume <id>` finds
   the session and opens it in the right project.
+- The model that wrote each reply, when the source records one. AntiGravity
+  does not, so the replies are marked `"model": "<synthetic>"`, the value
+  Claude Code itself gives replies that no model produced. Every reply
+  carries a model either way: Claude Code 2.1.195 hangs when it resumes a
+  session with a reply that has none.
 
 ## What is re-armed
 
@@ -146,7 +151,9 @@ in the session's working directory, against a temporary copy of the session
 store. The check passes only if `claude` exits successfully **and** the
 request it builds contains both the first and the last message of the
 session. A session that `claude` cannot find, or that it only partly loads,
-fails the check. A failed check installs nothing.
+fails the check, and so does a `claude` that has not finished after 180
+seconds: it is stopped and the session is reported as not verified. A failed
+check installs nothing.
 
 `claude`'s model endpoint is pointed at a loopback endpoint inside `ah`,
 which answers with a fixed reply, and any other destination is refused by a

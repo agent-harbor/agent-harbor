@@ -34,8 +34,9 @@
 //! # Entry Types
 //!
 //! - **User messages**: `type: "user"` with `message.role: "user"` and string content
-//! - **Assistant messages**: `type: "assistant"` with `message.role: "assistant"` and
-//!   content array containing text blocks and/or tool_use blocks
+//! - **Assistant messages**: `type: "assistant"` with `message.role: "assistant"`,
+//!   content array containing text blocks and/or tool_use blocks, and always a
+//!   `message.model` (see [`SYNTHETIC_MODEL`])
 //! - **Tool use**: Part of assistant message content as `{"type": "tool_use", "id": "toolu_...", ...}`
 //! - **Tool result**: User message with content array containing `{"type": "tool_result", ...}`
 //!
@@ -63,6 +64,29 @@ const FILE_EXTENSION: &str = "jsonl";
 
 /// User type for external users (the default for Claude Code sessions).
 const USER_TYPE_EXTERNAL: &str = "external";
+
+/// The `message.model` stamped on an assistant record whose source names no
+/// model (an AntiGravity transcript, for one, records none).
+///
+/// Every assistant record carries a `message.model`: Claude Code 2.1.195
+/// hangs forever resuming a session in which an assistant record lacks one
+/// (2.1.272 and 2.1.300 do not), and adding just the field fixes it. When the
+/// source names a model, that model is kept; when it names none, this is the
+/// value Claude Code itself stamps on the assistant messages it creates
+/// without a model (its constant for them, compared against throughout its
+/// bundle, e.g. `message.model === "<synthetic>"`). A real model name is
+/// never invented. Claude Code leaves such records out of its token-usage and
+/// served-model bookkeeping, which suits a converted turn: it carries no
+/// usage, and no model of Claude Code's served it.
+pub const SYNTHETIC_MODEL: &str = "<synthetic>";
+
+/// The `message.model` for an assistant record: the source's model, else
+/// [`SYNTHETIC_MODEL`]. An empty or blank model counts as none.
+fn assistant_model(model: Option<String>) -> String {
+    model
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| SYNTHETIC_MODEL.to_string())
+}
 
 /// Claude Code session entry representing a single line in the JSONL file.
 ///
@@ -190,7 +214,8 @@ impl ClaudeSessionEntry {
     /// * `version` - Claude Code version string
     /// * `git_branch` - Optional git branch name
     /// * `parent_uuid` - UUID of the parent entry
-    /// * `model` - Optional model identifier
+    /// * `model` - The source's model identifier; `None` (or blank) stamps
+    ///   [`SYNTHETIC_MODEL`], so `message.model` is always present
     ///
     /// # Returns
     ///
@@ -218,7 +243,7 @@ impl ClaudeSessionEntry {
                 content: ClaudeContent::Blocks(vec![ClaudeContentBlock::Text { text: content }]),
                 id: Some(format!("msg_{}", Uuid::new_v4())),
                 message_type: Some("message".to_string()),
-                model,
+                model: Some(assistant_model(model)),
             },
             uuid: Uuid::new_v4().to_string(),
             timestamp: format_timestamp(Utc::now()),
@@ -239,7 +264,8 @@ impl ClaudeSessionEntry {
     /// * `version` - Claude Code version string
     /// * `git_branch` - Optional git branch name
     /// * `parent_uuid` - UUID of the parent entry
-    /// * `model` - Optional model identifier
+    /// * `model` - The source's model identifier; `None` (or blank) stamps
+    ///   [`SYNTHETIC_MODEL`], so `message.model` is always present
     ///
     /// # Returns
     ///
@@ -274,7 +300,7 @@ impl ClaudeSessionEntry {
                 }]),
                 id: Some(format!("msg_{}", Uuid::new_v4())),
                 message_type: Some("message".to_string()),
-                model,
+                model: Some(assistant_model(model)),
             },
             uuid: Uuid::new_v4().to_string(),
             timestamp: format_timestamp(Utc::now()),
@@ -359,7 +385,9 @@ pub struct ClaudeMessage {
     #[serde(rename = "type")]
     pub message_type: Option<String>,
 
-    /// Model identifier for assistant messages
+    /// Model identifier for assistant messages. The writer always sets it on
+    /// the assistant records it creates ([`SYNTHETIC_MODEL`] when the source
+    /// names none); it stays optional for the records it reads back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -2179,5 +2207,108 @@ mod tests {
         let mut empty = SessionFileContent::with_auto_checksum(Vec::new(), JSONL_MIME_TYPE);
         writer.inject_message(&mut empty, "first").expect("inject into empty");
         assert_eq!(stamped_versions(&empty.bytes), vec!["2.1.300".to_string()]);
+    }
+
+    // -- `message.model` on every assistant record (Native-Session-Migration R5) --
+
+    /// `(type, message.model)` of every entry in generated JSONL.
+    fn stamped_models(bytes: &[u8]) -> Vec<(String, Option<String>)> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("JSONL line");
+                (
+                    value["type"].as_str().expect("every entry has a type").to_string(),
+                    value["message"]["model"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    /// Generated JSONL for the test timeline with `model` as the source's.
+    fn generated_with_model(model: Option<&str>) -> Vec<u8> {
+        let writer = ClaudeCodeSessionWriter::new("2.1.195".to_string());
+        let mut timeline = create_test_timeline();
+        timeline.session.model = model.map(str::to_string);
+        writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate")
+            .bytes
+    }
+
+    #[test]
+    fn assistant_records_keep_the_model_the_source_names() {
+        let models = stamped_models(&generated_with_model(Some("gemini-3-pro")));
+        let assistant: Vec<_> = models.iter().filter(|(kind, _)| kind == "assistant").collect();
+        assert!(
+            assistant.len() >= 2,
+            "vacuity guard: a text and a tool_use assistant record: {models:?}"
+        );
+        assert!(
+            assistant.iter().all(|(_, model)| model.as_deref() == Some("gemini-3-pro")),
+            "{models:?}"
+        );
+    }
+
+    /// Claude Code 2.1.195 hangs resuming a session with an assistant record
+    /// that lacks `message.model`, so a source without a model (AntiGravity)
+    /// gets Claude Code's own model-less marker, never a missing field and
+    /// never an invented model name.
+    #[test]
+    fn assistant_records_without_a_source_model_get_the_synthetic_marker() {
+        assert_eq!(SYNTHETIC_MODEL, "<synthetic>");
+        for source in [None, Some(""), Some("   ")] {
+            let bytes = generated_with_model(source);
+            let models = stamped_models(&bytes);
+            let assistant: Vec<_> = models.iter().filter(|(kind, _)| kind == "assistant").collect();
+            assert!(assistant.len() >= 2, "vacuity guard: {models:?}");
+            assert!(
+                assistant.iter().all(|(_, model)| model.as_deref() == Some(SYNTHETIC_MODEL)),
+                "{source:?}: {models:?}"
+            );
+            // User records (prompts and tool results) carry no model, as in
+            // Claude Code's own files.
+            assert!(
+                models
+                    .iter()
+                    .filter(|(kind, _)| kind == "user")
+                    .all(|(_, model)| model.is_none()),
+                "{source:?}: {models:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|line| line.contains("\"type\":\"assistant\""))
+                    .all(|line| line.contains("\"model\":\"<synthetic>\"")),
+                "the field is serialized, not just defaulted on read"
+            );
+        }
+    }
+
+    #[test]
+    fn the_assistant_constructors_always_set_a_model() {
+        let text = ClaudeSessionEntry::assistant_message(
+            "hi".to_string(),
+            "s".to_string(),
+            "/w".to_string(),
+            "2.1.195".to_string(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(text.message.model.as_deref(), Some(SYNTHETIC_MODEL));
+        let tool = ClaudeSessionEntry::tool_use(
+            "Read".to_string(),
+            "toolu_1".to_string(),
+            serde_json::json!({}),
+            "s".to_string(),
+            "/w".to_string(),
+            "2.1.195".to_string(),
+            None,
+            None,
+            Some("claude-opus-4-6".to_string()),
+        );
+        assert_eq!(tool.message.model.as_deref(), Some("claude-opus-4-6"));
     }
 }

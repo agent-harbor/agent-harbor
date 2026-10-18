@@ -570,6 +570,20 @@ Spec interpretation:
     sessions. They are now =<id>.db=, the extension of opencode's own
     =opencode.db= (fixed 2026-10-17,
     =test_r3_opencode_output_is_named_after_its_sqlite_store=).
+  - Goose had the same mismatch: its writer produces a SQLite =sessions.db=
+    but directory outputs were named =<id>.jsonl=. They are now =<id>.db=
+    (fixed 2026-10-18, =test_r3_goose_output_is_named_after_its_sqlite_store=).
+    =default_extension_is_the_writers_file_extension= checks every agent's
+    output extension against its writer's =file_extension=.
+  - An OpenCode SQLite source now takes its session ID and working
+    directory from the selected =session= row (=id=, =directory=), so a
+    conversion needs no =--cwd= and the ID is no longer the store's file
+    stem (fixed 2026-10-18). =read_native_session= selects the session once
+    (=OpenCodeSessionWatcher::select_sqlite_session=: the most recently
+    updated, as the unpinned scan does), pins the parser to it, and adds the
+    row through =SourceIdentity::with_opencode_session=; a store with several
+    sessions adds a warning naming the one taken
+    (=test_r4_opencode_source_converts_to_claude_with_its_rows_directory=).
 - R4's "error for any target keyed by working directory" covers the =Keyed=
   targets. =Recorded= targets write an empty cwd with a warning, so the
   process cwd is never substituted. The existence check applies to every
@@ -587,8 +601,8 @@ red for M3, green since); =ah-agents= package 1343 passed; =ah-cli= =session_fil
 units 21 passed; =session_local_conversion_cli= 4 passed. Clippy
 =-D warnings= is clean on =ah-agents= (all targets) and on the =ah-cli=
 lib, bins and the two session test binaries. =--all-targets= on =ah-cli=
-fails only on the dead code already recorded in
-[[file:../issues/2026-10-16-ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code.org][ah-cli-all-targets-clippy-fails-on-notification-drain-endpoint-dead-code]].
+then failed only on dead code in the =notification_drain_endpoint= test
+binary, since fixed upstream (f9166d4c77, 6c57fe2556).
 
 *** Key Source Files
 - crates/ah-agents/src/session_identity.rs - R3/R4 resolution, per-target rules, path rules, FidelityReport and its text form
@@ -794,7 +808,8 @@ CLI (=ah-cli=):
   =resolve_target_version=: =--target-version= wins; a Claude Code target
   otherwise gets =installed_claude_version()= or fails naming
   =--target-version=; Codex keeps its writer default (=0.1.0=, not part of
-  R5). =writer_for_agent= no longer has a Claude Code fallback.
+  R5). =writer_for_agent= no longer has a Claude Code fallback. (Since
+  removed for Codex too; see the note on the Codex =cli_version= below.)
   =NativeSessionConvertResult= gains =target_version {version, source:
   flag|installed, binary}=. =ah session export= gains =--target-version= and
   the same default. The convert subcommand's long help points to
@@ -849,6 +864,24 @@ Code, which is the binary the fork then runs; the fork fails only on a
 machine that cannot run =claude --version= at all, where it could not
 resume the fork either. A message injected into an empty fork (no forked
 entries to read a version from) also takes the installed version.
+
+Codex =cli_version= (residual fix, 2026-10-18): the =0.1.0= default is gone
+as well (=DEFAULT_VERSION= and =impl Default for CodexSessionWriter=
+deleted). Conversions follow the Claude Code rule: =--target-version=, else
+the first =codex= on =PATH= (=codex_session::installed_version=), else the
+command fails naming =--target-version=. Forks use
+=CodexSessionWriter::for_forks()= in both registries: the forked session's
+recorded =cli_version= (=SessionMetadata::agent_version=, which the rollout
+hook sets from =session_meta=), else the launch binary's
+(=AH_CODEX_BINARY=, a user-local install, then =PATH=), else the fork fails
+before writing anything. The =--version= probe is now agent-neutral
+(=ah_agents::installed_version=); the Claude Code module keeps its API on
+top of it (=test_r5_codex_target_is_stamped_with_the_installed_codex_version=,
+=codex_forks_stamp_the_recorded_cli_version_else_the_installed_one=, and
+=codex_resume_keeps_the_recorded_cli_version= for the =ah-rest-server=
+registry). A fork that cannot be stamped fails the REST resume with
+"session fork failed; ...: cannot stamp a Codex cli_version on the forked
+session ... (`codex` was not found on PATH)".
 
 The slug has one implementation: =ah_core::agent_paths::claude_project_dir_name=
 (per UTF-16 unit, 200-character cap plus hash), which
@@ -1178,8 +1211,7 @@ sub-session notification and similar environment-bound tests); =cli_doc_flag_par
 lib tests matching =session_= 336 passed. Clippy =-D warnings= is clean on
 =ah-agents= (all targets) and the =ah-cli= lib, bins and the migration,
 conversion and doc-parity test binaries. The unrelated rustfmt drift in
-=crates/ah-cli/src/credentials/commands.rs= is recorded as
-[[file:../issues/2026-10-17-ah-cli-credentials-commands-is-not-rustfmt-clean.org][ah-cli-credentials-commands-is-not-rustfmt-clean]].
+=crates/ah-cli/src/credentials/commands.rs= has since been reformatted.
 
 *** Key Source Files
 - crates/ah-agents/src/agy_session/live_state.rs - R7 extractor: transcript steps, call/result pairing, kill rule, database-first statuses
@@ -1263,6 +1295,20 @@ conversion and doc-parity test binaries. The unrelated rustfmt drift in
   file: crates/ah-agents/src/claude_code/session_verify.rs
   description: Managed settings whose env sets ANTHROPIC_*, CLAUDE_CODE_USE_*, cloud-provider or proxy variables, or that are not a JSON object, are found, in managed-settings.json or a managed-settings.d drop-in, and (macOS) in a per-user managed-preferences plist converted with plutil; harmless managed settings (permissions, DISABLE_TELEMETRY) are not
   status: passing 2026-10-17 (M5 review)
+- test_name: assistant_records_without_a_source_model_get_the_synthetic_marker
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: A source without a model (None, empty or blank, as AntiGravity) gets message.model "<synthetic>" serialized on every assistant record (text and tool_use), never a missing field or an invented model name; user records carry no model
+  status: passing 2026-10-18 (Linux-verification follow-up)
+  vacuity_guard: Requires at least two assistant records (a text and a tool_use one) before checking them
+- test_name: assistant_records_keep_the_model_the_source_names
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: A source model is stamped unchanged on every assistant record
+  status: passing 2026-10-18 (Linux-verification follow-up)
+- test_name: a_hanging_claude_is_killed_at_the_timeout_and_fails_verification
+  file: crates/ah-agents/src/claude_code/session_verify.rs
+  description: A stand-in claude that never finishes (exec sleep 600) makes verification fail at the timeout as TimedOut, saying it was stopped and the session is not verified, and the stand-in process is killed
+  status: passing 2026-10-18 (Linux-verification follow-up)
+  allowed_mocks: A stand-in /bin/sh claude, as in the other session_verify unit tests
 - test_name: just test-rust-package-focused ah-cli --test session_migration_cli
   file: Justfile
   description: The whole migration suite is green after M5, with cli_doc_flag_parity and cli_help_snapshots
@@ -1438,8 +1484,38 @@ help-snapshot test binaries. Markdown: prettier, markdownlint, cspell and
 documents (cspell's =txcript=, a product name in the spec since M0, is now
 ignored there).
 
+Follow-up from the Linux verification (2026-10-18): Claude Code 2.1.195
+hangs forever resuming a session in which an assistant record lacks
+=message.model= (adding only that field fixes it; 2.1.272 and 2.1.300 are
+fine), and the Claude Code writer left it unset when the source names no
+model, as for every AntiGravity source. The writer now always stamps it:
+the source's model, else ="<synthetic>"=, the constant Claude Code itself
+puts on assistant messages it creates without a model (found in the 2.1.195
+and 2.1.300 bundles: =model:"<synthetic>"= on its own assistant records,
+and =message.model === "<synthetic>"= checks that leave such records out of
+usage and served-model bookkeeping, not out of the request). Reproduced by
+hand against the scenario mock with a two-turn session in a temporary
+=CLAUDE_CONFIG_DIR=, claude 2.1.195 from numtide =llm-agents.nix= @
+bd45a9073d: without =model= it was killed by a 60 s timeout having sent
+nothing; with ="<synthetic>"= it answered at once and the request carried
+the first and last message (2.1.300: both variants pass). With the fix
+reverted, =e2e_migrated_agy_session_resumes_in_real_claude= under 2.1.195
+hung until the new 120 s test timeout killed it, and
+=test_r5_verify_with_real_claude_passes_and_installs= failed with "exited
+successfully but sent no model request" (with =--bare=, 2.1.195 exits
+instead of hanging); with the fix all three real-claude tests pass under
+2.1.195. The test helpers now bound every real =claude= (120 s) and =ah=
+(300 s) run, killing it and failing with its partial output. Production
+=--verify= already had =CLAUDE_VERIFY_TIMEOUT= (180 s, =kill_on_drop=); its
+message now says the child was stopped, and a hanging stand-in tests it.
+Found on Linux at the same time and fixed separately: the Qwen
+source-identity test failing on ext4 when the freed inode was reused (a source
+proof now holds its file open, so the inode cannot be recycled while it is
+pinned) and seven =ah-agents= doctests that no longer compiled.
+
 *** Key Source Files
 - crates/ah-agents/src/claude_code/session_verify.rs - --verify: temporary store, loopback model endpoint, hardening flags, markers and the success criterion
+- crates/ah-agents/src/claude_code/session_writer.rs - Always stamps message.model on assistant records (the source's, else "<synthetic>")
 - crates/ah-cli/src/session_migrate_cmd.rs - --verify before install, read-back check, verification in text and JSON
 - crates/ah-cli/src/lib.rs - ah session help links the guide
 - crates/ah-cli/src/session_cmd.rs - ah session migrate help links the guide

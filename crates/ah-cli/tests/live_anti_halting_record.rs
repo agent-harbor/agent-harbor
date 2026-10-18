@@ -1,0 +1,1157 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Agent Notification Channel M10: `ah agent record` runs the session's live
+//! Anti-Halting Monitor.
+//!
+//! The layer is the real recorder process. Each test records a stand-in agent
+//! whose command stalls: the recorder injects the shim, the shim reports the
+//! command to the recorder's bridge, the bridge's monitor diagnoses and
+//! concludes the stall, and the conclusion is published to the session's
+//! queue in the daemon database the session's `ah agent monitor` reads. The
+//! agent then unblocks its command, which exits 0: the standing line is
+//! retracted, and the recovery is recorded in the session's recording as
+//! `AntiHaltingResumeConfirmed` — which only an end **with exit code 0**
+//! confirms, so each recovery proves the exit code reached the monitor.
+//!
+//! Covered:
+//!
+//! * both recorder shapes: the foreground recorder (`ah agent record
+//!   --headless`, what the direct launchers run) and the headless passthrough
+//!   recorder (`--passthrough --headless`, what the REST executor launches
+//!   every session as);
+//! * the REST executor's **production launch shape**: the passthrough
+//!   recorder around `ah agent start --agent claude --no-record
+//!   --non-interactive`, which runs the agent through the `sh -c` stdin-prompt
+//!   wrapper — the wrapper and the agent are plumbing, the agent's own
+//!   `/bin/zsh -c` is the command, and the MCP servers the agent starts (one
+//!   through `npx`, which runs its bin with `sh -c`; one through a shell,
+//!   speaking JSON-RPC) are not commands;
+//! * commands run by Apple's own shells (`/bin/zsh`, `/bin/bash`), spawned
+//!   the way agents spawn them (Node.js `child_process.spawn`);
+//! * commands whose shell does **not** load the shim — `/bin/dash`, which the
+//!   kernel runs with pointer authentication enabled, so the shim is withheld
+//!   from it: the position every system shell is in on a SIP-enabled Mac —
+//!   whose start and end (with its exit code) come from the parent's spawn and
+//!   wait hooks, after `posix_spawn` and after `fork`+`exec`.
+//!
+//! The shim library must be built (`just build-rust-test-binaries` builds it
+//! with the rest), and Node.js must be on `PATH` (the development shell).
+//!
+//! @tag anti-halting
+//! @tag agent-notification-channel
+//! @tag integration
+
+#![cfg(unix)]
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ah_notification_routing::{
+    AdmissionAllowlist, AgentEventQueue, NO_EVENT_SEEN, NotificationEvent, NotificationStore,
+    STALL_CONCLUDED,
+};
+use ah_recorder::{AhrEvent, AhrReader};
+use ah_rest_api_contract::SessionEvent;
+
+const ORG: &str = "org-record";
+
+/// The command every stand-in agent stalls in.
+const STALLED_SCRIPT: &str = "sleep 600; :";
+
+/// Per-test log file, named (with its size) in assertion messages.
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-cli-test-logs");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
+        let file = File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    fn line(&mut self, message: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", message.as_ref());
+    }
+}
+
+impl std::fmt::Display for TestLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        write!(f, "log={} ({size} bytes)", self.path.display())
+    }
+}
+
+/// The first `name` on `PATH` outside the system directories: the
+/// development shell's (Nix) build, which loads the `arm64` shim on macOS.
+fn tool_from_path(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            candidate.is_file()
+                && !["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/System"]
+                    .iter()
+                    .any(|system| candidate.starts_with(system))
+        })
+        .unwrap_or_else(|| panic!("no {name} outside the system directories is on PATH; run inside the development shell"))
+}
+
+fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+}
+
+fn js(path: &Path) -> String {
+    serde_json::to_string(&path.to_string_lossy()).expect("a JSON string")
+}
+
+/// The bash stand-in agent: it runs one command, `{shell} -c 'sleep 600; :'`
+/// in the background (`fork`+`exec`), waits until the test has seen the stall
+/// reported, then unblocks it — kills the shell's child (by parent: a
+/// multi-call coreutils `sleep` is not named `sleep`), so the shell goes on to
+/// finish with exit code 0 — and exits.
+fn write_bash_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
+    let path = dir.join("agent.sh");
+    std::fs::write(
+        &path,
+        format!(
+            "set -u\n\
+             {shell} -c '{STALLED_SCRIPT}' &\n\
+             stuck=$!\n\
+             for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
+             pkill -P \"$stuck\"\n\
+             wait \"$stuck\"\n\
+             echo agent-done\n",
+            unblock = unblock.display()
+        ),
+    )
+    .expect("write the stand-in agent");
+    path
+}
+
+/// A stdio MCP server: it answers every request on its standard input with a
+/// JSON-RPC result (the TypeScript SDK puts `result` first) and exits at the
+/// end of its input.
+fn write_mcp_server(dir: &Path, node: &Path) -> PathBuf {
+    let path = dir.join("server.js");
+    std::fs::write(
+        &path,
+        format!(
+            "#!{node}\n\
+             const readline = require('readline');\n\
+             readline.createInterface({{ input: process.stdin }}).on('line', (line) => {{\n\
+             \x20 let request; try {{ request = JSON.parse(line); }} catch {{ return; }}\n\
+             \x20 process.stdout.write(JSON.stringify({{ result: {{}}, jsonrpc: '2.0', id: request.id }}) + '\\n');\n\
+             }}).on('close', () => process.exit(0));\n",
+            node = node.display()
+        ),
+    )
+    .expect("write the MCP server");
+    make_executable(&path);
+    path
+}
+
+/// An npm project with `mcp-test-server` as a local bin, for `npx
+/// --no-install mcp-test-server`: npm runs it through `sh -c`.
+fn write_npm_project(dir: &Path, server: &Path) -> PathBuf {
+    let project = dir.join("mcp-project");
+    let bin = project.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).expect("create the npm project");
+    std::fs::write(
+        project.join("package.json"),
+        r#"{ "name": "mcp-host", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write package.json");
+    std::os::unix::fs::symlink(server, bin.join("mcp-test-server")).expect("link the bin");
+    project
+}
+
+/// The Node.js stand-in agent — spawning its commands the way Claude Code,
+/// Codex or Gemini CLI do (`child_process.spawn`, i.e. `posix_spawn`): it runs
+/// `{shell} -c 'sleep 600; :'`, unblocks it once the test says so, and exits
+/// with the command's status. With `mcp`, it first starts two MCP servers as
+/// agents do — `npx --no-install mcp-test-server` (npm runs the bin through
+/// `sh -c`), idle, and `bash -c 'exec node server.js'`, which it sends
+/// `initialize` — and stops them at the end. It answers `--version` like
+/// Claude Code, for `ah agent start`'s probe.
+fn write_node_agent(dir: &Path, unblock: &Path, shell: &str, mcp: Option<&Path>) -> PathBuf {
+    let node = tool_from_path("node");
+    let path = dir.join("agent.js");
+    std::fs::write(
+        &path,
+        format!(
+            "#!{}\n{}",
+            node.display(),
+            node_agent_body(unblock, shell, mcp)
+        ),
+    )
+    .expect("write the stand-in agent");
+    make_executable(&path);
+    path
+}
+
+/// The Node.js stand-in agent of [`write_node_agent`], relaunching itself the
+/// way Gemini CLI does (`packages/cli/index.ts`): the process started runs a
+/// child of its own image on the same script with a larger heap
+/// (`--max-old-space-size`), inheriting its standard streams, and exits with
+/// its status; the child runs the tools.
+fn write_relaunching_node_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
+    let node = tool_from_path("node");
+    let path = dir.join("agent.js");
+    std::fs::write(
+        &path,
+        format!(
+            "#!{node}\n\
+             if (!process.env.AH_TEST_NO_RELAUNCH) {{\n\
+             \x20 const child = require('child_process').spawn(process.execPath,\n\
+             \x20   [...process.execArgv, '--max-old-space-size=4096', __filename, ...process.argv.slice(2)],\n\
+             \x20   {{ stdio: 'inherit', env: {{ ...process.env, AH_TEST_NO_RELAUNCH: 'true' }} }});\n\
+             \x20 child.on('exit', (code) => process.exit(code ?? 1));\n\
+             }} else {{\n{body}}}\n",
+            node = node.display(),
+            body = node_agent_body(unblock, shell, None),
+        ),
+    )
+    .expect("write the stand-in agent");
+    make_executable(&path);
+    path
+}
+
+/// An agent installed the way npm installs Codex: `codex` is a
+/// `#!/usr/bin/env node` wrapper (`codex-cli/bin/codex.js`) that runs the
+/// agent's native binary as its child, inheriting its standard streams, and
+/// exits with its status. The native binary — a Python stand-in, an image of
+/// its own — runs `{shell} -c 'sleep 600; :'`, unblocks it once the test says
+/// so, and exits with its status.
+fn write_npm_wrapped_native_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
+    let python = tool_from_path("python3");
+    let native = dir.join("vendor").join("codex");
+    std::fs::create_dir_all(native.parent().expect("vendor dir")).expect("create vendor dir");
+    std::fs::write(
+        &native,
+        format!(
+            "#!{python}\n\
+             import os, subprocess, sys, time\n\
+             stalled = subprocess.Popen([{shell}, '-c', {script}], stdin=subprocess.DEVNULL,\n\
+             \x20   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n\
+             while not os.path.exists({unblock}):\n\
+             \x20   time.sleep(0.1)\n\
+             subprocess.run(['/usr/bin/pkill', '-P', str(stalled.pid)])\n\
+             code = stalled.wait()\n\
+             print(f'stalled command exit {{code}}')\n\
+             sys.exit(0 if code == 0 else 1)\n",
+            python = python.display(),
+            shell = serde_json::to_string(shell).expect("JSON"),
+            script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
+            unblock = js(unblock),
+        ),
+    )
+    .expect("write the native stand-in");
+    make_executable(&native);
+    let wrapper = dir.join("codex");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/usr/bin/env node\n\
+             // The argument vector it was started with, for the test to compare\n\
+             // with an untraced start through `env`.\n\
+             require('fs').writeFileSync(process.env.AH_TEST_ARGV_FILE || '/dev/null',\n\
+             \x20 JSON.stringify([process.argv0, ...process.argv.slice(1)]));\n\
+             if (process.env.AH_TEST_ARGV_ONLY) process.exit(0);\n\
+             const child = require('child_process').spawn({native}, process.argv.slice(2),\n\
+             \x20 {{ stdio: 'inherit', env: {{ ...process.env, CODEX_MANAGED_BY_NPM: '1' }} }});\n\
+             child.on('exit', (code) => process.exit(code ?? 1));\n",
+            native = js(&native),
+        ),
+    )
+    .expect("write the npm wrapper");
+    make_executable(&wrapper);
+    wrapper
+}
+
+/// The body of the Node.js stand-in agent (see [`write_node_agent`]).
+fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
+    let node = tool_from_path("node");
+    let npx = tool_from_path("npx");
+    let (mcp_project, mcp_server) = match mcp {
+        Some(project) => (
+            js(project),
+            js(&project.join("node_modules/.bin/mcp-test-server")),
+        ),
+        None => ("null".to_string(), "null".to_string()),
+    };
+    format!(
+        "const {{ spawn }} = require('child_process');\n\
+             const fs = require('fs');\n\
+             if (process.argv.includes('--version')) {{ console.log('2.1.272 (Claude Code)'); process.exit(0); }}\n\
+             const UNBLOCK = {unblock};\n\
+             const MCP_PROJECT = {mcp_project};\n\
+             const MCP_SERVER = {mcp_server};\n\
+             const helpers = [];\n\
+             const idlers = [];\n\
+             if (MCP_PROJECT) {{\n\
+             \x20 helpers.push(spawn({npx}, ['--no-install', 'mcp-test-server'], {{\n\
+             \x20   cwd: MCP_PROJECT, stdio: ['pipe', 'pipe', 'ignore'],\n\
+             \x20   env: {{ ...process.env, npm_config_cache: MCP_PROJECT + '/.npm', npm_config_update_notifier: 'false', npm_config_offline: 'true' }},\n\
+             \x20 }}));\n\
+             \x20 const direct = spawn('/bin/bash', ['-c', 'exec \"$0\" \"$1\"', {node_js}, MCP_SERVER], {{ stdio: ['pipe', 'pipe', 'ignore'] }});\n\
+             \x20 direct.stdin.write(JSON.stringify({{ jsonrpc: '2.0', id: 0, method: 'initialize', params: {{}} }}) + '\\n');\n\
+             \x20 helpers.push(direct);\n\
+             \x20 // Shells the agent runs for itself, idling past every deadline:\n\
+             \x20 // Agent Harbor's notification hook, a Claude Code harness hook\n\
+             \x20 // and its shell-environment snapshot.\n\
+             \x20 idlers.push(spawn('/bin/sh', ['-c', \"'/nonexistent/ah' agent notification-hook --format codex || sleep 600\"], {{ stdio: 'ignore' }}));\n\
+             \x20 idlers.push(spawn('/bin/sh', ['-c', 'sleep 600'], {{ stdio: 'ignore', env: {{ ...process.env, AI_AGENT: 'claude-code_2-1-300_harness' }} }}));\n\
+             \x20 idlers.push(spawn('/bin/zsh', ['-c', '-l', 'SNAPSHOT_FILE=/dev/null\\nsleep 600'], {{ stdio: 'ignore' }}));\n\
+             }}\n\
+             const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore' }});\n\
+             const timer = setInterval(() => {{\n\
+             \x20 if (!fs.existsSync(UNBLOCK)) return;\n\
+             \x20 clearInterval(timer);\n\
+             \x20 spawn('/usr/bin/pkill', ['-P', String(stalled.pid)], {{ stdio: 'ignore' }});\n\
+             }}, 100);\n\
+             stalled.on('exit', (code, signal) => {{\n\
+             \x20 for (const helper of helpers) {{ helper.stdin.end(); }}\n\
+             \x20 for (const idler of idlers) {{ spawn('/usr/bin/pkill', ['-P', String(idler.pid)], {{ stdio: 'ignore' }}); }}\n\
+             \x20 console.log(`stalled command exit ${{code}} ${{signal}}`);\n\
+             \x20 setTimeout(() => process.exit(code === 0 ? 0 : 1), 300);\n\
+             }});\n",
+        node_js = js(&node),
+        npx = js(&npx),
+        unblock = js(unblock),
+        shell = serde_json::to_string(shell).expect("JSON"),
+        script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
+    )
+}
+
+/// The session the recording is of, in a daemon database `ah agent monitor`
+/// can read (migrated, with the session's row).
+async fn prepare_session_database(ah_home: &Path, session_id: &str) -> NotificationStore {
+    let path = ah_home.join("daemon.sqlite");
+    let url = format!("sqlite:{}", path.display());
+    drop(
+        ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("migrate the daemon database"),
+    );
+    let store = NotificationStore::open_at_url(&url).await.expect("migrate the queue");
+    sqlx::query(
+        "INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, 'running', ?, ?)",
+    )
+    .bind(session_id)
+    .bind("2026-10-17T00:00:00.000Z")
+    .bind(ORG)
+    .execute(store.pool())
+    .await
+    .expect("record the session");
+    store
+}
+
+async fn queue_events(store: &NotificationStore, session_id: &str) -> Vec<NotificationEvent> {
+    AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new())
+        .read_from(ORG, session_id, NO_EVENT_SEEN)
+        .await
+        .expect("read the session's queue")
+}
+
+/// Fast monitor tuning: a 1 s deadline with no extensions (and no minimum
+/// runtime before it), a 2 s diagnosis, checks every 100 ms, evidence under
+/// `evidence`.
+fn write_config(dir: &Path, evidence: &Path) -> PathBuf {
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[anti_halting.timeouts]\n\
+             base_timeout = \"1s\"\n\
+             max_extended_timeout = \"1s\"\n\
+             extension_increment = \"1s\"\n\
+             sample_interval = \"100ms\"\n\
+             min_runtime_before_stuck_check = \"0s\"\n\
+             \n\
+             [anti_halting.diagnostics]\n\
+             budget = \"2s\"\n\
+             artifacts_dir = \"{}\"\n",
+            evidence.display()
+        ),
+    )
+    .expect("write the configuration");
+    path
+}
+
+/// The recorder's `AntiHaltingResumeConfirmed` session events.
+fn resume_events(recording: &Path) -> Vec<SessionEvent> {
+    let Ok(mut reader) = AhrReader::new(recording) else {
+        return Vec::new();
+    };
+    reader
+        .read_all_events()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|event| match event {
+            AhrEvent::AgentEvent { payload, .. } => {
+                serde_json::from_slice::<SessionEvent>(&payload).ok()
+            }
+            _ => None,
+        })
+        .filter(|event| matches!(event, SessionEvent::AntiHaltingResumeConfirmed(_)))
+        .collect()
+}
+
+/// `text` without ANSI escape sequences (the log file's field styling).
+fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        plain.push(c);
+    }
+    plain
+}
+
+fn kill(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// A test's directories.
+struct Fixture {
+    tmp: tempfile::TempDir,
+    ah_home: PathBuf,
+    home: PathBuf,
+    work: PathBuf,
+    evidence: PathBuf,
+    unblock: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ah_home = tmp.path().join("ah-home");
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        let evidence = tmp.path().join("evidence");
+        for dir in [&ah_home, &home, &work, &evidence] {
+            std::fs::create_dir_all(dir).expect("create a test directory");
+        }
+        let unblock = tmp.path().join("unblock");
+        Self {
+            tmp,
+            ah_home,
+            home,
+            work,
+            evidence,
+            unblock,
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        self.tmp.path()
+    }
+}
+
+/// What a scenario records and expects.
+struct Scenario<'a> {
+    test: &'a str,
+    /// Recorder flags beside `--headless`.
+    flags: &'a [&'a str],
+    /// The recorded command.
+    recorded: Vec<OsString>,
+    /// Extra environment for the recorder (and so the agent).
+    env: Vec<(&'a str, OsString)>,
+    /// The stalled command, as the evidence bundle describes it.
+    stalled_command: &'a str,
+    /// What the monitor must have logged deciding what is a command.
+    monitor_said: &'a [&'a str],
+}
+
+/// Record `scenario` and check the whole path: exactly one `stall.concluded`
+/// on the session's queue while the command is stuck — for the stalled
+/// command, pointing at the persisted bundle — its retraction once the
+/// command ends, and the recovery in the recording.
+async fn records_a_live_monitor(fixture: &Fixture, scenario: Scenario<'_>) {
+    let test = scenario.test;
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let store = prepare_session_database(&fixture.ah_home, &session_id).await;
+    let config = write_config(fixture.dir(), &fixture.evidence);
+    let recording = fixture.dir().join("recording.ahr");
+    let stdout = fixture.dir().join("recorder.stdout");
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
+    command
+        .arg("--config")
+        .arg(&config)
+        .args(["agent", "record", "--headless", "--session-id", &session_id])
+        .args(scenario.flags)
+        .arg("--repo")
+        .arg(&fixture.work)
+        .arg("--out-file")
+        .arg(&recording)
+        .arg("--")
+        .args(&scenario.recorded)
+        .current_dir(&fixture.work)
+        .env("AH_HOME", &fixture.ah_home)
+        .env("AH_TENANT_ID", ORG)
+        .env("AH_LOG_FILE", &recorder_log)
+        .env("RUST_LOG", "ah_agents=debug,ah_cli=debug,info")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_SESSION_ID")
+        .env_remove("AH_TASK_MANAGER_SOCKET")
+        .env_remove("AH_CMDTRACE_SOCKET")
+        .env_remove("AH_RECORDINGS_DIR")
+        .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+        // A recorded agent's environment has no sandbox-tools directory: the
+        // agent runs the system's own tools and shells, which the shim must
+        // leave runnable (and trace where it can load).
+        .env_remove("AH_SANDBOX_TOOLS_DIR")
+        .envs(scenario.env.iter().map(|(key, value)| (key, value)))
+        .stdin(Stdio::null())
+        .stdout(File::create(&stdout).expect("recorder stdout"))
+        .stderr(File::create(&stderr).expect("recorder stderr"));
+    let mut recorder = command.spawn().expect("spawn ah agent record");
+    let tail = |path: &Path| {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        lines[lines.len().saturating_sub(60)..].join("\n")
+    };
+    let diagnostics = |log: &TestLog| {
+        format!(
+            "{log}\n--- recorder stderr ({}) ---\n{}\n--- recorder log ({}) ---\n{}",
+            stderr.display(),
+            tail(&stderr),
+            recorder_log.display(),
+            tail(&recorder_log)
+        )
+    };
+    let concluded_events = |events: &[NotificationEvent]| -> Vec<NotificationEvent> {
+        events
+            .iter()
+            .filter(|event| event.kind.as_str() == STALL_CONCLUDED && event.supersedes.is_none())
+            .cloned()
+            .collect()
+    };
+
+    // The stall is concluded and published while the command is stuck.
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let concluded = loop {
+        let events = queue_events(&store, &session_id).await;
+        if let Some(event) = concluded_events(&events).into_iter().next() {
+            break Some(event);
+        }
+        if Instant::now() >= deadline || recorder.try_wait().ok().flatten().is_some() {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    log.line(format!("concluded: {concluded:#?}"));
+    let Some(concluded) = concluded else {
+        kill(&mut recorder);
+        panic!(
+            "the recorded session's stalled command reached its queue as stall.concluded: {}",
+            diagnostics(&log)
+        );
+    };
+    assert!(!concluded.retracted, "{}", diagnostics(&log));
+    let follow_up = concluded.follow_up.clone().unwrap_or_default();
+    let argv = shell_words::split(&follow_up).expect("a runnable follow_up");
+    assert_eq!(
+        &argv[..4],
+        ["ah", "agent", "evidence", "show"],
+        "{}",
+        diagnostics(&log)
+    );
+    let bundle_path = PathBuf::from(&argv[4]);
+    assert!(
+        bundle_path.starts_with(&fixture.evidence) && bundle_path.is_file(),
+        "the follow_up names the bundle persisted under the configured evidence directory: \
+         {follow_up} {}",
+        diagnostics(&log)
+    );
+    let bundle: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&bundle_path).expect("read the bundle"))
+            .expect("a JSON bundle");
+    // The monitored command is the root of the bundle's process tree (its
+    // `command` describes the process the hang was found in, here `sleep`).
+    let described = bundle["process_tree"][0]["cmdline"]
+        .as_array()
+        .map(|words| {
+            words.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join(" ")
+        })
+        .unwrap_or_default();
+    log.line(format!("monitored command: {described}"));
+    assert!(
+        described.contains(scenario.stalled_command),
+        "the stall concluded is the agent's command {:?}, not {described:?}: {}",
+        scenario.stalled_command,
+        diagnostics(&log)
+    );
+
+    // Nothing else the agent runs — its launcher plumbing, its MCP servers —
+    // is concluded, though all of it outlives the deadline.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let others = concluded_events(&queue_events(&store, &session_id).await);
+    log.line(format!("conclusions after the deadlines: {others:#?}"));
+    assert_eq!(
+        others.len(),
+        1,
+        "only the stalled command is concluded (not the agent, its launchers or its servers): {}",
+        diagnostics(&log)
+    );
+
+    // The agent unblocks its command, which exits 0 and is no longer stalled.
+    std::fs::write(&fixture.unblock, b"").expect("unblock the agent");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = recorder.try_wait().expect("poll the recorder") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    log.line(format!("recorder exit: {status:?}"));
+    let Some(status) = status else {
+        kill(&mut recorder);
+        panic!(
+            "the recording ends once the agent exits: {}",
+            diagnostics(&log)
+        );
+    };
+    assert!(
+        status.success(),
+        "the recording succeeds: {}",
+        diagnostics(&log)
+    );
+
+    let events = queue_events(&store, &session_id).await;
+    log.line(format!("queue: {events:#?}"));
+    assert_eq!(
+        events.len(),
+        2,
+        "the conclusion and its retraction, and nothing the ladder did on the way: {}",
+        diagnostics(&log)
+    );
+    assert!(events[0].retracted, "{}", diagnostics(&log));
+    assert_eq!(
+        events[1].supersedes,
+        Some(events[0].id),
+        "{}",
+        diagnostics(&log)
+    );
+
+    let monitor_log = strip_ansi(&std::fs::read_to_string(&recorder_log).unwrap_or_default());
+    assert!(
+        monitor_log
+            .lines()
+            .any(|line| line.contains("a monitored command ended")
+                && line.contains("exit_code=Some(0)")),
+        "the stalled command's end reached the monitor with its exit code: {}",
+        diagnostics(&log)
+    );
+    for said in scenario.monitor_said {
+        assert!(
+            monitor_log.contains(said),
+            "the monitor logged {said:?}: {}",
+            diagnostics(&log)
+        );
+    }
+    let resumed = resume_events(&recording);
+    log.line(format!("resume events: {resumed:#?}"));
+    assert_eq!(
+        resumed.len(),
+        1,
+        "the stalled command's successful end is recorded as the recovery: {}",
+        diagnostics(&log)
+    );
+}
+
+/// The bash stand-in, recorded with `flags`, its command run by `shell`.
+async fn bash_agent(test: &str, flags: &[&str], shell: &str) {
+    let fixture = Fixture::new();
+    let agent = write_bash_agent(fixture.dir(), &fixture.unblock, shell);
+    records_a_live_monitor(
+        &fixture,
+        Scenario {
+            test,
+            flags,
+            recorded: vec![tool_from_path("bash").into(), agent.into()],
+            env: Vec::new(),
+            stalled_command: STALLED_SCRIPT,
+            monitor_said: &[],
+        },
+    )
+    .await;
+}
+
+/// The Node.js stand-in, recorded directly by the passthrough recorder, its
+/// command run by `shell`.
+async fn node_agent(test: &str, shell: &str) {
+    let fixture = Fixture::new();
+    let agent = write_node_agent(fixture.dir(), &fixture.unblock, shell, None);
+    records_a_live_monitor(
+        &fixture,
+        Scenario {
+            test,
+            flags: &["--passthrough"],
+            recorded: vec![agent.into()],
+            env: Vec::new(),
+            stalled_command: STALLED_SCRIPT,
+            monitor_said: &[],
+        },
+    )
+    .await;
+}
+
+/// `/bin/dash` cannot load the shim on this Mac (the kernel runs it with
+/// pointer authentication enabled), so it stands in for a system shell on a
+/// SIP-enabled Mac, where dyld ignores the shim altogether.
+fn dash_cannot_load_the_shim() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    assert!(
+        ah_agents::recorded_image_blocker("/bin/dash").is_some(),
+        "/bin/dash is expected to refuse the arm64 shim (pointer authentication)"
+    );
+}
+
+/// The foreground recorder (`ah agent record --headless`, what the direct
+/// launchers run) runs a live monitor for the recorded session — recorded the
+/// way `ah claude` is, with the agent's native snapshot hooks available, so the
+/// shim is injected for the monitor alone (snapshots never needed it there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_agent_record_runs_a_live_monitor_for_the_recorded_session() {
+    bash_agent(
+        "agent_record_live_monitor",
+        &["--hooks-available"],
+        "\"$BASH\"",
+    )
+    .await;
+}
+
+/// The headless passthrough recorder — the shape the REST executor launches
+/// every session as — runs one too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_passthrough_agent_record_runs_a_live_monitor_for_the_recorded_session() {
+    bash_agent(
+        "passthrough_record_live_monitor",
+        &["--passthrough"],
+        "\"$BASH\"",
+    )
+    .await;
+}
+
+/// The REST executor's production launch shape: the passthrough recorder
+/// around `ah agent start --agent claude --no-record --non-interactive`,
+/// which runs the agent through the `sh -c` stdin-prompt wrapper. The stalled
+/// command concluded is the agent's `/bin/zsh -c`, not the wrapper or the
+/// agent; the MCP servers the agent starts (through `npx`, and through a
+/// shell speaking JSON-RPC) and the shells it runs for itself (a hook, a
+/// harness shell, a shell-environment snapshot), all idling past the
+/// deadline, are never concluded; the command's successful end confirms the
+/// recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_executor_launch_shape_monitors_the_agents_commands_only() {
+    let fixture = Fixture::new();
+    let node = tool_from_path("node");
+    let server = write_mcp_server(fixture.dir(), &node);
+    let project = write_npm_project(fixture.dir(), &server);
+    let agent = write_node_agent(fixture.dir(), &fixture.unblock, "/bin/zsh", Some(&project));
+    for git in [
+        &["init", "-q"][..],
+        &[
+            "-c",
+            "user.email=m10@example.invalid",
+            "-c",
+            "user.name=M10",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let status = Command::new("git")
+            .args(git)
+            .current_dir(&fixture.work)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {git:?} failed");
+    }
+    std::fs::write(fixture.ah_home.join("config.toml"), "").expect("an empty config");
+    let work = fixture.work.clone().into_os_string();
+    records_a_live_monitor(
+        &fixture,
+        Scenario {
+            test: "executor_launch_shape",
+            flags: &["--passthrough"],
+            recorded: vec![
+                env!("CARGO_BIN_EXE_ah").into(),
+                "agent".into(),
+                "start".into(),
+                "--agent".into(),
+                "claude".into(),
+                "--no-record".into(),
+                "--non-interactive".into(),
+                "--working-copy".into(),
+                "in-place".into(),
+                "--cwd".into(),
+                work,
+                "--prompt".into(),
+                "Fix the failing build.".into(),
+            ],
+            env: vec![
+                ("AH_CLAUDE_BINARY", agent.into()),
+                (
+                    "ANTHROPIC_API_KEY",
+                    "sk-ant-api03-agent-harbor-m10-stand-in".into(),
+                ),
+                ("HOME", fixture.home.clone().into()),
+                ("XDG_CONFIG_HOME", fixture.home.join(".config").into()),
+                ("XDG_DATA_HOME", fixture.home.join(".local/share").into()),
+                ("XDG_CACHE_HOME", fixture.home.join(".cache").into()),
+            ],
+            stalled_command: "/bin/zsh -c",
+            monitor_said: &[
+                // The launcher marked what it started as the agent's.
+                "an Agent Harbor launcher started the agent",
+                // The `sh -c` npm ran the npx-launched server with.
+                "it is a package runner's script starting a package's program",
+                // The server the agent launched through a shell.
+                "it speaks JSON-RPC on its standard output",
+                // The shells the agent runs for itself.
+                "it is a hook Agent Harbor installed in the agent",
+                "the agent's harness started it",
+                "it captures the user's shell environment",
+            ],
+        },
+    )
+    .await;
+}
+
+/// `/bin/bash -c`, spawned the way agents spawn commands
+/// (`child_process.spawn`): concluded, and its exit-0 end confirms the
+/// recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_system_bash_command_is_monitored_with_its_exit_code() {
+    node_agent("system_bash_command", "/bin/bash").await;
+}
+
+/// `/bin/zsh -c`, the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_system_zsh_command_is_monitored_with_its_exit_code() {
+    node_agent("system_zsh_command", "/bin/zsh").await;
+}
+
+/// A shell that does not load the shim, `posix_spawn`ed by its agent: its
+/// start comes from the agent's spawn hook and its end, with its exit code,
+/// from the agent's `waitpid` hook.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_shell_without_the_shim_is_ended_by_its_spawning_parent() {
+    dash_cannot_load_the_shim();
+    node_agent("unshimmed_shell_spawned", "/bin/dash").await;
+}
+
+/// A shell that does not load the shim, started with `fork`+`exec` by its
+/// agent (a shell): its start comes from the exec hook in the forked child,
+/// and its end, with its exit code, from the agent's `wait` hook — the child
+/// is registered when it is forked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_shell_without_the_shim_is_ended_by_its_forking_parent() {
+    dash_cannot_load_the_shim();
+    bash_agent("unshimmed_shell_forked", &["--passthrough"], "/bin/dash").await;
+}
+
+/// A self-relaunching agent — Gemini CLI's shape: the process the recorder
+/// started runs a child of its own image (same script, a larger heap), and
+/// that child runs the tools. Its commands are monitored, the conclusion is
+/// published and the recovery confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_self_relaunching_agent_s_commands_are_monitored() {
+    let fixture = Fixture::new();
+    let agent = write_relaunching_node_agent(fixture.dir(), &fixture.unblock, "/bin/zsh");
+    records_a_live_monitor(
+        &fixture,
+        Scenario {
+            test: "self_relaunching_agent",
+            flags: &["--passthrough"],
+            recorded: vec![agent.into()],
+            env: Vec::new(),
+            stalled_command: STALLED_SCRIPT,
+            monitor_said: &[],
+        },
+    )
+    .await;
+}
+
+/// An npm-installed agent wrapping a native binary — Codex from npm's
+/// shape: the recorded command is a `#!/usr/bin/env node` wrapper, started
+/// as `env` would start it so the shim reaches it (`/usr/bin/env` cannot take
+/// it), whose child — the native binary — runs the tools. `flags` picks the
+/// recorder. The wrapper records the argument vector it was started with,
+/// which must be what an untraced start through `env` gives it (`argv[0]`
+/// `node`, the name in its `#!` line, then the script and its arguments).
+async fn npm_wrapped_native_agent(test: &str, flags: &[&str]) {
+    let fixture = Fixture::new();
+    let agent = write_npm_wrapped_native_agent(fixture.dir(), &fixture.unblock, "/bin/bash");
+    let recorded_argv = fixture.dir().join("recorded-argv.json");
+    records_a_live_monitor(
+        &fixture,
+        Scenario {
+            test,
+            flags,
+            recorded: vec![agent.clone().into(), "--model".into(), "m1".into()],
+            env: vec![("AH_TEST_ARGV_FILE", recorded_argv.clone().into())],
+            stalled_command: STALLED_SCRIPT,
+            monitor_said: &[],
+        },
+    )
+    .await;
+    // The same script started untraced, through `env`.
+    let untraced_argv = fixture.dir().join("untraced-argv.json");
+    let status = Command::new(&agent)
+        .args(["--model", "m1"])
+        .env("AH_TEST_ARGV_FILE", &untraced_argv)
+        .env("AH_TEST_ARGV_ONLY", "1")
+        .env_remove("DYLD_INSERT_LIBRARIES")
+        .status()
+        .expect("run the wrapper untraced");
+    assert!(status.success(), "{status:?}");
+    let read = |path: &Path| -> Vec<String> {
+        serde_json::from_slice(&std::fs::read(path).expect("read an argument vector"))
+            .expect("an argument vector")
+    };
+    let (recorded, untraced) = (read(&recorded_argv), read(&untraced_argv));
+    assert_eq!(
+        recorded, untraced,
+        "the recorder starts the script exactly as env does"
+    );
+    assert_eq!(
+        recorded,
+        ["node", agent.to_string_lossy().as_ref(), "--model", "m1"],
+        "argv[0] is the name in the #! line"
+    );
+}
+
+/// [`npm_wrapped_native_agent`] under the passthrough recorder (the REST
+/// executor's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_npm_wrapped_native_agent_s_commands_are_monitored() {
+    npm_wrapped_native_agent("npm_wrapped_native_agent", &["--passthrough"]).await;
+}
+
+/// [`npm_wrapped_native_agent`] under the foreground recorder (the direct
+/// launchers').
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_env_shebang_agent_is_traced_by_the_foreground_recorder() {
+    npm_wrapped_native_agent("env_shebang_foreground", &["--hooks-available"]).await;
+}
+
+/// An ACP agent stand-in (Node.js, JSON-RPC over stdio): it answers
+/// `initialize` and `session/new`, and on `session/prompt` runs the tool
+/// command itself — `{shell} -c 'sleep 600; :'`, as agents that execute their
+/// own commands do (not through the client's `terminal/create`) — unblocks it
+/// once the test says so, and ends the turn. Any other request gets an empty
+/// result.
+fn write_acp_agent(dir: &Path, unblock: &Path, shell: &str) -> PathBuf {
+    let node = tool_from_path("node");
+    let path = dir.join("acp-agent.js");
+    std::fs::write(
+        &path,
+        format!(
+            "#!{node}\n\
+             const {{ spawn }} = require('child_process');\n\
+             const fs = require('fs');\n\
+             const UNBLOCK = {unblock};\n\
+             const send = (message) => process.stdout.write(JSON.stringify({{ jsonrpc: '2.0', ...message }}) + '\\n');\n\
+             require('readline').createInterface({{ input: process.stdin }}).on('line', (line) => {{\n\
+             \x20 let message; try {{ message = JSON.parse(line); }} catch {{ return; }}\n\
+             \x20 if (message.id === undefined || !message.method) return;\n\
+             \x20 if (message.method === 'initialize') {{\n\
+             \x20   send({{ id: message.id, result: {{ protocolVersion: (message.params && message.params.protocolVersion) || 1, agentCapabilities: {{ loadSession: false }}, authMethods: [] }} }});\n\
+             \x20 }} else if (message.method === 'session/new') {{\n\
+             \x20   send({{ id: message.id, result: {{ sessionId: 'acp-stand-in' }} }});\n\
+             \x20 }} else if (message.method === 'session/prompt') {{\n\
+             \x20   const stalled = spawn({shell}, ['-c', {script}], {{ stdio: 'ignore' }});\n\
+             \x20   const timer = setInterval(() => {{\n\
+             \x20     if (!fs.existsSync(UNBLOCK)) return;\n\
+             \x20     clearInterval(timer);\n\
+             \x20     spawn('/usr/bin/pkill', ['-P', String(stalled.pid)], {{ stdio: 'ignore' }});\n\
+             \x20   }}, 100);\n\
+             \x20   stalled.on('exit', () => send({{ id: message.id, result: {{ stopReason: 'end_turn' }} }}));\n\
+             \x20 }} else {{\n\
+             \x20   send({{ id: message.id, result: {{}} }});\n\
+             \x20 }}\n\
+             }}).on('close', () => process.exit(0));\n",
+            node = node.display(),
+            unblock = js(unblock),
+            shell = serde_json::to_string(shell).expect("JSON"),
+            script = serde_json::to_string(STALLED_SCRIPT).expect("JSON"),
+        ),
+    )
+    .expect("write the ACP stand-in");
+    make_executable(&path);
+    path
+}
+
+/// A task manager on `socket` (the daemon's, or the REST server's
+/// task-event socket): Agent Harbor's own recording aggregator.
+fn serve_task_manager(socket: &Path, recordings: &Path) -> tokio::task::JoinHandle<()> {
+    std::fs::create_dir_all(recordings).expect("recordings dir");
+    let mut listener = ah_ipc::IpcListener::bind(socket).expect("bind the task-manager socket");
+    let aggregator = ah_server::recorder::RecordingAggregator::new(recordings.to_path_buf());
+    tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        while let Ok(stream) = listener.accept().await {
+            let aggregator = aggregator.clone();
+            connections.spawn(async move {
+                let _ = aggregator.handle_connection(stream).await;
+            });
+        }
+    })
+}
+
+/// An ACP session through `ah acp client`, recorded by the passthrough
+/// recorder with a task-manager socket: the client launches the ACP agent
+/// (marking it the agent), and the agent's own commands — reported to the
+/// client's own command-trace bridge when the client runs one, and relayed
+/// from it to the recorder's — are monitored. `direct` is the REST
+/// executor's direct task-event socket (the in-process session); without it
+/// the client is `ah tui acp-client` with its own bridge. In the direct shape
+/// the agent is launched through a shell wrapper (`sh -c 'exec "$0" "$@"'`,
+/// as distribution wrappers do), which the launch mark keeps from being taken
+/// for a command.
+async fn acp_session(test: &str, direct: bool) {
+    let fixture = Fixture::new();
+    let agent = write_acp_agent(fixture.dir(), &fixture.unblock, "/bin/zsh");
+    let agent_command = if direct {
+        format!(
+            "/bin/sh -c 'exec \"$0\" \"$@\"' {}",
+            shell_words::quote(&agent.to_string_lossy())
+        )
+    } else {
+        agent.to_string_lossy().into_owned()
+    };
+    let socket = fixture.dir().join("task-manager.sock");
+    let task_manager = serve_task_manager(&socket, &fixture.dir().join("recordings"));
+    std::fs::write(fixture.ah_home.join("config.toml"), "").expect("an empty config");
+    let socket_flag = socket.to_string_lossy().into_owned();
+    let mut env = vec![
+        ("HOME", fixture.home.clone().into()),
+        ("XDG_CONFIG_HOME", fixture.home.join(".config").into()),
+        ("XDG_DATA_HOME", fixture.home.join(".local/share").into()),
+        ("XDG_CACHE_HOME", fixture.home.join(".cache").into()),
+        ("AH_ACP_CLIENT_TEST_WATCHDOG_MS", "120000".into()),
+    ];
+    if direct {
+        env.push(("AH_TASK_MANAGER_DIRECT_SOCKET", "1".into()));
+    }
+    records_a_live_monitor(
+        &fixture,
+        Scenario {
+            test,
+            flags: &["--passthrough", "--task-manager-socket", &socket_flag],
+            recorded: vec![
+                env!("CARGO_BIN_EXE_ah").into(),
+                "acp".into(),
+                "client".into(),
+                "--no-record".into(),
+                "--no-sandbox".into(),
+                "--non-interactive".into(),
+                "--working-copy".into(),
+                "in-place".into(),
+                "--cwd".into(),
+                fixture.work.clone().into_os_string(),
+                "--prompt".into(),
+                "Fix the failing build.".into(),
+                "--acp-agent-cmd".into(),
+                agent_command.into(),
+            ],
+            env,
+            stalled_command: "/bin/zsh -c",
+            monitor_said: &["an Agent Harbor launcher started the agent"],
+        },
+    )
+    .await;
+    task_manager.abort();
+}
+
+/// [`acp_session`] through `ah tui acp-client` and its own bridge, relayed to
+/// the recorder's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_an_acp_agent_s_commands_are_monitored_through_the_acp_client() {
+    acp_session("acp_client_bridge", false).await;
+}
+
+/// [`acp_session`] in the REST executor's shape (the direct task-event
+/// socket: the in-process ACP session).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape() {
+    acp_session("acp_rest_direct", true).await;
+}
+
+/// An agent the user starts through `npx` (`npx @google/gemini-cli`'s
+/// shape): the recorded command is `npx --no-install agent-cli`, which runs
+/// the package's bin — the Node.js stand-in agent — through a package script
+/// (`sh -c agent-cli`). The package script is launch plumbing, not an
+/// internal shell, so the agent's own `/bin/zsh -c` command is concluded and
+/// its exit-0 end confirmed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_an_agent_started_through_npx_is_monitored() {
+    let fixture = Fixture::new();
+    let agent = write_node_agent(fixture.dir(), &fixture.unblock, "/bin/zsh", None);
+    let bin = fixture.work.join("node_modules/.bin");
+    std::fs::create_dir_all(&bin).expect("create the npm project");
+    std::fs::write(
+        fixture.work.join("package.json"),
+        r#"{ "name": "agent-host", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write package.json");
+    std::os::unix::fs::symlink(&agent, bin.join("agent-cli")).expect("link the bin");
+    let npm_cache = fixture.dir().join("npm-cache");
+    records_a_live_monitor(
+        &fixture,
+        Scenario {
+            test: "npx_launched_agent",
+            flags: &["--passthrough"],
+            recorded: vec![
+                tool_from_path("npx").into(),
+                "--no-install".into(),
+                "agent-cli".into(),
+            ],
+            env: vec![
+                ("npm_config_cache", npm_cache.into()),
+                ("npm_config_update_notifier", "false".into()),
+                ("npm_config_offline", "true".into()),
+            ],
+            stalled_command: "/bin/zsh -c",
+            monitor_said: &["it is a package runner's script starting a package's program"],
+        },
+    )
+    .await;
+}

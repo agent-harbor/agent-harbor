@@ -4,7 +4,7 @@ status: Draft
 last_updated: 2025-11-19
 ---
 
-<!-- cspell:ignore libah conhost -->
+<!-- cspell:ignore libah conhost ptrauth tclsh SHSIZE sugid imgact -->
 
 # Command Execution Tracing Design Rationale
 
@@ -117,6 +117,91 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
 - To keep the hook definitions portable, we vendored `redhook` into `crates/stackable-hooks` and updated every call site to use that crate. Its macOS implementation now emits deterministic interpose records with `#[used]`, while the Linux path keeps the familiar `LD_PRELOAD` trampoline behavior. This preserved the Linux workflow while guaranteeing macOS chunk capture parity.
 - The macOS build still avoids interposing variadic libc symbols (e.g., `fcntl`) until we can model their call signatures safely; those cases are tracked in the R9 status file as follow-up work.
 
+### 6. Process Identity in `command_id`
+
+- Every message the shim sends names the process it is about in `command_id`
+  (`ah_command_trace_proto::command_id_for_pid`): a process's self-reported start and the start
+  its parent reports after `posix_spawn`, the chunks it writes, the end its exit hook reports and
+  the end its parent's `wait` hook reports for it. `CommandEnd` carries no pid, so this id is the
+  only thing that pairs an end with its start and attributes output to a process — what the live
+  Anti-Halting Monitor needs to watch concurrent commands
+  ([Agent-Anti-Halting.md](Agent-Anti-Halting.md#live-command-execution-the-monitor-in-the-recorder)).
+  `0` is reserved for an unattributed message; a consumer pairs and attributes nothing by it.
+
+### 7. No Propagation Into Images That Cannot Load the Shim (macOS)
+
+- dyld terminates a process whose `DYLD_INSERT_LIBRARIES` entry it cannot load. The shim is an
+  `arm64` library, and Apple's own tools are `arm64e`. Whether an `arm64e` process accepts an
+  `arm64` library is **not** a property of its file: the kernel decides at `exec` whether to run
+  it with pointer authentication disabled and passes that to dyld as the `ptrauth_disabled=1`
+  apple string; dyld then loads `arm64` libraries, and otherwise requires `arm64e` ones
+  ("incompatible architecture (have 'arm64', need 'arm64e')"). The shells and plugin hosts
+  (`/bin/sh`, `/bin/bash`, `/bin/zsh`, `/bin/ksh`, `perl`, `ruby`, `tclsh`, …) run with it
+  disabled; `env`, `ls`, `cat`, `date`, `git`, `security`, `/bin/dash`, … do not, and propagating
+  the shim into them aborted them (exit 134) — including an agent's `#!/usr/bin/env node`
+  launcher. Mach-O headers, CPU subtypes, code-signature flags and entitlements are identical
+  across the two groups. A Node.js single executable application (`NODE_SEA` segment, e.g. GitHub
+  Copilot CLI) aborts as well when a library is inserted ahead of it.
+- The `stackable-hooks` exec/spawn propagation hooks therefore ask `exec_image_compat`
+  (`injection_verdict`) before they propagate: it reads the target's Mach-O header (following a
+  `#!` interpreter once, opening the target non-blocking and only if it is a regular file), and for
+  an `arm64e`-only image **observes the kernel's decision** — it spawns the image suspended
+  (`POSIX_SPAWN_START_SUSPENDED`: no instruction of it, or of dyld, runs), reads its apple strings
+  through `KERN_PROCARGS2` and kills it (≈0.15 ms). An image that cannot take the shim gets the
+  environment with the registered libraries removed: it runs untraced instead of being killed. The
+  recorder and the ACP client apply the same verdict to the command they start.
+- The observation runs inside the process about to execute the image — usually a child a shell
+  just forked — so it must never block it. macOS occasionally loses the first `SIGKILL` sent to a
+  process started suspended (about one in two hundred), and a blocking `waitpid` then waits
+  forever with the suspended probe its child. So the probe's reaping polls (`WNOHANG`), re-sends
+  `SIGKILL` every 5 ms, gives up after 1 s and goes on re-sending `SIGKILL` for a last 200 ms, so
+  no probe is left suspended; a probe another waiter of the process reaped first (`ECHILD`) is
+  gone. The kernel's decision is read before the kill, so giving up on the reaping never discards
+  it. An `arm64e` image whose decision cannot be observed (the suspended start or the read-back
+  failed) is **withheld**: most `arm64e` images refuse `arm64` libraries, and a wrongly withheld
+  image only runs untraced (its start and end still come from its parent's hooks), while a
+  wrongly injected one is terminated.
+- Observations are cached per file identity (device, inode, size, modification and
+  status-change times) in a table kept in an anonymous `MAP_SHARED` mapping, which `stackable-hooks`
+  creates when it loads into a process, before the process forks: `fork` shares such a mapping, so
+  what one forked child observes reaches the shell and its later children, and a shell running
+  `/bin/date` in a loop observes it once. The table is lock-free (a slot is claimed, filled and
+  published once, never changed), because it is used in children forked from multithreaded
+  processes, and only the process's `fork` descendants can reach it.
+- A `#!/usr/bin/env NAME` script — how npm installs every Node.js tool, the coding agents among
+  them — would put `/usr/bin/env` between a traced process and the script's interpreter, and `env`
+  cannot take the shim (nor, under SIP, keep it), so the interpreter and everything it starts would
+  run untraced. The propagation hooks therefore execute what `env` would execute, minus `env`:
+  `NAME`, found in the `PATH` of the environment the script is executed with as `env`'s `execvp`
+  finds it (the first regular file the caller may execute), with `[NAME, script, args…]`
+  (`exec_image_compat::env_script_interpreter`, `stackable_hooks::env_script_rewrite`) — and only
+  when that is exactly what would happen untraced:
+  - the `#!` line, read as the kernel reads it (XNU `exec_shell_imgact`: words split on spaces and
+    tabs, the line ending at the first `\n` or `#`, which must lie within the first 512 bytes,
+    `IMG_SHSIZE`), is exactly `/usr/bin/env NAME` — one word, not an `env` option or assignment —
+    and contains no `\r` (the kernel would pass `NAME\r`, which `env` does not find);
+  - the script is one the kernel would run for the caller: an execute bit its effective identity
+    may use (`faccessat(…, X_OK, AT_EACCESS)`), on a file system not mounted `noexec` (`fstatfs`);
+  - it is not set-user-ID or set-group-ID (with `kern.sugid_scripts` the kernel would run it with
+    changed credentials);
+  - `NAME` is an image that takes the shim.
+
+  Otherwise the exec is left exactly as it was, so it fails — or runs untraced — as it does
+  without the shim. `PATH` searches in the hooks follow the call they hook: `posix_spawnp` looks
+  the file up in the caller's `PATH`, read with the C library's `getenv` as `posix_spawnp` itself
+  reads it (never through Rust's environment lock, which a child forked from a multithreaded
+  process could find held), and builds candidates on the stack; `execve` and `posix_spawn` use the
+  path they are given. A script is judged by its interpreter's image, set-ID bits included. The
+  recorder and the ACP client start such a recorded command or agent the same way (the foreground
+  recorder through its command supervisor's `execvp`, the passthrough recorder through its PTY only
+  when the PTY finds the same file, the ACP client with `argv[0]` set).
+
+- With System Integrity Protection **enabled**, dyld ignores `DYLD_*` for every Apple platform
+  binary, the shells included, so none of them is traced. A command run by such a shell is still
+  seen: its start is reported by the parent's spawn hook (after `posix_spawn`) or by the exec hook
+  in the forked child (after `fork`), and its end, with its exit code, by the parent's `wait`
+  hooks — the shim registers every child it forks or spawns for that.
+
 ## Verification Strategy
 
 - **Unit tests**: `ah-command-trace-client` exercises handshake and SSZ serialization. `ah-command-trace-proto` covers message encoding/decoding.
@@ -124,6 +209,12 @@ Processes spawned _inside_ the recorded command (e.g., scripts forking helpers) 
   - `shim_injection_smoke_with_socket`: ensures the shim can preload, connect, and register a simple helper binary end-to-end.
   - `shim_shell_and_interpreter_coverage`: launches nested shells and Python interpreters, asserting that at least one shell and one interpreter emit `CommandStart`. This test caught the deadlock/regression described above and now serves as the guardrail for the new self-reporting logic.
   - `shim_output_capture`: validates stdout/stderr interleaving across multiple streams.
+  - `shim_process_identity`: every message names its process in `command_id` (starts, a child's
+    output, the shell's end with its exit code); a traced shell runs Apple's `arm64e` tools
+    without dyld killing them, runs one hundreds of times without any exec waiting on a probe, and
+    runs a `#!/usr/bin/env NAME` script through `NAME`, traced — with the argument vector, output
+    and status of an untraced run — while scripts `env` would not run that way (no execute bit, a
+    `\r`, an over-long `#!` line, set-ID) behave exactly as untraced.
 
 We run these scenarios via `cargo test -p ah-command-trace-e2e-tests <test_name> -- --nocapture` to preserve the custom log output and to avoid nextest’s parallelization, which doesn’t respect the shim’s serialized requirements yet.
 

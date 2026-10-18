@@ -3655,6 +3655,27 @@ async fn validate_real_hosted_ported_background_worker(
     Ok(())
 }
 
+/// The file a SQLite `database_path` names (`/path/db.sqlite`,
+/// `sqlite:/path/db.sqlite`, `sqlite:///path/db.sqlite?mode=rwc`), or `None`
+/// for an in-memory or PostgreSQL database — nothing another process could
+/// open.
+fn sqlite_database_file(database_path: &str) -> Option<std::path::PathBuf> {
+    let trimmed = database_path.trim();
+    if trimmed.is_empty()
+        || trimmed == ":memory:"
+        || trimmed.starts_with("postgres:")
+        || trimmed.starts_with("postgresql:")
+    {
+        return None;
+    }
+    let path = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
+    let path = path.split('?').next().unwrap_or(path);
+    (!path.is_empty() && path != ":memory:").then(|| std::path::PathBuf::from(path))
+}
+
 fn background_database_path(config: &ServerConfig, real_hosted: bool) -> Result<&str> {
     if real_hosted {
         config.platform.worker_database_url.as_deref().ok_or_else(|| {
@@ -4820,7 +4841,8 @@ fn build_default_task_executor(
     .with_operation_execution(
         Arc::new(config.operations.clone()),
         config.operation_execution_lease,
-    );
+    )
+    .with_session_database(sqlite_database_file(background_database_path));
     let executor = match config.execution.max_concurrent_sessions {
         Some(max) => executor.with_max_concurrent_tasks(max),
         None => executor,
@@ -5486,6 +5508,35 @@ mod tests {
         Mutex,
         atomic::{AtomicBool, Ordering},
     };
+
+    /// The executor hands a session's recorder the server's session database
+    /// only when it is a file: a SQLite path in any of its spellings, never an
+    /// in-memory or PostgreSQL database.
+    #[test]
+    fn sqlite_database_file_names_only_a_file() {
+        for (path, file) in [
+            ("/srv/ah/daemon.sqlite", Some("/srv/ah/daemon.sqlite")),
+            (
+                "sqlite:/srv/ah/daemon.sqlite",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (
+                "sqlite:///srv/ah/daemon.sqlite?mode=rwc",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (":memory:", None),
+            ("sqlite::memory:", None),
+            ("postgres://worker@db/ah", None),
+            ("postgresql://worker@db/ah", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                sqlite_database_file(path),
+                file.map(std::path::PathBuf::from),
+                "{path}"
+            );
+        }
+    }
 
     struct TestLog {
         path: PathBuf,

@@ -105,7 +105,8 @@ pub struct SessionMigrateArgs {
     pub rearm_prompt_file: Option<PathBuf>,
     /// Agent version to stamp in the installed session. Defaults to the
     /// installed agent's version (Claude Code: `claude --version` of the
-    /// first claude on PATH, the one the printed resume command runs).
+    /// first claude on PATH, the one the printed resume command runs; Codex:
+    /// `codex --version` likewise).
     #[arg(long = "target-version", value_name = "VERSION")]
     pub target_version: Option<String>,
 }

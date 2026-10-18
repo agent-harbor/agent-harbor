@@ -470,6 +470,84 @@ fn test_macos_process_exited() {
     assert!(inspector.get_process_info(0).is_err(), "{log}");
 }
 
+/// A dual-stack listener — an `AF_INET6` socket bound to `::` with
+/// `IPV6_V6ONLY` off, the macOS default — is rendered as the IPv6 socket it
+/// is (`[::]:port`), not as the IPv4 `0.0.0.0:port` its first version bit
+/// suggests; a connection it accepts from an IPv4 peer is rendered in the
+/// IPv4-mapped form the application sees.
+#[test]
+fn test_macos_dual_stack_listener_renders_as_ipv6() {
+    let mut log = TestLog::new("test_macos_dual_stack_listener_renders_as_ipv6");
+    let listener = TcpListener::bind("[::]:0").expect("bind a dual-stack listener");
+    let port = listener.local_addr().expect("local addr").port();
+    let client = TcpStream::connect(("127.0.0.1", port)).expect("connect over IPv4");
+    let (server, peer) = listener.accept().expect("accept");
+    let pid = std::process::id();
+    let listening = libproc::socket_info::socket_info(pid, listener.as_raw_fd()).expect("listener");
+    let accepted = libproc::socket_info::socket_info(pid, server.as_raw_fd()).expect("accepted");
+    log.line(format!(
+        "peer={peer}
+{listening:#?}
+{accepted:#?}"
+    ));
+    assert_eq!(listening.domain, SocketDomain::Inet6, "{log}");
+    assert_eq!(
+        listening.local.as_deref(),
+        Some(format!("[::]:{port}").as_str()),
+        "a dual-stack listener is an IPv6 socket: {log}"
+    );
+    let client_port = client.local_addr().expect("client addr").port();
+    assert_eq!(
+        accepted.remote.as_deref(),
+        Some(format!("[::ffff:127.0.0.1]:{client_port}").as_str()),
+        "an IPv4 peer of a dual-stack socket is IPv4-mapped: {log}"
+    );
+}
+
+/// A pid that names a different process than the one a reading started on
+/// is caught: the start time is the process's identity, and a reading whose
+/// pid's start time changed under it is reported as the process having
+/// exited (`ProcessExited`) — never stitched together from two processes.
+///
+/// The operating system cannot be made to recycle a pid on demand, so the
+/// recycled case is the live child read against a start time one
+/// microsecond off: exactly what a recycled pid presents to the check.
+#[test]
+fn test_macos_pid_reuse_is_detected_between_reads() {
+    let mut log = TestLog::new("test_macos_pid_reuse_is_detected_between_reads");
+    let child = spawn("sleep", &["600"]);
+    let pid = child.0.id();
+    let info = MacosProcessInspector::new().get_process_info(pid).expect("describe the child");
+    let started = libproc::start_time_of(pid).expect("start time");
+    log.line(format!("info={info:#?} started={started:?}"));
+    assert_eq!(
+        started, info.start_time,
+        "the identity read and the description agree: {log}"
+    );
+    assert_eq!(
+        libproc::ensure_same_process(pid, started),
+        Ok(()),
+        "the same process passes: {log}"
+    );
+
+    let recycled = started + Duration::from_micros(1);
+    let verdict = libproc::ensure_same_process(pid, recycled);
+    log.line(format!("recycled verdict: {verdict:?}"));
+    assert_eq!(
+        verdict,
+        Err(InspectError::ProcessExited(pid)),
+        "a pid whose start time changed names another process: the one being read exited: {log}"
+    );
+
+    drop(child);
+    let gone = libproc::ensure_same_process(pid, started);
+    log.line(format!("after reaping: {gone:?}"));
+    assert!(
+        matches!(gone, Err(InspectError::ProcessNotFound(p)) if p == pid),
+        "{log}"
+    );
+}
+
 /// `KERN_PROCARGS2` yields the argument vector and never the environment.
 #[test]
 fn test_macos_process_args_exclude_environment() {

@@ -195,6 +195,12 @@ Rules:
 - `--dry-run` prints everything above without writing anything.
 - The writer stamps the target agent's installed version (`claude --version`)
   unless `--target-version` is given. The fixed `1.0.0` default is removed.
+- Every assistant record the Claude Code writer emits carries
+  `message.model`: the source's model when it records one, otherwise
+  `"<synthetic>"`, the value Claude Code itself stamps on assistant messages
+  no model produced (a real model name is never invented). Claude Code
+  2.1.195 hangs forever resuming a session in which an assistant record lacks
+  `message.model`; 2.1.300 does not.
 - `--verify` runs the target agent non-interactively against the installed
   file, without persisting anything, and requires that it loads the history.
   For Claude Code that is `claude -p --resume <id> --fork-session
@@ -217,7 +223,8 @@ Rules:
   and a request it sent carries both the first and the last message of the
   session, each starting a text of the request other than the probe.
   `No conversation found`, a failure, a request refused by the blocking
-  proxy, no request at all, or a request missing either message fails the
+  proxy, no request at all, a request missing either message, or a `claude`
+  still running after a bounded time (180 s; it is killed) fails the
   command. Verification runs before installing, so a failure installs
   nothing, and it also works with `--dry-run`. After a real install, the
   installed file is read back and must equal the verified bytes. Nothing is

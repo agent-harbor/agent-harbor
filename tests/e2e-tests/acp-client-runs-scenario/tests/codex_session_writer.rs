@@ -1559,15 +1559,34 @@ fn e2e_codex_type_serialization() {
 }
 
 // ============================================================================
-// E2E Test: Default and Clone Implementations
+// E2E Test: Fork Constructor and Clone Implementation
 // ============================================================================
 
-/// Validates Default implementation for CodexSessionWriter.
+/// The fork writer has no default version: it stamps the forked session's
+/// recorded `cli_version`, else the installed Codex's, and refuses to write
+/// when neither is known (Native-Session-Migration R5).
 #[test]
-fn e2e_codex_session_writer_default() {
-    let writer: CodexSessionWriter = Default::default();
+fn e2e_codex_session_writer_for_forks_has_no_placeholder_version() {
+    let writer = CodexSessionWriter::for_forks_with_installed_version(|| {
+        Err("`codex` was not found on PATH".to_string())
+    });
     assert_eq!(writer.agent_type(), AgentType::Codex);
     assert_eq!(writer.file_extension(), "rollout.jsonl");
+
+    let mut timeline = create_codex_test_timeline();
+    timeline.session.agent_version = None;
+    assert!(
+        writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .is_err(),
+        "no recorded and no installed version: nothing is stamped"
+    );
+    timeline.session.agent_version = Some("0.128.0".to_string());
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("the recorded version is stamped");
+    let text = content.as_str().expect("UTF-8");
+    assert!(text.lines().next().is_some_and(|header| header.contains("\"0.128.0\"")));
 }
 
 /// Validates Clone implementation for CodexSessionWriter.

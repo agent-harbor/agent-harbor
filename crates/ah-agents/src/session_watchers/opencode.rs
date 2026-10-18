@@ -468,6 +468,23 @@ struct SeenSqlitePart {
     tool_use_emitted: bool,
 }
 
+/// How an unpinned scan of an OpenCode SQLite store picks its session: the
+/// most recently updated one.
+const SQLITE_SESSION_RECENCY_ORDER: &str = "ORDER BY time_updated DESC, time_created DESC, id DESC";
+
+/// The `session` row an OpenCode SQLite store records for the session a scan
+/// reads ([`OpenCodeSessionWatcher::select_sqlite_session`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenCodeSqliteSession {
+    /// The session's `id` (`ses_…`).
+    pub id: String,
+    /// The session's working directory (the `directory` column); `None` when
+    /// it is empty or the store has no such column.
+    pub directory: Option<String>,
+    /// How many sessions the store holds.
+    pub session_count: usize,
+}
+
 impl OpenCodeSessionWatcher {
     /// Create a new OpenCode session watcher.
     ///
@@ -1170,6 +1187,46 @@ impl OpenCodeSessionWatcher {
         }
     }
 
+    /// The session a scan of the SQLite store `db_path` reads when it is not
+    /// pinned (the most recently updated), with the working directory its
+    /// `session` row records. `None` for a store with no sessions.
+    ///
+    /// A one-shot reader (`ah session-file`) takes the session's identity
+    /// from this row (`specs/Native-Session-Migration.md` R3, R4) and pins
+    /// its watcher to [`OpenCodeSqliteSession::id`] ([`Self::new_pinned`]),
+    /// so the events and the identity come from the same session.
+    pub fn select_sqlite_session(
+        db_path: &Path,
+    ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
+        let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(sqlite_error)?;
+        let session_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
+            .map_err(sqlite_error)?;
+        let has_directory = conn
+            .prepare("SELECT 1 FROM pragma_table_info('session') WHERE name = 'directory'")
+            .and_then(|mut stmt| stmt.exists([]))
+            .map_err(sqlite_error)?;
+        let query = if has_directory {
+            format!("SELECT id, directory FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
+        } else {
+            format!("SELECT id, NULL FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1")
+        };
+        let row = conn.query_row(&query, [], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        });
+        match row {
+            Ok((id, directory)) => Ok(Some(OpenCodeSqliteSession {
+                id,
+                directory: directory.filter(|directory| !directory.trim().is_empty()),
+                session_count: usize::try_from(session_count).unwrap_or(usize::MAX),
+            })),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(sqlite_error(e)),
+        }
+    }
+
     fn read_latest_sqlite_events(
         db_path: &Path,
         pinned_session_id: Option<&str>,
@@ -1183,7 +1240,7 @@ impl OpenCodeSessionWatcher {
         let session_id = match pinned_session_id {
             Some(session_id) => session_id.to_owned(),
             None => match conn.query_row(
-                "SELECT id FROM session ORDER BY time_updated DESC, time_created DESC, id DESC LIMIT 1",
+                &format!("SELECT id FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1"),
                 [],
                 |row| row.get::<_, String>(0),
             ) {
@@ -3060,6 +3117,61 @@ mod tests {
         );
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    /// The session an unpinned scan reads is the most recently updated, and
+    /// its row's `directory` is reported; a store whose `session` table has no
+    /// `directory` column (an older schema) reports none, and an empty store
+    /// has no session.
+    #[test]
+    fn test_select_sqlite_session_reads_the_latest_row() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        assert_eq!(
+            OpenCodeSessionWatcher::select_sqlite_session(&db_path).expect("select"),
+            Some(OpenCodeSqliteSession {
+                id: "ses_sqlite".to_string(),
+                directory: None,
+                session_count: 1,
+            }),
+            "no directory column"
+        );
+
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        conn.execute_batch("ALTER TABLE session ADD COLUMN directory TEXT")
+            .expect("add directory column");
+        conn.execute(
+            "UPDATE session SET directory = '/work/older' WHERE id = 'ses_sqlite'",
+            [],
+        )
+        .expect("set directory");
+        conn.execute(
+            "INSERT INTO session (id, time_created, time_updated, directory) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params!["ses_newer", 5_i64, 50_i64, "/work/newer"],
+        )
+        .expect("insert newer session");
+        drop(conn);
+        assert_eq!(
+            OpenCodeSessionWatcher::select_sqlite_session(&db_path).expect("select"),
+            Some(OpenCodeSqliteSession {
+                id: "ses_newer".to_string(),
+                directory: Some("/work/newer".to_string()),
+                session_count: 2,
+            })
+        );
+
+        let empty = temp_dir.path().join("empty.db");
+        Connection::open(&empty)
+            .expect("open empty db")
+            .execute_batch(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, time_created INTEGER NOT NULL, \
+                 time_updated INTEGER NOT NULL, directory TEXT)",
+            )
+            .expect("create empty schema");
+        assert_eq!(
+            OpenCodeSessionWatcher::select_sqlite_session(&empty).expect("select"),
+            None
+        );
     }
 
     #[tokio::test]

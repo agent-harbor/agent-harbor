@@ -28,16 +28,13 @@ use crate::grok_session::GrokSessionWriter;
 /// implementation used to synthesize trimmed `chat_history.jsonl` (or equivalent)
 /// files at snapshot boundaries.
 pub fn register_production_session_writers(forker: &mut SessionForker) {
-    // A fork is stamped with the forked session's Claude Code version, else
-    // the installed one; never a placeholder.
+    // A fork is stamped with the forked session's Claude Code version (Codex
+    // `cli_version`), else the installed one; never a placeholder.
     forker.register_writer(
         AgentType::ClaudeCode,
         Arc::new(ClaudeCodeSessionWriter::for_forks()),
     );
-    forker.register_writer(
-        AgentType::Codex,
-        Arc::new(CodexSessionWriter::new("0.1.0".to_string())),
-    );
+    forker.register_writer(AgentType::Codex, Arc::new(CodexSessionWriter::for_forks()));
     forker.register_writer(AgentType::Goose, Arc::new(GooseSessionWriter::new()));
     forker.register_writer(AgentType::OpenCode, Arc::new(OpenCodeSessionWriter::new()));
     forker.register_writer(AgentType::Gemini, Arc::new(GeminiSessionWriter::new()));
@@ -244,6 +241,81 @@ mod tests {
         assert_eq!(versions.len(), 2);
         assert!(versions.iter().all(|v| v == "2.1.42"), "{versions:?}");
         assert!(!text.contains("\"1.0.0\""));
+    }
+
+    /// A Codex timeline whose source `session_meta` recorded
+    /// `recorded_version` as `cli_version` (as the rollout hook reads it).
+    fn codex_timeline(recorded_version: Option<&str>) -> ah_core::ObservedEventTimeline {
+        let mut timeline = claude_timeline(Path::new("/work"), recorded_version);
+        timeline.agent_type = AgentType::Codex;
+        timeline
+    }
+
+    /// The `cli_version` of the forked rollout's `session_meta` header.
+    fn rollout_cli_version(bytes: &[u8]) -> String {
+        let text = std::str::from_utf8(bytes).expect("utf-8");
+        let header: serde_json::Value =
+            serde_json::from_str(text.lines().next().expect("a header")).expect("JSON header");
+        assert_eq!(header["type"], "session_meta");
+        header["payload"]["meta"]["cli_version"]
+            .as_str()
+            .expect("cli_version")
+            .to_string()
+    }
+
+    /// The production registration keeps the forked Codex session's
+    /// `cli_version` rather than the retired `0.1.0` placeholder (R5). The
+    /// recorded version makes this independent of whatever `codex` the
+    /// machine has.
+    #[test]
+    fn production_codex_writer_keeps_the_forked_sessions_cli_version() {
+        let forker = production_session_forker(Arc::new(RegistryTestProvider::new()));
+        let writer = forker.get_writer(&AgentType::Codex).expect("codex writer");
+        let timeline = codex_timeline(Some("0.128.0"));
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        assert_eq!(rollout_cli_version(&content.bytes), "0.128.0");
+        assert!(!String::from_utf8_lossy(&content.bytes).contains("\"0.1.0\""));
+    }
+
+    /// A Codex time-travel fork stamps the recorded `cli_version`, and the
+    /// installed Codex's when the source records none.
+    #[tokio::test]
+    async fn codex_forks_stamp_the_recorded_cli_version_else_the_installed_one() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("fork-workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mut forker = SessionForker::new(Arc::new(RegistryTestProvider {
+            workspace: workspace.clone(),
+        }));
+        forker.register_writer(
+            AgentType::Codex,
+            Arc::new(CodexSessionWriter::for_forks_with_installed_version(|| {
+                Ok("0.131.0".to_string())
+            })),
+        );
+        let snapshot = SnapshotRef {
+            id: "snap".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            meta: HashMap::new(),
+        };
+        for (recorded, expected) in [(Some("0.128.0"), "0.128.0"), (None, "0.131.0")] {
+            let timeline = codex_timeline(recorded);
+            let forked = forker
+                .fork_session_with_messages(
+                    &snapshot,
+                    &timeline,
+                    timeline.len(),
+                    &["queued turn".to_string()],
+                    AgentType::Codex,
+                )
+                .await
+                .expect("time-travel fork");
+            let written = std::fs::read(&forked.session_file_path).expect("read fork");
+            assert_eq!(rollout_cli_version(&written), expected, "{recorded:?}");
+        }
     }
 
     /// The time-travel fork (snapshot branch + regenerated session + queued

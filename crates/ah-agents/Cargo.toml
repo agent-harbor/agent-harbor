@@ -125,8 +125,33 @@ path = "../ah-command-trace-server"
 [dependencies.ah-config-types]
 path = "../ah-config-types"
 
+[dependencies.ah-core]
+path = "../ah-core"
+
+# M10: the live Anti-Halting Monitor in `command_trace_bridge` shares one
+# `HangDiagnosticEngine` across a session's commands, checks their processes
+# with the engine's inspector, and runs M7's class-1 producer
+# (`AntiHaltingChannel`) for the session.
+[dependencies.ah-hang-diag]
+workspace = true
+
+[dependencies.ah-ipc]
+workspace = true
+
+[dependencies.ah-logging]
+path = "../ah-logging"
+
+[dependencies.ah-notification-routing]
+workspace = true
+
 [dev-dependencies]
+# M10 bridge tests: the prevented-halts derivation the resume-confirmed event
+# feeds, the daemon database `ah agent monitor` reads (and its `sessions`
+# row), and the built `ah` binary.
+ah-analytics = { workspace = true }
+ah-local-db = { workspace = true }
 ah-repo = { workspace = true }
+ah-test-paths = { workspace = true }
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [
@@ -134,18 +159,22 @@ reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
 ] }
 serial_test = "3"
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+  "chrono",
+] }
 tempfile = "3.8"
 tokio-util = { version = "0.7", features = ["compat"] }
 tracing-subscriber = { workspace = true }
 
-[dependencies.ah-core]
-path = "../ah-core"
-
-[dependencies.ah-ipc]
+# The command supervisor's re-exec marker: the live monitor tells the
+# recorded command (the agent) from the commands it runs.
+[dependencies.ah-proc-contain]
 workspace = true
 
-[dependencies.ah-logging]
-path = "../ah-logging"
+[dependencies.ah-proc-inspect]
+workspace = true
 
 [dependencies.ah-recorder]
 path = "../ah-recorder"
@@ -157,6 +186,11 @@ path = "../ah-running-agent"
 # for static-pie agents spawned through the PTY seam.
 [dependencies.ah-static-inject]
 path = "../ah-static-inject"
+
+# Whether the recorded command's image can run with the command-trace shim
+# inserted (macOS dyld), before the recorder injects it.
+[dependencies.exec-image-compat]
+workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
@@ -181,4 +215,8 @@ windows = { version = "0.52", features = [
   # `src/session_watchers/recorder_ingest.rs`.
   "Win32_Foundation",
   "Win32_Storage_FileSystem",
+  # The live Anti-Halting Monitor observes a command's exit (and exit code)
+  # through a process handle where the Windows shim reports no end
+  # (`OpenProcess`, `GetExitCodeProcess`).
+  "Win32_System_Threading",
 ] }

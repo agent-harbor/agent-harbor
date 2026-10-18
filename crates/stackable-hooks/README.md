@@ -182,6 +182,19 @@ binaries located in protected directories (`/bin`, `/usr/bin`, `/sbin`, etc.). T
 means that when your hooked process spawns a child process using a SIP-protected
 binary (e.g., `/bin/cat`, `/usr/bin/env`), the hooks will not propagate to that child.
 
+With SIP disabled those binaries honour `DYLD_*`, but most of them are `arm64e` images
+the kernel runs with pointer authentication enabled, and dyld terminates them rather
+than load an `arm64` library. The propagation hooks never propagate into an image that
+cannot take the libraries (`exec_image_compat`); the shells and plugin hosts (`/bin/bash`,
+`/bin/zsh`, `perl`, …) run with pointer authentication disabled and keep them.
+
+A `#!/usr/bin/env NAME` script (how npm installs Node.js tools) is executed through `NAME`
+directly — `[NAME, script, args…]`, what `env` would run — when `NAME`, found in the
+script's `PATH`, takes the libraries (`env_script_rewrite`): otherwise `/usr/bin/env` would
+stand between the traced process and the interpreter and drop them. Only when that is exactly
+what would happen untraced: the `#!` line as the kernel reads it, no `\r`, an executable script
+on an executable file system, not set-ID; anything else is left alone.
+
 To work around this limitation, set the `AH_SANDBOX_TOOLS_DIR` environment variable
 to point to a directory containing Nix-compiled (non-SIP) equivalents of common
 Unix utilities:

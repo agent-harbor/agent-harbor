@@ -54,9 +54,21 @@ pub struct EngineConfig {
     /// How many processes of the tree L0 classifies when looking for the
     /// process the hang is in.
     pub max_tree_processes: usize,
-    /// EWMA progress scoring parameters.
+    /// EWMA progress scoring parameters (`[anti_halting.timeouts]`
+    /// `ewma_alpha`, `progress_threshold`, `stuck_threshold`).
     pub scoring: ScoringConfig,
+    /// Stack samples required before a stable stack is read as one
+    /// (`[anti_halting.timeouts] stable_stack_samples`, default 3).
+    pub stable_stack_samples: usize,
+    /// Prompt patterns (regular expressions) a command's output is matched
+    /// against, beside the built-in ones (`[anti_halting]
+    /// interactive_patterns`).
+    pub interactive_patterns: Vec<String>,
 }
+
+/// The spec's default number of identical stack samples a stable stack
+/// needs.
+pub const DEFAULT_STABLE_STACK_SAMPLES: usize = 3;
 
 impl Default for EngineConfig {
     fn default() -> Self {
@@ -77,6 +89,8 @@ impl Default for EngineConfig {
             capture_runtime_dumps: true,
             max_tree_processes: DEFAULT_MAX_TREE_PROCESSES,
             scoring: ScoringConfig::default(),
+            stable_stack_samples: DEFAULT_STABLE_STACK_SAMPLES,
+            interactive_patterns: Vec::new(),
         }
     }
 }

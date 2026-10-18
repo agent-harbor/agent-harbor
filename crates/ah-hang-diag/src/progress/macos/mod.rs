@@ -53,10 +53,14 @@ impl ProgressSampler for MacosProgressSampler {
         // rusage is the I/O signal; a refusal there degrades the sample to
         // CPU and syscalls rather than failing it.
         let io_bytes = libproc::resource_usage(pid).map(|usage| usage.io_bytes()).unwrap_or(0);
+        // Two reads: one process's counters only if the pid was not recycled
+        // between them.
+        libproc::ensure_same_process(pid, task.start_time).map_err(sampler_error)?;
         Ok(ProgressSample::builder()
             .cpu_time_us(task.cpu_time_ns() / 1_000)
             .syscall_count(Some(task.total_syscalls()))
             .io_bytes(io_bytes)
+            .process_started_at(task.start_time)
             .build())
     }
 

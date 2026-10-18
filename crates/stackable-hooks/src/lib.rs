@@ -51,6 +51,18 @@ pub fn disable_auto_propagation() {}
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod sip_rewrite;
 
+// `#!/usr/bin/env NAME` scripts run through their interpreter directly, so the
+// propagated libraries reach it (macOS: `/usr/bin/env` cannot take them).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub mod env_script_rewrite;
+
+// Whether an exec target can run with the propagated libraries inserted
+// (macOS: dyld kills a process whose inserted library it cannot load — an
+// arm64e image the kernel runs with pointer authentication enabled, a Node.js
+// single executable application). See `exec_image_compat`.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub use exec_image_compat as image_compat;
+
 // Subprocess spawning hooks for auto-propagation
 // Enabled by default via the `propagation-hooks` feature. An optional
 // `propagation-hooks-env-control` feature gates runtime environment variable

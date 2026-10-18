@@ -1903,9 +1903,83 @@ pub struct TaskExecutor {
     /// the command registry, the execution lease and this executor's identity
     /// in the leases it renews.
     execution_settings: crate::operation_execution::ExecutionSettings,
+    /// The SQLite file this server keeps its sessions (and their agent
+    /// notification queues) in, when it is one. Handed to each session's
+    /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
+    /// organization as `AH_TENANT_ID`: the recorder runs the session's live
+    /// Anti-Halting Monitor and publishes its conclusions to the session's
+    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// have to name this file, not whatever the recorder's environment would
+    /// otherwise default to.
+    session_database_path: Option<PathBuf>,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
+}
+
+// Set on a session's recorder when this server's database is not a SQLite
+// file, so the recorder's live Anti-Halting Monitor publishes nowhere rather
+// than into a default database the session's readers do not open.
+use ah_notification_routing::agent_session_anti_halting::NOTIFICATION_QUEUE_UNAVAILABLE_ENV;
+
+/// The environment that lets a session's recorder publish its live
+/// Anti-Halting Monitor's conclusions to the session's notification queue:
+/// the organization, and the server's session database when it is a file —
+/// or, when it is not, the statement that there is no queue.
+fn anti_halting_recorder_env(
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) -> Vec<(String, String)> {
+    let mut env = vec![("AH_TENANT_ID".to_string(), org_id.to_string())];
+    match session_database {
+        Some(database) => env.push((
+            "AH_DAEMON_DB_PATH".to_string(),
+            database.to_string_lossy().into_owned(),
+        )),
+        None => env.push((
+            NOTIFICATION_QUEUE_UNAVAILABLE_ENV.to_string(),
+            "the server's database is not a SQLite file (PostgreSQL or in memory), and agent \
+             notification queues are kept only in SQLite"
+                .to_string(),
+        )),
+    }
+    env
+}
+
+/// Put [`anti_halting_recorder_env`] into a session's recorder environment,
+/// replacing what an operator's `agent_env_overrides` set for the same
+/// names: the session's organization and database are the session's, and an
+/// override naming another is ignored, with a warning.
+fn apply_anti_halting_recorder_env(
+    env_vars: &mut Vec<(String, String)>,
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) {
+    for (key, value) in anti_halting_recorder_env(session_database, org_id) {
+        env_vars.retain(|(existing, existing_value)| {
+            if *existing != key {
+                return true;
+            }
+            if *existing_value != value {
+                warn!(
+                    key = %key,
+                    overridden = %existing_value,
+                    used = %value,
+                    "An agent environment override names another value for a session-scoped \
+                     variable; the session's own is used"
+                );
+            }
+            false
+        });
+        env_vars.push((key, value));
+    }
+    // A database override is meaningless once the server states there is no
+    // queue, and a "no queue" statement once there is one.
+    if session_database.is_some() {
+        env_vars.retain(|(key, _)| key != NOTIFICATION_QUEUE_UNAVAILABLE_ENV);
+    } else {
+        env_vars.retain(|(key, _)| key != "AH_DAEMON_DB_PATH");
+    }
 }
 
 /// A single tool call the LLM proxy observed in a model response, captured for
@@ -2046,6 +2120,7 @@ impl TaskExecutor {
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
                 crate::config::DEFAULT_OPERATION_EXECUTION_LEASE,
             ),
+            session_database_path: None,
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
@@ -2176,6 +2251,13 @@ impl TaskExecutor {
     /// path failed to place is never run on the hosted server.
     pub fn with_local_execution_allowed(mut self, allowed: bool) -> Self {
         self.local_execution_allowed = allowed;
+        self
+    }
+
+    /// The SQLite file this server keeps its sessions in, when it is one —
+    /// see the `session_database_path` field.
+    pub fn with_session_database(mut self, path: Option<PathBuf>) -> Self {
+        self.session_database_path = path;
         self
     }
 
@@ -2376,6 +2458,7 @@ impl TaskExecutor {
             entitlement_source: Arc::clone(&self.entitlement_source),
             local_execution_allowed: self.local_execution_allowed,
             execution_settings: self.execution_settings.clone(),
+            session_database_path: self.session_database_path.clone(),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -4739,6 +4822,26 @@ impl TaskExecutor {
             child_socket_dir.to_string_lossy().to_string(),
         ));
 
+        // M10: the session's `ah agent record` runs its live Anti-Halting
+        // Monitor (on the bridge the shim in the agent's commands reports to;
+        // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
+        // concluded stall to this session's notification queue. It resolves
+        // that queue the way `ah agent monitor` does — the daemon database
+        // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
+        // names — so it is told this server's database and the session's
+        // organization. The evidence directory follows `--repo` (the
+        // session's workspace) and `[anti_halting]` comes with `--config`.
+        let session_org = internal_session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            self.session_database_path.as_deref(),
+            &session_org,
+        );
+
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
         //   --acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"
@@ -5816,9 +5919,11 @@ impl TaskExecutor {
         });
 
         // Create and start the bridge
-        let config = CommandTraceBridgeConfig {
-            socket_path: socket_path.clone(),
-        };
+        // No Anti-Halting Monitor here: the executor launches every session
+        // through `ah agent record`, whose recorder runs the session's live
+        // monitor on the bridge its shim reports to (this bridge only sees
+        // commands when the recorder does not inject the shim itself).
+        let config = CommandTraceBridgeConfig::new(socket_path.clone());
         let bridge = CommandTraceBridge::start(config, event_tx).await?;
 
         // Store the bridge so it stays alive and can be cleaned up later
@@ -10109,6 +10214,74 @@ fn starting_point_filesystem_snapshot_reference(
 mod tests {
     use super::*;
     use ah_core::agent_executor::AgentProcessOutcome;
+
+    /// M10: the executor hands a session's recorder the organization and the
+    /// session database its live Anti-Halting Monitor publishes to — the
+    /// pair `ah agent monitor` resolves the session's queue from — and only
+    /// the organization when the server's database is not a file another
+    /// process could open.
+    #[test]
+    fn anti_halting_recorder_env_names_the_session_queue() {
+        let env = anti_halting_recorder_env(Some(Path::new("/srv/ah/daemon.sqlite")), "org-7");
+        assert_eq!(
+            env,
+            vec![
+                ("AH_TENANT_ID".to_string(), "org-7".to_string()),
+                (
+                    "AH_DAEMON_DB_PATH".to_string(),
+                    "/srv/ah/daemon.sqlite".to_string()
+                ),
+            ]
+        );
+        let without = anti_halting_recorder_env(None, "org-7");
+        assert_eq!(
+            without[0],
+            ("AH_TENANT_ID".to_string(), "org-7".to_string())
+        );
+        assert_eq!(without.len(), 2);
+        assert_eq!(
+            without[1].0, NOTIFICATION_QUEUE_UNAVAILABLE_ENV,
+            "a server without a SQLite database says there is no queue"
+        );
+
+        // The session's organization and database win over an operator's
+        // overrides, and a stale database override goes with a missing one.
+        let mut env_vars = vec![
+            ("AH_TENANT_ID".to_string(), "org-operator".to_string()),
+            (
+                "AH_DAEMON_DB_PATH".to_string(),
+                "/elsewhere.sqlite".to_string(),
+            ),
+            ("HOME".to_string(), "/home/agent".to_string()),
+        ];
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            Some(Path::new("/srv/ah/daemon.sqlite")),
+            "org-7",
+        );
+        let value = |env: &[(String, String)], key: &str| {
+            env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(value(&env_vars, "AH_TENANT_ID"), ["org-7"]);
+        assert_eq!(
+            value(&env_vars, "AH_DAEMON_DB_PATH"),
+            ["/srv/ah/daemon.sqlite"]
+        );
+        assert_eq!(value(&env_vars, "HOME"), ["/home/agent"]);
+        let mut postgres_env = vec![(
+            "AH_DAEMON_DB_PATH".to_string(),
+            "/home/op/.ah/daemon.sqlite".to_string(),
+        )];
+        apply_anti_halting_recorder_env(&mut postgres_env, None, "org-7");
+        assert!(
+            value(&postgres_env, "AH_DAEMON_DB_PATH").is_empty(),
+            "never another database than the server's"
+        );
+        assert_eq!(
+            value(&postgres_env, NOTIFICATION_QUEUE_UNAVAILABLE_ENV).len(),
+            1
+        );
+    }
 
     /// Existing bookkeeping fixtures own no OS workload. Keep their original
     /// abort-and-join/Drop assertions while adapting to the cooperative handle:

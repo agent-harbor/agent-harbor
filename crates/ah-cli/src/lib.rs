@@ -60,6 +60,8 @@ pub mod implement;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
+/// M10: the live Anti-Halting Monitor of a recorded session.
+pub mod live_anti_halting;
 pub mod login;
 pub mod login_acquisition;
 pub mod logout;

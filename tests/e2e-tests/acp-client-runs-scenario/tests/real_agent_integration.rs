@@ -230,7 +230,7 @@ async fn e2e_m6_codex_real_agent_structural_match() -> Result<()> {
             tokio::time::sleep(Duration::from_secs(5)).await;
 
             // Verify CodexSessionWriter produces compatible output
-            let writer = CodexSessionWriter::default();
+            let writer = CodexSessionWriter::for_forks();
             tracing::info!(
                 "CodexSessionWriter file extension: {}",
                 writer.file_extension()

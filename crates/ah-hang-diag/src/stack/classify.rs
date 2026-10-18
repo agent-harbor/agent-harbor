@@ -268,8 +268,26 @@ pub fn classify_from_window(
     cpu_percent: f32,
     has_futex_wait: bool,
 ) -> (StackClassification, f32) {
+    classify_from_window_with(
+        window,
+        cpu_percent,
+        has_futex_wait,
+        thresholds::MIN_SAMPLES_FOR_CONFIDENCE,
+    )
+}
+
+/// [`classify_from_window`] requiring at least `min_samples` stack samples
+/// before a stable-stack classification is drawn
+/// (`[anti_halting.timeouts] stable_stack_samples`); fewer are
+/// [`StackClassification::Indeterminate`].
+pub fn classify_from_window_with(
+    window: &StackWindow,
+    cpu_percent: f32,
+    has_futex_wait: bool,
+    min_samples: usize,
+) -> (StackClassification, f32) {
     // Check if we have enough samples for classification
-    if window.len() < thresholds::MIN_SAMPLES_FOR_CONFIDENCE {
+    if window.len() < min_samples.max(1) {
         return (StackClassification::Indeterminate, 0.3);
     }
 
@@ -359,6 +377,25 @@ mod tests {
 
     fn make_sample_with_symbol(addr: u64, symbol: &str) -> StackSample {
         StackSample::new(1, vec![StackFrame::with_symbol(addr, symbol)])
+    }
+
+    /// `[anti_halting.timeouts] stable_stack_samples`: a stable stack is read
+    /// only from at least that many samples.
+    #[test]
+    fn test_stable_stack_needs_the_configured_samples() {
+        let mut window = StackWindow::new(10);
+        for _ in 0..3 {
+            window.push(make_sample(&[0x1000, 0x2000, 0x3000]));
+        }
+        assert_eq!(
+            classify_from_window_with(&window, 90.0, false, 3).0,
+            StackClassification::BusyLoop
+        );
+        assert_eq!(
+            classify_from_window_with(&window, 90.0, false, 5).0,
+            StackClassification::Indeterminate,
+            "three samples are not five"
+        );
     }
 
     #[test]

@@ -300,7 +300,7 @@ fn tool_part(
 ///
 /// ```rust
 /// use ah_agents::opencode_session::OpenCodeSessionWriter;
-/// use ah_core::AgentType;
+/// use ah_core::{AgentSessionWriter, AgentType};
 ///
 /// let writer = OpenCodeSessionWriter::new();
 /// assert_eq!(writer.agent_type(), AgentType::OpenCode);

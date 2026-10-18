@@ -94,10 +94,10 @@ impl DiagnosticDepth {
 /// (and the sibling `initial_timeout` reads a bare number as seconds), so a
 /// bare number would be ambiguous and is refused.
 ///
-/// `freeze_before_capture` is not here: freezing the process group is a
-/// Linux cgroup v2 operation of the containment layer, not of the engine.
-/// The spec's `artifacts_dir` is [`AntiHaltingConfig::evidence_dir`] (which
-/// accepts that name too).
+/// `freeze_before_capture` is read but not acted on here: freezing the
+/// process group is a Linux cgroup v2 operation (Agent Notification Channel
+/// M13), and has no macOS counterpart. The spec's `artifacts_dir` is
+/// [`AntiHaltingConfig::evidence_dir`] (which accepts that name too).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DiagnosticsConfig {
@@ -121,6 +121,17 @@ pub struct DiagnosticsConfig {
     /// Persist the evidence bundle of a concluded stall. Default true; when
     /// false the conclusion is reported without a bundle reference.
     pub store_artifacts: bool,
+    /// Where bundles are persisted (`artifacts_dir`). `None` is the default
+    /// `.ah/diagnostics`; [`AntiHaltingSettings::to_monitor_config`] makes it
+    /// the monitor's [`AntiHaltingConfig::evidence_dir`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub artifacts_dir: Option<PathBuf>,
+    /// Freeze the command's process group before capturing evidence
+    /// (`freeze_before_capture`): a Linux cgroup v2 operation, not
+    /// honoured yet (Agent Notification Channel M13) and not applicable on
+    /// macOS; see [`settings_notices`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freeze_before_capture: Option<bool>,
 }
 
 impl Default for DiagnosticsConfig {
@@ -134,6 +145,8 @@ impl Default for DiagnosticsConfig {
             capture_open_fds: true,
             capture_runtime_dumps: true,
             store_artifacts: true,
+            artifacts_dir: None,
+            freeze_before_capture: None,
         }
     }
 }
@@ -305,6 +318,88 @@ pub struct AntiHaltingConfig {
     /// What the diagnostic engine may do (`[anti_halting.diagnostics]`).
     #[serde(default)]
     pub diagnostics: DiagnosticsConfig,
+
+    /// Whether the monitor runs at all (`[anti_halting] enabled`). A
+    /// component that instantiates monitors for live commands starts none
+    /// when this is false. Default: true.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    /// How long a progressing command's deadline is extended by
+    /// (`[anti_halting.timeouts] extension_increment`). `None` is half of
+    /// [`Self::initial_timeout`] (see [`Self::extension_duration`]).
+    #[serde(skip)]
+    pub extension_increment: Option<Duration>,
+
+    /// What a concluded stall's bundle is redacted of beyond the credential
+    /// patterns (`[anti_halting.redaction]`).
+    #[serde(default)]
+    pub redaction: ah_hang_diag::RedactionPolicy,
+
+    /// The output guard's line rate limit, lines per second
+    /// (`[anti_halting.output_guard] line_rate_limit`). Default 1000.
+    #[serde(default = "default_line_rate_limit")]
+    pub line_rate_limit: usize,
+
+    /// How the engine judges progress and reads stacks and prompts
+    /// (`[anti_halting.timeouts]` scoring keys, `[anti_halting]
+    /// interactive_patterns`).
+    #[serde(default)]
+    pub engine_tuning: EngineTuning,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_line_rate_limit() -> usize {
+    ah_output_guard::OutputGuardConfig::default().line_rate_limit
+}
+
+/// The engine knobs `[anti_halting]` sets beside `[anti_halting.diagnostics]`
+/// (`specs/Agent-Anti-Halting.md` § "Progress-Aware Timeouts"). `None` keeps
+/// the engine's own value, which its fixtures are calibrated against.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EngineTuning {
+    /// Progress score at or above which a command is progressing
+    /// (`progress_threshold`, 0–1; the engine's default 0.1).
+    pub progress_threshold: Option<f64>,
+    /// Progress score below which a command is diagnosed rather than given a
+    /// short extension (`stuck_threshold`, 0–1; the engine's default is half
+    /// of `progress_threshold`).
+    pub stuck_threshold: Option<f64>,
+    /// EWMA smoothing factor of the progress score (`ewma_alpha`, 0–1
+    /// exclusive of 0; default 0.3).
+    pub ewma_alpha: Option<f64>,
+    /// Identical stack samples a stable stack needs (`stable_stack_samples`,
+    /// default 3).
+    pub stable_stack_samples: Option<usize>,
+    /// Prompt patterns (regular expressions) beside the built-in ones
+    /// (`interactive_patterns`).
+    pub interactive_patterns: Vec<String>,
+}
+
+impl EngineTuning {
+    /// Apply the valid knobs to `config` (invalid ones are reported by
+    /// [`settings_notices`] and left at the engine's value).
+    pub fn apply(&self, config: &mut ah_hang_diag::EngineConfig) {
+        let unit = |value: &f64| (0.0..=1.0).contains(value);
+        if let Some(threshold) = self.progress_threshold.filter(unit) {
+            config.scoring.progress_threshold = threshold;
+        }
+        if let Some(threshold) = self.stuck_threshold.filter(unit) {
+            config.scoring.stuck_threshold = Some(threshold);
+        }
+        if let Some(alpha) = self.ewma_alpha.filter(|alpha| *alpha > 0.0 && *alpha <= 1.0) {
+            config.scoring.ewma_alpha = alpha;
+        }
+        if let Some(samples) = self.stable_stack_samples.filter(|samples| *samples >= 1) {
+            config.stable_stack_samples = samples;
+            config.scoring.stable_stack_threshold = samples;
+        }
+        config.interactive_patterns = self.interactive_patterns.clone();
+    }
 }
 
 impl Default for AntiHaltingConfig {
@@ -325,6 +420,11 @@ impl Default for AntiHaltingConfig {
             sampling_interval: Duration::from_secs(1),
             evidence_dir: default_evidence_dir(),
             diagnostics: DiagnosticsConfig::default(),
+            enabled: true,
+            extension_increment: None,
+            redaction: ah_hang_diag::RedactionPolicy::default(),
+            line_rate_limit: default_line_rate_limit(),
+            engine_tuning: EngineTuning::default(),
         }
     }
 }
@@ -360,6 +460,11 @@ impl AntiHaltingConfig {
             sampling_interval: Duration::from_secs(1),
             evidence_dir: default_evidence_dir(),
             diagnostics: DiagnosticsConfig::default(),
+            enabled: true,
+            extension_increment: None,
+            redaction: ah_hang_diag::RedactionPolicy::default(),
+            line_rate_limit: default_line_rate_limit(),
+            engine_tuning: EngineTuning::default(),
         }
     }
 
@@ -387,6 +492,11 @@ impl AntiHaltingConfig {
             sampling_interval: Duration::from_secs(2),
             evidence_dir: default_evidence_dir(),
             diagnostics: DiagnosticsConfig::default(),
+            enabled: true,
+            extension_increment: None,
+            redaction: ah_hang_diag::RedactionPolicy::default(),
+            line_rate_limit: default_line_rate_limit(),
+            engine_tuning: EngineTuning::default(),
         }
     }
 
@@ -495,20 +605,55 @@ impl AntiHaltingConfig {
         self
     }
 
-    /// How long a deadline is extended when the command is making progress.
+    /// Enables or disables the monitor (`[anti_halting] enabled`).
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Sets how long a progressing command's deadline is extended by.
+    #[must_use]
+    pub fn with_extension_increment(mut self, increment: Duration) -> Self {
+        self.extension_increment = Some(increment);
+        self
+    }
+
+    /// Sets what concluded stalls' bundles are redacted of.
+    #[must_use]
+    pub fn with_redaction(mut self, redaction: ah_hang_diag::RedactionPolicy) -> Self {
+        self.redaction = redaction;
+        self
+    }
+
+    /// How long a deadline is extended when the command is making progress:
+    /// [`Self::extension_increment`], or half of the initial timeout.
     #[must_use]
     pub fn extension_duration(&self) -> Duration {
-        (self.initial_timeout / 2).max(Duration::from_millis(1))
+        self.extension_increment
+            .unwrap_or(self.initial_timeout / 2)
+            .max(Duration::from_millis(1))
     }
 
     /// Converts this config into an `OutputGuardConfig` for the output guard.
     #[must_use]
     pub fn to_output_guard_config(&self) -> ah_output_guard::OutputGuardConfig {
-        ah_output_guard::OutputGuardConfig::default()
+        let mut config = ah_output_guard::OutputGuardConfig::default()
             .with_max_lines(self.max_output_lines)
             .with_max_bytes(self.max_output_bytes)
             .with_head_lines(self.head_lines)
-            .with_tail_lines(self.tail_lines)
+            .with_tail_lines(self.tail_lines);
+        config.line_rate_limit = self.line_rate_limit;
+        config
+    }
+
+    /// The diagnostic engine's configuration: [`DiagnosticsConfig`] and the
+    /// [`EngineTuning`] knobs.
+    #[must_use]
+    pub fn to_engine_config(&self) -> ah_hang_diag::EngineConfig {
+        let mut config = self.diagnostics.to_engine_config();
+        self.engine_tuning.apply(&mut config);
+        config
     }
 
     /// Converts this config into a `LoopDetectorConfig` for the loop detector.
@@ -523,6 +668,445 @@ impl AntiHaltingConfig {
     pub fn to_stall_detector_config(&self) -> ah_stall_detector::StallDetectorConfig {
         ah_stall_detector::StallDetectorConfig::default().with_stall_timeout(self.stall_timeout)
     }
+}
+
+/// The `[anti_halting]` configuration table as `specs/Agent-Anti-Halting.md`
+/// § "Configuration" writes it — what a live monitor is built from.
+///
+/// [`AntiHaltingConfig`] is the monitor's own runtime configuration; this is
+/// the user-facing shape, mapped onto it by [`Self::to_monitor_config`]:
+///
+/// | Key | Honoured as |
+/// | --- | --- |
+/// | `enabled` | whether live command execution runs monitors at all |
+/// | `interactive_patterns` | prompt patterns beside the engine's built-in ones |
+/// | `[timeouts] base_timeout` | the deadline before the ladder starts (`initial_timeout`), not before `min_runtime_before_stuck_check` |
+/// | `[timeouts] extension_increment` | how far a progressing command's deadline moves |
+/// | `[timeouts] max_extended_timeout` | the last deadline a progressing command is granted |
+/// | `[timeouts] sample_interval` | how often a live monitor is checked |
+/// | `[timeouts] progress_threshold`, `stuck_threshold`, `ewma_alpha`, `stable_stack_samples` | the engine's progress scoring and stack reading ([`EngineTuning`]) |
+/// | `[diagnostics]` | [`DiagnosticsConfig`] (with `artifacts_dir` the evidence directory) |
+/// | `[redaction] redact_private_ips`, `redact_credentials_in_urls`, `custom_patterns`, `sensitive_paths` | [`ah_hang_diag::RedactionPolicy`] |
+/// | `[output_guard] max_lines`, `max_bytes`, `line_rate_limit`, `preview_head_lines`, `preview_tail_lines` | the output guard the monitor feeds |
+///
+/// Every other key is reported by [`settings_notices`] — with the milestone
+/// that will honour it, or why it is refused — never silently accepted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AntiHaltingSettings {
+    /// `[anti_halting] enabled`. Default true.
+    pub enabled: bool,
+    /// `[anti_halting] interactive_patterns`.
+    pub interactive_patterns: Vec<String>,
+    /// `[anti_halting.timeouts]`.
+    pub timeouts: TimeoutSettings,
+    /// `[anti_halting.diagnostics]`.
+    pub diagnostics: DiagnosticsConfig,
+    /// `[anti_halting.redaction]`.
+    pub redaction: ah_hang_diag::RedactionPolicy,
+    /// `[anti_halting.output_guard]`.
+    pub output_guard: OutputGuardSettings,
+}
+
+impl Default for AntiHaltingSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interactive_patterns: Vec::new(),
+            timeouts: TimeoutSettings::default(),
+            diagnostics: DiagnosticsConfig::default(),
+            redaction: ah_hang_diag::RedactionPolicy::default(),
+            output_guard: OutputGuardSettings::default(),
+        }
+    }
+}
+
+/// `[anti_halting.timeouts]` (`specs/Agent-Anti-Halting.md` § "Progress-Aware
+/// Timeouts"), with the spec's defaults. Durations need a unit. The scoring
+/// keys default to the engine's own values (`None`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TimeoutSettings {
+    /// The deadline before diagnosis starts. Default 5 minutes.
+    #[serde(with = "duration_text")]
+    pub base_timeout: Duration,
+    /// The last deadline a progressing command is extended to. Default 30
+    /// minutes.
+    #[serde(with = "duration_text")]
+    pub max_extended_timeout: Duration,
+    /// How far each extension moves the deadline. Default 60 seconds.
+    #[serde(with = "duration_text")]
+    pub extension_increment: Duration,
+    /// How often a live monitor checks its commands. Default 500 ms.
+    #[serde(with = "duration_text")]
+    pub sample_interval: Duration,
+    /// The earliest a command may be diagnosed, however short
+    /// `base_timeout` is (startup false positives). Default 30 seconds.
+    #[serde(with = "duration_text")]
+    pub min_runtime_before_stuck_check: Duration,
+    /// See [`EngineTuning::progress_threshold`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_threshold: Option<f64>,
+    /// See [`EngineTuning::stuck_threshold`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuck_threshold: Option<f64>,
+    /// See [`EngineTuning::ewma_alpha`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ewma_alpha: Option<f64>,
+    /// See [`EngineTuning::stable_stack_samples`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stable_stack_samples: Option<usize>,
+}
+
+impl Default for TimeoutSettings {
+    fn default() -> Self {
+        Self {
+            base_timeout: Duration::from_secs(5 * 60),
+            max_extended_timeout: Duration::from_secs(30 * 60),
+            extension_increment: Duration::from_secs(60),
+            sample_interval: Duration::from_millis(500),
+            min_runtime_before_stuck_check: Duration::from_secs(30),
+            progress_threshold: None,
+            stuck_threshold: None,
+            ewma_alpha: None,
+            stable_stack_samples: None,
+        }
+    }
+}
+
+/// The keys of `[anti_halting.output_guard]` the live monitor's output
+/// guard takes (`specs/Agent-Anti-Halting.md` § "Output Guard"). `None`
+/// keeps the monitor's own value.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutputGuardSettings {
+    /// Lines before the guard redirects (`max_lines`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<usize>,
+    /// Bytes before the guard redirects (`max_bytes`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_bytes: Option<usize>,
+    /// Lines per second (`line_rate_limit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_rate_limit: Option<usize>,
+    /// Head lines kept (`preview_head_lines`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_head_lines: Option<usize>,
+    /// Tail lines kept (`preview_tail_lines`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_tail_lines: Option<usize>,
+}
+
+impl AntiHaltingSettings {
+    /// The monitor configuration these settings select.
+    ///
+    /// The extension budget is expressed the way the monitor counts it: the
+    /// number of `extension_increment`s that fit between the first deadline
+    /// and `max_extended_timeout` (rounded up, so the last extension reaches
+    /// the maximum), none when the maximum is not past it. The first
+    /// deadline is `base_timeout`, but never before
+    /// `min_runtime_before_stuck_check`.
+    #[must_use]
+    pub fn to_monitor_config(&self) -> AntiHaltingConfig {
+        let timeouts = &self.timeouts;
+        let first_deadline = timeouts.base_timeout.max(timeouts.min_runtime_before_stuck_check);
+        let increment = timeouts.extension_increment.max(Duration::from_millis(1));
+        let extensions =
+            timeouts.max_extended_timeout.checked_sub(first_deadline).map_or(0, |headroom| {
+                headroom.as_nanos().div_ceil(increment.as_nanos())
+            });
+        let mut config = AntiHaltingConfig::default()
+            .with_enabled(self.enabled)
+            .with_initial_timeout(first_deadline)
+            .with_extension_increment(increment)
+            .with_max_timeout_extensions(u32::try_from(extensions).unwrap_or(u32::MAX))
+            .with_sampling_interval(timeouts.sample_interval.max(Duration::from_millis(10)))
+            .with_diagnostics(self.diagnostics.clone())
+            .with_redaction(self.redaction.clone());
+        if let Some(dir) = &self.diagnostics.artifacts_dir {
+            config = config.with_evidence_dir(dir.clone());
+        }
+        config.engine_tuning = EngineTuning {
+            progress_threshold: timeouts.progress_threshold,
+            stuck_threshold: timeouts.stuck_threshold,
+            ewma_alpha: timeouts.ewma_alpha,
+            stable_stack_samples: timeouts.stable_stack_samples,
+            interactive_patterns: self.interactive_patterns.clone(),
+        };
+        let guard = &self.output_guard;
+        if let Some(lines) = guard.max_lines.filter(|lines| *lines > 0) {
+            config.max_output_lines = lines;
+        }
+        if let Some(bytes) = guard.max_bytes.filter(|bytes| *bytes > 0) {
+            config.max_output_bytes = bytes;
+        }
+        if let Some(rate) = guard.line_rate_limit.filter(|rate| *rate > 0) {
+            config.line_rate_limit = rate;
+        }
+        if let Some(lines) = guard.preview_head_lines {
+            config.head_lines = lines;
+        }
+        if let Some(lines) = guard.preview_tail_lines {
+            config.tail_lines = lines;
+        }
+        config
+    }
+}
+
+/// How loudly a [`SettingsNotice`] is to be said.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    /// The key is set and not honoured, or its value is unusable.
+    Warn,
+    /// The key does not apply on this platform.
+    Debug,
+}
+
+/// A key of `[anti_halting]` that is set but not (fully) honoured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsNotice {
+    /// The key, dotted under `anti_halting` (`process_timeouts`,
+    /// `redaction.enabled`).
+    pub key: String,
+    /// What happens to it, and which milestone honours it.
+    pub message: String,
+    /// How loudly to say it.
+    pub level: NoticeLevel,
+}
+
+/// Tables of `[anti_halting]` owned by later milestones, and who owns them.
+const DEFERRED_TABLES: &[(&str, &str)] = &[
+    (
+        "process_timeouts",
+        "Agent Notification Channel M11 (milestones/2026-09-26-Agent-Notification-Channel.milestones.org) \
+         honours it; every conclusion is delivered on the notification queue until then",
+    ),
+    (
+        "interactive_background",
+        "Agent Notification Channel M11 honours it (background process management)",
+    ),
+    (
+        "process_grouping",
+        "Agent Notification Channel M11 honours it (process containment)",
+    ),
+    (
+        "loop_detector",
+        "Agent Notification Channel M12 honours it (the loop detector's runtime wiring)",
+    ),
+    (
+        "thinking_stall",
+        "Agent Notification Channel M12 honours it (the thinking-stall detector's runtime wiring)",
+    ),
+    (
+        "diagnostic_agent",
+        "no milestone implements the diagnostic agent yet (milestones/Agent-Anti-Halting.status.md \
+         names none)",
+    ),
+];
+
+/// The keys each honoured table models.
+const TIMEOUT_KEYS: &[&str] = &[
+    "base_timeout",
+    "max_extended_timeout",
+    "extension_increment",
+    "sample_interval",
+    "min_runtime_before_stuck_check",
+    "progress_threshold",
+    "stuck_threshold",
+    "ewma_alpha",
+    "stable_stack_samples",
+];
+const DIAGNOSTICS_KEYS: &[&str] = &[
+    "level",
+    "budget",
+    "stack_samples",
+    "stack_sample_window",
+    "capture_network",
+    "capture_open_fds",
+    "capture_runtime_dumps",
+    "store_artifacts",
+    "artifacts_dir",
+    "freeze_before_capture",
+];
+const REDACTION_KEYS: &[&str] = &[
+    "redact_private_ips",
+    "redact_credentials_in_urls",
+    "custom_patterns",
+    "sensitive_paths",
+    "enabled",
+    "redact_env_vars",
+];
+const OUTPUT_GUARD_KEYS: &[&str] = &[
+    "max_lines",
+    "max_bytes",
+    "line_rate_limit",
+    "preview_head_lines",
+    "preview_tail_lines",
+];
+/// `[anti_halting.output_guard]` keys the guard's redirection and retention
+/// own (Agent-Anti-Halting M23); the live monitor only observes output.
+const OUTPUT_GUARD_DEFERRED_KEYS: &[&str] = &[
+    "enabled",
+    "output_dir",
+    "warn_patterns",
+    "immediate_redirect_patterns",
+    "retention_hours",
+    "max_total_size",
+];
+
+/// What `table` (the resolved `[anti_halting]` table) sets that is not
+/// honoured, or is unusable — for the caller to say once. Keys the spec
+/// gives to a later milestone name it; refused values say why; unknown keys
+/// and invalid values (thresholds outside 0–1, patterns that are not regular
+/// expressions) are reported and left at their defaults.
+#[must_use]
+pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
+    let mut notices = Vec::new();
+    let Some(table) = table.as_object() else {
+        return notices;
+    };
+    let warn = |key: String, message: String| SettingsNotice {
+        key,
+        message,
+        level: NoticeLevel::Warn,
+    };
+    let invalid_regex = |value: &serde_json::Value| {
+        value.as_str().is_some_and(|pattern| regex::Regex::new(pattern).is_err())
+    };
+    for (key, value) in table {
+        let normalized = key.replace('-', "_");
+        match normalized.as_str() {
+            "enabled" => {}
+            "interactive_patterns" => {
+                for pattern in value.as_array().into_iter().flatten() {
+                    if invalid_regex(pattern) {
+                        notices.push(warn(
+                            "interactive_patterns".into(),
+                            format!("{pattern} is not a valid regular expression and is ignored"),
+                        ));
+                    }
+                }
+            }
+            "timeouts" | "diagnostics" | "redaction" | "output_guard" => {
+                let known: &[&str] = match normalized.as_str() {
+                    "timeouts" => TIMEOUT_KEYS,
+                    "diagnostics" => DIAGNOSTICS_KEYS,
+                    "redaction" => REDACTION_KEYS,
+                    _ => OUTPUT_GUARD_KEYS,
+                };
+                for (inner, inner_value) in value.as_object().into_iter().flatten() {
+                    let inner_normalized = inner.replace('-', "_");
+                    let dotted = format!("{normalized}.{inner_normalized}");
+                    if normalized == "output_guard"
+                        && OUTPUT_GUARD_DEFERRED_KEYS.contains(&inner_normalized.as_str())
+                    {
+                        notices.push(warn(
+                            dotted,
+                            "is not honoured: the output guard's redirection and retention are \
+                             Agent-Anti-Halting M23's (milestones/Agent-Anti-Halting.status.md); \
+                             the live monitor only observes command output"
+                                .into(),
+                        ));
+                        continue;
+                    }
+                    if !known.contains(&inner_normalized.as_str()) {
+                        notices.push(warn(
+                            dotted,
+                            "is not an [anti_halting] key and is ignored".into(),
+                        ));
+                        continue;
+                    }
+                    match dotted.as_str() {
+                        "timeouts.progress_threshold" | "timeouts.stuck_threshold" => {
+                            if !inner_value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)) {
+                                notices.push(warn(
+                                    dotted,
+                                    format!("{inner_value} is not a score between 0 and 1; the engine's default is used"),
+                                ));
+                            }
+                        }
+                        "timeouts.ewma_alpha" => {
+                            if !inner_value.as_f64().is_some_and(|v| v > 0.0 && v <= 1.0) {
+                                notices.push(warn(
+                                    dotted,
+                                    format!("{inner_value} is not a smoothing factor in (0, 1]; the engine's default is used"),
+                                ));
+                            }
+                        }
+                        "timeouts.stable_stack_samples" => {
+                            if inner_value.as_u64().is_none_or(|v| v < 1) {
+                                notices.push(warn(
+                                    dotted,
+                                    format!("{inner_value} is not a positive sample count; the engine's default is used"),
+                                ));
+                            }
+                        }
+                        "diagnostics.freeze_before_capture" => {
+                            notices.push(if cfg!(target_os = "linux") {
+                                warn(
+                                    dotted,
+                                    "is not honoured yet: freezing the process group is a cgroup v2 \
+                                     operation Agent Notification Channel M13 adds"
+                                        .into(),
+                                )
+                            } else {
+                                SettingsNotice {
+                                    key: dotted,
+                                    message: "does not apply on this platform (a Linux cgroup v2 \
+                                              operation); evidence is captured without freezing"
+                                        .into(),
+                                    level: NoticeLevel::Debug,
+                                }
+                            });
+                        }
+                        "redaction.enabled" => {
+                            if inner_value.as_bool() == Some(false) {
+                                notices.push(warn(
+                                    dotted,
+                                    "= false is refused: evidence is always redacted before it is \
+                                     stored (specs/Agent-Anti-Halting.md § \"Evidence Redaction Policy\")"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        "redaction.redact_env_vars" => {
+                            if inner_value.as_bool() == Some(false) {
+                                notices.push(warn(
+                                    dotted,
+                                    "= false has no effect: evidence bundles never capture process \
+                                     environments, and secret-named NAME=value assignments in \
+                                     command lines are always redacted"
+                                        .into(),
+                                ));
+                            }
+                        }
+                        "redaction.custom_patterns" => {
+                            for custom in inner_value.as_array().into_iter().flatten() {
+                                if custom.get("pattern").is_none_or(invalid_regex) {
+                                    notices.push(warn(
+                                        dotted.clone(),
+                                        format!("{custom} has no valid `pattern` regular expression and is ignored"),
+                                    ));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            other => match DEFERRED_TABLES.iter().find(|(table, _)| *table == other) {
+                Some((_, owner)) => notices.push(warn(
+                    other.to_string(),
+                    format!("is not honoured yet: {owner}"),
+                )),
+                None => notices.push(warn(
+                    other.to_string(),
+                    "is not an [anti_halting] key and is ignored".into(),
+                )),
+            },
+        }
+    }
+    notices
 }
 
 /// Module for humantime-based serialization of Duration.
@@ -675,6 +1259,214 @@ mod tests {
         )
         .expect("de");
         assert_eq!(round_trip, DiagnosticsConfig::default());
+    }
+
+    /// The spec's `[anti_halting]` table loads with the spec's defaults and
+    /// maps onto the monitor: `base_timeout` is the deadline, the extensions
+    /// between it and `max_extended_timeout` are counted in
+    /// `extension_increment`s, `artifacts_dir` is the evidence directory and
+    /// `redact_private_ips` the redaction policy; M11's
+    /// `[anti_halting.process_timeouts]` and the keys this does not model are
+    /// accepted and ignored.
+    #[test]
+    fn test_anti_halting_settings_follow_the_spec() {
+        let defaults = AntiHaltingSettings::default().to_monitor_config();
+        assert!(defaults.enabled);
+        assert_eq!(defaults.initial_timeout, Duration::from_secs(300));
+        assert_eq!(defaults.extension_duration(), Duration::from_secs(60));
+        assert_eq!(
+            defaults.max_timeout_extensions, 25,
+            "5m + 25 × 60s = the spec's 30m maximum"
+        );
+        assert_eq!(defaults.sampling_interval, Duration::from_millis(500));
+        assert_eq!(defaults.evidence_dir, PathBuf::from(DEFAULT_EVIDENCE_DIR));
+        assert!(!defaults.redaction.redact_private_ips);
+        assert!(defaults.redaction.redact_credentials_in_urls);
+        let engine_defaults = defaults.to_engine_config();
+        let calibrated = ah_hang_diag::EngineConfig::default();
+        assert_eq!(
+            engine_defaults.scoring.progress_threshold,
+            calibrated.scoring.progress_threshold
+        );
+        assert_eq!(
+            engine_defaults.stable_stack_samples,
+            calibrated.stable_stack_samples
+        );
+
+        let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "enabled": false,
+            "interactive_patterns": ["Deploy to production\\?"],
+            "process_timeouts": { "mode": "auto_background", "initial_timeout": "60s" },
+            "timeouts": {
+                "base_timeout": "2s",
+                "max_extended_timeout": "5s",
+                "extension_increment": "2s",
+                "sample_interval": "100ms",
+                "min_runtime_before_stuck_check": "0s",
+                "progress_threshold": 0.4,
+                "stuck_threshold": 0.2,
+                "ewma_alpha": 0.6,
+                "stable_stack_samples": 5
+            },
+            "diagnostics": { "budget": "3s", "artifacts_dir": "/var/tmp/ah-evidence", "freeze_before_capture": true },
+            "redaction": {
+                "enabled": true,
+                "redact_private_ips": true,
+                "redact_credentials_in_urls": false,
+                "custom_patterns": [{ "pattern": "acct-[0-9]{6}", "replacement": "[ACCOUNT]" }],
+                "sensitive_paths": ["vault/"]
+            },
+            "output_guard": { "max_lines": 500, "max_bytes": 4096, "line_rate_limit": 50, "preview_head_lines": 3, "preview_tail_lines": 2 }
+        }))
+        .expect("the spec's table loads");
+        let config = settings.to_monitor_config();
+        assert!(!config.enabled);
+        assert_eq!(config.initial_timeout, Duration::from_secs(2));
+        assert_eq!(config.extension_duration(), Duration::from_secs(2));
+        assert_eq!(config.max_timeout_extensions, 2, "ceil(3s / 2s)");
+        assert_eq!(config.sampling_interval, Duration::from_millis(100));
+        assert_eq!(config.diagnostics.budget, Duration::from_secs(3));
+        assert_eq!(config.diagnostics.freeze_before_capture, Some(true));
+        assert_eq!(config.evidence_dir, PathBuf::from("/var/tmp/ah-evidence"));
+        // The engine: progress scoring, stack reading and prompts.
+        let engine = config.to_engine_config();
+        assert_eq!(engine.scoring.progress_threshold, 0.4);
+        assert_eq!(engine.scoring.stuck_threshold, Some(0.2));
+        assert_eq!(engine.scoring.ewma_alpha, 0.6);
+        assert_eq!(engine.stable_stack_samples, 5);
+        assert_eq!(engine.scoring.stable_stack_threshold, 5);
+        assert_eq!(engine.interactive_patterns, ["Deploy to production\\?"]);
+        // Redaction.
+        assert!(config.redaction.redact_private_ips);
+        assert!(!config.redaction.redact_credentials_in_urls);
+        // An account id no built-in pattern knows is redacted by the custom
+        // pattern; URL credentials are kept when that pattern is turned off.
+        assert_eq!(
+            ah_hang_diag::evidence::redact_text(
+                "deploy acct-123456 https://u:p@h/x",
+                &config.redaction
+            ),
+            "deploy [ACCOUNT] https://u:p@h/x"
+        );
+        assert!(ah_hang_diag::evidence::looks_like_secret_path_with(
+            "/srv/vault/token",
+            &config.redaction
+        ));
+        // The output guard the monitor feeds.
+        let guard = config.to_output_guard_config();
+        assert_eq!(
+            (guard.max_lines, guard.max_bytes, guard.line_rate_limit),
+            (500, 4096, 50)
+        );
+        assert_eq!((guard.head_lines, guard.tail_lines), (3, 2));
+
+        // A command is never diagnosed before the minimum runtime, however
+        // short the base timeout.
+        let early: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "timeouts": { "base_timeout": "2s", "min_runtime_before_stuck_check": "30s", "max_extended_timeout": "90s", "extension_increment": "30s" }
+        }))
+        .expect("loads");
+        let early = early.to_monitor_config();
+        assert_eq!(early.initial_timeout, Duration::from_secs(30));
+        assert_eq!(early.max_timeout_extensions, 2, "30s + 2 × 30s = 90s");
+
+        let no_headroom: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "timeouts": { "base_timeout": "10m", "max_extended_timeout": "5m" }
+        }))
+        .expect("loads");
+        assert_eq!(no_headroom.to_monitor_config().max_timeout_extensions, 0);
+
+        let bare: Result<AntiHaltingSettings, _> =
+            serde_json::from_value(serde_json::json!({ "timeouts": { "base_timeout": 30 } }));
+        assert!(bare.is_err(), "a bare number is ambiguous and refused");
+
+        // Out-of-range knobs keep the engine's value.
+        let wild: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "timeouts": { "progress_threshold": 3.0, "ewma_alpha": 0.0, "stable_stack_samples": 0 }
+        }))
+        .expect("loads");
+        let wild = wild.to_monitor_config().to_engine_config();
+        assert_eq!(
+            wild.scoring.progress_threshold,
+            calibrated.scoring.progress_threshold
+        );
+        assert_eq!(wild.scoring.ewma_alpha, calibrated.scoring.ewma_alpha);
+        assert_eq!(wild.stable_stack_samples, calibrated.stable_stack_samples);
+    }
+
+    /// Every key of `[anti_halting]` that is set and not honoured is
+    /// reported, with the milestone that honours it or why it is refused;
+    /// honoured keys and harmless values are not.
+    #[test]
+    fn test_unhonoured_anti_halting_keys_are_reported() {
+        let notices = settings_notices(&serde_json::json!({
+            "enabled": true,
+            "interactive_patterns": ["ok", "(unclosed"],
+            "process_timeouts": { "mode": "monitor" },
+            "interactive_background": { "enabled": true },
+            "process_grouping": { "linux_use_cgroup_v2": true },
+            "loop_detector": { "enabled": true },
+            "thinking_stall": { "enabled": true },
+            "diagnostic_agent": { "enabled": true },
+            "timeouts": { "base_timeout": "5m", "stuck_threshold": 2.0, "warp_factor": 9 },
+            "diagnostics": { "level": "auto", "freeze_before_capture": true },
+            "redaction": {
+                "enabled": false,
+                "redact_env_vars": false,
+                "custom_patterns": [{ "pattern": "[", "replacement": "x" }, { "pattern": "ok", "replacement": "x" }]
+            },
+            "output_guard": { "max_lines": 10, "output_dir": ".ah/output", "retention_hours": 24 },
+            "frobnicate": true
+        }));
+        let said = |key: &str, needle: &str| {
+            notices
+                .iter()
+                .any(|notice| notice.key == key && notice.message.contains(needle))
+        };
+        assert!(said("process_timeouts", "M11"), "{notices:#?}");
+        assert!(said("interactive_background", "M11"));
+        assert!(said("process_grouping", "M11"));
+        assert!(said("loop_detector", "M12"));
+        assert!(said("thinking_stall", "M12"));
+        assert!(said("diagnostic_agent", "no milestone"));
+        assert!(said("interactive_patterns", "(unclosed"));
+        assert!(said("timeouts.stuck_threshold", "between 0 and 1"));
+        assert!(said("timeouts.warp_factor", "not an [anti_halting] key"));
+        assert!(said("redaction.enabled", "refused"));
+        assert!(said("redaction.redact_env_vars", "no effect"));
+        assert!(said("redaction.custom_patterns", "\"["));
+        assert!(said("output_guard.output_dir", "M23"));
+        assert!(said("output_guard.retention_hours", "M23"));
+        assert!(said("frobnicate", "not an [anti_halting] key"));
+        let freeze = notices
+            .iter()
+            .find(|notice| notice.key == "diagnostics.freeze_before_capture")
+            .expect("freeze_before_capture is reported");
+        if cfg!(target_os = "linux") {
+            assert!(freeze.message.contains("M13") && freeze.level == NoticeLevel::Warn);
+        } else {
+            assert_eq!(freeze.level, NoticeLevel::Debug, "not applicable here");
+        }
+        for honoured in [
+            "enabled",
+            "timeouts.base_timeout",
+            "diagnostics.level",
+            "output_guard.max_lines",
+        ] {
+            assert!(
+                !notices.iter().any(|notice| notice.key == honoured),
+                "{honoured}: {notices:#?}"
+            );
+        }
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|notice| notice.key == "redaction.custom_patterns")
+                .count(),
+            1,
+            "only the invalid pattern"
+        );
+        assert!(settings_notices(&serde_json::json!({})).is_empty());
     }
 
     #[test]

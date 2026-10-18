@@ -769,10 +769,12 @@ fn wrap_agent_command_with_prompt_stdin(
     args: Vec<String>,
     prompt_file: &Path,
 ) -> (String, Vec<String>) {
+    // The shared Unix stdin-prompt script: it also marks the agent it runs
+    // with its own pid, so the agent — not this `sh -c` — is what a live
+    // Anti-Halting Monitor takes the agent's commands to be started by.
     let mut wrapped = vec![
         "-c".to_string(),
-        r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#
-            .to_string(),
+        ah_agents::prompt_stdin::PROMPT_STDIN_WRAPPER_SCRIPT.to_string(),
         "ah-agent-stdin-prompt".to_string(),
         prompt_file.display().to_string(),
         binary,

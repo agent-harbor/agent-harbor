@@ -75,8 +75,9 @@ use serde_json::{Value, json};
 use super::installed_version::{self, claude_on_path};
 use super::session_store::ClaudeSessionStore;
 
-/// How long the resumed `claude` may run. Loading even a large transcript
-/// takes seconds; the endpoint answers at once.
+/// How long the resumed `claude` may run before it is killed and the
+/// verification fails ([`ClaudeVerifyError::TimedOut`]). Loading even a large
+/// transcript takes seconds; the endpoint answers at once.
 pub const CLAUDE_VERIFY_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// How long `claude --help` (the hardening-flag probe) may take.
@@ -197,7 +198,15 @@ pub enum ClaudeVerifyError {
         source: std::io::Error,
     },
 
-    #[error("`{}` did not finish within {}s", .binary.display(), .timeout.as_secs())]
+    /// The resumed `claude` ran past the timeout (a Claude Code that hangs
+    /// on resume, as 2.1.195 does on a session with an assistant record that
+    /// lacks `message.model`); it was killed.
+    #[error(
+        "`{}` did not finish resuming the session within {}s, so it was stopped; the session is \
+         not verified",
+        .binary.display(),
+        .timeout.as_secs()
+    )]
     TimedOut { binary: PathBuf, timeout: Duration },
 
     #[error(
@@ -1544,6 +1553,76 @@ mod tests {
         );
         assert!(err.to_string().contains("ANTHROPIC_BASE_URL"), "{err}");
         assert!(!ran.exists(), "nothing was run");
+    }
+
+    /// A `claude` that never finishes resuming (Claude Code 2.1.195 on a
+    /// session with an assistant record that lacks `message.model`) is killed
+    /// at the timeout, and the verification fails saying so, instead of
+    /// hanging `ah session migrate --verify`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_hanging_claude_is_killed_at_the_timeout_and_fails_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let bytes = [
+            entry("user", json!("FIRST prompt")),
+            entry("assistant", json!([{"type": "text", "text": "LAST reply"}])),
+        ]
+        .join("\n");
+        let request = ClaudeVerifyRequest {
+            session_bytes: bytes.as_bytes(),
+            session_id: "11111111-2222-4333-8444-555555555555",
+            cwd: &cwd,
+        };
+        let pid_file = dir.path().join("hanging.pid");
+        // `exec`: the process ah spawned is the one that hangs.
+        let hanging = stand_in(
+            dir.path(),
+            "hanging",
+            &format!("echo $$ > '{}'; exec sleep 600", pid_file.display()),
+        );
+        let timeout = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let err = verify_claude_resume_checked(&hanging, request, timeout, None)
+            .await
+            .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "returned at the timeout, not when the child finished: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(err, ClaudeVerifyError::TimedOut { timeout: t, .. } if t == timeout),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("within 2s") && message.contains("stopped"),
+            "{message}"
+        );
+        assert!(message.contains("not verified"), "{message}");
+
+        // The hanging child was killed: gone, or a zombie awaiting its reaper.
+        let pid = std::fs::read_to_string(&pid_file).expect("the stand-in ran");
+        let pid = pid.trim();
+        assert!(!pid.is_empty(), "vacuity guard: the stand-in wrote its pid");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .expect("run ps");
+            let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+            if stat.is_empty() || stat.starts_with('Z') {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the hanging claude (pid {pid}, state {stat}) is still running"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     #[test]

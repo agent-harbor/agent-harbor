@@ -793,15 +793,16 @@ impl ProductionResumeMachinery {
 /// Additional writers (e.g. the test-only mock-agent writer) are layered on via
 /// [`ProductionResumeMachinery::register_writer`].
 fn register_default_writers(forker: &mut SessionForker) {
-    // Stamped with the resumed session's Claude Code version, else the
-    // installed one (`ClaudeCodeSessionWriter::for_forks`); never a placeholder.
+    // Stamped with the resumed session's Claude Code version (Codex
+    // `cli_version`), else the installed one (`for_forks`); never a
+    // placeholder.
     forker.register_writer(
         AgentType::ClaudeCode,
         Arc::new(ah_agents::ClaudeCodeSessionWriter::for_forks()),
     );
     forker.register_writer(
         AgentType::Codex,
-        Arc::new(ah_agents::CodexSessionWriter::default()),
+        Arc::new(ah_agents::CodexSessionWriter::for_forks()),
     );
     forker.register_writer(
         AgentType::Goose,
