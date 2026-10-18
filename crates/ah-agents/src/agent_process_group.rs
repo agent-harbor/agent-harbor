@@ -382,8 +382,8 @@ mod unix {
             {
                 // Darwin refuses to signal a zombie (ESRCH).
                 // SAFETY: signal 0 only probes.
-                unsafe { libc::kill(pid, 0) == 0 }
-                || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+                let signalled = unsafe { libc::kill(pid, 0) } == 0;
+                signalled || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
             }
         }
 
