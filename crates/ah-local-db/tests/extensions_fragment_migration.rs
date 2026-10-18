@@ -18,8 +18,13 @@
 //! to exist before the upgrade; after it, no row the migration should move is
 //! still named `extras`.
 //!
+//! On PostgreSQL a legacy row left behind is reported with `RAISE WARNING`;
+//! a second test asserts the warning is raised for that case and only then,
+//! reading it where sqlx relays server notices (a `tracing` event).
+//!
 //! No mocks: real SQLite files and the ephemeral PostgreSQL the `just test-*`
-//! recipes provide (`DATABASE_URL`).
+//! recipes provide (`DATABASE_URL`). The warning capture is a `tracing` layer
+//! observing sqlx's real notice handling, not a stand-in for it.
 
 #[path = "support/test_log.rs"]
 mod test_log;
@@ -367,4 +372,177 @@ async fn test_extensions_fragment_migration_renames_stored_fragments() {
         .execute(&mut admin_connection)
         .await
         .expect("drop database");
+}
+
+/// The PostgreSQL server notices sqlx relays while a capture is installed.
+///
+/// sqlx turns every `NoticeResponse` into a `tracing` event with target
+/// `sqlx::postgres::notice`, at the level of its severity (`WARNING` → `WARN`)
+/// and with the notice text as its `message` field
+/// (`sqlx-postgres` `PgStream::recv`). That is the only place a `RAISE WARNING`
+/// from a migration surfaces, so the test listens there rather than adding a
+/// side channel to the migration under test.
+#[derive(Clone, Default)]
+struct PgWarnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl PgWarnings {
+    /// Take everything captured so far, leaving the buffer empty.
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().expect("warning buffer"))
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PgWarnings {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _context: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let metadata = event.metadata();
+        if metadata.target() != "sqlx::postgres::notice"
+            || *metadata.level() != tracing::Level::WARN
+        {
+            return;
+        }
+        struct Message(Option<String>);
+        impl tracing::field::Visit for Message {
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                if field.name() == "message" {
+                    self.0 = Some(value.to_owned());
+                }
+            }
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" && self.0.is_none() {
+                    self.0 = Some(format!("{value:?}"));
+                }
+            }
+        }
+        let mut message = Message(None);
+        event.record(&mut message);
+        if let Some(text) = message.0 {
+            self.0.lock().expect("warning buffer").push(text);
+        }
+    }
+}
+
+/// The prefix of the migration's own warning (`RAISE WARNING 'extensions
+/// fragment: …'`), so a notice from any other migration is not mistaken for it.
+const LEFT_BEHIND_WARNING: &str = "extensions fragment: ";
+
+/// Upgrade a fresh PostgreSQL database holding `seeds` across the rename and
+/// return the warnings this migration raised doing it, plus the rows after.
+async fn pg_upgrade_warnings(
+    admin: &PgConnectOptions,
+    admin_connection: &mut sqlx::PgConnection,
+    warnings: &PgWarnings,
+    seeds: &[Seed],
+) -> (Vec<String>, Vec<FragmentRow>) {
+    let database = format!("extensions_fragment_warn_{}", uuid::Uuid::new_v4().simple());
+    sqlx::query(&format!("CREATE DATABASE {database}"))
+        .execute(&mut *admin_connection)
+        .await
+        .expect("create database");
+    let options = admin.clone().database(&database);
+    let mut connection = options.connect().await.expect("connect");
+    run_postgres_migrations(
+        &mut connection,
+        &migrations_before(&POSTGRES_MIGRATOR, VERSION),
+    )
+    .await
+    .expect("apply the migrations before the rename");
+    for seed in seeds {
+        let statement = insert_statement(seed);
+        sqlx::query(&statement).execute(&mut connection).await.expect(&statement);
+    }
+    // Only what the rename (and anything after it) raises is under test.
+    warnings.take();
+    run_postgres_migrations(&mut connection, &POSTGRES_MIGRATOR)
+        .await
+        .expect("upgrade postgres");
+    let raised: Vec<String> = warnings
+        .take()
+        .into_iter()
+        .filter(|w| w.starts_with(LEFT_BEHIND_WARNING))
+        .collect();
+    let pg_url = options.to_url_lossy();
+    let mut any = AnyConnection::connect(pg_url.as_str()).await.expect("connect as any");
+    let after = rows(&mut any).await;
+    any.close().await.expect("close");
+    connection.close().await.expect("close");
+    sqlx::query(&format!("DROP DATABASE {database} WITH (FORCE)"))
+        .execute(&mut *admin_connection)
+        .await
+        .expect("drop database");
+    (raised, after)
+}
+
+/// Regression (Enabled-Practices EP1 review): the PostgreSQL migration leaves a
+/// legacy `extras` row in place when its key already has an `extensions`
+/// fragment, and that row is never read again — so the operator must be told.
+/// The `RAISE WARNING` naming how many were left is emitted when there are such
+/// rows, and not when every legacy row could be moved.
+///
+/// Vacuity guards: the warning case runs first in the same capture, so the "no
+/// warning" case cannot pass merely because nothing was captured; and each case
+/// checks the rows it expects to be left behind (one, then none).
+#[tokio::test]
+async fn test_extensions_fragment_migration_warns_of_legacy_rows_left_behind() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    sqlx::any::install_default_drivers();
+    let mut log = TestLog::new("extensions-fragment-migration-warning");
+    let warnings = PgWarnings::default();
+    // Thread-scoped: `#[tokio::test]` runs on a current-thread runtime, so
+    // every connection future of this test is polled on this thread.
+    let _capture =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+
+    let admin_url = std::env::var("DATABASE_URL").expect(
+        "DATABASE_URL must name the ephemeral PostgreSQL the `just test-*` recipes provide; \
+         refusing a vacuous pass",
+    );
+    let admin = PgConnectOptions::from_str(&admin_url).expect("parse DATABASE_URL");
+    let mut admin_connection = admin.connect().await.expect("connect admin");
+
+    // The conflicting `workspace/ws_A` legacy row is the one left behind.
+    let all = seeds();
+    let (raised, after) = pg_upgrade_warnings(&admin, &mut admin_connection, &warnings, &all).await;
+    log.record(format!(
+        "with a conflicting legacy row: {raised:#?}\n{after:#?}"
+    ));
+    assert_eq!(
+        after.iter().filter(|r| r.2 == "extras").count(),
+        1,
+        "vacuity: exactly one legacy row is left behind"
+    );
+    assert_eq!(
+        raised.len(),
+        1,
+        "the left-behind legacy row is reported once; got {raised:?}"
+    );
+    assert!(
+        raised[0].contains("1 legacy extras fragment(s) were left unchanged"),
+        "the warning names how many rows were left: {raised:?}"
+    );
+
+    // Without it every legacy row moves, and nothing is reported.
+    let movable: Vec<Seed> = seeds()
+        .into_iter()
+        .filter(|s| !(s.scope == "workspace" && s.key == "ws_A" && s.name == "extras"))
+        .collect();
+    assert_eq!(movable.len(), all.len() - 1, "vacuity: one seed is dropped");
+    let (raised, after) =
+        pg_upgrade_warnings(&admin, &mut admin_connection, &warnings, &movable).await;
+    log.record(format!(
+        "without a conflicting legacy row: {raised:#?}\n{after:#?}"
+    ));
+    assert_eq!(
+        after.iter().filter(|r| r.2 == "extras").count(),
+        0,
+        "vacuity: every legacy row moved"
+    );
+    assert!(
+        raised.is_empty(),
+        "no warning when no legacy row is left behind; got {raised:?}"
+    );
 }

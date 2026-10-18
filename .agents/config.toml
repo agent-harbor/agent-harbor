@@ -162,33 +162,34 @@ include = ["specs/Manager-Agent/**", "crates/ah-manager-agent/**"]
 header = "Manager Agent Specifications and Implementation"
 format = "markdown"
 
-# ── Per-role Extras (EX14) ────────────────────────────────────────────────────
+# ── Per-role Extensions (EX14) ────────────────────────────────────────────────
 #
-# A ROLE — a review role or a session-loop sub-agent — carries its own Extra
+# A ROLE — a review role or a session-loop sub-agent — carries its own Extension
 # set, unioned with (and overridable against) the task's session-affecting
-# Extras. Each role's effective set is
+# Extensions. Each role's effective set is
 #   UNION(task session-affecting set, role set) \ role.without
-# and only `affects_sessions = true` Extras are eligible per-role (a
-# [[ui_plugins]]-only Extra named for a role is a reported error). Selections
+# and only `affects_sessions = true` Extensions are eligible per-role (a
+# [[ui_plugins]]-only Extension named for a role is a reported error). Selections
 # also arrive at launch via `--role-with ROLE:EXTRA` / `--role-without ROLE:EXTRA`
-# (CLI) and `extras.roles.<role>` (REST). See specs/Extras.md
-# §"Per-Role & Sub-Agent Extras" and specs/Configuration.md §"[extras]".
+# (CLI) and `extras.roles.<role>` (REST; the request field keeps its `extras`
+# spelling). See specs/Extensions.md §"Per-Role & Sub-Agent Extensions" and
+# specs/Configuration.md §"[extensions]".
 
-# General per-role Extras for the session-loop sub-agents (planning /
-# implementation / reviewer / …), OUTSIDE the [extras] enablement namespace.
+# General per-role Extensions for the session-loop sub-agents (planning /
+# implementation / reviewer / …), OUTSIDE the [extensions] enablement namespace.
 # [roles.reviewer]
 # with = ["spec-review"]
 # without = []
 
-# Repository-specific review agents may declare their own Extras alongside the
-# pre-existing prompt + model + blocking + trigger fields.
+# Repository-specific review agents may declare their own Extensions alongside
+# the pre-existing prompt + model + blocking + trigger fields.
 # [[review_agents]]
 # name = "migrations"
 # model = "sonnet"
 # blocking = true
 # prompt_file = ".agents/reviewers/migrations.md"
 # trigger = "path:migrations/**"
-# extras = ["schema-lint"]        # the reviewer's own Extra set
+# extras = ["schema-lint"]        # the reviewer's own Extension set (key still `extras`)
 # with = ["spec-review"]          # unioned onto the role set
 # without = ["legacy-linter"]     # removed from the role's union
 
