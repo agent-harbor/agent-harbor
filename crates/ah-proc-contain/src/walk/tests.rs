@@ -1166,11 +1166,9 @@ fn only_a_hidepid_or_unreadable_proc_mount_is_restricted() {
             // the extracted line says otherwise -- and it holds on a
             // hardened host and a plain one alike.
             let own = proc_restricted();
-            let line = std::fs::read_to_string("/proc/self/mountinfo")
-                .ok()
-                .and_then(|text| {
-                    text.lines().find(|line| line.contains(" /proc ")).map(str::to_owned)
-                });
+            let line = std::fs::read_to_string("/proc/self/mountinfo").ok().and_then(|text| {
+                text.lines().find(|line| line.contains(" /proc ")).map(str::to_owned)
+            });
             log.line(format!("own /proc restricted: {own}; mount line: {line:?}"));
             match line {
                 Some(line) => {
