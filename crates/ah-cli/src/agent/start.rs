@@ -10831,6 +10831,37 @@ impl AgentStartArgs {
             return Ok(None);
         }
 
+        // A shared-scope credential is exempt from refresh orchestration by
+        // `CredentialKind`'s own definition: a static key or a long-lived
+        // issued token (a `claude setup-token`, a Cursor key, a Copilot PAT)
+        // is minted once and reused, so a FRESHER host file cannot carry a
+        // newer lineage for it -- there is no lineage to carry.
+        //
+        // Importing one anyway is actively harmful, not merely redundant. The
+        // host's native file is typically a RotatingToken, which
+        // `CredentialKind` documents as "must never be shared live: each
+        // executor owns its own lineage". Letting it win replaces a shareable
+        // credential with a rotating one and then projects that single
+        // rotating lineage into every managed home, so the first refresh by
+        // any one agent invalidates the token every other agent is holding.
+        //
+        // Freshness alone cannot see this, and the inversion is
+        // self-reinforcing: each refresh makes the host copy look more
+        // authoritative than the setup token it displaced.
+        //
+        // An account whose kind is not recorded is NOT treated as shareable --
+        // the unknown case keeps the previous freshness-only behaviour rather
+        // than silently suppressing an import the operator may depend on.
+        if account.credential_kind.is_some_and(|kind| kind.is_shared()) {
+            tracing::debug!(
+                account = %account.name,
+                agent = ?account.agent,
+                kind = account.credential_kind.map(|kind| kind.as_str()),
+                "Not consulting host-native credentials: this account's credential kind is shared-scope and needs no refresh orchestration"
+            );
+            return Ok(None);
+        }
+
         let mut selected: Option<(PathBuf, serde_json::Value)> = None;
         let ah_home = if self.home_isolation.enabled() {
             Some(self.build_home_dir(account.agent)?)
