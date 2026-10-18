@@ -52,6 +52,51 @@ impl NoticeTrust {
     }
 }
 
+/// How an event that names an earlier one in `supersedes` stands to it
+/// (`specs/Agent-Notification-Channel.md` § "The sink" and § "Event shape").
+///
+/// The queue supersedes an entry two ways, and they mean opposite things to a
+/// reader that already acted on the earlier event:
+///
+/// - a **retraction**: the condition the earlier event reported has ceased to
+///   hold — there is nothing left to act on;
+/// - a **replacement**: the condition still holds, and this event restates it
+///   with updated detail (a stalled command's periodic `process.timeout`
+///   reminder) — the earlier event is stale, the condition is not.
+///
+/// One type for both the queue's event (`ah agent monitor`'s JSON) and the
+/// rendered notice, so the two cannot disagree on the spelling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupersessionKind {
+    /// The earlier event's condition no longer holds.
+    Retraction,
+    /// The earlier event's condition still holds and this event restates it.
+    Replacement,
+}
+
+impl SupersessionKind {
+    /// The wire spelling (`retraction`, `replacement`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Retraction => "retraction",
+            Self::Replacement => "replacement",
+        }
+    }
+
+    /// How an event carrying `supersedes` supersedes it, given the
+    /// `supersession` it carries.
+    ///
+    /// Absent means a retraction: before replacements existed a retraction was
+    /// the only event carrying `supersedes`, and it was written without
+    /// `supersession`, so that is what an event from an older writer is.
+    #[must_use]
+    pub fn of_recorded(recorded: Option<Self>) -> Self {
+        recorded.unwrap_or(Self::Retraction)
+    }
+}
+
 /// One drained event, as a reader renders it. A projection of
 /// `ah_notification_routing::NotificationEvent`, so the crates that render
 /// need no dependency on the router.
@@ -77,8 +122,29 @@ pub struct AgentNotice {
     pub trust: NoticeTrust,
     /// The condition the event reported has since resolved.
     pub retracted: bool,
-    /// The id this event retracts, when it is a retraction.
+    /// The earlier event this one supersedes — by retracting it or by
+    /// replacing it, as [`Self::supersession`] says.
     pub supersedes: Option<u64>,
+    /// How this event supersedes [`Self::supersedes`]. Read it through
+    /// [`Self::superseded`]: a notice from an endpoint that predates
+    /// replacements carries `supersedes` without it, and is a retraction.
+    ///
+    /// Defaulted, and left out when absent, so an ordinary notice has the
+    /// same wire shape as before the field existed. The drain endpoint sets it
+    /// only on a replacement (`ah_notification_routing::drain_endpoint::notice_of`):
+    /// a retraction keeps its older shape too, which a client that predates
+    /// the field — refusing unknown keys — still decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersession: Option<SupersessionKind>,
+}
+
+impl AgentNotice {
+    /// The earlier event this one supersedes, and how; `None` for an event
+    /// that supersedes nothing.
+    #[must_use]
+    pub fn superseded(&self) -> Option<(u64, SupersessionKind)> {
+        self.supersedes.map(|id| (id, SupersessionKind::of_recorded(self.supersession)))
+    }
 }
 
 /// How a batch of notices is worded for one reader: when the batch arrived
@@ -139,8 +205,25 @@ fn render_notice(notice: &AgentNotice, codex_external_tag: bool, out: &mut Strin
         one_line(&notice.kind),
         one_line(&notice.severity)
     );
-    if let Some(superseded) = notice.supersedes {
-        header.push_str(&format!(" · withdraws event {superseded}"));
+    // A retraction and a replacement both name an earlier event, and mean
+    // opposite things to a reader that acted on it: the first that its
+    // condition is over, the second that it is not and is restated here. The
+    // header says which in words, because "withdraws event N" on a reminder
+    // would read as "the stall is over".
+    match notice.superseded() {
+        Some((earlier, SupersessionKind::Retraction)) => header.push_str(&format!(
+            " · withdraws event {earlier}: its condition no longer holds, no action needed"
+        )),
+        // A replacement that was itself withdrawn since says so below; it
+        // must not also claim the condition still holds.
+        Some((earlier, SupersessionKind::Replacement)) if notice.retracted => {
+            header.push_str(&format!(" · replaces event {earlier}"));
+        }
+        Some((earlier, SupersessionKind::Replacement)) => header.push_str(&format!(
+            " · replaces event {earlier}: the same condition still holds, restated here with \
+             updated detail"
+        )),
+        None => {}
     }
     if notice.retracted {
         header.push_str(" · WITHDRAWN: the condition no longer holds, no action needed");
@@ -266,7 +349,141 @@ mod tests {
             trust,
             retracted: false,
             supersedes: None,
+            supersession: None,
         }
+    }
+
+    /// `notice` superseding event `earlier` as `how` (`None`: as an endpoint
+    /// that predates replacements writes it).
+    fn superseding(
+        id: u64,
+        earlier: u64,
+        how: Option<SupersessionKind>,
+        summary: &str,
+    ) -> AgentNotice {
+        AgentNotice {
+            kind: "process.timeout".to_string(),
+            severity: "warning".to_string(),
+            supersedes: Some(earlier),
+            supersession: how,
+            ..notice(id, NoticeTrust::Substrate, summary)
+        }
+    }
+
+    /// The header line of event `id` in `text`.
+    fn header(text: &str, id: u64) -> String {
+        text.lines()
+            .find(|line| line.starts_with(&format!("[event {id}]")))
+            .unwrap_or_else(|| panic!("no header for event {id} in\n{text}"))
+            .to_string()
+    }
+
+    /// A retraction says the earlier event's condition is over; a replacement
+    /// says it still holds and is restated — never "withdraws", which on a
+    /// stalled command's reminder reads as "the stall is over". A replacement
+    /// withdrawn since says it is withdrawn without also claiming the
+    /// condition holds, and a retraction from an endpoint that predates
+    /// replacements (no `supersession`) is still a retraction.
+    #[test]
+    fn test_a_retraction_and_a_replacement_are_rendered_apart() {
+        let retraction = superseding(
+            4,
+            3,
+            Some(SupersessionKind::Retraction),
+            "retraction: event 3 (process.timeout) no longer applies",
+        );
+        let legacy_retraction = superseding(5, 2, None, "retraction: event 2 no longer applies");
+        let replacement = superseding(
+            6,
+            1,
+            Some(SupersessionKind::Replacement),
+            "pid 4100 still stalled after 3m",
+        );
+        let mut withdrawn_replacement = superseding(
+            7,
+            6,
+            Some(SupersessionKind::Replacement),
+            "pid 4100 still stalled after 7m",
+        );
+        withdrawn_replacement.retracted = true;
+        let text = render_notice_batch(
+            &[
+                retraction,
+                legacy_retraction,
+                replacement,
+                withdrawn_replacement,
+            ],
+            0,
+            WORDING,
+        )
+        .expect("text");
+
+        for (id, earlier) in [(4, 3), (5, 2)] {
+            let line = header(&text, id);
+            assert!(
+                line.contains(&format!(
+                    "withdraws event {earlier}: its condition no longer holds, no action needed"
+                )),
+                "a retraction says the condition is over: {line}"
+            );
+            assert!(!line.contains("replaces"), "{line}");
+        }
+
+        let line = header(&text, 6);
+        assert!(
+            line.contains(
+                "process.timeout · warning · replaces event 1: the same condition still holds, \
+                 restated here with updated detail"
+            ),
+            "a replacement says the condition still holds: {line}"
+        );
+        for resolved in [
+            "withdraws",
+            "no longer holds",
+            "no action needed",
+            "WITHDRAWN",
+        ] {
+            assert!(
+                !line.contains(resolved),
+                "a replacement must not read as resolved ({resolved:?}): {line}"
+            );
+        }
+
+        let line = header(&text, 7);
+        assert!(
+            line.contains(
+                "replaces event 6 · WITHDRAWN: the condition no longer holds, no action needed"
+            ),
+            "{line}"
+        );
+        assert!(
+            !line.contains("still holds"),
+            "a withdrawn replacement does not claim the condition holds: {line}"
+        );
+    }
+
+    /// The notice wire stays compatible both ways an endpoint and its client
+    /// can differ: an ordinary notice is written without `supersession`, and a
+    /// notice written without it (an endpoint that predates replacements) is
+    /// read — the struct refuses unknown keys, not missing defaulted ones.
+    #[test]
+    fn test_the_notice_wire_carries_the_supersession_compatibly() {
+        let ordinary =
+            serde_json::to_value(notice(1, NoticeTrust::Substrate, "done")).expect("serialize");
+        assert!(ordinary.get("supersession").is_none(), "{ordinary}");
+
+        let replacement = superseding(6, 1, Some(SupersessionKind::Replacement), "still stalled");
+        let json = serde_json::to_value(&replacement).expect("serialize");
+        assert_eq!(json["supersession"], serde_json::json!("replacement"));
+        assert_eq!(
+            serde_json::from_value::<AgentNotice>(json).expect("round trip"),
+            replacement
+        );
+
+        let mut older = serde_json::to_value(superseding(5, 2, None, "retraction")).expect("json");
+        older.as_object_mut().expect("object").remove("supersession");
+        let older: AgentNotice = serde_json::from_value(older).expect("an older endpoint's notice");
+        assert_eq!(older.superseded(), Some((2, SupersessionKind::Retraction)));
     }
 
     #[test]

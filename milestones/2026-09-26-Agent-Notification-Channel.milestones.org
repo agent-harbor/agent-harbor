@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M5, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`). Next on `m4`: M11 phase 2 (the `auto_background` takeover — replace `in_band_takeover_fallback` in `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`, which publishes in-band conclusions on the queue until then — plus `ah-proc-contain` handles on `BackgroundProcess` and session-end teardown), then phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI, whose commands then join the reminders' `follow_up`) → M12; execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :next_steps: M1, M2, M3, M4, M5, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. Next on `m4`: M11 phase 2 (the `auto_background` takeover — replace `in_band_takeover_fallback` in `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`, which publishes in-band conclusions on the queue until then — plus `ah-proc-contain` handles on `BackgroundProcess` and session-end teardown), then phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI, whose commands then join the reminders' `follow_up`) → M12; execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
   :last_updated: 2026-10-18
   :current_milestone: M11
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
@@ -163,8 +163,9 @@
       file: crates/ah-notification-routing/src/sinks/agent_session_dispatch.rs
 
     - test_name: proptest_queue_read_from_any_id_is_a_suffix
-      description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost. Since M11 the sequences also replace standing correlated entries (`supersede`), ask to replace entries that do not stand (refused, nothing changes) and retract replaced entries (no line added): a replaced entry is never handed out again, also to a reader holding its id
+      description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost. Since M11 the sequences also replace standing correlated entries (`supersede`), ask to replace entries that do not stand (refused, nothing changes) and retract replaced entries (no line added): a replaced entry is never handed out again, also to a reader holding its id; every entry carrying `supersedes` says which change it was (`supersession`: `retraction` or `replacement`), also a replacement a coalescing append refreshed in place and what that `append` returns (the shrunk refresh-of-a-replacement case is kept as a regression seed)
       status: passing
+      falsifying_mutation: M11 supersession: `append` returning a refreshed entry without its `supersedes` (`Some((id, _supersedes)) => (id, None)`), with `PROPTEST_CASES=256`: "append returned a different entry than it stored", left `(None, None)` right `(Some(1), Some(Replacement))`, minimal ops `[Append { kind: 1, correlation: Some(0) }, Supersede { nth: 0 }, Append { kind: 1, correlation: Some(0) }]`
       file: crates/ah-notification-routing/tests/agent_session_queue_properties.rs
 
 ** M2: `ah agent monitor`
@@ -2354,7 +2355,22 @@
       `supersedes`, the replaced entry never handed to a reader that had not
       reached it (`retracted = 2`), so a live `ah agent monitor` gets one line per
       reminder and a late reader (stream, hook drain, proxy note) only the latest;
-      the command's end retracts whichever entry stands. A conclusion resolved to
+      the command's end retracts whichever entry stands. A replacement and a
+      retraction both carry `supersedes` but mean opposite things to a reader that
+      acted on the superseded line, so each says which (`supersession`:
+      `replacement` — the stall still holds — or `retraction`; derived from the
+      row, a retraction being the one row under the reserved `RETRACTION_SOURCE`,
+      which `append` and `supersede` refuse to publishers, so existing queues need
+      no migration) on `ah agent monitor`'s JSON, through the drain endpoint
+      (`AgentNotice::supersession`, defaulted for an older endpoint, and written
+      only for a replacement, so a retraction keeps the wire shape an older hook
+      decodes) and in the hook's and the proxy note's header (`replaces event N: the same condition
+      still holds, restated here with updated detail` vs `withdraws event N: its
+      condition no longer holds, no action needed`); a line with `supersedes` and
+      no `supersession` predates replacements and reads as a retraction. Specified
+      in `specs/Agent-Notification-Channel.md` § "The sink" and § "Event shape",
+      and explained to agents in `ah-lib/skills/agentic-development/Notifications.md`.
+      A conclusion resolved to
       `auto_background` records `InBand` and, until the phase-2 takeover exists, is
       published on the queue through one named fallback
       (`LiveCommands::in_band_takeover_fallback`) — nothing is dropped
@@ -2442,6 +2458,54 @@
       status: passing
       falsifying_mutation: Handing replaced entries to readers (`read_from`'s `retracted <> ? + 7`): left [1, 2, 3, 4] right [1, 4]; separately, not moving the correlation off the replaced entry: "supersede the standing entry: … UNIQUE constraint failed: agent_session_events.org_id, …kind, …correlation_id"
       file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: test_a_retraction_and_a_replacement_are_rendered_apart
+      description: The shared notice renderer (the hook's and the proxy note's) heads a retraction "withdraws event N: its condition no longer holds, no action needed" — also one from an endpoint that predates `supersession` — and a replacement "replaces event N: the same condition still holds, restated here with updated detail", never "withdraws", "no longer holds", "no action needed" or "WITHDRAWN"; a replacement withdrawn since says "replaces event N · WITHDRAWN: …" without claiming the condition holds
+      status: passing
+      falsifying_mutation: Rendering every superseding notice as a retraction, as before the fix (`match notice.supersedes.map(|id| (id, SupersessionKind::Retraction))` in `render_notice`): "a replacement says the condition still holds: [event 6] process.timeout · warning · withdraws event 1: its condition no longer holds, no action needed · from executor:builder-02 · trust: substrate"
+      file: crates/ah-domain-types/src/notification_notice.rs
+
+    - test_name: test_the_notice_wire_carries_the_supersession_compatibly
+      description: An ordinary notice serializes without `supersession` (the pre-existing wire shape), a replacement round-trips with `"supersession": "replacement"`, and a notice without the key (an endpoint that predates it) is accepted despite `deny_unknown_fields` and reads as a retraction
+      status: passing
+      falsifying_mutation: Reading an absent `supersession` as a replacement (`recorded.unwrap_or(Self::Replacement)` in `SupersessionKind::of_recorded`): left `Some((2, Replacement))` right `Some((2, Retraction))`
+      file: crates/ah-domain-types/src/notification_notice.rs
+
+    - test_name: test_a_proxy_note_tells_a_replacement_from_a_retraction
+      description: The Active Proxy note for a stalled command's reminder (replacing the conclusion) and the retraction that ends it heads the reminder "replaces event 1: the same condition still holds" — never "withdraws" or "no action needed" — and the retraction "withdraws event 2: its condition no longer holds, no action needed"; the note still folds out of the model's text exactly
+      status: passing
+      falsifying_mutation: The same renderer mutation as above: the note's line read "[event 2] process.timeout · warning · withdraws event 1: its condition no longer holds, no action needed · from executor:a · trust: substrate", failing the replacement assertion
+      file: crates/ah-domain-types/src/proxy_note.rs
+
+    - test_name: test_a_replacement_and_a_retraction_say_which_they_are
+      description: `supersede` returns, and every reader reads back, `supersession: replacement` (a live reader past the replaced entry, a reader from the start, a hook drain, the `notice_of` projection every rendering reader prints, the JSON wire), also after a coalescing refresh of the replacement (which `append` returns with its `supersedes`); `retract` gives `supersession: retraction`; an ordinary event carries neither key. A publisher claiming the reserved `RETRACTION_SOURCE` is refused (`QueueError::ReservedSource`) both appending (which would otherwise refresh a standing entry of the same correlation in place) and replacing, and nothing changes
+      status: passing
+      falsifying_mutation: Reading every superseding row as a retraction (`if source == RETRACTION_SOURCE || true` in `supersession_of`): "the live reader reads it back as written", left `… supersession: Some(Retraction)` right `… supersession: Some(Replacement)`; separately, not refusing the reserved source in `append` (its `refuse_reserved_source` call removed): the claim was accepted, `Ok(NotificationEvent { … source: "agent_harbor:notification_channel", … })`
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: test_monitor_says_whether_a_line_replaces_or_retracts
+      description: A real `ah agent monitor` resuming past a conclusion streams its reminder with `"supersedes"` and `"supersession": "replacement"` (`"retracted": false`), resuming past the reminder streams the retraction with `"supersession": "retraction"`, and from the start streams the withdrawn reminder (still `"replacement"`, `"retracted": true`), the retraction and an ordinary line carrying neither key
+      status: passing
+      falsifying_mutation: The same `supersession_of` mutation (every superseding row a retraction): "a reminder for a still-stuck command is a replacement, not a retraction: {… "supersedes":1,"supersession":"retraction"}", left `String("retraction")` right `String("replacement")`
+      file: crates/ah-cli/tests/agent_monitor.rs
+
+    - test_name: test_a_drained_replacement_is_rendered_as_a_replacement
+      description: Through the production hook drain endpoint over its real socket, a still-stuck command's reminder arrives as a notice with `supersession: replacement` and an ended command's retraction reads as a retraction (`AgentNotice::superseded`), and the hook's renderer (`render_context`, Codex) heads the reminder "replaces event N: the same condition still holds" — never "withdraws" — and the retraction "withdraws event N: its condition no longer holds, no action needed"
+      status: passing
+      falsifying_mutation: The notice projection dropping it (`supersession: None` in `notice_of`): "the endpoint carries which change each superseding notice is", left `[(2, Some((1, Retraction))), (3, None), (4, Some((3, Retraction)))]` right `[(2, Some((1, Replacement))), …]`
+      file: crates/ah-cli/tests/notification_drain_endpoint.rs
+
+    - test_name: test_a_drained_retraction_keeps_the_wire_an_older_hook_reads
+      description: The drain endpoint's projection (`notice_of`) writes an ordinary notice and a retraction without `supersession`, so a client that predates the field and refuses unknown keys (a hook whose `ah` was replaced by an older build under a running session) still decodes them — the hook's single-shot batch is already marked delivered when it would refuse it — while the retraction still reads as one to a newer client and a replacement carries `"supersession": "replacement"`
+      status: passing
+      falsifying_mutation: Projecting every supersession onto the wire (`supersession: event.supersession` in `notice_of`): "a retraction keeps the older wire shape: {… "supersedes":2,"supersession":"retraction","trust":"substrate"}"
+      file: crates/ah-notification-routing/src/drain_endpoint.rs
+
+    - test_name: test_hook_tells_a_replacement_from_a_retraction
+      description: Per agent (Codex, Gemini CLI, Cline), the installed hook run by the real `ah` binary (database route) puts a reminder replacing a conclusion in the model's next request headed "replaces event N: the same condition still holds" — never "withdraws" or "no longer" — and a retraction headed "withdraws event N: its condition no longer holds, no action needed"; the replaced conclusion is not delivered beside its replacement
+      status: passing
+      falsifying_mutation: The renderer mutation above, with `ah` rebuilt (the e2e run uses the prebuilt `target/debug/ah`): "Codex: the reminder is a replacement: [event 2] session.finished · warning · withdraws event 1: its condition no longer holds, no action needed · from executor:builder-02 · trust: substrate"
+      file: tests/e2e-tests/acp-client-runs-scenario/notification_hook_matrix.rs
 
     - test_name: test_process_timeout_settings_follow_the_spec
       description: `[anti_halting.process_timeouts]` loads with the spec's defaults (`auto`, 60 s, 2.0, 30 m) and every key's documented spelling; a bare-number duration and an unknown mode are refused

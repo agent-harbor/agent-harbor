@@ -147,12 +147,14 @@ impl ProductionAgentSessionDispatch {
 ///
 /// An admission refusal is `Rejected`: the channel is default-deny and a
 /// kind that is not registered will never become registered by retrying.
-/// An unknown event id is `Rejected` for the same reason, and everything
-/// else is `Internal`.
+/// An unknown event id and a claim on the queue's reserved retraction source
+/// are `Rejected` for the same reason, and everything else is `Internal`.
 fn map_queue_error(error: QueueError) -> DispatchError {
     match error {
         QueueError::Admission(inner) => DispatchError::Rejected(inner.to_string()),
-        QueueError::UnknownEvent { .. } => DispatchError::Rejected(error.to_string()),
+        QueueError::UnknownEvent { .. } | QueueError::ReservedSource => {
+            DispatchError::Rejected(error.to_string())
+        }
         other => DispatchError::Internal(other.to_string()),
     }
 }

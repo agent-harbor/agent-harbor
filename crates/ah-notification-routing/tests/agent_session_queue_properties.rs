@@ -19,7 +19,10 @@
 //! The suffix property must hold with replaced rows in the table too — for a
 //! reader holding a replaced entry's id as well — and a coalescing append, a
 //! retraction of the replacement and a retraction of the replaced entry must
-//! each keep the queue what the model says.
+//! each keep the queue what the model says. Every entry carrying `supersedes`
+//! says which change it was (`supersession`): a retraction says `retraction`
+//! and a replacement `replacement`, also once a coalescing append refreshed it
+//! and in what `append` returns for that refresh.
 //!
 //! @tag notifications
 //! @tag integration
@@ -30,7 +33,7 @@ mod support;
 
 use ah_notification_routing::{
     AdmissionAllowlist, AdmissionClass, AgentEventQueue, EventId, NO_EVENT_SEEN, NotificationEvent,
-    QueueError,
+    QueueError, SupersessionKind,
 };
 use proptest::prelude::*;
 use support::{QueueHarness, event, kind};
@@ -88,6 +91,8 @@ struct ModelEntry {
     /// `Some(k)` on a retraction event, naming the id it supersedes, and on a
     /// replacement, naming the entry it replaced.
     supersedes: Option<EventId>,
+    /// Which of the two an entry carrying `supersedes` is.
+    supersession: Option<SupersessionKind>,
 }
 
 /// Apply an append to the model, mirroring the documented semantics: a
@@ -120,6 +125,7 @@ fn model_append(model: &mut Vec<ModelEntry>, kind: usize, correlation: Option<u8
         summary,
         retracted: false,
         supersedes: None,
+        supersession: None,
     });
 }
 
@@ -142,6 +148,7 @@ fn model_retract(model: &mut Vec<ModelEntry>, position: usize, target_id: EventI
         ),
         retracted: false,
         supersedes: Some(target_id),
+        supersession: Some(SupersessionKind::Retraction),
     });
 }
 
@@ -156,6 +163,7 @@ fn model_supersede(model: &mut Vec<ModelEntry>, position: usize, prior_id: Event
         summary: format!("step-{step}"),
         retracted: false,
         supersedes: Some(prior_id),
+        supersession: Some(SupersessionKind::Replacement),
     });
 }
 
@@ -172,6 +180,7 @@ fn to_model(stored: &NotificationEvent) -> ModelEntry {
         summary: stored.summary.clone(),
         retracted: stored.retracted,
         supersedes: stored.supersedes,
+        supersession: stored.supersession,
     }
 }
 
@@ -205,6 +214,18 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
                 observed_ids.push(stored.id);
                 appended += 1;
                 model_append(&mut model, *k, *correlation, step);
+                // What `append` returns is the stored entry, a refreshed
+                // replacement's `supersedes` and `supersession` included.
+                let summary = format!("step-{step}");
+                let modelled = model
+                    .iter()
+                    .find(|entry| entry.summary == summary)
+                    .expect("the model holds the append");
+                prop_assert_eq!(
+                    (stored.supersedes, stored.supersession),
+                    (modelled.supersedes, modelled.supersession),
+                    "append returned a different entry than it stored"
+                );
             }
             Op::Retract { nth } => {
                 let entries = queue
@@ -246,7 +267,10 @@ async fn run_case(ops: Vec<Op>) -> Result<(), TestCaseError> {
                         .await
                         .map_err(|error| TestCaseError::fail(format!("supersede: {error}")))?;
                     prop_assert_eq!(done.replaced.id, prior.id);
-                    prop_assert_eq!(done.replacement.supersedes, Some(prior.id));
+                    prop_assert_eq!(
+                        done.replacement.superseded(),
+                        Some((prior.id, SupersessionKind::Replacement))
+                    );
                     observed_ids.push(done.replacement.id);
                     replaced_ids.push(prior.id);
                     model_supersede(&mut model, position, prior.id, step);

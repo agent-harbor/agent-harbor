@@ -1005,3 +1005,163 @@ async fn test_a_replacement_reaches_live_readers_once_and_late_readers_alone() {
         ]
     );
 }
+
+/// Agent Notification Channel M11 — a retraction and a replacement both carry
+/// `supersedes`, and they tell a reader that acted on the superseded line
+/// opposite things: that its condition is over, or that it still holds. So
+/// each says which (`supersession`), wherever it is read — returned by the
+/// call that wrote it, read back by a stream reader (also from the start and
+/// once a coalescing refresh has updated a replacement in place), drained by a
+/// hook, projected into the notice every rendering reader prints, and on the
+/// JSON wire `ah agent monitor` writes. An ordinary event says nothing.
+///
+/// The discriminator is the reserved retraction source, so a publisher
+/// claiming it — appending, or replacing — is refused and changes nothing.
+#[tokio::test]
+async fn test_a_replacement_and_a_retraction_say_which_they_are() {
+    use ah_notification_routing::drain_endpoint::notice_of;
+    use ah_notification_routing::{RETRACTION_SOURCE, SupersessionKind};
+
+    let mut log = TestLog::new("agent-queue-supersession");
+    let harness = QueueHarness::with_allowlist(class_two_allowlist()).await;
+    let condition = |summary: &str| event(SLOW, summary).with_correlation_id("stall:cmd-1");
+    let json_supersession = |event: &ah_notification_routing::NotificationEvent| {
+        serde_json::to_value(event).expect("serialize")["supersession"].clone()
+    };
+
+    let ordinary = harness
+        .queue
+        .append(ORG, SESSION, event(FINISHED, "an ordinary event"))
+        .await
+        .expect("append");
+    let concluded = harness
+        .queue
+        .append(ORG, SESSION, condition("stalled for 5m"))
+        .await
+        .expect("append the condition");
+    for plain in [&ordinary, &concluded] {
+        assert_eq!(plain.superseded(), None);
+        assert_eq!(
+            json_supersession(plain),
+            serde_json::Value::Null,
+            "{plain:?}"
+        );
+    }
+
+    // The reminder replaces the conclusion: the stall still holds.
+    let reminder = harness
+        .queue
+        .supersede(
+            ORG,
+            SESSION,
+            concluded.id,
+            condition("still stalled after 6m"),
+        )
+        .await
+        .expect("supersede")
+        .replacement;
+    log.record(format!("replacement: {reminder:#?}"));
+    assert_eq!(
+        reminder.superseded(),
+        Some((concluded.id, SupersessionKind::Replacement))
+    );
+    let live = harness.queue.read_from(ORG, SESSION, concluded.id).await.expect("read");
+    assert_eq!(
+        live,
+        vec![reminder.clone()],
+        "the live reader reads it back as written"
+    );
+    assert_eq!(
+        json_supersession(&live[0]),
+        serde_json::json!("replacement")
+    );
+
+    // A coalescing refresh of the reminder keeps it a replacement, in what
+    // `append` returns and in what a reader reads.
+    let refreshed = harness
+        .queue
+        .append(ORG, SESSION, condition("still stalled after 6m 30s"))
+        .await
+        .expect("refresh the reminder in place");
+    assert_eq!(refreshed.id, reminder.id);
+    assert_eq!(
+        refreshed.superseded(),
+        Some((concluded.id, SupersessionKind::Replacement)),
+        "append returns the entry it refreshed: {refreshed:#?}"
+    );
+
+    // The command ends: the standing reminder is retracted, which is over.
+    let retraction = harness
+        .queue
+        .retract(ORG, SESSION, reminder.id)
+        .await
+        .expect("retract the reminder")
+        .retraction;
+    log.record(format!("retraction: {retraction:#?}"));
+    assert_eq!(
+        retraction.superseded(),
+        Some((reminder.id, SupersessionKind::Retraction))
+    );
+
+    // Every reader, from the start, sees which is which.
+    let everything = harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+    log.record(format!("from the start: {everything:#?}"));
+    let said = |events: &[ah_notification_routing::NotificationEvent]| {
+        events.iter().map(|event| (event.id, event.superseded())).collect::<Vec<_>>()
+    };
+    let expected = vec![
+        (ordinary.id, None),
+        (
+            reminder.id,
+            Some((concluded.id, SupersessionKind::Replacement)),
+        ),
+        (
+            retraction.id,
+            Some((reminder.id, SupersessionKind::Retraction)),
+        ),
+    ];
+    assert_eq!(said(&everything), expected);
+    assert_eq!(
+        json_supersession(&everything[2]),
+        serde_json::json!("retraction")
+    );
+    let drained = harness.queue.drain_for_reader(ORG, SESSION, "hook", 10).await.expect("drain");
+    assert_eq!(said(&drained.events), expected, "the hook's drain");
+    assert_eq!(
+        drained
+            .events
+            .iter()
+            .map(|event| (event.id, notice_of(event).superseded()))
+            .collect::<Vec<_>>(),
+        expected,
+        "the notice every rendering reader prints"
+    );
+
+    // The reserved source cannot be claimed, so no publisher can make a line
+    // read as a retraction: not by replacing a standing entry, and not by
+    // refreshing one in place (the same correlation would otherwise update it).
+    let other = |summary: &str| event(SLOW, summary).with_correlation_id("stall:cmd-2");
+    let standing = harness
+        .queue
+        .append(ORG, SESSION, other("stalled for 1m"))
+        .await
+        .expect("append another condition");
+    let before = harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+    let mut claiming = other("pretending to be a retraction");
+    claiming.source = RETRACTION_SOURCE.to_string();
+    let appended = harness.queue.append(ORG, SESSION, claiming.clone()).await;
+    assert!(
+        matches!(appended, Err(QueueError::ReservedSource)),
+        "{appended:?}"
+    );
+    let replaced = harness.queue.supersede(ORG, SESSION, standing.id, claiming).await;
+    assert!(
+        matches!(replaced, Err(QueueError::ReservedSource)),
+        "{replaced:?}"
+    );
+    assert_eq!(
+        harness.queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read"),
+        before,
+        "a refused claim changes nothing"
+    );
+}

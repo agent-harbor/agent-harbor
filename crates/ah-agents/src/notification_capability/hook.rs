@@ -731,6 +731,7 @@ mod tests {
             trust,
             retracted: false,
             supersedes: None,
+            supersession: None,
         }
     }
 
@@ -824,17 +825,31 @@ mod tests {
 
     #[test]
     fn substrate_and_withdrawn_events_are_labelled() {
+        use ah_domain_types::notification_notice::SupersessionKind;
+
         let mut withdrawn = notice(3, NoticeTrust::Substrate, "run slow");
         withdrawn.retracted = true;
         let mut retraction = notice(4, NoticeTrust::Substrate, "retraction: event 3");
         retraction.supersedes = Some(3);
-        let text = render_context(HookFormat::Gemini, &[withdrawn, retraction], 2).unwrap();
+        retraction.supersession = Some(SupersessionKind::Retraction);
+        let mut replacement = notice(5, NoticeTrust::Substrate, "still slow");
+        replacement.supersedes = Some(1);
+        replacement.supersession = Some(SupersessionKind::Replacement);
+        let text =
+            render_context(HookFormat::Gemini, &[withdrawn, retraction, replacement], 2).unwrap();
         assert!(
             text.contains("[event 3] session.finished · info · WITHDRAWN"),
             "{text}"
         );
         assert!(
             text.contains("[event 4] session.finished · info · withdraws event 3"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[event 5] session.finished · info · replaces event 1: the same condition still \
+                 holds"
+            ),
             "{text}"
         );
         assert!(text.contains("trust: substrate"), "{text}");

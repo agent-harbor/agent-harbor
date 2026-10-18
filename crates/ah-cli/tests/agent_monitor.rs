@@ -161,26 +161,31 @@ impl MonitorFixture {
         assert_eq!(affected, 1, "the session to update must exist");
     }
 
-    /// Append one event to a session's queue, through the queue's own API.
-    async fn append(&self, org: &str, session_id: &str, summary: &str) -> u64 {
+    /// The session queues in this database, admitting [`KIND`].
+    fn queue(&self) -> AgentEventQueue {
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(
             EventKind::new(KIND).expect("valid kind"),
             AdmissionClass::SpawnedSessionProgress,
         );
-        let queue = AgentEventQueue::new(self.store.pool().clone(), allowlist);
-        queue
-            .append(
-                org,
-                session_id,
-                NewEvent::substrate(
-                    EventKind::new(KIND).expect("valid kind"),
-                    EventSeverity::Info,
-                    "executor:builder-02",
-                    summary,
-                )
-                .with_follow_up(format!("ah session logs {session_id} --tail 50")),
-            )
+        AgentEventQueue::new(self.store.pool().clone(), allowlist)
+    }
+
+    /// The event [`Self::append`] publishes.
+    fn new_event(session_id: &str, summary: &str) -> NewEvent {
+        NewEvent::substrate(
+            EventKind::new(KIND).expect("valid kind"),
+            EventSeverity::Info,
+            "executor:builder-02",
+            summary,
+        )
+        .with_follow_up(format!("ah session logs {session_id} --tail 50"))
+    }
+
+    /// Append one event to a session's queue, through the queue's own API.
+    async fn append(&self, org: &str, session_id: &str, summary: &str) -> u64 {
+        self.queue()
+            .append(org, session_id, Self::new_event(session_id, summary))
             .await
             .expect("append an event")
             .id
@@ -407,6 +412,101 @@ async fn test_monitor_since_resumes_without_gap_or_duplicate() {
         ids(&events(&from_zero.stdout, &mut fixture.log)),
         vec![1, 2, 3, 4],
         "0 is the `I have seen nothing` sentinel"
+    );
+}
+
+/// A line carrying `supersedes` says on the stream whether it **replaces** the
+/// line it names — the same condition, still holding, restated (a stalled
+/// command's `process.timeout` reminder) — or **retracts** it, the condition
+/// over: `"supersession": "replacement"` or `"retraction"`. Both carry
+/// `supersedes`, and without it a stream reader would take a still-stuck
+/// command's reminder for the end of the stall. A reader resuming past each
+/// line, and one reading from the start, see the same answer; an ordinary
+/// line carries neither key.
+///
+/// @tag agent-notification-channel
+/// @spec specs/Agent-Notification-Channel.md
+#[tokio::test]
+async fn test_monitor_says_whether_a_line_replaces_or_retracts() {
+    let mut fixture = MonitorFixture::new("replaces-or-retracts").await;
+    let session = "ses_supersession";
+    fixture.record_session(ORG_A, session, "completed").await;
+    let queue = fixture.queue();
+    let condition = |summary: &str| {
+        MonitorFixture::new_event(session, summary).with_correlation_id("command-instance-1")
+    };
+    let concluded = queue
+        .append(ORG_A, session, condition("command 4100 is stuck"))
+        .await
+        .expect("append the condition");
+
+    // The reminder: a live reader past the conclusion reads a replacement.
+    let reminder = queue
+        .supersede(
+            ORG_A,
+            session,
+            concluded.id,
+            condition("command 4100 is still stuck after 3m"),
+        )
+        .await
+        .expect("replace the conclusion")
+        .replacement;
+    let since = concluded.id.to_string();
+    let output = fixture.monitor(ORG_A, &["--session", session, "--since", &since]);
+    assert_success(&output, &mut fixture.log);
+    let streamed = events(&output.stdout, &mut fixture.log);
+    assert_eq!(ids(&streamed), vec![reminder.id]);
+    assert_eq!(streamed[0]["supersedes"], serde_json::json!(concluded.id));
+    assert_eq!(
+        streamed[0]["supersession"],
+        serde_json::json!("replacement"),
+        "a reminder for a still-stuck command is a replacement, not a retraction: {}",
+        streamed[0]
+    );
+    assert_eq!(streamed[0]["retracted"], serde_json::json!(false));
+
+    // The command ends: a reader past the reminder reads a retraction.
+    let retraction = queue
+        .retract(ORG_A, session, reminder.id)
+        .await
+        .expect("retract the reminder")
+        .retraction;
+    let since = reminder.id.to_string();
+    let output = fixture.monitor(ORG_A, &["--session", session, "--since", &since]);
+    assert_success(&output, &mut fixture.log);
+    let streamed = events(&output.stdout, &mut fixture.log);
+    assert_eq!(ids(&streamed), vec![retraction.id]);
+    assert_eq!(streamed[0]["supersedes"], serde_json::json!(reminder.id));
+    assert_eq!(
+        streamed[0]["supersession"],
+        serde_json::json!("retraction"),
+        "{}",
+        streamed[0]
+    );
+
+    // From the start: the replaced conclusion is not handed out, the reminder
+    // is marked withdrawn and still says it was a replacement.
+    let ordinary = fixture.append(ORG_A, session, "an ordinary event").await;
+    let output = fixture.monitor(ORG_A, &["--session", session]);
+    assert_success(&output, &mut fixture.log);
+    let streamed = events(&output.stdout, &mut fixture.log);
+    assert_eq!(ids(&streamed), vec![reminder.id, retraction.id, ordinary]);
+    let said: Vec<(serde_json::Value, serde_json::Value)> = streamed
+        .iter()
+        .map(|event| (event["supersession"].clone(), event["retracted"].clone()))
+        .collect();
+    assert_eq!(
+        said,
+        vec![
+            (serde_json::json!("replacement"), serde_json::json!(true)),
+            (serde_json::json!("retraction"), serde_json::json!(false)),
+            (serde_json::Value::Null, serde_json::json!(false)),
+        ]
+    );
+    assert!(
+        streamed[2].get("supersedes").is_none() && streamed[2].get("supersession").is_none(),
+        "an ordinary line carries neither key: {}",
+        streamed[2]
     );
 }
 

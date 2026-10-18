@@ -55,6 +55,7 @@ pub mod store;
 pub use agent_admission::{AdmissionAllowlist, AdmissionClass, AdmissionError};
 pub use agent_event::{
     EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
+    SupersessionKind,
 };
 pub use agent_event_pointer::{
     MAX_POINTER_ID_CHARS, PointerId, PointerIdError, Responder, shell_quoted_path,

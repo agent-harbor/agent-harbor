@@ -303,7 +303,57 @@ mod tests {
             trust,
             retracted: false,
             supersedes: None,
+            supersession: None,
         }
+    }
+
+    /// The note an agent is handed after its stalled command was concluded
+    /// (event 1), reminded about (event 2, replacing 1) and killed (event 3,
+    /// withdrawing 2): the reminder reads as the stall still holding, the
+    /// retraction as it being over — and the note still folds out exactly.
+    #[test]
+    fn test_a_proxy_note_tells_a_replacement_from_a_retraction() {
+        use crate::notification_notice::SupersessionKind;
+
+        let reminder = AgentNotice {
+            kind: "process.timeout".into(),
+            severity: "warning".into(),
+            supersedes: Some(1),
+            supersession: Some(SupersessionKind::Replacement),
+            ..notice(2, NoticeTrust::Substrate, "pid 4100 still stalled after 3m")
+        };
+        let retraction = AgentNotice {
+            kind: "process.timeout".into(),
+            supersedes: Some(2),
+            supersession: Some(SupersessionKind::Retraction),
+            ..notice(
+                3,
+                NoticeTrust::Substrate,
+                "retraction: event 2 (process.timeout) no longer applies",
+            )
+        };
+        let note = render_proxy_note(ID, &[reminder, retraction], 0).expect("note");
+        let header = |id: u64| {
+            note.lines()
+                .find(|line| line.starts_with(&format!("[event {id}]")))
+                .unwrap_or_else(|| panic!("no header for event {id} in\n{note}"))
+        };
+        assert!(
+            header(2).contains("replaces event 1: the same condition still holds"),
+            "{note}"
+        );
+        assert!(
+            !header(2).contains("withdraws") && !header(2).contains("no action needed"),
+            "a reminder must not read as the stall being over: {note}"
+        );
+        assert!(
+            header(3)
+                .contains("withdraws event 2: its condition no longer holds, no action needed"),
+            "{note}"
+        );
+        let (stripped, notes) = strip_notes(&format!("I waited.{NOTE_SEPARATOR}{note}"));
+        assert_eq!(stripped, "I waited.");
+        assert_eq!(notes.len(), 1);
     }
 
     #[test]

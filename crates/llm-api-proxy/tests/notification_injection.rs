@@ -1879,6 +1879,7 @@ async fn test_only_a_delivered_note_is_folded_out_of_the_model_turn() {
             trust: NoticeTrust::Substrate,
             retracted: false,
             supersedes: None,
+            supersession: None,
         }],
         0,
     )
@@ -1975,6 +1976,7 @@ async fn test_a_path_without_a_note_spec_folds_only_what_the_sessions_ledger_rec
             trust: NoticeTrust::Substrate,
             retracted: false,
             supersedes: None,
+            supersession: None,
         }],
         0,
     )

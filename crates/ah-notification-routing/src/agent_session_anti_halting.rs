@@ -50,7 +50,8 @@
 //! When the command stops being monitored — it exited, or was stopped — the
 //! monitor reports [`LadderEvent::Resolved`] and the conclusion is retracted
 //! through the queue's ordinary mechanism, so a reader that already drained
-//! it is told by a new event carrying `supersedes`.
+//! it is told by a new event carrying `supersedes` and `supersession:
+//! retraction`.
 //!
 //! ## Delivery modes
 //!
@@ -71,7 +72,8 @@
 //! reader; each reminder is therefore appended as a fresh `process.timeout`
 //! line that **replaces** the standing entry for the command
 //! (`AgentEventQueue::supersede`): it carries `supersedes` for the conclusion
-//! or the previous reminder, so a live reader gets one line per reminder with
+//! or the previous reminder with `supersession: replacement` — the stall still
+//! holds, unlike a retraction's — so a live reader gets one line per reminder with
 //! the updated elapsed time and diagnosis, and a reader attaching late is
 //! handed only the latest standing entry. When the command stops, whichever
 //! entry stands is retracted. Reminders always go to the queue — after an
