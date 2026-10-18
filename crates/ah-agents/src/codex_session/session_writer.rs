@@ -315,8 +315,8 @@ fn dirs_home() -> PathBuf {
 /// # Example
 ///
 /// ```rust
-/// use ah_agents::codex::CodexSessionWriter;
-/// use ah_core::AgentType;
+/// use ah_agents::CodexSessionWriter;
+/// use ah_core::{AgentSessionWriter, AgentType};
 ///
 /// let writer = CodexSessionWriter::new("0.130.0".to_string());
 /// assert_eq!(writer.agent_type(), AgentType::Codex);
@@ -404,7 +404,7 @@ impl CodexSessionWriter {
     /// # Example
     ///
     /// ```rust
-    /// use ah_agents::codex::CodexSessionWriter;
+    /// use ah_agents::CodexSessionWriter;
     ///
     /// let writer = CodexSessionWriter::new("0.130.0".to_string());
     /// ```

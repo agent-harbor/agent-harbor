@@ -327,7 +327,7 @@ fn tool_response_block(id: &str, content: &str, is_error: bool) -> serde_json::V
 ///
 /// ```rust
 /// use ah_agents::goose::GooseSessionWriter;
-/// use ah_core::AgentType;
+/// use ah_core::{AgentSessionWriter, AgentType};
 ///
 /// let writer = GooseSessionWriter::new();
 /// assert_eq!(writer.agent_type(), AgentType::Goose);
