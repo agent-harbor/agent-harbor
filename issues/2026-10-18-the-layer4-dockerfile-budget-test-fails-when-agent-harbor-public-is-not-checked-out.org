@@ -1,0 +1,48 @@
+#+TITLE: The production layer-4 Dockerfile budget test fails, with a misleading error, when the =agent-harbor-public= submodule is not checked out
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ fe33e3f640 (agents), macOS aarch64, a checkout whose =agent-harbor-public= submodule is not initialized (empty directory)
+  :area: crates/ah-cli/src/vm/recipe.rs (vm::recipe::tests::production_derived_layer4_dockerfile_obeys_starting_point_layer_budget), the tracked Docker context capture
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli --lib -E 'test(production_derived_layer4_dockerfile_obeys_starting_point_layer_budget)'=
+  fails on a clean checkout of =fe33e3f640= after ~70 s:
+
+  #+begin_example
+  failed to measure the complete production starting-point layer budget: render production
+  layer2-5 Dockerfile: io: capture isolated tracked Docker context from
+  <checkout>/packaging/devcontainers/agents-base: path must be the Git worktree root, not a
+  nested directory: <checkout>/agent-harbor-public
+  #+end_example
+
+  In this checkout =agent-harbor-public= is an empty directory (the submodule was never
+  initialized), so =git -C agent-harbor-public rev-parse --show-toplevel= answers the
+  superproject's root. The context capture treats the submodule path as a Git worktree,
+  finds it is "nested", and refuses.
+
+* Expected
+
+  The capture of a submodule that is not checked out says so ("the =agent-harbor-public=
+  submodule is not initialized; run =git submodule update --init agent-harbor-public=")
+  instead of a worktree-root error, and the test either initializes nothing and skips with
+  that reason, or fails with it. A developer checkout without the public submodule is a
+  supported layout for everything else.
+
+* Evidence
+
+  - The test log (=target/test-logs/ah-cli-vm-recipe/production-derived-layer4-dockerfile-budget-*.log=):
+    the Nix layer-2 build succeeds (=maxLayers= 48), then the context capture fails with the
+    error above.
+  - =ls -la agent-harbor-public= is an empty directory; =git -C agent-harbor-public rev-parse
+    --show-toplevel= prints the superproject's root.
+  - Reproduced on a clean =fe33e3f640= (=git stash -u=).
+
+* Related
+
+  - =issues/2026-10-16-the-darwin-workspace-shard-fails-23-tests-across-eight-crates.org=
+    (other =ah-cli --lib= failures on macOS; this test is not among them).
