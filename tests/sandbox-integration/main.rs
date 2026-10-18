@@ -450,7 +450,33 @@ async fn test_static_mode_private_dev_shm() {
 
 /// agent-harbor#595: static mode hides the host session runtime directory, so
 /// a host socket there cannot be reached. Control: dynamic mode reaches it.
+///
+/// Held: this asks a layer that has no session-IPC logic, so neither half of
+/// it means anything here. `run_sandboxed` builds a
+/// `sandbox_fs::FilesystemConfig` and `setup_filesystem_isolation` reads only
+/// `bind_mounts`, `readonly_paths`, `static_mode` and the overlay fields --
+/// `static_mode` making the filesystem read-only rather than hiding any path,
+/// while `[ -S ... ]` is a read. `FilesystemConfig::ipc_endpoint_dirs` is
+/// never read there, and `lib.rs` names `policy::WritePlan` only in a doc
+/// comment. Nothing binds `/run/user/<uid>` in either configuration, so both
+/// probes answer "hidden": the control fails, and the assertion that passes
+/// does so for a reason unrelated to static mode.
+///
+/// The behaviour itself is implemented and covered. `plan_write_policy`
+/// computes it in `sandbox-fs/src/policy.rs` (with `static_mode_hides_session_ipc`
+/// and `every_posture_hides_session_ipc` beside it), its one caller outside
+/// that module is `sandbox-core/src/process/fs_policy.rs`, and
+/// `sandbox-core`'s `test_sandbox_hides_session_ipc_and_seals_endpoint_dirs_in_every_posture`
+/// exercises that path -- passing on both platforms in the unit shard.
+///
+/// To release: point this at `fs_policy` as that test does, or delete it as
+/// duplicate coverage. Do NOT wire `ipc_endpoint_dirs` into
+/// `setup_filesystem_isolation` to make it pass -- that would put the posture
+/// logic in a second place. See
+/// `issues/2026-10-16-the-static-mode-ipc-control-probe-is-blind-on-the-linux-runners.org`.
 #[cfg(target_os = "linux")]
+#[ignore = "agent-harbor#595: drives sandbox_fs, which has no session-IPC logic; \
+            the behaviour is covered by sandbox-core's every_posture test"]
 #[tokio::test]
 async fn test_static_mode_hides_session_ipc() {
     let uid = nix::unistd::getuid().as_raw();
