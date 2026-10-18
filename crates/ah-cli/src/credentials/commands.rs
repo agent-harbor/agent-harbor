@@ -2534,11 +2534,13 @@ async fn resolve_repo_llm_policy(
 
     let start = std::env::current_dir()
         .map_err(|error| anyhow::anyhow!("cannot read the current directory: {error}"))?;
-    let Some(inputs) =
-        crate::agent::repo_llm_policy::preview_policy_inputs(&start, config).await?
+    let Some(inputs) = crate::agent::repo_llm_policy::preview_policy_inputs(&start, config).await?
     else {
         if json {
-            println!("{}", json!({ "governedRepositories": [], "policy": serde_json::Value::Null }));
+            println!(
+                "{}",
+                json!({ "governedRepositories": [], "policy": serde_json::Value::Null })
+            );
         } else {
             println!(
                 "No repository LLM policy applies here: no governed repository constrains \
@@ -2601,8 +2603,14 @@ async fn resolve_repo_llm_policy(
         return Ok(());
     }
 
-    println!("Governed repositories: {}", join_or_dash(&policy.governed_repositories));
-    println!("  remaining:       {}", join_or_dash(&resolved.remaining_repositories));
+    println!(
+        "Governed repositories: {}",
+        join_or_dash(&policy.governed_repositories)
+    );
+    println!(
+        "  remaining:       {}",
+        join_or_dash(&resolved.remaining_repositories)
+    );
     if !resolved.history_exposed_repositories.is_empty() {
         println!(
             "  history exposes: {}",
@@ -2610,15 +2618,28 @@ async fn resolve_repo_llm_policy(
         );
     }
     if !resolved.parked_repositories.is_empty() {
-        println!("  parked:          {}", join_or_dash(&resolved.parked_repositories));
+        println!(
+            "  parked:          {}",
+            join_or_dash(&resolved.parked_repositories)
+        );
     }
     println!(
         "Allowed providers: {}{}",
         join_or_dash(&policy.allowed_providers),
-        if policy.providers_restricted { " (restricted)" } else { "" }
+        if policy.providers_restricted {
+            " (restricted)"
+        } else {
+            ""
+        }
     );
-    println!("Allowed accounts:  {}", join_or_dash(&policy.allowed_accounts));
-    println!("Preferred order:   {}", join_or_dash(&policy.preferred_accounts));
+    println!(
+        "Allowed accounts:  {}",
+        join_or_dash(&policy.allowed_accounts)
+    );
+    println!(
+        "Preferred order:   {}",
+        join_or_dash(&policy.preferred_accounts)
+    );
     match &resolved.associated_account {
         Some(account) => println!("Would bind:        {account}"),
         None => println!("Would bind:        (ambient credentials)"),

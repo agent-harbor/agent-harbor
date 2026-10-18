@@ -1211,8 +1211,7 @@ sub-session notification and similar environment-bound tests); =cli_doc_flag_par
 lib tests matching =session_= 336 passed. Clippy =-D warnings= is clean on
 =ah-agents= (all targets) and the =ah-cli= lib, bins and the migration,
 conversion and doc-parity test binaries. The unrelated rustfmt drift in
-=crates/ah-cli/src/credentials/commands.rs= is recorded as
-[[file:../issues/2026-10-17-ah-cli-credentials-commands-is-not-rustfmt-clean.org][ah-cli-credentials-commands-is-not-rustfmt-clean]].
+=crates/ah-cli/src/credentials/commands.rs= has since been reformatted.
 
 *** Key Source Files
 - crates/ah-agents/src/agy_session/live_state.rs - R7 extractor: transcript steps, call/result pairing, kill rule, database-first statuses
