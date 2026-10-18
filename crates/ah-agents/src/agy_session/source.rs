@@ -337,6 +337,15 @@ pub(crate) fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
     is_agy(name) || cmd.first().is_some_and(|arg0| is_agy(arg0))
 }
 
+/// Is this process-table entry a process rather than one of its threads? On
+/// Linux, sysinfo lists every thread (`/proc/<pid>/task/<tid>`) as an entry
+/// of its own, with the process's name and arguments, so a multithreaded
+/// `agy` (a Go program) would otherwise be found once per thread, under
+/// thread IDs. Kernel threads are skipped too; they are never `agy`.
+pub(crate) fn is_whole_process(process: &sysinfo::Process) -> bool {
+    process.thread_kind().is_none()
+}
+
 /// Does a process with real user ID `uid` belong to the caller? A process
 /// whose owner is unknown is not the caller's.
 #[cfg(unix)]
@@ -393,6 +402,7 @@ pub fn running_agy_data_roots(gemini_dir: &Path) -> Vec<AgyDataRoot> {
     let candidates: Vec<(Pid, String)> = system
         .processes()
         .iter()
+        .filter(|(_, process)| is_whole_process(process))
         .filter(|(_, process)| is_caller_process(process.user_id()))
         .filter(|(_, process)| is_agy_process(process.name(), process.cmd()))
         .filter_map(|(pid, process)| Some((*pid, app_data_dir_from_args(process.cmd())?)))

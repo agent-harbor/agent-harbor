@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::source::{is_agy_process, is_caller_process};
+use super::source::{is_agy_process, is_caller_process, is_whole_process};
 
 /// R6's warning for a live source.
 pub const LIVE_SOURCE_FORK_WARNING: &str = "the source conversation is still live. The migrated \
@@ -266,6 +266,7 @@ pub fn agy_processes_naming(conversation_id: &str) -> Vec<(u32, String)> {
     let mut found: Vec<(u32, String)> = system
         .processes()
         .iter()
+        .filter(|(_, process)| is_whole_process(process))
         .filter(|(_, process)| is_caller_process(process.user_id()))
         .filter(|(_, process)| is_agy_process(process.name(), process.cmd()))
         .filter(|(_, process)| {
@@ -454,5 +455,61 @@ mod tests {
     fn no_process_names_an_unused_conversation() {
         assert!(agy_processes_naming(&uuid::Uuid::new_v4().to_string()).is_empty());
         assert!(agy_processes_naming("").is_empty());
+    }
+
+    /// Set by [`a_multithreaded_agy_is_reported_once`] for this test binary,
+    /// which it runs through an `agy` symlink: the path of the file that says its
+    /// threads are up.
+    const AGY_SLEEPER_READY_ENV: &str = "AH_TEST_AGY_SLEEPER_READY";
+
+    /// Not a test: the body of the multithreaded fake `agy` that
+    /// [`a_multithreaded_agy_is_reported_once`] runs.
+    #[test]
+    #[ignore = "helper process for a_multithreaded_agy_is_reported_once"]
+    fn agy_sleeper_helper() {
+        let Some(ready) = std::env::var_os(AGY_SLEEPER_READY_ENV) else {
+            return;
+        };
+        for _ in 0..4 {
+            std::thread::spawn(|| std::thread::sleep(std::time::Duration::from_secs(60)));
+        }
+        std::fs::write(ready, b"ready").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    /// An `agy` is one holder however many threads it has (`agy` is a Go
+    /// program). On Linux the process table lists every thread as its own
+    /// entry with the process's name and arguments; only the process counts.
+    #[cfg(unix)]
+    #[test]
+    fn a_multithreaded_agy_is_reported_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy = dir.path().join("agy");
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), &agy).unwrap();
+        let ready = dir.path().join("ready");
+        let id = uuid::Uuid::new_v4().to_string();
+        let helper = format!(
+            "{}::agy_sleeper_helper",
+            module_path!().split_once("::").unwrap().1
+        );
+        let mut child = std::process::Command::new(&agy)
+            // libtest takes the conversation ID as a second name filter
+            // that matches no test.
+            .args([helper.as_str(), &id, "--exact", "--ignored"])
+            .env(AGY_SLEEPER_READY_ENV, &ready)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !ready.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let found = agy_processes_naming(&id);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(ready.exists(), "the fake agy started its threads");
+        let pids: Vec<u32> = found.iter().map(|(pid, _)| *pid).collect();
+        assert_eq!(pids, vec![child.id()], "{found:?}");
     }
 }
