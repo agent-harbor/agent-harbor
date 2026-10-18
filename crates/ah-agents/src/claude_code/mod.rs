@@ -92,6 +92,7 @@ mod session_writer;
 
 pub use session_writer::{
     ClaudeCodeSessionWriter, ClaudeContent, ClaudeContentBlock, ClaudeMessage, ClaudeSessionEntry,
+    SYNTHETIC_MODEL,
 };
 
 // Re-export commonly used hook types at the module level for convenience

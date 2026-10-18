@@ -1296,6 +1296,15 @@ conversion and doc-parity test binaries. The unrelated rustfmt drift in
   file: crates/ah-agents/src/claude_code/session_verify.rs
   description: Managed settings whose env sets ANTHROPIC_*, CLAUDE_CODE_USE_*, cloud-provider or proxy variables, or that are not a JSON object, are found, in managed-settings.json or a managed-settings.d drop-in, and (macOS) in a per-user managed-preferences plist converted with plutil; harmless managed settings (permissions, DISABLE_TELEMETRY) are not
   status: passing 2026-10-17 (M5 review)
+- test_name: assistant_records_without_a_source_model_get_the_synthetic_marker
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: A source without a model (None, empty or blank, as AntiGravity) gets message.model "<synthetic>" serialized on every assistant record (text and tool_use), never a missing field or an invented model name; user records carry no model
+  status: passing 2026-10-18 (Linux-verification follow-up)
+  vacuity_guard: Requires at least two assistant records (a text and a tool_use one) before checking them
+- test_name: assistant_records_keep_the_model_the_source_names
+  file: crates/ah-agents/src/claude_code/session_writer.rs
+  description: A source model is stamped unchanged on every assistant record
+  status: passing 2026-10-18 (Linux-verification follow-up)
 - test_name: a_hanging_claude_is_killed_at_the_timeout_and_fails_verification
   file: crates/ah-agents/src/claude_code/session_verify.rs
   description: A stand-in claude that never finishes (exec sleep 600) makes verification fail at the timeout as TimedOut, saying it was stopped and the session is not verified, and the stand-in process is killed
@@ -1476,8 +1485,37 @@ help-snapshot test binaries. Markdown: prettier, markdownlint, cspell and
 documents (cspell's =txcript=, a product name in the spec since M0, is now
 ignored there).
 
+Follow-up from the Linux verification (2026-10-18): Claude Code 2.1.195
+hangs forever resuming a session in which an assistant record lacks
+=message.model= (adding only that field fixes it; 2.1.272 and 2.1.300 are
+fine), and the Claude Code writer left it unset when the source names no
+model, as for every AntiGravity source. The writer now always stamps it:
+the source's model, else ="<synthetic>"=, the constant Claude Code itself
+puts on assistant messages it creates without a model (found in the 2.1.195
+and 2.1.300 bundles: =model:"<synthetic>"= on its own assistant records,
+and =message.model === "<synthetic>"= checks that leave such records out of
+usage and served-model bookkeeping, not out of the request). Reproduced by
+hand against the scenario mock with a two-turn session in a temporary
+=CLAUDE_CONFIG_DIR=, claude 2.1.195 from numtide =llm-agents.nix= @
+bd45a9073d: without =model= it was killed by a 60 s timeout having sent
+nothing; with ="<synthetic>"= it answered at once and the request carried
+the first and last message (2.1.300: both variants pass). With the fix
+reverted, =e2e_migrated_agy_session_resumes_in_real_claude= under 2.1.195
+hung until the new 120 s test timeout killed it, and
+=test_r5_verify_with_real_claude_passes_and_installs= failed with "exited
+successfully but sent no model request" (with =--bare=, 2.1.195 exits
+instead of hanging); with the fix all three real-claude tests pass under
+2.1.195. The test helpers now bound every real =claude= (120 s) and =ah=
+(300 s) run, killing it and failing with its partial output. Production
+=--verify= already had =CLAUDE_VERIFY_TIMEOUT= (180 s, =kill_on_drop=); its
+message now says the child was stopped, and a hanging stand-in tests it.
+Found on Linux at the same time and recorded separately:
+=issues/2026-10-18-qwen-source-identity-test-fails-on-ext4-when-the-freed-inode-is-reused.org=
+and =issues/2026-10-18-seven-ah-agents-doctests-do-not-compile.org=.
+
 *** Key Source Files
 - crates/ah-agents/src/claude_code/session_verify.rs - --verify: temporary store, loopback model endpoint, hardening flags, markers and the success criterion
+- crates/ah-agents/src/claude_code/session_writer.rs - Always stamps message.model on assistant records (the source's, else "<synthetic>")
 - crates/ah-cli/src/session_migrate_cmd.rs - --verify before install, read-back check, verification in text and JSON
 - crates/ah-cli/src/lib.rs - ah session help links the guide
 - crates/ah-cli/src/session_cmd.rs - ah session migrate help links the guide
