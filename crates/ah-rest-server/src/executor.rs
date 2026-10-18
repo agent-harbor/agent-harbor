@@ -1287,6 +1287,19 @@ fn apply_resume_launch_env(
     ));
 }
 
+/// Turn a session branch child's first launch into a resumed one
+/// (`crate::branch_resume`): the resume environment, and the agent-native
+/// resume arguments after a `--` that must end the launcher's options, so it
+/// is appended last.
+fn append_branch_resume_launch(
+    env_vars: &mut Vec<(String, String)>,
+    extra_cli_args: &mut Vec<String>,
+    resume: &ah_core::AgentLaunchConfig,
+) {
+    apply_resume_launch_env(env_vars, resume);
+    extra_cli_args.extend(resumed_agent_cli_args(resume));
+}
+
 fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
     let args = config.to_cli_args();
     let mut native = Vec::with_capacity(args.len() + 1);
@@ -4761,6 +4774,27 @@ impl TaskExecutor {
             return Err(error);
         }
 
+        // A session branch's child resumes the native session its branch
+        // seeded in its workspace (`crate::branch_resume`). A record that
+        // cannot be honoured fails the launch: launching the child fresh would
+        // silently drop the history it was branched to continue.
+        let branch_resume = match crate::branch_resume::resume_launch_for(&internal_session.session)
+        {
+            Ok(resume) => resume,
+            Err(reason) => {
+                let error = anyhow::anyhow!("refusing to launch session {session_id}: {reason}");
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+
         // Stopped or cancelled while it was provisioning: the workspace is
         // released (its cleanup is registered above) and nothing starts.
         self.launch_reached(session_id, crate::launch_fence::LaunchStage::Provisioned)
@@ -5203,6 +5237,21 @@ impl TaskExecutor {
                 }
                 None => task_prompt.clone(),
             };
+
+        // The resumed branch child runs exactly as a resumed dormant session
+        // does (`resumed_launch_inputs`): its workspace, where the forker wrote
+        // the session, is its HOME, the agent's own resume environment
+        // applies, and the agent-native resume arguments follow the `--` that
+        // ends the launcher's options. Its task prompt — the injected message
+        // — is the turn it takes after resuming.
+        if let Some(resume) = branch_resume.as_ref() {
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume);
+            info!(
+                session_id = %session_id,
+                session_file = %resume.session_file_path.as_deref().unwrap_or(Path::new("")).display(),
+                "Launching session branch child in resume mode over its seeded native session"
+            );
+        }
 
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`).
@@ -14793,6 +14842,55 @@ mod tests {
         assert!(parsed.non_interactive);
         assert_eq!(parsed.native, native);
         let _ = std::fs::remove_file(&prompt_file);
+        Ok(())
+    }
+
+    /// A session branch's child is launched in resume mode over the session
+    /// its branch seeded: its first launch gains the agent's resume
+    /// environment (its workspace as HOME, `CODEX_HOME`) and the native resume
+    /// arguments after the `--` that ends the launcher's options, appended
+    /// after every launcher flag the launch built, and its task prompt (the
+    /// injected message) stays the launch prompt.
+    #[test]
+    fn a_branch_child_launch_resumes_its_seeded_session() -> anyhow::Result<()> {
+        let resume = ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::Codex,
+            "/workspace/branch".into(),
+            "/workspace/branch/.codex/sessions/rollout-thread.jsonl".into(),
+            Some("0199f1c2-0000-7000-8000-000000000002".to_string()),
+        );
+        let mut env_vars = vec![
+            ("HOME".to_string(), "/home/operator".to_string()),
+            (
+                "CODEX_HOME".to_string(),
+                "/home/operator/.codex".to_string(),
+            ),
+            ("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()),
+        ];
+        let mut extra_cli_args = vec![
+            "--non-interactive".to_string(),
+            "--fs-snapshots".to_string(),
+            "disable".to_string(),
+        ];
+
+        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+
+        let value = |key: &str| {
+            let values: Vec<_> =
+                env_vars.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect();
+            assert_eq!(values.len(), 1, "{key} is set once: {env_vars:?}");
+            values[0].to_string()
+        };
+        assert_eq!(value("HOME"), "/workspace/branch");
+        assert_eq!(value("CODEX_HOME"), "/workspace/branch/.codex");
+        assert_eq!(value("AH_TASK_MANAGER_DIRECT_SOCKET"), "1");
+        let parsed = parse_codex_launch("continue from the branch", &extra_cli_args)?;
+        assert_eq!(parsed.prompt.as_deref(), Some("continue from the branch"));
+        assert!(parsed.non_interactive);
+        assert_eq!(
+            parsed.native,
+            ["resume", "0199f1c2-0000-7000-8000-000000000002"].map(str::to_string)
+        );
         Ok(())
     }
 

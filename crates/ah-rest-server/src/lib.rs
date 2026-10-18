@@ -29,6 +29,7 @@ pub mod bot_supervisor;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
 pub mod branch_resource_intent;
+pub mod branch_resume;
 pub mod budget;
 pub mod channel_inbound;
 pub mod chat_install_state;
