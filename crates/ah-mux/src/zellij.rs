@@ -32,6 +32,9 @@ const ZELLIJ_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 // interval and exit as soon as the layout is plausible).
 const ZELLIJ_SESSION_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const ZELLIJ_SESSION_READY_INTERVAL: Duration = Duration::from_millis(150);
+// How long `split_pane` waits for a pane `zellij run` created to be listed
+// (it is laid out asynchronously, and only in a session with a client).
+const ZELLIJ_PANE_LISTED_TIMEOUT: Duration = Duration::from_secs(10);
 // Only the `#[cfg(all(test, not(windows)))]` `tests` module references this.
 #[cfg(all(test, not(windows)))]
 const ZELLIJ_LAYOUT_DUMP_TIMEOUT: Duration = Duration::from_secs(8);
@@ -85,6 +88,9 @@ fn zellij_output(command: Command, operation: &str) -> Result<Output, MuxError> 
 /// This function normalizes those forms back down to the underlying
 /// Zellij session name for CLI targeting.
 fn pane_to_session_name(pane: &PaneId) -> &str {
+    if let Some((Some(session), _)) = split_zellij_pane_id(pane) {
+        return session;
+    }
     if let Some(dot) = pane.find('.') {
         &pane[..dot]
     } else if let Some(stripped) = pane.strip_prefix("zellij-pane-") {
@@ -92,6 +98,94 @@ fn pane_to_session_name(pane: &PaneId) -> &str {
     } else {
         pane.as_str()
     }
+}
+
+/// The pane id Agent Harbor reports for zellij pane `terminal_<n>` of
+/// `session`: `<session>.terminal_<n>`, so that every operation on the pane
+/// can address the session (`zellij --session`) as well as the pane
+/// (`--pane-id` / `focus-pane-id`). Without a known session it is the bare
+/// zellij id.
+fn zellij_pane_id(session: Option<&str>, terminal: &str) -> PaneId {
+    match session {
+        Some(session) => format!("{session}.{terminal}"),
+        None => terminal.to_string(),
+    }
+}
+
+/// Whether `id` is a zellij terminal pane id as the CLI prints it
+/// (`terminal_<n>`, the "Returns: Created pane ID" of `zellij run`).
+fn is_zellij_terminal_id(id: &str) -> bool {
+    id.strip_prefix("terminal_")
+        .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// Split a pane id made by [`zellij_pane_id`] into its session (if any) and
+/// zellij terminal id. `None` for the other pane-id forms this adapter has
+/// used (`<session>.<n>`, `zellij-pane-<session>`), which name no pane.
+fn split_zellij_pane_id(pane: &str) -> Option<(Option<&str>, &str)> {
+    match pane.rsplit_once('.') {
+        Some((session, terminal)) if is_zellij_terminal_id(terminal) && !session.is_empty() => {
+            Some((Some(session), terminal))
+        }
+        _ if is_zellij_terminal_id(pane) => Some((None, pane)),
+        _ => None,
+    }
+}
+
+/// One entry of `zellij action list-panes --json` (zellij >= 0.44). Only the
+/// fields this adapter reads; unknown fields are ignored so newer releases
+/// keep parsing.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ZellijPaneInfo {
+    id: u64,
+    #[serde(default)]
+    is_plugin: bool,
+    #[serde(default)]
+    is_focused: bool,
+    /// The pane's name when one was given (`rename-pane`, `run --name`),
+    /// else the title its program set.
+    #[serde(default)]
+    title: String,
+    /// The pane's command exited (zellij keeps such a pane on screen).
+    #[serde(default)]
+    exited: bool,
+    #[serde(default)]
+    tab_id: u64,
+}
+
+/// One entry of `zellij action list-tabs --json`.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct ZellijTabInfo {
+    tab_id: u64,
+    #[serde(default)]
+    active: bool,
+}
+
+/// The live terminal panes of a listing, as `terminal_<n>` ids, the panes of
+/// `active_tab` first (its focused pane before the others), then the other
+/// tabs newest first. That puts the pane of a tab `new-tab` just created
+/// (zellij makes it the active tab) at the front.
+fn order_live_terminal_panes(panes: &[ZellijPaneInfo], active_tab: Option<u64>) -> Vec<String> {
+    let mut live: Vec<&ZellijPaneInfo> =
+        panes.iter().filter(|pane| !pane.is_plugin && !pane.exited).collect();
+    live.sort_by_key(|pane| {
+        (
+            Some(pane.tab_id) != active_tab,
+            std::cmp::Reverse(pane.tab_id),
+            !pane.is_focused,
+            pane.id,
+        )
+    });
+    live.into_iter().map(|pane| format!("terminal_{}", pane.id)).collect()
+}
+
+/// The live terminal panes of a listing named exactly `name`.
+fn live_terminal_panes_named(panes: &[ZellijPaneInfo], name: &str) -> Vec<String> {
+    panes
+        .iter()
+        .filter(|pane| !pane.is_plugin && !pane.exited && pane.title == name)
+        .map(|pane| format!("terminal_{}", pane.id))
+        .collect()
 }
 
 /// Resolve an isolated Zellij socket directory for test environments.
@@ -339,6 +433,77 @@ impl ZellijMultiplexer {
 
         Ok(sessions)
     }
+
+    /// Run `zellij --session <session> action <args…>` and return its stdout,
+    /// or `NotAvailable` when this zellij cannot answer (no such action in an
+    /// older release, no such session): callers treat the pane operations
+    /// built on it as optional.
+    fn session_action(&self, session: &str, args: &[&str]) -> Result<String, MuxError> {
+        let mut command = zellij_command();
+        command.arg("--session").arg(session).arg("action").args(args);
+        let operation = format!("action {}", args.first().copied().unwrap_or_default());
+        let output = zellij_output(command, &operation)?;
+        if !output.status.success() {
+            debug!(
+                component = "ah-mux",
+                session,
+                operation,
+                stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                "zellij action failed; treating it as not available"
+            );
+            return Err(MuxError::NotAvailable("zellij"));
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    /// Every pane of `session` (`list-panes --json`, zellij >= 0.44).
+    fn session_panes(&self, session: &str) -> Result<Vec<ZellijPaneInfo>, MuxError> {
+        let json = self.session_action(session, &["list-panes", "--json", "--all"])?;
+        serde_json::from_str(&json).map_err(|err| {
+            MuxError::CommandFailed(format!("zellij list-panes printed unexpected JSON: {err}"))
+        })
+    }
+
+    /// Wait (bounded) until `terminal` appears in `session`'s pane listing.
+    ///
+    /// `zellij run` prints the new pane's id before the server has laid the
+    /// pane out: an action addressed at it right away (`rename-pane
+    /// --pane-id`, `focus-pane-id`) fails with "Pane with id … not found".
+    /// Best effort: on timeout the id is still returned, and a later action
+    /// on it reports its own failure.
+    fn wait_for_pane_listed(&self, session: &str, terminal: &str) {
+        // A session without a client never lays `run` panes out (and so
+        // never lists them): there is nothing to wait for.
+        if self.active_tab(session).is_none() {
+            return;
+        }
+        let deadline = Instant::now() + ZELLIJ_PANE_LISTED_TIMEOUT;
+        loop {
+            let listed = self.session_panes(session).is_ok_and(|panes| {
+                panes
+                    .iter()
+                    .any(|pane| !pane.is_plugin && format!("terminal_{}", pane.id) == terminal)
+            });
+            if listed {
+                return;
+            }
+            if Instant::now() >= deadline {
+                warn!(
+                    component = "ah-mux",
+                    session, terminal, "zellij did not list the new pane in time"
+                );
+                return;
+            }
+            std::thread::sleep(ZELLIJ_SESSION_READY_INTERVAL);
+        }
+    }
+
+    /// The tab of `session` its client is looking at, if a client is attached.
+    fn active_tab(&self, session: &str) -> Option<u64> {
+        let json = self.session_action(session, &["list-tabs", "--json", "--state"]).ok()?;
+        let tabs: Vec<ZellijTabInfo> = serde_json::from_str(&json).ok()?;
+        tabs.into_iter().find(|tab| tab.active).map(|tab| tab.tab_id)
+    }
 }
 
 impl Multiplexer for ZellijMultiplexer {
@@ -429,12 +594,29 @@ impl Multiplexer for ZellijMultiplexer {
             cmd.arg("action").arg("new-tab");
 
             if let Some(cwd) = opts.cwd {
-                cmd.arg("--layout").arg("default");
+                if opts.init_command.is_none() {
+                    // A tab with the default layout's shell, started in `cwd`.
+                    cmd.arg("--layout").arg("default");
+                }
                 cmd.arg("--cwd").arg(cwd);
             }
 
             if let Some(title) = opts.title {
                 cmd.arg("--name").arg(title);
+            }
+
+            if let Some(env) = opts.env {
+                for (key, value) in env {
+                    cmd.env(key, value);
+                }
+            }
+
+            // The tab runs the window's command (`new-tab -- <INITIAL_COMMAND>`,
+            // https://zellij.dev/documentation/cli-actions#new-tab). It is a
+            // full shell command line, as on every other backend, so it goes
+            // through `sh -c` rather than being split here.
+            if let Some(init_command) = opts.init_command {
+                cmd.arg("--").arg("sh").arg("-c").arg(init_command);
             }
 
             let output = zellij_output(cmd, "action new-tab").map_err(|error| {
@@ -586,8 +768,17 @@ impl Multiplexer for ZellijMultiplexer {
             )));
         }
 
-        // Zellij doesn't currently expose stable pane IDs via the CLI. Return
-        // a placeholder that is meaningful only for logging/debugging.
+        // zellij >= 0.44 prints the new pane's id (`terminal_<n>`); report it
+        // with its session so the pane can be focused and marked later.
+        // Older releases print nothing: return a placeholder that names the
+        // session only.
+        let printed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if is_zellij_terminal_id(&printed) {
+            if let Some(session) = target_session {
+                self.wait_for_pane_listed(session, &printed);
+            }
+            return Ok(zellij_pane_id(target_session, &printed));
+        }
         let window_str = window.map(|w| w.as_str()).unwrap_or("default");
         Ok(format!("zellij-pane-{}", window_str))
     }
@@ -731,6 +922,12 @@ impl Multiplexer for ZellijMultiplexer {
         fields(component = "ah-mux", operation = "zellij_focus_window", window = %window)
     )]
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
+        // A process inside the session is already in front of it; `zellij
+        // attach` to the session one runs in is refused (and would take over
+        // this terminal if it were not).
+        if std::env::var("ZELLIJ_SESSION_NAME").is_ok_and(|current| &current == window) {
+            return Ok(());
+        }
         // Attach to the given session and bring it to the foreground.
         let mut command = zellij_command();
         command.arg("attach").arg(window);
@@ -757,12 +954,20 @@ impl Multiplexer for ZellijMultiplexer {
 
     #[instrument(
         skip(self),
-        fields(component = "ah-mux", operation = "zellij_focus_pane", pane = %_pane)
+        fields(component = "ah-mux", operation = "zellij_focus_pane", pane = %pane)
     )]
-    fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-        // Zellij doesn't expose direct pane focusing via CLI; rely on user or
-        // layout-driven focus instead.
-        Err(MuxError::NotAvailable("zellij"))
+    fn focus_pane(&self, pane: &PaneId) -> Result<(), MuxError> {
+        // `focus-pane-id` (zellij >= 0.44) needs a real pane id; the
+        // placeholder forms name no pane.
+        let Some((session, terminal)) = split_zellij_pane_id(pane) else {
+            return Err(MuxError::NotAvailable("zellij"));
+        };
+        let session = session
+            .map(ToOwned::to_owned)
+            .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok())
+            .ok_or(MuxError::NotAvailable("zellij"))?;
+        self.session_action(&session, &["focus-pane-id", terminal])?;
+        Ok(())
     }
 
     #[instrument(
@@ -778,10 +983,53 @@ impl Multiplexer for ZellijMultiplexer {
         fields(component = "ah-mux", operation = "zellij_list_panes", window = %window)
     )]
     fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-        // Zellij does not currently expose a stable pane-listing interface in
-        // its CLI suitable for programmatic use. AH integrations are expected
-        // to rely on known layouts instead of dynamically discovering panes.
-        Err(MuxError::NotAvailable("zellij"))
+        // This adapter's windows are zellij sessions, so these are the live
+        // terminal panes of session `window` (`list-panes --json`, zellij >=
+        // 0.44; older releases report NotAvailable). The active tab's panes
+        // come first, its focused pane first of all: right after `new-tab`
+        // (which `open_window` runs) that is the new tab's pane, so the
+        // "first pane of a freshly opened window" is the right one.
+        let session = pane_to_session_name(window);
+        let panes = self.session_panes(session)?;
+        let active_tab = self.active_tab(session);
+        Ok(order_live_terminal_panes(&panes, active_tab)
+            .into_iter()
+            .map(|terminal| zellij_pane_id(Some(session), &terminal))
+            .collect())
+    }
+
+    /// The marker is the pane's **name** ([`pane_marker_name`],
+    /// `rename-pane --pane-id`): zellij keeps a given name however the
+    /// program in the pane sets its terminal title, and reports it as the
+    /// pane's `title` in `list-panes`. The tab's name is not touched.
+    fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
+        let name = pane_marker_name(key, value)?;
+        let Some((session, terminal)) = split_zellij_pane_id(pane) else {
+            return Err(MuxError::NotAvailable("zellij"));
+        };
+        let session = session
+            .map(ToOwned::to_owned)
+            .or_else(|| std::env::var("ZELLIJ_SESSION_NAME").ok())
+            .ok_or(MuxError::NotAvailable("zellij"))?;
+        self.session_action(&session, &["rename-pane", "--pane-id", terminal, &name])?;
+        Ok(())
+    }
+
+    /// Searches the session this process runs in (`$ZELLIJ_SESSION_NAME`):
+    /// zellij has no listing across sessions, and a placement goes to the
+    /// session the user is in.
+    fn find_tagged_panes(&self, key: &str, value: &str) -> Result<Vec<TaggedPane>, MuxError> {
+        let name = pane_marker_name(key, value)?;
+        let session =
+            std::env::var("ZELLIJ_SESSION_NAME").map_err(|_| MuxError::NotAvailable("zellij"))?;
+        let panes = self.session_panes(&session)?;
+        Ok(live_terminal_panes_named(&panes, &name)
+            .into_iter()
+            .map(|terminal| TaggedPane {
+                window: session.clone(),
+                pane: zellij_pane_id(Some(&session), &terminal),
+            })
+            .collect())
     }
 
     #[instrument(
@@ -1498,22 +1746,99 @@ esac"#
         }
     }
 
-    /// Verifies focus_pane returns NotAvailable (not implemented for zellij).
+    /// Pane operations need a real zellij pane id: the placeholder forms
+    /// (`zellij-pane-<session>`, `<session>.<n>`) name no pane, so focusing or
+    /// marking one is NotAvailable, decided before any zellij command runs.
     #[test]
-    fn test_zellij_focus_pane_not_available() {
-        if let Ok(mux) = ZellijMultiplexer::new() {
-            let result = mux.focus_pane(&"dummy".to_string());
-            assert!(matches!(result, Err(MuxError::NotAvailable("zellij"))));
+    fn test_zellij_pane_operations_on_placeholder_ids_are_not_available() {
+        let mux = ZellijMultiplexer;
+        for placeholder in ["dummy", "zellij-pane-s1", "s1.0"] {
+            let pane = placeholder.to_string();
+            assert!(
+                matches!(mux.focus_pane(&pane), Err(MuxError::NotAvailable("zellij"))),
+                "{placeholder}"
+            );
+            assert!(
+                matches!(
+                    mux.tag_pane(&pane, "ah_attach_session", "s-1"),
+                    Err(MuxError::NotAvailable("zellij"))
+                ),
+                "{placeholder}"
+            );
         }
+        // A marker value that cannot be a pane name is refused, not mangled.
+        assert!(matches!(
+            mux.tag_pane(&"s1.terminal_3".to_string(), "ah_attach_session", "a b"),
+            Err(MuxError::ConfigurationError(_))
+        ));
     }
 
-    /// Verifies list_panes returns NotAvailable (not implemented for zellij).
+    /// `<session>.terminal_<n>` carries both the session and the pane; the
+    /// session may itself contain dots.
     #[test]
-    fn test_zellij_list_panes_not_available() {
-        if let Ok(mux) = ZellijMultiplexer::new() {
-            let result = mux.list_panes(&"dummy-window".to_string());
-            assert!(matches!(result, Err(MuxError::NotAvailable("zellij"))));
+    fn test_zellij_pane_ids_round_trip() {
+        assert_eq!(
+            zellij_pane_id(Some("main"), "terminal_7"),
+            "main.terminal_7"
+        );
+        assert_eq!(
+            split_zellij_pane_id("main.terminal_7"),
+            Some((Some("main"), "terminal_7"))
+        );
+        assert_eq!(
+            split_zellij_pane_id("a.b.terminal_12"),
+            Some((Some("a.b"), "terminal_12"))
+        );
+        assert_eq!(
+            split_zellij_pane_id("terminal_3"),
+            Some((None, "terminal_3"))
+        );
+        for other in [
+            "main.0",
+            "zellij-pane-main",
+            "terminal_",
+            "terminal_x",
+            ".terminal_1",
+        ] {
+            assert_eq!(split_zellij_pane_id(other), None, "{other}");
         }
+        assert_eq!(pane_to_session_name(&"a.b.terminal_12".to_string()), "a.b");
+    }
+
+    /// `list-panes --json` as zellij 0.44 prints it (fields trimmed): only
+    /// live terminal panes count; the active tab's focused pane comes first,
+    /// then the rest of that tab, then other tabs newest first. Marker lookup
+    /// matches the exact name of a live pane.
+    #[test]
+    fn test_zellij_pane_listing_order_and_names() {
+        let json = r#"[
+          {"id":0,"is_plugin":true,"is_focused":false,"title":"compact-bar","exited":false,"tab_id":0},
+          {"id":0,"is_plugin":false,"is_focused":true,"title":"shell","exited":false,"tab_id":0},
+          {"id":1,"is_plugin":false,"is_focused":true,"title":"ah_attach_session=s-1","exited":false,"tab_id":1},
+          {"id":4,"is_plugin":false,"is_focused":false,"title":"ah_attach_session=s-2","exited":false,"tab_id":1},
+          {"id":5,"is_plugin":false,"is_focused":true,"title":"ah_attach_session=s-1","exited":true,"tab_id":2},
+          {"id":6,"is_plugin":false,"is_focused":true,"title":"new","exited":false,"tab_id":3,"unknown_field":1}
+        ]"#;
+        let panes: Vec<ZellijPaneInfo> = serde_json::from_str(json).expect("parse");
+        assert_eq!(
+            order_live_terminal_panes(&panes, Some(1)),
+            vec!["terminal_1", "terminal_4", "terminal_6", "terminal_0"]
+        );
+        // No client attached (no active tab): newest tab first.
+        assert_eq!(
+            order_live_terminal_panes(&panes, None),
+            vec!["terminal_6", "terminal_1", "terminal_4", "terminal_0"]
+        );
+        assert_eq!(
+            live_terminal_panes_named(&panes, "ah_attach_session=s-1"),
+            vec!["terminal_1"],
+            "the exited pane with the same name is not live"
+        );
+        assert!(live_terminal_panes_named(&panes, "ah_attach_session=s-9").is_empty());
+        let tabs: Vec<ZellijTabInfo> =
+            serde_json::from_str(r#"[{"tab_id":0,"active":false},{"tab_id":3,"active":true}]"#)
+                .expect("parse tabs");
+        assert_eq!(tabs.iter().find(|t| t.active).map(|t| t.tab_id), Some(3));
     }
 
     /// Verifies current_window() returns session from ZELLIJ_SESSION_NAME.

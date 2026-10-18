@@ -11245,6 +11245,14 @@ pub async fn get_session_info(
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),
         },
+        // The same routing decision the terminal attach and every pull-RPC
+        // handler make, so "runs on executor X" here is where an attach goes.
+        executor_id: match route_verified_session(&state, &tenant_ctx, &session_id).await {
+            Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) => {
+                Some(executor_id)
+            }
+            _ => None,
+        },
     };
     Ok(Json(response))
 }

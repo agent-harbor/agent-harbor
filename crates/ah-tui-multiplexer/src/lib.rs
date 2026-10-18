@@ -6,16 +6,21 @@
 //! This crate provides AH-specific functionality on top of the low-level
 //! multiplexer trait, including standard layouts and task management.
 
+pub mod attach_placement;
 pub mod session_launcher;
 pub mod task_manager_init;
 pub mod view_placement;
 
+pub use attach_placement::{
+    ATTACH_SESSION_MARKER, AttachPlacement, AttachPlacementRequest, attach_window_title,
+    find_attach_placement, open_or_focus_attach,
+};
 pub use session_launcher::{LaunchedSession, SessionLauncher};
 pub use task_manager_init::{
-    MultiplexerChoice, TaskManagerConfig, build_multiplexer, create_dashboard_task_manager,
-    create_local_task_manager, create_local_task_manager_with_multiplexer,
-    create_session_viewer_task_manager, create_task_manager_no_recording,
-    determine_multiplexer_choice,
+    MultiplexerChoice, TaskManagerConfig, build_multiplexer, build_user_multiplexer,
+    create_dashboard_task_manager, create_local_task_manager,
+    create_local_task_manager_with_multiplexer, create_session_viewer_task_manager,
+    create_task_manager_no_recording, determine_multiplexer_choice, resolve_user_multiplexer_type,
 };
 pub use view_placement::{
     ViewPlacement, split_direction_for_split_mode, view_placement_for_split_mode,
@@ -51,6 +56,28 @@ pub struct LayoutConfig<'a> {
     /// Environment variables to inject into the new panes.
     /// This is particularly important for PATH to ensure agent binaries are found.
     pub env: Option<Vec<(String, String)>>,
+    /// Title of a newly opened window. `None` uses the task convention
+    /// `ah-task-<task_id>`, which [`AwMultiplexer::find_task_layout`] searches
+    /// for.
+    pub title: Option<&'a str>,
+}
+
+impl LayoutConfig<'_> {
+    /// The title a window opened for this layout gets.
+    pub fn window_title(&self) -> String {
+        self.title
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("ah-task-{}", self.task_id))
+    }
+}
+
+/// The outcome of [`AwMultiplexer::place_task_layout`].
+#[derive(Debug, Clone)]
+pub struct PlacedLayout {
+    pub layout: LayoutHandle,
+    /// Why a requested split was not possible, when the layout was opened in
+    /// a new window instead.
+    pub split_fallback: Option<String>,
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -98,10 +125,45 @@ impl<M: Multiplexer> AwMultiplexer<M> {
         }
     }
 
+    /// Place a layout the way the TUI dashboard's session launcher does — the
+    /// one `SplitMode` → placement algorithm every caller shares (the
+    /// dashboard launcher and `ah session attach --split`):
+    ///
+    /// - `None` opens a new full window titled [`LayoutConfig::window_title`];
+    /// - `Horizontal` / `Vertical` / `Auto` split the window this process runs
+    ///   in ([`view_placement_for_split_mode`] gives the direction);
+    /// - a split that cannot be made (the process does not run inside a pane
+    ///   of this multiplexer, the backend refused) falls back to a new window
+    ///   rather than failing, and says why in [`PlacedLayout::split_fallback`].
+    pub fn place_task_layout(&self, config: &LayoutConfig) -> Result<PlacedLayout, AwMuxError> {
+        match self.create_task_layout(config) {
+            Ok(layout) => Ok(PlacedLayout {
+                layout,
+                split_fallback: None,
+            }),
+            Err(err) if !matches!(config.split_mode, SplitMode::None) => {
+                tracing::warn!(
+                    task_id = %config.task_id,
+                    error = %err,
+                    "Split layout failed; falling back to a new window"
+                );
+                let fallback = LayoutConfig {
+                    split_mode: SplitMode::None,
+                    ..config.clone()
+                };
+                Ok(PlacedLayout {
+                    layout: self.create_task_layout(&fallback)?,
+                    split_fallback: Some(err.to_string()),
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Create a standard AH task layout with optional editor and agent panes.
     /// The split_mode determines how the view is split.
     pub fn create_task_layout(&self, config: &LayoutConfig) -> Result<LayoutHandle, AwMuxError> {
-        let title = format!("ah-task-{}", config.task_id);
+        let title = config.window_title();
         let mux_id = self.mux.id();
         let is_tilix = mux_id == "tilix";
 
@@ -239,7 +301,7 @@ impl<M: Multiplexer> AwMultiplexer<M> {
     /// - Cannot run commands in existing panes (no run_command support)
     /// - Must specify commands at pane creation time via --command parameter
     fn create_task_layout_tilix(&self, config: &LayoutConfig) -> Result<LayoutHandle, AwMuxError> {
-        let title = format!("ah-task-{}", config.task_id);
+        let title = config.window_title();
 
         // Convert owned env vars to borrowed slices for CommandOptions
         let env_owned: Vec<(String, String)> = config.env.clone().unwrap_or_default();
@@ -495,12 +557,17 @@ impl<M: Multiplexer> AwMultiplexer<M> {
                 // ensures that subsequent per-pane operations (tagging, remain-on-exit)
                 // target the correct pane and are not subject to tmux's "active pane"
                 // resolution, which can race when multiple agents start concurrently.
-                let agent_pane = self
-                    .mux
-                    .list_panes(&window_id)?
-                    .into_iter()
-                    .next()
-                    .unwrap_or_else(|| window_id.clone());
+                //
+                // A backend that cannot list panes (GNU screen, whose windows
+                // are what its regions show) identifies the window's only
+                // pane by the window itself; failing here would leave the
+                // window just opened behind without reporting it.
+                let agent_pane = match self.mux.list_panes(&window_id) {
+                    Ok(panes) => panes.into_iter().next(),
+                    Err(MuxError::NotAvailable(_)) => None,
+                    Err(err) => return Err(err.into()),
+                }
+                .unwrap_or_else(|| window_id.clone());
 
                 (window_id, agent_pane)
             }

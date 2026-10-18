@@ -5508,7 +5508,8 @@ Response `200 OK`:
       { "name": "mac-01", "os": "macos", "health": "ok" }
     ]
   },
-  "endpoints": { "events": "/api/v1/sessions/01HV.../events" }
+  "endpoints": { "events": "/api/v1/sessions/01HV.../events" },
+  "executorId": "exec-linux-01"
 }
 ```
 
@@ -5516,6 +5517,10 @@ Notes:
 
 - Health reflects the server’s current view and recent QUIC/SSH checks.
 - This is a read‑only summary used by UIs to render session topology.
+- `executorId` (optional) names the enrolled executor the server routes the
+  session to, by the same routing decision the terminal attach makes; it is
+  absent for a server-resident session. `ah session attach --running
+--executor <ID>` selects sessions by it ([CLI → session](../CLI/session.md#ah-session-attach)).
 
 ## Planned Changes: Workflow Operations, Revisions, and Triggers
 

@@ -744,6 +744,8 @@ impl CommonAgentFlags {
             executor: self.executor,
             requires: self.requires,
             server: None,
+            attach: false,
+            attach_split: None,
             role: self.role,
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,

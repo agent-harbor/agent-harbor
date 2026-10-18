@@ -311,10 +311,23 @@ ah agent start … --attach [--split <MODE>]
   (`--multiplexer`, else `terminal-multiplexer`, else the multiplexer the
   command runs in): `none` opens it in a new full window named after the
   session (`--title` overrides), the natural choice for full-screen agent
-  TUIs; `horizontal`/`vertical`/`auto` split the current window. If a window or
-  pane already attaches to that session (found through the AH adapter's title
-  hints and the low-level `list_windows`/`list_panes`), it is focused instead
-  of duplicated.
+  TUIs; `horizontal`/`vertical`/`auto` split the current window (a split that
+  cannot be made falls back to a window, as in the dashboard). If a window or
+  pane already attaches to that session, it is focused instead of duplicated:
+  the placement marks its pane through the multiplexer layer's pane markers
+  (`Multiplexer::tag_pane` / `find_tagged_panes`; tmux keeps them as the pane
+  option `@ah_attach_session`, zellij as the pane's name, GNU screen as a
+  split window's title), and on a backend without markers a `none`
+  placement is found again by its window title (`list_windows`), while a
+  split there is placed with a warning that it will not be found again (the
+  per-backend rules are in [CLI → session](CLI/session.md#ah-session-attach)). The placed
+  pane runs the plain `ah session attach [--server <NAME|URL>] <ID>` with the
+  server the user named, never a credential on its command line or in its
+  environment, so an explicit `--api-key`/`--bearer-token`/`--token` is
+  refused with `--split`. Inside tmux the placement goes to the server and
+  session the command runs in. One library function
+  (`ah_tui_multiplexer::AwMultiplexer::place_task_layout`) holds the placement
+  for both the dashboard's launcher and `ah session attach`.
 - **`--running`** opens a placement for every running session of the user
   (optionally on one executor) that has none yet — idempotent, so it restores
   "one window per running session" after a reboot. `--split` defaults to

@@ -10,6 +10,44 @@
 pub type WindowId = String;
 pub type PaneId = String;
 
+/// A pane found through [`Multiplexer::find_tagged_panes`], together with the
+/// window that contains it (so a caller can focus both).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaggedPane {
+    pub window: WindowId,
+    pub pane: PaneId,
+}
+
+/// Validate a pane-marker key ([`Multiplexer::tag_pane`]): `[A-Za-z0-9_]+`.
+///
+/// Backends interpolate the key into format strings (tmux `#{@key}`) or into
+/// visible names (zellij pane names, GNU screen window titles), so it is
+/// validated rather than escaped.
+pub fn validate_pane_marker_key(key: &str) -> Result<(), MuxError> {
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(MuxError::ConfigurationError(format!(
+            "invalid pane marker key {key:?}: expected [A-Za-z0-9_]+"
+        )));
+    }
+    Ok(())
+}
+
+/// The visible name a backend without hidden per-pane storage gives a pane
+/// to mark it (`<key>=<value>`): zellij keeps it as the pane's name, GNU
+/// screen as the window's title. Both survive the program in the pane setting
+/// its terminal title. The value must not contain whitespace or control
+/// characters, so the name stays one token in every listing.
+pub fn pane_marker_name(key: &str, value: &str) -> Result<String, MuxError> {
+    validate_pane_marker_key(key)?;
+    if value.is_empty() || value.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(MuxError::ConfigurationError(format!(
+            "pane marker value {value:?} cannot be kept in a pane name: it must be non-empty \
+             and contain no whitespace or control characters"
+        )));
+    }
+    Ok(format!("{key}={value}"))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitDirection {
     Horizontal,
@@ -158,6 +196,47 @@ pub trait Multiplexer {
         Ok(())
     }
 
+    /// Attach a stable `key = value` marker to `pane`, so the pane can be found
+    /// again later by [`Multiplexer::find_tagged_panes`] however its title or
+    /// its position in the layout changed in the meantime.
+    ///
+    /// This is how a caller makes an operation idempotent ("open a window for
+    /// X unless one already shows X"): titles are user-editable and window or
+    /// pane indexes get renumbered; a marker is neither. `key` is a short
+    /// identifier (`[A-Za-z0-9_]+`, [`validate_pane_marker_key`]); `value` is
+    /// arbitrary text on backends with hidden per-pane storage (tmux pane
+    /// user options) and one token ([`pane_marker_name`]) on those that keep
+    /// the marker as a visible name (zellij pane names, GNU screen window
+    /// titles; see [`Multiplexer::pane_markers_replace_window_titles`]).
+    ///
+    /// Backends without any per-pane storage keep this default, which returns
+    /// [`MuxError::NotAvailable`]; callers then fall back to matching window
+    /// titles through [`Multiplexer::list_windows`].
+    fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
+        let _ = (pane, key, value);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
+    /// Whether [`Multiplexer::tag_pane`] stores the marker in the title the
+    /// user sees for the *window* (GNU screen, whose windows are its panes and
+    /// keep no other per-window text). A caller that already identifies a
+    /// window by a title it chose then leaves that window untagged, so the
+    /// title is kept, and finds it again by title.
+    fn pane_markers_replace_window_titles(&self) -> bool {
+        false
+    }
+
+    /// The live panes whose `key` marker (set by [`Multiplexer::tag_pane`])
+    /// equals `value`, across every window this backend can see. Panes whose
+    /// process has exited are not reported.
+    ///
+    /// The default returns [`MuxError::NotAvailable`] (see
+    /// [`Multiplexer::tag_pane`]).
+    fn find_tagged_panes(&self, key: &str, value: &str) -> Result<Vec<TaggedPane>, MuxError> {
+        let _ = (key, value);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
     /// Get the current pane ID that this process is running in (best effort).
     /// Returns None if not in a multiplexer or if detection fails.
     fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
@@ -252,6 +331,15 @@ impl<M: Multiplexer + ?Sized> Multiplexer for Box<M> {
     }
     fn balance_panes(&self, window: &WindowId) -> Result<(), MuxError> {
         (**self).balance_panes(window)
+    }
+    fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
+        (**self).tag_pane(pane, key, value)
+    }
+    fn find_tagged_panes(&self, key: &str, value: &str) -> Result<Vec<TaggedPane>, MuxError> {
+        (**self).find_tagged_panes(key, value)
+    }
+    fn pane_markers_replace_window_titles(&self) -> bool {
+        (**self).pane_markers_replace_window_titles()
     }
     fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
         (**self).current_pane()
@@ -405,6 +493,49 @@ mod tests {
             }
             other => panic!("expected NotAvailable, got: {other}"),
         }
+    }
+
+    /// A backend without per-pane storage reports the marker operations as
+    /// unavailable, naming itself, so a caller knows to fall back to window
+    /// titles instead of concluding that nothing is tagged.
+    #[test]
+    fn test_default_pane_markers_are_not_available() {
+        let mux = StubMultiplexer;
+        assert!(matches!(
+            mux.tag_pane(&"pane".to_string(), "key", "value"),
+            Err(MuxError::NotAvailable("stub"))
+        ));
+        assert!(matches!(
+            mux.find_tagged_panes("key", "value"),
+            Err(MuxError::NotAvailable("stub"))
+        ));
+        // The boxed impl must forward to the backend, not answer with the
+        // trait default under the box's own identity.
+        let boxed: Box<dyn Multiplexer> = Box::new(StubMultiplexer);
+        assert!(matches!(
+            boxed.find_tagged_panes("key", "value"),
+            Err(MuxError::NotAvailable("stub"))
+        ));
+    }
+
+    /// Marker keys are one identifier; visible marker names are one token.
+    #[test]
+    fn test_pane_marker_keys_and_names_are_validated() {
+        assert!(validate_pane_marker_key("ah_attach_session").is_ok());
+        for bad in ["", "a}b", "a#{pane_id}", "with space", "@already", "a=b"] {
+            assert!(validate_pane_marker_key(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            pane_marker_name("ah_attach_session", "0f1e-42").expect("valid"),
+            "ah_attach_session=0f1e-42"
+        );
+        for bad in ["", "a b", "a\tb", "a\u{7}b"] {
+            assert!(pane_marker_name("k", bad).is_err(), "{bad:?}");
+        }
+        assert!(pane_marker_name("bad key", "v").is_err());
+        assert!(!StubMultiplexer.pane_markers_replace_window_titles());
+        let boxed: Box<dyn Multiplexer> = Box::new(StubMultiplexer);
+        assert!(!boxed.pane_markers_replace_window_titles());
     }
 
     /// Verifies that the default `start_session` does not panic when all

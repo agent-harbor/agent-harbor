@@ -143,6 +143,11 @@ parent UUID is not abbreviated. `ah session join` does not resolve prefixes: its
 ```text
 ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
+                               [--split <none|horizontal|vertical|auto>]
+                               [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+ah session attach --running [--executor <ID>] [--server <NAME|URL>]
+                            [--split <MODE>] [--multiplexer <MULTIPLEXER>]
+                            [--read-only] [--backlog <screen|N|none>]
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
@@ -155,7 +160,25 @@ OPTIONS
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.
   --token <TOKEN>        Capability token, when the id names a session shared
-                         from outside your fleet. Alias: `--st`.
+                         from outside your fleet. Alias: `--st`. Not accepted
+                         with --split or --running (see PLACEMENT).
+  --split <MODE>         Open the attachment in the terminal multiplexer
+                         instead of this terminal: `none` in a new full window
+                         named after the session, `horizontal` / `vertical` /
+                         `auto` as a split of the current window. See
+                         PLACEMENT.
+  --title <TITLE>        With --split: the title of a window opened by
+                         `--split none` (default `ah-attach-<SESSION_ID>`).
+  --multiplexer <MULTIPLEXER>
+                         With --split or --running: where to place it (`tmux`,
+                         `zellij`, `screen`, `wezterm`, `kitty`, …). Default:
+                         the configured `terminal-multiplexer` (or the TUI's
+                         `multiplexer`; `auto` counts as unset), else the
+                         multiplexer this command runs in.
+  --running              Open a placement for every running session of the
+                         server that has none yet. Idempotent. `--split`
+                         defaults to `none` here.
+  --executor <ID>        With --running: only sessions placed on this executor.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that
@@ -199,7 +222,60 @@ BEHAVIOR
     truncated screen; detaching may grow it back.
   - `--read-only` attaches without the ability to send input. Read-only is
     enforced on the machine running the session, not merely in your client.
-  - A dropped network connection detaches; it never kills the session.
+  - A dropped network connection detaches; it never kills the session. The
+    client reconnects by itself, with backoff capped at 30 s, also across a
+    restart of the server, and the reattach repaints the screen.
+
+ATTACH IS NOT A LOG VIEWER
+  Attach connects to the PTY the agent runs under: the agent's own full-screen
+  TUI is repainted in your terminal and your keystrokes drive it.
+  `ah session logs --follow` and `ah session watch` stream a read-only text
+  feed of the session instead; they cannot show or drive a full-screen TUI.
+
+PLACEMENT (--split, --running)
+  With --split the attachment opens in your terminal multiplexer instead of
+  this terminal, through the same SplitMode placement the TUI dashboard's
+  session launcher uses: `none` opens a new full window named after the
+  session (--title overrides), the natural choice for a full-screen agent TUI;
+  `horizontal` puts a new pane below the current one, `vertical` and `auto`
+  beside it. A split asked for outside any pane of that multiplexer opens a
+  window instead and says so. Inside tmux the placement goes to the server and
+  session you are in, not to Agent Harbor's dashboard server.
+
+  The new window or pane runs the plain form, `ah session attach [--server
+  <NAME|URL>] [--read-only] [--backlog …] <SESSION_ID>`, with the server you
+  named (or the default this command would have used). It never receives a
+  credential, on its command line or in its environment: it authenticates as
+  any `ah` you start does (the session `ah login` stored, or the catalog
+  entry's `api_key_file`). For that reason --api-key, --bearer-token and
+  --token are refused with --split and --running.
+
+  A pane already attached to the session is focused instead of duplicated. It
+  is recognised by a marker the multiplexer keeps on the pane, and only a
+  live pane counts (one whose attach has exited does not block a new one):
+
+  - tmux: the pane user option `@ah_attach_session`, set on every placement;
+  - zellij (0.44 or later): the pane's name, `ah_attach_session=<SESSION_ID>`,
+    set on every placement; the tab of a `none` placement keeps its own name
+    (`ah-attach-<SESSION_ID>` or --title). Only the zellij session the
+    command runs in is searched;
+  - GNU screen: a split's window is titled `ah_attach_session=<SESSION_ID>`; a
+    `none` window keeps the title it was opened with and is recognised by it,
+    so --title must be given again to find a window opened with --title;
+  - every other backend (WezTerm, kitty, …) has no pane markers: a `none`
+    placement is recognised by its window title, but a split pane is not
+    recognised again. Placing a split there succeeds and prints a warning
+    that placing the same session again opens another pane; use `--split
+    none` where that matters.
+
+  On zellij and GNU screen the window opened by `none` runs the attach
+  itself (it is not an idle shell the attach is typed into).
+
+  --running opens one placement (default: a window) for every running session
+  of the server, or of one executor with --executor, that has none yet, and
+  leaves the others alone — so running it again after a reboot restores one
+  window per running session, and running it later opens only the sessions
+  started since.
 
 AUTHORIZATION
   Read-write attachment requires the `executor.attach_terminal` permission,

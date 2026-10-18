@@ -244,6 +244,60 @@ pub fn build_multiplexer(
     }
 }
 
+/// Which multiplexer a placement in **the user's** multiplexer goes to
+/// (Self-Hosted-Fleet.md §3.5): the one named explicitly, else the configured
+/// one (`terminal-multiplexer` / `multiplexer`; `auto` counts as unset), else
+/// the one this process runs in.
+///
+/// Unlike the dashboard, there is no silent default: a placement opened in a
+/// multiplexer the user is not looking at would be invisible, so a terminal
+/// that runs in none is an error that says how to choose one.
+pub fn resolve_user_multiplexer_type(
+    explicit: Option<MultiplexerType>,
+    configured: Option<&str>,
+    detected: &MultiplexerChoice,
+) -> Result<MultiplexerType, String> {
+    if let Some(explicit) = explicit {
+        return Ok(explicit);
+    }
+    if let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) {
+        if !configured.eq_ignore_ascii_case("auto") {
+            return configured.parse::<MultiplexerType>().map_err(|err| {
+                format!("the configured terminal multiplexer {configured:?} is not valid: {err}")
+            });
+        }
+    }
+    match detected {
+        MultiplexerChoice::InSupportedMultiplexer(found) => Ok(found.clone()),
+        MultiplexerChoice::InSupportedTerminal | MultiplexerChoice::UnsupportedEnvironment => Err(
+            "this terminal does not run inside a supported multiplexer; run the command inside \
+             one (tmux, zellij, screen, WezTerm, kitty, …), pass --multiplexer <NAME>, or set \
+             terminal-multiplexer in the configuration"
+                .to_string(),
+        ),
+    }
+}
+
+/// Build the adapter for `multiplexer` that targets **the user's** instance.
+///
+/// The difference from [`build_multiplexer`] is tmux: inside tmux this targets
+/// the server and session the process runs in
+/// ([`TmuxMultiplexer::for_current_client`]) instead of Agent Harbor's private
+/// dashboard socket, so a window it opens appears where the user is looking.
+/// Outside tmux it is the dashboard's server, exactly as `build_multiplexer`.
+pub fn build_user_multiplexer(
+    multiplexer: MultiplexerType,
+) -> Result<Box<dyn Multiplexer + Send + Sync>, String> {
+    if multiplexer == MultiplexerType::Tmux {
+        if let Some(current) = TmuxMultiplexer::for_current_client()
+            .map_err(|err| format!("could not reach the tmux server of this terminal: {err}"))?
+        {
+            return Ok(Box::new(current));
+        }
+    }
+    build_multiplexer(multiplexer)
+}
+
 /// Construct a headless `GenericLocalTaskManager` (no multiplexer).
 ///
 /// In M13c the task manager itself is multiplexer-agnostic; the multiplexer
@@ -515,5 +569,68 @@ mod tests {
             MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Tmux) => {}
             _ => panic!("Failed to select Tmux from {:?}", envs),
         }
+    }
+}
+
+#[cfg(test)]
+mod user_multiplexer_tests {
+    use super::*;
+
+    fn inside(found: MultiplexerType) -> MultiplexerChoice {
+        MultiplexerChoice::InSupportedMultiplexer(found)
+    }
+
+    /// `--multiplexer` beats the configuration, which beats detection.
+    #[test]
+    fn explicit_then_configured_then_detected() {
+        assert_eq!(
+            resolve_user_multiplexer_type(
+                Some(MultiplexerType::Screen),
+                Some("zellij"),
+                &inside(MultiplexerType::Tmux)
+            ),
+            Ok(MultiplexerType::Screen)
+        );
+        assert_eq!(
+            resolve_user_multiplexer_type(None, Some("zellij"), &inside(MultiplexerType::Tmux)),
+            Ok(MultiplexerType::Zellij)
+        );
+        assert_eq!(
+            resolve_user_multiplexer_type(None, None, &inside(MultiplexerType::Tmux)),
+            Ok(MultiplexerType::Tmux)
+        );
+    }
+
+    /// `auto` and blank configuration values mean "detect".
+    #[test]
+    fn auto_configuration_means_detect() {
+        for configured in ["auto", "AUTO", "  "] {
+            assert_eq!(
+                resolve_user_multiplexer_type(
+                    None,
+                    Some(configured),
+                    &inside(MultiplexerType::WezTerm)
+                ),
+                Ok(MultiplexerType::WezTerm),
+                "{configured:?}"
+            );
+        }
+    }
+
+    /// No silent default: outside any multiplexer the error names the ways
+    /// to choose one, and a misspelled configuration is reported as such.
+    #[test]
+    fn nothing_to_place_into_is_an_error_that_says_what_to_do() {
+        let err =
+            resolve_user_multiplexer_type(None, None, &MultiplexerChoice::InSupportedTerminal)
+                .expect_err("no multiplexer");
+        assert!(
+            err.contains("--multiplexer") && err.contains("terminal-multiplexer"),
+            "{err}"
+        );
+        let err =
+            resolve_user_multiplexer_type(None, Some("tmuxx"), &inside(MultiplexerType::Tmux))
+                .expect_err("invalid configuration");
+        assert!(err.contains("tmuxx"), "{err}");
     }
 }

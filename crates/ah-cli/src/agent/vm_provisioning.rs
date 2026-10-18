@@ -262,6 +262,8 @@ impl AgentStartArgs {
             executor: None,
             requires: Vec::new(),
             server: None,
+            attach: false,
+            attach_split: None,
             non_interactive: true,
             branch: None,
             role: None,

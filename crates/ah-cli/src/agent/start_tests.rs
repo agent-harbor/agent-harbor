@@ -6667,6 +6667,8 @@ async fn test_mcp_config_tilde_expansion() {
         executor: None,
         requires: Vec::new(),
         server: None,
+        attach: false,
+        attach_split: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -6794,6 +6796,8 @@ async fn test_mcp_config_absolute_path() {
         executor: None,
         requires: Vec::new(),
         server: None,
+        attach: false,
+        attach_split: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -9634,6 +9638,8 @@ fn vm_orch_test_args(
         executor: None,
         requires: Vec::new(),
         server: None,
+        attach: false,
+        attach_split: None,
         role: None,
         output_format: OutputFormat::Text,
         agent_ui_style: AgentUiStyle::Native,
@@ -12358,4 +12364,27 @@ async fn passthrough_args_reach_argv_verbatim_and_never_the_environment() {
             case.agent
         );
     }
+}
+
+/// Self-Hosted-Fleet M6: `--split` only places the attachment `--attach`
+/// makes, and `--attach` needs a server target; both are refused before
+/// anything is sent anywhere. The binary-level counterpart is
+/// `test_agent_start_split_without_attach_is_refused`
+/// (`tests/session_attach_placement_m6.rs`).
+#[test]
+fn test_attach_flag_rules_are_enforced() {
+    use crate::session_attach_placement::AttachSplit;
+    let err = AgentStartArgs::validate_attach_flags(false, Some(AttachSplit::None), true)
+        .expect_err("--split without --attach");
+    assert!(err.to_string().contains("pass --attach too"), "{err}");
+    let err = AgentStartArgs::validate_attach_flags(false, Some(AttachSplit::Vertical), false)
+        .expect_err("--split without --attach, local");
+    assert!(err.to_string().contains("pass --attach too"), "{err}");
+    let err = AgentStartArgs::validate_attach_flags(true, None, false)
+        .expect_err("--attach without a server");
+    assert!(err.to_string().contains("--attach needs a server"), "{err}");
+    AgentStartArgs::validate_attach_flags(true, Some(AttachSplit::Auto), true)
+        .expect("--attach --split with a server");
+    AgentStartArgs::validate_attach_flags(true, None, true).expect("--attach with a server");
+    AgentStartArgs::validate_attach_flags(false, None, false).expect("neither flag");
 }

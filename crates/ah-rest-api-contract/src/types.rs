@@ -6996,6 +6996,16 @@ pub struct SessionInfoResponse {
     pub working_copy_mode: Option<String>,
     pub fleet: FleetInfo,
     pub endpoints: SessionEndpoints,
+    /// The enrolled executor the server routes this session to, when it runs
+    /// on one (`None` for a server-resident session). Lets a client select
+    /// sessions by executor (`ah session attach --running --executor <ID>`,
+    /// Self-Hosted-Fleet.md §3.5) without a listing filter of its own.
+    #[serde(
+        rename = "executorId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub executor_id: Option<String>,
 }
 
 /// Fleet information for session

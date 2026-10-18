@@ -513,8 +513,9 @@ pub struct SessionJoinArgs {
 pub struct SessionAttachArgs {
     #[command(flatten)]
     pub rest: RestTargetArgs,
-    /// The session to attach to.
-    pub session_id: String,
+    /// The session to attach to (omitted with `--running`).
+    #[arg(required_unless_present = "running", conflicts_with = "running")]
+    pub session_id: Option<String>,
     /// Watch without typing.
     ///
     /// Enforced on the machine running the session, not merely in this client
@@ -529,6 +530,37 @@ pub struct SessionAttachArgs {
     /// Share token, when attaching to a session shared from outside the fleet.
     #[arg(long = "token", visible_alias = "st", value_name = "TOKEN")]
     pub token: Option<String>,
+    /// Open the attachment in the terminal multiplexer instead of this
+    /// terminal: `none` in a new window named after the session, the others
+    /// as a split of the current window (Self-Hosted-Fleet.md §3.5). An
+    /// existing window or pane attached to the session is focused instead.
+    #[arg(long = "split", value_enum, value_name = "MODE")]
+    pub split: Option<crate::session_attach_placement::AttachSplit>,
+    /// Title of a window opened with `--split none` (default:
+    /// `ah-attach-<SESSION_ID>`).
+    #[arg(
+        long = "title",
+        value_name = "TITLE",
+        requires = "split",
+        conflicts_with = "running"
+    )]
+    pub title: Option<String>,
+    /// The multiplexer to place the attachment in (`tmux`, `zellij`,
+    /// `screen`, `wezterm`, `kitty`, …); defaults to `terminal-multiplexer`
+    /// in the configuration, then to the multiplexer this command runs in.
+    #[arg(
+        long = "multiplexer",
+        value_name = "MULTIPLEXER",
+        value_parser = crate::session_attach_placement::parse_multiplexer
+    )]
+    pub multiplexer: Option<ah_domain_types::MultiplexerType>,
+    /// Open a placement for every running session that has none yet
+    /// (idempotent; `--split` defaults to `none`).
+    #[arg(long = "running", default_value_t = false)]
+    pub running: bool,
+    /// With `--running`: only sessions placed on this executor.
+    #[arg(long = "executor", value_name = "ID")]
+    pub executor: Option<String>,
 }
 
 /// `ah session share` — mint (default form), list, or revoke share links.
@@ -1594,7 +1626,9 @@ fn session_id_slots(
             }
         }
         SessionCommands::Attach(a) => {
-            slots.push((a.rest.clone(), LocalFirst, &mut a.session_id));
+            if let Some(session_id) = a.session_id.as_mut() {
+                slots.push((a.rest.clone(), LocalFirst, session_id));
+            }
         }
         SessionCommands::Snapshots(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Snapshot(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -1758,18 +1792,26 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
     use crate::session_attach_terminal::{AttachExit, run_attached_terminal};
 
-    // Remote Mode §4: a direct `--api-base-url` / `AH_API_BASE_URL` is the
-    // explicit remote origin for this attach and takes precedence over
-    // `--server`, `--remote-server`, and the configured default. It routes the
-    // terminal WebSocket straight at the named server with no local daemon.
-    let server = crate::rest_cli::direct_api_base_url_for(&args.rest)
-        .or_else(|| args.rest.server.clone())
-        .or_else(|| args.rest.remote_server.clone())
-        .or_else(|| config.startup().remote_server.clone());
+    // Self-Hosted-Fleet M6: `--running` and `--split` place the attachment in
+    // the user's multiplexer instead of running it in this terminal. The
+    // placed pane runs this same command without them.
+    crate::session_attach_placement::validate_flags(&args)?;
+    if args.running {
+        return crate::session_attach_placement::attach_running(config, &args).await;
+    }
+    if let Some(split) = args.split {
+        return crate::session_attach_placement::attach_placed(config, &args, split.into()).await;
+    }
+    let session_id = args
+        .session_id
+        .clone()
+        .context("a session id is required unless --running is given")?;
+
+    let server = attach_server_choice(config, &args.rest);
 
     // Local first, and answered without any network call: an explicit socket,
     // or one discoverable under this machine's session-socket directory.
-    let local_socket = discover_session_socket(&args.session_id, None).ok();
+    let local_socket = discover_session_socket(&session_id, None).ok();
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
     // it would not consult the callback on a local hit; not making the call at
@@ -1801,11 +1843,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             Some(value) => {
                 let target = args.rest.client_for_server(value, config)?;
                 let origin = target.base_url().as_str().trim_end_matches('/').to_string();
-                let has_it = session_exists_in_fleet(&target, &args.session_id, &origin).await?;
+                let has_it = session_exists_in_fleet(&target, &session_id, &origin).await?;
                 fleet_client = Some(target.rest_client().clone());
                 (Some(origin), has_it)
             }
-            None => match local_daemon_origin_holding(config, &args).await {
+            None => match local_daemon_origin_holding(config, &args.rest, &session_id).await {
                 Some(origin) => {
                     via_local_daemon = true;
                     (Some(origin), true)
@@ -1818,14 +1860,14 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     let inputs = ResolutionInputs {
         local_session_ids: local_socket
             .as_ref()
-            .map(|_| vec![args.session_id.clone()])
+            .map(|_| vec![session_id.clone()])
             .unwrap_or_default(),
         server: server.clone(),
         token: args.token.clone(),
         base_url: None,
     };
 
-    let route = resolve_attach(&args.session_id, &inputs, |_| fleet_has_it)
+    let route = resolve_attach(&session_id, &inputs, |_| fleet_has_it)
         .map_err(|e| anyhow::anyhow!("{}", e.message()))?;
 
     // Prediction is left on its default policy rather than exposed as a flag:
@@ -1906,11 +1948,11 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         AttachExit::Detached => {
             println!(
                 "Detached from {}. The session is still running.",
-                args.session_id
+                session_id
             );
         }
         AttachExit::SessionEnded => {
-            println!("Session {} ended.", args.session_id);
+            println!("Session {session_id} ended.");
         }
     }
     Ok(())
@@ -1926,7 +1968,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
 /// A server that refuses the credential is different: it was reached, and
 /// "no such session" would send the user looking for the wrong problem. That
 /// fails here, naming how to authenticate (Self-Hosted-Fleet.md §3.5).
-async fn session_exists_in_fleet(
+pub(crate) async fn session_exists_in_fleet(
     target: &crate::rest_cli::RestTarget,
     session_id: &str,
     origin: &str,
@@ -1947,7 +1989,7 @@ async fn session_exists_in_fleet(
 }
 
 /// The message for a `401` from `origin`: what was presented, and how to fix it.
-fn unauthorized_message(origin: &str, client: &ah_rest_client::RestClient) -> String {
+pub(crate) fn unauthorized_message(origin: &str, client: &ah_rest_client::RestClient) -> String {
     let presented = match client.effective_auth().method {
         ah_rest_client::AuthMethod::None => "no credential was presented",
         _ => "the credential presented was refused",
@@ -1969,14 +2011,37 @@ fn resolve_server_origin(config: &Config, value: &str) -> Result<String> {
     Ok(crate::server_access::resolve_server_access(value, &ctx)?.url)
 }
 
-/// The origin of this machine's daemon when it holds `args.session_id`.
+/// The origin of this machine's daemon when it holds `session_id`.
 ///
 /// Observer mode: an attach must not start a daemon just to learn that it
 /// knows nothing. `None` when no daemon is running or it has no such session.
-async fn local_daemon_origin_holding(config: &Config, args: &SessionAttachArgs) -> Option<String> {
-    let target = args.rest.client_or_observe_local_daemon(config).await.ok()?;
-    target.rest_client().get_session(&args.session_id).await.ok()?;
+pub(crate) async fn local_daemon_origin_holding(
+    config: &Config,
+    rest: &RestTargetArgs,
+    session_id: &str,
+) -> Option<String> {
+    let target = rest.client_or_observe_local_daemon(config).await.ok()?;
+    target.rest_client().get_session(session_id).await.ok()?;
     Some(target.base_url().as_str().trim_end_matches('/').to_string())
+}
+
+/// The server an attach asks about fleet sessions, as the user named it (a
+/// URL or a `[servers.<name>]` catalog name), or `None` for "this machine".
+///
+/// Remote Mode §4: a direct `--api-base-url` / `AH_API_BASE_URL` is the
+/// explicit remote origin and takes precedence over `--server`,
+/// `--remote-server`, and the configured default. It routes the terminal
+/// WebSocket straight at the named server with no local daemon.
+///
+/// One function because the placed form (`--split`, `--running`) hands this
+/// same value to the pane it opens as `--server`: a placed attach must reach
+/// the server this one would have.
+pub(crate) fn attach_server_choice(config: &Config, rest: &RestTargetArgs) -> Option<String> {
+    crate::rest_cli::direct_api_base_url_for(rest)
+        .or_else(|| rest.server.clone())
+        .or_else(|| rest.remote_server.clone())
+        .or_else(|| config.startup().remote_server.clone())
+        .filter(|server| !server.trim().is_empty())
 }
 
 /// Dispatch `ah session join <TARGET>` — the liberal front door to attaching to

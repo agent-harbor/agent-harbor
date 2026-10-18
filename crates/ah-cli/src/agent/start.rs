@@ -2298,6 +2298,19 @@ pub struct AgentStartArgs {
     #[arg(long = "server", value_name = "NAME|URL")]
     pub server: Option<String>,
 
+    /// Attach to the session once the server has created it: in this
+    /// terminal, or with `--split` through the terminal multiplexer, exactly
+    /// as `ah session attach [--split <MODE>]` (Self-Hosted-Fleet.md §3.5).
+    /// Needs a server target (`--server` or `--api-base-url`): a local launch
+    /// already runs in this terminal.
+    #[arg(long = "attach", default_value_t = false)]
+    pub attach: bool,
+
+    /// With `--attach`: place the attachment in the multiplexer (`none` = a
+    /// new window, else a split of the current window).
+    #[arg(long = "split", value_enum, value_name = "MODE")]
+    pub attach_split: Option<crate::session_attach_placement::AttachSplit>,
+
     /// Select this role's system prompt from the registry
     /// ([`crate::role_prompt`]).
     #[arg(long = "role", value_name = "NAME")]
@@ -5815,6 +5828,68 @@ impl AgentStartArgs {
             .with_context(|| format!("creating task on remote server {base_url}"))
     }
 
+    /// The `--attach` / `--split` rules (Self-Hosted-Fleet M6), checked
+    /// before anything is sent to a server:
+    ///
+    /// - `--split` only places the attachment `--attach` makes;
+    /// - `--attach` needs a server target (`--server` / `--api-base-url`): a
+    ///   local launch already runs in this terminal.
+    ///
+    /// Checked here rather than with clap's `requires`, which counts
+    /// `--attach`'s default (`false`) as present.
+    pub(crate) fn validate_attach_flags(
+        attach: bool,
+        attach_split: Option<crate::session_attach_placement::AttachSplit>,
+        has_server_target: bool,
+    ) -> anyhow::Result<()> {
+        if attach_split.is_some() && !attach {
+            anyhow::bail!("--split places the attachment of --attach; pass --attach too");
+        }
+        if attach && !has_server_target {
+            anyhow::bail!(
+                "--attach needs a server to start the session on (--server <NAME|URL> or \
+                 --api-base-url); a local `ah agent start` already runs in this terminal"
+            );
+        }
+        Ok(())
+    }
+
+    /// `--attach`: hand the session the server just created to
+    /// `ah session attach` — the same command, flags and runtime a user would
+    /// run next, so attaching from here cannot behave differently from
+    /// attaching by hand. Run as a child of this binary in this terminal; it
+    /// receives the server as given (`--server`), never a credential.
+    fn attach_to_created_session(
+        &self,
+        base_url: &str,
+        response: &CreateTaskResponse,
+    ) -> anyhow::Result<()> {
+        let session_id = response
+            .session_ids
+            .first()
+            .context("the server created no session to attach to")?;
+        let ah = std::env::current_exe().context("resolve this ah binary to attach")?;
+        let mut command = std::process::Command::new(ah);
+        command.args(["session", "attach", "--server", base_url]);
+        if let Some(split) = self.attach_split {
+            use clap::ValueEnum as _;
+            let mode = split.to_possible_value().context("every --split mode has a spelling")?;
+            command.args(["--split", mode.get_name()]);
+        }
+        command.args(["--", session_id.as_str()]);
+        let status = command
+            .status()
+            .with_context(|| format!("run `ah session attach` for {session_id}"))?;
+        if !status.success() {
+            anyhow::bail!(
+                "session {session_id} was created on {base_url}, but attaching to it failed \
+                 ({status}); attach later with `ah session attach --server {base_url} \
+                 {session_id}`"
+            );
+        }
+        Ok(())
+    }
+
     /// Render the outcome of a Direct API dispatch to stdout.
     fn print_direct_remote_response(
         &self,
@@ -6085,10 +6160,17 @@ impl AgentStartArgs {
         // no credential/workspace preparation, no local/VM executor, and no
         // auto-daemonization. This must be the first thing `run()` does so the
         // bypass is structural: nothing below can spawn or consult a daemon.
-        if let Some(base_url) = self.direct_remote_base_url() {
+        // The `--attach` / `--split` rules are checked first, so a refused
+        // combination never creates a session on the server.
+        let direct_remote = self.direct_remote_base_url();
+        Self::validate_attach_flags(self.attach, self.attach_split, direct_remote.is_some())?;
+        if let Some(base_url) = direct_remote {
             launch_preparation.handoff();
             let response = self.dispatch_direct_remote(&base_url).await?;
             self.print_direct_remote_response(&base_url, &response)?;
+            if self.attach {
+                return self.attach_to_created_session(&base_url, &response);
+            }
             return Ok(());
         }
 

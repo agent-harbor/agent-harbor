@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M6 attach placement in the user's multiplexer; desktop interface M13-M17
-  :last_updated: 2026-10-17
-  :current_milestone: M6
+  :next_steps: M7 credentials on every executor; desktop interface M13-M17
+  :last_updated: 2026-10-18
+  :current_milestone: M7
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
@@ -589,32 +589,173 @@
 
 ** M6: Attach placement in the user's multiplexer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] ah session attach --split <none|horizontal|vertical|auto> [--title] [--multiplexer] opens the attach through the multiplexer backend using the dashboard session launcher's SplitMode placement algorithm; an existing window/pane attached to the session is focused instead of duplicated.
-    - [ ] ah session attach --running [--executor <ID>] [--server] opens a placement for every running session without one (idempotent; --split defaults to none).
-    - [ ] ah agent start --attach [--split] starts a session and attaches to it.
-    - [ ] Detaching never stops the session; attaching clients reconnect across server restarts.
-    - [ ] specs/CLI/session.md and the agent-start CLI spec document the flags; the difference between attach (PTY) and logs/watch (text feed) is stated there.
+    - [X] ah session attach --split <none|horizontal|vertical|auto> [--title] [--multiplexer] opens the attach through the multiplexer backend using the dashboard session launcher's SplitMode placement algorithm; an existing window/pane attached to the session is focused instead of duplicated.
+    - [X] ah session attach --running [--executor <ID>] [--server] opens a placement for every running session without one (idempotent; --split defaults to none).
+    - [X] ah agent start --attach [--split] starts a session and attaches to it.
+    - [X] Detaching never stops the session; attaching clients reconnect across server restarts.
+    - [X] specs/CLI/session.md and the agent-start CLI spec document the flags; the difference between attach (PTY) and logs/watch (text feed) is stated there.
 
 *** Verification
     - test_name: test_attach_split_none_opens_and_reuses_window
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
       description: Against an in-process OSS server, attach --split none opens a window named after the session running an authenticated attach that repaints the agent TUI and accepts input; a second invocation focuses it
-      status: pending
+      status: passing
     - test_name: test_attach_split_modes_each_backend
-      description: --split horizontal, vertical and auto place the attach as a pane, for each multiplexer backend available on the test host
-      status: pending
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: --split horizontal, vertical and auto place the attach as a pane, for each multiplexer backend available on the test host (tmux always, with pane contents and split direction checked; zellij (with a real client) and GNU screen when installed, each mode re-placed to prove it is focused, not duplicated, and the attach process checked for no credential in its argv or environment; headless WezTerm when installed, where the unmarked split prints its warning; GUI and editor backends reported as skipped with the reason)
+      status: passing
+    - test_name: test_attach_split_none_on_zellij_and_screen
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: --split none on zellij opens a tab named after the session whose marked pane runs a connected attach, and on GNU screen a window titled after the session running it; a second invocation focuses it on both; closing the tab/window ends the attach (skipped, with the reason, only where the backend is not installed)
+      status: passing
+    - test_name: test_agent_start_split_without_attach_is_refused
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: ah agent start --server <name> --split none without --attach fails with the reason, and the hub lists no session beyond the one that existed before
+      status: passing
+    - test_name: test_attach_flag_rules_are_enforced
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: AgentStartArgs::validate_attach_flags refuses --split without --attach and --attach without a server target, and accepts the valid combinations
+      status: passing
+    - test_name: test_zellij_pane_listing_order_and_names
+      file: crates/ah-mux/src/zellij.rs
+      description: zellij list-panes JSON parsing, the active-tab-first order list_panes reports, and live-only marker lookup by pane name (with test_zellij_pane_ids_round_trip and test_zellij_pane_operations_on_placeholder_ids_are_not_available)
+      status: passing
+    - test_name: test_parse_window_records
+      file: crates/ah-mux/src/screen.rs
+      description: GNU screen formatted window listing, screen -X argument escaping and window scripts (test_screen_command_args_are_escaped_and_scripts_quoted), and titled windows not being re-titled by a marker (test_screen_tag_pane_keeps_titled_windows)
+      status: passing
+    - test_name: title_marker_backends_keep_window_titles_and_mark_splits
+      file: crates/ah-tui-multiplexer/src/attach_placement.rs
+      description: On a backend whose markers are window titles a none placement keeps its title and is found by it while a split is marked; an unmarked split reports that it will not be found again (an_unmarked_split_is_reported_as_not_found_again)
+      status: passing
     - test_name: test_attach_running_is_idempotent
-      description: attach --running opens one placement per running session; a second run opens placements only for sessions started since
-      status: pending
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: attach --running opens one placement per running session; a second run opens placements only for sessions started since; --executor restricts it to one executor's sessions
+      status: passing
     - test_name: test_attach_survives_detach_and_server_restart
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
       description: Closing the window leaves the session running; after a server restart a reopened or still-open attach shows new output
-      status: pending
+      status: passing
+    - test_name: test_agent_start_attach_places_the_new_session
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: ah agent start --server <name> --attach --split none creates the session and opens an attached window for it that shows the session's output and delivers typed input
+      status: passing
+    - test_name: none_opens_a_marked_window_once
+      file: crates/ah-tui-multiplexer/src/attach_placement.rs
+      description: The placement library opens a marked window once and focuses it afterwards; split modes use the shared direction; a split outside a pane falls back to a window; without markers the window title identifies the placement
+      status: passing
+    - test_name: parse_tagged_panes_keeps_only_live_matches
+      file: crates/ah-mux/src/tmux.rs
+      description: tmux pane markers report only live panes whose marker matches; marker keys are validated before reaching a tmux format string
+      status: passing
+    - test_name: the_pane_runs_the_plain_attach_with_the_server
+      file: crates/ah-cli/src/session_attach_placement.rs
+      description: The placed pane runs the plain attach with --server and no credential; --api-key, --bearer-token and --token are refused with --split/--running; the flag set parses as specified
+      status: passing
+
+*** Implementation Details
+    - One placement algorithm: AwMultiplexer::place_task_layout (ah-tui-multiplexer) is the
+      dashboard launcher's former inline "create_task_layout, and on a split failure fall back to
+      SplitMode::None" step, now a library function that SessionLauncher::launch_via_task_manager
+      and ah session attach both call. LayoutConfig gained an optional window title (None keeps
+      ah-task-<id>). The new module attach_placement adds only what is attach-specific:
+      open_or_focus_attach / find_attach_placement.
+    - Identity (idempotence): ah-mux-core's Multiplexer trait gained tag_pane / find_tagged_panes
+      (default NotAvailable, forwarded by the Box impl). tmux implements them with the pane user
+      option @ah_attach_session (set-option -p; list-panes -a, live panes only, so a dead
+      remain-on-exit pane does not block a new attach; keys validated before they reach a format
+      string). Backends without markers fall back to the window title: a none placement is named
+      ah-attach-<SESSION_ID> (or --title) and found again with list_windows.
+    - The user's multiplexer: --multiplexer, else terminal-multiplexer (new TuiConfig key) or
+      the TUI's multiplexer, else detection (resolve_user_multiplexer_type); no silent default
+      outside any multiplexer. build_user_multiplexer targets, inside tmux, the server and session
+      the command runs in (TmuxMultiplexer::for_current_client, from $TMUX; editor_mux's private
+      copy of that lookup now uses it) instead of Agent Harbor's dashboard socket.
+    - The placed pane runs the plain attach: <this ah binary> session attach [--server <S>]
+      [--read-only] [--backlog <B>] -- <ID>, shell-quoted. <S> is the server the plain attach
+      would have used (attach_server_choice: --api-base-url/AH_API_BASE_URL, --server,
+      --remote-server, configured remote-server), so the pane authenticates through the M5
+      resolver (stored login or catalog api_key_file). No credential is put on the command line
+      or in the environment; an explicit --api-key/--bearer-token/--token is refused with a
+      message that says why. Before opening anything the session is looked up (local socket,
+      the server, or the local daemon) so a mistyped id is an error, not a dying pane.
+    - --running lists GET /api/v1/sessions?status=running&perPage=0 and, with --executor, reads
+      each session's executor from GET /api/v1/sessions/{id}/info, whose response gained an
+      optional executorId (the same route_verified_session decision the terminal attach makes;
+      absent for a server-resident session; documented in specs/REST-Service/API.md). Sessions
+      that already have a placement are left alone; new ones are opened without stealing focus.
+    - ah agent start --attach [--split <MODE>] (needs --server/--api-base-url; refused for a local
+      launch) runs ah session attach --server <S> [--split <MODE>] -- <new id> as a child in the
+      same terminal after printing the CreateTaskResponse.
+    - Lifetime: no new code. The placed pane is the plain attach, whose session_attach.rs pump
+      already reconnects with capped backoff and never stops the session;
+      test_attach_survives_detach_and_server_restart proves it across a real server restart
+      (the server's runtime is shut down, so every connection drops; a new server over the same
+      SQLite database binds the same port).
+    - Test harness: RestHarness::start_with_config_and_database (ah-rest-server test_harness)
+      runs a server over a caller-supplied database, which is what makes the restart keep its
+      sessions. Every test runs a private multiplexer server (tmux -L <unique> under a temp
+      TMUX_TMPDIR, zellij/screen/wezterm-mux-server under temp socket dirs) started with the
+      test user's environment, and talks to no other.
+    - Why the tests use the in-process server and attach_quic_harness rather than
+      common/oss_hub_harness.rs: the enrollment daemon's fleet connection serves only pull-RPC
+      streams (server/pull_rpc_dispatcher.rs), not AttachSessionTerminal, so an attach cannot
+      reach a session placed on a daemon-enrolled executor of an ah server start hub. That is a
+      gap of the executor, not of placement; it is now an M14 deliverable with its own test
+      (test_attach_reaches_session_on_daemon_enrolled_executor). The M5 attach suite uses the
+      same in-process path.
+    - zellij and GNU screen (review): both adapters' open_window now run WindowOptions::init_command
+      (zellij new-tab -- sh -c <cmd>; screen -X screen -t <title> sh -c <cmd>, with screen's
+      $VAR/^X/backslash substitution escaped), and create_agent_only_layout no longer fails
+      when list_panes is NotAvailable (it used to error after opening the window, so --split
+      none, and the dashboard's none layout, failed on both). Markers: zellij (0.44+) keeps
+      ah_attach_session=<ID> as the pane's name (rename-pane --pane-id; a name survives OSC
+      title changes), split_pane returns <session>.terminal_<n> from zellij run, list_panes and
+      find_tagged_panes read list-panes --json (live panes only), focus_pane uses
+      focus-pane-id, and focus_window on the session one runs in is a no-op instead of zellij
+      attach. GNU screen titles a split's window with the marker (split_pane returns the new
+      window's number, found by diffing the window list), lists windows with the formatted
+      -Q windows '%n\t%t\n' (the plain form prints nothing without an attached display), and
+      keeps a none window's title (Multiplexer::pane_markers_replace_window_titles), which
+      finds it again. Backends without markers (WezTerm, kitty, …) find none placements by
+      title; a split there is placed with a warning that it will not be found again
+      (AttachPlacement::will_be_found_again), as specs/CLI/session.md states normatively.
+    - zellij test notes: zellij lays out and lists `zellij run` panes only in a session with a
+      client, and not while a fresh zellij's floating "About Zellij" release-notes pane is
+      focused (0.44.1), so the suite runs a real zellij client inside a private tmux server
+      with show_release_notes/show_startup_tips off; split_pane waits (bounded, only when a
+      client is attached) until the new pane is listed before it is marked.
+    - ah agent start: AgentStartArgs::validate_attach_flags checks --split without --attach and
+      --attach without a server target before anything is sent to a server.
+
+*** Key Source Files
+    - crates/ah-mux-core/src/lib.rs - TaggedPane, Multiplexer::tag_pane / find_tagged_panes / pane_markers_replace_window_titles, pane_marker_name
+    - crates/ah-mux/src/tmux.rs - @ah_attach_session pane markers, current_client_target, TmuxMultiplexer::for_current_client
+    - crates/ah-mux/src/zellij.rs - pane-name markers, open_window runs init_command, list-panes JSON listing
+    - crates/ah-mux/src/screen.rs - window-title markers, open_window runs init_command, formatted window listing
+    - crates/ah-tui-multiplexer/src/lib.rs - AwMultiplexer::place_task_layout (shared placement), LayoutConfig::title
+    - crates/ah-tui-multiplexer/src/attach_placement.rs - open_or_focus_attach, find_attach_placement, attach_window_title
+    - crates/ah-tui-multiplexer/src/task_manager_init.rs - resolve_user_multiplexer_type, build_user_multiplexer
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - dashboard launcher uses place_task_layout
+    - crates/ah-cli/src/session_attach_placement.rs - --split / --running, pane command, credential refusal
+    - crates/ah-cli/src/session_cmd.rs - SessionAttachArgs flags, attach_server_choice
+    - crates/ah-cli/src/agent/start.rs - ah agent start --attach / --split
+    - crates/ah-cli/src/editor_mux.rs - reuses current_client_target
+    - crates/ah-rest-api-contract/src/types.rs, crates/ah-rest-server/src/handlers/sessions.rs - SessionInfoResponse.executorId
+    - crates/ah-rest-server/src/test_harness/rest_harness.rs - start_with_config_and_database
+    - crates/ah-tui/src/tui_config.rs - terminal-multiplexer key
+    - crates/ah-cli/tests/session_attach_placement_m6.rs - acceptance tests
+
+*** Outstanding Tasks
+    - None. (The daemon-enrolled executor's attach stream is an executor gap, not a placement
+      one: it is the M14 deliverable test_attach_reaches_session_on_daemon_enrolled_executor.)
 
 ** M7: Credentials on every executor
    :PROPERTIES:
@@ -835,6 +976,7 @@
     - [ ] The hub's executor summary counts enrolled executors in single-user mode.
     - [ ] Tasks without a repository get a real scratch workspace.
     - [ ] Hosted-only WebUI routes are hidden or guarded in OSS.
+    - [ ] (from M6) The enrollment daemon (ah server enrollment-agent) serves AttachSessionTerminal streams on its fleet connection, so ah session attach (plain, --split, --running) reaches a session placed on a daemon-enrolled executor of an OSS hub. Today its fleet connection is served by server/pull_rpc_dispatcher.rs, which answers pull-RPC streams only; only the ah agent enroll executor (agent/enroll.rs handle_incoming_stream) serves the attach stream, so the hub's terminal WebSocket cannot reach such a session's PTY.
 
 *** Verification
     - test_name: test_workstation_launches_on_chosen_fleet_executor
@@ -842,6 +984,9 @@
       status: pending
     - test_name: test_agent_launchers_and_session_new_place_on_fleet_server
       description: ah claude (one per-agent launcher) and ah session new, each addressed with --server <name> and --executor, create the session on the catalog hub with its credentials and it runs on the chosen enrolled executor
+      status: pending
+    - test_name: test_attach_reaches_session_on_daemon_enrolled_executor
+      description: ah session attach --server <name> against an ah server start hub repaints and drives the PTY of a session placed on an executor enrolled through the enrollment daemon (common/oss_hub_harness.rs)
       status: pending
     - test_name: test_executor_summary_counts_enrolled_single_user
       description: The executor summary on a single-user hub counts a healthy enrolled executor

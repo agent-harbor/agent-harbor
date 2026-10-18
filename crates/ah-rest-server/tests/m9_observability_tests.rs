@@ -227,6 +227,7 @@ fn test_session_info_json_schema() {
         endpoints: SessionEndpoints {
             events: "/api/v1/sessions/test-session-123/events".to_string(),
         },
+        executor_id: None,
     };
 
     // Serialize to JSON
@@ -528,6 +529,7 @@ fn test_scenario_produces_rest_payload() {
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),
         },
+        executor_id: None,
     };
 
     // Verify the payload structure
@@ -882,6 +884,7 @@ fn test_session_info_response_serde() {
         endpoints: SessionEndpoints {
             events: "/api/v1/sessions/test-session-123/events".to_string(),
         },
+        executor_id: None,
     };
 
     // Serialize to JSON
