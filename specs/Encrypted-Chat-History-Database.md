@@ -14,6 +14,7 @@
 | `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
 | Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
+| History sidebar filter language                                | ⚠     | Query parser only (`webui/shared/src/lib/history-query.ts`, HSF1); REST filters and the sidebar UI are planned (HSF2, HSF3)              |
 
 ## Known Defects
 
@@ -740,9 +741,56 @@ full-text search (`q`) unchanged, as today.
   exclusive and `after` inclusive, so `after:2026-10-01 before:2026-11-01` is
   October.
 
-The parser is one shared TypeScript module in `webui/shared`, with no UI
-dependencies. It returns the filters, the free text and per-term spans and
-errors, for highlighting. The REST API receives structured parameters, not
+The parser (HSF1) settles details the rules above leave open. Where it
+narrows them, the narrowing is deliberate and recorded here:
+
+- **Filter or free text.** A term is a filter when it is an optional `-`,
+  a key (a letter, then letters, digits or `_`) and `:`. Anything else is
+  free text, including a quoted phrase (`"flaky test"`), a word with a
+  leading `-` but no key (`-draft`) and a colon after a non-key
+  (`12:30`). A word such as `https://…` therefore reads as the unknown key
+  `https` and is an error; quote it to search for it as text.
+- **Quoting.** Inside double quotes `\"` and `\\` are escapes. A quote
+  left open extends the term to the end of the query and is an error
+  for a filter (free text keeps it as typed).
+- **No commas in values.** A value cannot contain a comma, even quoted,
+  because the REST API receives alternatives comma-joined
+  (`provider=claude,gemini`) and could not split such a value back out.
+  An empty alternative (`provider:claude,`) is an error too.
+- **Negation is for `provider` only.** The REST API has `not_provider`
+  and no other exclusion, and the advanced-search panel offers
+  include/exclude only per provider. `-kind:`, `-account:` and the other
+  negated keys are errors rather than silently ignored.
+- **One date per bound.** `after` and `before` take a single value. A
+  comma list is an error, and so is a second `after:` (or `before:`)
+  term, which would otherwise have to pick between intersection and union
+  of two bounds.
+- **Dates name local days.** `YYYY-MM-DD` names that day and `Nd`, `Nw`,
+  `Nm`, `Ny` (case-insensitive, up to four digits) name the day N days,
+  weeks, months or years before the viewer's local date. A month or year
+  step clamps the day (Mar 31 − `1m` is Feb 28). Either way the bound is
+  the first instant of that local day in the viewer's IANA zone, sent as
+  RFC 3339 in UTC (`2026-10-01T04:00:00Z` for New York). Where a DST change
+  skips midnight, the day starts at the change. Years outside 1970–9999
+  are errors.
+- **Normalization.** Keys, the enumerated values and `provider` values are
+  lower-cased. `account`, `profile` and `model` keep their typed spelling
+  (the server matches `account` and `profile` case-insensitively), and
+  repeated values collapse: case-insensitively for `account` and
+  `profile`, exactly otherwise.
+- **REST spelling.** `origin:ask` is sent as `origin=agent_ask`, the value
+  the server already accepts. The free text is sent as `q`.
+- **Canonical text.** Serialization writes one term per key in the order
+  of the table above, with `-provider:` after `provider:`, comma-joined
+  values quoted when they contain whitespace, a quote or a backslash, and
+  the free text last and verbatim. Parsing that text yields the same
+  filters and free text.
+
+The parser is one shared TypeScript module in `webui/shared`
+(`src/lib/history-query.ts`), with no UI dependencies. It returns the
+filters, the free text and per-term spans and errors, for highlighting.
+The viewer's time zone and the current time are parameters, so tests are
+deterministic. The REST API receives structured parameters, not
 query text, so the server never parses user syntax:
 
 ```text
