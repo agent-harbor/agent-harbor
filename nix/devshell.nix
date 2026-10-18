@@ -308,6 +308,14 @@
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring
+          # `ip`, for the loopback interface inside a sandbox's network
+          # namespace. `ah-delegated-agent-session`'s native sandbox refuses
+          # to run a command when it cannot honour the requested network
+          # setup -- "ip (iproute2), needed to bring up the sandbox's
+          # loopback interface not found on PATH" -- which is the right
+          # behaviour and failed all seven `sandbox::linux_native_tests` on
+          # the CI runners, where nothing else put `ip` on PATH.
+          pkgs.iproute2
           # TODO: it should be possible to enable mitmproxy on macOS, but there
           #       is a wrong definition in the upstream derivations at the moment
           #      (this was broken in a flake update in December 2025; Recheck on the next update)
