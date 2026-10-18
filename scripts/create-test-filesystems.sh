@@ -35,8 +35,10 @@ if [[ "$(uname -s)" != MSYS_NT* ]] && [[ "$(uname -s)" != MINGW* ]]; then
   GID=$(id -g "$USER")
 fi
 
-# Create cache directory
-mkdir -p "$CACHE_DIR"
+# Create cache directory. Owned by the invoking user even when this script is
+# run through sudo, so the next worktree's cleanup can remove it (see
+# ah_mkdir_user_owned in test-filesystems-config.sh).
+ah_mkdir_user_owned "$CACHE_DIR"
 
 # Check if ZFS is available
 if command -v zfs >/dev/null 2>&1; then
@@ -211,8 +213,12 @@ elif command -v mkfs.btrfs >/dev/null 2>&1; then
       sudo mkfs.btrfs -f "$BTRFS_LOOP"
     fi
 
-    # Create mount point and mount with user subvolume deletion allowed
-    sudo mkdir -p "$CACHE_DIR/btrfs_mount"
+    # Create mount point and mount with user subvolume deletion allowed.
+    # The mountpoint is created as the invoking user, NOT with `sudo mkdir -p`:
+    # that spelling left both the mountpoint and (whenever cleanup had already
+    # removed it) $CACHE_DIR itself owned by root, and the next worktree's
+    # cleanup could then no longer unlink either one.
+    ah_mkdir_user_owned "$CACHE_DIR/btrfs_mount"
     sudo mount -o user_subvol_rm_allowed "$BTRFS_LOOP" "$CACHE_DIR/btrfs_mount"
 
     # Create subvolume if it doesn't exist
