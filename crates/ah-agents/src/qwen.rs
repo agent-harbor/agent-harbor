@@ -216,6 +216,20 @@ impl AgentExecutor for QwenAgent {
 
         self.prepare_session_home(&config).await?;
 
+        // A resumed launch continues the session its fork seeded: carry it to
+        // the project chats `qwen -r <id>` scans in the Qwen home and working
+        // directory of this launch (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let home = crate::resumed_session::child_home(&config, true);
+            let carried =
+                crate::resumed_session::carry_qwen_session(source, &home, &config.working_dir)?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Qwen Code session into its home"
+            );
+        }
+
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         cmd.env("HOME", &config.home_dir);
@@ -458,6 +472,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 

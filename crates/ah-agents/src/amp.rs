@@ -899,6 +899,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 

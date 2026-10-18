@@ -166,6 +166,15 @@ pub struct AgentLaunchConfig {
     /// each element reaches the agent as exactly one argv element. See
     /// [`crate::passthrough_args`] and `specs/CLI/direct-launchers.md`.
     pub passthrough_args: Vec<String>,
+
+    /// The seeded session a resumed launch continues
+    /// (`ah <agent> --resume-session-file`): the native session file the
+    /// session forker wrote into the fork's workspace. The adapter carries it
+    /// into the home and working directory this launch runs the agent with
+    /// before the agent starts, where the resume arguments in
+    /// [`Self::passthrough_args`] find it ([`crate::resumed_session`]).
+    /// Adapters of agents that cannot resume ignore it.
+    pub resumed_session_file: Option<PathBuf>,
 }
 
 /// A system prompt and the channel it travels on.
@@ -569,7 +578,15 @@ impl AgentLaunchConfig {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
+    }
+
+    /// Carry the seeded session at `path` into this launch's agent home
+    /// before the agent starts (see [`Self::resumed_session_file`]).
+    pub fn resumed_session_file(mut self, path: Option<PathBuf>) -> Self {
+        self.resumed_session_file = path;
+        self
     }
 
     /// Forward `args` — the operator's arguments after `--` — to the agent CLI

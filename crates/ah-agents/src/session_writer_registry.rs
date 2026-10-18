@@ -408,10 +408,13 @@ mod tests {
 
         let args = forked.launch_config.to_cli_args();
         assert_eq!(args[..2], ["resume".to_string(), thread_id.clone()]);
-        assert!(forked.launch_config.env_vars.contains(&(
-            "CODEX_HOME".to_string(),
-            codex_home.to_string_lossy().to_string()
-        )));
+        // The launcher carries the rollout into the CODEX_HOME Codex runs with
+        // (`crate::resumed_session`); the launch names no home of its own.
+        assert!(
+            forked.launch_config.env_vars.is_empty(),
+            "{:?}",
+            forked.launch_config.env_vars
+        );
     }
 
     /// The time-travel fork (snapshot branch + regenerated session + queued

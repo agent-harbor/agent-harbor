@@ -115,9 +115,11 @@ const GEMINI_PROJECT_ROOT_FILE: &str = ".project_root";
 ///
 /// Gemini resumes a conversation by ID (`--resume <session-id>`). It resolves
 /// that ID by consulting `$HOME/.gemini/projects.json`, then scanning
-/// `$HOME/.gemini/tmp/<project-slug>/chats/session-*.jsonl`. Forked workspaces
-/// use an isolated HOME, so this helper can claim the basename-derived slug
-/// without interfering with the user's Gemini registry.
+/// `$HOME/.gemini/tmp/<project-slug>/chats/session-*.jsonl`. It registers
+/// `project_path` in `home`'s registry, reusing the project's slug when it is
+/// registered and claiming a free one otherwise, and leaves every other
+/// project's registration alone, so `home` may be a Gemini home in use (the
+/// launcher carries a resumed fork into the agent's own home this way).
 ///
 /// The registry and `.project_root` ownership markers mirror Gemini CLI's
 /// `ProjectRegistry` implementation, and are therefore keyed by
@@ -331,7 +333,7 @@ fn write_json_atomically(path: &Path, value: &serde_json::Value) -> std::io::Res
 /// let config = AgentLaunchConfig {
 ///     agent_type: AgentType::ClaudeCode,
 ///     workspace_path: PathBuf::from("/tmp/forked-workspace"),
-///     session_file_path: Some(PathBuf::from("/tmp/forked-workspace/.claude/projects/forked-session.jsonl")),
+///     session_file_path: Some(PathBuf::from("/tmp/forked-workspace/.claude/projects/-tmp-forked-workspace/0b5c3f2e-6a1d-4c2b-9f8e-3d7a1e5b9c40.jsonl")),
 ///     resume_identifier: None,
 ///     resume_mode: true,
 ///     replay_turns: Vec::new(),
@@ -420,10 +422,18 @@ impl AgentLaunchConfig {
     }
 
     /// The launch configuration that resumes a session the forker wrote into
-    /// `workspace_path` (the fork's working directory, which doubles as the
-    /// agent's HOME): resume mode over `session_file_path`, resumed by
-    /// `resume_identifier` where the agent resumes by ID, and the environment
-    /// the agent needs to find the session there.
+    /// `workspace_path` (the fork's working directory): resume mode over
+    /// `session_file_path`, resumed by `resume_identifier` where the agent
+    /// resumes by ID.
+    ///
+    /// It names no environment. The agent runs in the home its launcher gives
+    /// it (the AH-managed agent home, or the caller's own with
+    /// `--home-isolation host`), where its configuration and credentials are;
+    /// pointing `HOME`, `CODEX_HOME`, `GROK_HOME` or the like at the workspace
+    /// would cost the agent its authentication. The launcher instead carries
+    /// the seeded session from `session_file_path` into that home before it
+    /// starts the agent (`ah <agent> --resume-session-file`;
+    /// `ah_agents::resumed_session`).
     ///
     /// It is a pure function of its inputs, so a caller that recorded them
     /// (a session branch, whose child is launched later) rebuilds exactly the
@@ -434,38 +444,8 @@ impl AgentLaunchConfig {
         session_file_path: PathBuf,
         resume_identifier: Option<String>,
     ) -> Self {
-        let workspace = workspace_path.to_string_lossy().to_string();
-        let mut config = Self::new_for_fork(agent_type, workspace_path.clone(), session_file_path);
+        let mut config = Self::new_for_fork(agent_type, workspace_path, session_file_path);
         config.resume_identifier = resume_identifier;
-        match config.agent_type {
-            AgentType::Grok => {
-                config = config
-                    .with_env_var(
-                        "GROK_HOME",
-                        workspace_path.join(GROK_HOME_DIR).to_string_lossy().to_string(),
-                    )
-                    .with_env_var("HOME", workspace.clone())
-                    .with_env_var("USERPROFILE", workspace);
-            }
-            AgentType::Gemini => {
-                config = config
-                    .with_env_var("HOME", workspace.clone())
-                    .with_env_var("USERPROFILE", workspace);
-            }
-            AgentType::Codex => {
-                // The rollout is under the workspace's `.codex`; name it as the
-                // fork's CODEX_HOME so a CODEX_HOME inherited by the launcher
-                // cannot point `codex` at a home without it. A launch that runs
-                // Codex in an isolated session CODEX_HOME (the user's projected
-                // credentials live there, never in the workspace) carries this
-                // thread's rollout into it (`ah_agents` Codex launcher).
-                config = config.with_env_var(
-                    "CODEX_HOME",
-                    workspace_path.join(".codex").to_string_lossy().to_string(),
-                );
-            }
-            _ => {}
-        }
         config
     }
 
@@ -1359,26 +1339,16 @@ impl SessionForker {
             .get(&agent_type)
             .ok_or_else(|| ForkError::UnsupportedAgent(agent_type.clone()))?;
 
-        // 3. Generate session file trimmed to fork point
-        let codex_metadata;
-        let session_metadata = if agent_type == AgentType::Codex {
-            // The fork runs in the branched workspace, and the rollout must
-            // record that directory: an interactive `codex resume` of a
-            // thread recorded elsewhere stops to ask which directory to use.
-            //
-            // A fork is a new thread, so it gets a fresh thread UUID even when
-            // the recorded session is a Codex thread: the launcher may carry
-            // the rollout into a CODEX_HOME shared with the parent (the
-            // isolated session home), where the parent's own thread ID
-            // resolves to the parent's untrimmed rollout.
-            let mut metadata = event_timeline.session.clone();
-            metadata.cwd = workspace.exec_path.clone();
-            metadata.session_id = uuid::Uuid::now_v7().hyphenated().to_string();
-            codex_metadata = metadata;
-            &codex_metadata
-        } else {
-            &event_timeline.session
-        };
+        // 3. Generate session file trimmed to fork point.
+        //
+        // A resumed fork is a new session of the agent, recorded in the
+        // branched workspace (`fork_session_metadata`): the launcher carries
+        // it into the agent's own home, which may be shared with the parent
+        // (the AH-managed agent home, or the caller's), where the parent's ID
+        // names the parent's session.
+        let fork_metadata =
+            fork_session_metadata(&agent_type, &event_timeline.session, &workspace.exec_path);
+        let session_metadata = fork_metadata.as_ref().unwrap_or(&event_timeline.session);
         let mut session_content =
             writer.generate_session_file(event_timeline, up_to_event_index, session_metadata)?;
 
@@ -1403,6 +1373,7 @@ impl SessionForker {
         let fork_session_id = match agent_type {
             AgentType::Grok => grok_session_id.as_deref(),
             AgentType::Codex => session_content.native_session_id.as_deref(),
+            AgentType::ClaudeCode | AgentType::Qwen => Some(session_metadata.session_id.as_str()),
             _ => None,
         };
         let session_file_path = self.compute_session_path_for_metadata(
@@ -1432,7 +1403,11 @@ impl SessionForker {
 
         let resume_identifier = if let Some(fork_session_id) = grok_session_id {
             Some(fork_session_id)
-        } else if agent_type == AgentType::Gemini {
+        } else if matches!(
+            agent_type,
+            AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen
+        ) {
+            // They resume by the session ID the fork was written under.
             Some(session_metadata.session_id.clone())
         } else {
             // The writer chose the ID the session is stored under (opencode
@@ -1714,7 +1689,7 @@ impl SessionForker {
     ///
     /// # Session Path Conventions
     ///
-    /// - **Claude Code**: `.claude/projects/forked-session.jsonl`
+    /// - **Claude Code**: `.claude/projects/<slug of the workspace>/<session-id>.jsonl`
     /// - **Codex**: `.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread-uuid>.jsonl`
     ///   (see [`crate::agent_paths::codex_rollout_relative_path`])
     /// - **Goose**: `<goose data dir>/sessions/sessions.db` (SQLite; platform-specific,
@@ -1746,15 +1721,21 @@ impl SessionForker {
 
         let path = match agent_type {
             AgentType::ClaudeCode => {
-                // Claude Code stores sessions at: ~/.claude/projects/<encoded-path>/<session-id>.jsonl
-                // For forked sessions, we use a dedicated path within the workspace
-                base.join(".claude").join("projects").join("forked-session.jsonl")
+                // Claude Code stores a session at
+                // `~/.claude/projects/<slug of its cwd>/<session-id>.jsonl` and
+                // resumes it by that ID: the workspace-relative spelling of
+                // that layout, for the workspace as cwd. The launcher carries
+                // it into the Claude home the agent runs with.
+                let session_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
+                let project = dunce::canonicalize(base).unwrap_or_else(|_| base.clone());
+                crate::agent_paths::claude_project_session_path(base, &project, session_id)
             }
             AgentType::Codex => {
                 // `codex resume <uuid>` finds the thread among the rollouts
                 // under `$CODEX_HOME/sessions` by the UUID in the file name,
                 // which must be the one in the `session_meta` header. The
-                // workspace's `.codex` is the fork's CODEX_HOME.
+                // workspace's `.codex` is the CODEX_HOME layout the launcher
+                // carries the rollout from.
                 let thread_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
                 base.join(".codex").join(crate::agent_paths::codex_rollout_relative_path(
                     thread_id,
@@ -1770,7 +1751,7 @@ impl SessionForker {
                 // `%APPDATA%\Block\goose\data\sessions` on Windows — and the
                 // filename MUST be exactly `sessions.db` for goose to find it.
                 //
-                // The workspace doubles as the forked agent's HOME, so the shared
+                // The fork is written in the workspace's spelling of a home, so the shared
                 // home-relative derivation in `crate::agent_paths` (which the
                 // launcher, the recorder watch roots and
                 // `ah_agents::goose::GooseSessionWriter::storage_pattern` all use)
@@ -1798,8 +1779,9 @@ impl SessionForker {
             }
             AgentType::Gemini => {
                 // Gemini resolves `--resume <session-id>` through its native
-                // per-project registry. Forked workspaces use `base` as both
-                // HOME and cwd, keeping the registry and session isolated.
+                // per-project registry. The fork is written with `base` as
+                // both home and cwd; the launcher registers it again in the
+                // Gemini home the agent runs with.
                 prepare_gemini_session_path(
                     base,
                     base,
@@ -1929,6 +1911,49 @@ impl SessionForker {
     }
 }
 
+/// The metadata a resumed fork for `agent_type` is written with, or `None`
+/// to write it with the recorded session's own.
+///
+/// The fork runs in the branched workspace, and its session must record that
+/// directory: an interactive `codex resume` of a thread recorded elsewhere
+/// stops to ask which directory to use, and Claude Code and Qwen Code find a
+/// session under the slug of the directory they run in.
+///
+/// A fork is a new session, so it gets a fresh native ID in the agent's own
+/// format even when the recorded session has one: the launcher carries the
+/// session into the agent's home, which may hold the parent's own session
+/// under the parent's ID (the AH-managed agent home is shared by every
+/// session of the agent; `--home-isolation host` is the caller's own). Grok
+/// mints its ID separately ([`generate_grok_fork_session_id`]), and opencode's
+/// writer mints a `ses_…` ID for a blank one.
+fn fork_session_metadata(
+    agent_type: &AgentType,
+    recorded: &crate::observed_events::SessionMetadata,
+    workspace: &Path,
+) -> Option<crate::observed_events::SessionMetadata> {
+    let session_id = match agent_type {
+        AgentType::Codex => Uuid::now_v7().hyphenated().to_string(),
+        AgentType::ClaudeCode | AgentType::Gemini | AgentType::Qwen => {
+            Uuid::new_v4().hyphenated().to_string()
+        }
+        AgentType::OpenCode => String::new(),
+        AgentType::Goose => goose_fork_session_id(Utc::now()),
+        _ => return None,
+    };
+    let mut metadata = recorded.clone();
+    metadata.cwd = workspace.to_path_buf();
+    metadata.session_id = session_id;
+    Some(metadata)
+}
+
+/// A fresh goose session ID in goose's `YYYYMMDD_N` form. goose numbers the
+/// sessions of a day from 1, so a random large `N` keeps clear of the IDs it
+/// hands out, and of the parent's.
+fn goose_fork_session_id(now: DateTime<Utc>) -> String {
+    let n = 1_000_000_000 + (Uuid::new_v4().as_u128() % 1_000_000_000) as u64;
+    format!("{}_{n}", now.format("%Y%m%d"))
+}
+
 fn generate_grok_fork_session_id() -> String {
     Uuid::now_v7().to_string()
 }
@@ -1940,29 +1965,10 @@ fn grok_home_for_workspace(workspace: &PreparedWorkspace) -> PathBuf {
 fn grok_session_dir_for_workspace(workspace: &PreparedWorkspace, session_id: &str) -> PathBuf {
     grok_home_for_workspace(workspace)
         .join(GROK_SESSIONS_DIR)
-        .join(url_encode_absolute_path(&workspace.exec_path))
+        .join(crate::agent_paths::grok_project_dir_name(
+            &workspace.exec_path,
+        ))
         .join(session_id)
-}
-
-fn url_encode_absolute_path(path: &std::path::Path) -> String {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")).join(path)
-    };
-
-    absolute
-        .to_string_lossy()
-        .as_bytes()
-        .iter()
-        .map(|byte| match *byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (*byte as char).to_string()
-            }
-            b'/' => "%2F".to_string(),
-            other => format!("%{other:02X}"),
-        })
-        .collect()
 }
 
 // Implement Debug manually to avoid exposing internal details
@@ -2706,10 +2712,18 @@ mod tests {
         let claude_path = forker
             .compute_session_path(&workspace, &AgentType::ClaudeCode)
             .expect("Should compute Claude path");
-        assert!(
-            normalize(&claude_path).contains(".claude/projects/forked-session.jsonl"),
-            "Claude path should be under .claude/projects: {}",
-            claude_path.display()
+        // `claude --resume <id>` finds `projects/<slug of its cwd>/<id>.jsonl`.
+        let project = dunce::canonicalize(&workspace.exec_path)
+            .unwrap_or_else(|_| workspace.exec_path.clone());
+        assert_eq!(
+            claude_path,
+            crate::agent_paths::claude_project_session_path(
+                &workspace.exec_path,
+                &project,
+                "forked"
+            ),
+            "Claude path should be under .claude/projects/<slug>: {}",
+            normalize(&claude_path)
         );
 
         // Test Codex path: `codex resume <uuid>` finds the rollout by the
@@ -2847,7 +2861,7 @@ mod tests {
         let parsed_uuid = Uuid::parse_str(resume_id).expect("resume id is uuid");
         assert_eq!(parsed_uuid.get_version_num(), 7);
 
-        let encoded_cwd = url_encode_absolute_path(&workspace_path);
+        let encoded_cwd = crate::agent_paths::grok_project_dir_name(&workspace_path);
         let expected_session_dir = workspace_path
             .join(GROK_HOME_DIR)
             .join(GROK_SESSIONS_DIR)
@@ -2892,13 +2906,13 @@ mod tests {
             !args.contains(&forked.session_file_path.to_string_lossy().to_string()),
             "Grok launch args must not pass the chat_history path to --resume"
         );
-        let expected_grok_home = workspace_path.join(GROK_HOME_DIR).to_string_lossy().to_string();
+        // The launcher carries the session into the GROK_HOME Grok runs with,
+        // where its credentials are (`ah_agents::resumed_session`); the launch
+        // names no GROK_HOME or HOME of its own.
         assert!(
-            forked
-                .launch_config
-                .env_vars
-                .iter()
-                .any(|(key, value)| { key == "GROK_HOME" && value == &expected_grok_home })
+            forked.launch_config.env_vars.is_empty(),
+            "{:?}",
+            forked.launch_config.env_vars
         );
     }
 
@@ -3128,19 +3142,35 @@ mod tests {
             "the fork must register the workspace under exactly one key"
         );
 
+        // A fork is a new session: it resumes by a fresh ID, never the
+        // recorded one, which in a Gemini home shared with the parent names
+        // the parent's session.
         let resume_pos = args.iter().position(|arg| arg == "--resume").expect("--resume arg");
+        let resume_id = args.get(resume_pos + 1).expect("resume id");
+        assert_ne!(resume_id, "test-session-001");
         assert_eq!(
-            args.get(resume_pos + 1).map(String::as_str),
-            Some("test-session-001")
+            forked.launch_config.resume_identifier.as_deref(),
+            Some(resume_id.as_str())
+        );
+        Uuid::parse_str(resume_id).expect("a UUID session id");
+        assert!(
+            forked
+                .session_file_path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains(&resume_id[..8])),
+            "the transcript is named after the fork's ID: {}",
+            forked.session_file_path.display()
         );
         assert!(!args.iter().any(|arg| arg == "--session-file"));
         assert!(!args.iter().any(|arg| arg == "--cwd"));
         assert!(!args.iter().any(|arg| arg.ends_with(".jsonl")));
-        for key in ["HOME", "USERPROFILE"] {
-            assert!(forked.launch_config.env_vars.iter().any(|(name, value)| {
-                name == key && value == workspace_path.to_string_lossy().as_ref()
-            }));
-        }
+        // The launcher carries the session into the Gemini home it runs the
+        // agent with; the launch points no HOME at the workspace.
+        assert!(
+            forked.launch_config.env_vars.is_empty(),
+            "{:?}",
+            forked.launch_config.env_vars
+        );
     }
 
     // ==========================================================================
@@ -3786,11 +3816,10 @@ mod tests {
             forked.launch_config.to_cli_args()[..2],
             ["resume".to_string(), thread_id.to_string()]
         );
+        // The launcher carries the rollout into the CODEX_HOME Codex runs with
+        // (`ah_agents::resumed_session`); the launch names none of its own.
         assert!(
-            forked.launch_config.env_vars.contains(&(
-                "CODEX_HOME".to_string(),
-                codex_home.to_string_lossy().to_string()
-            )),
+            forked.launch_config.env_vars.is_empty(),
             "{:?}",
             forked.launch_config.env_vars
         );

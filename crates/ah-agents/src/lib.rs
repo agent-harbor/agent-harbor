@@ -171,6 +171,7 @@ pub mod pending_request;
 pub mod process_pool;
 pub mod prompt_stdin;
 pub mod pty_running_agent;
+pub mod resumed_session;
 pub mod session;
 pub mod session_entry;
 pub mod shared_process;
@@ -635,6 +636,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 

@@ -729,11 +729,21 @@ async fn e2e_claude_code_fork_metadata_preservation() {
         "All entries should have the same session ID"
     );
 
-    // Verify that all entries have the expected session ID from the timeline
+    // A fork is a new Claude Code session: every entry carries the fork's
+    // fresh ID, which `claude --resume <id>` resumes and the session file is
+    // named after, never the recorded session's (in a Claude home shared with
+    // the parent, that names the parent's own transcript).
+    let fork_id = forked
+        .launch_config
+        .resume_identifier
+        .clone()
+        .expect("Claude Code resumes the fork by ID");
+    assert_ne!(fork_id, "test-fork-session-001");
+    assert_eq!(
+        forked.session_file_path.file_stem().and_then(|stem| stem.to_str()),
+        Some(fork_id.as_str())
+    );
     for entry in &entries {
-        assert_eq!(
-            entry.session_id, "test-fork-session-001",
-            "Session ID should match timeline metadata"
-        );
+        assert_eq!(entry.session_id, fork_id, "Session ID should be the fork's");
     }
 }

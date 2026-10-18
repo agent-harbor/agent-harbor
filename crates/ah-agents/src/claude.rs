@@ -1091,6 +1091,26 @@ impl AgentExecutor for ClaudeAgent {
             prepare_session_claude_home(&config.home_dir, should_copy_credentials).await?;
         }
 
+        // A resumed launch continues the session its fork seeded: carry it to
+        // where `claude --resume <id>` looks, in the Claude home and working
+        // directory of this launch (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let claude_dir = crate::resumed_session::child_env(&config, "CLAUDE_CONFIG_DIR")
+                .unwrap_or_else(|| {
+                    crate::resumed_session::child_home(&config, using_custom_home).join(".claude")
+                });
+            let carried = crate::resumed_session::carry_claude_session(
+                source,
+                &claude_dir,
+                &config.working_dir,
+            )?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Claude Code session into its home"
+            );
+        }
+
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
 
         // Set custom HOME directory only for isolated-home launches. In
@@ -2195,6 +2215,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         // This should fail because no credentials are available
@@ -2259,6 +2280,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2388,6 +2410,7 @@ mod tests {
                 notification_hook: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                resumed_session_file: None,
             })
             .await
             .unwrap();
@@ -2566,6 +2589,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2634,6 +2658,7 @@ mod tests {
                 notification_hook: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                resumed_session_file: None,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2717,6 +2742,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2790,6 +2816,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2897,6 +2924,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -2941,6 +2969,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -3938,6 +3967,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4015,6 +4045,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4081,6 +4112,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4156,6 +4188,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4248,6 +4281,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4304,6 +4338,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4480,6 +4515,7 @@ mod tests {
                 notification_hook: None,
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
+                resumed_session_file: None,
             })
             .await
             .expect("prepare_launch");

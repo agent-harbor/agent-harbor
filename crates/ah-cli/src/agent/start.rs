@@ -2501,6 +2501,15 @@ pub struct AgentStartArgs {
     #[arg(long = "collect-output-file", value_name = "REL_PATH", hide = true)]
     pub collect_output_files: Vec<PathBuf>,
 
+    /// The seeded native session a resumed launch continues: the session file
+    /// the session forker wrote into the fork's workspace. The launcher
+    /// carries it into the home and working directory it runs the agent with
+    /// before the agent starts, where the agent's resume arguments (after
+    /// `--`) find it. Internal surface of the REST server's resumed launches
+    /// (a dormant session's relaunch, a session branch's child).
+    #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
+    pub resume_session_file: Option<PathBuf>,
+
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
     #[arg(long = "acp-agent-cmd", value_name = "CMD", env = "AH_ACP_AGENT_CMD")]
@@ -9843,6 +9852,21 @@ impl AgentStartArgs {
         // convention belongs to `--agent-flags` alone, and a launcher token such
         // as `--flag=value` used to be exported as a variable named `--flag`.
         config = config.passthrough_args(self.passthrough_args.clone());
+        // A resumed launch's seeded session, which the adapter carries into
+        // the home chosen above (`ah_agents::resumed_session`). The flag is
+        // hidden but reachable: only a file inside the directory the launch
+        // runs in (the fork's workspace, where the forker wrote it) is taken,
+        // never an arbitrary file to copy into an agent home or import into
+        // its session store.
+        let resume_session_file = self
+            .resume_session_file
+            .as_deref()
+            .map(|path| {
+                ah_agents::resumed_session::check_seeded_session_file(path, &config.working_dir)
+            })
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        config = config.resumed_session_file(resume_session_file);
 
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {

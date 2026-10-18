@@ -327,6 +327,15 @@ pub struct CommonAgentFlags {
     #[arg(long = "collect-output-file", value_name = "REL_PATH", hide = true)]
     pub collect_output_files: Vec<PathBuf>,
 
+    /// The seeded native session a resumed launch continues: the session file
+    /// the session forker wrote into the fork's workspace. The launcher
+    /// carries it into the home and working directory it runs the agent with
+    /// before the agent starts, where the agent's resume arguments (after
+    /// `--`) find it. Internal surface of the REST server's resumed launches
+    /// (a dormant session's relaunch, a session branch's child).
+    #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
+    pub resume_session_file: Option<PathBuf>,
+
     /// Enable web search capabilities
     #[arg(long)]
     pub web: bool,
@@ -758,6 +767,7 @@ impl CommonAgentFlags {
             home_isolation: self.home_isolation,
             cwd: self.cwd,
             collect_output_files: self.collect_output_files,
+            resume_session_file: self.resume_session_file,
             acp_agent_cmd,
             from_snapshot: self.from_snapshot,
             starting_point: self.starting_point,
@@ -2181,6 +2191,7 @@ mod tests {
             role: None,
             cwd: None,
             collect_output_files: Vec::new(),
+            resume_session_file: None,
             web: false,
             desktop: None,
             browser: None,

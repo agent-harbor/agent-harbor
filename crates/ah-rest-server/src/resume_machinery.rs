@@ -23,8 +23,10 @@
 //!    arguments (`claude --resume <id>`, `codex resume <uuid>`, …).
 //! 3. **[`AgentExecutor::import_session`]** — the durable agent state
 //!    (the regenerated native session file) is exported into a session archive
-//!    and imported into the resumed process's HOME, so the fresh process boots
-//!    with the same native session the original had.
+//!    and imported back into the fork workspace, from where the launcher
+//!    carries it into the home the fresh process runs in
+//!    (`ah <agent> --resume-session-file`; `ah_agents::resumed_session`), so
+//!    it boots with the same native session the original had.
 //! 4. **Launch + adopt** — a fresh [`RunningAgent`](ah_running_agent::RunningAgent)
 //!    is materialized from that launch config and adopted by the same
 //!    [`Session`](ah_running_agent::Session) id. Whether a turn is served by the
@@ -761,7 +763,7 @@ impl ProductionResumeMachinery {
     /// Steps (see module docs): reconstruct the timeline → fork (snapshot
     /// restore + native session-file regeneration + queued-message injection +
     /// per-agent resume flags) → `import_session` the regenerated native
-    /// session into the fork HOME → launch + adopt under the same session id.
+    /// session into the fork workspace → launch + adopt under the same session id.
     pub async fn resume(&self, ctx: ResumeContext) -> RunningAgentResult<SharedRunningAgent> {
         Ok(self.resume_with_restore(ctx).await?.handle)
     }
@@ -836,8 +838,9 @@ impl ProductionResumeMachinery {
 
         // 3. AgentExecutor::import_session — export the regenerated native
         //    session file into a session archive and import it into the fork
-        //    workspace HOME, so the fresh process boots with the original's
-        //    native session. This genuinely exercises the per-agent
+        //    workspace, whence the launcher carries it into the agent's own
+        //    home, so the fresh process boots with the original's native
+        //    session. This genuinely exercises the per-agent
         //    import_session path (archive round-trip; no agent binary required).
         if let Some(name) = ctx.agent_name.as_deref() {
             if let Some(executor) = (self.executor_for)(name) {
@@ -937,7 +940,7 @@ fn register_default_writers(forker: &mut SessionForker) {
 }
 
 /// Export the fork's regenerated native session file into a session archive and
-/// import it into the fork workspace HOME via [`AgentExecutor::import_session`].
+/// import it into the fork workspace via [`AgentExecutor::import_session`].
 async fn import_native_session(
     executor: &dyn AgentExecutor,
     forked: &ForkedSession,

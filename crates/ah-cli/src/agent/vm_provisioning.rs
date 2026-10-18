@@ -278,6 +278,7 @@ impl AgentStartArgs {
             home_isolation: super::start::HomeIsolationMode::Isolated,
             cwd: None,
             collect_output_files: Vec::new(),
+            resume_session_file: None,
             acp_agent_cmd: None,
             from_snapshot: None,
             starting_point: None,

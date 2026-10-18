@@ -91,7 +91,7 @@ use crate::traits::{
 use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_core::agent_paths::{
     GOOSE_PATH_ROOT_ENV_VAR, goose_data_dir, goose_isolated_home_env, goose_logs_dir,
-    goose_sessions_dir,
+    goose_sessions_db_path, goose_sessions_dir,
 };
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
@@ -480,6 +480,21 @@ impl AgentExecutor for GooseAgent {
 
         self.prepare_session_home(&config).await?;
 
+        // A resumed launch continues the session its fork seeded: import it
+        // into the session store goose runs with (always under
+        // `config.home_dir`, see the isolation below), where
+        // `--resume --session-id <id>` finds it (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let store = goose_sessions_db_path(&config.home_dir);
+            let session_id = crate::resumed_session::carry_goose_session(source, &store)?;
+            info!(
+                session_id,
+                store = %store.display(),
+                "Carried the resumed goose session into its session store"
+            );
+        }
+
         let non_interactive = config.output_config.non_interactive || !config.interactive;
         let prompt = config.prompt.clone().unwrap_or_default();
         if non_interactive && prompt.trim().is_empty() {
@@ -563,7 +578,8 @@ impl AgentExecutor for GooseAgent {
                     debug!(
                         "Goose: AH_PRESERVE_NATIVE_SESSION_FILES set — persisting native session store"
                     );
-                } else if config.passthrough_args.iter().any(|arg| arg == "--resume" || arg == "-r")
+                } else if config.resumed_session_file.is_some()
+                    || config.passthrough_args.iter().any(|arg| arg == "--resume" || arg == "-r")
                 {
                     debug!("Goose: resuming a stored session — persisting native session store");
                 } else {
@@ -738,6 +754,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 
@@ -826,6 +843,55 @@ mod tests {
             GooseAgent::model(&config, Some("anthropic")).as_deref(),
             Some("explicit-model")
         );
+    }
+
+    /// A resumed launch imports the seeded session into the session store
+    /// goose runs with, beside the store's other sessions, and runs `goose
+    /// run --resume` without `--no-session`, which goose refuses with it.
+    #[tokio::test]
+    async fn test_goose_resumed_launch_carries_the_seeded_session_and_persists_it() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let seeded = work.path().join("seeded.db");
+        {
+            let conn = rusqlite::Connection::open(&seeded).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, working_dir TEXT NOT NULL, \
+                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, \
+                     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                     session_id TEXT NOT NULL, role TEXT NOT NULL, content_json TEXT NOT NULL, \
+                     created_timestamp INTEGER NOT NULL);
+                 INSERT INTO sessions (id, working_dir) VALUES ('20261018_1000000007', '/w');
+                 INSERT INTO messages (session_id, role, content_json, created_timestamp) \
+                     VALUES ('20261018_1000000007', 'user', '[]', 1);",
+            )
+            .unwrap();
+        }
+        let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.passthrough_args = vec![
+            "--resume".to_string(),
+            "--session-id".to_string(),
+            "20261018_1000000007".to_string(),
+        ];
+        config.resumed_session_file = Some(seeded);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(!args.contains(&"--no-session".to_string()), "{args:?}");
+        assert!(args.contains(&"--resume".to_string()), "{args:?}");
+        let store = goose_sessions_db_path(home.path());
+        let conn = rusqlite::Connection::open(store).unwrap();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE session_id = '20261018_1000000007'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
     }
 
     #[tokio::test]

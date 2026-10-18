@@ -349,6 +349,66 @@ export default plugin
         Ok(())
     }
 
+    /// Import the seeded session in `source` (a fork's `opencode.db`) with
+    /// `opencode import`, run as `agent_cmd` would run opencode — the same
+    /// binary, environment and working directory — so it lands in the store,
+    /// project and directory the agent resumes it from, through opencode's own
+    /// schema, migrations and locking. Returns the session's ID.
+    async fn import_resumed_session(
+        &self,
+        agent_cmd: &tokio::process::Command,
+        source: &Path,
+    ) -> AgentResult<String> {
+        const IMPORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+        let failed = |message: String| {
+            AgentError::SessionImportFailed(format!(
+                "cannot resume the seeded session: opencode import {message}"
+            ))
+        };
+        let (session_id, document) = crate::resumed_session::opencode_import_document(source)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("ah-opencode-resume-")
+            .suffix(".json")
+            .tempfile()
+            .map_err(|error| failed(format!("could not stage its input: {error}")))?;
+        serde_json::to_writer(&mut file, &document)
+            .map_err(|error| failed(format!("could not stage its input: {error}")))?;
+
+        let mut import = crate::binary_resolver::agent_command(&self.binary_path);
+        let agent_std = agent_cmd.as_std();
+        for (key, value) in agent_std.get_envs() {
+            match value {
+                Some(value) => import.env(key, value),
+                None => import.env_remove(key),
+            };
+        }
+        if let Some(dir) = agent_std.get_current_dir() {
+            import.current_dir(dir);
+        }
+        import
+            .arg("import")
+            .arg(file.path())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(IMPORT_TIMEOUT, import.output())
+            .await
+            .map_err(|_| failed(format!("did not finish within {IMPORT_TIMEOUT:?}")))?
+            .map_err(|error| failed(format!("could not run: {error}")))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        // `opencode import` reports a file it cannot read on stdout with a
+        // zero exit status, so success is its confirmation line.
+        if !output.status.success() || !stdout.contains(&format!("Imported session: {session_id}"))
+        {
+            return Err(failed(format!(
+                "failed ({}): {} {}",
+                output.status,
+                stdout.trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+        Ok(session_id)
+    }
+
     /// Read auth.json from the specified home directory.
     ///
     /// OpenCode stores credentials at `~/.local/share/opencode/auth.json`.
@@ -625,6 +685,18 @@ impl AgentExecutor for OpenCode {
             cmd.env(key, value);
         }
 
+        // A resumed launch continues the session its fork seeded: import it
+        // into the store of the home and project this launch runs opencode
+        // with, where `--session <id>` finds it (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let session_id = self.import_resumed_session(&cmd, source).await?;
+            info!(
+                session_id,
+                "Imported the resumed opencode session into its store"
+            );
+        }
+
         // Configure stdio - inherit from parent for interactive mode (PTY),
         // pipe for non-interactive scripting
         use std::process::Stdio;
@@ -813,6 +885,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 

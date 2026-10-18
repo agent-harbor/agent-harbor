@@ -521,10 +521,13 @@ async fn e2e_claude_code_resume_command_generation() {
         "CLI args should contain --resume"
     );
 
-    // Verify session path is in CLI args
-    assert!(
-        cli_args.iter().any(|arg| arg.contains(".jsonl")),
-        "CLI args should contain session file path"
+    // Claude Code resumes the fork by its session ID, the stem of the
+    // session file (`projects/<slug>/<id>.jsonl`).
+    let resume_pos = cli_args.iter().position(|arg| arg == "--resume").expect("--resume");
+    assert_eq!(
+        forked.session_file_path.file_stem().and_then(|stem| stem.to_str()),
+        cli_args.get(resume_pos + 1).map(String::as_str),
+        "--resume names the fork's session ID"
     );
 
     // Verify --cwd is in CLI args
