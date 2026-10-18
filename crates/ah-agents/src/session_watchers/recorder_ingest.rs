@@ -6365,6 +6365,28 @@ mod tests {
         let deleted = sessions.join("rollout-deleted.jsonl");
         std::fs::write(&deleted, codex_session(&workspace, "pre-spawn"))
             .context("write pre-spawn rollout")?;
+        // The fix tells a recycled inode number apart by the creation (birth)
+        // time, so the test needs a filesystem that reports one; without it
+        // the recorder keeps its identity-only behaviour, which this test
+        // cannot tell from the fix. Skip, visibly, rather than fail or pass.
+        if let Err(error) =
+            std::fs::symlink_metadata(&deleted).context("stat pre-spawn rollout")?.created()
+        {
+            let reason = format!(
+                "the filesystem under {} reports no file creation (birth) time ({error}); the \
+                 recycled-inode check needs one",
+                temp.path().display()
+            );
+            log.append(format!("result=skipped reason={reason}"))?;
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "SKIP: new_rollout_given_a_deleted_baseline_files_inode_is_recorded: {reason}"
+                );
+            }
+            ci_skip_tracker::skip!(reason.as_str());
+        }
         let watcher_env = env(&[
             (
                 "CODEX_HOME",
@@ -6383,7 +6405,7 @@ mod tests {
             .context("the pre-spawn rollout is in the baseline")?;
         anyhow::ensure!(
             deleted_created.is_some(),
-            "the platform reports no creation time; {}",
+            "the filesystem reports a creation time, but the baseline did not record it; {}",
             log.failure_hint()
         );
         std::fs::remove_file(&deleted).context("delete pre-spawn rollout")?;

@@ -220,6 +220,42 @@ describe('ApiClient', () => {
     expect(session.agent.type).toBe('claude-code');
   });
 
+  it('keeps the context-reconstruction annotation of a session restored by replay', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () =>
+        JSON.stringify({
+          id: 'session-3',
+          status: 'queued',
+          createdAt: '2026-10-18T07:00:00Z',
+          task: { prompt: 'first user turn\n\ncontinue' },
+          agent: { agent: { software: 'agy', version: 'latest' } },
+          vcs: {},
+          runtime: { type: 'local' },
+          links: {
+            self: '/api/v1/sessions/session-3',
+            events: '/api/v1/sessions/session-3/events',
+            logs: '/api/v1/sessions/session-3/logs',
+          },
+          contextReconstruction: 'replay',
+          contextReconstructionWarning: 'AntiGravity cannot resume a restored session',
+        }),
+    });
+    const client = new ApiClient({
+      baseUrl: 'http://example.test/api/v1',
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const session = await client.getSession('session-3');
+
+    expect(session.contextReconstruction).toBe('replay');
+    expect(session.contextReconstructionWarning).toBe(
+      'AntiGravity cannot resume a restored session',
+    );
+  });
+
   it('fetches starting-point branch-maintenance status without normalizing nested wire fields', async () => {
     const body = {
       configuredTrackedRefs: [

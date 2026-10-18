@@ -3109,6 +3109,27 @@ pub struct SessionActivity {
     /// Agent Harbor's annotations on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_outcome: Option<String>,
+    /// How the agent's conversation context was reconstructed when this
+    /// session was restored or branched, when it was not resumed from the
+    /// agent's own session: `replay` when the agent could not resume and was
+    /// launched fresh with the prior user turns replayed, which restores the
+    /// context only approximately (`specs/Agent-Time-Travel.md`,
+    /// "Restarting the agent from a SessionMoment"). Clients show it as a
+    /// hint next to the session.
+    #[serde(
+        default,
+        rename = "contextReconstruction",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_reconstruction: Option<String>,
+    /// The warning raised with `contextReconstruction`: why the agent could
+    /// not resume, and what replay means for the session.
+    #[serde(
+        default,
+        rename = "contextReconstructionWarning",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_reconstruction_warning: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -11705,6 +11726,17 @@ pub struct SessionBranchResponse {
     /// Message ID for the optional injected prompt when one was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injected_message_id: Option<String>,
+    /// `replay` when the child's agent cannot resume the parent's session, so
+    /// the child is launched fresh with the parent's user turns, then the
+    /// injected message, replayed as its prompt, which reconstructs the
+    /// conversation context only approximately (`specs/Agent-Time-Travel.md`).
+    /// Absent when the child's context is not reconstructed by replay. The
+    /// child session reports the same value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_reconstruction: Option<String>,
+    /// The warning raised with `contextReconstruction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_reconstruction_warning: Option<String>,
 }
 
 // =============================================================================

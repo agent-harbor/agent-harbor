@@ -377,9 +377,26 @@ impl CodexSessionWatcher {
         let Some(payload) = raw_value.get("payload") else {
             return Ok(Vec::new());
         };
+        let Some(entry_type) = Self::response_item_entry_type(payload) else {
+            return Ok(Vec::new());
+        };
+
+        let mut event = SessionFileEvent::new(
+            format!("codex-{}", Uuid::new_v4()),
+            entry_type,
+            line_offset,
+            AgentType::Codex,
+        );
+        event.raw_json = Some(json_line.to_string());
+        Ok(vec![event])
+    }
+
+    /// The semantic entry a `response_item` payload carries, or `None` for
+    /// one that carries no conversation evidence.
+    fn response_item_entry_type(payload: &serde_json::Value) -> Option<SessionEntryType> {
         let payload_type = payload.get("type").and_then(|value| value.as_str()).unwrap_or("");
 
-        let entry_type = match payload_type {
+        match payload_type {
             "message" => Self::convert_response_item_message(payload),
             "function_call" => {
                 let tool_name =
@@ -452,20 +469,7 @@ impl CodexSessionWatcher {
             other => Some(SessionEntryType::Unknown {
                 description: format!("Codex response_item type: {other}"),
             }),
-        };
-
-        let Some(entry_type) = entry_type else {
-            return Ok(Vec::new());
-        };
-
-        let mut event = SessionFileEvent::new(
-            format!("codex-{}", Uuid::new_v4()),
-            entry_type,
-            line_offset,
-            AgentType::Codex,
-        );
-        event.raw_json = Some(json_line.to_string());
-        Ok(vec![event])
+        }
     }
 
     fn convert_response_item_message(payload: &serde_json::Value) -> Option<SessionEntryType> {
@@ -560,6 +564,13 @@ impl CodexSessionWatcher {
                 }),
             },
 
+            CodexRolloutItem::ResponseItem { payload } => serde_json::to_value(payload)
+                .ok()
+                .and_then(|payload| Self::response_item_entry_type(&payload))
+                .unwrap_or_else(|| SessionEntryType::Unknown {
+                    description: "Codex response_item without conversation content".into(),
+                }),
+
             CodexRolloutItem::Message { payload } => Self::convert_message_entry(payload),
 
             CodexRolloutItem::LocalShellCall { payload } => SessionEntryType::ToolUse {
@@ -600,7 +611,12 @@ impl CodexSessionWatcher {
             CodexRolloutItem::EventMsg { payload } => SessionEntryType::Unknown {
                 description: format!(
                     "Event: {} (level: {})",
-                    payload.message,
+                    payload
+                        .message
+                        .as_deref()
+                        .or(payload.text.as_deref())
+                        .or(payload.kind.as_deref())
+                        .unwrap_or_default(),
                     payload.level.as_deref().unwrap_or("info")
                 ),
             },

@@ -17,7 +17,7 @@
 //! 2. **`SessionForker`** — restores the filesystem snapshot, regenerates the
 //!    agent's *native* session file from that timeline, and injects the queued
 //!    inbox messages, producing an [`AgentLaunchConfig`] whose CLI args carry
-//!    the per-agent resume flag (`claude --resume`, `codex --session`, …).
+//!    the per-agent resume arguments (`claude --resume <id>`, `codex resume <uuid>`, …).
 //! 3. **[`AgentExecutor::import_session`]** — the durable agent state
 //!    (the regenerated native session file) is exported into a session archive
 //!    and imported into the resumed process's HOME, so the fresh process boots
@@ -48,11 +48,12 @@ use ah_agents::AgentExecutor;
 use ah_agents::session::export_directory;
 use ah_core::{
     AgentLaunchConfig, AgentType, ForkedSession, ObservedEvent, ObservedEventKind,
-    ObservedEventTimeline, SessionForker, SessionMetadata,
+    ObservedEventTimeline, RestoreMethod, SessionForker, SessionMetadata,
 };
 use ah_fs_snapshots::{FsSnapshotProvider, SnapshotProviderKind, SnapshotRef};
 use ah_local_db::{Database, ResourceIntent, ResourceIntentStore};
 use ah_rest_api_contract::SessionEvent as RestSessionEvent;
+use ah_rest_api_contract::SessionLogLevel;
 use ah_running_agent::{
     AgentCapabilities, AgentInput, CommandRedirect, RunningAgent, RunningAgentError,
     RunningAgentResult, SharedRunningAgent,
@@ -120,13 +121,79 @@ impl ResumeContext {
     }
 }
 
-/// Map an agent CLI name (`AgentExecutor::name`) to the forker's [`AgentType`].
+/// The `kind` of the `Orchestration` event that records how a restore
+/// reconstructed the agent's conversation context.
+pub const CONTEXT_RECONSTRUCTION_EVENT_KIND: &str = "context_reconstruction";
+
+/// The durable session events that record a restore by prompt replay
+/// (`specs/Agent-Time-Travel.md`, "Restarting the agent from a
+/// SessionMoment"): an `Orchestration` event of kind
+/// [`CONTEXT_RECONSTRUCTION_EVENT_KIND`] whose payload
+/// `{"method": "replay", "warning": …}` the session exposes as
+/// `contextReconstruction` / `contextReconstructionWarning`, and a `warn` log
+/// that carries the warning to every reader of the session's events.
+///
+/// Empty for a restore that resumed the agent.
+pub fn context_reconstruction_events(
+    method: RestoreMethod,
+    warning: Option<&str>,
+    timestamp_ms: u64,
+) -> Vec<RestSessionEvent> {
+    if method != RestoreMethod::Replay {
+        return Vec::new();
+    }
+    let warning = warning.unwrap_or(
+        "the agent cannot resume a restored session; its conversation context was reconstructed \
+         by prompt replay, which is only approximate",
+    );
+    let payload = serde_json::json!({
+        "method": method.as_str(),
+        "warning": warning,
+    });
+    vec![
+        RestSessionEvent::orchestration(
+            CONTEXT_RECONSTRUCTION_EVENT_KIND.to_string(),
+            None,
+            Some(warning.to_string()),
+            Some(payload.to_string()),
+            timestamp_ms,
+        ),
+        RestSessionEvent::log(
+            SessionLogLevel::Warn,
+            warning.to_string(),
+            None,
+            timestamp_ms,
+        ),
+    ]
+}
+
+/// A resumed agent and the durable events recording how its context was
+/// restored ([`context_reconstruction_events`]), which the caller persists
+/// on the session once the resume has succeeded.
+pub struct ResumeOutcome {
+    /// The adopted handle.
+    pub handle: SharedRunningAgent,
+    /// Empty when the agent was resumed from its own session.
+    pub restore_events: Vec<RestSessionEvent>,
+}
+
+/// Map an agent CLI name (`AgentExecutor::name`, the same spelling as
+/// `AgentSoftware::cli_arg`) to the forker's [`AgentType`].
+///
+/// Every agent with a session writer ([`register_default_writers`]) is mapped,
+/// so its dormant sessions resume through that writer. Copilot is mapped too,
+/// so a resume names it, rather than an unknown agent, when it is refused for
+/// want of a writer.
 pub fn agent_type_for_name(name: &str) -> AgentType {
     match name {
         "claude" => AgentType::ClaudeCode,
         "codex" => AgentType::Codex,
         "goose" => AgentType::Goose,
         "opencode" => AgentType::OpenCode,
+        "gemini" => AgentType::Gemini,
+        "qwen" => AgentType::Qwen,
+        "grok" => AgentType::Grok,
+        "copilot" => AgentType::Copilot,
         "agy" => AgentType::AntiGravity,
         "mock" | "mock-agent" => AgentType::MockAgent,
         other => AgentType::Unknown(other.to_string()),
@@ -691,8 +758,17 @@ impl ProductionResumeMachinery {
     /// per-agent resume flags) → `import_session` the regenerated native
     /// session into the fork HOME → launch + adopt under the same session id.
     pub async fn resume(&self, ctx: ResumeContext) -> RunningAgentResult<SharedRunningAgent> {
+        Ok(self.resume_with_restore(ctx).await?.handle)
+    }
+
+    /// [`Self::resume`], also returning the events that record how the
+    /// agent's context was restored, for the caller to persist.
+    pub async fn resume_with_restore(
+        &self,
+        ctx: ResumeContext,
+    ) -> RunningAgentResult<ResumeOutcome> {
         let reservation = self.reserve(&ctx.session_id).await?;
-        self.resume_reserved(ctx, reservation).await
+        self.resume_reserved_with_restore(ctx, reservation).await
     }
 
     /// Reserve the complete production recipe before any durable attempt
@@ -709,8 +785,20 @@ impl ProductionResumeMachinery {
     pub async fn resume_reserved(
         &self,
         ctx: ResumeContext,
-        _reservation: crate::dependencies::ResumeTaskReservation,
+        reservation: crate::dependencies::ResumeTaskReservation,
     ) -> RunningAgentResult<SharedRunningAgent> {
+        Ok(self.resume_reserved_with_restore(ctx, reservation).await?.handle)
+    }
+
+    /// [`Self::resume_reserved`], also returning the events that record how
+    /// the agent's context was restored. An agent that cannot resume is
+    /// restored by prompt replay; its warning, logged by the forker, is
+    /// returned here so the caller records it on the session.
+    pub async fn resume_reserved_with_restore(
+        &self,
+        ctx: ResumeContext,
+        _reservation: crate::dependencies::ResumeTaskReservation,
+    ) -> RunningAgentResult<ResumeOutcome> {
         let (forker, zfs_ownership) =
             self.build_forker(&ctx.workspace_path, &ctx.session_id, &ctx.resume_generation)?;
 
@@ -782,9 +870,18 @@ impl ProductionResumeMachinery {
             )));
         }
         let ownership = zfs_ownership.lock().expect("ZFS resume ownership slot").take();
-        Ok(match ownership {
+        let handle = match ownership {
             Some(ownership) => ZfsOwnedRunningAgent::wrap(handle, ownership),
             None => handle,
+        };
+        let restore_events = context_reconstruction_events(
+            forked.restore_method,
+            forked.restore_warning.as_deref(),
+            u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0),
+        );
+        Ok(ResumeOutcome {
+            handle,
+            restore_events,
         })
     }
 }
@@ -812,6 +909,18 @@ fn register_default_writers(forker: &mut SessionForker) {
     forker.register_writer(
         AgentType::OpenCode,
         Arc::new(ah_agents::OpenCodeSessionWriter::new()),
+    );
+    forker.register_writer(
+        AgentType::Gemini,
+        Arc::new(ah_agents::GeminiSessionWriter::new()),
+    );
+    forker.register_writer(
+        AgentType::Qwen,
+        Arc::new(ah_agents::QwenSessionWriter::new()),
+    );
+    forker.register_writer(
+        AgentType::Grok,
+        Arc::new(ah_agents::GrokSessionWriter::new()),
     );
     // `agy` cannot resume a fork, so the forker restores it by prompt replay
     // (`ah_core::agent_restore_support`); the transcript it writes keeps the
@@ -1380,5 +1489,106 @@ mod tests {
             first, later,
             "a later dormancy must receive a fresh identity"
         );
+    }
+
+    /// A provider the writer-registry tests never branch through.
+    struct UnusedProvider;
+
+    impl FsSnapshotProvider for UnusedProvider {
+        fn kind(&self) -> SnapshotProviderKind {
+            SnapshotProviderKind::AgentHarborFs
+        }
+        fn detect_capabilities(&self, _repo: &Path) -> ah_fs_snapshots::ProviderCapabilities {
+            ah_fs_snapshots::ProviderCapabilities {
+                kind: SnapshotProviderKind::AgentHarborFs,
+                score: 0,
+                supports_cow_overlay: false,
+                notes: vec![],
+                metadata: std::collections::HashMap::new(),
+            }
+        }
+        fn prepare_writable_workspace(
+            &self,
+            _repo: &Path,
+            _mode: ah_fs_snapshots::WorkingCopyMode,
+        ) -> ah_fs_snapshots::Result<ah_fs_snapshots::PreparedWorkspace> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn snapshot_now(
+            &self,
+            _ws: &ah_fs_snapshots::PreparedWorkspace,
+            _label: Option<&str>,
+        ) -> ah_fs_snapshots::Result<SnapshotRef> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots::Result<PathBuf> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn branch_from_snapshot(
+            &self,
+            _snap: &SnapshotRef,
+            _mode: ah_fs_snapshots::WorkingCopyMode,
+        ) -> ah_fs_snapshots::Result<ah_fs_snapshots::PreparedWorkspace> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn list_snapshots(
+            &self,
+            _directory: &Path,
+        ) -> ah_fs_snapshots::Result<Vec<ah_fs_snapshots::SnapshotInfo>> {
+            Ok(Vec::new())
+        }
+        fn cleanup(&self, _token: &str) -> ah_fs_snapshots::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Every agent CLI name with a session writer maps to that writer's agent
+    /// type, so a dormant session of it resumes, including Gemini, Qwen and
+    /// Grok.
+    #[test]
+    fn every_agent_with_a_session_writer_is_mapped_by_its_cli_name() {
+        for (name, expected) in [
+            ("claude", AgentType::ClaudeCode),
+            ("codex", AgentType::Codex),
+            ("goose", AgentType::Goose),
+            ("opencode", AgentType::OpenCode),
+            ("gemini", AgentType::Gemini),
+            ("qwen", AgentType::Qwen),
+            ("grok", AgentType::Grok),
+            ("agy", AgentType::AntiGravity),
+            ("copilot", AgentType::Copilot),
+            ("mock", AgentType::MockAgent),
+        ] {
+            assert_eq!(agent_type_for_name(name), expected, "{name}");
+        }
+        assert_eq!(
+            agent_type_for_name("cursor-cli"),
+            AgentType::Unknown("cursor-cli".to_string())
+        );
+
+        let mut forker = SessionForker::new(Arc::new(UnusedProvider));
+        register_default_writers(&mut forker);
+        let mapped: Vec<AgentType> = ah_domain_types::AgentSoftware::all()
+            .iter()
+            .map(|software| agent_type_for_name(software.cli_arg()))
+            .collect();
+        // Each registered writer is reachable from an agent's CLI name ...
+        for agent_type in forker.registered_agent_types() {
+            assert!(
+                mapped.contains(agent_type),
+                "no agent CLI name maps to {agent_type:?}, which has a session writer"
+            );
+        }
+        // ... and each mapped agent other than Copilot (which has no writer)
+        // has one.
+        for agent_type in mapped {
+            if matches!(agent_type, AgentType::Unknown(_) | AgentType::Copilot) {
+                continue;
+            }
+            assert!(
+                forker.has_writer(&agent_type),
+                "{agent_type:?} is mapped but has no session writer"
+            );
+        }
     }
 }

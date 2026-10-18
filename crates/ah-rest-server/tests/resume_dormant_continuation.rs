@@ -698,19 +698,30 @@ async fn codex_resume_keeps_the_recorded_cli_version() {
     timeline.session = timeline.session.clone().with_agent_version("0.128.0");
 
     let handle = machine.resume(ctx).await.expect("resume a codex session");
-    let path = {
+    let (path, args) = {
         let launched = launcher.launched.lock().unwrap();
         assert_eq!(launched.len(), 1, "exactly one process launched");
-        launched[0].1.session_file_path.clone().expect("regenerated rollout")
+        (
+            launched[0].1.session_file_path.clone().expect("regenerated rollout"),
+            launched[0].1.to_cli_args(),
+        )
     };
     let contents = std::fs::read_to_string(&path).expect("read regenerated rollout");
     let header: serde_json::Value =
         serde_json::from_str(contents.lines().next().expect("a header")).expect("JSON header");
     assert_eq!(header["type"], "session_meta", "{contents}");
-    assert_eq!(
-        header["payload"]["meta"]["cli_version"], "0.128.0",
-        "{contents}"
+    assert_eq!(header["payload"]["cli_version"], "0.128.0", "{contents}");
+    // The Agent Harbor session ID is not a thread UUID, so the rollout is
+    // stored under a fresh one, named in its file name, and resumed by it.
+    let thread_id = header["payload"]["id"].as_str().expect("thread id");
+    uuid::Uuid::parse_str(thread_id).expect("a thread UUID");
+    let file_name = path.file_name().expect("file name").to_string_lossy().into_owned();
+    assert!(
+        file_name.starts_with("rollout-") && file_name.ends_with(&format!("-{thread_id}.jsonl")),
+        "{}",
+        path.display()
     );
+    assert_eq!(args[..2], ["resume".to_string(), thread_id.to_string()]);
     assert!(!contents.contains("\"0.1.0\""), "{contents}");
     assert!(
         contents.contains("please continue the task"),

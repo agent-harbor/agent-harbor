@@ -284,6 +284,9 @@ const MOCK_OPENCODE_SESSION_ID: &str = "ses_e2efork";
 /// The session ID the mock writer reports for a Goose session.
 const MOCK_GOOSE_SESSION_ID: &str = "20260101_7";
 
+/// The thread UUID the mock Codex writer reports storing its rollout under.
+const MOCK_CODEX_THREAD_ID: &str = "0199f0a0-5555-7222-8333-444455556666";
+
 /// Mock session writer for testing the forking workflow.
 ///
 /// This writer records calls and produces simple session content for verification.
@@ -346,11 +349,12 @@ impl ah_core::AgentSessionWriter for MockSessionWriter {
                 content.into_bytes(),
                 "application/x-jsonlines",
             );
-            // Like the real opencode and goose writers, report the ID the
-            // session is stored under: those agents resume by it.
+            // Like the real opencode, goose and codex writers, report the ID
+            // the session is stored under: those agents resume by it.
             Ok(match self.agent_type {
                 AgentType::OpenCode => content.with_native_session_id(MOCK_OPENCODE_SESSION_ID),
                 AgentType::Goose => content.with_native_session_id(MOCK_GOOSE_SESSION_ID),
+                AgentType::Codex => content.with_native_session_id(MOCK_CODEX_THREAD_ID),
                 _ => content,
             })
         }
@@ -777,19 +781,23 @@ async fn e2e_session_fork_workflow_codex_agent() {
         .await
         .expect("Codex fork should succeed");
 
-    // Verify Codex specific paths
-    let session_path_str = forked.session_file_path.to_string_lossy();
-    assert!(
-        session_path_str.contains(".codex"),
-        "Codex session path should be under .codex: {}",
-        session_path_str
+    // The rollout is where `codex resume <uuid>` finds it: under the fork's
+    // CODEX_HOME, named after the thread ID the writer stored.
+    let codex_home = forked.workspace.exec_path.join(".codex");
+    assert_eq!(
+        forked.session_file_path,
+        codex_home.join(ah_core::agent_paths::codex_rollout_relative_path(
+            MOCK_CODEX_THREAD_ID,
+            timeline.session.started_at,
+        ))
     );
 
-    // Verify CLI args for Codex
+    // Codex resumes with the `resume <uuid>` subcommand, not a path flag.
     let cli_args = forked.launch_config.to_cli_args();
+    assert_eq!(cli_args[..2], ["resume", MOCK_CODEX_THREAD_ID]);
     assert!(
-        cli_args.contains(&"--session".to_string()),
-        "Codex should have --session flag"
+        !cli_args.iter().any(|arg| arg == "--session"),
+        "codex has no --session: {cli_args:?}"
     );
 }
 
@@ -1448,7 +1456,8 @@ fn e2e_session_fork_workflow_launch_config_builder() {
 fn e2e_session_fork_workflow_cli_args_all_agents() {
     let test_cases = vec![
         (AgentType::ClaudeCode, "--resume", false),
-        (AgentType::Codex, "--session", false),
+        // Codex resumes with the `resume <uuid>` subcommand.
+        (AgentType::Codex, "resume", false),
         (AgentType::Goose, "--resume", false),
         (AgentType::OpenCode, "--session", false),
         (AgentType::MockAgent, "--resume", false),
@@ -1469,8 +1478,14 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
             // opencode resumes by session ID only.
             config = config.with_resume_identifier("ses_e2eargs");
         }
+        if agent_type == AgentType::Codex {
+            config = config.with_resume_identifier(MOCK_CODEX_THREAD_ID);
+        }
 
         let args = config.to_cli_args();
+        if agent_type == AgentType::Codex {
+            assert_eq!(args[..2], ["resume", MOCK_CODEX_THREAD_ID]);
+        }
 
         assert!(
             args.contains(&expected_flag.to_string()),

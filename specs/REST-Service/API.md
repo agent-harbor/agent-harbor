@@ -2661,6 +2661,8 @@ Implemented M10 session branching endpoint:
 
   The child workspace is materialized from the requested snapshot, not from the parent's current head. Parent/child DAG metadata is exposed through `parentSessionIds`, `forkedFrom`, `agentharborfsBranchId`, `baseSnapshot`, and `headSnapshot` on session and task-session responses.
 
+  When the child's agent cannot resume the parent's session (`agy`; see [Agent-Time-Travel.md](../Agent-Time-Travel.md)), the child is launched fresh with the parent's user turns, then the injected message, replayed as its prompt. The response then also carries `"contextReconstruction": "replay"` and `contextReconstructionWarning`, and the child session reports the same two fields, as does a dormant session resumed by replay. Both are absent otherwise.
+
 Snapshot diff returns:
 
 ```json

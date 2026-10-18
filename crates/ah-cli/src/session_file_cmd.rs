@@ -3577,6 +3577,9 @@ mod tests {
         let content = CodexSessionWriter::new("0.128.0".to_string())
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
             .expect("generate codex fixture");
+        // The fixture's session ID is not a UUID, so the rollout is stored
+        // under a fresh thread UUID, which is what Codex (and the import) see.
+        let thread_id = content.native_session_id.clone().expect("the rollout's thread id");
         std::fs::write(&input, content.bytes).expect("write codex session");
 
         let result =
@@ -3592,10 +3595,7 @@ mod tests {
         assert_eq!(events.len(), result.output_events);
         let (imported_timeline, _) =
             ahr_events_to_timeline(&output, AgentType::Codex, &events).expect("AHR to timeline");
-        assert_eq!(
-            imported_timeline.session.session_id,
-            "session-file-cli-test"
-        );
+        assert_eq!(imported_timeline.session.session_id, thread_id);
         assert!(
             imported_timeline.events.iter().any(|event| matches!(
                 &event.kind,

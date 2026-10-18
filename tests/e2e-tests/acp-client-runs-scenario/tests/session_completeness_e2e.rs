@@ -272,6 +272,56 @@ fn convert_codex_entry(
                 ah_core::observed_events::AgentType::Codex,
             ));
         }
+        // The shape current Codex writes: the model-visible history.
+        CodexRolloutItem::ResponseItem { payload } => {
+            use ah_agents::codex_session::{CodexResponseContent, CodexResponseItem};
+            let entry = match payload {
+                CodexResponseItem::Message { role, content } => {
+                    let content = content
+                        .iter()
+                        .map(|part| match part {
+                            CodexResponseContent::InputText { text }
+                            | CodexResponseContent::OutputText { text } => text.as_str(),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    match role.as_str() {
+                        "user" => Some(SessionEntryType::UserMessage { content }),
+                        "assistant" => Some(SessionEntryType::AgentMessage {
+                            content,
+                            is_thinking: false,
+                        }),
+                        // Instructions Codex itself adds.
+                        _ => None,
+                    }
+                }
+                CodexResponseItem::FunctionCall {
+                    name,
+                    arguments,
+                    call_id,
+                } => Some(SessionEntryType::ToolUse {
+                    tool_name: name.clone(),
+                    tool_id: Some(call_id.clone()),
+                    args: serde_json::from_str(arguments)
+                        .unwrap_or_else(|_| serde_json::json!({"raw": arguments})),
+                }),
+                CodexResponseItem::FunctionCallOutput { call_id, output } => {
+                    Some(SessionEntryType::ToolResult {
+                        tool_id: call_id.clone(),
+                        content: output.clone(),
+                        is_error: false,
+                    })
+                }
+            };
+            if let Some(entry) = entry {
+                events.push(SessionFileEvent::new(
+                    format!("codex-parse-{}", offset),
+                    entry,
+                    offset,
+                    ah_core::observed_events::AgentType::Codex,
+                ));
+            }
+        }
         CodexRolloutItem::Message { payload } => {
             let (content, is_thinking) = {
                 let mut texts = Vec::new();
@@ -352,7 +402,12 @@ fn convert_codex_entry(
             let entry = SessionEntryType::Unknown {
                 description: format!(
                     "Event: {} (level: {})",
-                    payload.message,
+                    payload
+                        .message
+                        .as_deref()
+                        .or(payload.text.as_deref())
+                        .or(payload.kind.as_deref())
+                        .unwrap_or_default(),
                     payload.level.as_deref().unwrap_or("info")
                 ),
             };

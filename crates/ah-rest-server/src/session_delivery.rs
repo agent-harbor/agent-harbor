@@ -62,7 +62,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use crate::resume_machinery::{ProductionResumeMachinery, ResumeContext};
+use crate::resume_machinery::{ProductionResumeMachinery, ResumeContext, ResumeOutcome};
 
 use ah_local_db::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
@@ -1432,24 +1432,33 @@ impl RestSessionResumer {
         // treats Resuming as live, so an arbitrarily slow post-launch status
         // update cannot mistake a newly started runtime for a dead dormant
         // owner and delete its workspace.
-        match machinery.resume_reserved(ctx, reservation).await {
-            Ok(handle) => {
-                if let Err(marker_error) = self
-                    .session_store
-                    .add_session_event(
-                        session_id,
-                        resume_attempt_marker(RESUME_ATTEMPT_LAUNCHED, &resume_generation),
-                    )
-                    .await
-                {
+        match machinery.resume_reserved_with_restore(ctx, reservation).await {
+            Ok(ResumeOutcome {
+                handle,
+                restore_events,
+            }) => {
+                // A restore by prompt replay is recorded on the session
+                // (`contextReconstruction: "replay"` and its warning), with
+                // the launched marker, before the resumed handle is adopted.
+                let mut persisted = Ok(());
+                for event in restore_events.into_iter().chain(std::iter::once(
+                    resume_attempt_marker(RESUME_ATTEMPT_LAUNCHED, &resume_generation),
+                )) {
+                    persisted = self.session_store.add_session_event(session_id, event).await;
+                    if persisted.is_err() {
+                        break;
+                    }
+                }
+                if let Err(marker_error) = persisted {
                     let stop_error = handle.stop().await.err();
                     return Err(RunningAgentError::Transport(match stop_error {
                         Some(stop_error) => format!(
-                            "failed to persist launched resume generation: {marker_error}; \
-                             runtime/ZFS cleanup failed: {stop_error}"
+                            "failed to persist the launched resume generation or its restore \
+                             record: {marker_error}; runtime/ZFS cleanup failed: {stop_error}"
                         ),
                         None => format!(
-                            "failed to persist launched resume generation: {marker_error}; runtime stopped"
+                            "failed to persist the launched resume generation or its restore \
+                             record: {marker_error}; runtime stopped"
                         ),
                     }));
                 }

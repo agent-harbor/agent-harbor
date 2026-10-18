@@ -921,6 +921,15 @@ export interface Session {
    * The agent's claim; `ah session report <id>` has Agent Harbor's checks.
    */
   reported_outcome?: string | undefined;
+  /**
+   * How the agent's conversation context was reconstructed when the session
+   * was restored or branched: `replay` when the agent could not resume and was
+   * launched fresh with its prior user turns replayed, which restores the
+   * context only approximately (specs/Agent-Time-Travel.md). Shown as a hint.
+   */
+  contextReconstruction?: string | undefined;
+  /** The warning raised with `contextReconstruction`. */
+  contextReconstructionWarning?: string | undefined;
 }
 
 /**
@@ -6821,6 +6830,14 @@ export interface SessionBranchResponse {
   workspaceMount: string;
   status: SessionStatus;
   injectedMessageId?: string;
+  /**
+   * `replay` when the child's agent cannot resume the parent's session, so it
+   * is launched fresh with the parent's user turns and the injected message
+   * replayed as its prompt (specs/Agent-Time-Travel.md).
+   */
+  contextReconstruction?: string;
+  /** The warning raised with `contextReconstruction`. */
+  contextReconstructionWarning?: string;
 }
 
 export interface SessionTimelineRecording {

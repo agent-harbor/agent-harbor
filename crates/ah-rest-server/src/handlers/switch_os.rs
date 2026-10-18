@@ -73,7 +73,7 @@ use crate::ServerResult;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::handlers::sessions::require_tenant_session;
-use crate::resume_machinery::{ProductionResumeMachinery, ResumeContext};
+use crate::resume_machinery::{ProductionResumeMachinery, ResumeContext, ResumeOutcome};
 use crate::state::AppState;
 use crate::switch_os::{SwitchOsOrchestrator, SwitchOsRequest as HandoffRequest};
 use crate::switch_os_materialize::{
@@ -453,11 +453,19 @@ async fn continue_on_target(
     // executor's workspace.
     ctx.workspace_path = workspace.to_path_buf();
 
-    let resumed = machinery.resume(ctx).await.map_err(|error| {
+    let ResumeOutcome {
+        handle: resumed,
+        restore_events,
+    } = machinery.resume_with_restore(ctx).await.map_err(|error| {
         ServerError::Internal(format!(
             "switch-os failed to continue session {session_id} on the target executor: {error}"
         ))
     })?;
+    // An agent that cannot resume continues by prompt replay; record that,
+    // and its warning, on the session (`contextReconstruction: "replay"`).
+    for event in restore_events {
+        state.session_store.add_session_event(session_id, event).await?;
+    }
     let live = resumed.is_running().await;
 
     // The session is live again on the target; project that so subsequent

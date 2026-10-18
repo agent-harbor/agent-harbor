@@ -885,6 +885,8 @@ mod tests {
                             workspace_mount: format!("/tmp/fork-{taken}"),
                             status: ah_rest_api_contract::SessionStatus::Running,
                             injected_message_id: None,
+                            context_reconstruction: None,
+                            context_reconstruction_warning: None,
                         })
                     },
                 ),

@@ -52,8 +52,34 @@
 //!
 //! Gemini CLI identifies a project by TWO different spellings of the same
 //! directory, and they must never be swapped. See [`gemini_project_key`].
+//!
+//! # Codex
+//!
+//! Codex finds a thread by UUID among the rollouts under `$CODEX_HOME/sessions`.
+//! See [`codex_rollout_relative_path`].
 
 use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+
+/// The rollout path, relative to `$CODEX_HOME`, under which `codex` finds the
+/// thread `thread_id` created at `created_at`:
+/// `sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<thread_id>.jsonl`.
+///
+/// `codex` looks a thread up by ID in its state database and falls back to a
+/// search of `sessions/` for a rollout named after the ID, so `thread_id` must
+/// be the `id` in the file's `session_meta` header
+/// (`ah_agents::CodexSessionWriter` writes both).
+pub fn codex_rollout_relative_path(thread_id: &str, created_at: DateTime<Utc>) -> PathBuf {
+    PathBuf::from("sessions")
+        .join(created_at.format("%Y").to_string())
+        .join(created_at.format("%m").to_string())
+        .join(created_at.format("%d").to_string())
+        .join(format!(
+            "rollout-{}-{thread_id}.jsonl",
+            created_at.format("%Y-%m-%dT%H-%M-%S")
+        ))
+}
 
 /// AH control-plane state belongs to the ACP client/recorder, not to the
 /// untrusted vendor subprocess it launches. Both the HOME-projection filter in

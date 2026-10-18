@@ -59,14 +59,13 @@ Rollout files contain these types of items:
   "timestamp": "2025-08-10T03:12:26.519Z",
   "type": "session_meta",
   "payload": {
-    "meta": {
-      "id": "8f7c4ac2-6141-42da-b4d5-7032a8e8df3b",
-      "timestamp": "2025-08-10T03:12:26.519Z",
-      "cwd": "/Users/user/projects/my-app",
-      "originator": "codex-cli",
-      "cli_version": "0.1.0",
-      "instructions": null
-    },
+    "id": "8f7c4ac2-6141-42da-b4d5-7032a8e8df3b",
+    "timestamp": "2025-08-10T03:12:26.519Z",
+    "cwd": "/Users/user/projects/my-app",
+    "originator": "codex-cli",
+    "cli_version": "0.162.1",
+    "source": "cli",
+    "instructions": null,
     "git": {
       "commit_hash": "abc123...",
       "branch": "main",
@@ -76,15 +75,25 @@ Rollout files contain these types of items:
 }
 ```
 
-**Fields**:
+**Fields** (directly under `payload`; Codex's `SessionMetaLine` flattens its
+`SessionMeta` into the payload):
 
-- `meta.id`: UUID of the conversation session
-- `meta.timestamp`: When the session was created
-- `meta.cwd`: Working directory path
-- `meta.originator`: Component that created the session
-- `meta.cli_version`: Version of Codex CLI
-- `meta.instructions`: Optional initial instructions
+- `id`: UUID of the thread. `codex resume <id>` takes it, and the rollout's
+  file name must end in it.
+- `timestamp`: When the session was created
+- `cwd`: Working directory path. An interactive `codex resume` from another
+  directory asks which directory to use.
+- `originator`: Component that created the session
+- `cli_version`: Version of Codex CLI
+- `source`: Where the thread was started (`cli`, `vscode`, `exec`, ...); the
+  `codex resume` picker lists interactive sources by default
+- `instructions`: Optional initial instructions
 - `git`: Git repository information (optional)
+
+Current Codex (0.162.1) records further fields here (for example
+`session_id`, `model_provider`, `base_instructions`). A header that nests the
+fields under `payload.meta` is not read: `codex` reports such a rollout as
+empty (observed 2026-10-18 with `codex app-server`'s `thread/read`).
 
 ##### 2. ResponseItem (Conversation Content)
 
@@ -94,18 +103,27 @@ Rollout files contain these types of items:
 ```json
 {
   "timestamp": "2025-08-10T03:12:27.123Z",
-  "type": "message",
+  "type": "response_item",
   "payload": {
+    "type": "message",
     "role": "user",
     "content": [
       {
-        "type": "text",
+        "type": "input_text",
         "text": "Hello, can you help me with this code?"
       }
     ]
   }
 }
 ```
+
+The `response_item` lines are the history `codex` replays to the model on
+resume. Lines of a type it does not know (for example a top-level
+`"type": "message"`) are skipped without an error. Assistant text is
+`output_text`; user and developer text is `input_text`. Next to the response
+items, `codex` records `event_msg` lines (`user_message`, `agent_message`,
+`agent_reasoning`, ...), from which it builds the turns it shows and the
+preview it lists a thread by.
 
 **ResponseItem Variants**:
 

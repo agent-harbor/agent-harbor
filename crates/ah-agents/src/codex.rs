@@ -302,6 +302,76 @@ fn find_codex_rollout_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// The thread a launch resumes by ID: the UUID after a leading `resume` in the
+/// operator's arguments (`codex [exec] … resume <uuid>`), which is how the
+/// session forker resumes a fork (`ah_core::AgentLaunchConfig::to_cli_args`).
+fn resumed_thread_id(passthrough_args: &[String]) -> Option<&str> {
+    match passthrough_args {
+        [subcommand, id, ..] if subcommand == "resume" && uuid::Uuid::parse_str(id).is_ok() => {
+            Some(id.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// Copy the rollout of the thread `thread_id` from `source_codex_home` into
+/// the CODEX_HOME the launch runs with, at the same path under `sessions/`.
+///
+/// The session forker writes a fork's rollout under the fork workspace's
+/// `.codex` and names that directory as CODEX_HOME. A launch that runs Codex
+/// in an isolated session CODEX_HOME instead (where the user's credentials
+/// are projected) must carry the rollout over, or `codex resume <uuid>` finds
+/// no rollout for the thread. Only that one file is copied: the fork home holds
+/// no credentials, and the session home's are left alone. Returns the copy's
+/// path, or `None` when `source_codex_home` holds no such rollout.
+fn carry_resumed_rollout(
+    source_codex_home: &Path,
+    codex_home: &Path,
+    thread_id: &str,
+) -> AgentResult<Option<PathBuf>> {
+    let suffix = format!("-{thread_id}.jsonl");
+    let Some(source) = find_codex_rollout_files(&source_codex_home.join("sessions"))
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(&suffix))
+        })
+    else {
+        return Ok(None);
+    };
+    let Ok(relative) = source.strip_prefix(source_codex_home) else {
+        return Ok(None);
+    };
+    let destination = codex_home.join(relative);
+    // The same file reached through two spellings of one directory: copying
+    // it onto itself would truncate it.
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(&source),
+        std::fs::canonicalize(&destination),
+    ) {
+        if a == b {
+            return Ok(Some(destination));
+        }
+    }
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create {} for the resumed Codex rollout: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    std::fs::copy(&source, &destination).map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to copy the resumed Codex rollout {} to {}: {e}",
+            source.display(),
+            destination.display()
+        ))
+    })?;
+    Ok(Some(destination))
+}
+
 /// Whether `path` is a PARENT session's rollout, and whether it has completed.
 ///
 /// `None` means the file is not a parent rollout at all — it is unreadable, or
@@ -1693,6 +1763,26 @@ impl AgentExecutor for CodexAgent {
             explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex"))
         };
 
+        // A resumed fork's rollout is in the CODEX_HOME the forker named; when
+        // Codex runs in another one, carry the rollout of the resumed thread
+        // into it (see `carry_resumed_rollout`).
+        if let (Some(thread_id), Some(source_codex_home)) = (
+            resumed_thread_id(&config.passthrough_args),
+            explicit_codex_home(),
+        ) {
+            if source_codex_home != codex_home {
+                if let Some(carried) =
+                    carry_resumed_rollout(&source_codex_home, &codex_home, thread_id)?
+                {
+                    info!(
+                        thread_id,
+                        rollout = %carried.display(),
+                        "Carried the resumed Codex rollout into the session CODEX_HOME"
+                    );
+                }
+            }
+        }
+
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
         // Codex 0.159.x accepts TOML config overrides and carries these in a
         // developer message (recorded-agent-requests/codex/0.153.4).
@@ -2716,6 +2806,92 @@ mod tests {
             env_map.get("OPENAI_BASE_URL").map(String::as_str),
             Some("http://127.0.0.1:52795/v1")
         );
+    }
+
+    /// A forked session resumed with `codex resume <uuid>` has its rollout in
+    /// the fork's CODEX_HOME (the workspace's `.codex`, which the forker
+    /// names). When the launch runs Codex in an isolated session CODEX_HOME,
+    /// the rollout of that thread, and only it, is carried into the session
+    /// home, where `codex` looks it up; the fork home gets no credentials.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn prepare_launch_carries_the_resumed_fork_rollout_into_the_session_codex_home() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let workspace = TempDir::new().unwrap();
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let fork_codex_home = workspace.path().join(".codex");
+        let _codex_home = EnvVarGuard::set("CODEX_HOME", fork_codex_home.as_os_str());
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+
+        let thread_id = "0199f0a0-1111-7222-8333-444455556666";
+        let relative = PathBuf::from(format!(
+            "sessions/2026/10/18/rollout-2026-10-18T07-05-09-{thread_id}.jsonl"
+        ));
+        let rollout = fork_codex_home.join(&relative);
+        fs::create_dir_all(rollout.parent().unwrap()).await.unwrap();
+        fs::write(&rollout, "{\"type\":\"session_meta\"}\n").await.unwrap();
+        let other = fork_codex_home.join(
+            "sessions/2026/10/18/rollout-2026-10-18T07-05-09-0199f0a0-9999-7222-8333-444455556666.jsonl",
+        );
+        fs::write(&other, "{}\n").await.unwrap();
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let config = AgentLaunchConfig::new(session_home.path())
+            .working_dir(workspace.path())
+            .copy_credentials(false)
+            .interactive(false)
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("agent-harbor-custom-llm-api-key")
+            .passthrough_args(vec!["resume".to_string(), thread_id.to_string()]);
+        let cmd = agent.prepare_launch(config).await.expect("prepare the resumed launch");
+
+        let session_codex_home = session_home.path().join(".codex");
+        assert_eq!(
+            command_env_path(&cmd, "CODEX_HOME").as_deref(),
+            Some(session_codex_home.as_path()),
+            "the launch runs in the isolated session CODEX_HOME"
+        );
+        assert_eq!(
+            std::fs::read_to_string(session_codex_home.join(&relative)).unwrap(),
+            "{\"type\":\"session_meta\"}\n",
+            "the resumed thread's rollout is where codex looks it up"
+        );
+        assert_eq!(
+            find_codex_rollout_files(&session_codex_home.join("sessions")).len(),
+            1,
+            "only the resumed thread's rollout is carried"
+        );
+        assert!(
+            !fork_codex_home.join("auth.json").exists(),
+            "no credentials are written into the fork workspace"
+        );
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(
+            args.windows(2).any(|pair| pair == ["resume", thread_id]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn resumed_thread_id_is_the_uuid_after_a_leading_resume() {
+        let args = |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        let id = "0199f0a0-1111-7222-8333-444455556666";
+        assert_eq!(resumed_thread_id(&args(&["resume", id])), Some(id));
+        assert_eq!(resumed_thread_id(&args(&["resume", "--last"])), None);
+        assert_eq!(resumed_thread_id(&args(&["resume", "my-thread"])), None);
+        assert_eq!(
+            resumed_thread_id(&args(&["--model", "x", "resume", id])),
+            None
+        );
+        assert_eq!(resumed_thread_id(&[]), None);
     }
 
     #[tokio::test]
