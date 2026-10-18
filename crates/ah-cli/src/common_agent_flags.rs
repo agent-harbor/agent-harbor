@@ -446,7 +446,7 @@ pub struct CommonAgentFlags {
     /// layers merge by the EX12 enablement resolver
     /// ([`crate::extras_resolve::resolve_enablement`], LIVE at launch via
     /// [`crate::agent::extras_launch::resolve_launch_enablement`]): the effective
-    /// session-affecting set = merged `extras.<name>.enabled` union + `--with` /
+    /// session-affecting set = merged `extensions.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
     /// `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]

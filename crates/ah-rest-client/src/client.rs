@@ -218,7 +218,7 @@ impl RestClient {
     }
 
     /// Read a scope's enabled Extra defaults (EX17): the enabled set AT the scope
-    /// (each entry carrying its `extras.<name>.options.<key>` overrides + the
+    /// (each entry carrying its `extensions.<name>.options.<key>` overrides + the
     /// EX16 disabled state) plus the computed effective UNION across scopes.
     /// Backs `GET /api/v1/extras/defaults`.
     pub async fn get_extra_defaults(

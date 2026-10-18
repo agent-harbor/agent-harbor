@@ -14,7 +14,7 @@
 //! [`crate::extras_resolve`] re-exports the per-task floor.
 //!
 //! See `specs/CLI.md` (`--role-with` / `--role-without`),
-//! `specs/Configuration.md` §"`[extras]` Section", and the EX14 milestone
+//! `specs/Configuration.md` §"`[extensions]` Section", and the EX14 milestone
 //! in `milestones/Extras.milestones.org`.
 
 use std::collections::BTreeMap;
@@ -28,7 +28,7 @@ use ah_extras::role::{parse_role_with, parse_role_without};
 /// Extract the general **session-loop role config** from a merged configuration
 /// document: the top-level `[roles.<role>]` table mapping a session-loop
 /// sub-agent name (planning / implementation / reviewer / …) to its
-/// [`RoleExtras`] set. Lives OUTSIDE `[extras]` (which is the per-Extra
+/// [`RoleExtras`] set. Lives OUTSIDE `[extensions]` (which is the per-Extra
 /// enablement fragment namespace), matching `specs/Configuration.md`.
 /// A malformed table yields an empty map rather than failing the launch.
 pub fn session_loop_roles_from_json(json: &serde_json::Value) -> BTreeMap<String, RoleExtras> {

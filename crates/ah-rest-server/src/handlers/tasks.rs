@@ -204,13 +204,52 @@ pub(crate) const AGENT_HARBOR_ENGINE_NOT_HOSTED: &str = "taskExecutor.engine \"a
      workflow library (ah-lib/workflows, ah-lib/loops). Submit a hosted task with \
      taskExecutor.engine \"native\" or \"manager-harness\"";
 
-/// The durable row of a session `POST /api/v1/tasks` creates.
+/// The repository a task runs in, as the caller organization's catalog `repos`
+/// row (Enabled-Practices EP1): the row whose `root_path` is the task's
+/// `workspace_path`, else the one whose `remote_url` is its `repo.url`
+/// (compared without a trailing `/` or `.git`). Recorded on the task's
+/// sessions, so their configuration resolution merges that repository's DB
+/// repo layer (`specs/Configuration.md` §"Database layers"). `None` when no row
+/// of the caller's scope matches: the session then has no repository layer.
+async fn task_repository_id(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    team_ctx: &TeamContext,
+    request: &CreateTaskRequest,
+) -> ServerResult<Option<i64>> {
+    let store = ah_local_db::RepoStore::for_database(state.db.as_ref(), tenant_ctx)
+        .with_team(team_ctx.team().cloned())
+        .with_org_level_access(true);
+    if let Some(path) = request.workspace_path.as_deref().filter(|p| !p.is_empty()) {
+        if let Some(repo) = store.get_by_root_path(path).await? {
+            return Ok(Some(repo.id));
+        }
+    }
+    let Some(url) = request.repo.url.as_ref() else {
+        return Ok(None);
+    };
+    fn normalized(url: &str) -> &str {
+        let url = url.trim_end_matches('/');
+        url.strip_suffix(".git").unwrap_or(url)
+    }
+    let wanted = normalized(url.as_str());
+    Ok(store
+        .list()
+        .await?
+        .into_iter()
+        .find(|repo| repo.remote_url.as_deref().is_some_and(|remote| normalized(remote) == wanted))
+        .map(|repo| repo.id))
+}
+
+/// The durable row of a session `POST /api/v1/tasks` creates. `repo_id` is the
+/// task's catalog repository ([`task_repository_id`]).
 fn task_session_record(
     session_id: &str,
     task_id: &str,
     request: &CreateTaskRequest,
     agent: Option<&AgentChoice>,
     is_executor_startup_anchor: bool,
+    repo_id: Option<i64>,
 ) -> SessionRecord {
     ah_local_db::SessionRecord {
         id: session_id.to_string(),
@@ -221,7 +260,7 @@ fn task_session_record(
             session_role_from_labels(&request.labels)
         },
         project_id: request.project_id.clone(),
-        repo_id: None,
+        repo_id,
         workspace_id: None,
         agent_id: None,
         runtime_id: None,
@@ -309,13 +348,14 @@ async fn place_hosted_task_session(
     team: Option<&ah_local_db::TeamId>,
     executor_id: &str,
     execute: PullRpcRequest,
+    repo_id: Option<i64>,
 ) -> ServerResult<crate::hosted_placement::HostedByoExecutionJob> {
     crate::hosted_placement::place_session(
         state,
         tenant_ctx,
         crate::hosted_placement::PlacedSession {
             internal: hosted_task_session(session_id, request, agent),
-            record: task_session_record(session_id, task_id, request, Some(agent), false),
+            record: task_session_record(session_id, task_id, request, Some(agent), false, repo_id),
             launch_params: Some(task_launch_params(session_id, request, Some(agent))),
             task_id: Some(task_id.to_string()),
             team: team.cloned(),
@@ -973,6 +1013,12 @@ pub(crate) async fn create_task_from_body(
         ),
         None => None,
     };
+    // The repository the task runs in (Enabled-Practices EP1); its sessions
+    // resolve that repository's DB repo layer. Boxed so its state does not
+    // enlarge this already very large handler future, which callers (the SDK
+    // spawn path) await on ordinary test-thread stacks.
+    let repository_id =
+        Box::pin(task_repository_id(&state, &tenant_ctx, &team_ctx, &request)).await?;
 
     // Debug: log agent details for E2E test debugging
     for (i, agent) in request.agents.iter().enumerate() {
@@ -1537,6 +1583,7 @@ pub(crate) async fn create_task_from_body(
                             active_team.as_ref(),
                             executor_id,
                             execute,
+                            repository_id,
                         )
                         .await;
                         match placed {
@@ -1858,6 +1905,7 @@ pub(crate) async fn create_task_from_body(
                 active_team.as_ref(),
                 executor_id,
                 execute,
+                repository_id,
             )
             .await?;
             hosted_byo_jobs.push(job);
@@ -2111,6 +2159,7 @@ pub(crate) async fn create_task_from_body(
             &request,
             agent,
             is_executor_startup_anchor,
+            repository_id,
         );
 
         db_session_store.insert(&session_record).await.map_err(|e| {

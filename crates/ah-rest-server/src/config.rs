@@ -1322,16 +1322,16 @@ pub struct DbLayerSelectors<'a> {
 
 impl<'a> DbLayerSelectors<'a> {
     /// The layers session `scope` resolves: its organization's, its team's
-    /// (when it ran under one) and its workspace's (when it names one, by the
+    /// (when it ran under one), its workspace's (when it names one, by the
     /// workspace's `ws_<ULID>` identity — never the catalog's integer id or a
-    /// path). Repository layers are not selected: a session does not record a
-    /// repository key yet.
+    /// path) and its repository's (when its task ran in a catalog repository,
+    /// by the repository id; Enabled-Practices EP1).
     pub fn for_session(scope: &'a ah_local_db::SessionConfigScope) -> Self {
         Self {
             org_id: &scope.org_id,
             team_key: scope.team_id.as_deref(),
             workspace_key: scope.workspace_uid.as_deref(),
-            repo_key: None,
+            repo_key: scope.repo_key.as_deref(),
         }
     }
 }
@@ -1359,6 +1359,18 @@ pub async fn resolve_database_configuration(
     db: &Database,
     selectors: &DbLayerSelectors<'_>,
 ) -> anyhow::Result<config_core::Resolved> {
+    resolve_database_configuration_with(db, selectors, Vec::new()).await
+}
+
+/// [`resolve_database_configuration`] with `extra` caller-built layers merged
+/// at their own scopes — the built-in Extensions' default-enablement layer
+/// ([`config_core::Scope::BuiltIn`]) for the Extensions a session consumes
+/// (Enabled-Practices EP1).
+pub async fn resolve_database_configuration_with(
+    db: &Database,
+    selectors: &DbLayerSelectors<'_>,
+    extra: Vec<InjectedLayer>,
+) -> anyhow::Result<config_core::Resolved> {
     let paths = config_core::paths::Paths {
         system: std::path::PathBuf::from("/nonexistent/ah-server-db-only-system.toml"),
         user: std::path::PathBuf::from("/nonexistent/ah-server-db-only-user.toml"),
@@ -1366,7 +1378,11 @@ pub async fn resolve_database_configuration(
         repo_user: None,
         cli_config: None,
     };
-    resolve_session_config(db, selectors, &paths, None).await
+    let mut injected = assemble_db_injected_layers(db, selectors)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to assemble database config layers: {e}"))?;
+    injected.extend(extra);
+    config_core::load_all_with_injected(&paths, None, &injected)
 }
 
 /// The part of `resolved` the database layers set: every leaf value whose
@@ -1585,10 +1601,10 @@ mod tests {
     fn database_values_keeps_only_database_layers() {
         let mut provenance = config_core::provenance::Provenance::default();
         for (key, scope) in [
-            ("extras", Scope::DbWorkspace),
-            ("extras.probe", Scope::DbWorkspace),
-            ("extras.probe.enabled", Scope::DbWorkspace),
-            ("extras.probe.label", Scope::DbOrg),
+            ("extensions", Scope::DbWorkspace),
+            ("extensions.probe", Scope::DbWorkspace),
+            ("extensions.probe.enabled", Scope::DbWorkspace),
+            ("extensions.probe.label", Scope::DbOrg),
             ("daemon-pid-file", Scope::Env),
             ("ui", Scope::User),
         ] {
@@ -1596,7 +1612,7 @@ mod tests {
         }
         let resolved = config_core::Resolved {
             json: serde_json::json!({
-                "extras": {"probe": {"enabled": true, "label": "org"}},
+                "extensions": {"probe": {"enabled": true, "label": "org"}},
                 "daemon-pid-file": "/run/ah/server.pid",
                 "ui": "tui",
             }),
@@ -1607,7 +1623,7 @@ mod tests {
         };
         assert_eq!(
             database_values(&resolved),
-            serde_json::json!({"extras": {"probe": {"enabled": true, "label": "org"}}})
+            serde_json::json!({"extensions": {"probe": {"enabled": true, "label": "org"}}})
         );
     }
 

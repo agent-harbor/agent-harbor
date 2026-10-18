@@ -5344,7 +5344,7 @@ export class ApiClient {
 
   /**
    * Persists an Extra's option map at the chosen scope (EX13): writes
-   * `extras.{name}.options.{key}` into the `extras` fragment at
+   * `extensions.{name}.options.{key}` into the `extensions` fragment at
    * `org`/`team`/`workspace`/`repo`. For a `secret-ref` option the value is the
    * vault credential reference — never a plaintext secret.
    *
@@ -5393,8 +5393,8 @@ export class ApiClient {
   /**
    * Edits a scope's enabled Extra set (EX17): `add` structured
    * `{ name, version?, options? }` entries and/or `remove` names (removals win),
-   * writing the `extras.<name>.enabled` (and any `extras.<name>.options.<key>`
-   * overrides) keys of the `extras` config fragment at the chosen scope.
+   * writing the `extensions.<name>.enabled` (and any `extensions.<name>.options.<key>`
+   * overrides) keys of the `extensions` config fragment at the chosen scope.
    *
    * Backed by `PUT /api/v1/extras/defaults`.
    *

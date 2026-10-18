@@ -180,7 +180,7 @@ impl Server {
         validate_security_config(&config)?;
         validate_share_origin_at_boot(&config)?;
         // EX11: register the database so the LIVE per-tenant plugin enable/disable
-        // handlers persist enablement to the durable `extras` config fragment and
+        // handlers persist enablement to the durable `extensions` config fragment and
         // regenerate the host-file projection FROM configuration (survives restart),
         // rather than only mutating the ephemeral in-memory enablement registry.
         crate::plugin_tenancy::register_plugin_db(&state.db);

@@ -7,7 +7,7 @@
 //! another. That is the right core, but on its own it lets a caller decide what
 //! "installed" means. This module closes that: the installed side is rebuilt
 //! from the durable record the install transaction committed
-//! (`extras.<name>.installed` plus the per-part rows under `extras.<name>.parts`),
+//! (`extensions.<name>.installed` plus the per-part rows under `extensions.<name>.parts`),
 //! the candidate side is derived from the verified artifact's own bytes, and the
 //! policies come from [`crate::grants::effective_update_policy`] so the owner's
 //! delegation and the administrator ceiling both apply.
@@ -78,7 +78,7 @@ pub fn installed_revision(
     extra: &str,
 ) -> Result<ExtraRevision, InstalledRecordError> {
     let entry = document
-        .get("extras")
+        .get("extensions")
         .and_then(|extras| extras.get(extra))
         .and_then(J::as_object)
         .ok_or_else(|| InstalledRecordError::NotInstalled {
@@ -419,7 +419,7 @@ pub enum UpdateError {
     Install(#[from] InstallError),
 }
 
-/// Strict on-disk shape of `extras.<name>.installed`.
+/// Strict on-disk shape of `extensions.<name>.installed`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct InstalledDocument {
@@ -435,7 +435,7 @@ struct InstalledDocument {
     payload_digest: String,
 }
 
-/// Strict on-disk shape of one row under `extras.<name>.parts`.
+/// Strict on-disk shape of one row under `extensions.<name>.parts`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct PartStateDocument {

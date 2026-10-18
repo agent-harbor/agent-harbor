@@ -1997,6 +1997,7 @@ dependencies = [
  "ah-config-types",
  "ah-core",
  "ah-domain-types",
+ "ah-lib-loader",
  "ah-org-context",
  "ah-vault-crypto",
  "anyhow",

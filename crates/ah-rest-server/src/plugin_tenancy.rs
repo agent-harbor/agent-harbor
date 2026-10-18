@@ -26,7 +26,7 @@
 //! **EX11 — the enablement file is a configuration projection.** The in-memory
 //! registry below is ephemeral (not rehydrated on boot). EX11 makes the durable
 //! source of truth the org's `extras` named config fragment: enabling a plugin
-//! sets `extras.<plugin>.enabled` ([`set_plugin_enabled_in_config`]) and, on
+//! sets `extensions.<plugin>.enabled` ([`set_plugin_enabled_in_config`]) and, on
 //! reload, the host file is regenerated FROM the merged configuration
 //! ([`regenerate_host_file_from_config`]), so enablement survives restart.
 
@@ -62,7 +62,7 @@ static ENABLEMENT: LazyLock<Mutex<BTreeMap<String, BTreeSet<String>>>> =
 static PLUGIN_DB: RwLock<Option<Weak<Database>>> = RwLock::new(None);
 
 /// Register the server's database so the enablement handlers persist to (and
-/// project from) the durable `extras` fragment. Called by the server once at
+/// project from) the durable `extensions` fragment. Called by the server once at
 /// startup with `AppState.db`.
 pub fn register_plugin_db(db: &Arc<Database>) {
     *PLUGIN_DB.write().expect("plugin db registry") = Some(Arc::downgrade(db));
@@ -168,7 +168,7 @@ async fn apply_and_reload() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Persist an enablement change to the durable `extras` config fragment (EX11)
+/// Persist an enablement change to the durable `extensions` config fragment (EX11)
 /// and regenerate the host-file projection FROM configuration, then reload the
 /// host so the change goes live. This is the config-backed path the LIVE
 /// `POST /api/v1/plugin/{enable,disable}` handlers take when a server has
@@ -217,18 +217,18 @@ async fn persist_and_reload(db: &Database, org: &str, plugin: &str, enabled: boo
 }
 
 // =============================================================================
-// EX11: the enablement file is a projection of the merged `extras` fragment
+// EX11: the enablement file is a projection of the merged `extensions` fragment
 // =============================================================================
 //
 // The in-memory [`ENABLEMENT`] registry above is ephemeral — it is not
 // rehydrated on boot, so a restart used to lose every enablement. EX11 replaces
-// it with **configuration**: enabling a plugin sets `extras.<plugin>.enabled`
-// in the org's `extras` named fragment (CFG3 `config_fragments`), and the host
+// it with **configuration**: enabling a plugin sets `extensions.<plugin>.enabled`
+// in the org's `extensions` named fragment (CFG3 `config_fragments`), and the host
 // enablement file is REGENERATED from the merged configuration on reload. The
 // file is a read-only projection; the durable source of truth is the fragment,
 // so enablement survives restart.
 
-/// Read-modify-write the org's `extras` fragment so `extras.<plugin>.enabled`
+/// Read-modify-write the org's `extensions` fragment so `extensions.<plugin>.enabled`
 /// is set to `enabled`, preserving every other Extra's keys and the fragment's
 /// pins. This is the durable write the host enablement file projects from — the
 /// deployed analog of `POST /api/v1/plugin/{enable,disable}` persisting to
@@ -250,7 +250,7 @@ pub async fn set_plugin_enabled_in_config(
         .await?;
     let (mut document, enforced) = existing
         .map(|f| (f.document, f.enforced))
-        .unwrap_or_else(|| (json!({ "extras": {} }), Vec::new()));
+        .unwrap_or_else(|| (json!({ "extensions": {} }), Vec::new()));
     set_enabled_in_document(&mut document, plugin, enabled);
     store
         .upsert_fragment(
@@ -267,12 +267,12 @@ pub async fn set_plugin_enabled_in_config(
         .await
 }
 
-/// Set `extras.<plugin>.enabled = enabled` inside an `extras`-rooted fragment
+/// Set `extensions.<plugin>.enabled = enabled` inside an `extras`-rooted fragment
 /// document, creating the intermediate objects as needed and leaving every other
 /// key untouched.
 fn set_enabled_in_document(document: &mut serde_json::Value, plugin: &str, enabled: bool) {
     let root = document.as_object_mut().expect("extras fragment document is an object");
-    root.entry("extras".to_string())
+    root.entry("extensions".to_string())
         .or_insert_with(|| serde_json::Value::Object(Default::default()))
         .as_object_mut()
         .expect("extras subtree is an object")
@@ -286,7 +286,7 @@ fn set_enabled_in_document(document: &mut serde_json::Value, plugin: &str, enabl
 /// Project the merged configuration for each org into the `tenant → { plugins }`
 /// enablement map the host file carries: for every org, resolve the `extras`
 /// fragment across scopes through the general engine and collect the effective
-/// enabled set (`extras.<name>.enabled = true`, minus any admin-disabled Extra).
+/// enabled set (`extensions.<name>.enabled = true`, minus any admin-disabled Extra).
 ///
 /// This is the rehydration path — it reads ONLY from configuration, so it is
 /// independent of the ephemeral in-memory [`ENABLEMENT`] registry.
@@ -294,7 +294,7 @@ pub async fn projected_enablement(
     db: &Database,
     org_ids: &[String],
 ) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
-    // Only the database `extras` fragment layers feed this projection; point the
+    // Only the database `extensions` fragment layers feed this projection; point the
     // file layers at non-existent paths so no stray on-disk config participates.
     let paths = config_core::paths::Paths {
         system: PathBuf::from("/nonexistent/ah-plugin-projection-system.toml"),
@@ -324,7 +324,7 @@ pub async fn projected_enablement(
 /// Regenerate the host enablement file (`AH_PLUGIN_HOST_ENABLEMENT_FILE`) FROM
 /// the merged configuration (see [`projected_enablement`]). Called on host
 /// reload so the file the supervised host reads is always a fresh projection of
-/// the durable `extras` fragment — enablement therefore survives restart even
+/// the durable `extensions` fragment — enablement therefore survives restart even
 /// though the in-memory [`ENABLEMENT`] registry does not.
 pub async fn regenerate_host_file_from_config(
     db: &Database,
@@ -370,7 +370,7 @@ pub async fn post_enable(
         return StatusCode::FORBIDDEN.into_response();
     }
     // The in-memory registry remains an ephemeral cache; the durable source of
-    // truth is the `extras` fragment when a database is registered (EX11).
+    // truth is the `extensions` fragment when a database is registered (EX11).
     enable(authenticated_org, &req.plugin);
     info!(tenant = %authenticated_org, plugin = %req.plugin, "enabling plugin for tenant; reloading host");
     match current_plugin_db() {
@@ -412,7 +412,7 @@ pub async fn post_disable(
     info!(tenant = %authenticated_org, plugin = %req.plugin, "disabling plugin for tenant; reloading host");
     match current_plugin_db() {
         Some(db) => {
-            // Persist `extras.<plugin>.enabled = false` and reproject; the fragment
+            // Persist `extensions.<plugin>.enabled = false` and reproject; the fragment
             // (source of truth) records the disablement so it survives restart.
             let resp = persist_and_reload(&db, authenticated_org, &req.plugin, false).await;
             if resp.status() != StatusCode::OK {

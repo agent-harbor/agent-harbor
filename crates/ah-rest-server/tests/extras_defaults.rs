@@ -5,8 +5,8 @@
 //! (`GET/PUT /api/v1/extras/defaults`), backed by the EX11 `extras` config
 //! fragment.
 //!
-//! - `verify_extras_defaults_get_reads_fragment` seeds `extras.<name>.enabled` /
-//!   `.options` (and an EX16 disabled marker) in the org `extras` fragment, then
+//! - `verify_extras_defaults_get_reads_fragment` seeds `extensions.<name>.enabled` /
+//!   `.options` (and an EX16 disabled marker) in the org `extensions` fragment, then
 //!   `GET /extras/defaults?scope=org` returns the enabled set (with options + the
 //!   disabled state) plus the effective union in the expected shape.
 //! - `verify_extras_defaults_put_writes_fragment` `PUT`s an enable + option at
@@ -71,7 +71,7 @@ async fn wait_for_health(base_url: &str) {
     }
 }
 
-/// Upsert a `(scope, scope_key)` `extras` fragment from an [`ExtrasFragment`]
+/// Upsert a `(scope, scope_key)` `extensions` fragment from an [`ExtrasFragment`]
 /// builder.
 async fn seed_fragment(
     state: &AppState,
@@ -131,7 +131,7 @@ fn entry<'a>(
     entries.iter().find(|e| e.name == name)
 }
 
-/// Seeding `extras.<name>.enabled` / `.options` (and an EX16 disabled marker) and
+/// Seeding `extensions.<name>.enabled` / `.options` (and an EX16 disabled marker) and
 /// `GET /extras/defaults?scope=org` returns them in the expected shape.
 #[tokio::test]
 async fn verify_extras_defaults_get_reads_fragment() {
@@ -239,15 +239,15 @@ async fn verify_extras_defaults_put_writes_fragment() {
         .unwrap()
         .expect("org extras fragment present");
     assert_eq!(
-        row.document["extras"]["figma-wireframing"]["enabled"],
+        row.document["extensions"]["figma-wireframing"]["enabled"],
         serde_json::Value::Bool(true)
     );
     assert_eq!(
-        row.document["extras"]["figma-wireframing"]["options"]["api-base"],
+        row.document["extensions"]["figma-wireframing"]["options"]["api-base"],
         serde_json::Value::String("https://figma.example".to_string())
     );
     assert_eq!(
-        row.document["extras"]["keep-me"]["enabled"],
+        row.document["extensions"]["keep-me"]["enabled"],
         serde_json::Value::Bool(true),
         "unrelated key preserved in the fragment"
     );

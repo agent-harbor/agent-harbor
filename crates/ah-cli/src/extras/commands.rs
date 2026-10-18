@@ -10,7 +10,7 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
@@ -147,8 +147,20 @@ pub struct ExtrasArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum ExtrasCommands {
-    /// List available and default-enabled Extras (by scope).
-    List,
+    /// List available and default-enabled Extensions (installed and built-in),
+    /// each with its enablement state and where it comes from.
+    List {
+        /// Only Extensions whose manifest declares this category (`practice`).
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// Enable an Extension at one scope: write `extensions.<NAME>.enabled =
+    /// true` there (or, with `--clear`, remove the key). Installs nothing.
+    Enable(super::enablement::EnablementArgs),
+    /// Disable an Extension at one scope: write `extensions.<NAME>.enabled =
+    /// false` there (or, with `--clear`, remove the key). The only command that
+    /// turns off a built-in enabled by default. Purges nothing.
+    Disable(super::enablement::EnablementArgs),
     /// Show an Extra's manifest: skills, MCP servers, plugins, required
     /// credentials, declared capabilities.
     Info {
@@ -157,7 +169,7 @@ pub enum ExtrasCommands {
     },
     /// Edit or show an Extra's typed `[[options]]` (EX13). `--set KEY=VALUE
     /// [--scope org|team|workspace|repo]` writes the stored option at the chosen
-    /// scope into the `extras` fragment; with no `--set`, prints the resolved
+    /// scope into the `extensions` fragment; with no `--set`, prints the resolved
     /// effective option map (stored scope options + defaults + per-task `--with`
     /// overrides), resolving `secret-ref` options through the vault under
     /// `--resolve`.
@@ -257,8 +269,10 @@ impl ExtrasArgs {
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
         let json = self.json;
         match self.command {
-            ExtrasCommands::List => list_extras(config, json),
-            ExtrasCommands::Info { name } => info_extra(&name, json),
+            ExtrasCommands::List { category } => list_extras(config, category.as_deref(), json),
+            ExtrasCommands::Enable(args) => args.run(config, true, json),
+            ExtrasCommands::Disable(args) => args.run(config, false, json),
+            ExtrasCommands::Info { name } => info_extra(config, &name, json),
             ExtrasCommands::Options(args) => args.run(config, json).await,
             ExtrasCommands::Add {
                 name,
@@ -423,21 +437,146 @@ fn publish(
     Ok(())
 }
 
-fn list_extras(config: &ConfigResult, json: bool) -> Result<()> {
+/// One row of `ah extensions list`: an installed or built-in Extension, its
+/// presentation fields, and its enablement in this configuration.
+struct ListedExtension {
+    name: String,
+    source: String,
+    title: Option<String>,
+    description: String,
+    categories: Vec<String>,
+    provides: Vec<String>,
+    enabled: bool,
+    origin: String,
+}
+
+fn list_extras(config: &ConfigResult, category: Option<&str>, json: bool) -> Result<()> {
+    use ah_extras::store::ExtensionStore as _;
+
+    if let Some(category) = category {
+        if !ah_extras::schema::REGISTERED_CATEGORIES.contains(&category) {
+            bail!(
+                "unknown category '{category}' (registered categories: {})",
+                ah_extras::schema::REGISTERED_CATEGORIES.join(", ")
+            );
+        }
+    }
     let set = manage::effective_default(&config.provenance);
-    let installed = manage::installed_extras();
+    let store = crate::extras_resolve::resolution_store(config);
+    let effective = crate::extras_resolve::configured_effective_names(
+        &config.resolved_json,
+        &config.provenance,
+        &store,
+    );
+    let describe = crate::extras_resolve::scope_describer(config);
+    let installed_names = manage::installed_extras();
+    let mut rows: Vec<ListedExtension> = Vec::new();
+    let mut names: std::collections::BTreeSet<String> = installed_names.iter().cloned().collect();
+    names.extend(store.builtins().entries().map(|entry| entry.name.clone()));
+    for name in &names {
+        let source = if store.installed().extension_dir(name).is_some() {
+            "installed".to_string()
+        } else {
+            match store.builtins().get(name) {
+                Some(entry) => format!("built-in {} ({})", entry.reference(), entry.tier.label()),
+                None => continue,
+            }
+        };
+        let Some(dir) = store.extension_dir(name) else {
+            continue;
+        };
+        let manifest = match load_extra(&dir) {
+            Ok(extra) => extra.manifest,
+            Err(error) => {
+                eprintln!("warning: Extension '{name}' could not be loaded: {error}");
+                continue;
+            }
+        };
+        if category.is_some_and(|c| !manifest.has_category(c)) {
+            continue;
+        }
+        rows.push(ListedExtension {
+            name: name.clone(),
+            source,
+            title: manifest.title.clone(),
+            description: manifest.description.clone(),
+            categories: manifest.categories.clone(),
+            provides: manifest.provides.clone(),
+            enabled: effective.contains(name),
+            origin: ah_extras::enablement::describe_enablement_origin(
+                name,
+                &config.provenance,
+                &[],
+                &[],
+                &describe,
+            ),
+        });
+    }
+    for problem in store.builtins().problems() {
+        eprintln!("warning: {problem}");
+    }
+    let listed: std::collections::BTreeSet<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    let installed: Vec<&String> =
+        installed_names.iter().filter(|n| listed.contains(n.as_str())).collect();
+    let builtins: Vec<&str> = rows
+        .iter()
+        .filter(|r| r.source.starts_with("built-in"))
+        .map(|r| r.name.as_str())
+        .collect();
 
     if json {
+        let extensions: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "name": row.name,
+                    "source": row.source,
+                    "title": row.title,
+                    "description": row.description,
+                    "categories": row.categories,
+                    "provides": row.provides,
+                    "enabled": row.enabled,
+                    "origin": row.origin,
+                })
+            })
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&json!({
                 "default": set.effective,
                 "installed": installed,
+                "builtins": builtins,
+                "extensions": extensions,
+                "category": category,
                 "clamped": set.clamped,
             }))?
         );
         return Ok(());
     }
+
+    if let Some(category) = category {
+        println!("Extensions in category '{category}':");
+    } else {
+        println!("Extensions:");
+    }
+    if rows.is_empty() {
+        println!("  (none)");
+    }
+    for row in &rows {
+        let state = if row.enabled {
+            "enabled"
+        } else {
+            "not enabled"
+        };
+        let title = row.title.as_deref().map(|t| format!(" — {t}")).unwrap_or_default();
+        println!("  {} [{}]{title}: {state}", row.name, row.source);
+        println!("    {}", row.description);
+        if !row.provides.is_empty() {
+            println!("    provides: {}", row.provides.join(", "));
+        }
+        println!("    {}", row.origin);
+    }
+    println!();
 
     if set.effective.is_empty() {
         println!("Default Extras (effective, after the policy floor): (none)");
@@ -466,8 +605,16 @@ fn list_extras(config: &ConfigResult, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn info_extra(name: &str, json: bool) -> Result<()> {
-    let info = manage::extra_info(name)?;
+fn info_extra(config: &ConfigResult, name: &str, json: bool) -> Result<()> {
+    use ah_extras::store::ExtensionStore as _;
+    // Installed Extensions first, then the built-ins ("installed by default").
+    let store = crate::extras_resolve::resolution_store(config);
+    let info = match store.extension_dir(name) {
+        Some(dir) => manage::ExtraInfoData::from_extra(&load_extra(&dir).with_context(|| {
+            format!("failed to load Extension '{name}' from {}", dir.display())
+        })?),
+        None => manage::extra_info(name)?,
+    };
 
     if json {
         println!(

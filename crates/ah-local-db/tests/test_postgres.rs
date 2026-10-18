@@ -1814,14 +1814,14 @@ async fn workspace_config_keys_migration_rekeys_under_forced_row_security_on_rea
         )
     };
     let seed = [
-        fragment(ORG, "workspace", "11", "extras", r#"{"a": 1}"#),
-        fragment(ORG, "workspace", "12", "extras", r#"{"legacy": 1}"#),
-        fragment(ORG, "workspace", &beta, "extras", r#"{"current": 1}"#),
+        fragment(ORG, "workspace", "11", "probe", r#"{"a": 1}"#),
+        fragment(ORG, "workspace", "12", "probe", r#"{"legacy": 1}"#),
+        fragment(ORG, "workspace", &beta, "probe", r#"{"current": 1}"#),
         fragment(ORG, "workspace", "12", "other", r#"{"b": 1}"#),
-        fragment(ORG, "workspace", "13", "extras", r#"{"c": 1}"#),
-        fragment(ORG, "workspace", "999", "extras", r#"{"d": 1}"#),
+        fragment(ORG, "workspace", "13", "probe", r#"{"c": 1}"#),
+        fragment(ORG, "workspace", "999", "probe", r#"{"d": 1}"#),
         fragment(ORG, "workspace", "011", "spelled", r#"{"e": 1}"#),
-        fragment(ORG, "team", "11", "extras", r#"{"f": 1}"#),
+        fragment(ORG, "team", "11", "probe", r#"{"f": 1}"#),
         file("11", "moves"),
         file("12", "legacy"),
         file(&beta, "current"),
@@ -1921,7 +1921,7 @@ async fn workspace_config_keys_migration_rekeys_under_forced_row_security_on_rea
                 fields[4].as_str(),
                 fields[5].as_str(),
             ) {
-                ("fragment", "workspace", "11", "extras", _) => Some(&alpha),
+                ("fragment", "workspace", "11", "probe", _) => Some(&alpha),
                 ("fragment", "workspace", "12", "other", _) => Some(&beta),
                 ("file", "workspace", "11", _, "moves") => Some(&alpha),
                 _ => None,

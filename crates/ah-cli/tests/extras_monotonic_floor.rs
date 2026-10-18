@@ -205,3 +205,143 @@ default = ["figma-wireframing", "repo-skill", "sneaky-cred"]
         "per-task overrides apply after the floored merge"
     );
 }
+
+/// Write `<store>/<name>/extension.toml` (with `body` after the identity keys)
+/// and a skill file, as `ah extensions add` leaves an installed Extension.
+fn install_extension(store: &std::path::Path, name: &str, body: &str) {
+    let dir = store.join(name);
+    fs::create_dir_all(dir.join("skills")).unwrap();
+    fs::write(
+        dir.join("extension.toml"),
+        format!(
+            "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"floor fixture {name}\"\n\n\
+             [[skills]]\npath = \"skills/{name}.md\"\n\n{body}"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("skills").join(format!("{name}.md")),
+        format!("# {name}\n"),
+    )
+    .unwrap();
+}
+
+/// A credential-bearing (privileged) Extension's extra manifest tables.
+const CREDENTIAL: &str = "[[credentials]]\nname = \"token\"\nkind = \"bearer_token\"\n\
+                          inject_as = { env = \"FLOOR_TOKEN\" }\n";
+
+/// Regression (Enabled-Practices EP1 review): the monotonic floor binds the
+/// per-Extension enablement key exactly as it binds the `[extensions] default`
+/// list. A repository's `.agents/config.toml` writing
+/// `[extensions.<name>] enabled = true` for a privileged Extension no trusted
+/// scope enables or lists is refused at launch resolution, naming the key, the
+/// scope and the Extension — while the same file may enable a skills-only
+/// Extension, re-assert a privileged one the user scope enabled, and disable
+/// anything.
+///
+/// Real `config-core` layering over real files and a real on-disk store; the
+/// entitlement source is the in-memory one because no Extension here is paid.
+#[test]
+fn verify_repo_enablement_key_cannot_self_grant_a_privileged_extension() {
+    use ah_cli::agent::extras_launch::{DirExtraStore, resolve_launch_enablement};
+    use ah_extras::{InMemoryEntitlementSource, RevocationList};
+
+    let temp = tempfile::TempDir::new().unwrap();
+    let log_path = temp.path().join("floor-enablement-key.log");
+    let mut log = String::new();
+    let store_root = temp.path().join("store");
+    install_extension(&store_root, "sneaky-cred", CREDENTIAL);
+    install_extension(&store_root, "user-granted", CREDENTIAL);
+    install_extension(&store_root, "repo-skill", "");
+    let store = DirExtraStore::new(vec![store_root]);
+
+    let repo_config = temp.path().join("repo/.agents/config.toml");
+    fs::create_dir_all(repo_config.parent().unwrap()).unwrap();
+    let user_config = temp.path().join("user.toml");
+    let paths = Paths {
+        system: temp.path().join("system.toml"), // absent
+        user: user_config.clone(),
+        repo: Some(repo_config.clone()),
+        repo_user: None,
+        cli_config: None,
+    };
+    let resolve = |user: &str, repo: &str, log: &mut String| {
+        fs::write(&user_config, user).unwrap();
+        fs::write(&repo_config, repo).unwrap();
+        let resolved = load_all(&paths, None).unwrap();
+        let per_scope = layered_default_contributions(&resolved.provenance);
+        let outcome = resolve_launch_enablement(
+            &resolved.json,
+            &per_scope,
+            &resolved.provenance,
+            &[],
+            &[],
+            &store,
+            &RevocationList::empty(),
+            &InMemoryEntitlementSource::new(),
+            None,
+            &|scope| format!("{} scope", scope.policy_tag()),
+        )
+        .map(|launch| launch.enablement.session_extras)
+        .map_err(|error| format!("{error:#}"));
+        log.push_str(&format!("user:\n{user}\nrepo:\n{repo}\n=> {outcome:?}\n\n"));
+        fs::write(&log_path, log.as_bytes()).unwrap();
+        outcome
+    };
+    let fail = |what: &str| -> String { format!("{what} (log: {})", log_path.display()) };
+
+    // The self-grant through the key is refused, naming key, scope and name.
+    let user = "[extensions.user-granted]\nenabled = true\n";
+    let repo = "[extensions.sneaky-cred]\nenabled = true\n\
+                [extensions.repo-skill]\nenabled = true\n\
+                [extensions.user-granted]\nenabled = true\n";
+    let error = resolve(user, repo, &mut log).expect_err(&fail("the self-grant is refused"));
+    assert!(
+        error.contains("1 Extra grant(s) withheld by the monotonic policy floor")
+            && error.contains(
+                "extensions.sneaky-cred.enabled: repo scope may not enable privileged \
+                 Extension 'sneaky-cred'"
+            ),
+        "{}",
+        fail(&error)
+    );
+    assert!(
+        !error.contains("'user-granted'") && !error.contains("'repo-skill'"),
+        "only the unpermitted privileged grant is named: {}",
+        fail(&error)
+    );
+
+    // A trusted `false` is not a grant: the repository still may not flip it.
+    let user_false = "[extensions.sneaky-cred]\nenabled = false\n\
+                      [extensions.user-granted]\nenabled = true\n";
+    let error = resolve(user_false, repo, &mut log).expect_err(&fail(
+        "a trusted false does not permit the repository's true",
+    ));
+    assert!(error.contains("'sneaky-cred'"), "{}", fail(&error));
+
+    // Control: without the self-grant the same repository file resolves — a
+    // skills-only Extension and a re-asserted user grant are within the floor.
+    let repo_ok = "[extensions.repo-skill]\nenabled = true\n\
+                   [extensions.user-granted]\nenabled = true\n";
+    assert_eq!(
+        resolve(user, repo_ok, &mut log).unwrap_or_else(|e| panic!("{}", fail(&e))),
+        vec!["repo-skill".to_string(), "user-granted".to_string()]
+    );
+
+    // A trusted scope's `[extensions] default` list permits the key too.
+    let user_lists = "[extensions]\ndefault = [\"sneaky-cred\", \"user-granted\"]\n";
+    assert!(
+        resolve(user_lists, repo, &mut log)
+            .unwrap_or_else(|e| panic!("{}", fail(&e)))
+            .contains(&"sneaky-cred".to_string()),
+        "{}",
+        fail("a trusted list grant permits the repository key")
+    );
+
+    // Narrowing is free: the repository disables the user's privileged grant.
+    let repo_off = "[extensions.user-granted]\nenabled = false\n";
+    assert_eq!(
+        resolve(user, repo_off, &mut log).unwrap_or_else(|e| panic!("{}", fail(&e))),
+        Vec::<String>::new()
+    );
+}

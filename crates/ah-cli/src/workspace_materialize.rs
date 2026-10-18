@@ -151,17 +151,16 @@ pub fn enabled_extension_materializers(
 ) -> Vec<ExtensionMaterializer> {
     let store = ah_extensions::DirExtensionStore::new(store_roots.to_vec());
     let mut names = std::collections::BTreeSet::new();
-    for table in ["extras", "extensions"] {
-        let Some(entries) = config.resolved_json.get(table).and_then(Value::as_object) else {
-            continue;
-        };
-        for (name, entry) in entries {
+    // The per-Extension keys (`extensions.<name>.*`), skipping the section's
+    // own reserved keys (`default`, `trust`).
+    if let Some(entries) = config.resolved_json.get("extensions").and_then(Value::as_object) {
+        for (name, entry) in ah_extensions::fragment::per_extension_entries(entries) {
             let enabled = entry.get("enabled").and_then(Value::as_bool) == Some(true);
             let disabled = entry.get("disabled").and_then(Value::as_bool) == Some(true);
             if !enabled || disabled {
                 continue;
             }
-            let key = format!("{table}.{name}.enabled");
+            let key = format!("extensions.{name}.enabled");
             let trusted = config.provenance.changes.get(&key).is_some_and(|history| {
                 history.iter().all(|(scope, _)| {
                     config.provenance.trust_tier(*scope) == ConfigScopeTier::Configured

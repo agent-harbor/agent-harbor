@@ -2594,7 +2594,7 @@ fn test_agent_settings_navigation_bounds_checking() {
 
 /// EX17 — the Extras default-set editor tab is wired into the SettingsTab cycle,
 /// renders the scope picker + enabled set, and its keybindings edit the
-/// `extras.<name>.enabled` / `extras.<name>.options.<key>` fragment projection.
+/// `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment projection.
 #[test]
 fn verify_tui_extras_settings_tab_in_cycle() {
     use ah_tui::view::HitTestRegistry;
@@ -2718,8 +2718,8 @@ fn verify_tui_extras_settings_tab_in_cycle() {
         state
             .extras
             .pending_removes
-            .contains(&"extras.figma-wireframing.enabled".to_string()),
-        "Disabling must clear the extras.<name>.enabled key (log: {log_hint})"
+            .contains(&"extensions.figma-wireframing.enabled".to_string()),
+        "Disabling must clear the extensions.<name>.enabled key (log: {log_hint})"
     );
     assert!(
         !state.extras.is_row_enabled("figma-wireframing"),
@@ -2730,17 +2730,17 @@ fn verify_tui_extras_settings_tab_in_cycle() {
     assert!(state.handle_key_event(&space, &settings));
     assert!(
         state.extras.pending_edits.contains(&(
-            "extras.figma-wireframing.enabled".to_string(),
+            "extensions.figma-wireframing.enabled".to_string(),
             "true".to_string()
         )),
-        "Re-enabling must write the extras.<name>.enabled key (log: {log_hint})"
+        "Re-enabling must write the extensions.<name>.enabled key (log: {log_hint})"
     );
     assert!(
         state.extras.pending_edits.contains(&(
-            "extras.figma-wireframing.options.project".to_string(),
+            "extensions.figma-wireframing.options.project".to_string(),
             "storefront".to_string()
         )),
-        "Re-enabling must carry the extras.<name>.options.<key> override (log: {log_hint})"
+        "Re-enabling must carry the extensions.<name>.options.<key> override (log: {log_hint})"
     );
     assert!(
         state.has_unsaved_changes,
@@ -3361,7 +3361,7 @@ async fn verify_dashboard_drives_extras_intent() {
         "Up must move the row cursor back to figma-wireframing (log: {log_hint})"
     );
     // Set an option override on the selected figma row (records the
-    // `extras.<name>.options.<key>` fragment edit).
+    // `extensions.<name>.options.<key>` fragment edit).
     assert!(state.extras.set_selected_option("project", "storefront"));
     assert!(
         state.extras.has_pending(),

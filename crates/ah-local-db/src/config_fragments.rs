@@ -241,7 +241,7 @@ impl<'a> ConfigFragmentsStore<'a> {
     ///
     /// Used by the plugin-enablement projection (EX11) so the host enablement
     /// file can be regenerated from configuration for exactly the orgs that carry
-    /// an `extras` fragment — a restart-proof, config-derived org set that needs
+    /// an `extensions` fragment — a restart-proof, config-derived org set that needs
     /// no ephemeral in-memory tracking.
     pub async fn list_org_ids_with_fragment(
         &self,

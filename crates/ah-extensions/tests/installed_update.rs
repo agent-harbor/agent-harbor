@@ -439,7 +439,7 @@ fn installed_revision_is_rebuilt_from_the_committed_record_and_fails_closed() {
         assert_eq!(
             installed_revision(
                 &extras(&|d| {
-                    d["extras"][EXTRA].as_object_mut().unwrap().remove("installed");
+                    d["extensions"][EXTRA].as_object_mut().unwrap().remove("installed");
                 }),
                 EXTRA
             )
@@ -458,7 +458,7 @@ fn installed_revision_is_rebuilt_from_the_committed_record_and_fails_closed() {
         ] {
             let result = installed_revision(
                 &extras(&|d| {
-                    d["extras"][EXTRA]["installed"].as_object_mut().unwrap().remove(missing);
+                    d["extensions"][EXTRA]["installed"].as_object_mut().unwrap().remove(missing);
                 }),
                 EXTRA,
             );
@@ -471,7 +471,7 @@ fn installed_revision_is_rebuilt_from_the_committed_record_and_fails_closed() {
         for missing in ["requests-digest", "content-digest", "revision"] {
             let result = installed_revision(
                 &extras(&|d| {
-                    d["extras"][EXTRA]["parts"]["ui-plugin"]["ui-panel"]
+                    d["extensions"][EXTRA]["parts"]["ui-plugin"]["ui-panel"]
                         .as_object_mut()
                         .unwrap()
                         .remove(missing);
@@ -486,7 +486,7 @@ fn installed_revision_is_rebuilt_from_the_committed_record_and_fails_closed() {
         }
         let unknown = installed_revision(
             &extras(&|d| {
-                d["extras"][EXTRA]["installed"]["surprise"] = json!(true);
+                d["extensions"][EXTRA]["installed"]["surprise"] = json!(true);
             }),
             EXTRA,
         );
@@ -500,7 +500,7 @@ fn installed_revision_is_rebuilt_from_the_committed_record_and_fails_closed() {
         // atomic transaction cannot produce. Refuse rather than believe half.
         let mixed = installed_revision(
             &extras(&|d| {
-                d["extras"][EXTRA]["parts"]["ui-plugin"]["ui-panel"]["revision"] =
+                d["extensions"][EXTRA]["parts"]["ui-plugin"]["ui-panel"]["revision"] =
                     json!(v2.revision());
             }),
             EXTRA,
@@ -551,7 +551,8 @@ fn an_update_decision_reads_the_persisted_record_not_a_caller_supplied_value() {
         //      record claiming that part is already at v2.
         let candidate = v2.revision_snapshot()?;
         let mut loaded = world.fragment.load()?;
-        let row = &mut loaded.fragment.document["extras"][EXTRA]["parts"]["ui-plugin"]["ui-panel"];
+        let row =
+            &mut loaded.fragment.document["extensions"][EXTRA]["parts"]["ui-plugin"]["ui-panel"];
         row["requests-digest"] = json!(candidate.parts()[&ui_key()].requests_digest());
         row["content-digest"] = json!(candidate.parts()[&ui_key()].content_digest());
         world.fragment.commit(loaded.generation, &loaded.fragment)?;
@@ -572,7 +573,7 @@ fn an_update_decision_reads_the_persisted_record_not_a_caller_supplied_value() {
 
         // And the record decides the version a refusal reports staying at.
         let mut loaded = world.fragment.load()?;
-        loaded.fragment.document["extras"][EXTRA]["installed"]["version"] = json!("0.9.9");
+        loaded.fragment.document["extensions"][EXTRA]["installed"]["version"] = json!("0.9.9");
         world.fragment.commit(loaded.generation, &loaded.fragment)?;
         let relabelled = plan(&world.fragment, &v2, &owner, &admin, &passing_checks())?;
         assert_eq!(relabelled.installed.version(), "0.9.9");

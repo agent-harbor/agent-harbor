@@ -586,7 +586,7 @@ fn e2e_wa2_extension_activation_registers_a_materializer() {
             &fixture.root,
             &[(
                 ".agents/config.toml",
-                "[extras.materializers]\nenabled = true\n",
+                "[extensions.materializers]\nenabled = true\n",
             )],
             "enable",
         )
@@ -607,7 +607,7 @@ fn e2e_wa2_extension_activation_registers_a_materializer() {
     // Enabled by the user: registered, and it runs.
     std::fs::write(
         user.ah_home().join("config.toml"),
-        "[extras.materializers]\nenabled = true\n",
+        "[extensions.materializers]\nenabled = true\n",
     )
     .expect("user config");
     fixture

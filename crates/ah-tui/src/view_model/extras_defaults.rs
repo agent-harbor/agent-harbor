@@ -7,8 +7,8 @@
 //! `tenant`/`team`/`workspace`/`repo` scope picker over a scope's enabled set, with
 //! per-scope option overrides, the EX16 disabled-badge surfacing (never silently
 //! dropping a removed Extra), and the fragment-key projection an add/remove writes
-//! into the `extras` config fragment (`extras.<name>.enabled`,
-//! `extras.<name>.options.<key>`). This is the framework-agnostic view-model the
+//! into the `extensions` config fragment (`extensions.<name>.enabled`,
+//! `extensions.<name>.options.<key>`). This is the framework-agnostic view-model the
 //! TUI Agent Settings Tab default-set editor renders; it holds no ratatui state so
 //! it is unit-testable in isolation (see the tests at the bottom).
 //!
@@ -25,7 +25,7 @@ use std::collections::BTreeMap;
 
 use crate::view_model::settings_dialog::ExtrasTabState;
 
-/// The scope a default-set edit lands in — the EX11 `extras` fragment tiers.
+/// The scope a default-set edit lands in — the EX11 `extensions` fragment tiers.
 /// Matches the REST client `ExtraOptionsScope` (`org|team|workspace|repo`); the
 /// TUI PRD calls the top tier `tenant`, the REST projection calls it `org` — the
 /// same top scope. We serialize as the REST `org` spelling for the shared client.
@@ -112,7 +112,7 @@ pub enum ExtraEntryState {
     /// The Extra was removed from the offered catalog (EX16): surfaced as a
     /// disabled badge/card with its reason + remediation, never silently dropped.
     Disabled {
-        /// Why the Extra was disabled (`extras.<name>.disabled-reason`).
+        /// Why the Extra was disabled (`extensions.<name>.disabled-reason`).
         reason: Option<String>,
         /// The remediation text/markdown to show (`remediation-file` resolved
         /// markdown when present, else the inline `remediation` string).
@@ -129,7 +129,7 @@ pub struct ExtraDefaultEntry {
     pub title: Option<String>,
     /// The enablement state (enabled, or disabled with remediation).
     pub state: ExtraEntryState,
-    /// The per-scope option overrides (`extras.<name>.options.<key>`).
+    /// The per-scope option overrides (`extensions.<name>.options.<key>`).
     pub options: BTreeMap<String, String>,
 }
 
@@ -225,25 +225,25 @@ impl ExtrasDefaultEditorState {
     }
 }
 
-/// The `extras` config-fragment key/value edits an ENABLE (add) writes at a scope:
-/// the `extras.<name>.enabled = true` key plus one `extras.<name>.options.<key>`
+/// The `extensions` config-fragment key/value edits an ENABLE (add) writes at a scope:
+/// the `extensions.<name>.enabled = true` key plus one `extensions.<name>.options.<key>`
 /// per option override. Mirrors the WebUI `setExtraDefaults({ add: [{ name,
 /// options }] })` projection — the single fragment-key write path.
 pub fn fragment_edits_for_add(
     name: &str,
     options: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
-    let mut edits = vec![(format!("extras.{name}.enabled"), "true".to_string())];
+    let mut edits = vec![(format!("extensions.{name}.enabled"), "true".to_string())];
     for (key, value) in options {
-        edits.push((format!("extras.{name}.options.{key}"), value.clone()));
+        edits.push((format!("extensions.{name}.options.{key}"), value.clone()));
     }
     edits
 }
 
-/// The `extras` fragment key a REMOVE clears — the `extras.<name>.enabled` key.
+/// The `extensions` fragment key a REMOVE clears — the `extensions.<name>.enabled` key.
 /// Mirrors the WebUI `setExtraDefaults({ remove: [name] })` projection.
 pub fn fragment_key_for_remove(name: &str) -> String {
-    format!("extras.{name}.enabled")
+    format!("extensions.{name}.enabled")
 }
 
 // =============================================================================
@@ -253,7 +253,7 @@ pub fn fragment_key_for_remove(name: &str) -> String {
 // The Extras tab loads + persists per-scope defaults against a real server the
 // same way the Teams tab loads + edits teams: through an injectable async seam
 // backed by `ah_rest_client::RestClient` in production and a fake in tests. Key
-// handling stays synchronous (it accumulates the `extras.<name>.enabled` /
+// handling stays synchronous (it accumulates the `extensions.<name>.enabled` /
 // `.options.<key>` fragment projection into `ExtrasTabState`); the async apply is
 // the pair of free functions ([`extras_refresh`] / [`perform_extras_edits`]) the
 // dashboard loop and tests drive.
@@ -399,7 +399,7 @@ impl ExtrasEdits {
 }
 
 /// Reconstruct the structured [`ExtrasEdits`] a PUT takes from the accumulated
-/// `extras.<name>.enabled` / `extras.<name>.options.<key>` fragment-key projection
+/// `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment-key projection
 /// the Extras tab keybindings produce. Adds are grouped by Extra name (first-seen
 /// order) with their option overrides; removes are the names whose `enabled` key
 /// was cleared. When a name is BOTH re-enabled and removed in the same batch (a
@@ -424,7 +424,7 @@ pub fn pending_edits_to_intent(
     }
 
     for (key, value) in pending_edits {
-        let Some(rest) = key.strip_prefix("extras.") else {
+        let Some(rest) = key.strip_prefix("extensions.") else {
             continue;
         };
         if let Some(name) = rest.strip_suffix(".enabled") {
@@ -452,7 +452,8 @@ pub fn pending_edits_to_intent(
     let added: std::collections::BTreeSet<&String> = order.iter().collect();
     let mut remove: Vec<String> = Vec::new();
     for key in pending_removes {
-        if let Some(name) = key.strip_prefix("extras.").and_then(|r| r.strip_suffix(".enabled")) {
+        if let Some(name) = key.strip_prefix("extensions.").and_then(|r| r.strip_suffix(".enabled"))
+        {
             let name = name.to_string();
             // The final re-enable supersedes an earlier remove of the same Extra.
             if !added.contains(&name) && !remove.contains(&name) {
@@ -624,15 +625,15 @@ mod tests {
     fn pending_projection_reconstructs_add_with_options_and_remove() {
         let edits = vec![
             (
-                "extras.figma-wireframing.enabled".to_string(),
+                "extensions.figma-wireframing.enabled".to_string(),
                 "true".to_string(),
             ),
             (
-                "extras.figma-wireframing.options.project".to_string(),
+                "extensions.figma-wireframing.options.project".to_string(),
                 "storefront".to_string(),
             ),
         ];
-        let removes = vec!["extras.legacy-linter.enabled".to_string()];
+        let removes = vec!["extensions.legacy-linter.enabled".to_string()];
         let intent = pending_edits_to_intent(&edits, &removes);
         assert_eq!(intent.add.len(), 1);
         assert_eq!(intent.add[0].name, "figma-wireframing");
@@ -648,10 +649,10 @@ mod tests {
         // A toggle-off-then-on records BOTH a remove and a re-enable of the same
         // Extra; the add must win so the removals-win server rule doesn't clobber it.
         let edits = vec![(
-            "extras.figma-wireframing.enabled".to_string(),
+            "extensions.figma-wireframing.enabled".to_string(),
             "true".to_string(),
         )];
-        let removes = vec!["extras.figma-wireframing.enabled".to_string()];
+        let removes = vec!["extensions.figma-wireframing.enabled".to_string()];
         let intent = pending_edits_to_intent(&edits, &removes);
         assert!(intent.remove.is_empty());
         assert_eq!(intent.add.len(), 1);
@@ -715,14 +716,14 @@ mod tests {
         assert_eq!(
             edits[0],
             (
-                "extras.figma-wireframing.enabled".to_string(),
+                "extensions.figma-wireframing.enabled".to_string(),
                 "true".to_string()
             )
         );
         assert_eq!(
             edits[1],
             (
-                "extras.figma-wireframing.options.project".to_string(),
+                "extensions.figma-wireframing.options.project".to_string(),
                 "storefront".to_string()
             )
         );
@@ -732,7 +733,7 @@ mod tests {
     fn remove_clears_the_enablement_key() {
         assert_eq!(
             fragment_key_for_remove("legacy-linter"),
-            "extras.legacy-linter.enabled"
+            "extensions.legacy-linter.enabled"
         );
     }
 

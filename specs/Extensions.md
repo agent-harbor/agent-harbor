@@ -222,6 +222,27 @@ skills = true
 The manifest stays `deny_unknown_fields`; every field above is a **known
 field** of the one superset schema — there is no second manifest format.
 
+### Reserved names
+
+An Extension's configuration keys are `extensions.<name>.*`, in the same table
+as the `[extensions]` section's own keys. The section's keys are therefore
+**reserved names** that no Extension may take:
+
+| Reserved name | The section key it would collide with                                                 |
+| ------------- | ------------------------------------------------------------------------------------- |
+| `default`     | `extensions.default`, the default-set list                                            |
+| `trust`       | `extensions.trust.*`, the install-time trust policy (`unsigned`, `require-signature`) |
+
+A name must also be one key segment, so it may not contain `.`. The manifest
+validator refuses a reserved or dotted `name` wherever a manifest is
+validated — `ah extensions add|install`, a Marketplace fetch, and the
+discovery of a built-in, which is then reported rather than listed. A
+configuration layer that writes per-Extension keys under a reserved name (a
+table at `extensions.default`, or a key under `extensions.trust` other than
+the trust policy's) does not load, and the fault names the key
+([Configuration → A layer that does not load](Configuration.md#a-layer-that-does-not-load)).
+Every key the `[extensions]` section adds later joins this list.
+
 ### One Extension, agent pieces + workspace surfaces
 
 Historically two "extensions" notions coexisted: this spec's `extension.toml`
@@ -467,9 +488,14 @@ or capabilities fail closed and are treated as capability-bearing until a
 trusted host understands them.
 
 This classification answers whether lower-trust configuration may enable the
-Extension by itself. It does **not** grant process execution, network, secrets,
-filesystem access, provider-content access, response mutation, or any other
-authority. Those decisions use a normalized **capability envelope**:
+Extension by itself: a launch refuses a privileged Extension that only an
+untrusted layer (the repository files, a workspace file not at its enrolled
+revision) enables, whether through its `[extensions] default` list or its
+`extensions.<name>.enabled` key, unless a trusted layer enables or lists it too
+(the monotonic floor; a lower-trust layer may always disable). It does **not**
+grant process execution, network, secrets, filesystem access, provider-content
+access, response mutation, or any other authority. Those decisions use a
+normalized **capability envelope**:
 
 ```text
 CapabilityRequest {
@@ -885,6 +911,9 @@ the per-task/per-role overrides, and the operational disabled-state:
    from the same merged configuration — the disabled marker is a fragment key like
    any other. Grant enforcement itself is not a post-merge clamp any more — it is
    the pins applied _during_ the merge in step 1.
+4. **The final step** (Enabled-Practices EP1) — exclusive slots, slot contracts,
+   `depends_on` and `conflicts` over the whole clamped set, explained with the
+   origins of every enablement key involved ([Slots](#slots)).
 
 Where an Extension resolves depends on its classification:
 
@@ -938,8 +967,8 @@ written at the scope the admin manages (typically org/team):
 
 The `[[options]]` schema drives the first **schema-driven form** in the
 product. Each option declares `key`, `type` (`string` | `bool` | `int` |
-`enum` | `secret-ref`), `label`, `description`, `default`, `enum` (for the
-enum type), and `required`. Option **values** are user-settable and stored as
+`enum` | `secret-ref` | `duration`), `label`, `description`, `default`, `enum`
+(for the enum type), and `required`. Option **values** are user-settable and stored as
 `extensions.<name>.options.<key>` keys in the `extensions` config fragment at the chosen
 scope, and interpolated into skills and MCP servers via `${options.<key>}`. The
 schema itself (the FORM) stays extensions-specific UI; only the stored VALUES are
@@ -972,15 +1001,19 @@ carrying it in configuration. Secrets are excluded from the reform's virtual
 files by design — the vault, not the `ah-db://` / `ah-lib://` file-reference
 store, is the only source for secret material.
 
-☐ **Planned: `duration`.** [Practice Extension Points](#planned-changes-practice-extension-points)
-adds a sixth type for options that set an interval, such as
+✓ **`duration`** ([Practice Extension Points](#planned-changes-practice-extension-points),
+Enabled-Practices EP1) is the type for options that set an interval, such as
 `agents-branch-workflow`'s `promotion-check-interval`. Its value and its
 `default` are strings in the configuration duration syntax (`45s`, `30m`, `2h`,
-`1d`; a bare number is seconds), as for
+`1d`; a bare number is seconds; one whole number and at most one unit, so
+`1h30m`, `1.5h` and `30 m` are malformed), as for
 [`notifications.slow-threshold`](Configuration.md#notifications-section). A malformed
-`default` is rejected at install-time validation and a malformed value when it is
-written; `${options.<key>}` interpolates the string as written. The schema-driven
-forms validate it as they validate `int`.
+`default` is rejected at install-time validation, naming the option, and a
+malformed value when it is written (`ah extensions options --set`, which then
+writes nothing); `${options.<key>}` interpolates the string as written. Only the
+syntax is checked: a consumer that needs a floor (a schedule's one-minute
+precision) applies it. The schema-driven forms validate it as they validate
+`int`.
 
 ## Per-Role & Sub-Agent Extensions
 
@@ -1386,12 +1419,19 @@ unfinished obligations. See [Trigger Bindings](Trigger-Bindings.md#source-adapte
 
 ## Planned Changes: Practice Extension Points
 
-☐ [Enabled Practices](Enabled-Practices.md) are delivered as Extensions. This
+[Enabled Practices](Enabled-Practices.md) are delivered as Extensions. This
 section adds the manifest fields and part kinds they need. Each part kind joins the
 closed type discriminator of
 [Type-aware plugin management](#type-aware-plugin-management), with its own
 validator, install handler and runtime handler; none of them executes code at
 install time. Every field is optional, so existing manifests remain valid.
+
+✓ Implemented by Enabled-Practices EP1: `categories`, `provides` and the slot
+registry, `depends_on`, `conflicts`, the final enablement-resolution step, the
+`duration` option type, per-scope `ah extensions enable|disable`, and built-in
+Extensions with their default enablement (`default_enabled`). ☐ Still planned:
+`[[prompt_fragments]]` (EP2), `[[schedules]]` (EP5), `[[landing_branch_rules]]`
+(EP6) and `[[persistent_agents]]` (EP11).
 
 ```toml
 # extension.toml
@@ -1450,16 +1490,16 @@ cache_lifetime = "long"               # long | short; optional, default long
 
 ### Categories
 
-`categories` is a list of presentation labels. The registered category is
+✓ `categories` is a list of presentation labels. The registered category is
 `practice`; the WebUI and TUI list `practice` Extensions in their Practices view
 and the CLI filters with `ah extensions list --category <c>`. A category grants no
-authority and changes no resolution rule. Unknown categories are rejected, so
-the set stays curated.
+authority and changes no resolution rule. Unknown categories are rejected at
+manifest validation, so the set stays curated; a list may not repeat a category.
 
 ### Slots
 
-`provides` names slots the Extension fills. A slot is registered by Agent Harbor
-with:
+✓ `provides` names slots the Extension fills. A slot is registered by Agent
+Harbor, in a closed core registry, with:
 
 - **cardinality** — `exclusive` (at most one effective provider per scope) or
   `multiple`;
@@ -1470,7 +1510,15 @@ with:
   that core validates a milestone landing branch against
   ([Enabled Practices → Branching practices](Enabled-Practices.md#branching-practices));
   `build-tool` declares none. A manifest that declares `[[landing_branch_rules]]`
-  without providing `branching-model` is rejected.
+  without providing `branching-model` is rejected (the rules arrive with EP6).
+
+The registered slots are `branching-model` and `build-tool`, both `exclusive`.
+A manifest that provides an unregistered slot is rejected at manifest
+validation. A contract option must be declared with the contract's key **and
+type**; one declared with another type fails the final step like a missing one.
+When a contract option resolves to no value (no stored value, no default),
+core reads the contract's own default (`false` for
+`publish-landing-branch-on-start`), so a provider need not repeat it.
 
 A new final step of [Enablement Resolution](#enablement-resolution), after the
 entitlement and disabled-state clamp of step 3, rejects two effective providers of an exclusive slot in one scope, and rejects a
@@ -1484,16 +1532,31 @@ configuration error reported before session launch and explained with the
 origins of both enablement keys. Core code queries "the active provider of slot
 S" and never names an Extension.
 
+An enablement key's origin names the layer the winning value came from and its
+file or source, as `ah config --explain` does — for example
+`extensions.feature-branches.enabled = true at repo scope (/src/app/.agents/config.toml)`,
+`extensions.x.enabled = true as the built-in default of ah-lib://extensions/x`,
+`--with x (launch override)`, or, for a `depends_on` Extension no layer
+enables, `extensions.x.enabled is not set at any scope`. A pinned key also names
+its pinning scope. `ah agent start` and the `ah <agent>` launchers run the step
+before any other launch side effect and refuse the launch; the server's executor
+refuses a task session whose Extension set fails it: the agent is not started,
+the session fails, and its event record carries the explained failure.
+
 ### Per-scope enable and disable
 
-`ah extensions enable <name>` and `ah extensions disable <name>` write
+✓ `ah extensions enable <name>` and `ah extensions disable <name>` write
 `extensions.<name>.enabled = true` or `false` at a scope, and `--clear` removes the
 key there. Unlike `add` and `remove`, they install, verify and purge nothing and
 never touch the disabled state. `disable` is the only command that turns off a
 built-in that is enabled by default, because only an explicit `false` overrides
-the built-in's lowest-precedence default. Both refuse a key pinned at a
-higher-precedence scope, and both refuse a write that would make the final
-resolution step above fail. They are specified in
+the built-in's lowest-precedence default. Both refuse a key pinned by a more
+foundational scope than the one written — a pin masks the key out of every layer
+above the pinning one, so the written value could never take effect — naming the
+pinning scope. Both refuse a write that would make the final resolution step
+above fail; a failure the configuration already had before the write does not
+refuse it, so a broken configuration can be repaired one key at a time. They are
+specified in
 [CLI → Extensions → Planned Changes: Enabled Practices](CLI/extensions.md#planned-changes-enabled-practices).
 
 ### `[[prompt_fragments]]`
@@ -1567,8 +1630,34 @@ entitlement all retire owned resources through that one path.
 
 ### Built-in Extensions
 
-Agent Harbor ships Extensions inside ah-lib under `ah-lib/extensions/<name>/`
+✓ Agent Harbor ships Extensions inside ah-lib under `ah-lib/extensions/<name>/`
 (`extension.toml` plus payload), addressable as `ah-lib://extensions/<name>` and
 replaceable through the ah-lib overlay chain. Built-ins are installed by default;
 each declares its default enablement, which is the lowest-precedence value of its
 `extensions.<name>.enabled` key and is overridden and pinned like any other.
+
+- **Resolution.** A built-in is a directory, resolved whole from one tier of the
+  chain: the overlay's `extensions/<name>/`, else the base's, else the copy
+  compiled into the binary (written once to a content-addressed directory under
+  `$AH_HOME/cache/builtin-extensions/` when its payload is needed). One tier's
+  manifest never describes another tier's payload. The chain is the one the
+  configuration's **trusted** layers select: `ah-lib.path` and
+  `ah-lib.overlay-path` from an untrusted layer (the in-tree repository files, a
+  workspace file not at its enrolled revision) are ignored for built-ins, so a
+  cloned repository cannot substitute one. The REST server resolves the packaged
+  or embedded chain.
+- **Installed by default.** A built-in answers for its name wherever an installed
+  Extension does — `info`, `options`, `enable`, launches and the server's task
+  materialization — without `ah extensions add`. An Extension installed into the
+  store under the same name shadows the built-in and its default.
+- **Default enablement.** A built-in's manifest declares it with
+  `default_enabled = true | false` (absent: no default). The declared values form
+  one configuration layer at the lowest precedence of all, below the system
+  scope ([Configuration → Layers](Configuration.md#configuration-layers-and-precedence)),
+  which `ah config extensions.<name>.enabled --explain` reports as the
+  `built-in` layer. Only a built-in may declare `default_enabled`: the store
+  refuses to install a manifest that does, rather than ignore it, because an
+  installed Extension is enabled by configuration alone.
+- A built-in whose manifest is missing, ambiguous, invalid, reserved or named
+  differently from its directory is left out and reported by
+  `ah extensions list`.

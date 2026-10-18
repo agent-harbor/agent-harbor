@@ -33,6 +33,7 @@
 
 pub mod active_proxy;
 pub mod audit;
+pub mod builtin;
 pub mod capability;
 pub mod enablement;
 pub mod entitlement;
@@ -53,6 +54,7 @@ pub mod revocation;
 pub mod role;
 pub mod runtime_grant_projection;
 pub mod schema;
+pub mod slots;
 pub mod store;
 pub mod update;
 pub mod update_policy;

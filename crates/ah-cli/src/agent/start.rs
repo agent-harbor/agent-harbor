@@ -6062,6 +6062,13 @@ impl AgentStartArgs {
             return Ok(());
         }
 
+        // Enabled-Practices EP1: an Extension enablement that fails the final
+        // resolution step (two providers of an exclusive slot, a missing
+        // contract option, `depends_on`, `conflicts`) is a configuration error
+        // reported before any session side effect. See
+        // `enforce_extension_enablement_gate`.
+        self.enforce_extension_enablement_gate()?;
+
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
         // recorder-environment scrubbing can create state that a re-exec would
@@ -8808,12 +8815,12 @@ impl AgentStartArgs {
         )>,
     > {
         use crate::agent::extras_entitlement;
-        use crate::agent::extras_launch::{self, DirExtraStore};
+        use crate::agent::extras_launch;
         use ah_extras::RevocationList;
         use ah_extras::fragment::enabled_flags;
 
         // Load the merged configuration. Its `extras` subtree is the EX11 key
-        // model (`extras.<name>.enabled` / `.disabled` / `.options`) the EX12
+        // model (`extensions.<name>.enabled` / `.disabled` / `.options`) the EX12
         // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
         // must not break a launch that uses no Extras.
@@ -8836,9 +8843,9 @@ impl AgentStartArgs {
             crate::extras_resolve::layered_default_contributions(&config_result.provenance);
 
         // Strict no-op only when there is genuinely nothing to resolve: no
-        // `[extensions] default` array at any scope, no merged `extras.<name>.enabled`
+        // `[extensions] default` array at any scope, no merged `extensions.<name>.enabled`
         // key, and no `--with`. (A merged `enabled` key alone — e.g. from a
-        // database `extras` fragment — is now a live launch, off the floor array.)
+        // database `extensions` fragment — is now a live launch, off the floor array.)
         let has_enabled_keys = !enabled_flags(&config_result.resolved_json).is_empty();
         if per_scope.is_empty() && self.with_extras.is_empty() && !has_enabled_keys {
             return Ok(None);
@@ -8853,7 +8860,10 @@ impl AgentStartArgs {
             .transpose()
             .context("loading Extra revocation list")?
             .unwrap_or_default();
-        let store = DirExtraStore::new(store_roots);
+        // Installed Extensions, with the built-ins of the trusted ah-lib chain
+        // beneath them ("installed by default", Enabled-Practices EP1).
+        let store = crate::extras_resolve::resolution_store_over(&config_result, store_roots);
+        let describe_scope = crate::extras_resolve::scope_describer(&config_result);
 
         // EX9: the paid-Extra entitlement source. Production selects the platform
         // entitlement endpoint client (`GET /api/v1/orgs/:org/entitlements/:sku`,
@@ -8871,7 +8881,7 @@ impl AgentStartArgs {
         let org = extras_entitlement::platform_org_from_env();
 
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
-        // resolver over the merged `extras` fragment (union base +
+        // resolver over the merged `extensions` fragment (union base +
         // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
         // routing), with the file `[extensions] default` array bridged into the key
         // model under the monotonic floor.
@@ -8885,7 +8895,9 @@ impl AgentStartArgs {
             &revocations,
             &entitlement_source,
             org.as_deref(),
+            &describe_scope,
         )?;
+        drop(describe_scope);
 
         for exclusion in &launch.enablement.disabled {
             tracing::info!(
@@ -8908,6 +8920,30 @@ impl AgentStartArgs {
             launch.resolved,
             launch.merged,
         )))
+    }
+
+    /// Refuse a launch whose Extension enablement fails the **final
+    /// enablement-resolution step** (`specs/Extensions.md` §"Slots"), before
+    /// argument validation and every side effect of the launch.
+    ///
+    /// The whole launch resolution ([`Self::resolve_effective_extras`]) runs
+    /// here and again where the Extensions are materialized; only a
+    /// [`crate::agent::extras_launch::FinalStepRefusal`] is acted on here, so
+    /// every other resolution failure (a withheld privileged grant, a missing
+    /// or revoked Extension, a refused paid SKU) keeps the place in the launch
+    /// it always had. A Direct API launch never reaches this: the remote server
+    /// resolves its own configuration.
+    fn enforce_extension_enablement_gate(&self) -> anyhow::Result<()> {
+        match self.resolve_effective_extras() {
+            Err(error)
+                if error
+                    .downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>()
+                    .is_some() =>
+            {
+                Err(error)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
@@ -8938,7 +8974,7 @@ impl AgentStartArgs {
 
         // EX12/EX13: the per-Extra option override map threaded into the remote
         // translator — the SAME map the local seam builds (stored per-scope
-        // `extras.<name>.options.<key>` values from the merged fragment with the
+        // `extensions.<name>.options.<key>` values from the merged fragment with the
         // per-task `--with name:key=value` overrides layered on top) — so the
         // remote executor materializes exactly the interpolated `${options.<key>}`
         // artifacts the local executor would, not just the manifest defaults.
@@ -9006,7 +9042,7 @@ impl AgentStartArgs {
         }
 
         // Resolve the effective Extra set (fail-closed) through the EX12 enablement
-        // resolver over the merged `extras` fragment + `--with`/`--without`. `None`
+        // resolver over the merged `extensions` fragment + `--with`/`--without`. `None`
         // ⇒ strict no-op (no Extras configured/requested). `merged` is the resolved
         // fragment (with the file-array bridge overlaid) — the source of the stored
         // per-extra `options` values threaded into materialization.
@@ -9036,7 +9072,7 @@ impl AgentStartArgs {
         let root = config.working_dir.clone();
 
         // EX12/EX13: the per-Extra option override map threaded into the
-        // translator — the stored per-scope `extras.<name>.options.<key>` values
+        // translator — the stored per-scope `extensions.<name>.options.<key>` values
         // from the merged fragment with the per-task `--with name:key=value`
         // overrides layered on top — so an operator-selected option value reaches
         // the materialized skill / MCP artifact via `${options.<key>}`.
@@ -9136,13 +9172,18 @@ impl AgentStartArgs {
 
         // Load the merged config to read the role config sources. A load hiccup with
         // no CLI role flags is a strict no-op.
+        let mut loaded_config = None;
         let (session_loop_roles, review_agents) = {
             let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
             match crate::config::load_config(repo_path.as_deref(), None, None) {
-                Ok(result) => (
-                    crate::role_extras::session_loop_roles_from_json(&result.resolved_json),
-                    crate::role_extras::review_agents_from_json(&result.resolved_json),
-                ),
+                Ok(result) => {
+                    let roles = (
+                        crate::role_extras::session_loop_roles_from_json(&result.resolved_json),
+                        crate::role_extras::review_agents_from_json(&result.resolved_json),
+                    );
+                    loaded_config = Some(result);
+                    roles
+                }
                 Err(error) => {
                     if self.role_with_extras.is_empty() && self.role_without_extras.is_empty() {
                         return;
@@ -9179,7 +9220,15 @@ impl AgentStartArgs {
 
         // Classify an Extra by loading its manifest from the store (an unresolvable
         // name is treated conservatively as session-affecting, matching the resolver).
-        let store = DirExtraStore::new(self.extras_store_roots());
+        // The built-in Extensions resolve beneath the installed ones, through the
+        // ah-lib chain the loaded configuration's trusted layers select.
+        let store: Box<dyn ah_extras::store::ExtensionStore> = match &loaded_config {
+            Some(config) => Box::new(crate::extras_resolve::resolution_store_over(
+                config,
+                self.extras_store_roots(),
+            )),
+            None => Box::new(DirExtraStore::new(self.extras_store_roots())),
+        };
         let facts = |name: &str| -> Option<ExtraFacts> {
             let dir = store.extra_dir(name)?;
             let extra = load_extra(&dir).ok()?;
@@ -9216,7 +9265,7 @@ impl AgentStartArgs {
             match extras_launch::materialize_role_extras(
                 role,
                 &out.effective,
-                &store,
+                store.as_ref(),
                 agent_software,
                 version,
                 option_overrides,

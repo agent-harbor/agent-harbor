@@ -85,6 +85,9 @@ export type OptionValidationErrors = Record<string, string>;
  * - a `bool` value must be `'true'`/`'false'`;
  * - an `int` value must parse as an integer;
  * - an `enum` value must be one of the declared allowed values;
+ * - a `duration` value must be in the configuration duration syntax: a whole
+ *   number followed by at most one of `s`, `m`, `h`, `d` (a bare number is
+ *   seconds), as the Rust validator accepts (`ah_config_types::duration`);
  * - a `required` option with neither a provided value nor a declared default is
  *   rejected as missing.
  *
@@ -129,6 +132,11 @@ export function validateExtraOptions(
       case 'enum':
         if (!(opt.enum ?? []).includes(provided)) {
           errors[opt.key] = `option '${opt.key}' must be one of [${(opt.enum ?? []).join(', ')}]`;
+        }
+        break;
+      case 'duration':
+        if (!/^\d+[smhd]?$/.test(provided.trim())) {
+          errors[opt.key] = `option '${opt.key}' must be a duration such as 45s, 30m, 2h or 1d`;
         }
         break;
       case 'string':

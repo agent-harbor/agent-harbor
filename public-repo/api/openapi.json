@@ -2678,7 +2678,7 @@
       },
       "ConfigReloadDisabledEntry": {
         "type": "object",
-        "description": "A `removed` in-use Extra transitioned to the disabled state by the reload\n(EX15 provides the transition; EX16 completes remediation rendering). The\nenabling `extras.<name>.enabled` key is retained; the pinned\n`extras.<name>.disabled` marker shadows it as the fail-safe.",
+        "description": "A `removed` in-use Extra transitioned to the disabled state by the reload\n(EX15 provides the transition; EX16 completes remediation rendering). The\nenabling `extensions.<name>.enabled` key is retained; the pinned\n`extensions.<name>.disabled` marker shadows it as the fail-safe.",
         "required": [
           "name"
         ],
@@ -2692,21 +2692,21 @@
               "string",
               "null"
             ],
-            "description": "The disabled reason (`extras.<name>.disabled-reason`), when set."
+            "description": "The disabled reason (`extensions.<name>.disabled-reason`), when set."
           },
           "remediation": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The inline admin remediation message (`extras.<name>.remediation`), when\nset (EX16)."
+            "description": "The inline admin remediation message (`extensions.<name>.remediation`), when\nset (EX16)."
           },
           "remediationFile": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The admin remediation file reference (`extras.<name>.remediation-file`),\nwhen set (EX16)."
+            "description": "The admin remediation file reference (`extensions.<name>.remediation-file`),\nwhen set (EX16)."
           }
         }
       },
@@ -5666,18 +5666,18 @@
               "string",
               "null"
             ],
-            "description": "Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled."
+            "description": "Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled."
           },
           "name": {
             "type": "string",
-            "description": "The Extra name (the `extras.<name>` key segment)."
+            "description": "The Extra name (the `extensions.<name>` key segment)."
           },
           "options": {
             "type": [
               "object",
               "null"
             ],
-            "description": "The Extra's stored option overrides at the scope this entry belongs to\n(`extras.<name>.options.<key>`).",
+            "description": "The Extra's stored option overrides at the scope this entry belongs to\n(`extensions.<name>.options.<key>`).",
             "additionalProperties": {
               "type": "string"
             },
@@ -5690,21 +5690,21 @@
               "string",
               "null"
             ],
-            "description": "The inline remediation message string (`extras.<name>.remediation`)."
+            "description": "The inline remediation message string (`extensions.<name>.remediation`)."
           },
           "remediationFile": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The remediation file reference (`extras.<name>.remediation-file`)."
+            "description": "The remediation file reference (`extensions.<name>.remediation-file`)."
           },
           "remediationMarkdown": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The pre-rendered remediation markdown (`extras.<name>.disabled-md`), when\nthe server resolved it."
+            "description": "The pre-rendered remediation markdown (`extensions.<name>.disabled-md`), when\nthe server resolved it."
           },
           "state": {
             "$ref": "#/components/schemas/ExtraEnablementState",
@@ -15936,7 +15936,7 @@
       },
       "SetExtraDefaultsRequest": {
         "type": "object",
-        "description": "Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a\nscope's enabled set (removals win). Each `add` entry is the structured\n[`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the\nper-scope `extras.<name>.options.<key>` overrides in one write. Mirrors the\nTS `SetExtraDefaultsRequest`.",
+        "description": "Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a\nscope's enabled set (removals win). Each `add` entry is the structured\n[`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the\nper-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the\nTS `SetExtraDefaultsRequest`.",
         "required": [
           "scope"
         ],

@@ -418,7 +418,7 @@ pub async fn explain(
 
 /// Where the layer a resolution loaded at `scope` came from, when it has a
 /// location: a file path, or the workspace file's source origin.
-fn layer_origin(
+pub(crate) fn layer_origin(
     resolved: &crate::config::ConfigResult,
     scope: config_core::Scope,
 ) -> Option<String> {
@@ -436,8 +436,20 @@ fn layer_origin(
             .and_then(|workspace| workspace.source.layer())
             .map(|layer| layer.origin.clone()),
         Scope::DbWorkspace => resolved.db_workspace.as_ref().map(|layer| layer.origin()),
+        Scope::BuiltIn => builtin_defaults_origin(resolved),
         Scope::DbOrg | Scope::DbTeam | Scope::DbRepo | Scope::Env | Scope::Flags => None,
     }
+}
+
+/// Where the built-in defaults layer came from: the built-in Extensions that
+/// declared a default enablement, each with its `ah-lib://` reference and the
+/// overlay-chain tier it resolved from.
+fn builtin_defaults_origin(resolved: &crate::config::ConfigResult) -> Option<String> {
+    (!resolved.builtin_defaults.is_empty()).then(|| {
+        let listed: Vec<&str> =
+            resolved.builtin_defaults.iter().map(|(_, origin)| origin.as_str()).collect();
+        format!("built-in Extension defaults: {}", listed.join(", "))
+    })
 }
 
 /// The workspace configuration source and every layer's location and load
@@ -466,6 +478,10 @@ fn render_configuration_sources(resolved: &crate::config::ConfigResult) -> Strin
                     resolved.provenance.trust_tier(Scope::WorkspaceFile)
                 ),
                 (Scope::WorkspaceFile, None) => "(no workspace file loaded)".to_string(),
+                (Scope::BuiltIn, Some(origin)) => format!("{origin} (loaded)"),
+                (Scope::BuiltIn, None) => {
+                    "(no built-in Extension declares a default enablement)".to_string()
+                }
                 (Scope::DbWorkspace, _) => match &resolved.db_workspace {
                     Some(layer) => layer.describe(),
                     None => {
@@ -1120,6 +1136,7 @@ fn print_json_with_provenance(
 
 fn format_scope(scope: config_core::Scope) -> &'static str {
     match scope {
+        config_core::Scope::BuiltIn => "built-in",
         config_core::Scope::System => "system",
         config_core::Scope::DbOrg => "db-org",
         config_core::Scope::DbTeam => "db-team",

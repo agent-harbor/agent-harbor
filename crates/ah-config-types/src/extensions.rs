@@ -13,11 +13,21 @@
 //! The section is read only as `[extensions]`. The pre-rebrand `[extras]`
 //! spelling is **not** an alias for it: the Extensions campaign is a clean break
 //! for this section (`milestones/2026-09-25-Extensions.milestones.org`,
-//! "backwards compatibility for [extras] is explicitly not required"), so an
-//! `[extras] default` or `[extras.trust]` table in a config file configures
-//! nothing here. The per-Extension `extras.<name>.*` enablement keys and the
-//! `extras` database fragment are a separate namespace, renamed by
-//! Enabled-Practices EP1.
+//! "backwards compatibility for [extras] is explicitly not required"). Every key
+//! under `[extras]` — the section keys and the per-Extension
+//! `extras.<name>.*` keys alike — is a retired key that makes its layer fail to
+//! load, naming the `extensions.*` replacement (`config-core`'s loader).
+//!
+//! # The section shares its namespace with the per-Extension keys
+//!
+//! Since Enabled-Practices EP1 the per-Extension keys live directly under the
+//! same table: `extensions.<name>.enabled`, `extensions.<name>.options.<key>`,
+//! … So the section's own keys ([`RESERVED_EXTENSION_NAMES`]: `default` and
+//! `trust`) are names no Extension may take — an Extension named `default`
+//! would put its enablement at `extensions.default.enabled`, where the
+//! `default` array lives. The manifest validator refuses such a name at
+//! install time, and [`reserved_name_faults`] reports a layer that writes
+//! per-Extension keys under a reserved name.
 //!
 //! ```toml
 //! # .agents/config.toml (repo scope) — applies to every workspace including
@@ -38,6 +48,60 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// The keys the `[extensions]` section itself owns, which therefore cannot be
+/// Extension names (`specs/Extensions.md` §"Reserved names").
+///
+/// Every field of [`ExtensionsConfig`] is listed here (by its TOML spelling);
+/// `test_reserved_names_cover_every_section_field` fails when a field is added
+/// to the section without reserving its name.
+pub const RESERVED_EXTENSION_NAMES: &[&str] = &["default", "trust"];
+
+/// Whether `name` is one of the [`RESERVED_EXTENSION_NAMES`].
+///
+/// Exact, case-sensitive match: Extension names are lowercase registry
+/// components, and the configuration keys they become are case-sensitive.
+pub fn is_reserved_extension_name(name: &str) -> bool {
+    RESERVED_EXTENSION_NAMES.contains(&name)
+}
+
+/// The keys the reserved `[extensions.trust]` table may hold
+/// ([`ExtensionsTrustConfig`]'s fields, by their TOML spelling).
+const TRUST_KEYS: &[&str] = &["unsigned", "require-signature"];
+
+/// Faults for a configuration layer document (`json`, the layer as JSON) that
+/// uses a reserved section key as an Extension's per-Extension key namespace:
+/// a table at `extensions.default` (whose value is the default-set array), or
+/// a key under `extensions.trust` that is not one of the trust policy's keys
+/// (`extensions.trust.enabled`, `extensions.trust.options`, …).
+///
+/// Each fault is `(dotted key, problem)` and never quotes a value, so the
+/// loader can report it through its value-free layer diagnostics.
+pub fn reserved_name_faults(json: &serde_json::Value) -> Vec<(String, String)> {
+    let Some(section) = json.get("extensions").and_then(|value| value.as_object()) else {
+        return Vec::new();
+    };
+    let mut faults = Vec::new();
+    if section.get("default").is_some_and(|value| value.is_object()) {
+        faults.push((
+            "extensions.default".to_string(),
+            "`default` is the [extensions] default-set list and a reserved name; no Extension \
+             may be named `default`"
+                .to_string(),
+        ));
+    }
+    if let Some(trust) = section.get("trust").and_then(|value| value.as_object()) {
+        for key in trust.keys().filter(|key| !TRUST_KEYS.contains(&key.as_str())) {
+            faults.push((
+                format!("extensions.trust.{key}"),
+                "`trust` is the [extensions.trust] install policy and a reserved name; no \
+                 Extension may be named `trust`"
+                    .to_string(),
+            ));
+        }
+    }
+    faults
+}
 
 /// Canonical filename for an Extension manifest (`specs/Extensions.md`
 /// §"The Extension Model").
@@ -254,6 +318,61 @@ require-signature = true
         let trust = config.trust().expect("trust section present");
         assert_eq!(trust.unsigned, Some(UnsignedTrustPolicy::Refuse));
         assert_eq!(trust.require_signature, Some(true));
+    }
+
+    /// Every key the section serializes is reserved, so adding a field to
+    /// [`ExtensionsConfig`] or [`ExtensionsTrustConfig`] without reserving it
+    /// fails here rather than letting an Extension take that name.
+    #[test]
+    fn test_reserved_names_cover_every_section_field() {
+        let full = ExtensionsConfig {
+            default: Some(vec!["a".to_string()]),
+            trust: Some(ExtensionsTrustConfig {
+                unsigned: Some(UnsignedTrustPolicy::Refuse),
+                require_signature: Some(true),
+            }),
+        };
+        let section = serde_json::to_value(&full).unwrap();
+        let mut section_keys: Vec<&str> =
+            section.as_object().unwrap().keys().map(String::as_str).collect();
+        section_keys.sort_unstable();
+        let mut reserved = RESERVED_EXTENSION_NAMES.to_vec();
+        reserved.sort_unstable();
+        assert_eq!(section_keys, reserved);
+        let mut trust_keys: Vec<&str> =
+            section["trust"].as_object().unwrap().keys().map(String::as_str).collect();
+        trust_keys.sort_unstable();
+        let mut expected = TRUST_KEYS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(trust_keys, expected);
+        assert!(is_reserved_extension_name("default"));
+        assert!(is_reserved_extension_name("trust"));
+        assert!(!is_reserved_extension_name("Default"));
+        assert!(!is_reserved_extension_name("defaults"));
+    }
+
+    #[test]
+    fn test_reserved_name_faults_flag_per_extension_keys_under_reserved_names() {
+        let ok = serde_json::json!({ "extensions": {
+            "default": ["a"],
+            "trust": { "unsigned": "warn", "require-signature": false },
+            "figma": { "enabled": true }
+        }});
+        assert!(reserved_name_faults(&ok).is_empty());
+        let bad = serde_json::json!({ "extensions": {
+            "default": { "enabled": true },
+            "trust": { "unsigned": "warn", "enabled": true, "options": { "k": "v" } }
+        }});
+        let faults: Vec<String> = reserved_name_faults(&bad).into_iter().map(|f| f.0).collect();
+        assert_eq!(
+            faults,
+            vec![
+                "extensions.default".to_string(),
+                "extensions.trust.enabled".to_string(),
+                "extensions.trust.options".to_string()
+            ]
+        );
+        assert!(reserved_name_faults(&serde_json::json!({})).is_empty());
     }
 
     #[test]

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! EX11 verification: the supervised host's plugin enablement file is a
-//! read-only **projection** of the merged `extras` fragment, regenerated from
-//! configuration on reload. Enabling a plugin sets `extras.<name>.enabled` in
+//! read-only **projection** of the merged `extensions` fragment, regenerated from
+//! configuration on reload. Enabling a plugin sets `extensions.<name>.enabled` in
 //! the durable fragment; after a simulated restart that empties the in-memory
 //! registry, the projection rehydrates the enabled set FROM configuration — it
 //! is no longer lost as with the old ephemeral in-memory map.
@@ -39,8 +39,8 @@ async fn verify_enablement_projection_survives_restart() {
     let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
     let org = "11111111-1111-1111-1111-111111111111".to_string();
 
-    // Enabling a plugin is a CONFIGURATION write: it sets `extras.beacon.enabled`
-    // in the org's `extras` fragment.
+    // Enabling a plugin is a CONFIGURATION write: it sets `extensions.beacon.enabled`
+    // in the org's `extensions` fragment.
     set_plugin_enabled_in_config(&db, &org, "beacon", true)
         .await
         .expect("enable in config");

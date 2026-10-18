@@ -385,6 +385,52 @@ pub struct ConfigResult {
     /// database, or the server sessions would run on) and what came of reading
     /// it. `None` when the workspace has no enrolled identity.
     pub db_workspace: Option<crate::workspace_db_layer::DbWorkspaceLayer>,
+    /// The built-in Extensions whose declared default enablement this
+    /// resolution merged at [`config_core::Scope::BuiltIn`], as
+    /// `(name, "ah-lib://extensions/<name> (<tier>)")` in name order. Empty
+    /// when no built-in declares a default (or every one is shadowed by an
+    /// installed Extension of its name). Reported by `ah config --explain`.
+    pub builtin_defaults: Vec<(String, String)>,
+}
+
+/// The default-enablement layer of the built-in Extensions for a resolution
+/// already made without it (`specs/Extensions.md` §"Built-in Extensions"):
+/// the built-ins resolve through the ah-lib chain that resolution's trusted
+/// layers select, and an Extension installed in the store under a built-in's
+/// name shadows it.
+fn builtin_defaults_layer(first: &ConfigResult) -> Option<(InjectedLayer, Vec<(String, String)>)> {
+    let ah_lib = crate::extras_resolve::builtin_ah_lib(&first.resolved_json, &first.provenance);
+    let catalog = ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib);
+    for problem in catalog.problems() {
+        tracing::warn!(target: "ah::extensions", "{problem}");
+    }
+    // `extensions_store_roots` needs a configuration directory; without one
+    // nothing is installed, so nothing shadows a built-in.
+    let roots = if ah_core::ah_base_config_dir().is_some() {
+        ah_extensions::store::extensions_store_roots()
+    } else {
+        Vec::new()
+    };
+    let installed = ah_extensions::store::DirExtensionStore::new(roots);
+    let layer = catalog.default_enablement_layer(&installed)?;
+    let contributed = layer
+        .json
+        .get("extensions")
+        .and_then(|e| e.as_object())
+        .map(|names| {
+            names
+                .keys()
+                .filter_map(|name| catalog.get(name))
+                .map(|entry| {
+                    (
+                        entry.name.clone(),
+                        format!("{} ({})", entry.reference(), entry.tier.label()),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Some((layer, contributed))
 }
 
 /// The workspace a configuration resolution ran in, and its selected
@@ -611,21 +657,37 @@ pub fn load_config_in_workspace(
         injected,
         workspace.clone(),
     )?;
-    let Some(selection) = crate::workspace_db_layer::select(&first) else {
-        return Ok(first);
-    };
-    if selection.injected.is_empty() && selection.workspace.is_none() {
+    // The built-in Extensions' default enablement (Enabled-Practices EP1) is a
+    // layer of its own, below every configured scope. Which ah-lib supplies
+    // the built-ins is configuration too, so it is chosen from `first`.
+    let builtin = builtin_defaults_layer(&first);
+    let selection = crate::workspace_db_layer::select(&first);
+    let db_changes = selection
+        .as_ref()
+        .is_some_and(|selection| !selection.injected.is_empty() || selection.workspace.is_some());
+    if builtin.is_none() && !db_changes {
         return Ok(ConfigResult {
-            db_workspace: Some(selection.layer),
+            db_workspace: selection.map(|selection| selection.layer),
             ..first
         });
     }
     let mut layers = injected.to_vec();
-    layers.extend(selection.injected);
-    let workspace = selection.workspace.or(workspace);
+    let mut builtin_defaults = Vec::new();
+    if let Some((layer, contributed)) = builtin {
+        layers.push(layer);
+        builtin_defaults = contributed;
+    }
+    let (db_workspace, workspace) = match selection {
+        Some(selection) => {
+            layers.extend(selection.injected);
+            (Some(selection.layer), selection.workspace.or(workspace))
+        }
+        None => (None, workspace),
+    };
     let second = resolve_layers(repo_path, cli_config, cli_overrides, &layers, workspace)?;
     Ok(ConfigResult {
-        db_workspace: Some(selection.layer),
+        db_workspace,
+        builtin_defaults,
         ..second
     })
 }
@@ -744,6 +806,7 @@ fn resolve_layers(
         sandbox_clamp,
         workspace,
         db_workspace: None,
+        builtin_defaults: Vec::new(),
         effective,
     })
 }

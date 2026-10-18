@@ -2,7 +2,12 @@
 
 <!-- cspell:words fixpoint -->
 
-> **Status:** ☐ Proposed practices delivered as Extensions; not implemented.
+> **Status:** ☐ Proposed practices delivered as Extensions. ✓ The practice
+> model's extension points in manifests and enablement are implemented
+> (milestone EP1: categories, slots, `depends_on`/`conflicts`, the final
+> enablement step, `duration` options, built-in Extensions,
+> `ah extensions enable|disable` and `list --category`); the consuming
+> subsystems below are not.
 
 ## Overview
 
@@ -69,19 +74,20 @@ separate store. The same Extension remains visible in the general Extensions lis
 The CLI equivalent is `ah extensions list --category practice`, the
 `ah extensions enable|disable` commands that write one scope's enablement key, and
 the existing `ah extensions options` command. `list --category`, `enable` and
-`disable` are planned with this view; see
+`disable` are implemented (EP1) and write the configuration files (user,
+repository, repository-user); the view itself and its database-scope toggles
+are planned (EP4). See
 [CLI → Extensions → Planned Changes: Enabled Practices](CLI/extensions.md#planned-changes-enabled-practices).
 
 ### Where the WebUI writes
 
 The WebUI writes the database-backed workspace and repository configuration
 scopes. The configuration engine merges any database layer it is given at that
-layer's precedence position, but session configuration resolution does not
-select either layer yet: today only the Extensions defaults endpoint selects
-them, the server's session paths inject only the org layer, and the client
-injects none. Wiring the workspace layer and client-side injection is planned in
-[Configuration → Planned Changes: Workspace Sources and Shared Execution Profiles](Configuration.md#planned-changes-workspace-sources-and-shared-execution-profiles);
-selecting the repository layer is planned with practice enablement. The WebUI
+layer's precedence position. A session's configuration resolution selects its
+workspace's layer (by the workspace identity the task names) and its
+repository's layer (by the catalog repository its task runs in, recorded on the
+session), and the client merges an enrolled workspace's layer
+([Configuration → Configuration Layers and Precedence](Configuration.md#configuration-layers-and-precedence)). The WebUI
 never edits a repository's committed `.agents/config.toml`; that file is written by
 `ah repo init` and by people, and is reviewed like other source. The TUI settings
 dialog continues to write the file scopes it already supports (user, project,
@@ -98,7 +104,7 @@ and before any session launch; the Practices view offers to switch rather than
 add. A switch writes `enabled = true` for the new provider and `enabled = false`
 for the displaced provider at the same scope, in one write, so the displaced
 provider stays off there even when a lower-precedence scope or its built-in default
-enables it. A switch that needs a key pinned at a higher-precedence scope is
+enables it. A switch that needs a key pinned by a more foundational scope is
 refused with the pinning scope named. No provider for a slot is valid and means
 "no practice of this kind".
 

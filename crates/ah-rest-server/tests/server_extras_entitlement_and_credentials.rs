@@ -45,6 +45,7 @@ static ORG_SCOPE: std::sync::LazyLock<ah_local_db::SessionConfigScope> =
         org_id: ORG.to_string(),
         team_id: None,
         workspace_uid: None,
+        repo_key: None,
     });
 const PAID_SKU: &str = "extra-figma-pro";
 
@@ -109,7 +110,7 @@ fn files_containing(root: &Path, needle: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Seed the org `extras` fragment `document` (the merged EX11 key model the
+/// Seed the org `extensions` fragment `document` (the merged EX11 key model the
 /// resolver reads).
 async fn seed_fragment(db: &Database, document: serde_json::Value) {
     let store_fragments = ConfigFragmentsStore::new(db.pool());
@@ -140,7 +141,7 @@ async fn verify_server_extras_entitlement_gates_paid() {
     // Enable the paid Extra in the org fragment.
     seed_fragment(
         &db,
-        serde_json::json!({ "extras": { "figma-pro": { "enabled": true } } }),
+        serde_json::json!({ "extensions": { "figma-pro": { "enabled": true } } }),
     )
     .await;
 
@@ -238,7 +239,7 @@ async fn verify_server_extras_materializes_credentials() {
     seed_fragment(
         &db,
         serde_json::json!({
-            "extras": {
+            "extensions": {
                 "credmcp": {
                     "enabled": true,
                     "options": { "api_key": reference }
@@ -377,7 +378,7 @@ async fn verify_paid_entitlement_check_does_not_block_the_runtime() {
     let db = Database::open_in_memory().await.expect("db");
     seed_fragment(
         &db,
-        serde_json::json!({ "extras": { "figma-pro": { "enabled": true } } }),
+        serde_json::json!({ "extensions": { "figma-pro": { "enabled": true } } }),
     )
     .await;
 

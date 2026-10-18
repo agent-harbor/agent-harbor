@@ -3795,15 +3795,20 @@ impl TaskExecutor {
 
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a failure
-    /// is logged and never fails the task (no credentials are injected here).
+    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a
+    /// materialization failure is logged and never fails the task (no
+    /// credentials are injected here) — with one exception: an Extension set
+    /// that fails the **final enablement-resolution step** is a configuration
+    /// error that refuses the session's launch (`specs/Extensions.md`
+    /// §"Slots"; Enabled-Practices EP1), returned as `Err` with the explained
+    /// failure.
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
         request: &ah_rest_api_contract::ExtrasRequest,
-    ) {
+    ) -> Result<()> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
@@ -3822,6 +3827,7 @@ impl TaskExecutor {
                 org_id: org_id.clone(),
                 team_id: None,
                 workspace_uid: None,
+                repo_key: None,
             },
             Err(error) => {
                 warn!(
@@ -3834,12 +3840,19 @@ impl TaskExecutor {
                     org_id: org_id.clone(),
                     team_id: None,
                     workspace_uid: None,
+                    repo_key: None,
                 }
             }
         };
         let agent = internal_session.session.agent.agent.software;
         let version = agent.extra_translation_capability().verified_version.to_string();
-        let store = ah_extras::store::DirExtraStore::new(ah_extras::store::extras_store_roots());
+        // The installed Extensions with the built-ins of the server's ah-lib
+        // (packaged or embedded) beneath them: built-ins are installed by
+        // default and contribute their default enablement (Enabled-Practices
+        // EP1).
+        let store = ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extras::store::extras_store_roots(),
+        );
         // EX9: consult the INJECTED entitlement source. Production wires the real
         // platform HTTP client (`with_entitlement_source`); a paid Extra is
         // materialized only when the org positively holds the SKU and refused
@@ -3850,7 +3863,7 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extras_consume::consume_task_extras(
+        match crate::extras_consume::consume_task_extras_with_builtins(
             &self.db,
             &scope,
             request,
@@ -3880,14 +3893,18 @@ impl TaskExecutor {
                 );
             }
             Ok(None) => {}
+            Err(err) if crate::extras_consume::is_enablement_refusal(&err) => {
+                return Err(err.context(format!("refusing to launch session {session_id}")));
+            }
             Err(err) => {
                 warn!(
                     session_id = %session_id,
-                    error = %err,
+                    error = %format!("{err:#}"),
                     "Failed to consume structured ExtrasRequest for task; continuing without Extras"
                 );
             }
         }
+        Ok(())
     }
 
     /// Read what `session`'s task contributes to its launch: the plan its
@@ -4563,21 +4580,48 @@ impl TaskExecutor {
 
         // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
         // stashed for this session — resolve the effective session-affecting set
-        // via the SHARED EX12 resolver over the org's merged `extras` fragment +
+        // via the SHARED EX12 resolver over the org's merged `extensions` fragment +
         // the request's `with`/`without`, thread the per-task `options` into
         // materialization, and materialize the per-role sets — into the provisioned
         // workspace. Best-effort: a resolution/materialization hiccup is logged, not
         // fatal (no credentials are injected on this path, so a failure only omits
-        // skill/MCP artifacts). A disabled `affects_sessions = true` Extra is
+        // skill/MCP artifacts), except a set the final enablement step refuses,
+        // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
         if let Some(extras_request) = crate::extras_consume::take_task_extras(session_id) {
-            self.consume_task_extras(
-                session_id,
-                &internal_session,
-                provisioned_workspace.as_deref(),
-                &extras_request,
-            )
-            .await;
+            if let Err(error) = self
+                .consume_task_extras(
+                    session_id,
+                    &internal_session,
+                    provisioned_workspace.as_deref(),
+                    &extras_request,
+                )
+                .await
+            {
+                // The final enablement step refused the task's Extensions: the
+                // agent does not start, and the session's own record says why.
+                // `start_task` releases the workspace provisioned above.
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
         }
 
         // Emit workspace ready event after successful provisioning.
