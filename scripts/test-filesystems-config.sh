@@ -15,6 +15,75 @@ fi
 # Cache directory for test filesystem backing files
 CACHE_DIR="$HOME/.cache/agent-harbor"
 
+# --- Shared-cache ownership -------------------------------------------------
+#
+# $CACHE_DIR is shared by every git worktree on the host, so a directory one
+# worktree creates is a directory the NEXT worktree's cleanup has to be able to
+# remove. Unlinking an entry needs write permission on its PARENT, so a single
+# root-owned $CACHE_DIR makes a plain `rm -rf "$CACHE_DIR"` fail for the
+# invoking user even when everything inside it is empty:
+#
+#   rm: cannot remove '~/.cache/agent-harbor/btrfs_mount': Permission denied
+#
+# That is how `just clean-restart-ah-fs-snapshots-daemon` came to succeed only
+# in the FIRST worktree on a host: the Btrfs mountpoint was created with
+# `sudo mkdir -p`, which also creates a missing $CACHE_DIR as root, and every
+# later worktree's cleanup then dead-ended on it. Create these directories as
+# the invoking user instead, and repair a root-owned leftover in passing.
+
+# The uid/gid that should own the shared cache: the real user, even when these
+# scripts are themselves invoked through sudo by an automation wrapper. This is
+# the same identity normalization start-ah-fs-snapshots-daemon.sh applies to
+# the runtime directory, and it matters here for the same reason -- under sudo,
+# `id -u` is 0 and every directory we create would be root's.
+ah_invoking_uid() {
+  if [ "$(id -u)" = "0" ] && [ -n "${SUDO_UID:-}" ]; then
+    printf '%s' "$SUDO_UID"
+  else
+    id -u
+  fi
+}
+
+ah_invoking_gid() {
+  if [ "$(id -u)" = "0" ] && [ -n "${SUDO_GID:-}" ]; then
+    printf '%s' "$SUDO_GID"
+  else
+    id -g
+  fi
+}
+
+# Owner uid of a path. GNU stat spelling first, BSD/macOS second; empty when
+# the path cannot be stat'ed.
+ah_path_owner_uid() {
+  stat -c '%u' "$1" 2>/dev/null || stat -f '%u' "$1" 2>/dev/null || true
+}
+
+# `mkdir -p` a directory that has to stay removable by the invoking user.
+# Escalates only when the parent is not writable by us, and hands ownership
+# back afterwards. A live mountpoint is left untouched: stat there reports the
+# mounted filesystem's root, not the directory underneath it, and chowning a
+# mounted test filesystem's root is not what any caller means. Mounting over a
+# user-owned mountpoint is fine -- the mount hides the directory's ownership
+# while it lasts and restores it on unmount.
+ah_mkdir_user_owned() {
+  local dir="$1" uid gid owner
+  uid="$(ah_invoking_uid)"
+  gid="$(ah_invoking_gid)"
+
+  if [ ! -d "$dir" ]; then
+    mkdir -p "$dir" 2>/dev/null || sudo mkdir -p "$dir"
+  fi
+
+  if mountpoint -q "$dir" 2>/dev/null; then
+    return 0
+  fi
+
+  owner="$(ah_path_owner_uid "$dir")"
+  if [ -n "$owner" ] && [ "$owner" != "$uid" ]; then
+    sudo chown "$uid:$gid" "$dir"
+  fi
+}
+
 # Worktree-local scratch directory for capacity-mode FSKit BumpAllocator
 # backing files. The FSKit extension may create these through the Rust core
 # without an explicit device path; keeping them under target/ makes crashed

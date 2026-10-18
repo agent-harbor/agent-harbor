@@ -2746,9 +2746,11 @@ check-ah-fs-snapshots-daemon:
 clean-restart-ah-fs-snapshots-daemon:
     just stop-ah-fs-snapshots-daemon
     just cleanup-test-filesystems
-    # The - prefix below means that errors from these commands are ignored
-    - sudo killall agentharborfs-daemon
-    - sudo killall ah-fs-snapshots-daemon
+    # Sweep only THIS worktree's leftovers. This used to be two `sudo killall`
+    # calls, which match by binary name and so killed every sibling worktree's
+    # daemon too -- the daemon is per worktree, not per host.
+    # The - prefix means errors from the command are ignored.
+    - ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
 

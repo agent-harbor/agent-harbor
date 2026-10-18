@@ -175,6 +175,17 @@ if [ -b "$BTRFS_LOOP" ] || mountpoint -q "$BTRFS_MOUNT" 2>/dev/null; then
   sudo losetup -d "$BTRFS_LOOP" 2>/dev/null || true
 fi
 
+# Drop the mountpoint itself, now that nothing is mounted on it. An older
+# create-test-filesystems.sh made this directory with `sudo mkdir -p`, so on a
+# host that has run one it is root-owned and only root can unlink it. rmdir
+# (not rm -rf) so a still-mounted or non-empty directory is left intact for the
+# guard further down to report.
+if [ -d "$BTRFS_MOUNT" ] && ! mountpoint -q "$BTRFS_MOUNT" 2>/dev/null; then
+  rmdir "$BTRFS_MOUNT" 2>/dev/null ||
+    sudo rmdir "$BTRFS_MOUNT" 2>/dev/null ||
+    true
+fi
+
 # Clean up FUSE/AgentHarborFS
 echo "Cleaning up FUSE/AgentHarborFS test filesystem..."
 if [ -f "$FUSE_PID_FILE" ]; then
@@ -318,8 +329,30 @@ if mount | grep -q "$CACHE_DIR"; then
   fi
 fi
 
-if ! rm -rf "$CACHE_DIR"; then
-  if [[ "$(uname -s)" != "Darwin" ]] || ! offer_fskit_recovery || ! rm -rf "$CACHE_DIR"; then
+# Remove the shared cache directory. A plain `rm -rf` is not enough on a host
+# where any earlier run created part of it as root (an older
+# create-test-filesystems.sh, or these scripts invoked through sudo): unlinking
+# an entry needs write permission on its parent, so one root-owned directory
+# stops the whole removal and the next worktree's clean-restart never gets to
+# recreate the test filesystems. Escalate instead of failing -- the guard above
+# has already established that nothing is mounted underneath.
+remove_cache_dir() {
+  rm -rf "$CACHE_DIR" 2>/dev/null && return 0
+
+  case "$CACHE_DIR" in
+  "$HOME"/.cache/?*) ;;
+  *)
+    echo "ERROR: refusing to sudo-remove a CACHE_DIR outside \$HOME/.cache: $CACHE_DIR" >&2
+    return 1
+    ;;
+  esac
+
+  echo "  $CACHE_DIR holds root-owned leftovers from another worktree; removing with sudo..."
+  sudo rm -rf "$CACHE_DIR"
+}
+
+if ! remove_cache_dir; then
+  if [[ "$(uname -s)" != "Darwin" ]] || ! offer_fskit_recovery || ! remove_cache_dir; then
     echo "ERROR: Failed to remove $CACHE_DIR after cleanup." >&2
     exit 1
   fi
