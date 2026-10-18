@@ -132,6 +132,13 @@ pub struct NativeSessionWatchPlan {
 /// inequality means the path now names a different filesystem object (log
 /// rotation / atomic replace) rather than an appended-to one. `len` and
 /// `modified` are deliberately kept out of it — a rotation can reproduce both.
+///
+/// On Unix this is `(st_dev, st_ino)`, which names one object only while that
+/// object exists: once the last link and the last open descriptor are gone, the
+/// filesystem may hand the inode number to the next file it creates (ext4 does
+/// so immediately). A comparison that must survive a delete-and-recreate
+/// therefore needs the original kept alive, which is what
+/// [`NativeSessionSourceProof`] does by holding the source open.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(super) struct NativeSessionFileIdentity {
     primary: u64,
@@ -143,12 +150,39 @@ pub(super) struct NativeSessionFileIdentity {
 /// The filesystem identity is intentionally private. Callers can pin the
 /// declared session ID and revalidate the complete proof before forwarding an
 /// event, but cannot accidentally compare only path text or timestamps.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// On Unix the proof also holds the selected file open. That keeps its inode
+/// allocated for as long as the proof lives, so a file created after the
+/// source is deleted cannot be given the same `(st_dev, st_ino)` and pass
+/// [`Self::still_matches`] as the original. (Windows identities carry the NTFS
+/// sequence number, which changes when a file record is reused, and holding a
+/// handle there would get in the way of the agent replacing its own file.)
+///
+/// Shared SQLite stores (OpenCode's and Goose's databases) are not held open:
+/// closing any descriptor of a file drops every POSIX record lock this process
+/// holds on it, including the locks of the watchers' own SQLite connections
+/// to that database, and proofs are dropped on every discovery scan.
+#[derive(Clone, Debug)]
 struct NativeSessionSourceProof {
     session_id: String,
     parent_session_id: Option<String>,
     identity: NativeSessionFileIdentity,
+    /// The selected file, open, so its inode number cannot be recycled
+    /// (`None` on Windows and for shared SQLite stores).
+    _inode_pin: Option<Arc<File>>,
 }
+
+/// Two proofs are equal when they name the same session in the same file; the
+/// descriptors that pin that file are not part of the comparison.
+impl PartialEq for NativeSessionSourceProof {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.parent_session_id == other.parent_session_id
+            && self.identity == other.identity
+    }
+}
+
+impl Eq for NativeSessionSourceProof {}
 
 /// Require the same launch-owned source proof on consecutive discovery scans
 /// before opening a watcher. This keeps a native agent's initial atomic file
@@ -2621,13 +2655,37 @@ fn native_session_file_source_proof(
     if !identity.is_available() {
         return None;
     }
+    let inode_pin = if cfg!(unix) && !is_shared_sqlite_store(path, agent) {
+        Some(Arc::new(open_native_session_inode(path, identity)?))
+    } else {
+        None
+    };
     let metadata =
         native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at)?;
     Some(NativeSessionSourceProof {
         session_id: metadata.session_id?,
         parent_session_id: metadata.parent_session_id,
         identity,
+        _inode_pin: inode_pin,
     })
+}
+
+/// Open the regular file `path` names, provided it is still the object whose
+/// identity was just read. The open neither follows a symlink nor blocks on a
+/// FIFO swapped in since, and the descriptor's own identity is checked, so the
+/// returned file is exactly the one the proof describes.
+fn open_native_session_inode(path: &Path, expected: NativeSessionFileIdentity) -> Option<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    (metadata.file_type().is_file() && native_session_file_identity(path, &metadata) == expected)
+        .then_some(file)
 }
 
 /// Compare native and expected workspaces without treating failed
@@ -3937,6 +3995,9 @@ mod tests {
         let symlink_rejected = !matches(&session);
         std::fs::remove_file(&session).context("remove linked Qwen source")?;
 
+        // `source_proof` still holds the original open, so its inode stays
+        // allocated and this replacement gets a different one on every
+        // filesystem, including ext4, which would otherwise recycle it.
         let replacement = session.with_extension("replacement");
         std::fs::write(&replacement, &original).context("write Qwen replacement")?;
         std::fs::rename(&replacement, &session).context("install Qwen replacement")?;
@@ -5120,6 +5181,7 @@ mod tests {
             session_id: "a".to_owned(),
             parent_session_id: None,
             identity: NativeSessionFileIdentity::default(),
+            _inode_pin: None,
         };
         let none_watched = HashMap::new();
         let no_baseline = HashSet::new();

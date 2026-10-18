@@ -1509,10 +1509,10 @@ instead of hanging); with the fix all three real-claude tests pass under
 (300 s) run, killing it and failing with its partial output. Production
 =--verify= already had =CLAUDE_VERIFY_TIMEOUT= (180 s, =kill_on_drop=); its
 message now says the child was stopped, and a hanging stand-in tests it.
-Found on Linux at the same time: the Qwen source-identity test failing on
-ext4, recorded separately as
-=issues/2026-10-18-qwen-source-identity-test-fails-on-ext4-when-the-freed-inode-is-reused.org=,
-and seven =ah-agents= doctests that no longer compiled, since fixed.
+Found on Linux at the same time and fixed separately: the Qwen
+source-identity test failing on ext4 when the freed inode was reused (a source
+proof now holds its file open, so the inode cannot be recycled while it is
+pinned) and seven =ah-agents= doctests that no longer compiled.
 
 *** Key Source Files
 - crates/ah-agents/src/claude_code/session_verify.rs - --verify: temporary store, loopback model endpoint, hardening flags, markers and the success criterion
