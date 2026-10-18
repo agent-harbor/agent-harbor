@@ -3103,16 +3103,22 @@ fn test_r5_verify_with_real_claude_fails_on_a_truncated_session() {
     let wrapper_dir = env.root.join("truncating-bin");
     std::fs::create_dir_all(&wrapper_dir).expect("create wrapper dir");
     let wrapper = wrapper_dir.join("claude");
+    // `tail` and `mv` by absolute path: the wrapper runs with ah's PATH
+    // (`<wrapper dir>:/usr/bin:/bin`), and on NixOS those two directories
+    // hold only `env` and `sh`.
+    let tool = |name: &str| which::which(name).unwrap_or_else(|err| panic!("{name}: {err}"));
     std::fs::write(
         &wrapper,
         format!(
             "#!/bin/sh\n\
              case \"$1\" in --version|--help) exec '{claude}' \"$@\";; esac\n\
              for f in \"$CLAUDE_CONFIG_DIR\"/projects/*/*.jsonl; do\n\
-               tail -n +2 \"$f\" > \"$f.cut\" && mv \"$f.cut\" \"$f\"\n\
+               '{tail}' -n +2 \"$f\" > \"$f.cut\" && '{mv}' \"$f.cut\" \"$f\"\n\
              done\n\
              exec '{claude}' \"$@\"\n",
-            claude = claude.display()
+            claude = claude.display(),
+            tail = tool("tail").display(),
+            mv = tool("mv").display(),
         ),
     )
     .expect("write truncating wrapper");
