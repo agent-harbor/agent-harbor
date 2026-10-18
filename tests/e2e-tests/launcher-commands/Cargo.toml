@@ -55,6 +55,11 @@ name = "launcher_acp_recorded_route"
 path = "tests/launcher_acp_recorded_route.rs"
 harness = true
 
+[[test]]
+name = "launcher_resume_carry"
+path = "tests/launcher_resume_carry.rs"
+harness = true
+
 [dependencies]
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }
@@ -69,6 +74,10 @@ tracing = { workspace = true }
 # `launcher_basic.rs` installs `ah-agents`' cross-platform `fake_agent_cli` stand-in
 # under each agent's name to record the argv a launch hands the agent.
 ah-agents = { workspace = true }
+# `launcher_resume_carry.rs` seeds a resumed fork with the production session
+# forker and writers.
+ah-core = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 anyhow = { workspace = true }
 assert_cmd = "2.0"
 ci-skip-tracker = { workspace = true }

@@ -11380,6 +11380,8 @@ name = "launcher-commands-e2e"
 version = "0.6.13"
 dependencies = [
  "ah-agents",
+ "ah-core",
+ "ah-fs-snapshots-traits",
  "ah-test-paths",
  "anyhow",
  "assert_cmd",
