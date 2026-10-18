@@ -72,7 +72,7 @@ pub const SDK_TOKEN_HMAC_KEY_ENV: &str = "AH_SDK_TOKEN_HMAC_KEY";
 /// using its token across a replica's restart. Before Batch S2 every process
 /// signed with a key it generated at startup, so a token verified only on the
 /// process that minted it
-/// (`issues/2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it.org`).
+/// (issue `2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it`, fixed in `a086fb3a84`).
 /// Like the organization-context key (`AH_ORG_CONTEXT_HMAC_KEY`) it is
 /// configured once per deployment, required in a hosted deployment, held by
 /// no database, and never rendered: `Debug` prints a redaction marker.

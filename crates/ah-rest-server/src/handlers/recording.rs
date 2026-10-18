@@ -29,6 +29,7 @@ use crate::ServerResult;
 use crate::ahr_events::events_ahr_path;
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
+use crate::recording_upload_auth::{RecordingUploadAuthorization, authorize_recording_upload};
 use crate::state::AppState;
 use ah_local_db::{RecordingsIndexStore, TenantContext};
 use ah_recorder::format::Record;
@@ -112,9 +113,17 @@ pub async fn append_recording(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    upload_auth: Option<Extension<RecordingUploadAuthorization>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<RecordingAppendResponse>, Response> {
+    authorize_recording_upload(
+        &state.db,
+        upload_auth.as_ref().map(|Extension(auth)| auth),
+        &session_id,
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;
@@ -286,8 +295,16 @@ pub async fn finalize_recording(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
+    upload_auth: Option<Extension<RecordingUploadAuthorization>>,
     Json(body): Json<RecordingFinalizeRequest>,
 ) -> Result<Json<RecordingFinalizeResponse>, Response> {
+    authorize_recording_upload(
+        &state.db,
+        upload_auth.as_ref().map(|Extension(auth)| auth),
+        &session_id,
+    )
+    .await
+    .map_err(IntoResponse::into_response)?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;

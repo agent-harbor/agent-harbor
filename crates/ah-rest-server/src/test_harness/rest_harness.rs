@@ -85,14 +85,26 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, Some(backend), None, None).await
+        Self::start_inner(controller, config, Some(backend), None, None, None).await
     }
 
     pub async fn start_with_config(
         controller: Arc<dyn TaskController>,
         config: ServerConfig,
     ) -> Self {
-        Self::start_inner(controller, config, None, None, None).await
+        Self::start_inner(controller, config, None, None, None, None).await
+    }
+
+    /// [`Self::start_with_config`] over a caller-supplied database instead of
+    /// a fresh in-memory one, so a test can stop a server and start another
+    /// over the same durable state — a server restart that keeps its sessions
+    /// (Self-Hosted-Fleet M6: an attach reconnects across it).
+    pub async fn start_with_config_and_database(
+        controller: Arc<dyn TaskController>,
+        config: ServerConfig,
+        database: Arc<ah_local_db::Database>,
+    ) -> Self {
+        Self::start_inner(controller, config, None, None, None, Some(database)).await
     }
 
     /// Start a server whose local credentials REST API (Credential-Automation
@@ -114,7 +126,7 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, None, Some(credentials), None).await
+        Self::start_inner(controller, config, None, Some(credentials), None, None).await
     }
 
     /// Start a server whose session-leadership-migration route
@@ -141,7 +153,7 @@ impl RestHarness {
             acp: acp_cfg,
             ..ServerConfig::default()
         };
-        Self::start_inner(controller, config, None, None, Some(switch_os)).await
+        Self::start_inner(controller, config, None, None, Some(switch_os), None).await
     }
 
     /// Every `start_*` constructor funnels through here.
@@ -160,6 +172,7 @@ impl RestHarness {
         onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
         credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
         switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
+        database: Option<Arc<ah_local_db::Database>>,
     ) -> Self {
         Box::pin(Self::start_inner_unboxed(
             controller,
@@ -167,6 +180,7 @@ impl RestHarness {
             onboarding,
             credentials,
             switch_os,
+            database,
         ))
         .await
     }
@@ -177,13 +191,17 @@ impl RestHarness {
         onboarding: Option<Arc<dyn ah_core::onboard::connection::OnboardingBackend>>,
         credentials: Option<Arc<dyn crate::credentials_provider::CredentialsProvider>>,
         switch_os: Option<Arc<crate::switch_os_wiring::SwitchOsWiring>>,
+        database: Option<Arc<ah_local_db::Database>>,
     ) -> Self {
         let executor_presence = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
         ));
         let executor_router = Arc::new(crate::executor_routing::StaticExecutorRouter::new());
 
-        let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
+        let db = match database {
+            Some(database) => database,
+            None => Arc::new(ah_local_db::Database::open_in_memory().await.expect("db")),
+        };
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
         let cipher = Arc::new(ah_bot_manager::TokenCipher::generate());
         let data_key_manager = Arc::new(ah_bot_manager::TenantDataKeyManager::new(

@@ -20,7 +20,7 @@
 //! so a handle passed to another process (inherited, `DuplicateHandle`,
 //! `NtDuplicateObject`) left the deciding close to a process that knew
 //! nothing of the delete, and the object survived
-//! (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`).
+//! (issue `2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost`, fixed in `918608689a`).
 //!
 //! So once a workspace handle is passed on, the open becomes a
 //! [`SharedOpen`] here: its delete state, and one [`Hold`] per process

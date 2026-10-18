@@ -1,0 +1,112 @@
+#+TITLE: A local `ah task create` never records the model its ACP agent selected
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ fix-acp-direct-socket (working tree on origin/agents 01d0758ea2), debug `ah` built from that tree, isolated AH_HOME
+  :area: crates/ah-cli/src/agent/start.rs (recorded_acp_requests_direct_route), crates/ah-tui/src/acp_client.rs (spawn_task_event_forwarder, daemon-client route)
+  :END:
+
+* Observed
+
+  A local =ah task create= whose =.agents/config.toml= default agent is an ACP agent
+  (=mock-agent= with a scenario whose =acp.models= advertises =gap-model-77=) completes its
+  turn, but the session's model stays the launch placeholder in both views:
+
+  #+begin_example
+  0b50c58a-3f81-47ad-b851-d87189d77bdb completed list-model=default
+  show-model=default
+  #+end_example
+
+  The ACP client did emit =model_selected= for =gap-model-77=. It went out on the
+  daemon-client route (=DaemonSessionClient=), which numbers its events from 0 for a
+  session whose sequence the outer recorder already owns, so the daemon drops them as
+  replays.
+
+  This launch shape used to fail outright. 2013cea4d5 sent every recorded ACP launch
+  over the direct route to the recorder's task-manager socket. For a local
+  =ah task create= that socket is the launcher's own =tm-<pid>-<n>.sock=, which is gone by
+  the time the agent starts, so the session ended =failed= with =ENOENT=. The fix on
+  =fix-acp-direct-socket= limits the direct route to the daemon's own socket. That
+  makes these launches complete again, but they still lose the model selection, as
+  they did before 2013cea4d5.
+
+* Expected
+
+  =specs/Configuration.md=, section "Quality-first model defaults": "ACP emits a durable
+  =model_selected= orchestration event for an acknowledged or bridge-reported selection.
+  The daemon persists that model in session agent metadata; REST also recovers it from
+  event history." Here neither view shows the selected model.
+
+* Evidence
+
+  Build =ah= and =mock-agent= from the tree under test (=cargo build -p ah-cli -p
+  mock-agent= inside =nix develop=) and set =T= to the directory holding them
+  (=$CARGO_TARGET_DIR/debug=). Save the following as =probe.sh= and run it with
+  =T=<that directory> bash probe.sh= in a shell with =jq=. When it exits, also on
+  failure or interrupt, it stops the tmux server and daemon it started and removes the
+  =/tmp/ah-model-*= directory it created. It isolates =AH_HOME=, the socket
+  directory, the database and the tmux server. It drives a local =ah task create= whose default agent is =mock-agent= with a
+  scenario advertising =gap-model-77=, then reads both views:
+
+  #+begin_src sh
+  # T = directory holding the debug `ah` and `mock-agent` built from the tree under test
+  set -u
+  R=$(mktemp -d /tmp/ah-model-XXXXXX)            # short: socket paths must fit sun_path
+  trap 'tmux -L ah-model-probe kill-server 2>/dev/null
+        P=$(jq -r .pid "$R/ah-home/server.pid" 2>/dev/null) && kill "$P" 2>/dev/null &&
+          for _ in $(seq 100); do kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
+        rm -rf "$R"' EXIT                       # also on failure or Ctrl-C
+  mkdir -p "$R/repo" "$R/ah-home" "$R/s" "$R/home"
+  cat > "$R/s.yaml" <<'Y'
+  name: probe
+  acp:
+    models:
+      - modelId: gap-model-77
+  timeline:
+    - userInputs:
+        - relativeTime: 0
+          input: 'probe'
+    - llmResponse:
+        - assistant:
+            - content: PROBE-ANSWER
+              relativeTime: 10
+  Y
+  cd "$R/repo" && git init -q -b main && git config user.email a@b && git config user.name n
+  git config commit.gpgsign false && git commit -q --allow-empty -m base
+  mkdir .agents && printf '[[default-agents]]\nmodel = "default"\ncount = 1\n\n[default-agents.agent]\nsoftware = "Acp"\nversion = "latest"\n\n[default-agents.acp_stdio_launch_command]\nbinary = "%s"\nargs = ["--scenario", "%s"]\n' "$T/mock-agent" "$R/s.yaml" > .agents/config.toml
+  git add . && git commit -qm agents && git checkout -q -b work
+  E=(env -u TMUX -u TMUX_PANE -u AH_TASK_MANAGER_SOCKET -u AH_TASK_MANAGER_DIRECT_SOCKET -u AH_SESSION_ID
+     HOME=$R/home XDG_CONFIG_HOME=$R/home/.config AH_HOME=$R/ah-home AH_SOCKET_DIR=$R/s
+     AH_DAEMON_DB_PATH=$R/ah-home/daemon.sqlite AH_DAEMON_PID_FILE=$R/ah-home/server.pid
+     AH_DAEMON_CONTROL_SOCK=$R/ah-home/control.sock AH_DETACHED_RUNS_DIR=$R/detached
+     TMUX_TEST_SOCKET=ah-model-probe PATH=$T:$PATH)
+  "${E[@]}" "$T/ah" task create --working-copy in-place --non-interactive --push-to-remote false --prompt probe </dev/null >/dev/null 2>&1
+  sleep 30   # the turn completes in a few seconds
+  "${E[@]}" "$T/ah" --json session list | jq -r '.items[] | "\(.id) \(.status) list-model=\(.agent.model)"'
+  "${E[@]}" "$T/ah" --json session show "$("${E[@]}" "$T/ah" --json session list | jq -r '.items[0].id')" | jq -r '"show-model=\(.agent.model)"'
+  #+end_src
+
+  On the =fix-acp-direct-socket= tree it prints the two lines quoted under
+  Observed (the session id varies). The drop-as-replay mechanism is inferred
+  from the code and from the documentation of
+  =recorded_acp_requests_direct_route=. It was not traced in the daemon.
+
+* Suggested direction
+
+  Give the ACP client of a recorded launch a route for its metadata that does not
+  depend on a launcher socket: an unsequenced frame to the daemon's task-manager
+  socket, resolved from the daemon PID file the same way the recorder resolves it.
+  Another option is to forward the client's =model_selected= through the recorder
+  that owns the sequence. Regression cell: extend
+  =launcher_acp_recorded_route::test_a_local_task_create_with_an_acp_agent_completes=
+  to assert the scenario model.
+
+* Related
+
+  - =issues/2026-10-17-session-show-keeps-the-placeholder-model-of-a-standalone-recorded-acp-session.org=
+    is the other half of the same metadata path.
+  - Closed by 2013cea4d5: =issues/2026-10-12-selected-acp-model-is-not-reflected-in-session-metadata.org=
+    (the =direct_session_activity= ACP cell). This is the same symptom on the local
+    =ah task create= path.

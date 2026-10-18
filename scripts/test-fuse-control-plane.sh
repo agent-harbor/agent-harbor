@@ -93,7 +93,7 @@ start_branch_reader() {
       sleep 0.05
     done
     cat "$TARGET/data.txt" >"$OUT_FILE"
-  ' branch-reader "$pid_file" "$gate_file" "$TESTDIR" "$out_file" &
+  ' branch-reader "$pid_file" "$gate_file" "${4:-$TESTDIR}" "$out_file" &
 }
 
 SKIP_FUSE_BUILD="${SKIP_FUSE_BUILD:-}"
@@ -215,9 +215,27 @@ fi
 BRANCH_ID=${BRANCH_LINE#BRANCH_ID=}
 BRANCH_ID=${BRANCH_ID%%$'\t'*}
 
-log "T4.N – invalid branch bind rejection"
-if run_control branch-bind --branch invalid-branch --pid $$ >/dev/null; then
-  log "Expected invalid branch bind to fail"
+# M4 replaced per-process `BranchBind` with path-based branch access: the host
+# answers `BranchBind` with "not supported - use path-based access
+# /branches/<id>/..." (crates/agentharborfs-fuse-host/src/adapter.rs), and the
+# control CLI never grew a `branch-bind` subcommand. These steps used to call
+# it, so T4.N "passed" only because clap rejected an unknown subcommand — an
+# assertion that could never fail — and T4.4 failed outright. Both now go
+# through the branch path, which is what the product actually implements.
+log "T4.N – invalid branch path rejection"
+if cat "$MOUNTPOINT/branches/invalid-branch/control_plane/data.txt" >/dev/null 2>&1; then
+  log "Expected read through an invalid branch path to fail"
+  exit 1
+fi
+
+BRANCH_DIR="$MOUNTPOINT/branches/$BRANCH_ID"
+log "T4.M – branch content is reachable through $BRANCH_DIR"
+if ! BRANCH_DIRECT=$(cat "$BRANCH_DIR/control_plane/data.txt" 2>&1); then
+  log "Could not read data.txt through the branch path: $BRANCH_DIRECT"
+  exit 1
+fi
+if [[ "$BRANCH_DIRECT" != "$BASELINE_CONTENT" ]]; then
+  log "Branch path returned unexpected content: $BRANCH_DIRECT"
   exit 1
 fi
 
@@ -226,14 +244,10 @@ FIRST_READER_PID_FILE="$RUN_DIR/branch-reader-one.pid"
 FIRST_READER_GATE="$RUN_DIR/branch-reader-one.gate"
 FIRST_READER_OUT="$RUN_DIR/branch-reader-one.txt"
 rm -f "$FIRST_READER_PID_FILE" "$FIRST_READER_GATE" "$FIRST_READER_OUT"
-start_branch_reader "$FIRST_READER_PID_FILE" "$FIRST_READER_GATE" "$FIRST_READER_OUT"
+start_branch_reader "$FIRST_READER_PID_FILE" "$FIRST_READER_GATE" "$FIRST_READER_OUT" "$BRANCH_DIR/control_plane"
 log "Waiting for branch reader PID file at $FIRST_READER_PID_FILE"
 FIRST_READER_PID=$(wait_for_pid_file "$FIRST_READER_PID_FILE")
-log "Binding reader PID $FIRST_READER_PID to branch $BRANCH_ID"
-if ! run_control branch-bind --branch "$BRANCH_ID" --pid "$FIRST_READER_PID" >/dev/null; then
-  log "Failed to bind first branch reader"
-  exit 1
-fi
+log "First reader $FIRST_READER_PID reads the branch through $BRANCH_DIR"
 touch "$FIRST_READER_GATE"
 wait "$FIRST_READER_PID"
 BRANCH_READ_ONE=$(trimmed_contents "$FIRST_READER_OUT")
@@ -246,14 +260,10 @@ SECOND_READER_PID_FILE="$RUN_DIR/branch-reader-two.pid"
 SECOND_READER_GATE="$RUN_DIR/branch-reader-two.gate"
 SECOND_READER_OUT="$RUN_DIR/branch-reader-two.txt"
 rm -f "$SECOND_READER_PID_FILE" "$SECOND_READER_GATE" "$SECOND_READER_OUT"
-start_branch_reader "$SECOND_READER_PID_FILE" "$SECOND_READER_GATE" "$SECOND_READER_OUT"
+start_branch_reader "$SECOND_READER_PID_FILE" "$SECOND_READER_GATE" "$SECOND_READER_OUT" "$BRANCH_DIR/control_plane"
 log "Waiting for independent branch reader PID file at $SECOND_READER_PID_FILE"
 SECOND_READER_PID=$(wait_for_pid_file "$SECOND_READER_PID_FILE")
-log "Binding reader PID $SECOND_READER_PID to branch $BRANCH_ID"
-if ! run_control branch-bind --branch "$BRANCH_ID" --pid "$SECOND_READER_PID" >/dev/null; then
-  log "Failed to bind second branch reader"
-  exit 1
-fi
+log "Second reader $SECOND_READER_PID reads the branch through $BRANCH_DIR"
 touch "$SECOND_READER_GATE"
 wait "$SECOND_READER_PID"
 BRANCH_READ_TWO=$(trimmed_contents "$SECOND_READER_OUT")

@@ -29,6 +29,7 @@ pub mod bot_supervisor;
 pub mod branch_maintenance_catalog;
 pub mod branch_maintenance_command_builder;
 pub mod branch_resource_intent;
+pub mod branch_resume;
 pub mod budget;
 pub mod channel_inbound;
 pub mod chat_install_state;
@@ -98,6 +99,7 @@ pub mod pty_stream;
 pub mod quic_recording_ingest;
 /// RAR5: wakes sessions parked until their account's rate-limit reset.
 pub mod rate_limit_wake;
+pub mod recording_upload_auth;
 pub mod resume_machinery;
 pub mod safety_fallback;
 pub mod sandbox_defaults;

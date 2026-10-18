@@ -592,10 +592,13 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
     assert_eq!(handle.session_id(), id);
     // Take what the assertions need and release the guard before the
     // `stop().await` below; a std mutex must not be held across an await.
-    let path = {
+    let (path, launch_prompt) = {
         let launched = launcher.launched.lock().unwrap();
         assert_eq!(launched.len(), 1);
-        launched[0].1.session_file_path.clone().expect("actual regenerated file")
+        (
+            launched[0].1.session_file_path.clone().expect("actual regenerated file"),
+            launched[0].1.launch_prompt(),
+        )
     };
     let contents = std::fs::read_to_string(path).unwrap();
     let records: Vec<serde_json::Value> =
@@ -612,10 +615,12 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
             "identical typed follow-up",
             "identical typed follow-up",
             "archived human turn",
-            "actual queued continuation"
         ],
         "typed and archived inputs retain exact roles/order/cardinality"
     );
+    // The queued continuation is the turn the resumed process takes: its
+    // launch prompt, not a turn in the regenerated file.
+    assert_eq!(launch_prompt.as_deref(), Some("actual queued continuation"));
     assert!(
         records.iter().any(|record| record["type"] == "agent_message"
             && record["content"] == "retained rich reasoning"
@@ -662,18 +667,136 @@ async fn test_resume_adopts_handle_same_session_id() {
         config.session_file_path.as_ref().expect("regenerated native session file path");
 
     // (3) Continuity: the regenerated native session file holds the pre-dormant
-    //     history AND the injected continuation message, in order — proving no
-    //     history discontinuity above the Session boundary.
+    //     history, in order, and the queued continuation is the prompt the
+    //     resumed process is launched with — the turn it takes next — proving
+    //     no history discontinuity above the Session boundary. The turn is not
+    //     also in the file: a resumed agent does not act on a trailing user
+    //     turn in its session, and would otherwise take it twice.
     let contents = std::fs::read_to_string(session_file).expect("read regenerated session file");
     let first = contents.find("first user turn").expect("pre-dormant user turn present");
     let reply = contents.find("first agent reply").expect("pre-dormant agent turn present");
-    let injected = contents
-        .find("please continue the task")
-        .expect("injected continuation message present");
     assert!(
-        first < reply && reply < injected,
-        "history must be continuous and ordered (prior turns then continuation), got:\n{contents}"
+        first < reply,
+        "history must be continuous and ordered, got:\n{contents}"
     );
+    assert!(
+        !contents.contains("please continue the task"),
+        "the queued turn is the launch prompt, not a turn in the file:\n{contents}"
+    );
+    assert_eq!(
+        config.launch_prompt().as_deref(),
+        Some("please continue the task")
+    );
+}
+
+/// The production writer registration resumes a Codex session with the
+/// `cli_version` its source rollout recorded (`SessionMetadata::agent_version`,
+/// set by the rollout hook), never the retired `0.1.0` placeholder
+/// (`specs/Native-Session-Migration.md` R5). The recorded version keeps this
+/// independent of whatever `codex` the machine has installed.
+#[tokio::test]
+async fn codex_resume_keeps_the_recorded_cli_version() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let root = tmp.path().join("fork");
+    let factory: ProviderFactory =
+        Arc::new(move |_ws: &Path| Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _));
+    // Only the built-in writers: Codex is the production `for_forks` writer.
+    let machine = ProductionResumeMachinery::new(factory, launcher.clone());
+
+    let mut ctx = make_context("sess-codex", tmp.path().join("ws"));
+    ctx.agent_type = AgentType::Codex;
+    let timeline = ctx.observed_timeline.as_mut().expect("timeline");
+    timeline.agent_type = AgentType::Codex;
+    timeline.session = timeline.session.clone().with_agent_version("0.128.0");
+
+    let handle = machine.resume(ctx).await.expect("resume a codex session");
+    let (path, args, launch_prompt) = {
+        let launched = launcher.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1, "exactly one process launched");
+        (
+            launched[0].1.session_file_path.clone().expect("regenerated rollout"),
+            launched[0].1.to_cli_args(),
+            launched[0].1.launch_prompt(),
+        )
+    };
+    let contents = std::fs::read_to_string(&path).expect("read regenerated rollout");
+    let header: serde_json::Value =
+        serde_json::from_str(contents.lines().next().expect("a header")).expect("JSON header");
+    assert_eq!(header["type"], "session_meta", "{contents}");
+    assert_eq!(header["payload"]["cli_version"], "0.128.0", "{contents}");
+    // The Agent Harbor session ID is not a thread UUID, so the rollout is
+    // stored under a fresh one, named in its file name, and resumed by it.
+    let thread_id = header["payload"]["id"].as_str().expect("thread id");
+    uuid::Uuid::parse_str(thread_id).expect("a thread UUID");
+    let file_name = path.file_name().expect("file name").to_string_lossy().into_owned();
+    assert!(
+        file_name.starts_with("rollout-") && file_name.ends_with(&format!("-{thread_id}.jsonl")),
+        "{}",
+        path.display()
+    );
+    assert_eq!(args[..2], ["resume".to_string(), thread_id.to_string()]);
+    assert!(!contents.contains("\"0.1.0\""), "{contents}");
+    // `codex exec resume <uuid>` refuses to start without a prompt, and the
+    // interactive `codex resume <uuid>` waits for input: the queued turn is
+    // the launch prompt, which the Codex launcher passes as `resume`'s
+    // `[PROMPT]`, and not also a turn of the rollout.
+    assert!(
+        !contents.contains("please continue the task"),
+        "the queued turn is not a turn of the rollout: {contents}"
+    );
+    assert_eq!(launch_prompt.as_deref(), Some("please continue the task"));
+    handle.stop().await.expect("stop");
+}
+
+/// `agy` resumes only from its `conversations/<id>.db` store, which no fork
+/// writes, so resuming a dormant AntiGravity session takes the prompt-replay
+/// path (`specs/Agent-Time-Travel.md`, "Restarting the agent from a
+/// SessionMoment"): the process is launched fresh with no resume flag, and the
+/// prior user turns plus the queued turn are its replayed prompt.
+#[tokio::test]
+async fn antigravity_resume_falls_back_to_prompt_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let root = tmp.path().join("fork");
+    let factory: ProviderFactory =
+        Arc::new(move |_ws: &Path| Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _));
+    // Only the built-in writers: AntiGravity is the production writer.
+    let machine = ProductionResumeMachinery::new(factory, launcher.clone());
+
+    assert_eq!(
+        ah_rest_server::resume_machinery::agent_type_for_name("agy"),
+        AgentType::AntiGravity
+    );
+    let mut ctx = make_context("sess-agy", tmp.path().join("ws"));
+    ctx.agent_type = AgentType::AntiGravity;
+    ctx.observed_timeline.as_mut().expect("timeline").agent_type = AgentType::AntiGravity;
+
+    let handle = machine.resume(ctx).await.expect("resume an AntiGravity session");
+    let config = {
+        let launched = launcher.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1, "exactly one process launched");
+        launched[0].1.clone()
+    };
+    assert!(
+        !config.resume_mode,
+        "agy is launched fresh, not in resume mode"
+    );
+    let args = config.to_cli_args();
+    assert!(
+        !args.iter().any(|arg| arg == "--resume" || arg.starts_with("--conversation")),
+        "agy must not be handed a resume flag: {args:?}"
+    );
+    assert_eq!(
+        config.replay_turns,
+        ["first user turn", "please continue the task"],
+        "the prior user turn and the queued turn are replayed in order"
+    );
+    assert_eq!(
+        config.replay_prompt().as_deref(),
+        Some("first user turn\n\nplease continue the task")
+    );
+    handle.stop().await.expect("stop");
 }
 
 /// A dormant session is resumed into a new live agent process with continuous

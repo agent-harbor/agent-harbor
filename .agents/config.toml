@@ -191,3 +191,27 @@ format = "markdown"
 # extras = ["schema-lint"]        # the reviewer's own Extra set
 # with = ["spec-review"]          # unioned onto the role set
 # without = ["legacy-linter"]     # removed from the role's union
+
+# ── Privileged session prerequisites ──────────────────────────────────────────
+#
+# Developing Agent Harbor rewires every code path to a LOCAL, PER-WORKTREE
+# instance of the filesystem snapshot daemon, and each worktree may carry local
+# changes to the daemon code. The prerequisite is therefore per worktree, not
+# per host: every restored agent-harbor session (one per checkout) runs its own
+# clean restart, built from that checkout, before the agent resumes. The
+# readiness probe is checked first; the bring-up runs only when it fails.
+# See specs/Privileged-Session-Prerequisites.md (BP-6) and
+# specs/Configuration.md §"[[branch.ensure-privileged-session-prerequisites]]".
+[[branch.ensure-privileged-session-prerequisites]]
+id = "ah-fs-snapshots-daemon"
+target = "host"
+command = "just clean-restart-ah-fs-snapshots-daemon"
+readiness = "just check-ah-fs-snapshots-daemon"
+approval-inputs = [
+  "Justfile",
+  "scripts/start-ah-fs-snapshots-daemon.sh",
+  "scripts/stop-ah-fs-snapshots-daemon.sh",
+  "scripts/check-ah-fs-snapshots-daemon.sh",
+  "scripts/create-test-filesystems.sh",
+  "scripts/cleanup-test-filesystems.sh",
+]

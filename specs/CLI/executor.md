@@ -39,11 +39,23 @@ OPTIONS
   --snapshot-provider <NAME>  Only executors advertising this snapshot provider
                               (`zfs`, `btrfs`, `agentharborfs`, `git`, ...).
   --entitled                  Only executors this caller may use.
-  --remote-server <URL>       Agent Harbor REST service base URL.
+  --server <NAME|URL>         Target server (catalog name or URL); wins over
+                              --remote-server. See below.
+  --remote-server <NAME|URL>  Agent Harbor REST service (URL or catalog name).
   --api-key <API_KEY>         API key for `Authorization: ApiKey ...`.
   --bearer-token <TOKEN>      Bearer token for `Authorization: Bearer ...`.
   --team <TEAM>               Active team id for team-scoped requests.
 ```
+
+Both discovery commands accept `--server <NAME|URL>`, like every REST-backed
+`ah session` command ([session.md](session.md#ah-session-list)): the value is a
+`[servers.<name>]` catalog name or a URL, resolved exactly as `ah login --server`
+resolves it, and authenticated with the session `ah login` stored for that server
+(renewed when it has expired or is refused) or else the catalog entry's API key.
+An explicit `--api-key` / `--bearer-token` wins
+([Self-Hosted-Fleet.md §3.5](../Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement)).
+With no global `--api-base-url`, no `--server`, no `--remote-server` and no
+configured remote server, they ask the local resident daemon.
 
 WITH `--json`, each executor carries a `capabilities` object whose every field
 is an enumerable value or a list of them, never prose:
@@ -96,7 +108,9 @@ DESCRIPTION
   a PAGED window says so rather than claiming the executor is unknown.
 
 OPTIONS
-  --remote-server <URL>       Agent Harbor REST service base URL.
+  --server <NAME|URL>         Target server (catalog name or URL); wins over
+                              --remote-server. See `ah executor list`.
+  --remote-server <NAME|URL>  Agent Harbor REST service (URL or catalog name).
   --api-key <API_KEY>         API key for `Authorization: ApiKey ...`.
   --bearer-token <TOKEN>      Bearer token for `Authorization: Bearer ...`.
   --team <TEAM>               Active team id for team-scoped requests.
@@ -132,7 +146,11 @@ reads too ([Self-Hosted-Fleet.md §3.4](../Self-Hosted-Fleet.md#34-placement-on-
 `ah agent start --requires <feature>[@<semver-req>]` (repeatable; also on the
 per-agent launchers) asks for any executor advertising the feature instead of
 a named one, e.g. `--requires os.linux`. It is sent as the task's `requires`
-and needs a server (`--api-base-url`). When nothing connected matches, the
+and needs a server (`--server <NAME|URL>` or `--api-base-url`). `ah agent start
+--server <NAME|URL>` names that server as a `[servers.<name>]` catalog entry or
+a URL and authenticates with the session `ah login` stored for it or the
+entry's API key ([Self-Hosted-Fleet.md §3.5](../Self-Hosted-Fleet.md#35-session-commands-attach-and-multiplexer-placement));
+`--api-base-url` wins when both are given. When nothing connected matches, the
 launch fails before any session exists and lists the connected executors with
 their advertised features:
 

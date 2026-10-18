@@ -53,7 +53,7 @@ fn parse_join(argv: &[&str]) -> SessionJoinArgs {
 /// (an explicit `--server` wins over the flattened `--remote-server`), so a
 /// parsed [`SessionJoinArgs`] can be classified without the config/network layer.
 fn flags_for(args: &SessionJoinArgs) -> JoinFlags {
-    let server = args.server.clone().or_else(|| args.rest.remote_server.clone());
+    let server = args.rest.server.clone().or_else(|| args.rest.remote_server.clone());
     JoinFlags {
         token: args.token.clone(),
         server,
@@ -66,7 +66,7 @@ fn parses_bare_local_id_into_target() {
     let args = parse_join(&["ah", "join", "my-session"]);
     assert_eq!(args.target, "my-session");
     assert_eq!(args.token, None);
-    assert_eq!(args.server, None);
+    assert_eq!(args.rest.server, None);
     assert!(args.mode.is_none());
     assert!(!args.read_only);
     // Local passthrough defaults mirror `ah session view`.
@@ -91,7 +91,7 @@ fn parses_token_and_server_flags() {
     ]);
     assert_eq!(args.target, "01ABCSESSION");
     assert_eq!(args.token.as_deref(), Some("tok123"));
-    assert_eq!(args.server.as_deref(), Some("https://ah.example.com"));
+    assert_eq!(args.rest.server.as_deref(), Some("https://ah.example.com"));
 
     // `--st` is a visible alias of `--token`.
     let aliased = parse_join(&["ah", "join", "01ABCSESSION", "--st", "tok999"]);

@@ -527,34 +527,13 @@ where
                     } else {
                         Some(env_vars.clone())
                     },
+                    title: None,
                 };
 
-                let layout_result = match self.multiplexer.create_task_layout(&layout_config) {
-                    Ok(layout) => Ok(layout),
-                    Err(err) if !matches!(layout_config.split_mode, SplitMode::None) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            error = %err,
-                            "Split layout failed; falling back to a new window"
-                        );
-                        let fallback_config = LayoutConfig {
-                            task_id: &base_task_id,
-                            working_dir: effective_cwd,
-                            editor_cmd: None,
-                            agent_cmd: &agent_cmd_inner,
-                            log_cmd: None,
-                            split_mode: SplitMode::None,
-                            focus: layout_config.focus,
-                            env: if env_vars.is_empty() {
-                                None
-                            } else {
-                                Some(env_vars.clone())
-                            },
-                        };
-                        self.multiplexer.create_task_layout(&fallback_config)
-                    }
-                    Err(err) => Err(err),
-                };
+                // The shared SplitMode → placement algorithm (also used by
+                // `ah session attach --split`): split as asked, else a window.
+                let layout_result =
+                    self.multiplexer.place_task_layout(&layout_config).map(|placed| placed.layout);
 
                 match layout_result {
                     Ok(layout_handle) => {

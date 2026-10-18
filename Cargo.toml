@@ -268,6 +268,10 @@ members = [
   "crates/ah-sudo-broker",
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
   "crates/ah-test-paths",
+  # Tears down every process an integration test started (groups, parent-link
+  # trees and environment-marked escapees) on success, failure, panic and
+  # termination signals
+  "crates/ah-test-process-tree",
   "crates/ah-test-scenarios",
   # RFC 6962 transparency log, shared by the native root of trust (TPWI M23)
   # and the platform's SDK release verifier (TPWI M13). It is a PARENT crate
@@ -308,6 +312,7 @@ members = [
   "crates/cloud-automation-core",
   "crates/cloud-providers",
   "crates/config-core",
+  "crates/exec-image-compat",
   # LLM API proxy
   "crates/libah-expected-events-notifier",
   "crates/llm-api-proxy",
@@ -385,7 +390,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.12"
+version = "0.6.13"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -544,6 +549,7 @@ ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-static-inject = { path = "./crates/ah-static-inject" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
+ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture
@@ -580,6 +586,7 @@ e2e-shim-a = { path = "./tests/e2e-shim-a" }
 e2e-shim-b = { path = "./tests/e2e-shim-b" }
 e2e-stackable-hooks = { path = "./tests/e2e-stackable-hooks" }
 e2e-stackable-hooks-b = { path = "./tests/e2e-stackable-hooks-b" }
+exec-image-compat = { path = "./crates/exec-image-compat" }
 fs-snapshots-test-harness = { path = "./tests/fs-snapshots-test-harness" }
 libah-expected-events-notifier = { path = "./crates/libah-expected-events-notifier" }
 llm-api-proxy = { path = "./crates/llm-api-proxy" }

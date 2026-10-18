@@ -6,7 +6,7 @@
 Linking pyke's prebuilt static ONNX Runtime made the Windows ah.exe die with
 STATUS_ILLEGAL_INSTRUCTION before `main` on CPUs without BMI2: that library
 is compiled for AVX2/BMI2 and registers its kernels in static initializers
-(issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org).
+(resolved issue, in git history: issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org).
 The fix has four parts, and dropping any one of them brings the crash back or
 breaks semantic search. This contract pins all four:
 

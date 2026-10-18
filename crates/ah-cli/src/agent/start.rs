@@ -486,7 +486,7 @@ pub(crate) async fn probe_agent_version(
 }
 
 /// The capability-record agent type of `agent`, for the agents that have one.
-fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
+pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
     use ah_core::AgentType;
     Some(match agent {
         AgentSoftware::Claude => AgentType::ClaudeCode,
@@ -1166,20 +1166,142 @@ fn remote_session_prompt<'a>(
     config.prompt.as_deref().or(args.prompt.as_deref())
 }
 
+/// Whether this process's caller requested the direct task-manager route
+/// (`AH_TASK_MANAGER_DIRECT_SOCKET=1`, as the REST executor and
+/// `LocalTaskHarness` do).
+fn direct_task_manager_route_requested() -> bool {
+    std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 fn should_use_acp_socket_forwarding(
     agent_software: AgentSoftware,
     has_task_manager_socket: bool,
     sandbox_enabled: bool,
 ) -> bool {
-    let prefer_direct_socket = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
-        .ok()
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
     agent_software == AgentSoftware::Acp
         && has_task_manager_socket
         && !sandbox_enabled
-        && prefer_direct_socket
+        && direct_task_manager_route_requested()
+}
+
+/// Whether a recorded ACP launch should hand the Harbor ACP wrapper
+/// (`ah tui acp-client`) the direct route to the recorder's task-manager
+/// socket (`AH_TASK_MANAGER_DIRECT_SOCKET=1`).
+///
+/// The direct route sends the wrapper's structured events — notably the
+/// `model_selected` orchestration event the daemon persists as the session's
+/// model — as unsequenced frames on that socket, because the outer recorder
+/// already owns the daemon's per-session sequence counter and a second
+/// sequenced producer would have its events dropped as replays. That is only
+/// correct for a socket owned by the long-lived daemon, which is also where the
+/// recorder streams its own events:
+///
+/// * the daemon's socket may not exist **yet** (a cold
+///   `ah agent record --task-manager-socket <daemon socket>` spawns the daemon
+///   concurrently); the wrapper therefore waits for it to appear
+///   (`ah_tui::acp_client`'s direct forwarder) instead of failing;
+/// * any other socket — e.g. the ephemeral `tm-<pid>-<n>.sock` a local
+///   `ah task create` owns and removes when it exits right after opening the
+///   task window — is not the daemon's, may already be **gone**, and will
+///   never come back. Waiting for it would only delay a doomed connect, so such
+///   launches keep the daemon-client route they used before the direct route
+///   existed.
+///
+/// An explicit `AH_TASK_MANAGER_DIRECT_SOCKET` set by the caller (the REST
+/// executor or a harness that owns its socket) is not affected: this only
+/// decides whether to *add* the route.
+fn recorded_acp_requests_direct_route(
+    agent_software: AgentSoftware,
+    socket_from_recorder_env: bool,
+    recorder_socket: Option<&Path>,
+    daemon_sockets: &[PathBuf],
+) -> bool {
+    agent_software == AgentSoftware::Acp
+        && socket_from_recorder_env
+        && recorder_socket.is_some_and(|socket| {
+            daemon_sockets
+                .iter()
+                .any(|daemon| ah_core::task_manager_wire::same_socket_path(daemon, socket))
+        })
+}
+
+/// The PID file of the daemon this launch's recorder reports to — the one the
+/// recorder discovers or spawns (`ah_tui::record`'s
+/// `daemon_pid_file_path_for_recording`). Read from this process's
+/// environment, so callers must run it before the daemon coordinates are
+/// scrubbed.
+fn recording_daemon_pid_file() -> PathBuf {
+    std::env::var_os("AH_DAEMON_PID_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_server::paths::default_pid_file_path)
+}
+
+/// The task-manager sockets the daemon recorded in `pid_file` owns or is
+/// about to own, given `cold_start_socket`, the one the recorder spawns a cold
+/// daemon with (`ah_tui::record::daemon_spawn_args_for_recording`; production
+/// passes [`ah_core::task_manager_wire::task_manager_socket_path`], which reads
+/// this process's environment, so callers must compute it before the daemon
+/// coordinates are scrubbed).
+///
+/// * A daemon that is running and has published its PID file owns exactly the
+///   socket that file advertises — possibly a custom `--task-manager-sock` —
+///   or none. The recorder talks to that daemon instead of spawning one, so
+///   the cold-start socket is not the daemon's: a recorder handed it gets the
+///   daemon-client route, as every recorded ACP launch did before the direct
+///   route existed, rather than a direct route to a socket nobody will bind.
+/// * Otherwise — no daemon, a stale PID file, or a daemon still starting that
+///   has not published yet — the daemon that will serve the session is the
+///   one the recorder spawns, which binds `cold_start_socket`. A stale PID
+///   file's socket is not a candidate: its daemon is gone and the replacement
+///   binds the cold-start socket.
+///
+/// One race remains: a daemon started by someone else with a custom socket
+/// that holds its instance lock but has not published its PID file yet is
+/// taken to bind the cold-start socket. The wrapper's wait then reports that
+/// the daemon "serves task-manager socket … instead" as soon as the PID file
+/// appears, so the launch fails promptly and says why rather than hanging.
+fn daemon_task_manager_socket_candidates(
+    pid_file: &Path,
+    cold_start_socket: PathBuf,
+) -> Vec<PathBuf> {
+    match ah_server::client::observe_daemon_start(pid_file) {
+        ah_server::client::DaemonStartState::Running {
+            published: Some(published),
+        } => published.task_manager_sock.into_iter().collect(),
+        _ => vec![cold_start_socket],
+    }
+}
+
+/// The event route a recorded ACP launch hands the Harbor ACP wrapper, as
+/// [`AgentStartArgs::run`] applies and logs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedAcpEventRoute {
+    /// The caller already requested the direct route to a socket it owns
+    /// (`AH_TASK_MANAGER_DIRECT_SOCKET` set by the REST executor or a
+    /// harness); left exactly as requested.
+    DirectAsRequested,
+    /// This launch adds the direct route to the daemon's own socket, and
+    /// names the daemon (its PID file) so the wrapper can wait for a socket
+    /// the daemon is still binding and stop waiting once the daemon is gone.
+    DirectToDaemon { daemon_pid_file: PathBuf },
+    /// The socket is not the daemon's: keep the daemon-client route.
+    DaemonClient,
+}
+
+fn recorded_acp_event_route(
+    caller_requested_direct: bool,
+    adds_direct_route: bool,
+    daemon_pid_file: PathBuf,
+) -> RecordedAcpEventRoute {
+    if caller_requested_direct {
+        RecordedAcpEventRoute::DirectAsRequested
+    } else if adds_direct_route {
+        RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file }
+    } else {
+        RecordedAcpEventRoute::DaemonClient
+    }
 }
 
 async fn resolve_devcontainer_starting_point_image_with<T, S, SFut, E, EFut, V, VFut, M, MFut>(
@@ -2288,6 +2410,29 @@ pub struct AgentStartArgs {
     #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
     pub requires: Vec<String>,
 
+    /// Start the session on this server instead of this machine: a
+    /// `[servers.<name>]` catalog name or an http(s) URL, resolved as
+    /// `ah login --server` resolves it and authenticated with the session
+    /// `ah login` stored for it (renewed when expired) or the catalog entry's
+    /// API key (Self-Hosted-Fleet.md §3.5). Like `--api-base-url`, which wins
+    /// when both are given, it makes this launch a thin REST client of that
+    /// server.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+
+    /// Attach to the session once the server has created it: in this
+    /// terminal, or with `--split` through the terminal multiplexer, exactly
+    /// as `ah session attach [--split <MODE>]` (Self-Hosted-Fleet.md §3.5).
+    /// Needs a server target (`--server` or `--api-base-url`): a local launch
+    /// already runs in this terminal.
+    #[arg(long = "attach", default_value_t = false)]
+    pub attach: bool,
+
+    /// With `--attach`: place the attachment in the multiplexer (`none` = a
+    /// new window, else a split of the current window).
+    #[arg(long = "split", value_enum, value_name = "MODE")]
+    pub attach_split: Option<crate::session_attach_placement::AttachSplit>,
+
     /// Select this role's system prompt from the registry
     /// ([`crate::role_prompt`]).
     #[arg(long = "role", value_name = "NAME")]
@@ -3023,7 +3168,7 @@ fn default_allow_kvm() -> bool {
 /// that had egress — and said it for *every* failure, including a missing
 /// `slirp4netns` and a missing agent binary, sending the reader to a
 /// `--allow-network true` that fixes neither
-/// (`issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`).
+/// (issue `2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress`, closed in `2ef5b1a7f4`).
 ///
 /// So the headline names the failure only, and the egress note is added when
 /// the sandbox really had no egress — worded as a fact about the sandbox the
@@ -3481,6 +3626,11 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        // This process starts what `prepared` runs (the agent, or its launch
+        // wrapper) — directly, or through the request-capture wrapper below,
+        // which copies the environment and marks its own child: never a
+        // command of the agent's (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`).
+        ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
         if !capture_requested {
             return Ok((prepared, false));
         }
@@ -5499,7 +5649,12 @@ impl AgentStartArgs {
     /// startup in `main.rs`) wins, then the `AH_API_BASE_URL` environment
     /// variable. `None` means this is an ordinary local/VM launch.
     pub(crate) fn direct_remote_base_url(&self) -> Option<String> {
+        // `--api-base-url` wins over every other target source
+        // (Remote-Mode.md §4); `--server <NAME|URL>` (Self-Hosted-Fleet.md
+        // §3.5) names the server otherwise. Either way this launch is a thin
+        // REST client of that server.
         crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
+            .or_else(|| self.server.clone().filter(|server| !server.trim().is_empty()))
     }
 
     // ---------------------------------------------------------------------
@@ -5774,8 +5929,18 @@ impl AgentStartArgs {
     /// `ah_server::ensure_daemon_running` is unreachable from here.
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
         let request = self.build_direct_remote_task_request()?;
+        // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
+        // is resolved and authenticated by the resolver every REST-backed
+        // command shares: the session `ah login` stored for it (renewed when
+        // expired), else the catalog entry's API key. An explicit credential in
+        // the environment (`AH_API_KEY`, ...) still wins.
+        let cwd = self.cwd.as_ref().and_then(|cwd| cwd.to_str());
+        let ctx = match crate::config::load_config(cwd, None, None) {
+            Ok(config) => crate::server_access::ServerAccessContext::from_config_result(&config),
+            Err(_) => crate::server_access::ServerAccessContext::discover(),
+        };
         let target = crate::rest_cli::RestTargetArgs::default()
-            .client_for_base_url(base_url)
+            .client_for_server_in(base_url, &ctx)
             .with_context(|| format!("building Direct API REST client for {base_url}"))?;
         target
             .rest_client()
@@ -5783,6 +5948,68 @@ impl AgentStartArgs {
             .await
             .map_err(|e| anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&e)))
             .with_context(|| format!("creating task on remote server {base_url}"))
+    }
+
+    /// The `--attach` / `--split` rules (Self-Hosted-Fleet M6), checked
+    /// before anything is sent to a server:
+    ///
+    /// - `--split` only places the attachment `--attach` makes;
+    /// - `--attach` needs a server target (`--server` / `--api-base-url`): a
+    ///   local launch already runs in this terminal.
+    ///
+    /// Checked here rather than with clap's `requires`, which counts
+    /// `--attach`'s default (`false`) as present.
+    pub(crate) fn validate_attach_flags(
+        attach: bool,
+        attach_split: Option<crate::session_attach_placement::AttachSplit>,
+        has_server_target: bool,
+    ) -> anyhow::Result<()> {
+        if attach_split.is_some() && !attach {
+            anyhow::bail!("--split places the attachment of --attach; pass --attach too");
+        }
+        if attach && !has_server_target {
+            anyhow::bail!(
+                "--attach needs a server to start the session on (--server <NAME|URL> or \
+                 --api-base-url); a local `ah agent start` already runs in this terminal"
+            );
+        }
+        Ok(())
+    }
+
+    /// `--attach`: hand the session the server just created to
+    /// `ah session attach` — the same command, flags and runtime a user would
+    /// run next, so attaching from here cannot behave differently from
+    /// attaching by hand. Run as a child of this binary in this terminal; it
+    /// receives the server as given (`--server`), never a credential.
+    fn attach_to_created_session(
+        &self,
+        base_url: &str,
+        response: &CreateTaskResponse,
+    ) -> anyhow::Result<()> {
+        let session_id = response
+            .session_ids
+            .first()
+            .context("the server created no session to attach to")?;
+        let ah = std::env::current_exe().context("resolve this ah binary to attach")?;
+        let mut command = std::process::Command::new(ah);
+        command.args(["session", "attach", "--server", base_url]);
+        if let Some(split) = self.attach_split {
+            use clap::ValueEnum as _;
+            let mode = split.to_possible_value().context("every --split mode has a spelling")?;
+            command.args(["--split", mode.get_name()]);
+        }
+        command.args(["--", session_id.as_str()]);
+        let status = command
+            .status()
+            .with_context(|| format!("run `ah session attach` for {session_id}"))?;
+        if !status.success() {
+            anyhow::bail!(
+                "session {session_id} was created on {base_url}, but attaching to it failed \
+                 ({status}); attach later with `ah session attach --server {base_url} \
+                 {session_id}`"
+            );
+        }
+        Ok(())
     }
 
     /// Render the outcome of a Direct API dispatch to stdout.
@@ -5802,11 +6029,11 @@ impl AgentStartArgs {
         } else {
             response.session_ids.join(", ")
         };
+        let session = response.session_ids.first().map(String::as_str).unwrap_or("<session-id>");
         crate::rest_cli::write_stdout_line(format!(
             "Task {} created on {base_url} (sessions: {sessions}). \
-             Attach with: ah --api-base-url {base_url} session attach {}",
+             Attach with: ah session attach --server {base_url} {session}",
             response.task_id,
-            response.session_ids.first().map(String::as_str).unwrap_or("<session-id>")
         ))
     }
 
@@ -6055,10 +6282,17 @@ impl AgentStartArgs {
         // no credential/workspace preparation, no local/VM executor, and no
         // auto-daemonization. This must be the first thing `run()` does so the
         // bypass is structural: nothing below can spawn or consult a daemon.
-        if let Some(base_url) = self.direct_remote_base_url() {
+        // The `--attach` / `--split` rules are checked first, so a refused
+        // combination never creates a session on the server.
+        let direct_remote = self.direct_remote_base_url();
+        Self::validate_attach_flags(self.attach, self.attach_split, direct_remote.is_some())?;
+        if let Some(base_url) = direct_remote {
             launch_preparation.handoff();
             let response = self.dispatch_direct_remote(&base_url).await?;
             self.print_direct_remote_response(&base_url, &response)?;
+            if self.attach {
+                return self.attach_to_created_session(&base_url, &response);
+            }
             return Ok(());
         }
 
@@ -6804,10 +7038,62 @@ impl AgentStartArgs {
 
         // The outer recorder already owns the daemon's sequence counter.
         // Give the Harbor ACP wrapper its supplied direct route so metadata
-        // joins that recording without a second sequenced producer. The wrapper
-        // strips this capability before spawning the vendor process.
+        // (e.g. `model_selected`) joins that recording without a second
+        // sequenced producer — but only when the recorder's socket is the
+        // daemon's own task-manager socket, and naming that daemon so the
+        // wrapper waits for its socket only while it is running or starting.
+        // See `recorded_acp_requests_direct_route` for why any other socket
+        // must keep the daemon-client path. Decided here, before
+        // `scrub_internal_env_vars` removes the daemon coordinates the
+        // decision reads; only a recorded ACP launch reads the daemon's PID
+        // file for it. The wrapper strips both variables before spawning the
+        // vendor process. The route's daemon is this launch's own: one
+        // inherited from an enclosing launch must never reach the wrapper.
+        std::env::remove_var(
+            ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+        );
         if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
-            std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+            let daemon_pid_file = recording_daemon_pid_file();
+            let candidates = daemon_task_manager_socket_candidates(
+                &daemon_pid_file,
+                ah_core::task_manager_wire::task_manager_socket_path(),
+            );
+            let route = recorded_acp_event_route(
+                direct_task_manager_route_requested(),
+                recorded_acp_requests_direct_route(
+                    agent_software,
+                    socket_from_recorder_env,
+                    self.task_manager_socket.as_deref(),
+                    &candidates,
+                ),
+                daemon_pid_file,
+            );
+            match &route {
+                RecordedAcpEventRoute::DirectAsRequested => tracing::info!(
+                    socket = ?self.task_manager_socket,
+                    "Recorded ACP launch keeps the direct task-manager event route its caller \
+                     requested"
+                ),
+                RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file } => {
+                    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+                    std::env::set_var(
+                        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                        daemon_pid_file,
+                    );
+                    tracing::info!(
+                        socket = ?self.task_manager_socket,
+                        daemon_pid_file = %daemon_pid_file.display(),
+                        "Recorded ACP launch uses the direct event route to the daemon's \
+                         task-manager socket"
+                    );
+                }
+                RecordedAcpEventRoute::DaemonClient => tracing::info!(
+                    socket = ?self.task_manager_socket,
+                    daemon_sockets = ?candidates,
+                    "Recorded ACP launch keeps the daemon-client event route: its task-manager \
+                     socket is not the daemon's"
+                ),
+            }
         }
 
         scrub_internal_env_vars();
@@ -7437,7 +7723,7 @@ impl AgentStartArgs {
                 // Without this line the sandboxed agent has no route to its
                 // supervisor at all, because the supervisor pair is dropped too
                 // — which is the defect
-                // `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`
+                // issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`
                 // recorded.
                 env_vars.retain(|(key, _)| {
                     key != crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET
@@ -8568,7 +8854,7 @@ impl AgentStartArgs {
                 anyhow::bail!(
                     "--requires places the session on a server's enrolled executor that \
                      advertises the feature, and this launch has no server: pass \
-                     --api-base-url <URL> (or set AH_API_BASE_URL)"
+                     --server <NAME|URL> or --api-base-url <URL> (or set AH_API_BASE_URL)"
                 );
             }
         }
@@ -11594,6 +11880,21 @@ impl AgentStartArgs {
             RUNNER_PROTOCOL_VERSION_CURRENT, RegisterRunnerPayload, TaskManagerMessage,
         };
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
+
+        // This process runs the ACP agent itself (`AcpAgentSession`), in a
+        // process group of the agent's own, which none of the signals that
+        // end this launcher reaches (the executor's retirement of the launch,
+        // the recorder's termination of its PTY child, a hang-up). So a
+        // launcher told to terminate retires the agent's group first:
+        // SIGTERM, a second's grace, SIGKILL (`specs/REST-Service/API.md`
+        // § "Task-level Pause / Resume / Stop"). Installed before the agent is
+        // spawned, so its startup is covered too.
+        if let Err(error) = ah_agents::agent_process_group::retire_agents_on_termination_signals() {
+            tracing::warn!(
+                %error,
+                "Could not install ACP agent retirement on termination signals"
+            );
+        }
 
         let socket_path = self.task_manager_socket.as_ref().unwrap();
         // Use the passed session ID, or generate a new one if not provided

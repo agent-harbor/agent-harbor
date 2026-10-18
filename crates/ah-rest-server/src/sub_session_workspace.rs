@@ -83,12 +83,15 @@ pub const WORKSPACE_REQUESTED_PATH_LABEL: &str = "ah.workspace.requestedPath";
 pub const LAUNCH_LABEL_PREFIX: &str = "ah.launch.";
 /// The slot of the task's launch envelope a session takes (`launchSlot`).
 ///
-/// The ONLY launch state a session record carries. The launcher flags and the
-/// supervisor environment are not stored on the session at all: the executor
-/// derives them, every time it launches a session, from the envelope stored on
-/// the TASK row (`tasks.sub_session_launch`) — so nothing a label map can hold
-/// turns into a command-line flag, and a slot can only select an assignment
-/// the task's creator declared.
+/// The only envelope state a session record carries. The launcher flags and
+/// the supervisor environment are not stored on the session at all: the
+/// executor derives them, every time it launches a session, from the envelope
+/// stored on the TASK row (`tasks.sub_session_launch`) — so nothing a label
+/// map can hold turns into a command-line flag, and a slot can only select an
+/// assignment the task's creator declared. (The one other `ah.launch.*`
+/// label, a session branch's `ah.launch.resume`, names the native session the
+/// branch seeded; the executor derives the resume arguments from it and checks
+/// it against the session's own workspace, `crate::branch_resume`.)
 pub const LAUNCH_SLOT_LABEL: &str = "ah.launch.slot";
 
 /// Whether `key` is a label only the server may write.

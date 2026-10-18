@@ -1036,6 +1036,7 @@ mod tests {
             endpoints: ah_rest_api_contract::SessionEndpoints {
                 events: "/events".to_string(),
             },
+            executor_id: None,
         };
 
         vm.update_from_response(response);

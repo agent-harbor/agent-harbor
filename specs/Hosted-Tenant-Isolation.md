@@ -981,7 +981,7 @@ controls anything. Another organization's session, or a team's session the
 caller has not selected, answers exactly as a session that does not exist.
 Before Batch S1 these methods looked the session up by id alone, and the
 session cache returned any organization's session
-(`issues/2026-10-12-acp-session-methods-are-not-bound-to-the-callers-organization.org`,
+(issue `2026-10-12-acp-session-methods-are-not-bound-to-the-callers-organization`, fixed in `f178026e88`,
 closed by S1). The regression is
 `hosted_byo_acp_session_methods_answer_another_orgs_session_as_not_found`.
 

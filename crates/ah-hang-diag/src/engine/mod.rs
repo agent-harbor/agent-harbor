@@ -333,11 +333,17 @@ impl Report {
 impl HangDiagnosticEngine {
     /// An engine over `backend`, with the default runtime probes.
     pub fn new(backend: Arc<dyn DiagnosticBackend>, config: EngineConfig) -> Self {
+        // `[anti_halting] interactive_patterns` add to the built-in prompts.
+        // One that is not a valid regular expression is skipped; the
+        // configuration layer that reads them reports it
+        // (`ah_command_trace_server::anti_halting::AntiHaltingSettings`).
+        let mut prompts = InteractivePatternMatcher::new();
+        prompts.add_patterns(config.interactive_patterns.iter().map(String::as_str));
         Self {
             backend,
             probes: Arc::new(RuntimeProbeRegistry::with_defaults()),
             config,
-            prompts: InteractivePatternMatcher::new(),
+            prompts,
         }
     }
 
@@ -370,6 +376,13 @@ impl HangDiagnosticEngine {
     /// The platform label of the backend.
     pub fn platform(&self) -> &'static str {
         self.backend.platform()
+    }
+
+    /// The backend's process inspector — what a caller monitoring the same
+    /// processes uses to tell whether one is still running (and is still the
+    /// process it was), with the platform support the engine has.
+    pub fn inspector(&self) -> &dyn ah_proc_inspect::ProcessInspector {
+        self.backend.inspector()
     }
 
     fn should_stop(
@@ -583,6 +596,7 @@ impl HangDiagnosticEngine {
             let plan = StackPlan {
                 samples: self.config.stack_samples,
                 interval: self.config.stack_sample_interval(),
+                stable_samples: self.config.stable_stack_samples,
             };
             let mut focus_exited = false;
             let active = match session.level2(focus, &plan, &budget, cancel) {

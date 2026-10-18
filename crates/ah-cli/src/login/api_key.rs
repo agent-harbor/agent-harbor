@@ -52,16 +52,18 @@ pub async fn sign_in_with_api_key(
     let expires_at = session.expires_in.map(|ttl| now + ttl);
 
     let session_path = SessionStore::path_in(credentials_dir);
-    let mut store = SessionStore::load(&session_path)?;
-    let refreshed = store.get(server).is_some();
-    store.upsert(SessionEntry {
-        server: server.to_owned(),
-        access_token: session.access_token,
-        refresh_token: session.refresh_token,
-        access_token_expires_at: expires_at,
-        device_name: Some(device_name),
-    });
-    store.save(&session_path)?;
+    let refreshed = SessionStore::update(&session_path, |store| {
+        let refreshed = store.get(server).is_some();
+        store.upsert(SessionEntry {
+            server: server.to_owned(),
+            access_token: session.access_token,
+            refresh_token: session.refresh_token,
+            access_token_expires_at: expires_at,
+            device_name: Some(device_name),
+            kind: Some(crate::login::session::SessionKind::OssApiKey),
+        });
+        refreshed
+    })?;
 
     // Signing in is precisely the moment the user asked to be reachable, so poke
     // the per-user daemon to reconcile the fleet now (best-effort; an unreachable

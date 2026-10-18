@@ -1388,6 +1388,8 @@ Task-level lifecycle control fans out to every active session belonging to the t
 
 A stop or cancel is honoured at every point of a session's launch, not only once its agent runs. A session stopped or cancelled while `queued` is never claimed; one stopped or cancelled after the executor claimed it — while it is `provisioning`, or once it reads `running` but before its agent process is started — ends `stopped` or `cancelled`, its provisioned workspace is released, and its agent is never started. A stop or cancel that arrives while the executor is spawning the agent waits for the spawn and then stops the started agent.
 
+Stopping or cancelling a running session ends every process of its launch, the agent included, whether or not the agent is responsive. An ACP agent leads a process group of its own (its ACP client starts it so, because agent wrappers reparent their payloads), which the signals that end its launch do not reach: the executor's retirement of the launch's process group, the recorder's termination of its terminal's process group and the terminal's hang-up all stop at the ACP client. So an ACP client told to terminate (`SIGTERM`, `SIGHUP` or `SIGINT`) first retires its agent's process group, `SIGTERM` to the group, up to one second for the agent to exit and then `SIGKILL` to the group, and only then exits by that signal. An agent that is busy in a tool call or a streaming response, never reads its closed input, or ignores `SIGTERM`, therefore stops with its session. A process that leaves the agent's group (`setsid`, `setpgid`) is outside this guarantee. On Windows the launch runs in a Job object, which the agent inherits, and retiring the launch retires the Job.
+
 Request body (pause):
 
 ```json
@@ -2658,6 +2660,8 @@ Implemented M10 session branching endpoint:
   ```
 
   The child workspace is materialized from the requested snapshot, not from the parent's current head. Parent/child DAG metadata is exposed through `parentSessionIds`, `forkedFrom`, `agentharborfsBranchId`, `baseSnapshot`, and `headSnapshot` on session and task-session responses.
+
+  When the child's agent cannot resume the parent's session (`agy`; see [Agent-Time-Travel.md](../Agent-Time-Travel.md)), the child is launched fresh with the parent's user turns, then the injected message, replayed as its prompt. The response then also carries `"contextReconstruction": "replay"` and `contextReconstructionWarning`, and the child session reports the same two fields, as does a dormant session resumed by replay. Both are absent otherwise.
 
 Snapshot diff returns:
 
@@ -5506,7 +5510,8 @@ Response `200 OK`:
       { "name": "mac-01", "os": "macos", "health": "ok" }
     ]
   },
-  "endpoints": { "events": "/api/v1/sessions/01HV.../events" }
+  "endpoints": { "events": "/api/v1/sessions/01HV.../events" },
+  "executorId": "exec-linux-01"
 }
 ```
 
@@ -5514,6 +5519,10 @@ Notes:
 
 - Health reflects the server’s current view and recent QUIC/SSH checks.
 - This is a read‑only summary used by UIs to render session topology.
+- `executorId` (optional) names the enrolled executor the server routes the
+  session to, by the same routing decision the terminal attach makes; it is
+  absent for a server-resident session. `ah session attach --running
+--executor <ID>` selects sessions by it ([CLI → session](../CLI/session.md#ah-session-attach)).
 
 ## Planned Changes: Workflow Operations, Revisions, and Triggers
 

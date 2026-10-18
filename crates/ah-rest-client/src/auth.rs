@@ -5,13 +5,45 @@
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
+/// The `Authorization` scheme of [`AuthMethod::RecordingUpload`].
+pub const RECORDING_UPLOAD_SCHEME: &str = "AhRecordingToken";
+
+/// Renews a client's credential after the server refused it.
+///
+/// A [`crate::RestClient`] configured with one
+/// ([`crate::RestClient::with_credential_renewal`]) answers an HTTP `401` by
+/// asking it for a fresh credential and retrying the request once. Two
+/// implementations exist: the CLI's stored-session refresh (the OSS
+/// `refresh_token` grant, or the hosted platform's `/api/v1/auth/refresh`),
+/// and an enrolled executor's recording-upload token, re-issued over its
+/// fleet connection.
+///
+/// `rejected` is the credential the server just refused, so an implementation
+/// shared by concurrent requests can tell that another request already renewed
+/// it and hand back that result instead of renewing twice.
+///
+/// The error is a user-facing sentence (it may tell the user to run
+/// `ah login`). It must never contain a credential.
+#[async_trait::async_trait]
+pub trait CredentialRenewal: Send + Sync {
+    async fn renew(&self, rejected: &AuthMethod) -> Result<AuthMethod, String>;
+}
+
 /// Authentication methods supported by the API
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub enum AuthMethod {
     /// API Key authentication (`Authorization: ApiKey <token>`)
     ApiKey(String),
     /// OIDC/JWT Bearer token (`Authorization: Bearer <jwt>`)
     Bearer(String),
+    /// An enrolled executor's recording-upload token
+    /// (`Authorization: AhRecordingToken <token>`, Self-Hosted-Fleet.md §3.5).
+    ///
+    /// The hub issues it over the executor's SVID-authenticated fleet
+    /// connection, and only the recording append/finalize routes of the one
+    /// session it names accept it. It has a scheme of its own so it can never
+    /// be mistaken for, or replayed as, a user's bearer session.
+    RecordingUpload(String),
     /// No authentication
     #[default]
     None,
@@ -28,6 +60,9 @@ impl std::fmt::Debug for AuthMethod {
         match self {
             AuthMethod::ApiKey(_) => f.debug_tuple("ApiKey").field(&"[REDACTED]").finish(),
             AuthMethod::Bearer(_) => f.debug_tuple("Bearer").field(&"[REDACTED]").finish(),
+            AuthMethod::RecordingUpload(_) => {
+                f.debug_tuple("RecordingUpload").field(&"[REDACTED]").finish()
+            }
             AuthMethod::None => f.write_str("None"),
         }
     }
@@ -39,25 +74,16 @@ impl AuthMethod {
         &self,
         headers: &mut HeaderMap,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        match self {
-            AuthMethod::ApiKey(token) => {
-                let value = format!("ApiKey {}", token);
-                headers.insert(
-                    HeaderName::from_static("authorization"),
-                    HeaderValue::from_str(&value)?,
-                );
-            }
-            AuthMethod::Bearer(token) => {
-                let value = format!("Bearer {}", token);
-                headers.insert(
-                    HeaderName::from_static("authorization"),
-                    HeaderValue::from_str(&value)?,
-                );
-            }
-            AuthMethod::None => {
-                // No headers to add
-            }
-        }
+        let value = match self {
+            AuthMethod::ApiKey(token) => format!("ApiKey {token}"),
+            AuthMethod::Bearer(token) => format!("Bearer {token}"),
+            AuthMethod::RecordingUpload(token) => format!("{RECORDING_UPLOAD_SCHEME} {token}"),
+            AuthMethod::None => return Ok(()),
+        };
+        headers.insert(
+            HeaderName::from_static("authorization"),
+            HeaderValue::from_str(&value)?,
+        );
         Ok(())
     }
 
@@ -69,6 +95,12 @@ impl AuthMethod {
     /// Create bearer token authentication from JWT string
     pub fn bearer(token: impl Into<String>) -> Self {
         Self::Bearer(token.into())
+    }
+
+    /// Create recording-upload token authentication
+    /// ([`AuthMethod::RecordingUpload`]).
+    pub fn recording_upload(token: impl Into<String>) -> Self {
+        Self::RecordingUpload(token.into())
     }
 }
 
@@ -309,6 +341,20 @@ mod tests {
 
         let pretty = format!("{auth:#?}");
         assert_secret_absent(&pretty, ATTACK_BEARER, "AuthMethod::Bearer pretty");
+    }
+
+    #[test]
+    fn recording_upload_token_uses_its_own_scheme_and_redacts() {
+        let auth = AuthMethod::recording_upload(ATTACK_BEARER);
+        let mut headers = HeaderMap::new();
+        auth.apply_to_headers(&mut headers).unwrap();
+        assert_eq!(
+            headers.get("authorization").unwrap(),
+            format!("AhRecordingToken {ATTACK_BEARER}").as_str()
+        );
+        let rendered = format!("{auth:?}");
+        assert_secret_absent(&rendered, ATTACK_BEARER, "AuthMethod::RecordingUpload");
+        assert!(rendered.contains("RecordingUpload"), "{rendered}");
     }
 
     #[test]

@@ -119,6 +119,13 @@ pub struct ProgressSample {
     ///
     /// `None` indicates stack sampling was not performed or failed.
     pub stack_hash: Option<u64>,
+
+    /// When the sampled process started, if the sampler knows — the identity
+    /// that distinguishes two processes that held the same pid. A consumer
+    /// that differences samples by pid treats a changed start time as a new
+    /// process, never as the old one's counters going backwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_at: Option<std::time::SystemTime>,
 }
 
 impl ProgressSample {
@@ -136,6 +143,7 @@ impl ProgressSample {
             network_bytes: 0,
             output_bytes: 0,
             stack_hash: None,
+            process_started_at: None,
         }
     }
 
@@ -175,6 +183,7 @@ impl ProgressSample {
             output_bytes: self.output_bytes.saturating_sub(previous.output_bytes),
             // Stack hash is not a cumulative counter, so delta doesn't apply
             stack_hash: self.stack_hash,
+            process_started_at: self.process_started_at,
         }
     }
 
@@ -310,6 +319,12 @@ impl ProgressSampleBuilder {
     /// Sets the stack hash.
     pub fn stack_hash(mut self, value: Option<u64>) -> Self {
         self.sample.stack_hash = value;
+        self
+    }
+
+    /// Sets when the sampled process started (its identity across pid reuse).
+    pub fn process_started_at(mut self, value: std::time::SystemTime) -> Self {
+        self.sample.process_started_at = Some(value);
         self
     }
 

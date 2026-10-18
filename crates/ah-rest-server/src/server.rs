@@ -151,9 +151,26 @@ pub struct BoundServer {
     product_worker_pool: sqlx::AnyPool,
 }
 
+/// A [`Server`] construction or bind step, on the heap.
+///
+/// Building a server is deep in an unoptimized build: the boot `async fn`,
+/// `build_app` and the axum/tower layering under it take close to a megabyte
+/// of stack (measured October 2026). On top of that, every caller's poll
+/// frame keeps stack slots for each future it awaits, a few hundred kilobytes
+/// per test helper or test body that awaits these steps inline. Tests that
+/// start servers from their body on a 2 MiB test thread overflowed it. These
+/// steps therefore hand their callers a pointer instead of a state machine to
+/// embed, like [`DefaultServerDependencies::new`].
+pub type ServerFuture<T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ServerResult<T>> + Send>>;
+
 impl Server {
     /// Create a new server instance
-    pub async fn new(config: ServerConfig) -> ServerResult<Self> {
+    pub fn new(config: ServerConfig) -> ServerFuture<Self> {
+        Box::pin(Self::new_unboxed(config))
+    }
+
+    async fn new_unboxed(config: ServerConfig) -> ServerResult<Self> {
         // Real-hosted credential/config rejection must happen before dependency
         // construction opens the product database. `with_state` repeats the
         // check for callers that inject their own state.
@@ -164,8 +181,12 @@ impl Server {
     }
 
     /// Construct a server from an already-built app state (used for custom dependencies)
-    pub async fn with_state(config: ServerConfig, state: AppState) -> ServerResult<Self> {
-        Self::with_state_and_dependency_tasks(config, state, Vec::new()).await
+    pub fn with_state(config: ServerConfig, state: AppState) -> ServerFuture<Self> {
+        Box::pin(Self::with_state_and_dependency_tasks(
+            config,
+            state,
+            Vec::new(),
+        ))
     }
 
     async fn with_state_and_dependency_tasks(
@@ -657,12 +678,20 @@ impl Server {
         auth_config.log_startup_summary();
 
         // Build tenant middleware config
+        // Self-Hosted-Fleet M5: the signer the embedding process shares with
+        // its fleet gateway, else the one derived from the session secret.
+        let recording_upload_tokens =
+            crate::recording_upload_auth::RecordingUploadTokens::for_server(
+                config.recording_upload_tokens.as_ref(),
+                auth_config.jwt_secret.as_deref(),
+            );
         let tenant_config = TenantMiddlewareConfig {
             deployment_mode: config.deployment_mode,
             auth_config,
             hosted_platform: Some(state.hosted_platform.clone()),
             hosted_request_pool: hosted_request_pool.clone(),
             sdk_tokens: Some(state.sdk_tokens.clone()),
+            recording_upload_tokens,
         };
         let novnc_tenant_config = tenant_config.clone();
 
@@ -2811,7 +2840,11 @@ impl Server {
     ///
     /// bound.serve().await?;
     /// ```
-    pub async fn bind(mut self) -> ServerResult<BoundServer> {
+    pub fn bind(self) -> ServerFuture<BoundServer> {
+        Box::pin(self.bind_unboxed())
+    }
+
+    async fn bind_unboxed(mut self) -> ServerResult<BoundServer> {
         let addr = self.config.bind_addr;
         info!("Binding server to {}", addr);
 
@@ -2860,7 +2893,14 @@ impl Server {
     /// must discover the concrete address before constructing the server. The
     /// configured address must exactly match the listener so security and URL
     /// derivation never describe a different interface than the one served.
-    pub async fn bind_with_listener(mut self, listener: TcpListener) -> ServerResult<BoundServer> {
+    pub fn bind_with_listener(self, listener: TcpListener) -> ServerFuture<BoundServer> {
+        Box::pin(self.bind_with_listener_unboxed(listener))
+    }
+
+    async fn bind_with_listener_unboxed(
+        mut self,
+        listener: TcpListener,
+    ) -> ServerResult<BoundServer> {
         let configured_addr = self.config.bind_addr;
         let actual_addr = match listener.local_addr() {
             Ok(actual_addr) => actual_addr,

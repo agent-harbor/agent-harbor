@@ -9,7 +9,7 @@
 
 ## Observed
 
-`2026-09-30-rest-launched-live-sessions-cannot-be-answered.md` made delivery
+issue `2026-09-30-rest-launched-live-sessions-cannot-be-answered`, closed in `b5b902fa2a` made delivery
 liveness-agnostic: a live session is pushed through its structured-prompt
 consumer when it has one and otherwise through the PTY wrapping its TUI, and a
 session that is not running is resumed. Two session states fall outside all

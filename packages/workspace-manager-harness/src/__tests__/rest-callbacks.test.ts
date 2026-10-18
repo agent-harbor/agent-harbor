@@ -5,7 +5,7 @@
  * The manager harness's REST callbacks: with the task-scoped SDK credentials a
  * placed harness receives, a session is a sub-session of the token's task,
  * created through the SDK route with `Authorization: AhSdkToken <token>`
- * (issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org).
+ * (issue `2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server`, fixed in `f1d1b9a05a`).
  */
 
 import { describe, it, expect } from 'vitest';

@@ -118,6 +118,30 @@ impl AhrUploader {
         Ok(Self::with_client(client, recordings_dir))
     }
 
+    /// Build an uploader that authenticates with a renewable credential: an
+    /// enrolled executor's recording-upload token (Self-Hosted-Fleet.md §3.5).
+    ///
+    /// `initial` is presented first (the environment's credential when
+    /// `None`); a `401` asks `renewal` for a fresh one and retries once
+    /// ([`RestClient::with_credential_renewal`]). A refused renewal is
+    /// terminal for the session's upload, like any other refusal.
+    pub fn new_with_renewal(
+        remote_url: &str,
+        recordings_dir: PathBuf,
+        initial: Option<ah_rest_client::AuthMethod>,
+        renewal: Arc<dyn ah_rest_client::CredentialRenewal>,
+    ) -> Result<Self> {
+        let auth = match initial {
+            Some(method) => AuthConfig {
+                method,
+                ..AuthConfig::default()
+            },
+            None => auth_from_env(),
+        };
+        let client = RestClient::from_url(remote_url, auth)?.with_credential_renewal(renewal);
+        Ok(Self::with_client(client, recordings_dir))
+    }
+
     pub fn with_client(client: RestClient, recordings_dir: PathBuf) -> Self {
         Self {
             inner: Arc::new(UploaderInner {
@@ -637,12 +661,18 @@ fn backoff_ms(step: usize) -> u64 {
 }
 
 fn is_terminal_error(err: &RestClientError) -> bool {
-    if let RestClientError::ServerError { status, .. } = err {
+    match err {
         // 4xx is terminal (auth, not-found, etc). 5xx and network are
         // retryable.
-        return status.is_client_error();
+        RestClientError::ServerError { status, .. } => status.is_client_error(),
+        // No credential can be had: a refused renewal (the hub issued no
+        // recording-upload token) or an unencodable credential. Retrying
+        // cannot change either, and retrying until the shutdown deadline is
+        // what held a finished session's result past its dispatch window
+        // (Self-Hosted-Fleet M4).
+        RestClientError::Auth(_) => true,
+        _ => false,
     }
-    false
 }
 
 fn marker_path_for(recordings_dir: &std::path::Path, session_id: &str) -> PathBuf {

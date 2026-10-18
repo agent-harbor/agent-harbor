@@ -116,6 +116,12 @@
     routing ones.
   - =rest_sessions_legacy_metadata::rest_list_uses_batched_agent_config_provenance_for_recording_reconciliation=
     -- =assertion `left == right` failed: a malformed non-null con…=.
+    *Fixed 2026-10-18, and not macOS-specific*: it fails the same way on Linux
+    (=left: … model: "fable"=, =right: … model: "sonnet"=). =e5af5550e= made the server's
+    unreadable-=agent_config= fallback take =model_defaults::provider_model("claude")=
+    (=fable=) instead of the literal ="sonnet"=, and the test's
+    =persisted_default_agent_choice= kept the literal. The test now takes the model from the
+    same policy.
 
 ** Not a failure: one load artefact, measured
 

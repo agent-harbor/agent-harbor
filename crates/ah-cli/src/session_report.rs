@@ -399,7 +399,7 @@ pub struct SessionReport {
     /// reader to, and before this field its report said only "failed" and then
     /// pointed at a `--detail` that read "(no worker left an account)", while
     /// the cause sat in the detached log
-    /// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
+    /// (issue `2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log`, fixed in `2466217bd8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<String>,
     /// The agent's **own final message**, for a session with no workers — a
@@ -411,7 +411,7 @@ pub struct SessionReport {
     /// about whether the work is done; this is what qualifies it. Before this
     /// field such a report said "nothing — every worker passed" of a session
     /// with no workers, and its `--detail` read "(no worker left an account)"
-    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    /// (issue `2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion`, fixed in `5fce08c08c`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conclusion: Option<String>,
     /// Where [`Self::conclusion`] came from: the agent's report file
@@ -1383,7 +1383,7 @@ mod tests {
     /// action sends a reader to it, and `--detail` shows it beneath the
     /// external banner and nowhere else; with none, the next action names the
     /// log rather than a `--detail` that would read empty
-    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    /// (issue `2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion`, fixed in `5fce08c08c`).
     #[test]
     fn a_single_agent_session_s_report_carries_its_conclusion_not_a_worker_tally() {
         let dir = tempfile::tempdir().expect("tempdir");

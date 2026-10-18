@@ -28,6 +28,8 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{debug, warn};
 
 const AH_TASK_MANAGER_DIRECT_SOCKET_ENV: &str = "AH_TASK_MANAGER_DIRECT_SOCKET";
+const DIRECT_SOCKET_DAEMON_PID_FILE_ENV: &str =
+    ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV;
 
 /// ACP client executor that launches an external ACP-compliant agent binary
 pub struct AcpAgent {
@@ -496,6 +498,7 @@ impl AgentExecutor for AcpAgent {
         // restore the normalized flag only for an explicitly requested route
         // that also has a task-manager socket.
         cmd.env_remove(AH_TASK_MANAGER_DIRECT_SOCKET_ENV);
+        cmd.env_remove(DIRECT_SOCKET_DAEMON_PID_FILE_ENV);
 
         // Pass task manager socket path for direct event forwarding.
         if let Some(socket_path) = &config.task_manager_socket {
@@ -512,6 +515,15 @@ impl AgentExecutor for AcpAgent {
                 .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
             {
                 cmd.env(AH_TASK_MANAGER_DIRECT_SOCKET_ENV, "1");
+                // The daemon that owns a recorded launch's direct route, so
+                // the wrapper can tell a daemon still starting from one that
+                // is gone while it waits for the socket. Same capability, same
+                // stripping before the vendor process.
+                if let Some(pid_file) = env::var_os(DIRECT_SOCKET_DAEMON_PID_FILE_ENV)
+                    .filter(|pid_file| !pid_file.is_empty())
+                {
+                    cmd.env(DIRECT_SOCKET_DAEMON_PID_FILE_ENV, pid_file);
+                }
             }
         }
 
@@ -955,9 +967,14 @@ mod tests {
         let socket_path = temp.path().join("task-manager.sock");
         let agent = AcpAgent::with_binary(&binary_path);
 
+        let daemon_pid_file = temp.path().join("server.pid");
         let requested = {
             let _direct =
                 crate::test_support::EnvVarGuard::set(AH_TASK_MANAGER_DIRECT_SOCKET_ENV, "true");
+            let _owner = crate::test_support::EnvVarGuard::set(
+                DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                &daemon_pid_file,
+            );
             agent
                 .prepare_launch(
                     AgentLaunchConfig::new(temp.path())
@@ -970,11 +987,19 @@ mod tests {
         let unrequested = {
             let _direct =
                 crate::test_support::EnvVarGuard::remove(AH_TASK_MANAGER_DIRECT_SOCKET_ENV);
+            let _owner = crate::test_support::EnvVarGuard::set(
+                DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                &daemon_pid_file,
+            );
             agent
                 .prepare_launch(
                     AgentLaunchConfig::new(temp.path())
                         .acp_binary(binary_path)
                         .env(AH_TASK_MANAGER_DIRECT_SOCKET_ENV, "1")
+                        .env(
+                            DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                            daemon_pid_file.to_string_lossy(),
+                        )
                         .task_manager_socket(&socket_path),
                 )
                 .await
@@ -997,6 +1022,17 @@ mod tests {
         assert!(
             !unrequested_env.contains_key(AH_TASK_MANAGER_DIRECT_SOCKET_ENV),
             "generic agent environment must not synthesize a direct route; log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            requested_env.get(DIRECT_SOCKET_DAEMON_PID_FILE_ENV).map(String::as_str),
+            Some(daemon_pid_file.to_string_lossy().as_ref()),
+            "the wrapper must learn which daemon owns its requested route; log={}",
+            log_path.display()
+        );
+        assert!(
+            !unrequested_env.contains_key(DIRECT_SOCKET_DAEMON_PID_FILE_ENV),
+            "the route's daemon coordinates travel only with the route itself; log={}",
             log_path.display()
         );
     }

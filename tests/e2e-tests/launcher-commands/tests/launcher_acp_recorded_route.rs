@@ -1,0 +1,820 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Where a **recorded** ACP launch's own structured events go.
+//!
+//! `ah agent record -- ah agent start --agent acp` runs the Harbor ACP client
+//! (`ah tui acp-client`) under a recorder. The client produces metadata the
+//! PTY recorder cannot see — most importantly the `model_selected`
+//! orchestration event the daemon persists as the session's model. The
+//! recorder already owns the daemon's sequence counter for the session, so the
+//! client sends that metadata **unsequenced, straight to the daemon's
+//! task-manager socket** (the "direct route").
+//!
+//! The route is only correct for a socket the daemon owns. Two launch shapes
+//! hand the recorder a socket that cannot be connected to at the moment the
+//! client starts, and both used to end the session as a failure:
+//!
+//! * a local `ah task create` owns an ephemeral `tm-<pid>-<n>.sock` and exits
+//!   right after it opens the task window, so the socket is gone by the time
+//!   the agent starts — that socket is not the daemon's, and the direct route
+//!   must not be chosen for it;
+//! * a **cold** `ah agent record --task-manager-socket <daemon socket>` starts
+//!   the daemon itself, so the daemon's socket appears only after the client
+//!   is already running — the route must wait for it, not fail on it;
+//!   but only while a daemon is running or being started: when the daemon
+//!   dies, the launch must fail within seconds and say so.
+//!
+//! A third shape is a running daemon that serves a task-manager socket other
+//! than the default one the recorder was handed: the default socket is not the
+//! daemon's, so the launch must keep the daemon-client route it used before
+//! the direct route existed rather than fail on a socket nobody binds.
+//!
+//! The cold-daemon cell also pins what the direct route exists for: the model
+//! the agent reported still reaches the session's durable history.
+//!
+//! ## Determinism
+//!
+//! Only the LLM is replaced: the ACP agent is the workspace's `mock-agent`
+//! playing a one-turn scenario. The launcher, recorder, ACP client, daemon and
+//! multiplexer all run for real, each fixture in its own `AH_HOME`, socket
+//! directory, database and tmux server.
+
+#![cfg(unix)]
+
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use launcher_commands_e2e::resolve_ah_bin;
+
+/// How long one `ah` invocation may take before its process group is killed.
+const INVOCATION_BUDGET: Duration = Duration::from_secs(240);
+
+/// How long a launched session may take to reach a terminal status.
+const SETTLE_BUDGET: Duration = Duration::from_secs(150);
+
+/// How long the daemon may take to apply metadata after the session ended.
+const METADATA_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long a recorded launch whose daemon died may take to fail.
+///
+/// Generous against a loaded host, yet well under the two minutes the direct
+/// route grants a daemon that is still starting
+/// (`ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`): a launch that
+/// sits out that whole budget waiting for a daemon that is already gone is
+/// the failure this bound catches.
+const DEAD_DAEMON_FAILURE_BUDGET: Duration = Duration::from_secs(75);
+
+/// The model the scenario's agent reports in its `session/new` answer, which
+/// the ACP client forwards as `model_selected` metadata.
+const SCENARIO_MODEL: &str = "scenario-route-model";
+
+/// The prompt the scenario waits for and the answer it gives.
+const PROMPT: &str = "route probe";
+const ANSWER: &str = "ROUTE-ANSWER-5c1";
+
+/// A local `ah task create` with an ACP agent from `.agents/config.toml` runs
+/// its turn and ends `completed`.
+///
+/// Before the fix the recorded ACP client was told to connect directly to the
+/// task-manager socket the recorder was given. Here that is the launching
+/// `ah task create` process's own `tm-<pid>-<n>.sock`, and that process exits
+/// as soon as the task window is open; the client's connect failed with
+/// `ENOENT` and the session ended `failed`. Fails on that code at the status
+/// assertion.
+///
+/// @tag ah-cli
+/// @tag acp
+/// @tag recorder
+/// @tag e2e
+#[test]
+fn test_a_local_task_create_with_an_acp_agent_completes() {
+    let fixture = Fixture::new("local-task-create");
+    fixture.write_acp_default_agent();
+
+    let created = fixture.ah(&[
+        "task",
+        "create",
+        "--working-copy",
+        "in-place",
+        "--non-interactive",
+        "--push-to-remote",
+        "false",
+        "--prompt",
+        PROMPT,
+    ]);
+    fixture.log_output("task create", &created);
+    assert!(
+        created.status.success(),
+        "`ah task create` opens the task window and returns; log: {}",
+        fixture.log_reference()
+    );
+
+    let session = fixture.wait_for_only_session_to_settle();
+    let window = fixture.capture_task_windows();
+    fixture.log_text("task window", &window);
+    assert_eq!(
+        session["status"],
+        "completed",
+        "the recorded ACP session finishes its turn instead of failing on the task-manager \
+         socket its exited launcher owned: {session}; log: {}",
+        fixture.log_reference()
+    );
+}
+
+/// A cold `ah agent record --task-manager-socket <daemon socket> -- ah agent
+/// start --agent acp` succeeds, and the model the agent reported is the
+/// session's model.
+///
+/// No daemon runs when the command starts: the recorder spawns it, so the
+/// daemon's task-manager socket appears only after the ACP client has started.
+/// Before the fix the client's direct connect failed with `ENOENT` and the
+/// command exited 1. Fails on that code at the exit-status assertion.
+///
+/// The model assertion is the metadata the direct route carries: the recorder
+/// alone never sees `model_selected`. It fails if the launch stops choosing the
+/// direct route for the daemon's own socket.
+///
+/// @tag ah-cli
+/// @tag acp
+/// @tag recorder
+/// @tag e2e
+#[test]
+fn test_a_cold_recorded_acp_launch_waits_for_the_daemon_socket_and_keeps_its_model() {
+    let fixture = Fixture::new("cold-daemon-record");
+    assert!(
+        !fixture.ah_home.join("server.pid").exists(),
+        "the fixture starts without a daemon"
+    );
+    let session_id = fixture.fresh_session_id();
+    let (recorded, _) = fixture.record_cold_acp_launch(&session_id);
+    fixture.log_output("agent record", &recorded);
+    assert!(
+        recorded.status.success(),
+        "the recorded ACP launch waits for the daemon its recorder starts; log: {}",
+        fixture.log_reference()
+    );
+
+    let session = fixture.wait_for_session_to_settle(&session_id);
+    assert_eq!(
+        session["status"],
+        "completed",
+        "{session}; log: {}",
+        fixture.log_reference()
+    );
+    // The daemon applies the client's metadata from its own connection, which
+    // the recorder's exit does not wait for; allow it to land.
+    let session = fixture.wait_for_session_model(&session_id, SCENARIO_MODEL);
+    assert_eq!(
+        session["agent"]["model"],
+        SCENARIO_MODEL,
+        "the ACP client's model_selected metadata reached the daemon over the direct route: \
+         {session}; log: {}",
+        fixture.log_reference()
+    );
+}
+
+/// A cold recorded ACP launch whose daemon dies while starting fails within
+/// seconds, and its error names the daemon it waited for.
+///
+/// The twin of the cold-start cell above with one change: the daemon cannot
+/// open its database, so every daemon the recorder spawns exits during
+/// initialisation and the daemon's task-manager socket never appears. The
+/// direct route waits for that socket only while a daemon is running or being
+/// started. Before that, it waited out its whole two-minute budget in silence
+/// and then failed with a bare `No such file or directory`. Fails on that code
+/// at the duration assertion.
+///
+/// @tag ah-cli
+/// @tag acp
+/// @tag recorder
+/// @tag e2e
+#[test]
+fn test_a_cold_recorded_acp_launch_fails_promptly_when_its_daemon_dies() {
+    let mut fixture = Fixture::new("cold-daemon-dies");
+    fixture.make_daemon_database_unopenable();
+    let session_id = fixture.fresh_session_id();
+
+    let (recorded, took) = fixture.record_cold_acp_launch(&session_id);
+    fixture.log_output("agent record", &recorded);
+    fixture.log_text("agent record took", &format!("{took:?}"));
+    assert!(
+        !recorded.status.success(),
+        "no daemon ever served the session, so the launch cannot succeed; log: {}",
+        fixture.log_reference()
+    );
+    assert!(
+        took < DEAD_DAEMON_FAILURE_BUDGET,
+        "the launch gives up once its daemon is gone instead of waiting out the direct route's \
+         budget: it took {took:?}; log: {}",
+        fixture.log_reference()
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&recorded.stdout),
+        String::from_utf8_lossy(&recorded.stderr)
+    );
+    let failure = output
+        .lines()
+        .find(|line| line.contains("connect direct task-manager socket"))
+        .unwrap_or_default();
+    assert!(
+        failure.contains("for the daemon (PID file") && failure.contains("exited"),
+        "the failure says it waited for the daemon and that the daemon exited: {failure:?}; \
+         log: {}",
+        fixture.log_reference()
+    );
+}
+
+/// A recorded ACP launch handed the default task-manager socket succeeds
+/// while the running daemon serves a custom one.
+///
+/// The daemon runs before the command starts and publishes
+/// `custom-task-manager.sock`; the recorder is handed the default
+/// `task-manager.sock`, which nobody binds. That socket is not the daemon's,
+/// so the launch keeps the daemon-client route, as every recorded ACP launch
+/// did before the direct route existed. Before that distinction the default
+/// socket always counted as the daemon's: the client took the direct route,
+/// found the running daemon serving another socket and gave up, and the
+/// command exited 1. Fails on that code at the exit-status assertion.
+///
+/// @tag ah-cli
+/// @tag acp
+/// @tag recorder
+/// @tag e2e
+#[test]
+fn test_a_recorded_acp_launch_beside_a_daemon_on_a_custom_socket_completes() {
+    let fixture = Fixture::new("custom-daemon-socket");
+    let custom = fixture.start_daemon_on_task_manager_socket("custom-task-manager.sock");
+    let session_id = fixture.fresh_session_id();
+
+    let (recorded, _) = fixture.record_cold_acp_launch(&session_id);
+    fixture.log_output("agent record", &recorded);
+    assert!(
+        recorded.status.success(),
+        "the launch keeps the daemon-client route beside a daemon serving {}; log: {}",
+        custom.display(),
+        fixture.log_reference()
+    );
+    let session = fixture.wait_for_session_to_settle(&session_id);
+    assert_eq!(
+        session["status"],
+        "completed",
+        "{session}; log: {}",
+        fixture.log_reference()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Fixture
+// ---------------------------------------------------------------------------
+
+/// One isolated Agent Harbor namespace: repository, `AH_HOME`, database,
+/// socket directory, detached-runs directory and tmux server.
+struct Fixture {
+    root: tempfile::TempDir,
+    repo: PathBuf,
+    ah_home: PathBuf,
+    socket_dir: PathBuf,
+    daemon_db: PathBuf,
+    tmux_socket: String,
+    log: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = tempfile::Builder::new().prefix("ah-acp-route-").tempdir().expect("tempdir");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("create the repo");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.email", "fixture@test.invalid"]);
+        git(&repo, &["config", "user.name", "Fixture"]);
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("subject.txt"), "the subject\n").expect("seed");
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-qm", "base"]);
+
+        let ah_home = root.path().join("ah-home");
+        let socket_dir = root.path().join("s");
+        for dir in [&ah_home, &socket_dir, &root.path().join("home")] {
+            std::fs::create_dir_all(dir).expect("create a fixture directory");
+        }
+        let unique = unique_suffix();
+        let log = std::env::temp_dir().join(format!("launcher-acp-route-{name}-{unique}.log"));
+        std::fs::write(&log, format!("fixture root: {}\n", root.path().display()))
+            .expect("create the test log");
+        Self {
+            daemon_db: ah_home.join("daemon.sqlite"),
+            root,
+            repo,
+            ah_home,
+            socket_dir,
+            tmux_socket: format!("ah-acp-route-{unique}"),
+            log,
+        }
+    }
+
+    /// Point the daemon at a database below a regular file, which no
+    /// platform can create: every daemon started for this fixture exits
+    /// during initialisation.
+    fn make_daemon_database_unopenable(&mut self) {
+        let not_a_directory = self.root.path().join("not-a-directory");
+        std::fs::write(
+            &not_a_directory,
+            "a file where the database directory would be\n",
+        )
+        .expect("block the daemon database directory");
+        self.daemon_db = not_a_directory.join("daemon.sqlite");
+    }
+
+    /// Start this fixture's daemon serving the task-manager socket `name` in
+    /// the fixture's socket directory, and wait until it has published it.
+    ///
+    /// Spawned exactly as a recorder spawns a cold daemon
+    /// (`ah_tui::record::daemon_spawn_args_for_recording`) apart from the
+    /// socket; [`Drop`] stops it through its PID file.
+    fn start_daemon_on_task_manager_socket(&self, name: &str) -> PathBuf {
+        let socket = self.socket_dir.join(name);
+        let mut daemon = self.command();
+        daemon
+            .args(["--log-file"])
+            .arg(self.root.path().join("custom-daemon.log"))
+            .args(["daemon", "serve", "--daemon-child", "--pid-file"])
+            .arg(self.ah_home.join("server.pid"))
+            .arg("--control-sock")
+            .arg(self.ah_home.join("control.sock"))
+            .arg("--task-manager-sock")
+            .arg(&socket)
+            .args(["--rest-port", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = daemon.spawn().expect("spawn the fixture daemon");
+        let deadline = Instant::now() + SETTLE_BUDGET;
+        loop {
+            let published = std::fs::read_to_string(self.ah_home.join("server.pid"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|pid| pid["task_manager_sock"].as_str().map(PathBuf::from));
+            if published.as_deref() == Some(socket.as_path()) && socket.exists() {
+                self.log_text("custom daemon", &format!("serving {}", socket.display()));
+                // The daemon detaches into its own lifetime; the fixture stops
+                // it through the PID file.
+                std::thread::spawn(move || child.wait());
+                return socket;
+            }
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!(
+                    "the fixture daemon exited before publishing {}: {status}; log: {}",
+                    socket.display(),
+                    self.log_reference()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the fixture daemon did not publish {} in time; log: {}",
+                socket.display(),
+                self.log_reference()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// `ah agent record --task-manager-socket <default daemon socket> -- ah
+    /// agent start --agent acp` for `session_id`, and how long it took. The
+    /// cold-start cells run it with no daemon running yet.
+    fn record_cold_acp_launch(&self, session_id: &str) -> (Output, Duration) {
+        let daemon_socket = self.socket_dir.join("task-manager.sock");
+        let agent_command = format!(
+            "{} --scenario {}",
+            shell_quote(&mock_agent().to_string_lossy()),
+            shell_quote(&self.scenario().to_string_lossy())
+        );
+        let ah = resolve_ah_bin();
+        let ah = ah.to_string_lossy();
+        let started = Instant::now();
+        let recorded = self.ah(&[
+            "agent",
+            "record",
+            "--session-id",
+            session_id,
+            "--headless",
+            "--task-manager-socket",
+            &daemon_socket.to_string_lossy(),
+            "--",
+            &ah,
+            "agent",
+            "start",
+            "--agent",
+            "acp",
+            "--acp-agent-cmd",
+            &agent_command,
+            "--non-interactive",
+            "--working-copy",
+            "in-place",
+            "--prompt",
+            PROMPT,
+        ]);
+        (recorded, started.elapsed())
+    }
+
+    /// `ah <argv>` in the fixture repository with this fixture's isolation.
+    fn ah(&self, argv: &[&str]) -> Output {
+        let mut invocation = self.command();
+        invocation.args(argv);
+        run_within_budget(invocation)
+    }
+
+    /// An `ah` command in the fixture repository with this fixture's
+    /// isolation, before its arguments.
+    fn command(&self) -> Command {
+        let mut invocation = Command::new(resolve_ah_bin());
+        invocation
+            .current_dir(&self.repo)
+            .env("HOME", self.root.path().join("home"))
+            .env("XDG_CONFIG_HOME", self.root.path().join("home/.config"))
+            .env("AH_HOME", &self.ah_home)
+            .env("AH_DAEMON_DB_PATH", &self.daemon_db)
+            .env("AH_DAEMON_PID_FILE", self.ah_home.join("server.pid"))
+            .env("AH_DAEMON_CONTROL_SOCK", self.ah_home.join("control.sock"))
+            .env("AH_SOCKET_DIR", &self.socket_dir)
+            .env("AH_DETACHED_RUNS_DIR", self.root.path().join("detached"))
+            .env("TMUX_TEST_SOCKET", &self.tmux_socket);
+        // Coordinates an enclosing agent shell or test runner may export would
+        // point this launch at a session, daemon or route it did not create.
+        for inherited in [
+            "AH_TASK_MANAGER_SOCKET",
+            "AH_TASK_MANAGER_DIRECT_SOCKET",
+            "AH_SESSION_ID",
+            "AH_API_BASE_URL",
+            "AH_REMOTE_SERVER",
+            "AH_REST_BASE_URL",
+            "AH_REST_BEARER",
+            "AH_REST_TOKEN",
+            "AH_SDK_BASE_URL",
+            "AH_SDK_TOKEN",
+            "AH_ACP_TEST_INPROC_DAEMON",
+            "AH_DAEMON_CLIENT_NO_AUTOSPAWN",
+            "AH_DAEMON_INPROC",
+            "AH_DAEMON_PAYLOAD_ROOT",
+            "AH_DAEMON_SOCKET",
+            "AH_DAEMON_URL",
+            "AH_FLEET_URL",
+            "AH_NOTIFICATION_SOCKET",
+            "AH_WEBUI_PID_FILE",
+            "AH_DETACH_AGENTS",
+            "IN_AGENT_SHELL",
+            "TMUX",
+            "TMUX_PANE",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+        ] {
+            invocation.env_remove(inherited);
+        }
+        invocation
+    }
+
+    /// Make the scenario-driven `mock-agent` the repository's default ACP
+    /// agent, the way a project configures one in `.agents/config.toml`.
+    fn write_acp_default_agent(&self) {
+        let agents = self.repo.join(".agents");
+        std::fs::create_dir_all(&agents).expect("create .agents");
+        std::fs::write(
+            agents.join("config.toml"),
+            format!(
+                "[[default-agents]]\nmodel = \"default\"\ncount = 1\n\n\
+                 [default-agents.agent]\nsoftware = \"Acp\"\nversion = \"latest\"\n\n\
+                 [default-agents.acp_stdio_launch_command]\nbinary = {:?}\nargs = [\"--scenario\", {:?}]\n",
+                mock_agent().to_string_lossy(),
+                self.scenario().to_string_lossy()
+            ),
+        )
+        .expect("write .agents/config.toml");
+        git(&self.repo, &["add", "."]);
+        git(&self.repo, &["commit", "-qm", "agents"]);
+        git(&self.repo, &["checkout", "-q", "-b", "work"]);
+    }
+
+    /// A one-turn scenario whose agent advertises [`SCENARIO_MODEL`].
+    fn scenario(&self) -> PathBuf {
+        let scenario = self.root.path().join("route.yaml");
+        if !scenario.is_file() {
+            std::fs::write(
+                &scenario,
+                format!(
+                    "name: recorded_acp_route\n\
+                     acp:\n\
+                     \x20 models:\n\
+                     \x20   - modelId: {SCENARIO_MODEL}\n\
+                     timeline:\n\
+                     \x20 - userInputs:\n\
+                     \x20     - relativeTime: 0\n\
+                     \x20       input: '{PROMPT}'\n\
+                     \x20 - llmResponse:\n\
+                     \x20     - assistant:\n\
+                     \x20         - content: {ANSWER}\n\
+                     \x20           relativeTime: 10\n"
+                ),
+            )
+            .expect("write the scenario");
+        }
+        scenario
+    }
+
+    /// A session id no other fixture uses, in the UUID shape the CLI mints.
+    fn fresh_session_id(&self) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or_default();
+        let pid = u64::from(std::process::id());
+        format!(
+            "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+            pid as u32,
+            (nanos >> 48) as u16,
+            ((nanos >> 36) as u16) & 0x0fff,
+            ((nanos >> 24) as u16) & 0x0fff,
+            nanos & 0xffff_ffff_ffff
+        )
+    }
+
+    /// The single session this fixture launched, once it reached a terminal
+    /// status (or the last row seen when the budget ran out).
+    fn wait_for_only_session_to_settle(&self) -> serde_json::Value {
+        let deadline = Instant::now() + SETTLE_BUDGET;
+        let mut last = serde_json::Value::Null;
+        loop {
+            let rows = self.list_rows();
+            if let [row] = rows.as_slice() {
+                if let Some(id) = row["id"].as_str() {
+                    last = self.show(id).unwrap_or_else(|| row.clone());
+                    if is_terminal(&last) {
+                        return last;
+                    }
+                }
+            } else if !rows.is_empty() {
+                self.log_text("session list", &serde_json::Value::Array(rows).to_string());
+                panic!("one task is one session; log: {}", self.log_reference());
+            }
+            if Instant::now() >= deadline {
+                self.log_text("last session", &last.to_string());
+                return last;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// `ah session show <id>` once the session reached a terminal status (or
+    /// the last answer when the budget ran out).
+    fn wait_for_session_to_settle(&self, session_id: &str) -> serde_json::Value {
+        let deadline = Instant::now() + SETTLE_BUDGET;
+        loop {
+            let shown = self.show(session_id).unwrap_or(serde_json::Value::Null);
+            if is_terminal(&shown) || Instant::now() >= deadline {
+                self.log_text("session show", &shown.to_string());
+                return shown;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+
+    /// The session's `ah session list` row once its model is `model` (or the
+    /// last row seen when [`METADATA_BUDGET`] ran out).
+    ///
+    /// The list row, because it is projected from the session's durable event
+    /// history, which is where the direct route delivers `model_selected` for
+    /// a standalone recorded session: such a session has no database row yet
+    /// when the event arrives, so the daemon has no row to persist it into,
+    /// and `ah session show` keeps the recorder's placeholder model (a
+    /// separate, pre-existing gap of the standalone recorder path).
+    fn wait_for_session_model(&self, session_id: &str, model: &str) -> serde_json::Value {
+        let deadline = Instant::now() + METADATA_BUDGET;
+        loop {
+            let row = self
+                .list_rows()
+                .into_iter()
+                .find(|row| row["id"] == session_id)
+                .unwrap_or(serde_json::Value::Null);
+            if row["agent"]["model"] == model || Instant::now() >= deadline {
+                self.log_text("session list row (model)", &row.to_string());
+                return row;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    fn list_rows(&self) -> Vec<serde_json::Value> {
+        let listed = self.ah(&["--json", "session", "list"]);
+        serde_json::from_slice::<serde_json::Value>(&listed.stdout)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("items")
+                    .or_else(|| value.get("sessions"))
+                    .cloned()
+                    .or_else(|| value.is_array().then_some(value))
+            })
+            .and_then(|rows| rows.as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    fn show(&self, session_id: &str) -> Option<serde_json::Value> {
+        let shown = self.ah(&["--json", "session", "show", session_id]);
+        serde_json::from_slice(&shown.stdout).ok()
+    }
+
+    /// The visible text of every task window on this fixture's tmux server.
+    fn capture_task_windows(&self) -> String {
+        let windows = Command::new("tmux")
+            .args([
+                "-L",
+                &self.tmux_socket,
+                "list-windows",
+                "-a",
+                "-F",
+                "#{window_id}",
+            ])
+            .output()
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        windows
+            .lines()
+            .filter_map(|window| {
+                Command::new("tmux")
+                    .args([
+                        "-L",
+                        &self.tmux_socket,
+                        "capture-pane",
+                        "-p",
+                        "-S",
+                        "-",
+                        "-t",
+                    ])
+                    .arg(window.trim())
+                    .output()
+                    .ok()
+            })
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n----\n")
+    }
+
+    fn log_output(&self, label: &str, output: &Output) {
+        self.log_text(
+            label,
+            &format!(
+                "status: {}\n--- stdout\n{}\n--- stderr\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+    }
+
+    fn log_text(&self, label: &str, text: &str) {
+        use std::io::Write as _;
+        if let Ok(mut log) = std::fs::OpenOptions::new().append(true).open(&self.log) {
+            let _ = writeln!(log, "===== {label}\n{text}");
+        }
+    }
+
+    /// The test log's path and size, plus the daemon's log appended to it, for
+    /// a failure message.
+    fn log_reference(&self) -> String {
+        let daemon_log = self.root.path().join("home/.local/share/agent-harbor/daemon.log");
+        if let Ok(text) = std::fs::read_to_string(&daemon_log) {
+            self.log_text("daemon log", &text);
+        }
+        let size = std::fs::metadata(&self.log).map(|meta| meta.len()).unwrap_or(0);
+        format!("{} ({size} bytes)", self.log.display())
+    }
+}
+
+impl Drop for Fixture {
+    /// Release the fixture's tmux server and daemon, which outlive the
+    /// invocations that started them.
+    fn drop(&mut self) {
+        let _ = Command::new("tmux")
+            .args(["-L", &self.tmux_socket, "kill-server"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let pid = std::fs::read_to_string(self.ah_home.join("server.pid"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|pid| pid["pid"].as_i64());
+        if let Some(pid) = pid.filter(|pid| *pid > 1) {
+            // SAFETY: a plain signal to the daemon this fixture started.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // SAFETY: signal 0 only probes.
+            while Instant::now() < deadline && unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// The workspace's `mock-agent`; a missing one fails the cell rather than
+/// skipping it, because passing without driving an agent proves nothing.
+fn mock_agent() -> PathBuf {
+    ah_test_paths::find_executable("mock-agent").unwrap_or_else(|| {
+        panic!("this cell drives a real ACP session; build `mock-agent` first (`cargo build -p mock-agent`)")
+    })
+}
+
+fn is_terminal(session: &serde_json::Value) -> bool {
+    matches!(
+        session["status"].as_str(),
+        Some("completed" | "failed" | "cancelled" | "stopped" | "merged")
+    )
+}
+
+fn unique_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("{}-{:x}", std::process::id(), nanos & 0xffff_ffff_ffff)
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
+/// Run `invocation`, killing its whole process group if it outstays the budget.
+fn run_within_budget(mut invocation: Command) -> Output {
+    use std::os::unix::process::CommandExt as _;
+
+    invocation.process_group(0);
+    let mut child = invocation
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn ah");
+    let pid = child.id();
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let (out_tx, out_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stdout.read_to_end(&mut buffer);
+        let _ = out_tx.send(buffer);
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = stderr.read_to_end(&mut buffer);
+        let _ = err_tx.send(buffer);
+    });
+
+    let deadline = Instant::now() + INVOCATION_BUDGET;
+    let status = loop {
+        match child.try_wait().expect("wait on ah") {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                // SAFETY: a plain signal to the group this child leads.
+                unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+                break child.wait().expect("reap the killed ah");
+            }
+            None => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    // A daemon or task window this invocation started keeps the pipes open,
+    // so collect only what was written while the invocation itself ran.
+    Output {
+        status,
+        stdout: out_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default(),
+        stderr: err_rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default(),
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "fixture")
+        .env("GIT_AUTHOR_EMAIL", "fixture@test.invalid")
+        .env("GIT_COMMITTER_NAME", "fixture")
+        .env("GIT_COMMITTER_EMAIL", "fixture@test.invalid")
+        .output()
+        .unwrap_or_else(|error| panic!("git {args:?} in {}: {error}", dir.display()));
+    assert!(
+        output.status.success(),
+        "git {args:?} in {} failed: {}{}",
+        dir.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

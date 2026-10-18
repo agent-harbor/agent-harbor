@@ -3,7 +3,7 @@
 
 //! Cells for what the Rust side of `ah review` decides around reviewer-branch
 //! collection, the step whose absence destroyed a real security fix
-//! (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`).
+//! (issue `2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces`, closed in `cbbdd10930`).
 //!
 //! ## Where collection itself is pinned
 //!

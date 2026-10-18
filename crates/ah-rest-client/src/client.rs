@@ -5,7 +5,7 @@
 
 use ah_rest_api_contract::*;
 use reqwest::{
-    Client as HttpClient, Method, Response, StatusCode,
+    Client as HttpClient, Method, RequestBuilder, Response, StatusCode,
     header::{
         ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
         HeaderMap, HeaderName, HeaderValue, IF_MATCH, RANGE,
@@ -14,13 +14,14 @@ use reqwest::{
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
-use crate::auth::AuthConfig;
+use crate::auth::{AuthConfig, AuthMethod, CredentialRenewal};
 use crate::error::{RestClientError, RestClientResult};
 use crate::sse::SessionEventStream;
 use crate::team::{
     AddTeamMemberRequest, ChangeTeamMemberRoleRequest, CreateTeamRequest, MoveWorkspaceRequest,
     RenameTeamRequest, Team, TeamInvitation, TeamInvitationRequest, TeamMember,
 };
+use std::sync::Arc;
 
 const AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
@@ -123,6 +124,32 @@ pub struct RestClient {
     http_client: HttpClient,
     base_url: Url,
     auth: AuthConfig,
+    /// Renews the credential after a `401` ([`Self::with_credential_renewal`]).
+    renewal: Option<RenewalHook>,
+}
+
+/// A [`CredentialRenewal`] plus the credential it last produced.
+///
+/// The renewed credential is shared by every clone of the client, so one
+/// renewal serves every later request instead of each one first presenting the
+/// refused credential again.
+#[derive(Clone)]
+struct RenewalHook {
+    renewal: Arc<dyn CredentialRenewal>,
+    renewed: Arc<std::sync::RwLock<Option<AuthMethod>>>,
+    /// The configured credential is already known to be expired: renew it
+    /// before the first request instead of presenting it once to be refused.
+    due: Arc<std::sync::atomic::AtomicBool>,
+}
+
+// Manual `Debug`: the renewed credential is a secret, and the renewal object is
+// opaque. Only whether a renewal is configured (and has produced a credential)
+// is rendered.
+impl std::fmt::Debug for RenewalHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let renewed = self.renewed.read().map(|guard| guard.is_some()).unwrap_or(false);
+        f.debug_struct("RenewalHook").field("renewed", &renewed).finish_non_exhaustive()
+    }
 }
 
 impl RestClient {
@@ -135,7 +162,147 @@ impl RestClient {
             http_client,
             base_url,
             auth,
+            renewal: None,
         }
+    }
+
+    /// Renew the credential through `renewal` when the server answers `401`,
+    /// and retry that request once with the renewed credential, which every
+    /// later request of this client (and its clones) then presents.
+    ///
+    /// Covers every request this client sends: the typed JSON calls, the raw
+    /// file, blob, download, export and sharing helpers and the binary
+    /// recording append (all through one send path), and the session event
+    /// stream ([`Self::stream_session_events`]), whose `401` renews and
+    /// reconnects. A refused renewal surfaces as
+    /// [`RestClientError::Auth`] carrying the renewal's own message.
+    #[must_use]
+    pub fn with_credential_renewal(self, renewal: Arc<dyn CredentialRenewal>) -> Self {
+        self.with_credential_renewal_due(renewal, false)
+    }
+
+    /// [`Self::with_credential_renewal`], and when `due` (the configured
+    /// credential is known to be expired, e.g. a stored session past its
+    /// expiry) renew before the first request rather than presenting it once
+    /// to be refused ([`Self::ensure_fresh_credential`]).
+    #[must_use]
+    pub fn with_credential_renewal_due(
+        mut self,
+        renewal: Arc<dyn CredentialRenewal>,
+        due: bool,
+    ) -> Self {
+        self.renewal = Some(RenewalHook {
+            renewal,
+            renewed: Arc::new(std::sync::RwLock::new(None)),
+            due: Arc::new(std::sync::atomic::AtomicBool::new(due)),
+        });
+        self
+    }
+
+    /// Renew the credential now when it is known to be expired
+    /// ([`Self::with_credential_renewal_due`]); a no-op otherwise. The shared
+    /// JSON request path calls this itself; callers that build their own
+    /// requests on [`Self::effective_auth`] call it first.
+    pub async fn ensure_fresh_credential(&self) -> RestClientResult<()> {
+        let due = self
+            .renewal
+            .as_ref()
+            .is_some_and(|hook| hook.due.swap(false, std::sync::atomic::Ordering::SeqCst));
+        if due {
+            self.renew_after_unauthorized().await?;
+        }
+        Ok(())
+    }
+
+    /// The credential requests currently present: the renewed one when a
+    /// renewal has produced it, the configured one otherwise.
+    pub fn effective_auth(&self) -> AuthConfig {
+        let renewed = self
+            .renewal
+            .as_ref()
+            .and_then(|hook| hook.renewed.read().ok().and_then(|guard| guard.clone()));
+        match renewed {
+            Some(method) => AuthConfig {
+                method,
+                ..self.auth.clone()
+            },
+            None => self.auth.clone(),
+        }
+    }
+
+    /// Ask the configured [`CredentialRenewal`] for a fresh credential after
+    /// the server refused the current one. Returns `Ok(false)` when this
+    /// client has no renewal configured, so the caller keeps the refusal.
+    ///
+    /// Exposed so callers that build their own requests on this client's
+    /// credential (raw JSON helpers, a WebSocket upgrade) renew through the
+    /// same hook as the typed calls.
+    pub async fn renew_after_unauthorized(&self) -> RestClientResult<bool> {
+        self.renew_after_rejecting(&self.effective_auth().method).await
+    }
+
+    /// [`Self::renew_after_unauthorized`] for a request that presented
+    /// `rejected`. Passing the credential the refused request actually carried
+    /// (not the client's current one) lets a renewal shared by concurrent
+    /// requests see that another request already replaced it, instead of
+    /// spending the refresh token a second time.
+    pub async fn renew_after_rejecting(&self, rejected: &AuthMethod) -> RestClientResult<bool> {
+        let Some(hook) = self.renewal.as_ref() else {
+            return Ok(false);
+        };
+        let renewed = hook.renewal.renew(rejected).await.map_err(RestClientError::Auth)?;
+        if let Ok(mut guard) = hook.renewed.write() {
+            *guard = Some(renewed);
+        }
+        Ok(true)
+    }
+
+    /// Send `request` with this client's credential, renewing it through the
+    /// configured [`CredentialRenewal`] (Self-Hosted-Fleet.md §3.5).
+    ///
+    /// The one request path every authenticated call takes: the typed JSON
+    /// calls, the binary recording append, and the raw file, blob, download,
+    /// export and sharing helpers. (The session event stream connects through
+    /// eventsource and renews the same way in [`SessionEventStream`].)
+    ///
+    /// `request` carries everything but the credential. A credential known to
+    /// be expired is renewed before it is presented; a `401` renews once,
+    /// naming the credential this request actually presented, and the request
+    /// is sent again with the renewed one. A second `401` is the server's
+    /// answer and is returned as such, as is a `401` when no renewal is
+    /// configured. A request whose body cannot be replayed (a stream) is sent
+    /// once; every caller in this crate sends a buffered body.
+    async fn send_authenticated(&self, request: RequestBuilder) -> RestClientResult<Response> {
+        self.ensure_fresh_credential().await?;
+        // Taken before the first attempt consumes the builder. `None` also
+        // when building the request already failed; the first attempt then
+        // reports that error.
+        let retry = request.try_clone();
+        let (response, presented) = self.send_with_current_credential(request).await?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let Some(retry) = retry else {
+            return Ok(response);
+        };
+        if !self.renew_after_rejecting(&presented).await? {
+            return Ok(response);
+        }
+        Ok(self.send_with_current_credential(retry).await?.0)
+    }
+
+    /// Send `request` once with [`Self::effective_auth`], returning the
+    /// response and the credential it presented. The credential is read once,
+    /// so the one reported is exactly the one sent even when a concurrent
+    /// request renews it meanwhile.
+    async fn send_with_current_credential(
+        &self,
+        request: RequestBuilder,
+    ) -> RestClientResult<(Response, AuthMethod)> {
+        let auth = self.effective_auth();
+        let headers = auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        let response = request.headers(headers).send().await?;
+        Ok((response, auth.method))
     }
 
     /// The HTTP client settings every [`RestClient`] shares.
@@ -439,11 +606,9 @@ impl RestClient {
                 algorithm, hash
             ))?
             .to_string();
-        let mut request = self.http_client.get(&url);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
+        let request = self.http_client.get(&url);
 
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(response_to_client_error(response).await);
@@ -533,14 +698,12 @@ impl RestClient {
         bytes: Vec<u8>,
     ) -> RestClientResult<CreateAgentHarborFsImportResponse> {
         let url = self.base_url.join("/api/v1/agentharborfs/imports/ahr")?;
-        let mut request = self
+        let request = self
             .http_client
             .post(url)
             .header(CONTENT_TYPE, "application/vnd.ah.ahr")
             .body(bytes);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         if !response.status().is_success() {
             return Err(response_to_client_error(response).await);
         }
@@ -665,11 +828,11 @@ impl RestClient {
                 qp.append_pair("mode", mode.as_str());
             }
         }
-        let headers = match identity {
-            Some(identity) => self.identity_headers(identity)?,
-            None => self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?,
-        };
-        let response = self.http_client.get(url).headers(headers).send().await?;
+        let mut request = self.http_client.get(url);
+        if let Some(identity) = identity {
+            request = Self::attributed(request, identity)?;
+        }
+        let response = self.send_authenticated(request).await?;
         self.handle_response(response).await
     }
 
@@ -697,10 +860,7 @@ impl RestClient {
         let mut url = self.base_url.join(&format!("/api/v1/shared/{}/join", session_id))?;
         url.query_pairs_mut().append_pair("st", token);
         let response = self
-            .http_client
-            .post(url)
-            .headers(self.identity_headers(identity)?)
-            .send()
+            .send_authenticated(Self::attributed(self.http_client.post(url), identity)?)
             .await?;
         self.handle_response(response).await
     }
@@ -723,11 +883,7 @@ impl RestClient {
             body["displayName"] = serde_json::Value::String(display_name.to_string());
         }
         let response = self
-            .http_client
-            .post(url)
-            .headers(self.identity_headers(identity)?)
-            .json(&body)
-            .send()
+            .send_authenticated(Self::attributed(self.http_client.post(url), identity)?.json(&body))
             .await?;
         self.handle_response(response).await
     }
@@ -748,11 +904,7 @@ impl RestClient {
             category: None,
         };
         let response = self
-            .http_client
-            .post(url)
-            .headers(self.identity_headers(identity)?)
-            .json(&body)
-            .send()
+            .send_authenticated(Self::attributed(self.http_client.post(url), identity)?.json(&body))
             .await?;
         self.handle_response(response).await
     }
@@ -783,11 +935,7 @@ impl RestClient {
             category: None,
         };
         let response = self
-            .http_client
-            .post(url)
-            .headers(self.identity_headers(identity)?)
-            .json(&body)
-            .send()
+            .send_authenticated(Self::attributed(self.http_client.post(url), identity)?.json(&body))
             .await?;
         self.handle_response(response).await
     }
@@ -851,23 +999,20 @@ impl RestClient {
         self.post(&url, &body).await
     }
 
-    /// Build the request headers for a grantee action: the client's own auth
-    /// headers (the real bearer — the sole authority credential a hosted grantee
-    /// presents) plus the `x-ah-user-id` **attribution** header. No authority
+    /// Add the `x-ah-user-id` **attribution** header of a grantee action to
+    /// `request`; [`Self::send_authenticated`] adds the client's own credential
+    /// (the real bearer — the sole authority credential a hosted grantee
+    /// presents). No authority
     /// headers are sent: the server derives the grantee's capability from the
     /// authenticated principal + org context (locally, the solo default), never
     /// from a client-supplied header.
-    fn identity_headers(
-        &self,
+    fn attributed(
+        request: RequestBuilder,
         identity: &ah_rest_api_contract::sharing::GranteeIdentity,
-    ) -> RestClientResult<HeaderMap> {
-        let mut headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        headers.insert(
-            HeaderName::from_static("x-ah-user-id"),
-            HeaderValue::from_str(&identity.user_id)
-                .map_err(|e| RestClientError::Auth(e.to_string()))?,
-        );
-        Ok(headers)
+    ) -> RestClientResult<RequestBuilder> {
+        let user_id = HeaderValue::from_str(&identity.user_id)
+            .map_err(|e| RestClientError::Auth(e.to_string()))?;
+        Ok(request.header(HeaderName::from_static("x-ah-user-id"), user_id))
     }
 
     /// Diff a session through its AgentHarborFS snapshot anchors.
@@ -913,15 +1058,13 @@ impl RestClient {
         url.query_pairs_mut()
             .append_pair("editor_pid", &editor_pid.to_string())
             .append_pair("path", path);
-        let mut request = self
+        let request = self
             .http_client
             .post(url)
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(bytes);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
 
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         self.handle_response(response).await
     }
 
@@ -948,13 +1091,11 @@ impl RestClient {
             .append_pair("editor_pid", &editor_pid.to_string())
             .append_pair("path", path);
         let mut request = self.http_client.get(url);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
         if let Some(range) = range {
             request = request.header(RANGE, range);
         }
 
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         let status = response.status();
         if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
             let text = response.text().await?;
@@ -1221,13 +1362,11 @@ impl RestClient {
             .join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?
             .to_string();
         let mut request = self.http_client.get(&url);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
         if let Some(range) = range {
             request = request.header(RANGE, range);
         }
 
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         let status = response.status();
         if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
             let text = response.text().await?;
@@ -1265,12 +1404,10 @@ impl RestClient {
             .request(Method::PUT, url)
             .header(CONTENT_TYPE, "application/octet-stream")
             .body(bytes);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
         if let Some(expected_head) = expected_head {
             request = request.header(IF_MATCH, format!("\"{expected_head}\""));
         }
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         if !response.status().is_success() {
             return Err(response_to_client_error(response).await);
         }
@@ -1290,12 +1427,10 @@ impl RestClient {
             id, encoded_path
         ))?;
         let mut request = self.http_client.request(Method::POST, url);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
         if let Some(expected_head) = expected_head {
             request = request.header(IF_MATCH, format!("\"{expected_head}\""));
         }
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         if !response.status().is_success() {
             return Err(response_to_client_error(response).await);
         }
@@ -1312,12 +1447,10 @@ impl RestClient {
         let encoded_path = encode_file_path(path);
         let url = self.base_url.join(&format!("/api/v1/branches/{}/files/{}", id, encoded_path))?;
         let mut request = self.http_client.request(Method::DELETE, url);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
         if let Some(expected_head) = expected_head {
             request = request.header(IF_MATCH, format!("\"{expected_head}\""));
         }
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         if !response.status().is_success() {
             return Err(response_to_client_error(response).await);
         }
@@ -1337,12 +1470,10 @@ impl RestClient {
             .request(Method::POST, url)
             .header(CONTENT_TYPE, "application/json")
             .body(serde_json::to_vec(request_body)?);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
         if let Some(expected_head) = expected_head {
             request = request.header(IF_MATCH, format!("\"{expected_head}\""));
         }
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         if !response.status().is_success() {
             return Err(response_to_client_error(response).await);
         }
@@ -1373,13 +1504,11 @@ impl RestClient {
         ))?;
         append_session_file_query(&mut url, query);
         let mut request = self.http_client.get(url);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
         if let Some(range) = range {
             request = request.header(RANGE, range);
         }
 
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         let status = response.status();
         if !(status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE) {
             let text = response.text().await?;
@@ -1462,8 +1591,7 @@ impl RestClient {
                 encode_file_path(path)
             ))?
             .to_string();
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        let response = self.http_client.get(&url).headers(auth_headers).send().await?;
+        let response = self.send_authenticated(self.http_client.get(&url)).await?;
         let status = response.status();
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -1797,7 +1925,7 @@ impl RestClient {
         &self,
         session_id: &str,
     ) -> RestClientResult<SessionEventStream> {
-        SessionEventStream::connect(&self.base_url, session_id, &self.auth).await
+        SessionEventStream::connect(self, session_id).await
     }
 
     /// Stream session events via SSE after a durable event cursor.
@@ -1806,7 +1934,7 @@ impl RestClient {
         session_id: &str,
         after: Option<usize>,
     ) -> RestClientResult<SessionEventStream> {
-        SessionEventStream::connect_after(&self.base_url, session_id, &self.auth, after).await
+        SessionEventStream::connect_after(self, session_id, after).await
     }
 
     /// Append a batch of length-prefixed AHR record frames to the
@@ -2333,8 +2461,7 @@ impl RestClient {
             self.base_url.join(path)?.to_string()
         };
 
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        let response = self.http_client.get(&url).headers(auth_headers).send().await?;
+        let response = self.send_authenticated(self.http_client.get(&url)).await?;
         let status = response.status();
 
         if !status.is_success() {
@@ -2375,21 +2502,18 @@ impl RestClient {
             self.base_url.join(path)?.to_string()
         };
 
-        let auth_headers: HeaderMap =
-            self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
         let mut request = self
             .http_client
             .post(&url)
-            .headers(auth_headers)
             .header(CONTENT_TYPE, AHR_FRAMES_CONTENT_TYPE)
             .header(HEADER_LAST_EVENT_SEQ, body.last_event_seq.to_string())
             .body(body.frames.clone());
-
         if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
             request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
         }
-
-        let response = request.send().await?;
+        // The uploader's credential is renewed the same way as every other
+        // request's: once, then the server's answer stands.
+        let response = self.send_authenticated(request).await?;
         if response.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
             let detail = response
                 .text()
@@ -2422,17 +2546,10 @@ impl RestClient {
         };
 
         let mut request = self.http_client.request(method, &url);
-
-        // Add authentication headers
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
-
-        // Add body if provided
         if let Some(body) = body {
             request = request.json(body);
         }
-
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         self.handle_response(response).await
     }
 
@@ -2470,11 +2587,9 @@ impl RestClient {
         &self,
         url: &str,
     ) -> RestClientResult<AgentHarborFsManifestDocument> {
-        let mut request = self.http_client.get(url);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
+        let request = self.http_client.get(url);
 
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(response_to_client_error(response).await);
@@ -2489,11 +2604,9 @@ impl RestClient {
     }
 
     async fn get_agentharborfs_ahr(&self, url: &str) -> RestClientResult<AgentHarborFsAhrDocument> {
-        let mut request = self.http_client.get(url).header("Accept", AHR_CONTENT_TYPE);
-        let auth_headers = self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
-        request = request.headers(auth_headers);
+        let request = self.http_client.get(url).header("Accept", AHR_CONTENT_TYPE);
 
-        let response = request.send().await?;
+        let response = self.send_authenticated(request).await?;
         let status = response.status();
         if !status.is_success() {
             return Err(response_to_client_error(response).await);
@@ -3058,6 +3171,346 @@ mod tests {
             "a large body is bounded: {} bytes",
             details.detail.len()
         );
+    }
+
+    /// A credential renewal that hands out `Bearer renewed-<n>` and counts its
+    /// calls.
+    struct CountingRenewal {
+        calls: std::sync::atomic::AtomicUsize,
+        refuse: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialRenewal for CountingRenewal {
+        async fn renew(&self, _rejected: &AuthMethod) -> Result<AuthMethod, String> {
+            let n = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if self.refuse {
+                return Err("refused: run `ah login`".to_string());
+            }
+            Ok(AuthMethod::bearer(format!("renewed-{n}")))
+        }
+    }
+
+    /// Self-Hosted-Fleet M5: a `401` renews the credential once and retries,
+    /// later requests present the renewed credential without renewing again,
+    /// and a refused renewal surfaces its own message.
+    #[tokio::test]
+    async fn unauthorized_renews_once_and_later_requests_reuse_the_renewal() {
+        async fn guarded(headers: HeaderMap) -> axum::response::Response {
+            let authorized = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value == "Bearer renewed-1");
+            if authorized {
+                Json(serde_json::json!({ "finalized_at": "now" })).into_response()
+            } else {
+                (AxumStatusCode::UNAUTHORIZED, "expired").into_response()
+            }
+        }
+        let app = Router::new()
+            .route("/api/v1/sessions/:id/recording/finalize", post(guarded))
+            .route(
+                "/api/v1/sessions/:id/recording/append",
+                post(|headers: HeaderMap| async move {
+                    let authorized = headers
+                        .get("authorization")
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|value| value == "Bearer renewed-1");
+                    if authorized {
+                        Json(serde_json::json!({ "acknowledged_seq": 3 })).into_response()
+                    } else {
+                        (AxumStatusCode::UNAUTHORIZED, "expired").into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+
+        let renewal = Arc::new(CountingRenewal {
+            calls: Default::default(),
+            refuse: false,
+        });
+        let client =
+            RestClient::from_url(&format!("http://{addr}"), AuthConfig::with_bearer("stale"))
+                .unwrap()
+                .with_credential_renewal(renewal.clone());
+        let finalize = RecordingFinalizeRequest { final_event_seq: 3 };
+        client.recording_finalize("s-1", &finalize).await.expect("renewed and retried");
+        assert_eq!(renewal.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // The binary append path presents the renewed credential at once.
+        let ack = client
+            .recording_append(
+                "s-1",
+                &RecordingAppendRequest {
+                    frames: vec![1, 0, 0, 0, 42],
+                    last_event_seq: 3,
+                },
+            )
+            .await
+            .expect("append with the renewed credential");
+        assert_eq!(ack.acknowledged_seq, 3);
+        assert_eq!(
+            renewal.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a renewed credential is reused, not renewed per request"
+        );
+        let rendered = format!("{client:?}");
+        assert!(!rendered.contains("renewed-1"), "{rendered}");
+
+        // A credential known to be expired is renewed before it is presented.
+        let refused_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits = refused_hits.clone();
+        let counting_app = Router::new().route(
+            "/api/v1/sessions/:id/recording/finalize",
+            post(move |headers: HeaderMap| {
+                let hits = hits.clone();
+                async move {
+                    let response = guarded(headers).await;
+                    if response.status() == AxumStatusCode::UNAUTHORIZED {
+                        hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    response
+                }
+            }),
+        );
+        let counting = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let counting_addr = counting.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(counting, counting_app).await.expect("serve");
+        });
+        let due = Arc::new(CountingRenewal {
+            calls: Default::default(),
+            refuse: false,
+        });
+        let client = RestClient::from_url(
+            &format!("http://{counting_addr}"),
+            AuthConfig::with_bearer("expired"),
+        )
+        .unwrap()
+        .with_credential_renewal_due(due.clone(), true);
+        client.recording_finalize("s-1", &finalize).await.expect("renewed up front");
+        assert_eq!(due.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            refused_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an expired credential is never presented"
+        );
+
+        let refusing = Arc::new(CountingRenewal {
+            calls: Default::default(),
+            refuse: true,
+        });
+        let client =
+            RestClient::from_url(&format!("http://{addr}"), AuthConfig::with_bearer("stale"))
+                .unwrap()
+                .with_credential_renewal(refusing);
+        let err = client.recording_finalize("s-1", &finalize).await.expect_err("refused");
+        assert!(
+            matches!(&err, RestClientError::Auth(message) if message.contains("ah login")),
+            "{err:?}"
+        );
+    }
+
+    /// A credential renewal that hands out `Bearer renewed-<n>` and records
+    /// the credential each call was told the server refused.
+    #[derive(Default)]
+    struct RecordingRenewal {
+        rejected: Mutex<Vec<AuthMethod>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialRenewal for RecordingRenewal {
+        async fn renew(&self, rejected: &AuthMethod) -> Result<AuthMethod, String> {
+            let mut calls = self.rejected.lock().expect("renewal log");
+            calls.push(rejected.clone());
+            Ok(AuthMethod::bearer(format!("renewed-{}", calls.len())))
+        }
+    }
+
+    impl RecordingRenewal {
+        fn rejected(&self) -> Vec<AuthMethod> {
+            self.rejected.lock().expect("renewal log").clone()
+        }
+    }
+
+    /// Requests a guarded stand-in route saw, and whether each was authorized.
+    #[derive(Clone, Default)]
+    struct GuardLog(Arc<Mutex<Vec<bool>>>);
+
+    impl GuardLog {
+        /// Record one request; `true` when it presented `Bearer renewed-1`.
+        fn admit(&self, headers: &HeaderMap) -> bool {
+            let authorized = headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value == "Bearer renewed-1");
+            self.0.lock().expect("guard log").push(authorized);
+            authorized
+        }
+
+        fn seen(&self) -> Vec<bool> {
+            self.0.lock().expect("guard log").clone()
+        }
+    }
+
+    /// Serve `app` on an ephemeral loopback port and return its base URL.
+    async fn serve(app: Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        format!("http://{addr}")
+    }
+
+    /// Self-Hosted-Fleet M5 (raw-helper gap): a session event stream whose
+    /// request is refused with `401` renews the credential once, naming the
+    /// credential the refused request presented, and connects again with the
+    /// renewed one, so `session view`/`attach`/follow keep streaming past the
+    /// access token's expiry. A credential the renewed request is refused too
+    /// ends the stream with the server's answer after that one renewal.
+    #[tokio::test]
+    async fn event_stream_renews_its_credential_on_unauthorized() {
+        use axum::response::sse::{Event, Sse};
+        use futures::StreamExt;
+
+        let log = GuardLog::default();
+        let guard = log.clone();
+        let app = Router::new().route(
+            "/api/v1/sessions/:id/events",
+            get(move |headers: HeaderMap| {
+                let guard = guard.clone();
+                async move {
+                    if !guard.admit(&headers) {
+                        return (AxumStatusCode::UNAUTHORIZED, "expired").into_response();
+                    }
+                    let event = SessionEvent::status(SessionStatus::Running, 1);
+                    let payload = serde_json::to_string(&event).expect("encode event");
+                    let frames = futures::stream::iter([Ok::<_, std::convert::Infallible>(
+                        Event::default().event("session").data(payload),
+                    )]);
+                    Sse::new(frames).into_response()
+                }
+            }),
+        );
+        let base_url = serve(app).await;
+
+        let renewal = Arc::new(RecordingRenewal::default());
+        let client = RestClient::from_url(&base_url, AuthConfig::with_bearer("stale"))
+            .unwrap()
+            .with_credential_renewal(renewal.clone());
+        let mut stream = client.stream_session_events("s-1").await.expect("connect");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("an event within the timeout")
+            .expect("the stream yields an item");
+        assert!(
+            matches!(first, Ok(SessionEvent::Status(ref status)) if status.status == SessionStatus::Running),
+            "the renewed stream delivers the session's events: {first:?}"
+        );
+        assert_eq!(
+            renewal.rejected(),
+            vec![AuthMethod::bearer("stale")],
+            "renewed once, naming the credential the refused request carried"
+        );
+        assert_eq!(log.seen(), vec![false, true], "refused once, then admitted");
+
+        // A renewed credential that is refused as well is the server's answer:
+        // one renewal, then the stream ends with the refusal.
+        let refusing_log = GuardLog::default();
+        let refusing_guard = refusing_log.clone();
+        let refusing = Router::new().route(
+            "/api/v1/sessions/:id/events",
+            get(move |headers: HeaderMap| {
+                let guard = refusing_guard.clone();
+                async move {
+                    guard.admit(&headers);
+                    (AxumStatusCode::UNAUTHORIZED, "expired").into_response()
+                }
+            }),
+        );
+        let refusing_url = serve(refusing).await;
+        let renewal = Arc::new(RecordingRenewal::default());
+        let client = RestClient::from_url(&refusing_url, AuthConfig::with_bearer("stale"))
+            .unwrap()
+            .with_credential_renewal(renewal.clone());
+        let mut stream = client.stream_session_events("s-1").await.expect("connect");
+        let refused = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+            .await
+            .expect("an answer within the timeout")
+            .expect("the stream yields an item");
+        assert!(
+            matches!(&refused, Err(RestClientError::Sse(message)) if message.contains("401")),
+            "{refused:?}"
+        );
+        assert_eq!(renewal.rejected().len(), 1, "renewed once, not per attempt");
+        assert_eq!(refusing_log.seen().len(), 2, "one retry after the renewal");
+    }
+
+    /// Self-Hosted-Fleet M5 (raw-helper gap): a download whose request is
+    /// refused with `401` renews the credential once, naming the credential
+    /// the refused request presented, and is sent again with the renewed one;
+    /// the file endpoints share that path.
+    #[tokio::test]
+    async fn download_renews_its_credential_on_unauthorized() {
+        let log = GuardLog::default();
+        let ahr_guard = log.clone();
+        let file_guard = log.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/agentharborfs/branches/:id/ahr",
+                get(move |headers: HeaderMap| {
+                    let guard = ahr_guard.clone();
+                    async move {
+                        if !guard.admit(&headers) {
+                            return (AxumStatusCode::UNAUTHORIZED, "expired").into_response();
+                        }
+                        ([(CONTENT_TYPE, AHR_CONTENT_TYPE)], b"AHR-BYTES".to_vec()).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/sessions/:id/files/content/*path",
+                get(move |headers: HeaderMap| {
+                    let guard = file_guard.clone();
+                    async move {
+                        if !guard.admit(&headers) {
+                            return (AxumStatusCode::UNAUTHORIZED, "expired").into_response();
+                        }
+                        b"file-bytes".to_vec().into_response()
+                    }
+                }),
+            );
+        let base_url = serve(app).await;
+
+        let renewal = Arc::new(RecordingRenewal::default());
+        let client = RestClient::from_url(&base_url, AuthConfig::with_bearer("stale"))
+            .unwrap()
+            .with_credential_renewal(renewal.clone());
+        let document = client
+            .download_agentharborfs_branch_ahr("branch-1", None)
+            .await
+            .expect("renewed and downloaded");
+        assert_eq!(document.bytes, b"AHR-BYTES");
+        assert_eq!(
+            renewal.rejected(),
+            vec![AuthMethod::bearer("stale")],
+            "renewed once, naming the credential the refused request carried"
+        );
+        assert_eq!(log.seen(), vec![false, true], "refused once, then admitted");
+
+        // A file read on a fresh client goes through the same path.
+        let renewal = Arc::new(RecordingRenewal::default());
+        let client = RestClient::from_url(&base_url, AuthConfig::with_bearer("stale"))
+            .unwrap()
+            .with_credential_renewal(renewal.clone());
+        let file = client.read_session_file("s-1", "src/main.rs").await.expect("renewed and read");
+        assert_eq!(file.bytes, b"file-bytes");
+        assert_eq!(renewal.rejected(), vec![AuthMethod::bearer("stale")]);
+        assert_eq!(log.seen(), vec![false, true, false, true]);
     }
 
     #[tokio::test]

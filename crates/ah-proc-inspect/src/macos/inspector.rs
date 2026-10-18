@@ -88,13 +88,17 @@ impl ProcessInspector for MacosProcessInspector {
             Ok(args) if !args.is_empty() => args,
             _ => vec![snapshot.name.clone()],
         };
+        let cpu_percent = Self::cpu_percent(pid);
+        // Four reads describe the process; they describe one process only if
+        // its pid was not recycled between them (see `ensure_same_process`).
+        libproc::ensure_same_process(pid, snapshot.start_time)?;
         Ok(ProcessInfo {
             pid: snapshot.pid,
             ppid: snapshot.ppid,
             exe,
             cmdline,
             state: snapshot.process_state(),
-            cpu_percent: Self::cpu_percent(pid),
+            cpu_percent,
             rss_bytes: snapshot.resident_bytes,
             start_time: snapshot.start_time,
         })
@@ -141,8 +145,13 @@ impl ProcessInspector for MacosProcessInspector {
                     continue;
                 }
                 // A child that exited between the listing and the query is
-                // simply not part of the tree any more.
+                // simply not part of the tree any more — nor is a process
+                // that received its recycled pid meanwhile, which has another
+                // parent.
                 if let Ok(info) = self.get_process_info(child) {
+                    if info.ppid != parent {
+                        continue;
+                    }
                     tree.push(info);
                     pending.push_back(child);
                 }

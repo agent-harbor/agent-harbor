@@ -593,7 +593,7 @@ with `sample(1)` available, "no L2" without it.
 | --------------------------------------- | ---------------------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------- | ---------------------------------------------------------------- | -------------------- | ------------- |
 | `hang_stdin_block` (pty)                | `Interactive`          | 0.6 — tty stdin, all threads blocked                                                                      | 0.7 — no CPU, no syscalls               | 0.9 — blocked in `read()` under `Stdin::read`/`fgets`, tty stdin | ≥ 0.9                | 0.7           |
 | `hang_deadlock`                         | `DeadlockOrContention` | 0.45 — several threads blocked, nothing to wait on                                                        | 0.55                                    | 0.9 — ≥ 2 threads in `__psynch_mutexwait`/lock waits, quiescent  | ≥ 0.85               | 0.55          |
-| `hang_busyloop_cpu`                     | `BusyLoop`             | 0.5 — a running thread at ≥ 50% CPU (0.3 `Unknown` while the scheduler's decayed usage is still climbing) | 0.8 — ≥ 80% CPU, < 20 syscalls/s        | ≥ 0.9 — the same stack in every sample at high CPU               | ≥ 0.9                | 0.8           |
+| `hang_busyloop_cpu`                     | `BusyLoop`             | 0.5 — a running thread at ≥ 50% CPU (0.3 `Unknown` while the scheduler's decayed usage is still climbing) | 0.8 — ≥ 80% CPU, < 20 syscalls/s        | ≥ 0.9 — every sample in one loop at high CPU demand              | ≥ 0.9                | 0.8           |
 | `hang_busyloop_sleep`                   | `BusyLoop`             | 0.3 (`Unknown`)                                                                                           | 0.6 — idle but ≥ 5 syscalls/s (polling) | 0.75 — the same `nanosleep` stack, polling                       | ≥ 0.7                | 0.6           |
 | `hang_network_connect`                  | `Network`              | 0.85 — TCP socket in `SYN_SENT`                                                                           | 0.9                                     | 0.95 (`__connect`)                                               | ≥ 0.85 (stops at L1) | 0.9           |
 | `hang_network_recv`                     | `Network`              | 0.55 — established socket, nothing queued                                                                 | 0.65                                    | 0.85 — blocked in `__recvfrom` on it                             | ≥ 0.8                | 0.65          |
@@ -603,6 +603,26 @@ with `sample(1)` available, "no L2" without it.
 What macOS cannot distinguish without stacks, it does not guess: a blocked process with a
 terminal on stdin may be waiting on a timer, and two blocked threads may be joining rather than
 deadlocked — so those readings stay below 0.7 until L2 shows the blocking call.
+
+A busy loop's "same stack in every sample" is judged on the **loop**, not on the raw innermost
+frame. `sample(1)` interrupts a spinning loop anywhere in its body, so a loop that calls a
+function (`hang_busyloop_cpu` calls `black_box`) puts some samples in the loop's function and the
+rest in its callee, in a proportion that timing and host load shift: on a loaded host one run
+put 4 of 20 samples in the loop's own frame, the raw stacks read as 96% similar, and the busy
+loop was concluded at 0.84. So when the hot thread's stacks (those seen in at least 5% of the
+samples, together at least 90% of them) all share the same callers down to one function and
+differ at most in the one frame below it, every sample is taken as that loop
+(`stack::macos::loop_window`), and its stability is the loop's: 100%. Stacks that part above
+that frame — through different callers — are a program moving through its code and are compared
+as they are.
+
+Its "high CPU" is the CPU the thread **wanted**, not only what it got. A loaded host gives a
+spinning thread less than a CPU (14 burners on this 16-core host left `hang_busyloop_cpu` 93–97%;
+40 left a spinner 26%). A thread that used between 10% and 90% of a CPU over L1's interval while
+its process made not a single system call never blocked — blocking takes one — so it was runnable
+throughout and the scheduler, not the thread, held it below a full CPU: its demand is taken as a
+full CPU, and the evidence says so. (macOS's per-process `ri_runnable_time` would measure this
+directly, but reads as 0 for other processes.)
 
 ### "Blocked-On-What" Detection (L0/L1)
 
@@ -1409,6 +1429,106 @@ backoff_multiplier = 2.0
 max_notification_interval = "30m"
 ```
 
+#### How the table is resolved, and what a reminder is
+
+The table is `ProcessTimeoutSettings`, validated into the `ProcessTimeouts` a live monitor
+runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`).
+
+- **The configuration chain.** The `[anti_halting.process_timeouts]` table of the merged
+  configuration ([Configuration.md](Configuration.md): system, user, repository, `--config`),
+  then the environment variables `AH_ANTI_HALTING_PROCESS_TIMEOUTS_MODE`,
+  `AH_ANTI_HALTING_PROCESS_TIMEOUTS_INITIAL_TIMEOUT`,
+  `AH_ANTI_HALTING_PROCESS_TIMEOUTS_BACKOFF_MULTIPLIER` and
+  `AH_ANTI_HALTING_PROCESS_TIMEOUTS_MAX_NOTIFICATION_INTERVAL`, then
+  `ah agent record --process-timeouts-mode <auto|monitor|auto_background>`. An override is
+  parsed as the file's value would be; one that does not parse is reported and ignored.
+- **Validation.** Durations need a unit (`"60s"`, `"30m"`): a bare number is refused, as
+  everywhere in `[anti_halting]`, and so is an unknown `mode` (the table is then unusable and
+  the defaults are used, said once). A zero `initial_timeout` is replaced by the default 60 s;
+  a `backoff_multiplier` below 1 or not finite — below 1 the reminders would grow more frequent
+  the longer a command stays stuck — by 2; a `max_notification_interval` shorter than
+  `initial_timeout` is raised to it. Each replacement is reported once, naming what is used.
+- **`initial_timeout` is not `base_timeout`.** `[anti_halting.timeouts] base_timeout` (5
+  minutes) is the **detection** deadline: when the escalation ladder starts on a command, which
+  with its progress-aware extensions decides when a stall is concluded. `initial_timeout` (60
+  seconds) is the first **delivery** interval: the time from the conclusion — the first
+  notification — to the first reminder. This table configures delivery only ("what is
+  configurable under `[anti_halting.process_timeouts]` … is **how** a … notification is
+  delivered"), so it never moves a conclusion: no command is reported before the ladder
+  concluded it, and a long build that keeps progressing is never "timed out" by
+  `initial_timeout`. (The table's comment, "Initial timeout before the first process timeout
+  intervention / notification", read both ways; this is the reading Agent Harbor implements.)
+- **The schedule.** Reminder `k` is due `Δt_(k-1)` after reminder `k-1` was due, the conclusion
+  being reminder 0 — with the defaults 1, 3, 7, 15, 31, 61, 91 … minutes after the conclusion.
+  It is anchored at due times, so a slow re-diagnosis does not push the rest back; a check so
+  late that the next slot has passed restarts from now instead of sending a burst. It runs on
+  the monitor's clock (`MonitorClock`: real time in production; a test drives it with
+  `ManualClock`).
+- **A reminder is a re-diagnosis.** When a reminder is due the monitor runs the full ladder
+  again (not progress-aware) on the engine's thread, persists its redacted bundle, and sends a
+  `StallReminder` — a fresh `StallConclusion` (category, level, degradation, the bundle's
+  reference) with how long the command has now been running, the reminder's number and the next
+  interval — published as one class-1 `process.timeout` that **replaces** the standing entry
+  for the command ([Agent-Notification-Channel.md § 1](Agent-Notification-Channel.md#1-halting-and-stall-detection)).
+  A re-diagnosis that finds the process gone sends nothing (its end is on its way) and is tried
+  again one interval later; one that cannot inspect the process sends a degraded reminder. Its
+  `follow_up` is `ah agent evidence show <bundle>`; the background-process commands
+  (`ah agent pty-snapshot|send-keys|kill <id>`) join it when they exist (M11 phase 3).
+- **The mode, per command.** Before every check the live monitor resolves the command's
+  delivery (`ProcessTimeouts::resolve`), and a conclusion records the one in force: (1) a
+  command launched in the background → `monitor`, whatever the mode — no tool call waits on it,
+  so there is no tool result to carry `[AH-ANTI-HALT]` and the agent's turn is free to read the
+  queue; (2) `mode = "monitor"` → `monitor`; (3) `mode = "auto_background"` → in-band; (4)
+  `mode = "auto"` → `monitor` when the capability record says the agent acts on
+  `ah agent monitor` output during a foreground command, in-band otherwise — Claude Code, and
+  every agent with no verified stream tool, an unverified version, or that is not known.
+- **Which agent, which version.** The record is looked up for the agent and version the
+  **command itself** reports — Claude Code tags every shell of its Bash tool
+  `AI_AGENT=claude-code_<version>_agent` (the version's dots as dashes), the exact version of
+  the binary running the command — and otherwise for the agent the session is recorded for
+  (`ah agent record --agent-software`, which the direct launchers and the REST executor pass),
+  at an unreported version. No `--version` probe is run: Claude Code is the only agent with a
+  verified stream tool and reports its version on every command, and an agent that reports
+  none resolves as unverified — the safe answer.
+- **Foreground or background.** Every surveyed agent backgrounds a command by changing **its
+  own** state, not the process: Claude Code's `run_in_background`, its timeout
+  auto-backgrounding, Ctrl+B and an interrupted turn all keep the same shell, started the same
+  way (standard output to a task output file, detached; `g7()` in the 2.1.272 bundle); Gemini
+  CLI's `is_background` promotes the running process after a delay (`shell.ts`, 0.64); Codex's
+  unified exec returns after its yield time with the process still running. Nothing in the
+  process tree tells such a command from a foreground one, and a shell that backgrounds its own
+  job (`cmd &`, `nohup`, `setsid`) exits at once and stops being monitored, so it is never
+  concluded. The signal is therefore what the agent reports in its native session file when a
+  tool call returns while its command keeps running (`AgentBackgroundLaunches`, fed by the
+  recorder's session watcher): Claude Code's "Output is being written to: `<path>`" (on every
+  way a Bash command reaches the background, 2.1.140–2.1.300) names the command whose standard
+  output is that file; Gemini CLI's "Command is running in background. PID: `<pid>`." / "moved
+  to background (PID: `<pid>`)" names its process; Codex's "Process running with session ID
+  `<n>`" in a result's header (not in the command's own output after `Output:`) names its
+  call's `cmd`, the shell's command string. Each agent's wording is read only in **that
+  agent's** results — the recorded agent's session watcher — so one agent's phrase quoted in
+  another's tool output names nothing, and an agent whose wording was not read (every other
+  agent, Gemini CLI forks included) reports nothing. Like a capability record, a wording is
+  pinned to the versions it was verified for where the command reports one: Claude Code's
+  output file names only a command whose `AI_AGENT` tag reports 2.1.140–2.1.300. Gemini CLI
+  and Codex report no version to the recorder and none is probed, so theirs are pinned to the
+  agent alone — a changed wording matches nothing and the command stays foreground; before
+  the in-band takeover (M11 phase 2) relies on them, they need a version to be pinned to. A
+  command is **foreground** until
+  the agent says otherwise — the safe default: a foreground command taken for a background one
+  would leave a blocked agent waiting for a queue line it cannot read until its tool call
+  returns. Without a session watcher (a recording without `--out-file`, an agent without one)
+  every command is foreground. Claude Code's `Monitor` tool reports no identity of the command
+  it starts ("Monitor started (task …)"), so its commands stay foreground too — which changes
+  nothing while every delivery reaches the queue, and which the in-band takeover (M11 phase 2)
+  must account for before it takes over a command no tool call waits on.
+- **The in-band takeover is M11 phase 2.** Until it lands, a conclusion resolved to in-band has
+  reached no one, so the live monitor publishes it on the queue instead, through one named
+  fallback (`in_band_takeover_fallback` in
+  `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`) that phase 2 replaces with
+  the takeover. The conclusion still records `InBand`; its reminders go to the queue as every
+  concluded command's do.
+
 #### The conclusion, and what reaches the agent's queue
 
 The ladder's end is a **conclusion**: `AntiHaltingMonitor::conclude_stall(bundle)` redacts the
@@ -1424,9 +1544,10 @@ channel publishes nothing for it; the conclusion becomes exactly one class-1
 `stall.concluded` event whose `follow_up` is `ah agent evidence show <bundle>`, and the
 monitor's `ProgressMonitoringStopped` for the command retracts it
 ([Agent-Notification-Channel.md § 1](Agent-Notification-Channel.md#1-halting-and-stall-detection)).
-Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`) so the
-`[anti_halting.process_timeouts]` mode selection below decides, per command, whether the
-conclusion goes to the queue or rode the `[AH-ANTI-HALT]` tool result instead.
+Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`), the
+`[anti_halting.process_timeouts]` mode the live monitor resolved for the command (above), so the
+conclusion goes to the queue or rides the `[AH-ANTI-HALT]` tool result instead. While the
+concluded command keeps running, its reminders follow on the backoff schedule.
 
 What calls it is `AntiHaltingMonitor::check_hang_conditions`
 (`crates/ah-command-trace-server/src/anti_halting/monitor.rs`), which the owner of the monitor
@@ -1447,6 +1568,221 @@ its verdict:
 - **uninspectable** (another user's process, an unsupported platform, the engine thread
   failing) — the stall is concluded with a degraded `Unknown` bundle that says why, because a
   diagnosis failing must not suppress the conclusion (Safety Invariant 3).
+
+#### Live command execution: the monitor in the recorder
+
+Every recorded session runs the monitor over the commands its agent runs. The session's
+recorder — `ah agent record`, which the direct launchers (`ah claude`, …) run in-process and the
+REST executor launches every session as (`--passthrough --headless`) — starts a
+`CommandTraceBridge` with a `LiveAntiHaltingSetup`
+(`crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`) and injects the
+command-trace shim into the agent, so the agent's processes report to that bridge. The ACP
+client's bridge runs no monitor: the recorder hosting the session does — the ACP client, which
+gives its agent a command-trace endpoint of its own (`ah tui acp-client` with a task-manager
+socket), relays every notification its bridge receives to the endpoint it was itself given, the
+recorder's. Likewise, when the recorder's launcher already set a command-trace endpoint for the
+session (the REST executor's own bridge, with command tracing enabled), the recorder's bridge
+relays every trace notification to it, so no bridge shadows another.
+
+- **What a command is.** The shim reports every traced process; the monitored unit is what
+  agents run a tool command as — a shell invoked on a command string (`bash -c`, `zsh -lc`,
+  `sh -c`, `cmd /c`, `pwsh -Command`, also behind a wrapper such as `sandbox-exec … -- bash -lc`;
+  the command-string option must be one of the shell's _leading_ options, so
+  `bash -e /nix/…/codex -c model=…` — a wrapper script given Codex's own `-c` — is not one)
+  **started by the agent** (an agent-side process, below), and not inside an already-monitored
+  command's tree. Every traced process started inside a command joins its tree (its output is
+  the command's output); the diagnosis inspects the whole tree regardless.
+- **Who the agent is.** _Agent-side_ processes — the agent's own runtime and the plumbing that
+  launches it — are never commands:
+  - the recorded command (started by the recorder, or by the command supervisor it starts);
+  - every process an Agent Harbor launcher marks as the agent or its launch wrapper —
+    `ah <agent> --no-record` (`ah agent start`), the `sh -c` stdin-prompt wrappers, the
+    request-capture launcher and every ACP launch (`agent_init::spawn_and_initialize`: the ACP
+    client, the in-process ACP session, the pool, the access point) set `AH_AGENT_LAUNCHED_BY` to
+    their own pid on the process they start, and the marker counts only on the process whose
+    parent it names (`ah_command_trace_proto::agent_launch`) — together with everything between
+    such a process and the recorder (a launch wrapper taken for a command before the agent
+    appeared is released);
+  - **everything an agent-side process starts that is not a command-string shell**: the agent's
+    runtime, whatever its shape — a relaunch of itself, the native binary its npm wrapper starts,
+    a launcher's child, a child of its own image, a forked child (which reports itself with its
+    parent's arguments until it executes, and is re-judged when it executes a command string) —
+    and the helpers it runs directly (language servers, MCP servers). Nothing at a process's start
+    tells the agent's runtime from a helper, and the two mistakes are not alike: a runtime taken
+    for a helper loses every command the agent runs, while a helper taken for the runtime only
+    makes the shells it starts candidates, which the next item sorts out.
+
+  A process the reports leave unplaced — its own start not yet reported (every process reports
+  on its own connection, so a child can be heard of first), or never (an untraced image such as
+  `/usr/bin/env` between traced ones) — is placed by walking up its ancestry with the process
+  inspector to a placed process and judging each ancestor on the way down as if its start had been
+  reported. A shell whose ancestry does not lead to the agent is not a command.
+
+- **What is not a command although the agent starts it as a shell.** The agent's _internal_
+  shells, and everything they run, told by what the shell's start shows (its environment and
+  argument vector) as the agents mark them — never by guessing at the command:
+  - **Agent Harbor's own hooks** — the notification hook (`ah agent notification-hook`), the
+    snapshot hook (`ah agent fs snapshot`) and the compaction observer (its command starts with
+    `OBSERVER_HOOK_PREFIX`), which Agent Harbor installs into Claude Code, Codex and Gemini CLI and
+    those run through a shell;
+  - **Claude Code's harness shells** — Claude Code tags itself `AI_AGENT=claude-code_<v>_harness`
+    and replaces the tag with `…_agent` for its Bash tool's shells, so its hooks, status line,
+    shell-environment snapshot, probes and helper shells carry `…_harness` (an agent started from
+    inside Claude Code's harness — from one of its hooks — inherits the tag, and its own shells
+    then read as internal too);
+  - **hooks the agents mark** — Gemini CLI runs a hook with `GEMINI_PROJECT_DIR` and without the
+    `GEMINI_CLI=1` its tool shells carry; Qwen Code with `QWEN_PROJECT_DIR` and without
+    `QWEN_CODE=1`; Grok with `GROK_HOOK_EVENT`;
+  - **shell-environment snapshots and probes** — the login shell Claude Code and Codex run to
+    capture the user's shell into a snapshot file (its script writes `# Snapshot file`; Claude's
+    starts `SNAPSHOT_FILE=`; Codex validates the file with `set -e; . "…/shell_snapshots/…"`),
+    Grok's and Cursor's state captures (`__GROK_INIT_STATE_MARKER__`,
+    `__CURSOR_STATE_MARKER__`), and the environment probes `-c env`, `-c 'env -0'` and
+    `-c 'echo $PATH'` (Claude Code, Goose).
+
+  A **package runner's script** is launch plumbing, like the launch wrappers: npm and `npx` run a
+  package's script or bin as `sh -c <script>`, exporting `npm_lifecycle_event` and the script as
+  `npm_lifecycle_script`, and a shell whose own command string is that script is not a command;
+  the program it starts — the agent itself when the user starts it with
+  `npx @google/gemini-cli`, or a helper such as an `npx -y @modelcontextprotocol/…` server — is
+  agent-side like any other. (The agent's commands inherit the variables when the agent was
+  itself started by npm, but their command strings are the agent's.)
+
+  **The shells a helper starts are commands.** An MCP server or language server the agent runs is
+  agent-side, and a command-string shell it starts — an MCP tool running `bash -c 'pytest'`, say —
+  is monitored like the agent's own commands. This is deliberate: such a shell almost always does
+  work a tool call of the agent's waits on, so a stall there halts the agent just the same; and
+  nothing at a process's start tells a helper from the agent's own runtime (Gemini CLI's relaunch,
+  npm Codex's native binary are, structurally, also programs the agent started), so excluding the
+  shells helpers start would exclude the agent's own commands with them. Helpers' long-lived
+  plumbing is not monitored: their package scripts are plumbing (above), and a helper launched
+  through a shell is released at its first JSON-RPC message.
+
+  A command whose first standard-output message is JSON-RPC — a stdio MCP or language server the
+  agent launched through a shell — is released at that message, long before any deadline. A
+  command running Agent Harbor's own `ah agent monitor`, which waits for notifications by design,
+  is released too. User hooks the agent does not mark (Codex hooks, Goose and Codex plugin hooks)
+  and the agents' sub-second internal probes (`/bin/sh -c 'ps -o ppid= -p N'`, `command -v git`)
+  are monitored like commands: they are short-lived — hooks are bounded by the agents' own hook
+  timeouts (Claude Code's default is 60 s) — and end long before the first deadline
+  (`base_timeout`, 5 min by default, never before `min_runtime_before_stuck_check`), so they are
+  not concluded.
+
+- **One monitor per command.** Commands run concurrently, so each gets its own
+  `AntiHaltingMonitor` (sharing one `HangDiagnosticEngine`), keyed by the command-trace id the
+  shim names each process by (`ah_command_trace_proto::command_id_for_pid` — every
+  `CommandStart`, `CommandChunk` and `CommandEnd` carries the pid of the process it is about,
+  the only way to pair an end, which carries no pid, with its command). At most 64 commands are
+  monitored at once. A command whose reported parent is not its parent on this host (the
+  namespace-local pids of a PID namespace, `sandbox-core` on Linux) is not monitored: it could not
+  be inspected; mapping namespace pids is left to Agent Notification Channel M13.
+- **Ends.** A command stops being monitored at its `CommandEnd`: the process's own exit hook
+  reports it when the shim is loaded, and its parent's `wait` hooks report it — with its exit
+  code — for every child the parent spawned or forked, which is the only report when the
+  command's image does not load the shim (a system shell on a SIP-enabled Mac). On Windows the
+  shim reports starts (from `CreateProcessW`, with the command line split into argv as the C
+  runtime splits it) but no ends; there the monitor holds a process handle opened at the
+  command's start and ends the command with its exit code when the process exits. A process
+  killed by a signal under an untraced parent reports no end, so a check that finds the process
+  gone (or its pid recycled) ends it after a one-second grace, without an exit code. Session end
+  stops every monitor.
+- **Inputs.** `CommandStart`, `CommandChunk` (through the monitor's `OutputGuard`; bounded:
+  output the monitor is behind on is dropped, never blocking a traced `write()`) and
+  `CommandEnd` from the shim; file writes from the shim's `FileWrite` and — since the shim's
+  `write` hook watches the standard streams only — from the agent's own successful
+  file-writing tool calls in its native session file (`AgentFileWrites`).
+- **At a conclusion the monitor notifies; it does not terminate.** The conclusion is published
+  as one class-1 `stall.concluded` on the session's own queue (M7's `AntiHaltingChannel`, run for
+  the session, with the `LadderEventForwarder` installed on every monitor through a
+  `BroadcastEventEmitter`), its `process.timeout` reminders replace it while the command stays
+  stuck, and the command's end retracts whichever stands. `HangAction::Kill` is a recommendation
+  no live monitor acts on: § "Mitigation Actions" terminates a stuck tree only "when termination
+  is configured". Each conclusion's `StallDelivery` is the `[anti_halting.process_timeouts]`
+  delivery resolved for its command (§ "Process Timeout Delivery and Periodic Backoff"); an
+  in-band one is published on the queue until the takeover (M11 phase 2) exists.
+- **Recovery.** Each conclusion opens a `StallIncident` for the session. The first qualifying
+  recovery attributable to it (`StallIncident::try_confirm`) — the stalled command itself
+  exiting 0, a command the agent started after the conclusion exiting 0, or a file written —
+  closes it with one `AntiHaltingResumeConfirmed` session event, recorded with the session (the
+  recording's AHR, the daemon or the REST task-manager socket) where the prevented-halts metric
+  counts it. A command that was already running when the stall was concluded finishing
+  normally is not the intervention working; a command that fails, is killed, or vanished without
+  a reported exit code resumes nothing.
+- **Configuration.** The `[anti_halting]` table (§ "Configuration", resolved through the standard
+  chain). `enabled = false`, or `--no-monitoring`, starts no monitor (the bridge still traces). A
+  relative evidence directory (`.ah/diagnostics`) is placed in the session's working tree
+  (`--repo`). The session's queue is resolved the way `ah agent monitor` resolves it —
+  `AH_DAEMON_DB_PATH` / `AH_HOME`, `AH_TENANT_ID` — and the REST executor hands each session's
+  recorder its database and the session's organization in those variables, replacing any operator
+  override of them (with a warning). A server whose database is not a SQLite file (PostgreSQL, or in
+  memory) keeps no agent notification queue at all — the queue is a SQLite store — so the executor
+  tells the recorder (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`), which then persists and records
+  conclusions but publishes them nowhere, saying so once, rather than into a default database the
+  session's readers never open.
+- **Shim safety.** The shim is never injected into an image that cannot take it — neither by
+  the recorder into the recorded command, nor by the ACP client into its agent, nor by
+  `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
+  [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7): an `arm64e` image the kernel
+  runs with pointer authentication enabled (`/usr/bin/env`, `git`, `/bin/ls`, `/bin/dash`, …; the
+  shells and plugin hosts run with it disabled and are traced), an `arm64e` image whose decision
+  could not be observed, a foreign-architecture image, a Node.js single executable application.
+  Such a process runs untraced instead of being killed; its start and end still come from its
+  parent's spawn and wait hooks. The decision is observed on the image started suspended, inside
+  the process about to execute it, so it never blocks that process: the kill is re-sent and the
+  reaping polled and bounded (macOS loses about one `SIGKILL` in two hundred sent to a process
+  started suspended), and the observation is shared with every child the process forks, so a
+  shell observes `/bin/date` once rather than in each child it forks for it. A
+  `#!/usr/bin/env NAME` script — how npm installs every Node.js agent CLI (Claude Code, Gemini
+  CLI, Codex, Qwen Code) — is started as `env` would start it, minus `env` (which cannot take the
+  shim, so the agent would otherwise run untraced): `NAME`, found in the `PATH` the script runs
+  with as `env`'s `execvp` finds it (the first regular file the caller may execute), executed with
+  `argv[0]` `NAME`, then the script as executed, then its arguments. Only when the kernel and
+  `env` would run it so (`exec_image_compat::env_script_interpreter`): the `#!` line read as the
+  kernel reads it (words split on spaces and tabs; the line ends at the first `\n` or `#`, which
+  must lie within its first 512 bytes, `IMG_SHSIZE`) is exactly `/usr/bin/env NAME`, with no `\r`
+  (the kernel would hand `env` `NAME\r`, which it does not find); the script has an execute bit
+  the caller's effective identity may use and sits on a file system not mounted `noexec`; it is
+  not set-user-ID or set-group-ID (with `kern.sugid_scripts` the kernel would run it with changed
+  credentials); and `NAME` takes the shim. Otherwise the exec is left exactly as it was, and fails
+  or runs as it does untraced. The propagation hooks rewrite the `execve`/`posix_spawn` itself;
+  the foreground recorder hands its command supervisor `NAME`, which `execvp`s it exactly as `env`
+  does; the passthrough recorder spawns `NAME` through its PTY only when the PTY finds the same
+  file (it looks in the working directory first) and otherwise gives such an agent no shim; the
+  ACP client spawns the interpreter `env` would find with `argv[0]` `NAME`. A script is judged by
+  its interpreter's image, set-ID bits included. Shim-triggered snapshots keep their own
+  conditions: a shim injected only for the monitor triggers none.
+- **Agents whose commands cannot be monitored.** Two agents do not run with the shim loaded, so
+  the monitor alone does not inject it into them and their commands are not observed: GitHub
+  Copilot CLI (a Node.js single executable application, which aborts) and Cursor CLI (its tool
+  commands never complete with the shim loaded — its transparent request-capture recordings,
+  which load the shim, hang the same way). For them, and for any recorded command whose image
+  cannot take the shim (an agent behind a version-manager shim that is itself a
+  `#!/usr/bin/env bash` script, such as asdf's `node`), the recorder logs a warning that no
+  stalled command will be detected in the session instead of running a monitor that silently
+  sees nothing.
+- **Per-agent process shapes** (Claude Code 2.1.300, Codex 0.160–0.163, Gemini CLI 0.64, Qwen
+  Code 0.14.5 and 0.23.4, Goose 1.28 and 1.50, opencode 1.19, Amp, Grok 1.0.52, Copilot CLI
+  1.0.40, Cursor CLI 2026.10.14; read from their sources and bundles):
+
+  | Agent          | Runtime (agent-side)                                                                                          | Tool commands                                                                                                                                               | Not commands                                                                                                                              |
+  | -------------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+  | Claude Code    | one process (`exec -a` Nix wrapper); `rg` runs as itself with `argv0=rg`                                      | `<bash or zsh> -c [-l] "source <snapshot> … && eval '<cmd>' …"`, detached, `AI_AGENT=…_agent`                                                               | hooks, status line, snapshot (`SNAPSHOT_FILE=…`), `-c env` probe, helper `sh -c` (all `AI_AGENT=…_harness`); MCP and LSP servers (direct) |
+  | Codex (native) | one process (`--no-daemon` keeps the app server in-process)                                                   | `<passwd shell> -lc <cmd>`, or `-c "<snapshot preamble> exec '<shell>' -c '<cmd>'"` (re-described at the exec), under `sandbox-exec -p … --` when sandboxed | snapshot capture and validation; Agent Harbor's notification hook; MCP servers (direct, without the shim's variables)                     |
+  | Codex (npm)    | `#!/usr/bin/env node` `codex.js` (started through `node`) → the native binary, its child                      | as native                                                                                                                                                   | as native                                                                                                                                 |
+  | Gemini CLI     | node → a relaunch of itself (`--max-old-space-size`, its child), which runs the tools                         | `bash -c "shopt -u …; ( <cmd> ) …"` (through node-pty's `spawn-helper`, executing in its pid, when interactive)                                             | hooks (`GEMINI_PROJECT_DIR` without `GEMINI_CLI`), Agent Harbor's hooks                                                                   |
+  | Qwen Code      | 0.14.5: one process (Agent Harbor sets `QWEN_CODE_NO_RELAUNCH`); 0.23.4: `cli-entry.js` → `cli.js`, its child | `bash -c <cmd>`, `QWEN_CODE=1`                                                                                                                              | hooks (`QWEN_PROJECT_DIR` without `QWEN_CODE`)                                                                                            |
+  | Goose          | one process (the developer extension runs in-process)                                                         | `bash -c <cmd>`                                                                                                                                             | `-l -i -c 'echo $PATH'` probe                                                                                                             |
+  | opencode       | one Bun process                                                                                               | `$SHELL -c <cmd>`, and the user's `!cmd`                                                                                                                    | MCP and LSP servers (direct)                                                                                                              |
+  | Amp            | one Bun process (Agent Harbor's `sh -c` prompt wrapper, marked)                                               | `/bin/bash -c "set -o pipefail; …"`                                                                                                                         | MCP servers (direct)                                                                                                                      |
+  | Grok           | one process                                                                                                   | a fresh `<shell> -Oextglob -c '<wrapper>'` per command, the command read from descriptor 5 (monitored; described by its wrapper)                            | state capture (`__GROK_INIT_STATE_MARKER__`), hooks (`GROK_HOOK_EVENT`)                                                                   |
+  | Copilot CLI    | not traced (Node.js single executable application)                                                            | typed into one long-lived PTY `bash`                                                                                                                        | —                                                                                                                                         |
+  | Cursor CLI     | not traced (its commands hang with the shim loaded)                                                           | a `<zsh> -c` wrapper reading the command from descriptor 5                                                                                                  | —                                                                                                                                         |
+
+  Gemini CLI's relaunch is kept (Agent Harbor does not set `GEMINI_CLI_NO_RELAUNCH`): it sizes the
+  child's heap to half the machine's memory and restarts it on exit code 199, which suppressing it
+  would lose, and the relaunched child is agent-side like any runtime process. Claude Code's
+  user `!` commands, plugin monitors and Tab completion run on the Bash tool's path with its
+  `…_agent` tag and are monitored like the agent's commands.
 
 ### Mitigation Actions
 
@@ -2442,6 +2778,26 @@ fn looks_like_secret_path(path: &str) -> bool {
 }
 ```
 
+**What the monitor redacts** (`redact_evidence_bundle_with`, before a concluded stall's bundle is
+persisted): the command, the output sample, the classification's evidence and thread details,
+degradation reasons, the process tree's arguments (the value after a secret-carrying option
+such as `--password` outright), descriptor paths, runtime dumps, level outcomes, stack frames,
+and the socket endpoints of L3's network diagnostics and of the focus process's descriptors —
+all through the credential patterns, with credential-looking executable, descriptor and Unix
+socket paths withheld. `[anti_halting.redaction]` (`ah_hang_diag::RedactionPolicy`):
+
+- `redact_private_ips` (default false) additionally replaces private network addresses — RFC
+  1918, IPv4 link-local, carrier-grade NAT and IPv6 unique-local / link-local, also IPv4-mapped —
+  with `[PRIVATE_IP]`, keeping the port, in socket endpoints and in free text alike;
+- `redact_credentials_in_urls` (default true) is the `https://user:password@host` pattern;
+- `custom_patterns` (`{ pattern, replacement }` regular expressions) are applied after the
+  built-in patterns, everywhere they are; one that does not compile is ignored with a warning;
+- `sensitive_paths` add path fragments to the built-in credential-path list: a path containing
+  one is withheld (`[SENSITIVE_PATH_REDACTED]`);
+- `enabled = false` is **refused** (with a warning): evidence is always redacted before it is
+  stored. `redact_env_vars = false` has no effect (warned): a bundle never captures a process
+  environment, and secret-named `NAME=value` assignments in command lines are always redacted.
+
 **Configuration:**
 
 ```toml
@@ -2571,13 +2927,62 @@ windows_use_job_objects = true
 windows_kill_on_job_close = true
 ```
 
+The table is `AntiHaltingSettings` (`crates/ah-command-trace-server/src/anti_halting/config.rs`),
+mapped onto the monitor by `AntiHaltingSettings::to_monitor_config`. **Honoured:**
+
+- `enabled` — whether live command execution runs monitors at all;
+- `interactive_patterns` — prompt patterns (regular expressions) the engine matches a command's
+  output against, **in addition to** its built-in ones; one that does not compile is ignored with
+  a warning;
+- `[anti_halting.timeouts]`: `base_timeout` is the deadline, but never before
+  `min_runtime_before_stuck_check`; `extension_increment` how far a progressing command's
+  deadline moves; `max_extended_timeout` the last deadline it is extended to (the monitor counts
+  the `extension_increment`s in between); `sample_interval` how often a live monitor checks;
+  `progress_threshold` the progress score at which a command is progressing, `stuck_threshold`
+  the score below which it is diagnosed rather than given a short extension, `ewma_alpha` the
+  score's smoothing, `stable_stack_samples` the identical stack samples a stable stack needs —
+  the engine's own progress scoring and stack reading. Left unset, the scoring keys keep the
+  engine's values, which its fixtures are calibrated against: `progress_threshold = 0.1`,
+  `stuck_threshold` = half of it, `ewma_alpha = 0.3`, `stable_stack_samples = 3` (the 0.3 / 0.1
+  thresholds in the example above are not the defaults);
+- `[anti_halting.diagnostics]` — see below;
+- `[anti_halting.redaction]` — § "Evidence Redaction Policy";
+- `[anti_halting.output_guard]` `max_lines`, `max_bytes`, `line_rate_limit`,
+  `preview_head_lines`, `preview_tail_lines` — the output guard the live monitor feeds a
+  command's output through;
+- `[anti_halting.process_timeouts]` `mode`, `initial_timeout`, `backoff_multiplier`,
+  `max_notification_interval` — each conclusion's delivery and its reminders' backoff
+  (§ "Process Timeout Delivery and Periodic Backoff"; the environment and
+  `ah agent record --process-timeouts-mode` override them). `mode = "auto_background"` (and
+  `auto` resolving to it) is recorded on the conclusion and delivered on the queue until the
+  in-band takeover — Agent Notification Channel M11 phase 2 — lands.
+
+**Not honoured yet** — set, each is reported once with its owner (`settings_notices`), never
+silently accepted:
+
+- `[anti_halting.interactive_background]` and `[anti_halting.process_grouping]`: Agent
+  Notification Channel M11 (background process management, process containment);
+- `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]`: Agent Notification Channel
+  M12;
+- `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,
+  `immediate_redirect_patterns`, `retention_hours`, `max_total_size`: the output guard's
+  redirection and retention, `milestones/Agent-Anti-Halting.status.md` M23 — the live monitor only
+  observes output;
+- `[anti_halting.diagnostics] freeze_before_capture`: a Linux cgroup v2 operation, Agent
+  Notification Channel M13; it does not apply on macOS (logged at debug level there);
+- `[anti_halting.diagnostic_agent]`: no milestone implements the diagnostic agent yet
+  (`milestones/Agent-Anti-Halting.status.md` names none).
+
+A key the spec does not define, and a value out of range (a threshold outside 0–1, a pattern that
+is not a regular expression), is reported the same way and left at its default.
+
 `[anti_halting.diagnostics]` is `AntiHaltingConfig::diagnostics` /
 `DiagnosticsConfig::to_engine_config`: `level` (L4 is not implemented by the engine, so
 `auto` and `L4` mean L3), `budget`, `stack_samples`, `stack_sample_window`, `capture_network`,
 `capture_open_fds`, `capture_runtime_dumps` and `store_artifacts` are honoured, and
 `artifacts_dir` is the monitor's `evidence_dir`. Durations need a unit (`"250ms"`, `"5s"`):
-a bare number is refused, since `initial_timeout` beside them reads one as seconds. `freeze_before_capture` belongs to the cgroup
-containment layer, not to the engine.
+a bare number is refused, since `initial_timeout` beside them reads one as seconds.
+`freeze_before_capture` belongs to the cgroup containment layer, not to the engine (see above).
 
 ### Required Platform APIs Summary
 
@@ -2810,7 +3215,7 @@ A backgrounded process:
 4. **Has an auto-termination timer** that resets on interaction
 5. **Is registered in the BackgroundProcessManager** for tracking
 
-<!-- cspell:words PROCARGS -->
+<!-- cspell:words PROCARGS shopt Oextglob SHSIZE sugid imgact -->
 
 #### Cleanup Safety Guarantees
 

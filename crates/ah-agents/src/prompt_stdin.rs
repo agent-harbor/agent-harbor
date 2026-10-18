@@ -101,9 +101,126 @@ pub fn inherit_prompt_stdin_redirect<'a>(
     }
 }
 
+/// The `sh -c` script of the Unix stdin-prompt wrapper: `$1` is the prompt
+/// file, the rest the agent's argv. It feeds the file on the agent's stdin,
+/// removes it when the wrapper exits, and exits with the agent's status. It
+/// marks the agent it starts with its own pid
+/// ([`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`]): the agent, not this
+/// wrapper's `sh -c`, is what the agent's commands are started by.
+pub const PROMPT_STDIN_WRAPPER_SCRIPT: &str = concat!(
+    r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "#,
+    "AH_AGENT_LAUNCHED_BY=$$ ",
+    r#""$@" < "$prompt_file"; status=$?; exit "$status""#
+);
+
+/// Mark `command` — which this process is about to start as the agent or as
+/// the agent's launch wrapper — with this process's pid
+/// ([`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`]), so the live
+/// Anti-Halting Monitor never takes it for a command the agent runs.
+pub fn mark_agent_launch(command: &mut std::process::Command) {
+    command.env(
+        ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV,
+        std::process::id().to_string(),
+    );
+}
+
+/// Run `original` (the agent) under the Unix stdin-prompt wrapper:
+/// `sh -c PROMPT_STDIN_WRAPPER_SCRIPT <wrapper_name> <prompt_file> <program> <args…>`,
+/// with `original`'s working directory and environment, marked as the
+/// agent's launch wrapper ([`mark_agent_launch`]). `wrapper_name` (`$0`)
+/// names the wrapper in process listings.
+#[cfg(not(windows))]
+pub fn wrap_command_with_prompt_stdin_shell(
+    original: Command,
+    prompt_file: &Path,
+    wrapper_name: &str,
+) -> Command {
+    let program = original.as_std().get_program().to_os_string();
+    let args: Vec<std::ffi::OsString> =
+        original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
+    let current_dir = original.as_std().get_current_dir().map(Path::to_path_buf);
+    let envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = original
+        .as_std()
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
+        .collect();
+
+    let mut wrapped = Command::new("sh");
+    if let Some(current_dir) = current_dir {
+        wrapped.current_dir(current_dir);
+    }
+    for (key, value) in envs {
+        if let Some(value) = value {
+            wrapped.env(key, value);
+        } else {
+            wrapped.env_remove(key);
+        }
+    }
+    mark_agent_launch(wrapped.as_std_mut());
+    wrapped
+        .arg("-c")
+        .arg(PROMPT_STDIN_WRAPPER_SCRIPT)
+        .arg(wrapper_name)
+        .arg(prompt_file)
+        .arg(program)
+        .args(args);
+    wrapped
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The wrapper feeds the prompt file on the agent's stdin, removes it,
+    /// exits with the agent's status — and marks the agent with its own pid
+    /// while the wrapper itself carries the launcher's: each names its
+    /// parent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_prompt_wrapper_runs_the_agent_marked_as_launched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prompt_file = dir.path().join("task.prompt");
+        std::fs::write(&prompt_file, b"say hello\n").expect("write prompt");
+        let report = dir.path().join("report");
+        let mut agent = Command::new("sh");
+        agent.arg("-c").arg(format!(
+            "{{ cat; echo \"marker=$AH_AGENT_LAUNCHED_BY parent=$PPID\"; }} > '{}'; exit 7",
+            report.display()
+        ));
+        let mut wrapped =
+            wrap_command_with_prompt_stdin_shell(agent, &prompt_file, "ah-test-stdin-prompt");
+        let wrapper_marker = wrapped
+            .as_std()
+            .get_envs()
+            .find(|(key, _)| {
+                *key == std::ffi::OsStr::new(ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV)
+            })
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_string_lossy().into_owned());
+        assert_eq!(
+            wrapper_marker,
+            Some(std::process::id().to_string()),
+            "the wrapper names its launcher"
+        );
+        let status = wrapped.status().await.expect("run the wrapper");
+        assert_eq!(status.code(), Some(7), "the agent's status");
+        assert!(!prompt_file.exists(), "the prompt file is removed");
+        let report = std::fs::read_to_string(&report).expect("report");
+        assert!(report.starts_with("say hello"), "{report}");
+        let line = report.lines().last().unwrap_or_default();
+        let marker = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("marker="))
+            .unwrap_or_default();
+        let parent = line
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix("parent="))
+            .unwrap_or_default();
+        assert!(
+            !marker.is_empty() && marker == parent,
+            "the agent names its parent, the wrapper: {line}"
+        );
+    }
 
     /// The redirect must be recoverable from the command's environment, because
     /// that is the only part of a `Command`'s stdio-relevant state a re-wrapping

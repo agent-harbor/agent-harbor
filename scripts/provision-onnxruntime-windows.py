@@ -7,8 +7,9 @@ On Windows, `ort` is built with `load-dynamic` (see
 crates/ah-semantic-index/Cargo.toml): ONNX Runtime is not linked into ah.exe
 but loaded at run time from `onnxruntime.dll` in the executable's directory.
 Linking pyke's prebuilt static ONNX Runtime made ah.exe die with
-STATUS_ILLEGAL_INSTRUCTION before `main` on CPUs without BMI2 (issues/
-2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org).
+STATUS_ILLEGAL_INSTRUCTION before `main` on CPUs without BMI2 (resolved
+issue, in git history: issues/2026-10-11-windows-ah-exe-dies-with-illegal-
+instruction-on-cpus-without-bmi2.org).
 
 This fetches the official Microsoft release archive pinned below, checks its
 SHA-256 (the digest GitHub reports for the asset) and its VERSION_NUMBER, and

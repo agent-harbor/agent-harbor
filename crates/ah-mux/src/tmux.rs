@@ -367,6 +367,90 @@ fn shell_single_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// The tmux user-option name (`@<key>`) a pane marker is stored under.
+///
+/// The key is validated rather than escaped: it is interpolated into a format
+/// string (`#{@key}`), where `}` or `#` would change what tmux evaluates.
+fn tmux_user_option(key: &str) -> Result<String, MuxError> {
+    ah_mux_core::validate_pane_marker_key(key)?;
+    Ok(format!("@{key}"))
+}
+
+/// Parse `list-panes -a -F '#{pane_dead}\t<window>\t<pane>\t#{@key}'` output
+/// into the live panes whose marker equals `value`.
+///
+/// `splitn(4)` keeps a value that itself contains a tab intact, and a dead
+/// pane (kept on screen by `remain-on-exit`) is skipped: it shows the last
+/// words of an attachment, not a live one, so it must not stop a new one
+/// from being opened.
+fn parse_tagged_panes(output: &str, value: &str) -> Vec<TaggedPane> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(4, '\t');
+            let dead = fields.next()?;
+            let window = fields.next()?;
+            let pane = fields.next()?;
+            let marker = fields.next()?;
+            (dead == "0" && marker == value && !window.is_empty() && !pane.is_empty()).then(|| {
+                TaggedPane {
+                    window: window.to_string(),
+                    pane: pane.to_string(),
+                }
+            })
+        })
+        .collect()
+}
+
+/// The tmux server and session this process runs in, read from `$TMUX`
+/// (`<socket path>,<server pid>,<session index>`, see
+/// <https://man.openbsd.org/tmux.1#ENVIRONMENT>) and the server itself
+/// (`display-message -p '#S'`, answered for the pane in `$TMUX_PANE`).
+///
+/// `None` when this process does not run inside tmux. The socket is returned
+/// as its *name* (the last path component), which is what `-L` takes; tmux
+/// resolves it under `$TMUX_TMPDIR` (default `/tmp`) exactly as it did for the
+/// server that set `$TMUX`.
+pub fn current_client_target() -> Result<Option<(String, String)>, MuxError> {
+    let Ok(tmux) = std::env::var("TMUX") else {
+        return Ok(None);
+    };
+    let socket = socket_name_from_tmux_env(&tmux).ok_or_else(|| {
+        MuxError::ConfigurationError(format!("$TMUX has no socket path: {tmux:?}"))
+    })?;
+    let output = new_tmux_command()
+        // No `-L`: a client inside tmux reaches its server through `$TMUX`.
+        .args(["display-message", "-p", "#S"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !output.status.success() {
+        return Err(MuxError::CommandFailed(format!(
+            "tmux display-message failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let session = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if session.is_empty() {
+        return Err(MuxError::CommandFailed(
+            "tmux display-message returned an empty session name".to_string(),
+        ));
+    }
+    Ok(Some((socket, session)))
+}
+
+/// The socket name in a `$TMUX` value (`/tmp/tmux-1000/default,1234,0` →
+/// `default`).
+fn socket_name_from_tmux_env(tmux: &str) -> Option<String> {
+    let path = tmux.split(',').next()?;
+    std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn tmux_remain_on_exit_command(cmd: &str) -> String {
     format!("tmux set-option -p remain-on-exit on; {}", cmd)
 }
@@ -596,6 +680,17 @@ impl TmuxMultiplexer {
             assume_session_exists: true,
             socket,
         }
+    }
+
+    /// The tmux server and session this process runs in (see
+    /// [`current_client_target`]), or `None` outside tmux.
+    ///
+    /// This is "the user's multiplexer": a window opened through it appears in
+    /// the session the user is looking at, not on Agent Harbor's private
+    /// dashboard socket that [`TmuxMultiplexer::default`] targets.
+    pub fn for_current_client() -> Result<Option<Self>, MuxError> {
+        Ok(current_client_target()?
+            .map(|(socket, session)| Self::with_socket_and_existing_session(socket, session)))
     }
 
     fn wait_for_session_ready(
@@ -1277,6 +1372,28 @@ impl Multiplexer for TmuxMultiplexer {
         // every pane gets a usable share of the screen.
         self.run_tmux_command(&["select-layout", "-t", window, "tiled"])?;
         Ok(())
+    }
+
+    /// Markers are tmux pane **user options** (`@<key>`), which tmux keeps per
+    /// pane for the pane's lifetime and which no title change, rename or
+    /// renumbering touches. See <https://man.openbsd.org/tmux.1#OPTIONS>
+    /// ("user options … prefixed with @").
+    fn tag_pane(&self, pane: &PaneId, key: &str, value: &str) -> Result<(), MuxError> {
+        let option = tmux_user_option(key)?;
+        self.run_tmux_command(&["set-option", "-p", "-t", pane, &option, value])?;
+        Ok(())
+    }
+
+    /// Searches every pane of the server (`list-panes -a`), not only this
+    /// adapter's session: a marker means "this pane shows X" wherever the
+    /// user moved it.
+    fn find_tagged_panes(&self, key: &str, value: &str) -> Result<Vec<TaggedPane>, MuxError> {
+        let option = tmux_user_option(key)?;
+        let format = format!(
+            "#{{pane_dead}}\t#{{session_name}}:#{{window_index}}\t#{{pane_id}}\t#{{{option}}}"
+        );
+        let output = self.run_tmux_command(&["list-panes", "-a", "-F", &format])?;
+        Ok(parse_tagged_panes(&output, value))
     }
 
     fn run_command(
@@ -4910,5 +5027,72 @@ set-environment -g ZDOTDIR ""
                 "SNAPSHOT_TESTS not set, skipping snapshot"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod pane_marker_tests {
+    use super::*;
+
+    /// Only a live pane whose marker matches is reported; a dead pane kept on
+    /// screen by `remain-on-exit`, an untagged pane and a pane tagged for
+    /// another value are not.
+    #[test]
+    fn parse_tagged_panes_keeps_only_live_matches() {
+        let output = "0\tmain:1\t%3\tsess-a\n\
+                      1\tmain:2\t%4\tsess-a\n\
+                      0\tmain:3\t%5\t\n\
+                      0\twork:0\t%6\tsess-b\n\
+                      0\twork:4\t%9\tsess-a\n";
+        assert_eq!(
+            parse_tagged_panes(output, "sess-a"),
+            vec![
+                TaggedPane {
+                    window: "main:1".into(),
+                    pane: "%3".into()
+                },
+                TaggedPane {
+                    window: "work:4".into(),
+                    pane: "%9".into()
+                },
+            ]
+        );
+        assert!(parse_tagged_panes(output, "sess-c").is_empty());
+        assert!(parse_tagged_panes("", "sess-a").is_empty());
+    }
+
+    /// A value containing a tab survives the field split.
+    #[test]
+    fn parse_tagged_panes_keeps_tabs_inside_the_value() {
+        let output = "0\tmain:1\t%3\ta\tb\n";
+        assert_eq!(parse_tagged_panes(output, "a\tb").len(), 1);
+        assert!(parse_tagged_panes(output, "a").is_empty());
+    }
+
+    /// Keys reach a tmux format string, so anything that could change what
+    /// tmux evaluates is refused instead of interpolated.
+    #[test]
+    fn marker_keys_are_validated() {
+        assert_eq!(
+            tmux_user_option("ah_attach_session").expect("valid"),
+            "@ah_attach_session"
+        );
+        for bad in ["", "a}b", "a#{pane_id}", "with space", "@already"] {
+            assert!(tmux_user_option(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn socket_name_is_the_last_component_of_the_tmux_socket_path() {
+        assert_eq!(
+            socket_name_from_tmux_env("/tmp/tmux-1000/default,1234,0").as_deref(),
+            Some("default")
+        );
+        assert_eq!(
+            socket_name_from_tmux_env("/run/t/tmux-1000/ah-test-9,1,3").as_deref(),
+            Some("ah-test-9")
+        );
+        assert_eq!(socket_name_from_tmux_env(""), None);
+        assert_eq!(socket_name_from_tmux_env("/,1,0"), None);
     }
 }

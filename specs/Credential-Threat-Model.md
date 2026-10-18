@@ -106,3 +106,12 @@ rotating it everywhere.
 9. **Gate before hard credentials:** 1, 3, 5 and 7 available before the product
    enrolls TOTP seeds or passkeys; option to require user presence (Touch ID,
    security-key touch) for releasing them.
+10. **Executors hold no user REST credential.** An enrolled executor
+    authenticates its own calls to the hub with what its enrollment provides.
+    Its recording upload uses a token the hub issues over the executor's
+    SVID-authenticated fleet connection, scoped to the recording routes of one
+    session the hub placed on that executor and valid for an hour
+    ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) §3.5). A compromised
+    executor can therefore append to the recordings of its own sessions, but
+    reaches no other route and no other session, and copying its token
+    elsewhere is worth at most an hour of that (T4, T6, T7).

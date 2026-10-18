@@ -40,6 +40,27 @@ fn build_engine(
     (engine, backend)
 }
 
+/// `[anti_halting] interactive_patterns` add to the built-in prompts the
+/// engine reads a command's output for; an invalid one is skipped.
+#[test]
+fn test_configured_interactive_patterns_are_prompts() {
+    let config = EngineConfig {
+        interactive_patterns: vec![
+            "Deploy to production\\?".to_string(),
+            "(unclosed".to_string(),
+        ],
+        ..EngineConfig::default()
+    };
+    let engine = HangDiagnosticEngine::new(Arc::new(MockBackend::new()), config);
+    assert!(engine.prompts.matches("Deploy to production? "));
+    assert!(
+        engine.prompts.matches("Continue? [y/n]"),
+        "the built-in prompts stay"
+    );
+    let plain = HangDiagnosticEngine::new(Arc::new(MockBackend::new()), EngineConfig::default());
+    assert!(!plain.prompts.matches("Deploy to production? "));
+}
+
 /// Run a diagnosis, collecting the progress events.
 fn run(
     engine: &HangDiagnosticEngine,

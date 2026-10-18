@@ -65,7 +65,7 @@ target_dir := env('CARGO_TARGET_DIR', 'target')
 # binary then dies with STATUS_ILLEGAL_INSTRUCTION, before printing anything,
 # on any CPU without AVX2/BMI2 -- including the eph-win-x64-release runner, where
 # the release check "Verify Windows ah.exe serves the embedded WebUI" failed for
-# v0.6.5-v0.6.7 (issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org).
+# v0.6.5-v0.6.7 (resolved issue issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org, in git history).
 # Turning GGML_NATIVE off is not enough on x86: ggml then defaults SSE4.2, AVX,
 # AVX2, BMI2, FMA and F16C to ON (its INS_ENB rule), so each of those above the
 # portable baseline is switched off explicitly. SSE4.2 stays: every CPU
@@ -2746,9 +2746,11 @@ check-ah-fs-snapshots-daemon:
 clean-restart-ah-fs-snapshots-daemon:
     just stop-ah-fs-snapshots-daemon
     just cleanup-test-filesystems
-    # The - prefix below means that errors from these commands are ignored
-    - sudo killall agentharborfs-daemon
-    - sudo killall ah-fs-snapshots-daemon
+    # Sweep only THIS worktree's leftovers. This used to be two `sudo killall`
+    # calls, which match by binary name and so killed every sibling worktree's
+    # daemon too -- the daemon is per worktree, not per host.
+    # The - prefix means errors from the command are ignored.
+    - ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
 

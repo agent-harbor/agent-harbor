@@ -98,6 +98,16 @@ pub struct Config {
     )]
     pub agent_session_user: Option<String>,
 
+    /// Where `--server <NAME|URL>` is resolved from: the user configuration
+    /// holding the `[servers.<name>]` catalog, and the credentials directory
+    /// holding the session store (Self-Hosted-Fleet.md §3.5). Not a
+    /// configuration key: recorded by the resolution that produced this
+    /// `Config`, so a command that receives only the typed configuration
+    /// resolves servers exactly as `ah login` does. `None` for a `Config`
+    /// built some other way (tests), which falls back to discovery.
+    #[serde(skip)]
+    pub server_access: Option<crate::server_access::ServerAccessContext>,
+
     // Network configuration
     #[serde(flatten)]
     pub network: NetworkConfig,
@@ -746,6 +756,12 @@ fn resolve_layers(
 
     // Extract typed configuration from the merged JSON
     let mut config: Config = serde_json::from_value(resolved.json.clone())?;
+    // Self-Hosted-Fleet M5: where `--server <NAME|URL>` is resolved from, for
+    // commands that receive only the typed `Config`.
+    config.server_access = Some(crate::server_access::ServerAccessContext::from_resolution(
+        &paths,
+        &resolved.json,
+    ));
 
     // ---- TPWI M19: substitute the floor's CLAMPED values back, ONCE, here ----
     //
@@ -1150,6 +1166,7 @@ mod tests {
             },
             static_syscall_interception_method: None,
             agent_session_user: None,
+            server_access: None,
             network: NetworkConfig {
                 service_base_url: Some("https://service.example.com".to_string()),
             },

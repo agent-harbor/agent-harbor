@@ -278,6 +278,15 @@ impl FsSnapshotProvider for MockSnapshotProvider {
     }
 }
 
+/// The session ID the mock writer reports for an OpenCode session.
+const MOCK_OPENCODE_SESSION_ID: &str = "ses_e2efork";
+
+/// The session ID the mock writer reports for a Goose session.
+const MOCK_GOOSE_SESSION_ID: &str = "20260101_7";
+
+/// The thread UUID the mock Codex writer reports storing its rollout under.
+const MOCK_CODEX_THREAD_ID: &str = "0199f0a0-5555-7222-8333-444455556666";
+
 /// Mock session writer for testing the forking workflow.
 ///
 /// This writer records calls and produces simple session content for verification.
@@ -336,10 +345,18 @@ impl ah_core::AgentSessionWriter for MockSessionWriter {
                 r#"{{"type":"mock_session","events_included":{},"agent":"{:?}"}}"#,
                 up_to_event_index, self.agent_type
             );
-            Ok(SessionFileContent::with_auto_checksum(
+            let content = SessionFileContent::with_auto_checksum(
                 content.into_bytes(),
                 "application/x-jsonlines",
-            ))
+            );
+            // Like the real opencode, goose and codex writers, report the ID
+            // the session is stored under: those agents resume by it.
+            Ok(match self.agent_type {
+                AgentType::OpenCode => content.with_native_session_id(MOCK_OPENCODE_SESSION_ID),
+                AgentType::Goose => content.with_native_session_id(MOCK_GOOSE_SESSION_ID),
+                AgentType::Codex => content.with_native_session_id(MOCK_CODEX_THREAD_ID),
+                _ => content,
+            })
         }
     }
 
@@ -534,7 +551,7 @@ fn create_test_forker(
 /// 1. Create timeline with multiple events
 /// 2. Fork at event 4 (after Edit, before second Write)
 /// 3. Verify trimmed session contains events 0-3 only
-/// 4. Verify injected message is appended
+/// 4. Verify the injected message is the launch prompt, not a turn in the file
 /// 5. Verify launch config is correct
 #[tokio::test]
 async fn e2e_session_fork_workflow_middle_boundary() {
@@ -569,19 +586,22 @@ async fn e2e_session_fork_workflow_middle_boundary() {
     assert_eq!(generate_calls.len(), 1, "Should call generate once");
     assert_eq!(generate_calls[0], 4, "Should generate with 4 events");
 
-    // Verify inject was called with correct message
+    // The resumed agent is launched with the injected message as its prompt,
+    // so the message is not also a turn in the session file.
     let inject_calls = writer.get_inject_calls();
-    assert_eq!(inject_calls.len(), 1, "Should call inject once");
-    assert_eq!(
-        inject_calls[0], injected_message,
-        "Should inject the message"
+    assert!(
+        inject_calls.is_empty(),
+        "the pending turn is not injected: {inject_calls:?}"
     );
-
-    // Verify message appears in content
     let content_str = forked.session_content.as_str().expect("Content should be valid UTF-8");
     assert!(
-        content_str.contains(injected_message),
-        "Content should contain injected message"
+        !content_str.contains(injected_message),
+        "the session file must not carry the pending turn"
+    );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(injected_message),
+        "the injected message is the launch prompt"
     );
 
     // Verify launch config
@@ -612,8 +632,8 @@ async fn e2e_session_fork_workflow_middle_boundary() {
 
 /// Test 2: Fork at first event boundary (index 0).
 ///
-/// Verifies forking at the very beginning produces a minimal session with
-/// only the injected message.
+/// Verifies forking at the very beginning produces an empty session, resumed
+/// with the injected message as its launch prompt.
 #[tokio::test]
 async fn e2e_session_fork_workflow_first_boundary() {
     let (_temp_dir, workspace_path) = create_test_workspace();
@@ -641,11 +661,22 @@ async fn e2e_session_fork_workflow_first_boundary() {
     let generate_calls = writer.get_generate_calls();
     assert_eq!(generate_calls[0], 0, "Should generate with 0 events");
 
-    // Content should still have the injected message
+    // The injected message is the launch prompt, not a turn in the file.
     let content_str = forked.session_content.as_str().unwrap();
     assert!(
-        content_str.contains("Start fresh."),
-        "Should contain injected message"
+        !content_str.contains("Start fresh."),
+        "the session file must not carry the pending turn"
+    );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some("Start fresh.")
+    );
+    // An empty session cannot be resumed (`claude --resume` of an empty
+    // transcript finds no conversation), so the agent is launched fresh with
+    // the turn as its prompt.
+    assert!(
+        !forked.launch_config.resume_mode,
+        "a fork with no history is launched fresh"
     );
 }
 
@@ -764,19 +795,23 @@ async fn e2e_session_fork_workflow_codex_agent() {
         .await
         .expect("Codex fork should succeed");
 
-    // Verify Codex specific paths
-    let session_path_str = forked.session_file_path.to_string_lossy();
-    assert!(
-        session_path_str.contains(".codex"),
-        "Codex session path should be under .codex: {}",
-        session_path_str
+    // The rollout is where `codex resume <uuid>` finds it: under the fork's
+    // CODEX_HOME, named after the thread ID the writer stored.
+    let codex_home = forked.workspace.exec_path.join(".codex");
+    assert_eq!(
+        forked.session_file_path,
+        codex_home.join(ah_core::agent_paths::codex_rollout_relative_path(
+            MOCK_CODEX_THREAD_ID,
+            timeline.session.started_at,
+        ))
     );
 
-    // Verify CLI args for Codex
+    // Codex resumes with the `resume <uuid>` subcommand, not a path flag.
     let cli_args = forked.launch_config.to_cli_args();
+    assert_eq!(cli_args[..2], ["resume", MOCK_CODEX_THREAD_ID]);
     assert!(
-        cli_args.contains(&"--session".to_string()),
-        "Codex should have --session flag"
+        !cli_args.iter().any(|arg| arg == "--session"),
+        "codex has no --session: {cli_args:?}"
     );
 }
 
@@ -818,11 +853,23 @@ async fn e2e_session_fork_workflow_goose_agent() {
         session_path_str
     );
 
-    // Verify CLI args for Goose
+    // Verify CLI args for Goose: `--resume --session-id <id>` with the ID
+    // the writer stored, never `--session` or the store's path.
     let cli_args = forked.launch_config.to_cli_args();
+    assert_eq!(
+        cli_args.get(..3),
+        Some(
+            &[
+                "--resume".to_string(),
+                "--session-id".to_string(),
+                MOCK_GOOSE_SESSION_ID.to_string()
+            ][..]
+        ),
+        "Goose resumes by session ID: {cli_args:?}"
+    );
     assert!(
-        cli_args.contains(&"--session".to_string()),
-        "Goose should have --session flag"
+        !cli_args.contains(&"--session".to_string()),
+        "Goose has no --session flag: {cli_args:?}"
     );
 }
 
@@ -871,10 +918,20 @@ async fn e2e_session_fork_workflow_opencode_agent() {
     );
 
     // Verify CLI args for OpenCode
+    // opencode continues a session by ID (`--session <id>`), never by
+    // `--resume` or a path.
     let cli_args = forked.launch_config.to_cli_args();
+    let session_pos = cli_args
+        .iter()
+        .position(|arg| arg == "--session")
+        .unwrap_or_else(|| panic!("OpenCode should have --session flag: {cli_args:?}"));
+    assert_eq!(
+        cli_args.get(session_pos + 1).map(String::as_str),
+        Some(MOCK_OPENCODE_SESSION_ID)
+    );
     assert!(
-        cli_args.contains(&"--resume".to_string()),
-        "OpenCode should have --resume flag"
+        !cli_args.contains(&"--resume".to_string()),
+        "OpenCode has no --resume flag: {cli_args:?}"
     );
 }
 
@@ -986,7 +1043,9 @@ async fn e2e_session_fork_workflow_error_snapshot_provider() {
 
 /// Test 11: Message injection with special characters.
 ///
-/// Verifies message injection handles special characters correctly.
+/// Verifies message injection handles special characters correctly. The
+/// message is an earlier queued turn, which is injected into the session file
+/// (the last queued turn is the launch prompt), and both survive verbatim.
 #[tokio::test]
 async fn e2e_session_fork_workflow_special_characters_in_message() {
     let (_temp_dir, workspace_path) = create_test_workspace();
@@ -1001,11 +1060,11 @@ async fn e2e_session_fork_workflow_special_characters_in_message() {
     let special_message = "Please fix the \"bug\" in file.rs:\n\t- Line 42: 'foo' != \"bar\"\n\t- Use `cargo test` to verify";
 
     let forked = forker
-        .fork_session(
+        .fork_session_with_messages(
             &snapshot,
             &timeline,
             2,
-            special_message,
+            &[special_message.to_string(), special_message.to_string()],
             AgentType::MockAgent,
         )
         .await
@@ -1017,11 +1076,16 @@ async fn e2e_session_fork_workflow_special_characters_in_message() {
         content_str.contains("bug") && content_str.contains("cargo test"),
         "Content should contain the message (possibly escaped)"
     );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(special_message),
+        "the launch prompt carries the message verbatim"
+    );
 }
 
 /// Test 12: Message injection with empty string.
 ///
-/// Verifies message injection handles empty messages.
+/// Verifies an empty message is neither injected nor used as a launch prompt.
 #[tokio::test]
 async fn e2e_session_fork_workflow_empty_message() {
     let (_temp_dir, workspace_path) = create_test_workspace();
@@ -1037,9 +1101,11 @@ async fn e2e_session_fork_workflow_empty_message() {
         .await
         .expect("Fork with empty message should succeed");
 
-    // Verify inject was called with empty string
+    // The message is the pending turn, so nothing is injected, and an empty
+    // turn launches the resumed agent without a prompt.
     let inject_calls = writer.get_inject_calls();
-    assert_eq!(inject_calls[0], "", "Should inject empty message");
+    assert!(inject_calls.is_empty(), "{inject_calls:?}");
+    assert_eq!(forked.launch_config.launch_prompt(), None);
 
     // Session content should still be valid
     assert!(forked.session_content.verify_checksum());
@@ -1413,9 +1479,10 @@ fn e2e_session_fork_workflow_launch_config_builder() {
 fn e2e_session_fork_workflow_cli_args_all_agents() {
     let test_cases = vec![
         (AgentType::ClaudeCode, "--resume", false),
-        (AgentType::Codex, "--session", false),
-        (AgentType::Goose, "--session", false),
-        (AgentType::OpenCode, "--resume", false),
+        // Codex resumes with the `resume <uuid>` subcommand.
+        (AgentType::Codex, "resume", false),
+        (AgentType::Goose, "--resume", false),
+        (AgentType::OpenCode, "--session", false),
         (AgentType::MockAgent, "--resume", false),
         (
             AgentType::Unknown("custom-agent".to_string()),
@@ -1425,13 +1492,23 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
     ];
 
     for (agent_type, expected_flag, _) in test_cases {
-        let config = AgentLaunchConfig::new_for_fork(
+        let mut config = AgentLaunchConfig::new_for_fork(
             agent_type.clone(),
             PathBuf::from("/workspace"),
             PathBuf::from("/workspace/session.jsonl"),
         );
+        if agent_type == AgentType::OpenCode {
+            // opencode resumes by session ID only.
+            config = config.with_resume_identifier("ses_e2eargs");
+        }
+        if agent_type == AgentType::Codex {
+            config = config.with_resume_identifier(MOCK_CODEX_THREAD_ID);
+        }
 
         let args = config.to_cli_args();
+        if agent_type == AgentType::Codex {
+            assert_eq!(args[..2], ["resume", MOCK_CODEX_THREAD_ID]);
+        }
 
         assert!(
             args.contains(&expected_flag.to_string()),
@@ -1551,12 +1628,14 @@ async fn e2e_session_fork_workflow_unicode_message() {
     let unicode_message =
         "Please fix the bug in \u{1F4C1} main.rs: \u{2714} Check \u{00E9}ncoding \u{4E2D}\u{6587}";
 
+    // The message is an earlier queued turn (injected into the file) and the
+    // last one (the launch prompt).
     let forked = forker
-        .fork_session(
+        .fork_session_with_messages(
             &snapshot,
             &timeline,
             2,
-            unicode_message,
+            &[unicode_message.to_string(), unicode_message.to_string()],
             AgentType::MockAgent,
         )
         .await
@@ -1564,7 +1643,12 @@ async fn e2e_session_fork_workflow_unicode_message() {
 
     // Verify inject was called with the message
     let inject_calls = writer.get_inject_calls();
-    assert_eq!(inject_calls[0], unicode_message, "Should preserve Unicode");
+    assert_eq!(inject_calls, [unicode_message], "Should preserve Unicode");
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(unicode_message),
+        "Should preserve Unicode in the launch prompt"
+    );
 
     // Content should be valid UTF-8
     let content_str = forked.session_content.as_str();

@@ -1565,7 +1565,22 @@ OPTIONS
   --output-dir <PATH>           Directory for recordings and artifacts
   --follow                      Monitor execution and emit notifications on completion
   --mcp-config <PATH>           Path to MCP configuration file (JSON format, see MCP Configuration section)
+  --server <NAME|URL>           Start the session on this server (a [servers.<name>]
+                                 catalog name or a URL) instead of this machine
+  --attach                      After the server created the session, attach to it:
+                                 in this terminal, or with --split through the
+                                 terminal multiplexer, exactly as `ah session attach`.
+                                 Needs a server target (--server or --api-base-url)
+  --split <none|horizontal|vertical|auto>
+                                 With --attach: place the attachment in the
+                                 multiplexer (`none` = a new window named after the
+                                 session, else a split of the current window)
 ```
+
+`--attach` attaches to the agent's PTY (its own TUI, driven by your keystrokes),
+not to a text feed: see [`ah session attach`](session.md#ah-session-attach) for
+the difference from `ah session logs --follow` / `ah session watch`, and for the
+placement rules `--split` follows.
 
 BEHAVIOR:
 

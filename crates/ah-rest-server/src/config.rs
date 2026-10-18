@@ -887,6 +887,13 @@ pub struct ServerConfig {
     /// [`crate::operation_registry`]).
     pub operations: crate::operation_registry::OperationsConfig,
 
+    /// The signer of enrolled executors' recording-upload tokens when the
+    /// process that embeds this server also runs the fleet gateway that
+    /// issues them (Self-Hosted-Fleet.md §3.5). `None`: derived from
+    /// [`Self::jwt_secret`] when one is configured, else no token is
+    /// accepted.
+    pub recording_upload_tokens: Option<crate::recording_upload_auth::RecordingUploadTokens>,
+
     /// Test-support seam into the operation dispatch's in-doubt windows
     /// ([`crate::task_operations::OperationDispatchProbe`]). `None` outside
     /// the tests of those races.
@@ -1142,6 +1149,7 @@ impl Default for ServerConfig {
             operation_progress_interval: DEFAULT_OPERATION_PROGRESS_INTERVAL,
             operation_execution_lease: DEFAULT_OPERATION_EXECUTION_LEASE,
             operations: crate::operation_registry::OperationsConfig::default(),
+            recording_upload_tokens: None,
             #[cfg(feature = "test-support")]
             operation_dispatch_probe: None,
             #[cfg(feature = "test-support")]

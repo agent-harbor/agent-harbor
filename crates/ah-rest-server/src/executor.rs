@@ -1047,6 +1047,10 @@ fn envelope_launch(
 #[derive(Debug)]
 struct ResumedLaunchInputs {
     agent_type: String,
+    /// The launch prompt: the turn a resumed agent takes, or the replayed
+    /// turns of a replay restore (`AgentLaunchConfig::launch_prompt`); empty
+    /// when there is nothing to deliver.
+    prompt: String,
     env_vars: Vec<(String, String)>,
     env_remove: Vec<String>,
     extra_cli_args: Vec<String>,
@@ -1264,6 +1268,36 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
             anyhow::bail!("unknown agent '{name}' has no production resume executable")
         }
     }
+}
+
+/// The environment of a resumed launch: the workspace the session was
+/// restored into is the agent's HOME (where the forker wrote the session),
+/// with the agent's own resume environment (`AgentLaunchConfig::env_vars`,
+/// e.g. `CODEX_HOME`) applied over `env_vars`.
+fn apply_resume_launch_env(
+    env_vars: &mut Vec<(String, String)>,
+    config: &ah_core::AgentLaunchConfig,
+) {
+    let overridden = |key: &str| key == "HOME" || config.env_vars.iter().any(|(k, _)| k == key);
+    env_vars.retain(|(key, _)| !overridden(key));
+    env_vars.extend(config.env_vars.iter().filter(|(key, _)| key != "HOME").cloned());
+    env_vars.push((
+        "HOME".to_string(),
+        config.workspace_path.to_string_lossy().into_owned(),
+    ));
+}
+
+/// Turn a session branch child's first launch into a resumed one
+/// (`crate::branch_resume`): the resume environment, and the agent-native
+/// resume arguments after a `--` that must end the launcher's options, so it
+/// is appended last.
+fn append_branch_resume_launch(
+    env_vars: &mut Vec<(String, String)>,
+    extra_cli_args: &mut Vec<String>,
+    resume: &ah_core::AgentLaunchConfig,
+) {
+    apply_resume_launch_env(env_vars, resume);
+    extra_cli_args.extend(resumed_agent_cli_args(resume));
 }
 
 fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
@@ -1903,9 +1937,83 @@ pub struct TaskExecutor {
     /// the command registry, the execution lease and this executor's identity
     /// in the leases it renews.
     execution_settings: crate::operation_execution::ExecutionSettings,
+    /// The SQLite file this server keeps its sessions (and their agent
+    /// notification queues) in, when it is one. Handed to each session's
+    /// `ah agent record` as `AH_DAEMON_DB_PATH`, beside the session's
+    /// organization as `AH_TENANT_ID`: the recorder runs the session's live
+    /// Anti-Halting Monitor and publishes its conclusions to the session's
+    /// queue, resolving it exactly as `ah agent monitor` does — so the two
+    /// have to name this file, not whatever the recorder's environment would
+    /// otherwise default to.
+    session_database_path: Option<PathBuf>,
     /// Observation only: production builds contain no alternate sweep path.
     #[cfg(test)]
     completion_sweep_test_probe: Option<Arc<CompletionSweepTestProbe>>,
+}
+
+// Set on a session's recorder when this server's database is not a SQLite
+// file, so the recorder's live Anti-Halting Monitor publishes nowhere rather
+// than into a default database the session's readers do not open.
+use ah_notification_routing::agent_session_anti_halting::NOTIFICATION_QUEUE_UNAVAILABLE_ENV;
+
+/// The environment that lets a session's recorder publish its live
+/// Anti-Halting Monitor's conclusions to the session's notification queue:
+/// the organization, and the server's session database when it is a file —
+/// or, when it is not, the statement that there is no queue.
+fn anti_halting_recorder_env(
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) -> Vec<(String, String)> {
+    let mut env = vec![("AH_TENANT_ID".to_string(), org_id.to_string())];
+    match session_database {
+        Some(database) => env.push((
+            "AH_DAEMON_DB_PATH".to_string(),
+            database.to_string_lossy().into_owned(),
+        )),
+        None => env.push((
+            NOTIFICATION_QUEUE_UNAVAILABLE_ENV.to_string(),
+            "the server's database is not a SQLite file (PostgreSQL or in memory), and agent \
+             notification queues are kept only in SQLite"
+                .to_string(),
+        )),
+    }
+    env
+}
+
+/// Put [`anti_halting_recorder_env`] into a session's recorder environment,
+/// replacing what an operator's `agent_env_overrides` set for the same
+/// names: the session's organization and database are the session's, and an
+/// override naming another is ignored, with a warning.
+fn apply_anti_halting_recorder_env(
+    env_vars: &mut Vec<(String, String)>,
+    session_database: Option<&std::path::Path>,
+    org_id: &str,
+) {
+    for (key, value) in anti_halting_recorder_env(session_database, org_id) {
+        env_vars.retain(|(existing, existing_value)| {
+            if *existing != key {
+                return true;
+            }
+            if *existing_value != value {
+                warn!(
+                    key = %key,
+                    overridden = %existing_value,
+                    used = %value,
+                    "An agent environment override names another value for a session-scoped \
+                     variable; the session's own is used"
+                );
+            }
+            false
+        });
+        env_vars.push((key, value));
+    }
+    // A database override is meaningless once the server states there is no
+    // queue, and a "no queue" statement once there is one.
+    if session_database.is_some() {
+        env_vars.retain(|(key, _)| key != NOTIFICATION_QUEUE_UNAVAILABLE_ENV);
+    } else {
+        env_vars.retain(|(key, _)| key != "AH_DAEMON_DB_PATH");
+    }
 }
 
 /// A single tool call the LLM proxy observed in a model response, captured for
@@ -2046,6 +2154,7 @@ impl TaskExecutor {
                 Arc::new(crate::operation_registry::OperationsConfig::default()),
                 crate::config::DEFAULT_OPERATION_EXECUTION_LEASE,
             ),
+            session_database_path: None,
             #[cfg(test)]
             completion_sweep_test_probe: None,
         }
@@ -2176,6 +2285,13 @@ impl TaskExecutor {
     /// path failed to place is never run on the hosted server.
     pub fn with_local_execution_allowed(mut self, allowed: bool) -> Self {
         self.local_execution_allowed = allowed;
+        self
+    }
+
+    /// The SQLite file this server keeps its sessions in, when it is one —
+    /// see the `session_database_path` field.
+    pub fn with_session_database(mut self, path: Option<PathBuf>) -> Self {
+        self.session_database_path = path;
         self
     }
 
@@ -2376,6 +2492,7 @@ impl TaskExecutor {
             entitlement_source: Arc::clone(&self.entitlement_source),
             local_execution_allowed: self.local_execution_allowed,
             execution_settings: self.execution_settings.clone(),
+            session_database_path: self.session_database_path.clone(),
             #[cfg(test)]
             completion_sweep_test_probe: self.completion_sweep_test_probe.clone(),
         })
@@ -3317,19 +3434,36 @@ impl TaskExecutor {
             })?;
 
         let mut env_vars = self.agent_env_overrides.clone();
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.extend(launch_config.env_vars.clone());
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.push((
-            "HOME".to_string(),
-            launch_config.workspace_path.to_string_lossy().into_owned(),
-        ));
+        apply_resume_launch_env(&mut env_vars, launch_config);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
         let mut extra_cli_args = envelope.args;
+        // The relaunch runs in the session's own output mode: a session first
+        // launched `--non-interactive` takes the pending turn and exits, as its
+        // first launch did. A relaunch with no turn to deliver has nothing to
+        // run non-interactively (`codex exec resume`, `claude -p --resume` and
+        // `opencode run --session` refuse to start without a prompt), so it
+        // opens the session interactively and waits for input, which later
+        // deliveries reach over its terminal.
+        let mut prompt = launch_config.launch_prompt();
+        if session.non_interactive() && prompt.is_some() {
+            extra_cli_args.push("--non-interactive".to_string());
+        }
+        // A prompt too large to be one argv element travels as a file, as on a
+        // first launch (`start_task_inner`).
+        if let Some(prompt_file) = large_prompt_file(
+            session.session.agent.agent.software.has_direct_launcher(),
+            &rest_child_socket_dir(session_id),
+            prompt.as_deref().unwrap_or_default(),
+        )? {
+            extra_cli_args.push("--prompt-file".to_string());
+            extra_cli_args.push(prompt_file.to_string_lossy().into_owned());
+            prompt = None;
+        }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
+            prompt: prompt.unwrap_or_default(),
             agent_type,
             env_vars,
             env_remove: envelope.env_remove,
@@ -3352,6 +3486,7 @@ impl TaskExecutor {
         // nothing.
         let ResumedLaunchInputs {
             agent_type,
+            prompt,
             env_vars,
             env_remove,
             extra_cli_args,
@@ -3370,13 +3505,18 @@ impl TaskExecutor {
             .await
             .insert(session_id.to_string(), session_socket_path.clone());
 
+        // A resumed agent continues its restored session and takes the pending
+        // queued turn as its initial prompt (the earlier queued turns are in
+        // the restored session). An agent that cannot resume is restored by
+        // prompt replay (`ah_core::agent_restore_support`): it starts fresh
+        // with the replayed turns as its initial prompt.
         let handle = match self
             .agent_executor
             .spawn_agent_process_with_env_scrubbed(
                 session_id,
                 &agent_type,
                 "",
-                "",
+                &prompt,
                 WorkingCopyMode::InPlace,
                 Some(&launch_config.workspace_path),
                 None,
@@ -4678,6 +4818,27 @@ impl TaskExecutor {
             return Err(error);
         }
 
+        // A session branch's child resumes the native session its branch
+        // seeded in its workspace (`crate::branch_resume`). A record that
+        // cannot be honoured fails the launch: launching the child fresh would
+        // silently drop the history it was branched to continue.
+        let branch_resume = match crate::branch_resume::resume_launch_for(&internal_session.session)
+        {
+            Ok(resume) => resume,
+            Err(reason) => {
+                let error = anyhow::anyhow!("refusing to launch session {session_id}: {reason}");
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
+
         // Stopped or cancelled while it was provisioning: the workspace is
         // released (its cleanup is registered above) and nothing starts.
         self.launch_reached(session_id, crate::launch_fence::LaunchStage::Provisioned)
@@ -4782,6 +4943,26 @@ impl TaskExecutor {
             "AH_SOCKET_DIR".to_string(),
             child_socket_dir.to_string_lossy().to_string(),
         ));
+
+        // M10: the session's `ah agent record` runs its live Anti-Halting
+        // Monitor (on the bridge the shim in the agent's commands reports to;
+        // see `CommandTraceBridgeConfig::anti_halting`) and publishes each
+        // concluded stall to this session's notification queue. It resolves
+        // that queue the way `ah agent monitor` does — the daemon database
+        // `AH_DAEMON_DB_PATH` names, in the organization `AH_TENANT_ID`
+        // names — so it is told this server's database and the session's
+        // organization. The evidence directory follows `--repo` (the
+        // session's workspace) and `[anti_halting]` comes with `--config`.
+        let session_org = internal_session
+            .session
+            .org_id
+            .clone()
+            .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            self.session_database_path.as_deref(),
+            &session_org,
+        );
 
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
@@ -5100,6 +5281,21 @@ impl TaskExecutor {
                 }
                 None => task_prompt.clone(),
             };
+
+        // The resumed branch child runs exactly as a resumed dormant session
+        // does (`resumed_launch_inputs`): its workspace, where the forker wrote
+        // the session, is its HOME, the agent's own resume environment
+        // applies, and the agent-native resume arguments follow the `--` that
+        // ends the launcher's options. Its task prompt — the injected message
+        // — is the turn it takes after resuming.
+        if let Some(resume) = branch_resume.as_ref() {
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume);
+            info!(
+                session_id = %session_id,
+                session_file = %resume.session_file_path.as_deref().unwrap_or(Path::new("")).display(),
+                "Launching session branch child in resume mode over its seeded native session"
+            );
+        }
 
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`).
@@ -5860,9 +6056,11 @@ impl TaskExecutor {
         });
 
         // Create and start the bridge
-        let config = CommandTraceBridgeConfig {
-            socket_path: socket_path.clone(),
-        };
+        // No Anti-Halting Monitor here: the executor launches every session
+        // through `ah agent record`, whose recorder runs the session's live
+        // monitor on the bridge its shim reports to (this bridge only sees
+        // commands when the recorder does not inject the shim itself).
+        let config = CommandTraceBridgeConfig::new(socket_path.clone());
         let bridge = CommandTraceBridge::start(config, event_tx).await?;
 
         // Store the bridge so it stays alive and can be cleaned up later
@@ -6908,7 +7106,7 @@ impl TaskExecutor {
     /// daemon's recording aggregator — where its recorder connects — keeps no
     /// control channel back to it. So `stop` and `cancel` marked the row and
     /// left every process running
-    /// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+    /// (issue `2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running`, fixed in `2466217bd8`).
     ///
     /// The launcher records that child's pid as the session's `pid_agent`, and
     /// the child is a `setsid` session leader, so its process **group** is the
@@ -8156,7 +8354,7 @@ async fn build_session_link_resolver(
 /// ([`TaskExecutor::serve_prompt_subscriber`]). Before, that socket refused the
 /// frame ("expected RegisterSession"), so no session launched from the CLI
 /// could ever be driven by `ah session prompt`
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
 async fn serve_registered_prompt_subscriber(
     mut stream: BoxedIpcStream,
     session_id: String,
@@ -10154,6 +10352,74 @@ mod tests {
     use super::*;
     use ah_core::agent_executor::AgentProcessOutcome;
 
+    /// M10: the executor hands a session's recorder the organization and the
+    /// session database its live Anti-Halting Monitor publishes to — the
+    /// pair `ah agent monitor` resolves the session's queue from — and only
+    /// the organization when the server's database is not a file another
+    /// process could open.
+    #[test]
+    fn anti_halting_recorder_env_names_the_session_queue() {
+        let env = anti_halting_recorder_env(Some(Path::new("/srv/ah/daemon.sqlite")), "org-7");
+        assert_eq!(
+            env,
+            vec![
+                ("AH_TENANT_ID".to_string(), "org-7".to_string()),
+                (
+                    "AH_DAEMON_DB_PATH".to_string(),
+                    "/srv/ah/daemon.sqlite".to_string()
+                ),
+            ]
+        );
+        let without = anti_halting_recorder_env(None, "org-7");
+        assert_eq!(
+            without[0],
+            ("AH_TENANT_ID".to_string(), "org-7".to_string())
+        );
+        assert_eq!(without.len(), 2);
+        assert_eq!(
+            without[1].0, NOTIFICATION_QUEUE_UNAVAILABLE_ENV,
+            "a server without a SQLite database says there is no queue"
+        );
+
+        // The session's organization and database win over an operator's
+        // overrides, and a stale database override goes with a missing one.
+        let mut env_vars = vec![
+            ("AH_TENANT_ID".to_string(), "org-operator".to_string()),
+            (
+                "AH_DAEMON_DB_PATH".to_string(),
+                "/elsewhere.sqlite".to_string(),
+            ),
+            ("HOME".to_string(), "/home/agent".to_string()),
+        ];
+        apply_anti_halting_recorder_env(
+            &mut env_vars,
+            Some(Path::new("/srv/ah/daemon.sqlite")),
+            "org-7",
+        );
+        let value = |env: &[(String, String)], key: &str| {
+            env.iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(value(&env_vars, "AH_TENANT_ID"), ["org-7"]);
+        assert_eq!(
+            value(&env_vars, "AH_DAEMON_DB_PATH"),
+            ["/srv/ah/daemon.sqlite"]
+        );
+        assert_eq!(value(&env_vars, "HOME"), ["/home/agent"]);
+        let mut postgres_env = vec![(
+            "AH_DAEMON_DB_PATH".to_string(),
+            "/home/op/.ah/daemon.sqlite".to_string(),
+        )];
+        apply_anti_halting_recorder_env(&mut postgres_env, None, "org-7");
+        assert!(
+            value(&postgres_env, "AH_DAEMON_DB_PATH").is_empty(),
+            "never another database than the server's"
+        );
+        assert_eq!(
+            value(&postgres_env, NOTIFICATION_QUEUE_UNAVAILABLE_ENV).len(),
+            1
+        );
+    }
+
     /// Existing bookkeeping fixtures own no OS workload. Keep their original
     /// abort-and-join/Drop assertions while adapting to the cooperative handle:
     /// a cancellation request drops the wrapped future (running its `Drop`
@@ -10508,25 +10774,33 @@ mod tests {
         ));
         std::fs::create_dir_all(log.parent().expect("log parent")).expect("create log directory");
         let _failure_log = M19FailureLog(log.clone());
+        let thread_id = "0199f0a0-1111-7222-8333-444455556666";
         let config = ah_core::AgentLaunchConfig::new_for_fork(
             AgentType::Codex,
             "/workspace/exact-resume".into(),
-            "/workspace/exact-resume/.codex/session.jsonl".into(),
+            format!(
+                "/workspace/exact-resume/.codex/sessions/2026/10/18/\
+                 rollout-2026-10-18T07-05-09-{thread_id}.jsonl"
+            )
+            .into(),
         )
+        .with_resume_identifier(thread_id)
         .with_extra_args(["--model", "gpt-test"]);
 
         let args = resumed_agent_cli_args(&config);
         std::fs::write(&log, format!("agent=codex args={args:?}\n")).expect("write test log");
         assert_eq!(resumed_agent_cli_name(&config.agent_type).unwrap(), "codex");
-        assert_eq!(args.first().map(String::as_str), Some("--"));
+        // `codex resume <uuid>`, after the `--` that hands the rest of the
+        // command line to the native agent: the exact regenerated thread.
         assert_eq!(
-            args.iter().filter(|arg| arg.as_str() == "--session").count(),
-            1
+            args[..3],
+            [
+                "--".to_string(),
+                "resume".to_string(),
+                thread_id.to_string()
+            ]
         );
-        assert!(
-            args.iter().any(|arg| arg == "/workspace/exact-resume/.codex/session.jsonl"),
-            "exact regenerated native session must reach the launched process"
-        );
+        assert!(!args.iter().any(|arg| arg == "--session"), "{args:?}");
         assert!(
             !args.iter().any(|arg| arg == "--cwd"),
             "executor supplies the restored workspace as cwd; native args must not request a second workspace"
@@ -10537,6 +10811,23 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// A dormant session resumes under the agent CLI it was launched with:
+    /// the resume machinery's name-to-type mapping and the relaunch's
+    /// type-to-name mapping agree for every agent with a session writer.
+    #[test]
+    fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
+        for name in [
+            "claude", "codex", "goose", "opencode", "gemini", "qwen", "grok", "agy",
+        ] {
+            let agent_type = crate::resume_machinery::agent_type_for_name(name);
+            assert_eq!(
+                resumed_agent_cli_name(&agent_type).unwrap(),
+                name,
+                "{agent_type:?}"
+            );
+        }
     }
 
     /// A provisioned workspace is handed over to exactly one continuation.
@@ -14466,6 +14757,184 @@ mod tests {
         let inputs = executor.resumed_launch_inputs(&plain_session, &config).await?;
         assert_eq!(inputs.extra_cli_args, resumed_agent_cli_args(&config));
         assert!(inputs.env_remove.is_empty());
+        Ok(())
+    }
+
+    /// What [`parse_codex_launch`] reads back from a launch command line.
+    struct ParsedCodexLaunch {
+        prompt: Option<String>,
+        prompt_file: Option<PathBuf>,
+        non_interactive: bool,
+        native: Vec<String>,
+    }
+
+    /// The direct-launcher command line the executor runs a relaunch with
+    /// (`AgentExecutor::get_agent_command` for an in-place launch: the
+    /// launcher, its baseline flags, the positional prompt, the workspace),
+    /// followed by `extra_cli_args`, parsed by the real `ah` CLI. Returns the
+    /// launcher's prompt, its `--prompt-file`, whether it is non-interactive,
+    /// and the arguments it hands the native agent.
+    fn parse_codex_launch(
+        prompt: &str,
+        extra_cli_args: &[String],
+    ) -> anyhow::Result<ParsedCodexLaunch> {
+        let mut argv = vec![
+            "ah".to_string(),
+            "codex".to_string(),
+            "--no-record".to_string(),
+            "--no-sandbox".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+        ];
+        // An empty prompt is left out (`AgentExecutor::get_agent_command`).
+        if !prompt.is_empty() {
+            argv.push(prompt.to_string());
+        }
+        argv.extend(["--cwd".to_string(), "/workspace/resumed".to_string()]);
+        argv.extend(extra_cli_args.iter().cloned());
+        let parsed = ah_cli::Cli::try_parse_from(&argv)
+            .map_err(|error| anyhow::anyhow!("{argv:?} is refused: {error}"))?;
+        let Some(ah_cli::Commands::Codex(args)) = parsed.command else {
+            anyhow::bail!("{argv:?} is not a codex launch");
+        };
+        Ok(ParsedCodexLaunch {
+            prompt: args.prompt,
+            prompt_file: args.prompt_file,
+            non_interactive: args.common.non_interactive,
+            native: args.extra_args,
+        })
+    }
+
+    /// A relaunch delivers the pending queued turn as its prompt, in the
+    /// session's own output mode: a non-interactive session takes the turn
+    /// and exits as its first launch did (`codex exec resume <uuid> -` with
+    /// the prompt on stdin), an interactive one opens the session with the
+    /// turn submitted. A relaunch with no turn opens the session
+    /// interactively (a non-interactive resume without a prompt refuses to
+    /// start). A turn too large for one argv element travels as a file.
+    #[tokio::test]
+    async fn a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode() -> anyhow::Result<()>
+    {
+        let mut log = crate::sub_session_workspace::tests::TestLog::new("relaunch-pending-turn");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut sessions = Vec::new();
+        for non_interactive in [true, false] {
+            let id = store.create_session(&make_request()).await?.pop().expect("session");
+            let mut internal = store.get_session(&id).await?.expect("session");
+            internal.output = Some(ah_rest_api_contract::OutputConfig {
+                non_interactive,
+                ..ah_rest_api_contract::OutputConfig::default()
+            });
+            store.update_session(&id, &internal).await?;
+            assert_eq!(
+                store.get_session(&id).await?.expect("session").non_interactive(),
+                non_interactive
+            );
+            sessions.push((id, non_interactive));
+        }
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let resumed = |pending_turn: Option<&str>| {
+            let mut config = ah_core::AgentLaunchConfig::for_resumed_fork(
+                AgentType::Codex,
+                "/workspace/resumed".into(),
+                "/workspace/resumed/.codex/sessions/rollout-thread.jsonl".into(),
+                Some("0199f1c2-0000-7000-8000-000000000001".to_string()),
+            );
+            config.pending_turn = pending_turn.map(str::to_string);
+            config
+        };
+        let native = vec![
+            "resume".to_string(),
+            "0199f1c2-0000-7000-8000-000000000001".to_string(),
+        ];
+
+        for (session_id, non_interactive) in &sessions {
+            let config = resumed(Some("the queued turn"));
+            let inputs = executor.resumed_launch_inputs(session_id, &config).await?;
+            log.record(format!("non_interactive={non_interactive}: {inputs:?}"));
+            assert_eq!(inputs.prompt, "the queued turn");
+            let parsed = parse_codex_launch(&inputs.prompt, &inputs.extra_cli_args)?;
+            assert_eq!(parsed.prompt.as_deref(), Some("the queued turn"));
+            assert_eq!(parsed.prompt_file, None);
+            assert_eq!(parsed.non_interactive, *non_interactive);
+            assert_eq!(parsed.native, native);
+
+            let inputs = executor.resumed_launch_inputs(session_id, &resumed(None)).await?;
+            log.record(format!(
+                "no turn, non_interactive={non_interactive}: {inputs:?}"
+            ));
+            assert_eq!(inputs.prompt, "");
+            assert!(
+                !inputs.extra_cli_args.iter().any(|arg| arg == "--non-interactive"),
+                "a relaunch with nothing to deliver opens the session: {inputs:?}"
+            );
+            assert_eq!(
+                inputs.extra_cli_args,
+                resumed_agent_cli_args(&resumed(None))
+            );
+        }
+
+        let (session_id, _) = &sessions[0];
+        let large = "x".repeat(PROMPT_ARGV_LIMIT_BYTES + 1);
+        let inputs = executor.resumed_launch_inputs(session_id, &resumed(Some(&large))).await?;
+        assert_eq!(inputs.prompt, "");
+        let parsed = parse_codex_launch(&inputs.prompt, &inputs.extra_cli_args)?;
+        assert_eq!(parsed.prompt, None);
+        let prompt_file = parsed.prompt_file.expect("a large turn travels as a file");
+        assert_eq!(std::fs::read_to_string(&prompt_file)?, large);
+        assert!(parsed.non_interactive);
+        assert_eq!(parsed.native, native);
+        let _ = std::fs::remove_file(&prompt_file);
+        Ok(())
+    }
+
+    /// A session branch's child is launched in resume mode over the session
+    /// its branch seeded: its first launch gains the agent's resume
+    /// environment (its workspace as HOME, `CODEX_HOME`) and the native resume
+    /// arguments after the `--` that ends the launcher's options, appended
+    /// after every launcher flag the launch built, and its task prompt (the
+    /// injected message) stays the launch prompt.
+    #[test]
+    fn a_branch_child_launch_resumes_its_seeded_session() -> anyhow::Result<()> {
+        let resume = ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::Codex,
+            "/workspace/branch".into(),
+            "/workspace/branch/.codex/sessions/rollout-thread.jsonl".into(),
+            Some("0199f1c2-0000-7000-8000-000000000002".to_string()),
+        );
+        let mut env_vars = vec![
+            ("HOME".to_string(), "/home/operator".to_string()),
+            (
+                "CODEX_HOME".to_string(),
+                "/home/operator/.codex".to_string(),
+            ),
+            ("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()),
+        ];
+        let mut extra_cli_args = vec![
+            "--non-interactive".to_string(),
+            "--fs-snapshots".to_string(),
+            "disable".to_string(),
+        ];
+
+        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+
+        let value = |key: &str| {
+            let values: Vec<_> =
+                env_vars.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect();
+            assert_eq!(values.len(), 1, "{key} is set once: {env_vars:?}");
+            values[0].to_string()
+        };
+        assert_eq!(value("HOME"), "/workspace/branch");
+        assert_eq!(value("CODEX_HOME"), "/workspace/branch/.codex");
+        assert_eq!(value("AH_TASK_MANAGER_DIRECT_SOCKET"), "1");
+        let parsed = parse_codex_launch("continue from the branch", &extra_cli_args)?;
+        assert_eq!(parsed.prompt.as_deref(), Some("continue from the branch"));
+        assert!(parsed.non_interactive);
+        assert_eq!(
+            parsed.native,
+            ["resume", "0199f1c2-0000-7000-8000-000000000002"].map(str::to_string)
+        );
         Ok(())
     }
 

@@ -37,8 +37,28 @@ function campaignPlans(): string[] {
     .sort();
 }
 
+/**
+ * Hand the worker's event loop a turn.
+ *
+ * Vitest's worker reports progress to the main process over birpc, whose
+ * timeout is a hardcoded 60 s (`DEFAULT_TIMEOUT` in birpc; neither the
+ * threads nor the forks pool passes an override, so no vitest config option
+ * reaches it). The worker can only read that call's reply when its event
+ * loop turns, and `await`ing an already-resolved promise drains microtasks
+ * without ever reaching the poll phase. Parsing fifty 100-500 KB plans in
+ * one synchronous loop therefore blocks past the timeout, and the suite
+ * fails the job with `[vitest-worker]: Timeout calling "onTaskUpdate"` while
+ * every assertion in it passes -- 60 passed, exit code 1. A `setTimeout` is
+ * a macrotask, so awaiting one does reach the poll phase and lets the reply
+ * land; that alone turns the run green, measured.
+ */
+const yieldToEventLoop = (): Promise<void> =>
+  new Promise(resolve => {
+    setTimeout(resolve, 0);
+  });
+
 describe('plans of production size', () => {
-  it('parses every .milestones.org in milestones', () => {
+  it('parses every .milestones.org in milestones', async () => {
     const plans = campaignPlans();
     // Guard the guard: a glob that silently matched nothing would make every
     // assertion below vacuous.
@@ -46,6 +66,7 @@ describe('plans of production size', () => {
 
     const failures: string[] = [];
     for (const name of plans) {
+      await yieldToEventLoop();
       const content = fs.readFileSync(path.join(MILESTONES_DIR, name), 'utf-8');
       try {
         const plan = parseStatusFile(content, { requireProseSections: false });
@@ -102,7 +123,7 @@ describe('plans of production size', () => {
 });
 
 describe('equivalence with the upstream org parser', () => {
-  it('produces byte-identical ASTs wherever orga can still produce one', () => {
+  it('produces byte-identical ASTs wherever orga can still produce one', async () => {
     // This is what licenses the rewrite: the driver is a mechanical
     // de-recursion of orga's own state machine and the chunking splits only
     // where org itself allows a section to start, so on every file orga can
@@ -111,6 +132,7 @@ describe('equivalence with the upstream org parser', () => {
     const differences: string[] = [];
 
     for (const name of campaignPlans()) {
+      await yieldToEventLoop();
       const content = fs.readFileSync(path.join(MILESTONES_DIR, name), 'utf-8');
       let expected: unknown;
       try {

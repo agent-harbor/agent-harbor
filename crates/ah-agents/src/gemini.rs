@@ -9,8 +9,6 @@ use crate::{binary_resolver, binary_resolver::ResolvedBinarySource};
 use ah_domain_types::OutputFormat;
 use async_trait::async_trait;
 use regex::Regex;
-#[cfg(not(windows))]
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt as _;
 use tokio::process::Command;
@@ -773,38 +771,11 @@ fn wrap_command_with_prompt_stdin(original: Command, prompt_file: &Path) -> Comm
 
     #[cfg(not(windows))]
     {
-        let program = original.as_std().get_program().to_os_string();
-        let args: Vec<OsString> =
-            original.as_std().get_args().map(|arg| arg.to_os_string()).collect();
-        let current_dir = original.as_std().get_current_dir().map(PathBuf::from);
-        let envs: Vec<(OsString, Option<OsString>)> = original
-            .as_std()
-            .get_envs()
-            .map(|(key, value)| (key.to_os_string(), value.map(|value| value.to_os_string())))
-            .collect();
-
-        let mut wrapped = Command::new("sh");
-        if let Some(current_dir) = current_dir {
-            wrapped.current_dir(current_dir);
-        }
-        for (key, value) in envs {
-            if let Some(value) = value {
-                wrapped.env(key, value);
-            } else {
-                wrapped.env_remove(key);
-            }
-        }
-
-        wrapped
-            .arg("-c")
-            .arg(
-                r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "$@" < "$prompt_file"; status=$?; exit "$status""#,
-            )
-            .arg("ah-gemini-stdin-prompt")
-            .arg(prompt_file)
-            .arg(program)
-            .args(args);
-        wrapped
+        crate::prompt_stdin::wrap_command_with_prompt_stdin_shell(
+            original,
+            prompt_file,
+            "ah-gemini-stdin-prompt",
+        )
     }
 }
 

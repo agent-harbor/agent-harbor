@@ -562,8 +562,11 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =17fd577014d33b239d2de650035aaca6e63d49f3=.
-      (2026-10-17: the gitlink moves to =17fd577= (M26 unit 9), on top of
+      reviewed platform commit =c01eea2524e4d4e09ca2455b9d16348cfea5440e=.
+      (2026-10-18: the gitlink moves to =c01eea2=, the platform lock refresh
+      for the 0.6.13 version bump, on top of =d2cbd7e=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-17: the gitlink had moved to =17fd577= (M26 unit 9), on top of
       =00a2fb3=; the lock and the three contract oracles had already moved
       to it, and this record now moves with them.)
       (2026-10-17: the gitlink had moved to =00a2fb3=, which merges
@@ -580,6 +583,20 @@
       The lock and the three contract oracles had followed the gitlink
       through =e3f2e30= and =e63cac0= to =d892377= while this record still
       named =4b120aa=; it now moves with them.)
+      (2026-10-17: this record had been left on =5316eb4= through five
+      gitlink moves -- =8c2e165= (M26 unit 4), =6f57659= (the held
+      =execution_contracts= posture test), =1abbc5a= (M26 unit 5),
+      =4cd5d48= (the =ah lint= coverage correction) and =8ad881e9= (the
+      =executor_credential_grants= posture test) -- because
+      =scripts/hooks/check-platform-pin-agreement.py= guards the five
+      places its docstring lists and this record is a sixth it never read.
+      The review of =8ad881e9= itself is not missing: =378bcbd83= performed
+      it, reporting =narHash sha256-Hsqzs4R4JEcxqaJCKydHrm3v9+lFWkXL8aixP88B4Bk==
+      and =lastModified 1792102690=, which are what =flake.lock= carries, and
+      establishing that its relation is created by
+      =crates/ah-local-db/migrations/20261015000003_executor_credential_grants.up.sql=
+      and referenced by thirteen files outside the submodule. Only this
+      record lagged, so only this record moves; the guard now reads it too.)
       (2026-10-16: the gitlink had moved to =4b120aa=, which releases the
       =execution_contracts= posture test (WA5) on top of platform agents at
       =b6346c1=; the lock, the three contract oracles and this record move
@@ -744,7 +761,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-srHHDT8agPGkSb7LLmMED5wUnUdg64O4h2UG0kpJktE== with lastModified =1792231921=.
+      reviewed platform lock NAR =sha256-0CFo/HIcmQBR5kApDPqovn6n8ksV8ka8CrPhRyXKSnU== with lastModified =1792308305=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

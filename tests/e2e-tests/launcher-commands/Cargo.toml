@@ -50,6 +50,11 @@ name = "launcher_empty_start"
 path = "tests/launcher_empty_start.rs"
 harness = true
 
+[[test]]
+name = "launcher_acp_recorded_route"
+path = "tests/launcher_acp_recorded_route.rs"
+harness = true
+
 [dependencies]
 ah-test-paths = { workspace = true }
 anyhow = { workspace = true }

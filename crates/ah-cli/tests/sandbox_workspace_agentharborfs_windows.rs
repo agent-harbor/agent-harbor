@@ -8794,11 +8794,11 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 // measured how far today's sandbox is from that with `workspace_link_probe`,
 // and recorded the gaps as issues:
 //
-//  * `issues/2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed.md`
+//  * issue `2026-10-03-symbolic-links-created-in-the-workspace-cannot-be-followed`, fixed in `fd684f8368`
 //    (closed by M2)
-//  * `issues/2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host.md`
+//  * issue `2026-10-03-a-junction-created-in-the-workspace-writes-through-to-the-host`, fixed in `fd684f8368`
 //    (closed by M2)
-//  * `issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`
+//  * issue `2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points`, fixed in `8fc2cbcb10`
 //    (closed by M4)
 //
 // M3 extended the probe (listings, `FSCTL_DELETE_REPARSE_POINT`, blacklisted
@@ -8806,11 +8806,11 @@ Write-Output 'OVERRIDE_PROBE_DONE'
 // workspace / blacklist / a read-only directory) and closed the gaps it
 // recorded, all with these tests (each failed on the pre-M3 tree):
 //
-//  * `issues/2026-10-03-directory-listings-in-the-sandbox-report-links-as-plain-entries.md`
-//  * `issues/2026-10-03-fsctl-delete-reparse-point-does-not-remove-a-link-in-the-sandbox.md`
-//  * `issues/2026-10-03-a-link-target-spelled-with-8-3-short-names-is-compared-in-that-spelling.md`
-//  * `issues/2026-10-03-a-link-in-the-workspace-reads-a-blacklisted-file-from-the-host.md`
-//  * `issues/2026-10-03-a-junction-in-a-carve-out-writes-to-a-read-only-host-directory.md`
+//  * issue `2026-10-03-directory-listings-in-the-sandbox-report-links-as-plain-entries`, fixed in `4484bfc305`
+//  * issue `2026-10-03-fsctl-delete-reparse-point-does-not-remove-a-link-in-the-sandbox`, fixed in `4484bfc305`
+//  * issue `2026-10-03-a-link-target-spelled-with-8-3-short-names-is-compared-in-that-spelling`, fixed in `4484bfc305`
+//  * issue `2026-10-03-a-link-in-the-workspace-reads-a-blacklisted-file-from-the-host`, fixed in `4484bfc305`
+//  * issue `2026-10-03-a-junction-in-a-carve-out-writes-to-a-read-only-host-directory`, fixed in `4484bfc305`
 //
 // The tests that share one run of the probe matrix:
 //
@@ -9321,7 +9321,7 @@ const LINK_PROBE_KNOWN_TODAY: &[(&str, &str)] = &[
 /// symbolic link was created but could not be inspected (`_ATTRS` `ERR:5` or
 /// `reparse=false`, `_GETREPARSE` `ERR:5` / `ERR:1`) — measured on `agents` @
 /// 4484bfc30 (2026-10-03), closed by M4
-/// (`issues/2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points.md`,
+/// (issue `2026-10-03-the-winfsp-adapter-cannot-create-or-follow-reparse-points`, fixed in `8fc2cbcb10`,
 /// deleted with the fix).  With the map off the carve-out is the host volume,
 /// and the cells were already these (M3).
 const LINK_PROBE_CARVEOUT_KNOWN_TODAY: &[(&str, &str)] = &[
@@ -10414,11 +10414,11 @@ fn reported_volume_flags(
 /// reads the letter's definition said so: `QueryDosDevice("C:")` answered
 /// `\Device\HarddiskVolumeN\…\agentharborfs\branches\<id>` instead of
 /// `\Device\HarddiskVolumeN`
-/// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`).
+/// (issue `2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox`, fixed in `1b5138cd13`).
 /// Until 2026-10-05 every API that asks the volume about itself was answered
 /// by the AgentHarborFS stack: on the WinFsp volume, file system
 /// `AgentHarborFS`, one serial number for every drive and a fixed 1 GiB disk
-/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`,
+/// (issue `2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size`, fixed in `838b6c5efd`,
 /// closed by this test's commit).
 ///
 /// For the workspace's drive and, when the machine has one, a second drive
@@ -10721,7 +10721,7 @@ fn identity_pair<'a>(
 /// file index 0 for every object it served, so every file in a carve-out, a
 /// read-only directory or (on the WinFsp transport) the workspace was the
 /// same file
-/// (`issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`,
+/// (issue `2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object`, fixed in `9f1dbaff95`,
 /// closed by this test's commit).
 ///
 /// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
@@ -10760,7 +10760,7 @@ fn identity_pair<'a>(
 ///    open copies it, names the host object both names still share. Until
 ///    this test's commit every workspace listing `FileId` was 0 and every
 ///    handle reported its backstore copy's index
-///    (`issues/2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry.md`,
+///    (issue `2026-10-05-a-workspace-directory-listing-reports-file-id-0-for-every-entry`, fixed in `aab70be626`,
 ///    closed by that commit).
 #[test]
 fn e2e_windows_sandbox_file_identity_is_the_objects() {
@@ -11129,7 +11129,7 @@ const HANDOFF_CLASSES: [&str; 3] = ["INFO", "ID128", "INTERNAL"];
 /// identity of the file's copy in the backstore, which is what the handle is
 /// on. Until this test's commit an inherited or duplicated handle reported the
 /// copy's
-/// (`issues/2026-10-06-a-handle-passed-to-another-process-reports-its-backstore-copys-identity.md`,
+/// (issue `2026-10-06-a-handle-passed-to-another-process-reports-its-backstore-copys-identity`, fixed in `435b25d276`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_passed_handle_reports_its_owners_identity() {
@@ -11300,7 +11300,7 @@ const LINK_HANDOFF_CLASSES: [&str; 7] =
 /// before the session every holder must read what the same probe reads on
 /// the host. Until this test's commit the receivers saw a plain object (the
 /// empty placeholder the handle is on: `10:0` for the junction)
-/// (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`,
+/// (issue `2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process`, fixed in `2ad4c076a5`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_link_opened_as_itself_is_the_link_in_every_process_it_is_passed_to() {
@@ -11516,7 +11516,7 @@ const HANDOFF_MOVE_FILES: [&str; 11] = [
 ///  * moves a handle marked for deletion the same way (`MD`): the name reads
 ///    as delete-pending while the child holds it (`_HELD`, `ERROR_ACCESS_DENIED`
 ///    as on the host — compared since the commit that closed
-///    `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`),
+///    issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`),
 ///    and the file is gone once the child has closed it;
 ///  * moves a handle within the process: the moved handle keeps the owner's
 ///    identity;
@@ -11533,12 +11533,12 @@ const HANDOFF_MOVE_FILES: [&str; 11] = [
 /// reported the workspace file's identity and final path and a rename
 /// through it renamed the workspace file, and a file opened at the value of
 /// a closed duplicate's first handle was registered as the duplicate's file
-/// (`issues/2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map.md`,
+/// (issue `2026-10-06-a-handle-moved-away-with-duplicate-close-source-stays-in-the-shims-handle-map`, fixed in `2873ec5119`,
 /// closed by that commit). Until the `NtDuplicateObject` cases' commit the
 /// same moves through `NtDuplicateObject` did all of that, its child read the
 /// backstore copy's identity, and a copy made with it within the process read
 /// the backstore copy's identity: 24 violations on 9d939c3f7
-/// (`issues/2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map.md`,
+/// (issue `2026-10-06-a-handle-moved-away-with-ntduplicateobject-stays-in-the-shims-handle-map`, fixed in `a755c24c41`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
@@ -11580,7 +11580,7 @@ fn e2e_windows_sandbox_a_handle_given_up_leaves_nothing_at_its_value() {
     // — the name while the child holds the moved handle with its delete
     // pending — read as delete-pending (`ERROR_ACCESS_DENIED`) since the
     // commit that closed
-    // `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`
+    // issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`
     // (present before).
     const AS_ON_THE_HOST: [&str; 13] = [
         "MOVE_MV_RENAME",
@@ -11827,7 +11827,7 @@ fn handoff_delete_cases() -> Vec<(String, String, bool)> {
 /// host run of the probe on identical objects — a name the host reports
 /// delete-pending while it is held (`ERROR_ACCESS_DENIED`, a disposition set
 /// and not yet complete) included since the commit that closed
-/// `issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`
+/// issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`
 /// (16 such reads per transport reported the object present before it).
 ///
 /// Until this test's commit the delete was state of the owner's shim alone:
@@ -11837,7 +11837,7 @@ fn handoff_delete_cases() -> Vec<(String, String, bool)> {
 /// child did not reach the owner, whose close deleted the object — 46
 /// violations on each transport at a755c24c4, 16 of them the delete-pending
 /// reads excluded above
-/// (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`,
+/// (issue `2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost`, fixed in `918608689a`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_delete_pending_on_a_passed_handle_completes_at_its_last_close() {
@@ -12093,14 +12093,14 @@ fn delete_pending_cases() -> Vec<(String, String, bool, PendingAtRead)> {
 /// rename through the handle that holds it moved it, and an open of a
 /// delete-pending directory failed `ERROR_IO_DEVICE` — 82 of the 290 results
 /// compared differed on each transport at 918608689
-/// (`issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`,
+/// (issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`,
 /// closed by that commit). Until 2026-10-08 a delete marked through one open
 /// completed at that open's last close (`FILE_FLAG_DELETE_ON_CLOSE`: the name
 /// went while another open held the object) or was lost (a disposition: the
 /// name read as present, and stayed once every handle was closed) — 235 of
 /// the 651 results compared differed on each transport at 0429f1e5b, all in
 /// the 20 cases another open holds
-/// (`issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`,
+/// (issue `2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object`, fixed in `fd8c6ddce3`,
 /// closed by that change).
 #[test]
 fn e2e_windows_sandbox_a_delete_pending_workspace_object_reads_as_on_the_host() {
@@ -12626,7 +12626,7 @@ fn e2e_windows_winfsp_an_open_keeps_its_object_once_its_name_is_taken_as_on_the_
 /// The host workspace is unchanged afterwards. Until this test's commit the
 /// file behind a link was copied up a second time under the link's path and
 /// the copies diverged, and the link was not reported as one
-/// (`issues/2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch.md`,
+/// (issue `2026-10-05-a-link-already-in-the-workspace-is-not-followed-in-the-branch`, fixed in `b079d924c5`,
 /// closed by this test's commit).
 #[test]
 fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch() {
@@ -12879,7 +12879,7 @@ fn e2e_windows_sandbox_a_link_already_in_the_workspace_is_followed_in_the_branch
 /// passed it to the kernel on the directory's empty backstore object), and a
 /// `FILE_DELETE_ON_CLOSE` open removed nothing (the daemon's open of the
 /// object does not carry the flag), so `hd\on-close` survived its close
-/// (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`,
+/// (issue `2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted`, fixed in `63da55ebab`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
@@ -13141,7 +13141,7 @@ fn e2e_windows_sandbox_a_workspace_directory_is_removed_only_when_empty() {
 /// exclusive create failed `ERROR_FILE_EXISTS` /
 /// `STATUS_OBJECT_NAME_COLLISION`, and MSYS2 listed and `test -d`'d a
 /// directory it had removed
-/// (`issues/2026-10-06-opening-a-removed-workspace-directory-brings-it-back.md`,
+/// (issue `2026-10-06-opening-a-removed-workspace-directory-brings-it-back`, fixed in `edbb6283a3`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
@@ -13446,8 +13446,8 @@ fn e2e_windows_sandbox_a_removed_workspace_object_stays_removed() {
 /// empty, and a renamed workspace file stayed readable under its old name
 /// only. Measured on `origin/agents` edbb6283a: 33 of the cells differed
 /// from the host on each transport, the same 33 on both
-/// (`issues/2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target.md`,
-/// `issues/2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name.md`,
+/// (issue `2026-10-06-a-directory-made-over-a-removed-host-link-lists-the-links-target`, fixed in `4989e26d95`,
+/// issue `2026-10-07-renaming-a-workspace-directory-or-file-leaves-it-at-its-old-name`, fixed in `4989e26d95`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
@@ -13790,7 +13790,7 @@ fn e2e_windows_sandbox_a_name_taken_from_the_workspace_is_a_new_object() {
 /// below a missing directory `ERR:2`; and `CreateFileW(CREATE_NEW)` /
 /// `NtCreateFile(FILE_CREATE)` below a missing directory inside one the
 /// session made *succeeded*, making the missing directory in the backstore
-/// (`issues/2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found.md`,
+/// (issue `2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found`, fixed in `9d939c3f7f`,
 /// closed by this test's commit).
 #[test]
 fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
@@ -14023,7 +14023,7 @@ fn e2e_windows_sandbox_a_missing_path_is_told_from_a_missing_name() {
 /// `cmd.exe` could start (`STATUS_DLL_NOT_FOUND`, `0xC0000135`).
 ///
 /// Measured here, in the rows the issue measured
-/// (`issues/2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process.md`,
+/// (issue `2026-10-03-a-sandbox-whose-roots-span-two-drives-cannot-start-any-process`, fixed in `6821df5c77`,
 /// closed by this test's commit):
 ///
 ///  * the workspace on the suite's drive, a carve-out and a blacklist root on
@@ -14357,7 +14357,7 @@ fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Opti
 /// WinFsp adapter as `Open` followed by `Overwrite`. The adapter implemented
 /// no `Overwrite`, so every such open of a file it served failed
 /// `ERROR_INVALID_FUNCTION` ("Incorrect function.")
-/// (`issues/2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function.md`,
+/// (issue `2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function`, fixed in `73213bebfe`,
 /// closed by this test's commit).
 ///
 /// On the interpose transport (§ 5.8 map on) and the WinFsp transport, the
@@ -14387,7 +14387,7 @@ fn host_cmd_echo_into(cmd_exe: &std::path::Path, file: &std::path::Path) -> Opti
 /// `FILE_ATTRIBUTE_ARCHIVE` and a workspace object `FILE_ATTRIBUTE_NORMAL`
 /// whatever the file's were, and a hidden workspace file was replaced by an
 /// open that did not name it hidden, which the host refuses
-/// (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+/// (issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`).
 ///
 /// Measured before the fix (9f1dbaff9, both transports): in the
 /// carve-out `CREATE_ALWAYS` and `cmd`'s `>` failed `ERROR_INVALID_FUNCTION`
@@ -14659,7 +14659,7 @@ fn open_case_file(how: &str, state: &str) -> String {
 /// reported `FILE_OPENED`, a successful `CreateFileW` left the last-error
 /// value 0, never `ERROR_ALREADY_EXISTS` (the shim set none), and
 /// `CREATE_NEW` of an existing file failed 183 instead of 80
-/// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`,
+/// (issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`,
 /// closed by this test's commit); in the carve-out an exclusive create of
 /// an existing file (`CREATE_NEW`, `FILE_CREATE`) succeeded (0,
 /// `FILE_CREATED`): the WinFsp adapter's `Create` opened it truncated.
@@ -14845,7 +14845,7 @@ const CRT_OPEN_ENTRIES: [&str; 8] = [
 /// to the daemon by a route of their own, which reported a missing parent as
 /// `errno` 65538 (the wire-only `PATH_NOT_FOUND_ERRNO`) and set neither
 /// `_doserrno` nor the last-error value
-/// (`issues/2026-10-07-a-workspace-directory-made-through-msvcrt-mkdir-reports-a-wire-only-errno.org`,
+/// (issue `2026-10-07-a-workspace-directory-made-through-msvcrt-mkdir-reports-a-wire-only-errno`, fixed in `a484de5629`,
 /// closed by the commit that removed them; 6 cells per transport).
 ///
 /// Until this test's commit msvcrt.dll's `_open` and `_wopen` reached the
@@ -14854,7 +14854,7 @@ const CRT_OPEN_ENTRIES: [&str; 8] = [
 /// dropped `_O_SHORT_LIVED`, opened a directory, set neither `_doserrno` nor
 /// the last-error value, and gave a missing directory the wire-only errno
 /// `0x10002`
-/// (`issues/2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity.md`,
+/// (issue `2026-10-06-a-workspace-file-opened-through-msvcrt-reports-its-backstore-copys-identity`, fixed in `02611dea4f`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_crt_open_is_the_open_it_makes_on_the_host() {
@@ -15078,7 +15078,7 @@ fn crt_known_gap(rest: &str) -> Option<&'static str> {
 /// `dwSize` smaller than the structure; and a new file created naming
 /// `FILE_ATTRIBUTE_NOT_CONTENT_INDEXED` got it through either API, which
 /// NTFS does not give at creation — 12 cells per transport
-/// (`issues/2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes.org`,
+/// (issue `2026-10-07-a-workspace-file-created-through-createfile2-loses-its-attributes`, fixed in `a484de5629`,
 /// closed by that commit).
 #[test]
 fn e2e_windows_sandbox_a_createfile2_open_does_what_its_parameters_ask() {
@@ -15436,7 +15436,7 @@ fn unchanged_class_answer<'a>(
 ///    (§ 5.2).
 ///
 /// Measured before the fix: see
-/// `issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`,
+/// issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`,
 /// closed by this test's commit.
 #[test]
 fn e2e_windows_sandbox_files_report_and_keep_their_attributes() {
@@ -15642,10 +15642,10 @@ fn overlay_cache_open_matrix(key: &str, dir: &str) -> Vec<String> {
 /// (`OPEN_ALWAYS`, `FILE_OPEN_IF`) or failed with an I/O error
 /// (`OPEN_EXISTING`, `TRUNCATE_EXISTING`, `FILE_OPEN`, `FILE_OVERWRITE`; 1359
 /// / `0xc00000e5`), and a missing file was an I/O error rather than not found
-/// (`issues/2026-10-06-a-write-open-of-an-overlay-cache-file-loses-its-host-content.md`);
+/// (issue `2026-10-06-a-write-open-of-an-overlay-cache-file-loses-its-host-content`, fixed in `5ccc30eed1`);
 /// an exclusive create (`CREATE_NEW`, `FILE_CREATE`) of a missing file failed
 /// and of one the session had written succeeded instead of colliding
-/// (`issues/2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing.md`).
+/// (issue `2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing`, fixed in `5ccc30eed1`).
 /// Both issues are closed by this test's commit.
 #[test]
 fn e2e_windows_sandbox_an_overlay_cache_open_behaves_as_on_the_host() {
@@ -16911,7 +16911,7 @@ fn workspace_entries(
 /// file, a file onto a directory's name failed `ERROR_ACCESS_DENIED` where
 /// the host collides, a directory onto a file failed `ERROR_DIRECTORY`
 /// (267), and a case-only rename left a file unreadable
-/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`,
+/// (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`,
 /// closed by this test's commit).
 #[test]
 fn e2e_windows_sandbox_a_rename_replaces_only_as_on_the_host() {

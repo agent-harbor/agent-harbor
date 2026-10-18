@@ -26,18 +26,25 @@
 //! `scheduled_tasks.json` is never written. With `--dry-run` the prompt file
 //! is not written either: a dry run writes nothing.
 //!
-//! Seam for the last milestone of the plan
-//! (`milestones/Native-Session-Migration.milestones.org`): M5 (R5
-//! `--verify`). `--verify` is refused with a "not implemented yet" error,
-//! before anything is read or written, until it runs `claude -p --resume
-//! <id> --fork-session --no-session-persistence <probe>` against the
-//! installed file.
+//! Verification (R5 `--verify`). Before installing, the exact bytes to be
+//! installed are resumed by the installed `claude` with
+//! `claude -p --resume <id> --fork-session --no-session-persistence <probe>`
+//! ([`session_verify::verify_claude_resume`]): from a temporary copy of the
+//! store, in the session's working directory, with the model endpoint
+//! pointed at a loopback endpoint in ah, so nothing reaches a model and the
+//! operator's Claude Code state is untouched. It passes when `claude` exits
+//! successfully and the request it built carries the session's first and
+//! last message. A failed verification installs nothing. With `--dry-run`
+//! the planned bytes are verified the same way and nothing is installed.
+//! After a real install, the installed file is read back and must be
+//! byte-identical to the verified bytes.
 
 use std::path::{Path, PathBuf};
 
 use ah_agents::agy_session::live_source::{self as agy_live_source, AgyLiveHolder};
 use ah_agents::agy_session::source::AgyDataRoots;
 use ah_agents::claude_code::session_store::{self, ClaudeSessionStore};
+use ah_agents::claude_code::session_verify::{self, ClaudeVerifyReport, ClaudeVerifyRequest};
 use ah_agents::session_identity::{self, ResolvedIdentity};
 use ah_agents::session_live_state;
 use anyhow::{Context, Result, bail};
@@ -75,11 +82,19 @@ pub struct SessionMigrateArgs {
     /// writing anything.
     #[arg(long = "dry-run")]
     pub dry_run: bool,
-    /// Check that the target agent loads the installed session by running it
-    /// non-interactively without persisting anything (Claude Code:
-    /// `claude -p --resume <id> --fork-session --no-session-persistence`).
-    /// This sends the session to the model and MAY COST MODEL TOKENS on a
-    /// large session. Not implemented yet: the command refuses it.
+    /// Before installing, check that the target agent loads the session with
+    /// its whole history by running it non-interactively without persisting
+    /// anything (Claude Code: `claude -p --resume <id> --fork-session
+    /// --no-session-persistence <probe>`, in the session's working directory,
+    /// from a temporary copy of the store). ah points claude's model endpoint
+    /// at a loopback endpoint of its own, which answers with a fixed reply,
+    /// and refuses every other destination through a blocking proxy, so
+    /// nothing is sent to a model. It refuses to run when administrator-managed
+    /// Claude Code settings could route claude elsewhere; only managed
+    /// settings ah cannot read (such as a Windows registry policy that also
+    /// sets a proxy) could still do so, and then verification fails and MAY
+    /// COST MODEL TOKENS there. A failed verification installs nothing. Works
+    /// with --dry-run.
     #[arg(long = "verify")]
     pub verify: bool,
     /// Also write the re-arm prompt (what to re-create of the source's
@@ -90,7 +105,8 @@ pub struct SessionMigrateArgs {
     pub rearm_prompt_file: Option<PathBuf>,
     /// Agent version to stamp in the installed session. Defaults to the
     /// installed agent's version (Claude Code: `claude --version` of the
-    /// first claude on PATH, the one the printed resume command runs).
+    /// first claude on PATH, the one the printed resume command runs; Codex:
+    /// `codex --version` likewise).
     #[arg(long = "target-version", value_name = "VERSION")]
     pub target_version: Option<String>,
 }
@@ -136,6 +152,9 @@ pub struct SessionMigrateResult {
     pub rearm_prompt_file: Option<RearmPromptFileReport>,
     /// R6: whether the source is still live. `None` means not checked.
     pub live_source: Option<LiveSourceReport>,
+    /// R5 `--verify`: how the target agent loaded the session. `None` when
+    /// `--verify` was not given (a failed verification is an error).
+    pub verification: Option<ClaudeVerifyReport>,
     /// The conversion: session ID, cwd, identity sources, fidelity (R8),
     /// target version, checksum. `output` equals `installed_path`.
     #[serde(flatten)]
@@ -184,6 +203,23 @@ impl InstallTarget {
         }
     }
 
+    /// R5 `--verify`: the target agent resumes `bytes` with their whole
+    /// history.
+    async fn verify(
+        &self,
+        identity: &ResolvedIdentity,
+        bytes: &[u8],
+    ) -> Result<ClaudeVerifyReport> {
+        match self {
+            Self::ClaudeCode(_) => Ok(session_verify::verify_claude_resume(ClaudeVerifyRequest {
+                session_bytes: bytes,
+                session_id: &identity.session_id,
+                cwd: required_cwd(identity)?,
+            })
+            .await?),
+        }
+    }
+
     /// The command that resumes the installed session, with R7's re-arm
     /// prompt appended when there is one.
     fn resume_command(
@@ -223,7 +259,6 @@ impl SessionMigrateArgs {
 
     /// Migrate and install (or, with `--dry-run`, only plan) the session.
     pub async fn migrate(&self) -> Result<SessionMigrateResult> {
-        self.refuse_unimplemented_flags()?;
         let target = InstallTarget::for_agent(self.to)?;
         self.check_rearm_prompt_file()?;
 
@@ -280,11 +315,46 @@ impl SessionMigrateArgs {
             _ => None,
         };
 
+        // R5 --verify: before installing, so a session that does not load is
+        // never installed.
+        let verification = if self.verify {
+            let report = target.verify(&prepared.identity, &prepared.content.bytes).await.map_err(
+                |err| {
+                    anyhow::anyhow!(
+                        "--verify failed: {err:#}. Nothing was installed{}",
+                        if self.dry_run {
+                            " (dry run)"
+                        } else {
+                            "; migrate without --verify to install it anyway"
+                        }
+                    )
+                },
+            )?;
+            Some(report)
+        } else {
+            None
+        };
+
         let installed_path = if self.dry_run {
             planned_path
         } else {
             target.install(&prepared.identity, &prepared.content.bytes)?
         };
+        if verification.is_some() && !self.dry_run {
+            let installed = std::fs::read(&installed_path).with_context(|| {
+                format!(
+                    "reading back the installed session {}",
+                    installed_path.display()
+                )
+            })?;
+            if installed != prepared.content.bytes {
+                bail!(
+                    "the installed session {} differs from the verified bytes; it was not \
+                     verified",
+                    installed_path.display()
+                );
+            }
+        }
         print_identity_warnings(&prepared.identity);
 
         let rearm_prompt_file = match &self.rearm_prompt_file {
@@ -319,6 +389,7 @@ impl SessionMigrateArgs {
             rearm_prompt,
             rearm_prompt_file,
             live_source,
+            verification,
             conversion: prepared.into_result(installed_path),
         })
     }
@@ -383,21 +454,6 @@ impl SessionMigrateArgs {
             stale_presence_locks: report.stale_presence_locks,
             warning: report.warning,
         }
-    }
-
-    /// `--verify` (M5) is part of the interface but not implemented yet.
-    /// Accepting and ignoring it would tell the operator something was
-    /// checked when it was not.
-    fn refuse_unimplemented_flags(&self) -> Result<()> {
-        if self.verify {
-            bail!(
-                "--verify is not implemented yet (Native-Session-Migration milestone M5); nothing \
-                 was migrated. Migrate without it, then check the session by hand with \
-                 `claude -p --resume <session-id> --fork-session --no-session-persistence \
-                 '<probe>'` run in the session's working directory (this may cost model tokens)"
-            );
-        }
-        Ok(())
     }
 }
 
@@ -498,6 +554,31 @@ pub fn format_migrate_result(result: &SessionMigrateResult) -> String {
             (Some(_), Some(file)) => format!(
                 "prompt appended to the resume command below; {} not written (dry run)",
                 file.path.display()
+            ),
+        },
+    );
+    line(
+        "Verified:",
+        match &result.verification {
+            None => "not checked (--verify resumes it with the installed claude first)".to_string(),
+            Some(report) => format!(
+                "yes: {}{} resumed {} with {} and sent its first and last message (nothing was \
+                 sent to a model)",
+                report.claude_binary.display(),
+                report
+                    .claude_version
+                    .as_ref()
+                    .map(|version| format!(" {version}"))
+                    .unwrap_or_default(),
+                if result.dry_run {
+                    "the planned session"
+                } else {
+                    "the session before it was installed"
+                },
+                match report.loaded.history_messages {
+                    Some(count) => format!("{count} history message(s)"),
+                    None => "its history".to_string(),
+                },
             ),
         },
     );

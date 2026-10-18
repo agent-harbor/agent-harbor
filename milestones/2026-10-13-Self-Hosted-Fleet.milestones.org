@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M5 session commands authenticate to OSS servers; desktop interface M13-M17 after the session commands
-  :last_updated: 2026-10-17
-  :current_milestone: M5
+  :next_steps: M7 credentials on every executor; desktop interface M13-M17
+  :last_updated: 2026-10-18
+  :current_milestone: M7
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
 
@@ -87,7 +87,7 @@
     - crates/ah-cli/src/login/mod.rs - resolve_login_target, catalog-name resolution, --api-key-file
 
 *** Outstanding Tasks
-    - [ ] The CLI does not yet renew a stored OSS session through the refresh_token grant (its existing refresh path calls the hosted platform's /api/v1/auth/refresh); re-running ah login re-exchanges the key. Scheduled as an M5 deliverable (test_cli_renews_oss_session_with_refresh_token).
+    - [X] The CLI renews a stored OSS session through the refresh_token grant (done in M5: login::renewal::StoredSessionRenewal, test_cli_renews_oss_session_with_refresh_token).
 
 ** M2: Operator enrollment ergonomics
    :PROPERTIES:
@@ -380,60 +380,382 @@
 
 ** M5: Session commands authenticate to OSS servers
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] agent start, session list, view, attach, prompt and stop accept --server <NAME|URL> and resolve catalog entries.
-    - [ ] They authenticate with the entry's session or ApiKey, including the session attach WebSocket.
-    - [ ] The CLI renews a stored OSS session through the refresh_token grant (POST /api/v1/auth/token, grant_type=refresh_token; AH-M1 outstanding task) instead of the hosted platform's /api/v1/auth/refresh, so a session command keeps working past the 1h access token without re-running ah login.
-    - [ ] An enrolled executor authenticates its own REST calls to an OSS (API-key) hub, starting with the recording upload (POST /api/v1/sessions/{id}/recording/append and /finalize), with a credential its enrollment provides. Today the uploader (crates/ah-server/src/uploader.rs) reads only AH_REST_TOKEN / AH_REST_BEARER, so on an API-key hub the upload is refused with 401 and a placed session's recording stays on the executor. Since M4 the refusal is terminal and the session still completes; this item makes the recording reach the hub.
+    - [X] agent start, session list, view, attach, prompt and stop accept --server <NAME|URL> and resolve catalog entries.
+    - [X] They authenticate with the entry's session or ApiKey, including the session attach WebSocket.
+    - [X] The CLI renews a stored OSS session through the refresh_token grant (POST /api/v1/auth/token, grant_type=refresh_token; AH-M1 outstanding task) instead of the hosted platform's /api/v1/auth/refresh, so a session command keeps working past the 1h access token without re-running ah login.
+    - [X] An enrolled executor authenticates its own REST calls to an OSS (API-key) hub, starting with the recording upload (POST /api/v1/sessions/{id}/recording/append and /finalize), with a credential its enrollment provides. Today the uploader (crates/ah-server/src/uploader.rs) reads only AH_REST_TOKEN / AH_REST_BEARER, so on an API-key hub the upload is refused with 401 and a placed session's recording stays on the executor. Since M4 the refusal is terminal and the session still completes; this item makes the recording reach the hub.
 
 *** Verification
     - test_name: test_session_attach_sends_authorization
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
       description: session attach against an API-key server connects; without credentials it fails with a clear 401 message
-      status: pending
+      status: passing
     - test_name: test_session_commands_resolve_catalog_server
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
       description: Each session command addressed with --server <name> reaches the catalog URL with the catalog credentials
-      status: pending
+      status: passing
     - test_name: test_cli_renews_oss_session_with_refresh_token
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
       description: A session command whose stored OSS access token has expired renews it through the refresh_token grant at /api/v1/auth/token and succeeds; a refused refresh fails with a message that names ah login
-      status: pending
+      status: passing
     - test_name: test_placed_session_recording_reaches_oss_hub
+      file: crates/ah-cli/tests/single_user_executor_placement_m4.rs
       description: A session placed on a daemon-enrolled executor of an API-key hub, with no AH_REST_TOKEN in the executor's environment, uploads its recording (the hub's recordings index acknowledges the final seq) and completes
-      status: pending
+      status: passing
+    - test_name: test_session_view_terminal_upgrade_carries_credential
+      file: crates/ah-cli/tests/oss_session_commands_m5.rs
+      description: session view --server <name> presents the catalog API key on the terminal WebSocket upgrade request itself (recorded by a stand-in server); without a credential it presents none and the 401 message says so
+      status: passing
+    - test_name: a_hub_without_a_session_secret_signs_with_a_per_process_key
+      file: crates/ah-rest-server/src/recording_upload_auth.rs
+      description: Without a session secret an in-process hub signs recording-upload tokens with a per-process key that verifies only its own tokens; a dedicated gateway without one issues none (the middleware side is in recording_upload_tokens_reach_only_their_sessions_recording_routes, the end-to-end side in test_single_user_executor_placement)
+      status: passing
+    - test_name: unauthorized_renews_once_and_later_requests_reuse_the_renewal
+      file: crates/ah-rest-client/src/client.rs
+      description: A 401 renews the credential once and retries; later requests reuse it; a credential known to be expired is renewed before it is presented; a refused renewal surfaces its message
+      status: passing
+    - test_name: event_stream_renews_its_credential_on_unauthorized
+      file: crates/ah-rest-client/src/client.rs
+      description: A session event stream whose request is refused with 401 renews once, naming the refused credential, and delivers the session's events over the renewed connection; a renewed credential refused again ends the stream with the 401 after that one renewal
+      status: passing
+    - test_name: download_renews_its_credential_on_unauthorized
+      file: crates/ah-rest-client/src/client.rs
+      description: An AHR download, and a session file read, whose first attempt is refused with 401 renew once, naming the refused credential, and succeed with the renewed one
+      status: passing
+    - test_name: an_explicit_credential_reaches_the_child_under_its_own_scheme
+      file: crates/ah-cli/src/exec_cmd.rs
+      description: An explicit bearer token reaches the ah exec workflow child as AH_BEARER (never AH_API_KEY) and the child's ah presents it as Bearer even with an inherited AH_JWT; an explicit API key stays ApiKey; the credential is redacted in Debug
+      status: passing
+    - test_name: no_credential_is_handed_down_without_an_explicit_one
+      file: crates/ah-cli/src/exec_cmd.rs
+      description: Without an explicit credential the workflow child gets no REST credential variable, only AH_REST_BASE_URL and AH_SDK_TOKEN; a recording-upload token is never handed down
+      status: passing
+    - test_name: tokens_are_issued_and_accepted_only_for_sessions_placed_on_the_executor
+      file: crates/ah-rest-server/src/recording_upload_auth.rs
+      description: The gateway issues a recording-upload token only for a session placed on the asking executor; the handlers' re-check refuses another session and a session placed elsewhere
+      status: passing
+    - test_name: recording_upload_tokens_reach_only_their_sessions_recording_routes
+      file: crates/ah-rest-server/src/middleware/tenant.rs
+      description: The AhRecordingToken scheme is accepted only on its session's append/finalize routes of a single-user server with a session secret, and never validates as a bearer session
+      status: passing
+
+*** Implementation Details
+    - One resolver: RestTargetArgs gained --server <NAME|URL> (wins over --remote-server, which
+      now also takes a catalog name; --api-base-url still wins over both). Every remote target is
+      resolved by server_access::resolve_server_access, which calls login::resolve_named_server,
+      the function ah login --server uses (a URL is matched against the catalog by URL). The
+      credential is, in order: an explicit --api-key/--bearer-token or their environment
+      variables, the session ah login stored for the URL, the catalog entry's ApiKey, none.
+      ah agent start gained --server (DirectRemote dispatch through the same resolver);
+      session attach and session join lost their private --server copies and use the
+      RestTargetArgs one; ah executors mint-token uses the resolver instead of its own copy (the
+      stored session now wins over the entry's ApiKey, as everywhere). Commands that receive only
+      the typed Config find the catalog and session store through Config::server_access, which
+      config resolution records (serde-skipped, not a configuration key).
+    - Attach: the server lookup and the terminal WebSocket upgrade carry the resolved client's
+      credential (Authorization header on the upgrade request, also on reconnects). A 401 from the
+      lookup or the upgrade fails with "the server at X refused … (HTTP 401 Unauthorized): no
+      credential was presented. Sign in with `ah login --server <NAME|URL>` …" instead of "no such
+      session". session view's terminal WebSocket presents the same credential.
+    - Renewal: ah-rest-client gained CredentialRenewal and RestClient::with_credential_renewal[_due]:
+      a 401 on the shared JSON path (and the binary recording append) renews once and retries;
+      the renewed credential is shared by the client's clones; a credential known to be expired
+      is renewed before the first request. login::renewal::StoredSessionRenewal dispatches on the
+      stored SessionKind (new field kind: oss_api_key from the API-key exchange, platform from the
+      OAuth sign-in): the OSS refresh_token grant, or the hosted /api/v1/auth/refresh; a session
+      stored before kind existed is OSS when its refresh token carries token_use=oss_refresh
+      (SessionEntry::effective_kind; an OSS server answers /api/v1/auth/refresh with 401, so
+      the response cannot tell), else it tries the platform endpoint and falls back to the
+      grant on 404/405. Expiry is the recorded expiry, else the token's exp claim. The renewal re-reads the
+      store under an exclusive flock (session.json.lock), skips the refresh when another command
+      already replaced the refused token, and writes the new pair with the store's atomic
+      write-then-rename. A refused refresh fails with "… could not be renewed (…); run `ah login
+      --server <hint>` to sign in again" and leaves the stored session as it was. SessionEntry no
+      longer renders its tokens in Debug.
+    - Executor recording credential (design choice, documented in Self-Hosted-Fleet.md §3.5 and
+      Credential-Threat-Model.md control 10): a hub-issued token bound to the SVID-authenticated
+      fleet connection, not mTLS on the REST upload (the REST listener does not verify client
+      certificates and may sit behind TLS termination). When a placed run starts, the executor
+      sends ControlMessage::IssueRecordingUploadToken { sessionId } on a fresh bidi stream of its
+      enrollment connection (read from the enrollment's live slot, so a run that outlives a
+      reconnect asks over the current one). The gateway (access_point.rs) takes executor id and
+      organization from the verified certificate and issues only when hosted_executor_assignments
+      places that session on that executor; refusals are uniform to the peer and audited. The
+      token is an HS256 JWT (scope recording_upload, sid, executor_id, org_id, 1 h) signed with
+      HMAC-SHA256(session secret, "ah-recording-upload-token-v1"); the session secret is the one
+      daemon::runtime::session_signing_secret resolves for both REST and gateway (AH_JWT_SECRET, or
+      derived from --server-token-key on an API-key hub). The executor presents it as
+      Authorization: AhRecordingToken <token> (new AuthMethod::RecordingUpload). The tenant
+      middleware resolves the scheme before every other credential and accepts it only on a
+      single-user server, only on POST /api/v1/sessions/{id}/recording/{append,finalize} for the
+      token's session; the append/finalize handlers re-check the placement row at use time. The
+      uploader (AhrUploader::new_with_renewal) re-requests the token on a 401, and a refused
+      renewal (RestClientError::Auth) is now terminal, so a hub without a session secret still
+      costs one round trip, not the 30 s shutdown flush.
+    - A hub without a session secret (no --server-token-key, no AH_JWT_SECRET; review decision):
+      ah server start resolves the recording-upload signer once
+      (AccessPointArgs::recording_upload_tokens, RecordingUploadTokens::for_hub) and hands the
+      same value to its fleet gateway and, through UnifiedServerConfig and
+      ServerConfig::recording_upload_tokens, to the tenant middleware. With a session secret it
+      is derived from it; without one, when REST runs in the same process as the gateway, it is
+      a per-process random key (logged at startup): recordings still reach the hub, tokens
+      issued before a restart are refused after it and the executor asks again. A dedicated
+      gateway with no in-process REST and no secret issues none and warns at startup. The M4
+      placement test's hub is exactly this configuration, and test_single_user_executor_placement
+      now also asserts that its first placed session's recording is finalized on the hub. The
+      M5 placement test runs the hub with --server-token-key and places the session with
+      ah agent start --server <catalog name> (API key from the catalog only, no AH_API_KEY, no
+      AH_REST_TOKEN anywhere).
+    - Review hardening: the refresh and its store write run on a detached task, so a caller
+      dropped mid-renewal (session view's attach timeout) cannot lose a pair the server already
+      rotated; ah login (both paths) and ah logout write the store through
+      SessionStore::update under the same lock as the renewal; save fsyncs the temp file and
+      the directory; the refresh client follows no redirects (the body carries the refresh
+      token); a 401 renewal names the credential the refused request presented
+      (RestClient::renew_after_rejecting), so concurrent requests renew once; an attach whose
+      reconnect is refused and cannot be renewed ends with a message instead of retrying
+      forever.
+    - Follow-up (closed after a106c730a): the typed client's raw helpers now renew too. Every
+      request of RestClient goes through one private send path, send_authenticated: renew
+      first when the credential is known to be expired, send, and on a 401 renew once with
+      renew_after_rejecting naming the credential that request presented (read once with its
+      headers), then resend a try_clone of the request. The JSON path, the binary recording
+      append, the file/blob/stash/branch-file endpoints, the AHR and export downloads, the
+      feedback content read and the share join/drive/suggest calls (attribution header added
+      by attributed) all use it. The session event stream (SessionEventStream::connect_after
+      now takes the RestClient) prepares its first connection under ensure_fresh_credential;
+      its task gets a 401 back from the eventsource answer before any event was forwarded,
+      renews once per stream, and connects again from the same after cursor; a second 401
+      ends the stream with it, a refused renewal with RestClientError::Auth. A caller's
+      reconnect calls connect_after again and renews the same way. The st-token permalink
+      stream stays credential-less.
+    - Follow-up (closed after a106c730a): ah exec hands its workflow child only a credential
+      the user gave explicitly (rest_cli::resolve_auth: --api-key, --bearer-token or their
+      environment variables), in the variable of its scheme (ChildRestCredential: ApiKey as
+      AH_API_KEY, Bearer as AH_BEARER, all of rest_cli::REST_CREDENTIAL_ENV_VARS cleared
+      first so an inherited AH_JWT cannot shadow it). Before, a bearer token was exported as
+      AH_API_KEY, which the child presented as "ApiKey <jwt>" and the server refused as an
+      invalid API key. The stored session and the catalog key that --server resolved are not
+      handed down (least privilege, Credential-Threat-Model.md T4b-4): the child's ah
+      sub-tools resolve them themselves from AH_REST_BASE_URL through the same catalog and
+      session store, with renewal, and the SDK half uses AH_SDK_TOKEN; the opt-in is to pass
+      the credential explicitly. Documented in Self-Hosted-Fleet.md §3.5; the ah-lib
+      authored-program guard (credentialObjection) also treats AH_BEARER as a live credential.
+    - Known gaps, not M5 deliverables: the other executor-to-hub REST calls named in
+      Executor-Enrollment.md §6 (timeline/log stream_tokens) do not exist on the OSS path today
+      and will follow the same mechanism. Per-agent launchers (ah claude, …) and ah session new
+      keep launching locally; remote placement from them is an M14 deliverable.
+    - Migration: no schema change. session.json gains an optional kind; entries without it keep
+      working: an M1-era OSS session is recognised by its refresh token's token_use marker and
+      renewed through the grant (found in review: the first version tried the platform endpoint,
+      got 401 from the OSS server and never fell back;
+      a_legacy_oss_session_is_renewed_through_the_grant_by_its_token_marker), any other one tries
+      the platform endpoint first, then the OSS grant.
+
+*** Key Source Files
+    - crates/ah-cli/src/server_access.rs - resolve_server_access, ServerAccessContext, ServerAccess::rest_client
+    - crates/ah-cli/src/login/mod.rs - resolve_named_server (shared resolver)
+    - crates/ah-cli/src/login/renewal.rs - StoredSessionRenewal (OSS grant / platform refresh, locked atomic store)
+    - crates/ah-cli/src/login/session.rs - SessionKind, effective expiry, find_for_url, SessionStore::lock, redacted Debug
+    - crates/ah-cli/src/rest_cli.rs - --server on RestTargetArgs, for_server, send_authorized
+    - crates/ah-cli/src/session_attach.rs - authenticated WebSocket upgrade, 401 renewal and message
+    - crates/ah-cli/src/session_cmd.rs - attach/join/view use the shared resolver and credential
+    - crates/ah-cli/src/agent/start.rs - ah agent start --server
+    - crates/ah-cli/src/executor/mint_token.rs - shared resolver
+    - crates/ah-rest-client/src/auth.rs, crates/ah-rest-client/src/client.rs - CredentialRenewal, AuthMethod::RecordingUpload, renewal on 401 (send_authenticated, the one send path)
+    - crates/ah-rest-client/src/sse.rs - session event stream renewal on 401
+    - crates/ah-cli/src/exec_cmd.rs - ChildRestCredential (what ah exec hands its workflow child)
+    - crates/ah-cli/src/rest_cli.rs - resolve_auth_with, REST_CREDENTIAL_ENV_VARS
+    - crates/ah-rest-server/src/recording_upload_auth.rs - token signer/verifier, issue_recording_upload_token, authorize_recording_upload
+    - crates/ah-rest-server/src/middleware/tenant.rs - AhRecordingToken scheme
+    - crates/ah-rest-server/src/handlers/recording.rs - placement re-check
+    - crates/ah-connectivity/src/control_messages.rs - IssueRecordingUploadToken / RecordingUploadTokenIssued / RecordingUploadTokenRefused
+    - crates/ah-cli/src/agent/access_point.rs - gateway issuance on the SVID-authenticated connection
+    - crates/ah-cli/src/daemon/runtime.rs - session_signing_secret shared by REST and gateway
+    - crates/ah-cli/src/server/recording_credentials.rs - executor-side token request and renewal
+    - crates/ah-cli/src/server/in_vm_local_services.rs, crates/ah-cli/src/server/enrollment_pool.rs - uploader wired to the enrollment's credential
+    - crates/ah-server/src/uploader.rs - new_with_renewal; Auth errors terminal
+    - crates/ah-cli/tests/oss_session_commands_m5.rs, crates/ah-cli/tests/single_user_executor_placement_m4.rs - acceptance tests
+
+*** Outstanding Tasks
+    - None.
 
 ** M6: Attach placement in the user's multiplexer
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M5
    :complexity: medium
    :requires: os.linux
    :END:
 
 *** Deliverables
-    - [ ] ah session attach --split <none|horizontal|vertical|auto> [--title] [--multiplexer] opens the attach through the multiplexer backend using the dashboard session launcher's SplitMode placement algorithm; an existing window/pane attached to the session is focused instead of duplicated.
-    - [ ] ah session attach --running [--executor <ID>] [--server] opens a placement for every running session without one (idempotent; --split defaults to none).
-    - [ ] ah agent start --attach [--split] starts a session and attaches to it.
-    - [ ] Detaching never stops the session; attaching clients reconnect across server restarts.
-    - [ ] specs/CLI/session.md and the agent-start CLI spec document the flags; the difference between attach (PTY) and logs/watch (text feed) is stated there.
+    - [X] ah session attach --split <none|horizontal|vertical|auto> [--title] [--multiplexer] opens the attach through the multiplexer backend using the dashboard session launcher's SplitMode placement algorithm; an existing window/pane attached to the session is focused instead of duplicated.
+    - [X] ah session attach --running [--executor <ID>] [--server] opens a placement for every running session without one (idempotent; --split defaults to none).
+    - [X] ah agent start --attach [--split] starts a session and attaches to it.
+    - [X] Detaching never stops the session; attaching clients reconnect across server restarts.
+    - [X] specs/CLI/session.md and the agent-start CLI spec document the flags; the difference between attach (PTY) and logs/watch (text feed) is stated there.
 
 *** Verification
     - test_name: test_attach_split_none_opens_and_reuses_window
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
       description: Against an in-process OSS server, attach --split none opens a window named after the session running an authenticated attach that repaints the agent TUI and accepts input; a second invocation focuses it
-      status: pending
+      status: passing
     - test_name: test_attach_split_modes_each_backend
-      description: --split horizontal, vertical and auto place the attach as a pane, for each multiplexer backend available on the test host
-      status: pending
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: --split horizontal, vertical and auto place the attach as a pane, for each multiplexer backend available on the test host (tmux always, with pane contents and split direction checked; zellij (with a real client) and GNU screen when installed, each mode re-placed to prove it is focused, not duplicated, and the attach process checked for no credential in its argv or environment; headless WezTerm when installed, where the unmarked split prints its warning; GUI and editor backends reported as skipped with the reason)
+      status: passing
+    - test_name: test_attach_split_none_on_zellij_and_screen
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: --split none on zellij opens a tab named after the session whose marked pane runs a connected attach, and on GNU screen a window titled after the session running it; a second invocation focuses it on both; closing the tab/window ends the attach (skipped, with the reason, only where the backend is not installed)
+      status: passing
+    - test_name: test_agent_start_split_without_attach_is_refused
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: ah agent start --server <name> --split none without --attach fails with the reason, and the hub lists no session beyond the one that existed before
+      status: passing
+    - test_name: test_attach_flag_rules_are_enforced
+      file: crates/ah-cli/src/agent/start_tests.rs
+      description: AgentStartArgs::validate_attach_flags refuses --split without --attach and --attach without a server target, and accepts the valid combinations
+      status: passing
+    - test_name: test_zellij_pane_listing_order_and_names
+      file: crates/ah-mux/src/zellij.rs
+      description: zellij list-panes JSON parsing, the active-tab-first order list_panes reports, and live-only marker lookup by pane name (with test_zellij_pane_ids_round_trip and test_zellij_pane_operations_on_placeholder_ids_are_not_available)
+      status: passing
+    - test_name: test_parse_window_records
+      file: crates/ah-mux/src/screen.rs
+      description: GNU screen formatted window listing, screen -X argument escaping and window scripts (test_screen_command_args_are_escaped_and_scripts_quoted), and titled windows not being re-titled by a marker (test_screen_tag_pane_keeps_titled_windows)
+      status: passing
+    - test_name: title_marker_backends_keep_window_titles_and_mark_splits
+      file: crates/ah-tui-multiplexer/src/attach_placement.rs
+      description: On a backend whose markers are window titles a none placement keeps its title and is found by it while a split is marked; an unmarked split reports that it will not be found again (an_unmarked_split_is_reported_as_not_found_again)
+      status: passing
     - test_name: test_attach_running_is_idempotent
-      description: attach --running opens one placement per running session; a second run opens placements only for sessions started since
-      status: pending
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: attach --running opens one placement per running session; a second run opens placements only for sessions started since; --executor restricts it to one executor's sessions
+      status: passing
     - test_name: test_attach_survives_detach_and_server_restart
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
       description: Closing the window leaves the session running; after a server restart a reopened or still-open attach shows new output
-      status: pending
+      status: passing
+    - test_name: test_agent_start_attach_places_the_new_session
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: ah agent start --server <name> --attach --split none creates the session and opens an attached window for it that shows the session's output and delivers typed input
+      status: passing
+    - test_name: none_opens_a_marked_window_once
+      file: crates/ah-tui-multiplexer/src/attach_placement.rs
+      description: The placement library opens a marked window once and focuses it afterwards; split modes use the shared direction; a split outside a pane falls back to a window; without markers the window title identifies the placement
+      status: passing
+    - test_name: parse_tagged_panes_keeps_only_live_matches
+      file: crates/ah-mux/src/tmux.rs
+      description: tmux pane markers report only live panes whose marker matches; marker keys are validated before reaching a tmux format string
+      status: passing
+    - test_name: the_pane_runs_the_plain_attach_with_the_server
+      file: crates/ah-cli/src/session_attach_placement.rs
+      description: The placed pane runs the plain attach with --server and no credential; --api-key, --bearer-token and --token are refused with --split/--running; the flag set parses as specified
+      status: passing
+
+*** Implementation Details
+    - One placement algorithm: AwMultiplexer::place_task_layout (ah-tui-multiplexer) is the
+      dashboard launcher's former inline "create_task_layout, and on a split failure fall back to
+      SplitMode::None" step, now a library function that SessionLauncher::launch_via_task_manager
+      and ah session attach both call. LayoutConfig gained an optional window title (None keeps
+      ah-task-<id>). The new module attach_placement adds only what is attach-specific:
+      open_or_focus_attach / find_attach_placement.
+    - Identity (idempotence): ah-mux-core's Multiplexer trait gained tag_pane / find_tagged_panes
+      (default NotAvailable, forwarded by the Box impl). tmux implements them with the pane user
+      option @ah_attach_session (set-option -p; list-panes -a, live panes only, so a dead
+      remain-on-exit pane does not block a new attach; keys validated before they reach a format
+      string). Backends without markers fall back to the window title: a none placement is named
+      ah-attach-<SESSION_ID> (or --title) and found again with list_windows.
+    - The user's multiplexer: --multiplexer, else terminal-multiplexer (new TuiConfig key) or
+      the TUI's multiplexer, else detection (resolve_user_multiplexer_type); no silent default
+      outside any multiplexer. build_user_multiplexer targets, inside tmux, the server and session
+      the command runs in (TmuxMultiplexer::for_current_client, from $TMUX; editor_mux's private
+      copy of that lookup now uses it) instead of Agent Harbor's dashboard socket.
+    - The placed pane runs the plain attach: <this ah binary> session attach [--server <S>]
+      [--read-only] [--backlog <B>] -- <ID>, shell-quoted. <S> is the server the plain attach
+      would have used (attach_server_choice: --api-base-url/AH_API_BASE_URL, --server,
+      --remote-server, configured remote-server), so the pane authenticates through the M5
+      resolver (stored login or catalog api_key_file). No credential is put on the command line
+      or in the environment; an explicit --api-key/--bearer-token/--token is refused with a
+      message that says why. Before opening anything the session is looked up (local socket,
+      the server, or the local daemon) so a mistyped id is an error, not a dying pane.
+    - --running lists GET /api/v1/sessions?status=running&perPage=0 and, with --executor, reads
+      each session's executor from GET /api/v1/sessions/{id}/info, whose response gained an
+      optional executorId (the same route_verified_session decision the terminal attach makes;
+      absent for a server-resident session; documented in specs/REST-Service/API.md). Sessions
+      that already have a placement are left alone; new ones are opened without stealing focus.
+    - ah agent start --attach [--split <MODE>] (needs --server/--api-base-url; refused for a local
+      launch) runs ah session attach --server <S> [--split <MODE>] -- <new id> as a child in the
+      same terminal after printing the CreateTaskResponse.
+    - Lifetime: no new code. The placed pane is the plain attach, whose session_attach.rs pump
+      already reconnects with capped backoff and never stops the session;
+      test_attach_survives_detach_and_server_restart proves it across a real server restart
+      (the server's runtime is shut down, so every connection drops; a new server over the same
+      SQLite database binds the same port).
+    - Test harness: RestHarness::start_with_config_and_database (ah-rest-server test_harness)
+      runs a server over a caller-supplied database, which is what makes the restart keep its
+      sessions. Every test runs a private multiplexer server (tmux -L <unique> under a temp
+      TMUX_TMPDIR, zellij/screen/wezterm-mux-server under temp socket dirs) started with the
+      test user's environment, and talks to no other.
+    - Why the tests use the in-process server and attach_quic_harness rather than
+      common/oss_hub_harness.rs: the enrollment daemon's fleet connection serves only pull-RPC
+      streams (server/pull_rpc_dispatcher.rs), not AttachSessionTerminal, so an attach cannot
+      reach a session placed on a daemon-enrolled executor of an ah server start hub. That is a
+      gap of the executor, not of placement; it is now an M14 deliverable with its own test
+      (test_attach_reaches_session_on_daemon_enrolled_executor). The M5 attach suite uses the
+      same in-process path.
+    - zellij and GNU screen (review): both adapters' open_window now run WindowOptions::init_command
+      (zellij new-tab -- sh -c <cmd>; screen -X screen -t <title> sh -c <cmd>, with screen's
+      $VAR/^X/backslash substitution escaped), and create_agent_only_layout no longer fails
+      when list_panes is NotAvailable (it used to error after opening the window, so --split
+      none, and the dashboard's none layout, failed on both). Markers: zellij (0.44+) keeps
+      ah_attach_session=<ID> as the pane's name (rename-pane --pane-id; a name survives OSC
+      title changes), split_pane returns <session>.terminal_<n> from zellij run, list_panes and
+      find_tagged_panes read list-panes --json (live panes only), focus_pane uses
+      focus-pane-id, and focus_window on the session one runs in is a no-op instead of zellij
+      attach. GNU screen titles a split's window with the marker (split_pane returns the new
+      window's number, found by diffing the window list), lists windows with the formatted
+      -Q windows '%n\t%t\n' (the plain form prints nothing without an attached display), and
+      keeps a none window's title (Multiplexer::pane_markers_replace_window_titles), which
+      finds it again. Backends without markers (WezTerm, kitty, …) find none placements by
+      title; a split there is placed with a warning that it will not be found again
+      (AttachPlacement::will_be_found_again), as specs/CLI/session.md states normatively.
+    - zellij test notes: zellij lays out and lists `zellij run` panes only in a session with a
+      client, and not while a fresh zellij's floating "About Zellij" release-notes pane is
+      focused (0.44.1), so the suite runs a real zellij client inside a private tmux server
+      with show_release_notes/show_startup_tips off; split_pane waits (bounded, only when a
+      client is attached) until the new pane is listed before it is marked.
+    - ah agent start: AgentStartArgs::validate_attach_flags checks --split without --attach and
+      --attach without a server target before anything is sent to a server.
+
+*** Key Source Files
+    - crates/ah-mux-core/src/lib.rs - TaggedPane, Multiplexer::tag_pane / find_tagged_panes / pane_markers_replace_window_titles, pane_marker_name
+    - crates/ah-mux/src/tmux.rs - @ah_attach_session pane markers, current_client_target, TmuxMultiplexer::for_current_client
+    - crates/ah-mux/src/zellij.rs - pane-name markers, open_window runs init_command, list-panes JSON listing
+    - crates/ah-mux/src/screen.rs - window-title markers, open_window runs init_command, formatted window listing
+    - crates/ah-tui-multiplexer/src/lib.rs - AwMultiplexer::place_task_layout (shared placement), LayoutConfig::title
+    - crates/ah-tui-multiplexer/src/attach_placement.rs - open_or_focus_attach, find_attach_placement, attach_window_title
+    - crates/ah-tui-multiplexer/src/task_manager_init.rs - resolve_user_multiplexer_type, build_user_multiplexer
+    - crates/ah-tui-multiplexer/src/session_launcher.rs - dashboard launcher uses place_task_layout
+    - crates/ah-cli/src/session_attach_placement.rs - --split / --running, pane command, credential refusal
+    - crates/ah-cli/src/session_cmd.rs - SessionAttachArgs flags, attach_server_choice
+    - crates/ah-cli/src/agent/start.rs - ah agent start --attach / --split
+    - crates/ah-cli/src/editor_mux.rs - reuses current_client_target
+    - crates/ah-rest-api-contract/src/types.rs, crates/ah-rest-server/src/handlers/sessions.rs - SessionInfoResponse.executorId
+    - crates/ah-rest-server/src/test_harness/rest_harness.rs - start_with_config_and_database
+    - crates/ah-tui/src/tui_config.rs - terminal-multiplexer key
+    - crates/ah-cli/tests/session_attach_placement_m6.rs - acceptance tests
+
+*** Outstanding Tasks
+    - None. (The daemon-enrolled executor's attach stream is an executor gap, not a placement
+      one: it is the M14 deliverable test_attach_reaches_session_on_daemon_enrolled_executor.)
 
 ** M7: Credentials on every executor
    :PROPERTIES:
@@ -649,14 +971,22 @@
 
 *** Deliverables
     - [ ] A task started on the workstation (CLI, TUI, local WebUI) with a fleet target is created on the hub through the local daemon and placed per M4 (executor or required features).
+    - [ ] The per-agent launchers (ah claude, ah codex, ah goose, ah grok, ah opencode, …) and ah session new accept --server <NAME|URL> (and --executor / required features) and resolve it through the M5 resolver (server_access::resolve_server_access), so they place on the fleet with the catalog entry's session or ApiKey exactly as ah agent start --server does since M5; today they launch locally only.
     - [ ] The local WebUI new-task form offers the fleet target, an executor picker and required features; sessions show their server and executor.
     - [ ] The hub's executor summary counts enrolled executors in single-user mode.
     - [ ] Tasks without a repository get a real scratch workspace.
     - [ ] Hosted-only WebUI routes are hidden or guarded in OSS.
+    - [ ] (from M6) The enrollment daemon (ah server enrollment-agent) serves AttachSessionTerminal streams on its fleet connection, so ah session attach (plain, --split, --running) reaches a session placed on a daemon-enrolled executor of an OSS hub. Today its fleet connection is served by server/pull_rpc_dispatcher.rs, which answers pull-RPC streams only; only the ah agent enroll executor (agent/enroll.rs handle_incoming_stream) serves the attach stream, so the hub's terminal WebSocket cannot reach such a session's PTY.
 
 *** Verification
     - test_name: test_workstation_launches_on_chosen_fleet_executor
       description: A task launched from the workstation's local WebUI with an executor selected runs on that enrolled executor of the hub and appears with its origin
+      status: pending
+    - test_name: test_agent_launchers_and_session_new_place_on_fleet_server
+      description: ah claude (one per-agent launcher) and ah session new, each addressed with --server <name> and --executor, create the session on the catalog hub with its credentials and it runs on the chosen enrolled executor
+      status: pending
+    - test_name: test_attach_reaches_session_on_daemon_enrolled_executor
+      description: ah session attach --server <name> against an ah server start hub repaints and drives the PTY of a session placed on an executor enrolled through the enrollment daemon (common/oss_hub_harness.rs)
       status: pending
     - test_name: test_executor_summary_counts_enrolled_single_user
       description: The executor summary on a single-user hub counts a healthy enrolled executor

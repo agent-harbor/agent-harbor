@@ -239,7 +239,7 @@ fn test_a_value_announced_again_names_the_handle_passed_last() {
 // workspace open whose HANDLE was passed to another process is a shared
 // open in the daemon, held by every process that may hold one of its
 // HANDLEs, and its delete is completed when the last hold ends
-// (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`).
+// (issue `2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost`, fixed in `918608689a`).
 
 /// A pid no process has: Windows process ids are multiples of 4, so
 /// `OpenProcess` refuses an odd one and the daemon cannot watch it.
@@ -454,7 +454,7 @@ fn test_an_unwatched_holder_ends_its_holds_when_its_connection_drops() {
 // object whose delete disposition is set stays in its directory until its
 // last handle is closed, and every open of it by name — and of a name inside
 // it — fails `STATUS_DELETE_PENDING`, in the process that set it and every
-// other (`issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md`).
+// other (issue `2026-10-07-a-delete-pending-workspace-object-reads-as-present`, fixed in `e8fa7e4284`).
 
 use agentharborfs_proto::messages::{Request, Response};
 
@@ -619,7 +619,7 @@ fn test_a_process_that_exits_holding_a_disposition_completes_its_delete() {
 /// `ERROR_ALREADY_EXISTS`, `STATUS_OBJECT_NAME_COLLISION`), every other is
 /// `STATUS_DELETE_PENDING`. A rename from it, and a POSIX rename onto it,
 /// stay delete-pending
-/// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+/// (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`).
 #[test]
 fn test_a_windows_rename_onto_a_delete_pending_name_is_judged_as_the_file_system_judges_it() {
     use agentharborfs_proto::DELETE_PENDING_ERRNO;

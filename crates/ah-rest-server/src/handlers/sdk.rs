@@ -5235,9 +5235,13 @@ mod tests {
             request.continues_from = from.map(str::to_string);
             request
         };
+        // Boxed: in an unoptimized build the handler's future is large, and
+        // the test body's poll frame keeps a stack slot for every future it
+        // awaits; awaited inline at its four call sites, it overflowed the
+        // 2 MiB test thread.
         let call = |state: AppState, tenant: TenantContext, task: &str, request| {
             let task = task.to_string();
-            async move {
+            Box::pin(async move {
                 spawn_sub_session(
                     Extension(tenant.clone()),
                     Extension(sdk_context(&task, &tenant, "manager")),
@@ -5247,7 +5251,7 @@ mod tests {
                 )
                 .await
                 .map(|(_, Json(info))| info)
-            }
+            })
         };
         let row = |state: AppState, id: String| async move {
             state.session_store.get_session(&id).await.unwrap().expect("a durable row")

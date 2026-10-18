@@ -108,6 +108,9 @@
 // Backwards-compatible alias for consuming modules expecting `ah_extras`
 pub use ah_extensions as ah_extras;
 
+// `<agent> --version` probing for version-stamped session formats
+pub mod installed_version;
+
 // Claude Code session writer
 pub mod claude_code;
 
@@ -141,6 +144,7 @@ pub mod acp_session;
 pub mod agent_compaction;
 pub mod agent_fork;
 pub mod agent_init;
+pub mod agent_process_group;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
@@ -339,8 +343,11 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    CommandTraceBridge, CommandTraceBridgeConfig, convert_command_end,
-    convert_request_to_session_event, shim_environment_vars,
+    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, CommandTraceBridge,
+    CommandTraceBridgeConfig, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput,
+    LiveAntiHaltingSetup, agent_shim_incompatibility, convert_command_end,
+    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in, shim_environment_vars,
 };
 
 // Re-export message detector types

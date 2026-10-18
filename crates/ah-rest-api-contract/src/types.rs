@@ -231,7 +231,7 @@ pub enum SessionStatus {
     /// `Running` says the work is going. A sub-session whose agent has exited
     /// while its workspace clone is deliberately preserved fitted neither, so
     /// it had to claim `running` -- and
-    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+    /// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
     /// measured a reviewer doing exactly that for twenty minutes after it
     /// exited.
     ///
@@ -3109,6 +3109,27 @@ pub struct SessionActivity {
     /// Agent Harbor's annotations on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_outcome: Option<String>,
+    /// How the agent's conversation context was reconstructed when this
+    /// session was restored or branched, when it was not resumed from the
+    /// agent's own session: `replay` when the agent could not resume and was
+    /// launched fresh with the prior user turns replayed, which restores the
+    /// context only approximately (`specs/Agent-Time-Travel.md`,
+    /// "Restarting the agent from a SessionMoment"). Clients show it as a
+    /// hint next to the session.
+    #[serde(
+        default,
+        rename = "contextReconstruction",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_reconstruction: Option<String>,
+    /// The warning raised with `contextReconstruction`: why the agent could
+    /// not resume, and what replay means for the session.
+    #[serde(
+        default,
+        rename = "contextReconstructionWarning",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub context_reconstruction_warning: Option<String>,
 }
 
 /// A [`Session`] enriched with its authoritative [`SessionLiveness`] for the
@@ -6996,6 +7017,16 @@ pub struct SessionInfoResponse {
     pub working_copy_mode: Option<String>,
     pub fleet: FleetInfo,
     pub endpoints: SessionEndpoints,
+    /// The enrolled executor the server routes this session to, when it runs
+    /// on one (`None` for a server-resident session). Lets a client select
+    /// sessions by executor (`ah session attach --running --executor <ID>`,
+    /// Self-Hosted-Fleet.md §3.5) without a listing filter of its own.
+    #[serde(
+        rename = "executorId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub executor_id: Option<String>,
 }
 
 /// Fleet information for session
@@ -11695,6 +11726,17 @@ pub struct SessionBranchResponse {
     /// Message ID for the optional injected prompt when one was supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub injected_message_id: Option<String>,
+    /// `replay` when the child's agent cannot resume the parent's session, so
+    /// the child is launched fresh with the parent's user turns, then the
+    /// injected message, replayed as its prompt, which reconstructs the
+    /// conversation context only approximately (`specs/Agent-Time-Travel.md`).
+    /// Absent when the child's context is not reconstructed by replay. The
+    /// child session reports the same value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_reconstruction: Option<String>,
+    /// The warning raised with `contextReconstruction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_reconstruction_warning: Option<String>,
 }
 
 // =============================================================================

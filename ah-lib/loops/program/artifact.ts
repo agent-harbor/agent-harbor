@@ -134,10 +134,13 @@ export function hasBeenEdited(provenance: Provenance | null, source: string): bo
 /**
  * The environment variables whose VALUES are live credentials for this run.
  *
+ * `ah exec` hands a script a REST credential only when the user gave one
+ * explicitly, as `AH_API_KEY` or `AH_BEARER` by its scheme.
+ *
  * Only the values are secret; the names are in the prompt on purpose, because a
  * program is supposed to read them from the environment rather than hold them.
  */
-const CREDENTIAL_ENV = ['AH_SDK_TOKEN', 'AH_API_KEY'];
+const CREDENTIAL_ENV = ['AH_SDK_TOKEN', 'AH_API_KEY', 'AH_BEARER'];
 
 /**
  * Why an authored program may not be persisted or run, or `null` when it may.

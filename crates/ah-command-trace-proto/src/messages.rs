@@ -133,7 +133,8 @@ pub struct HandshakeResponse {
 /// Command execution started event
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct CommandStart {
-    /// Unique command ID assigned by recorder
+    /// The traced process this start is about — its pid, see
+    /// [`crate::command_id_for_pid`]; `0` when unattributed.
     pub command_id: u64,
     /// Process ID of the command
     pub pid: u32,
@@ -154,7 +155,8 @@ pub struct CommandStart {
 /// Command output chunk event
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct CommandChunk {
-    /// Command ID this chunk belongs to
+    /// The traced process that wrote this chunk ([`crate::command_id_for_pid`]);
+    /// `0` when unattributed.
     pub command_id: u64,
     /// Stream type: 0=stdout, 1=stderr
     pub stream_type: u8,
@@ -171,7 +173,9 @@ pub struct CommandChunk {
 /// Command execution ended event
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub struct CommandEnd {
-    /// Command ID that ended
+    /// The traced process that ended ([`crate::command_id_for_pid`]) — the
+    /// only thing that names it, since the message carries no pid; `0` when
+    /// unattributed.
     pub command_id: u64,
     /// Exit code (0 for success)
     pub exit_code: u32,

@@ -4107,7 +4107,7 @@ unsafe fn create_session_drive_link(
 // `NtQuerySymbolicLinkObject`, and so do MSYS2's and Cygwin's drive mappings
 // and any direct `Nt*` caller — so before this hook a sandboxed process was
 // told the branch's location where the host answers `\Device\HarddiskVolumeN`
-// (`issues/2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox.md`).
+// (issue `2026-10-03-querydosdevice-reports-the-branch-for-a-redirected-drive-inside-the-sandbox`, fixed in `1b5138cd13`).
 // § 1.2: within the boundary "the APIs that report on [operations] answer as
 // they would there".
 //
@@ -4362,7 +4362,7 @@ mod tests {
     /// `FileRenameInfo`, the known `FILE_RENAME_*` flags (a ULONG) for the
     /// `Ex` classes; a buffer too short for it, or none, asks for nothing.
     /// Until 2026-10-07 every handle rename was sent as a replacing one
-    /// (`issues/2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object.org`).
+    /// (issue `2026-10-07-a-rename-that-may-not-replace-replaces-an-existing-workspace-object`, fixed in `aab5cb9cc3`).
     #[test]
     fn a_rename_buffer_asks_for_the_replace_its_caller_set() {
         let ask = |bytes: &[u8], ex: bool| {
@@ -4419,7 +4419,7 @@ mod tests {
     /// found and on one it made, as NTFS reports them (measured by
     /// `e2e_windows_sandbox_an_open_reports_what_it_did_as_on_the_host`).
     /// Until 2026-10-06 every forwarded open reported `FILE_OPENED`
-    /// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+    /// (issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`).
     #[test]
     fn an_open_reports_what_it_did_in_its_information() {
         for (disposition, found, made) in [

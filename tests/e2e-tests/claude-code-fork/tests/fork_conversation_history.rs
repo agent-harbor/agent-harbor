@@ -45,8 +45,10 @@ use std::collections::HashMap;
 /// 1. Session contains Write tool use for test.txt
 /// 2. Session contains Edit tool use for test.txt
 /// 3. Session does NOT contain Write tool use for another.txt
-/// 4. Session contains the injected continuation message
-/// 5. The injected message is the last entry
+/// 4. The injected continuation message is the launch prompt, not a turn in
+///    the session (a resumed Claude Code does not act on a trailing user turn,
+///    and `claude -p --resume` refuses to start without a prompt)
+/// 5. The session ends at the fork point
 #[tokio::test]
 async fn e2e_claude_code_fork_conversation_history() {
     init_logging();
@@ -103,7 +105,7 @@ async fn e2e_claude_code_fork_conversation_history() {
     // - Entry for agent message "Now I'll modify it"
     // - Entry for Edit tool use
     // - Entry for tool result (Edit)
-    // - Entry for injected user message
+    // The injected user message is the launch prompt, not an entry.
 
     // Verify the forked session contains expected tools
     assert!(
@@ -141,27 +143,34 @@ async fn e2e_claude_code_fork_conversation_history() {
         "Should have exactly 1 Write tool use (not the one for another.txt)"
     );
 
-    // Verify the injected message is present
-    let last_user_msg = get_last_user_message(&entries);
+    // The injected message is the prompt the resumed agent is launched with,
+    // so the session does not also carry it.
+    assert_eq!(
+        get_last_user_message(&entries),
+        None,
+        "the timeline before the fork point has no user turn, and the injected \
+         message is not one"
+    );
+    let content = forked.session_content.as_str().expect("UTF-8 session");
     assert!(
-        last_user_msg.is_some(),
-        "Should have a user message in the session"
+        !content.contains(injected_message),
+        "the session file must not carry the pending turn: {content}"
     );
     assert_eq!(
-        last_user_msg.unwrap(),
-        injected_message,
-        "Last user message should be the injected message"
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(injected_message),
+        "the injected message is the launch prompt"
     );
 
-    // Verify the injected message is the last entry
+    // The session ends at the fork point: the Edit tool result.
     let last_entry = entries.last().expect("Should have at least one entry");
     assert_eq!(
         last_entry.entry_type, "user",
-        "Last entry should be a user message"
+        "Last entry should be the Edit tool result"
     );
-    assert_eq!(
-        last_entry.message.role, "user",
-        "Last entry role should be 'user'"
+    assert!(
+        matches!(&last_entry.message.content, serde_json::Value::Array(_)),
+        "Last entry should be a tool result, not a text turn"
     );
 
     // Verify launch configuration
@@ -285,7 +294,8 @@ async fn e2e_claude_code_fork_at_different_indices() {
         .unwrap()
         .insert(snapshot.id.clone(), HashMap::new());
 
-    // Test forking at index 0 (empty session, just the injected message)
+    // Test forking at index 0 (empty session; the injected message is the
+    // launch prompt)
     let forked_0 = ctx
         .forker
         .fork_session(
@@ -299,13 +309,24 @@ async fn e2e_claude_code_fork_at_different_indices() {
         .expect("Should fork at index 0");
 
     let entries_0 = parse_session_entries(&forked_0.session_content).expect("Should parse entries");
-    // Should have just the injected message
-    assert_eq!(
-        entries_0.len(),
-        1,
-        "Fork at 0 should have only the injected message"
+    // Nothing precedes the fork point, and the injected message is the launch
+    // prompt rather than an entry.
+    assert!(
+        entries_0.is_empty(),
+        "Fork at 0 should have no entries: {entries_0:?}"
     );
-    assert_eq!(entries_0[0].entry_type, "user");
+    assert_eq!(
+        forked_0.launch_config.launch_prompt().as_deref(),
+        Some("Start fresh")
+    );
+    // `claude --resume` of an empty transcript exits with "No conversation
+    // found", so a fork with no history is launched fresh with the prompt.
+    assert!(!forked_0.launch_config.resume_mode);
+    assert!(
+        !forked_0.launch_config.to_cli_args().iter().any(|arg| arg == "--resume"),
+        "{:?}",
+        forked_0.launch_config.to_cli_args()
+    );
 
     // Test forking at index 2 (first two events: agent message + Write)
     let forked_2 = ctx

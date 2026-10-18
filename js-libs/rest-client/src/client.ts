@@ -575,6 +575,12 @@ function normalizeSession(value: unknown): Session {
   session.awaiting_input_source = raw['awaiting_input_source'] as string | undefined;
   session.failure_reason = raw['failure_reason'] as string | undefined;
   session.reported_outcome = raw['reported_outcome'] as string | undefined;
+  if (typeof raw['contextReconstruction'] === 'string') {
+    session.contextReconstruction = raw['contextReconstruction'];
+  }
+  if (typeof raw['contextReconstructionWarning'] === 'string') {
+    session.contextReconstructionWarning = raw['contextReconstructionWarning'];
+  }
   if (raw['recent_events'] !== undefined) {
     session.recent_events = raw['recent_events'] as NonNullable<Session['recent_events']>;
   }

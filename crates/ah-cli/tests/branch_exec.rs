@@ -673,7 +673,7 @@ fn branch_exec_list_shows_git_branch_name_and_path() {
 /// **retire the branch anyway** and exit 0 — leaving the worktree on disk with
 /// no `ah` command left that could reclaim it, because `delete` then refused a
 /// branch that "was already deleted"
-/// (`issues/2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it.md`).
+/// (issue `2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it`, fixed in `55faa2ff58`).
 #[test]
 fn branch_rm_reclaims_a_git_worktree_branch() {
     let mut log = FailureLog::new(SUITE, "rm-reclaims-worktree");

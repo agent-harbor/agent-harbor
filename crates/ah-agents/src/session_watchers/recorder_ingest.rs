@@ -97,14 +97,47 @@ const NATIVE_SESSION_PENDING_TOOL_LIMIT: usize = 4096;
 #[derive(Clone, Debug, Default)]
 struct NativeSessionWatchBaseline {
     files: HashSet<PathBuf>,
-    /// Filesystem objects already present before launch. Tracking identity in
-    /// addition to path prevents a pre-spawn source from becoming eligible by
-    /// being renamed within the watched root after the child starts.
-    identities: HashSet<NativeSessionFileIdentity>,
+    /// Filesystem objects already present before launch, with their creation
+    /// time where the platform reports one. Tracking identity in addition to
+    /// path prevents a pre-spawn source from becoming eligible by being
+    /// renamed within the watched root after the child starts. The creation
+    /// time tells such a source apart from a new file that was handed the
+    /// inode number of a baseline file deleted since: see
+    /// [`Self::holds_object`].
+    identities: HashMap<NativeSessionFileIdentity, Option<SystemTime>>,
     /// Identity and session IDs already present in a shared SQLite store.
     /// Missing identity or session IDs means the pre-spawn store could not be
     /// proved stable, so that path remains ineligible for the entire launch.
     shared_stores: HashMap<PathBuf, NativeSessionSharedStoreBaseline>,
+}
+
+impl NativeSessionWatchBaseline {
+    /// Whether the object with `identity`, created at `created`, is one of the
+    /// files present before launch (possibly renamed since).
+    ///
+    /// `(st_dev, st_ino)` names one object only while it exists. Baseline
+    /// files are not held open (a large native home has thousands of them),
+    /// so once one is deleted the filesystem may give its inode number to the
+    /// next file it creates, and ext4 does so at once: a new session file
+    /// would then carry a baseline identity. A rename keeps an object's
+    /// creation (birth) time, and a new object gets a new one, so an identity
+    /// match whose creation times differ is a recycled number, not a baseline
+    /// file. When either creation time is unknown the match is trusted, which
+    /// keeps the candidate ineligible: a renamed pre-spawn file must never
+    /// become a source.
+    fn holds_object(
+        &self,
+        identity: NativeSessionFileIdentity,
+        created: Option<SystemTime>,
+    ) -> bool {
+        match self.identities.get(&identity) {
+            None => false,
+            Some(&baseline_created) => match (baseline_created, created) {
+                (Some(before), Some(now)) => before == now,
+                _ => true,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -132,6 +165,13 @@ pub struct NativeSessionWatchPlan {
 /// inequality means the path now names a different filesystem object (log
 /// rotation / atomic replace) rather than an appended-to one. `len` and
 /// `modified` are deliberately kept out of it — a rotation can reproduce both.
+///
+/// On Unix this is `(st_dev, st_ino)`, which names one object only while that
+/// object exists: once the last link and the last open descriptor are gone, the
+/// filesystem may hand the inode number to the next file it creates (ext4 does
+/// so immediately). A comparison that must survive a delete-and-recreate
+/// therefore needs the original kept alive, which is what
+/// [`NativeSessionSourceProof`] does by holding the source open.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub(super) struct NativeSessionFileIdentity {
     primary: u64,
@@ -143,12 +183,45 @@ pub(super) struct NativeSessionFileIdentity {
 /// The filesystem identity is intentionally private. Callers can pin the
 /// declared session ID and revalidate the complete proof before forwarding an
 /// event, but cannot accidentally compare only path text or timestamps.
-#[derive(Clone, Debug, Eq, PartialEq)]
+///
+/// On Unix the proof also holds the selected file open. That keeps its inode
+/// allocated for as long as the proof lives, so a file created after the
+/// source is deleted cannot be given the same `(st_dev, st_ino)` and pass
+/// [`Self::still_matches`] as the original. (Windows identities carry the NTFS
+/// sequence number, which changes when a file record is reused, and holding a
+/// handle there would get in the way of the agent replacing its own file.)
+///
+/// Shared SQLite stores (OpenCode's and Goose's databases) are not held open:
+/// closing any descriptor of a file drops every POSIX record lock this process
+/// holds on it, including the locks of the watchers' own SQLite connections
+/// to that database, and proofs are dropped on every discovery scan.
+#[derive(Clone, Debug)]
 struct NativeSessionSourceProof {
     session_id: String,
     parent_session_id: Option<String>,
     identity: NativeSessionFileIdentity,
+    /// When the selected file was created, where the platform reports it;
+    /// read from the same `stat` as `identity`. It tells the file apart from
+    /// a pre-spawn file whose inode number it was given
+    /// ([`NativeSessionWatchBaseline::holds_object`]).
+    created: Option<SystemTime>,
+    /// The selected file, open, so its inode number cannot be recycled
+    /// (`None` on Windows and for shared SQLite stores).
+    _inode_pin: Option<Arc<File>>,
 }
+
+/// Two proofs are equal when they name the same session in the same file; the
+/// descriptors that pin that file are not part of the comparison.
+impl PartialEq for NativeSessionSourceProof {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.parent_session_id == other.parent_session_id
+            && self.identity == other.identity
+            && self.created == other.created
+    }
+}
+
+impl Eq for NativeSessionSourceProof {}
 
 /// Require the same launch-owned source proof on consecutive discovery scans
 /// before opening a watcher. This keeps a native agent's initial atomic file
@@ -646,17 +719,89 @@ fn is_native_session_file(path: &Path, agent: &AgentType) -> bool {
             path.file_name().is_some_and(|name| name == "events.jsonl")
                 && crate::session_watchers::copilot::copilot_session_id_from_path(path).is_some()
         }
-        AgentType::AntiGravity => {
-            path.file_name().is_some_and(|name| name == "transcript.jsonl")
-                && path.parent().and_then(Path::file_name).is_some_and(|name| name == "logs")
-                && path
-                    .parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .is_some_and(|name| name == ".system_generated")
-        }
+        // Both transcripts of a conversation qualify; discovery then keeps one
+        // per conversation (`collapse_antigravity_transcripts`).
+        AgentType::AntiGravity => crate::agy_session::source::is_agy_transcript_path(path),
         _ => false,
     }
+}
+
+/// Keep one AntiGravity transcript per conversation from a discovery scan.
+///
+/// `agy` writes `transcript_full.jsonl` and the lossy `transcript.jsonl` (long
+/// fields elided) with the same steps into the same logs directory, so a scan
+/// can find two files that declare one session ID. Treating both as
+/// candidates would make ownership ambiguous before pinning and fail the
+/// recording closed after it. Per logs directory this keeps:
+///
+/// 1. the transcript already being tailed. A pinned source is never switched:
+///    the other file's watcher would start from its first line and re-emit
+///    every step already forwarded, and a cut-over by step index could not
+///    tell whether the old watcher had forwarded all events of the last step.
+///    A `transcript_full.jsonl` that appears after the recorder pinned
+///    `transcript.jsonl` is reported once and the lossy file is tailed to the
+///    end, so the recording neither duplicates nor loses steps;
+/// 2. otherwise `transcript_full.jsonl` when the scan found it, else
+///    `transcript.jsonl` (the precedence of
+///    [`crate::agy_session::source::preferred_transcript_in_logs_dir`]).
+///    A lossy candidate still waiting for its stability proof is replaced as
+///    soon as the full file appears; nothing was forwarded from it yet.
+///
+/// A conversation with either transcript in the pre-spawn baseline predates
+/// the launch and is dropped, so a resumed old conversation cannot become
+/// eligible through its newer sibling file.
+fn collapse_antigravity_transcripts(
+    found: Vec<PathBuf>,
+    watched_sources: &HashMap<PathBuf, NativeSessionSourceProof>,
+    baseline_files: &HashSet<PathBuf>,
+    reported_late_full: &mut HashSet<PathBuf>,
+) -> Vec<PathBuf> {
+    use crate::agy_session::source::{
+        is_lossy_transcript_path, preferred_transcript_in_logs_dir, transcript_paths_in_logs_dir,
+    };
+
+    let found_set = found.iter().cloned().collect::<HashSet<_>>();
+    let mut logs_dirs = std::collections::BTreeSet::new();
+    let mut collapsed = Vec::with_capacity(found.len());
+    for path in found {
+        match path.parent() {
+            Some(logs_dir) => {
+                logs_dirs.insert(logs_dir.to_path_buf());
+            }
+            None => collapsed.push(path),
+        }
+    }
+    for logs_dir in logs_dirs {
+        let siblings = transcript_paths_in_logs_dir(&logs_dir);
+        if siblings.iter().any(|sibling| baseline_files.contains(sibling)) {
+            continue;
+        }
+        if let Some(watched) =
+            siblings.iter().find(|sibling| watched_sources.contains_key(*sibling))
+        {
+            if is_lossy_transcript_path(watched)
+                && found_set.contains(&siblings[0])
+                && reported_late_full.insert(watched.clone())
+            {
+                warn!(
+                    session_file = %watched.display(),
+                    full_transcript = %siblings[0].display(),
+                    "recorder session watcher: transcript_full.jsonl appeared after recording \
+                     started on the lossy transcript.jsonl; continuing on the lossy file so no \
+                     step is duplicated or lost (long fields stay elided in this recording)"
+                );
+            }
+            collapsed.push(watched.clone());
+            continue;
+        }
+        if let Some(preferred) =
+            preferred_transcript_in_logs_dir(&logs_dir, |candidate| found_set.contains(candidate))
+        {
+            collapsed.push(preferred);
+        }
+    }
+    collapsed.sort();
+    collapsed
 }
 
 fn collect_native_session_files(
@@ -726,7 +871,7 @@ fn capture_native_session_watch_baseline(
         .filter_map(|path| {
             let metadata = std::fs::symlink_metadata(path).ok()?;
             let identity = native_session_file_identity(path, &metadata);
-            identity.is_available().then_some(identity)
+            identity.is_available().then(|| (identity, metadata.created().ok()))
         })
         .collect();
     let files = found.into_iter().collect();
@@ -1576,8 +1721,11 @@ fn antigravity_user_request(content: &str) -> Option<&str> {
     (!request.is_empty()).then_some(request)
 }
 
+/// The conversation ID and data root of either AntiGravity transcript
+/// (`transcript_full.jsonl` or the lossy `transcript.jsonl`). Both declare the
+/// same conversation, so ownership is proved the same way for either file.
 fn antigravity_session_identity(path: &Path) -> Option<(String, PathBuf)> {
-    if path.file_name()?.to_str()? != "transcript.jsonl" {
+    if !crate::agy_session::source::is_transcript_file_name(path.file_name()?.to_str()?) {
         return None;
     }
     let logs = path.parent()?;
@@ -2546,13 +2694,38 @@ fn native_session_file_source_proof(
     if !identity.is_available() {
         return None;
     }
+    let inode_pin = if cfg!(unix) && !is_shared_sqlite_store(path, agent) {
+        Some(Arc::new(open_native_session_inode(path, identity)?))
+    } else {
+        None
+    };
     let metadata =
         native_session_file_matching_metadata(path, agent, expected_cwd, launch_started_at)?;
     Some(NativeSessionSourceProof {
         session_id: metadata.session_id?,
         parent_session_id: metadata.parent_session_id,
         identity,
+        created: file_metadata.created().ok(),
+        _inode_pin: inode_pin,
     })
+}
+
+/// Open the regular file `path` names, provided it is still the object whose
+/// identity was just read. The open neither follows a symlink nor blocks on a
+/// FIFO swapped in since, and the descriptor's own identity is checked, so the
+/// returned file is exactly the one the proof describes.
+fn open_native_session_inode(path: &Path, expected: NativeSessionFileIdentity) -> Option<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    (metadata.file_type().is_file() && native_session_file_identity(path, &metadata) == expected)
+        .then_some(file)
 }
 
 /// Compare native and expected workspaces without treating failed
@@ -2660,6 +2833,7 @@ async fn run_watch_loop(
     let fail_closed = Arc::new(AtomicBool::new(false));
     let mut forwarders = Vec::new();
     let mut drain_discovery_started_at = None;
+    let mut reported_late_antigravity_full = HashSet::new();
 
     'discovery: loop {
         if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
@@ -2697,6 +2871,14 @@ async fn run_watch_loop(
             }
         }
         found.sort();
+        if agent == AgentType::AntiGravity {
+            found = collapse_antigravity_transcripts(
+                found,
+                &watched_sources,
+                &plan.baseline.files,
+                &mut reported_late_antigravity_full,
+            );
+        }
 
         // Revalidate already-selected sources on every discovery pass. Shared
         // SQLite stores can gain another launch-valid row without changing path
@@ -2746,7 +2928,7 @@ async fn run_watch_loop(
             };
             let session_id = source_proof.session_id().to_owned();
             if baseline_shared_store.is_none()
-                && plan.baseline.identities.contains(&source_proof.identity)
+                && plan.baseline.holds_object(source_proof.identity, source_proof.created)
             {
                 continue;
             }
@@ -2872,6 +3054,16 @@ async fn run_watch_loop(
                 session_file = %session_file.display(),
                 "recorder session watcher: found native session file, starting watcher"
             );
+            if agent == AgentType::AntiGravity
+                && crate::agy_session::source::is_lossy_transcript_path(&session_file)
+            {
+                warn!(
+                    session_file = %session_file.display(),
+                    "recorder session watcher: discovery found no regular transcript_full.jsonl \
+                     (absent, or a symlink the scan refuses), so the recording uses the lossy \
+                     transcript.jsonl; it elides long fields (listed in truncated_fields)"
+                );
+            }
             // `start_from_end = false`: also process entries already written
             // before we discovered the file (the agent may finish a short turn
             // before the recorder's poll notices the file).
@@ -3843,6 +4035,9 @@ mod tests {
         let symlink_rejected = !matches(&session);
         std::fs::remove_file(&session).context("remove linked Qwen source")?;
 
+        // `source_proof` still holds the original open, so its inode stays
+        // allocated and this replacement gets a different one on every
+        // filesystem, including ext4, which would otherwise recycle it.
         let replacement = session.with_extension("replacement");
         std::fs::write(&replacement, &original).context("write Qwen replacement")?;
         std::fs::rename(&replacement, &session).context("install Qwen replacement")?;
@@ -4815,6 +5010,426 @@ mod tests {
         Ok(())
     }
 
+    /// One synthetic AntiGravity conversation under an isolated `GEMINI_DIR`,
+    /// correlated to `workspace` through `history.jsonl`.
+    struct AgyRecorderFixture {
+        _temp: tempfile::TempDir,
+        gemini_dir: PathBuf,
+        workspace: PathBuf,
+        logs_dir: PathBuf,
+        session_id: String,
+        prompt: String,
+    }
+
+    impl AgyRecorderFixture {
+        fn new(prompt: &str) -> Result<Self> {
+            let temp = tempfile::tempdir().context("create AntiGravity recorder fixture")?;
+            let root = temp.path().canonicalize().context("canonicalize fixture root")?;
+            let workspace = root.join("workspace");
+            std::fs::create_dir(&workspace).context("create AntiGravity workspace")?;
+            let gemini_dir = root.join("home/.gemini");
+            let session_id = uuid::Uuid::new_v4().to_string();
+            let logs_dir = gemini_dir
+                .join("antigravity-cli/brain")
+                .join(&session_id)
+                .join(".system_generated/logs");
+            Ok(Self {
+                _temp: temp,
+                gemini_dir,
+                workspace,
+                logs_dir,
+                session_id,
+                prompt: prompt.to_owned(),
+            })
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            self.gemini_dir.join("antigravity-cli")
+        }
+
+        fn full(&self) -> PathBuf {
+            self.logs_dir.join(crate::agy_session::source::TRANSCRIPT_FULL_FILE_NAME)
+        }
+
+        fn lossy(&self) -> PathBuf {
+            self.logs_dir.join(crate::agy_session::source::TRANSCRIPT_FILE_NAME)
+        }
+
+        fn env(&self) -> Result<Vec<(String, String)>> {
+            Ok(env(&[(
+                "GEMINI_DIR",
+                self.gemini_dir.to_str().context("UTF-8 GEMINI_DIR")?,
+            )]))
+        }
+
+        /// The USER_INPUT step plus the prompt-history row that proves
+        /// ownership, both stamped `started_at`.
+        fn user_input_line(&self, started_at: SystemTime) -> Result<String> {
+            std::fs::create_dir_all(&self.logs_dir).context("create AntiGravity logs dir")?;
+            let history_timestamp = started_at
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .context("history timestamp before epoch")?
+                .as_millis() as u64;
+            let history_line = serde_json::json!({
+                "display": self.prompt,
+                "timestamp": history_timestamp,
+                "workspace": self.workspace.display().to_string(),
+            });
+            std::fs::write(
+                self.state_dir().join("history.jsonl"),
+                format!("{history_line}\n"),
+            )
+            .context("write AntiGravity history")?;
+            Ok(serde_json::json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": chrono::DateTime::<chrono::Utc>::from(started_at).to_rfc3339(),
+                "content": format!("<USER_REQUEST>\n{}\n</USER_REQUEST>", self.prompt),
+            })
+            .to_string())
+        }
+    }
+
+    /// A PLANNER_RESPONSE step whose prose names the transcript it came from.
+    fn agy_planner_line(step_index: u64, content: &str, lossy: bool) -> String {
+        let mut line = serde_json::json!({
+            "step_index": step_index,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": chrono::Utc::now().to_rfc3339(),
+            "content": content,
+        });
+        if lossy {
+            line["truncated_fields"] = serde_json::json!(["content"]);
+        }
+        line.to_string()
+    }
+
+    fn append_line(path: &Path, line: &str) -> Result<()> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .with_context(|| format!("open {} for append", path.display()))?;
+        writeln!(file, "{line}").with_context(|| format!("append to {}", path.display()))
+    }
+
+    fn agent_message_text(event: &SessionFileEvent) -> Option<&str> {
+        match &event.entry_type {
+            SessionEntryType::AgentMessage { content, .. } => Some(content),
+            _ => None,
+        }
+    }
+
+    /// Receive events until one carries `marker`, or time out.
+    async fn recv_until_marker(
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        seen: &mut Vec<String>,
+        marker: &str,
+    ) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                let text = agent_message_text(&event).unwrap_or_default().to_owned();
+                seen.push(format!("{:?}", event.entry_type));
+                if text.contains(marker) {
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("recorder event stream closed before {marker}: {seen:?}")
+        })
+        .await
+        .with_context(|| format!("timed out waiting for {marker}: {seen:?}"))?
+    }
+
+    /// Stop the recorder and collect whatever it still drains.
+    async fn stop_and_drain(
+        stop: &AtomicBool,
+        events: &mut mpsc::Receiver<SessionFileEvent>,
+        seen: &mut Vec<String>,
+    ) -> Result<()> {
+        stop.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while let Some(event) = events.recv().await {
+                seen.push(format!("{:?}", event.entry_type));
+            }
+        })
+        .await
+        .context("recorder did not drain after stop")
+    }
+
+    fn occurrences(seen: &[String], marker: &str) -> usize {
+        seen.iter().filter(|event| event.contains(marker)).count()
+    }
+
+    #[test]
+    fn antigravity_classification_and_ownership_accept_either_transcript() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-either-transcript-ownership")?;
+        let fixture = AgyRecorderFixture::new("either transcript prompt")?;
+        let launch_started_at = SystemTime::now();
+        let user = fixture.user_input_line(launch_started_at + Duration::from_millis(200))?;
+        std::fs::write(fixture.full(), format!("{user}\n")).context("write full transcript")?;
+        std::fs::write(fixture.lossy(), format!("{user}\n")).context("write lossy transcript")?;
+
+        for transcript in [fixture.full(), fixture.lossy()] {
+            anyhow::ensure!(
+                is_native_session_file(&transcript, &AgentType::AntiGravity),
+                "{} was not classified as an AntiGravity session file; {}",
+                transcript.display(),
+                log.failure_hint()
+            );
+            let metadata = native_session_file_matching_metadata(
+                &transcript,
+                &AgentType::AntiGravity,
+                &fixture.workspace,
+                launch_started_at,
+            );
+            log.append(format!("{} -> {metadata:?}", transcript.display()))?;
+            anyhow::ensure!(
+                metadata.as_ref().and_then(|value| value.session_id.as_deref())
+                    == Some(fixture.session_id.as_str()),
+                "{} was not matched to its launch: {metadata:?}; {}",
+                transcript.display(),
+                log.failure_hint()
+            );
+        }
+        let other = fixture.logs_dir.join("transcript_other.jsonl");
+        anyhow::ensure!(
+            !is_native_session_file(&other, &AgentType::AntiGravity)
+                && antigravity_session_identity(&other).is_none(),
+            "a third file name in the logs directory was accepted; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    #[test]
+    fn antigravity_discovery_keeps_one_transcript_per_conversation() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-collapse-transcripts")?;
+        let logs = |id: &str| {
+            PathBuf::from("/g/antigravity-cli/brain")
+                .join(id)
+                .join(".system_generated/logs")
+        };
+        let (a, b, c) = (logs("a"), logs("b"), logs("c"));
+        let full = |dir: &Path| dir.join("transcript_full.jsonl");
+        let lossy = |dir: &Path| dir.join("transcript.jsonl");
+        let proof = NativeSessionSourceProof {
+            session_id: "a".to_owned(),
+            parent_session_id: None,
+            identity: NativeSessionFileIdentity::default(),
+            created: None,
+            _inode_pin: None,
+        };
+        let none_watched = HashMap::new();
+        let no_baseline = HashSet::new();
+        let mut reported = HashSet::new();
+
+        // Both files: the full one only. Lossy only: the fallback.
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a), lossy(&b)],
+            &none_watched,
+            &no_baseline,
+            &mut reported,
+        );
+        log.append(format!("both_and_fallback={collapsed:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![full(&a), lossy(&b)],
+            "discovery did not prefer the full transcript or fall back: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A pinned lossy source stays pinned when its full sibling appears,
+        // and the late appearance is reported once.
+        let watched_lossy = HashMap::from([(lossy(&a), proof.clone())]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a)],
+            &watched_lossy,
+            &no_baseline,
+            &mut reported,
+        );
+        log.append(format!("late_full={collapsed:?} reported={reported:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![lossy(&a)] && reported.contains(&lossy(&a)),
+            "a pinned lossy transcript was switched or the late full file went unreported: \
+             {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A pinned full source keeps its lossy sibling out.
+        let watched_full = HashMap::from([(full(&a), proof)]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&a), lossy(&a)],
+            &watched_full,
+            &no_baseline,
+            &mut reported,
+        );
+        anyhow::ensure!(
+            collapsed == vec![full(&a)],
+            "a pinned full transcript admitted its lossy sibling: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+
+        // A conversation with a pre-spawn transcript is dropped even when the
+        // other file is new.
+        let baseline = HashSet::from([lossy(&c)]);
+        let collapsed = collapse_antigravity_transcripts(
+            vec![full(&b), full(&c)],
+            &none_watched,
+            &baseline,
+            &mut reported,
+        );
+        log.append(format!("baseline_sibling={collapsed:?}"))?;
+        anyhow::ensure!(
+            collapsed == vec![full(&b)],
+            "a pre-spawn conversation became eligible through its new sibling: {collapsed:?}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Both transcripts exist from the start: the recording carries the full
+    /// content, each step exactly once, and the second file is not a second
+    /// session (no ambiguity, no fail-closed).
+    #[tokio::test]
+    async fn antigravity_recorder_tails_the_full_transcript_once() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-recorder-tails-full")?;
+        let fixture = AgyRecorderFixture::new("record the full transcript")?;
+        let plan = prepare_recorder_session_watcher(
+            &AgentType::AntiGravity,
+            &fixture.env()?,
+            &fixture.workspace,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::AntiGravity, plan, Arc::clone(&stop))
+                .context("AntiGravity recorder watcher unavailable")?;
+
+        let user = fixture.user_input_line(SystemTime::now())?;
+        let full_step = agy_planner_line(1, "FULL_STEP_ONE complete output", false);
+        let lossy_step = agy_planner_line(1, "LOSSY_STEP_ONE", true);
+        std::fs::write(fixture.lossy(), format!("{user}\n{lossy_step}\n"))
+            .context("write lossy transcript")?;
+        std::fs::write(fixture.full(), format!("{user}\n{full_step}\n"))
+            .context("write full transcript")?;
+
+        let mut seen = Vec::new();
+        recv_until_marker(&mut events, &mut seen, "FULL_STEP_ONE").await?;
+        let full_step_two = agy_planner_line(2, "FULL_STEP_TWO", false);
+        append_line(
+            &fixture.lossy(),
+            &agy_planner_line(2, "LOSSY_STEP_TWO", true),
+        )?;
+        append_line(&fixture.full(), &full_step_two)?;
+        recv_until_marker(&mut events, &mut seen, "FULL_STEP_TWO").await?;
+        let failed_closed = stop.load(Ordering::Relaxed);
+        stop_and_drain(&stop, &mut events, &mut seen).await?;
+        log.append(format!("failed_closed={failed_closed} events={seen:?}"))?;
+
+        anyhow::ensure!(
+            !failed_closed,
+            "the second transcript of one conversation failed the recording closed; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            occurrences(&seen, "LOSSY_STEP") == 0,
+            "the lossy transcript was recorded next to the full one: {seen:?}; {}",
+            log.failure_hint()
+        );
+        for marker in [
+            "FULL_STEP_ONE",
+            "FULL_STEP_TWO",
+            "record the full transcript",
+        ] {
+            anyhow::ensure!(
+                occurrences(&seen, marker) == 1,
+                "{marker} was not recorded exactly once: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// Only `transcript.jsonl` exists when recording starts, so the recorder
+    /// falls back to it. When `transcript_full.jsonl` appears later, the
+    /// recorder keeps tailing the lossy file: every step is recorded exactly
+    /// once, nothing from the full file is replayed, and the recording is not
+    /// failed closed as a second session.
+    #[tokio::test]
+    async fn antigravity_recorder_falls_back_and_ignores_a_late_full_transcript() -> Result<()> {
+        let log = RecorderIngestTestLog::new("antigravity-recorder-late-full")?;
+        let fixture = AgyRecorderFixture::new("record the lossy fallback")?;
+        let plan = prepare_recorder_session_watcher(
+            &AgentType::AntiGravity,
+            &fixture.env()?,
+            &fixture.workspace,
+        )?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events =
+            spawn_recorder_session_watcher(AgentType::AntiGravity, plan, Arc::clone(&stop))
+                .context("AntiGravity recorder watcher unavailable")?;
+
+        let user = fixture.user_input_line(SystemTime::now())?;
+        let lossy_step_one = agy_planner_line(1, "LOSSY_STEP_ONE", true);
+        std::fs::write(fixture.lossy(), format!("{user}\n{lossy_step_one}\n"))
+            .context("write lossy transcript")?;
+
+        let mut seen = Vec::new();
+        recv_until_marker(&mut events, &mut seen, "LOSSY_STEP_ONE").await?;
+
+        // The full transcript appears mid-recording with the same steps, then
+        // both files gain step 2.
+        std::fs::write(
+            fixture.full(),
+            format!("{user}\n{}\n", agy_planner_line(1, "FULL_STEP_ONE", false)),
+        )
+        .context("write late full transcript")?;
+        // Let at least two discovery passes see both files before the next
+        // step, so a switch or a fail-closed would have happened by now.
+        tokio::time::sleep(DISCOVERY_POLL_INTERVAL * 3).await;
+        append_line(
+            &fixture.full(),
+            &agy_planner_line(2, "FULL_STEP_TWO", false),
+        )?;
+        append_line(
+            &fixture.lossy(),
+            &agy_planner_line(2, "LOSSY_STEP_TWO", true),
+        )?;
+        recv_until_marker(&mut events, &mut seen, "LOSSY_STEP_TWO").await?;
+        let failed_closed = stop.load(Ordering::Relaxed);
+        stop_and_drain(&stop, &mut events, &mut seen).await?;
+        log.append(format!("failed_closed={failed_closed} events={seen:?}"))?;
+
+        anyhow::ensure!(
+            !failed_closed,
+            "a late transcript_full.jsonl failed the recording closed; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            occurrences(&seen, "FULL_STEP") == 0,
+            "the recorder replayed steps from the late full transcript: {seen:?}; {}",
+            log.failure_hint()
+        );
+        for marker in [
+            "LOSSY_STEP_ONE",
+            "LOSSY_STEP_TWO",
+            "record the lossy fallback",
+        ] {
+            anyhow::ensure!(
+                occurrences(&seen, marker) == 1,
+                "{marker} was not recorded exactly once: {seen:?}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     #[test]
     fn native_file_classification() {
         assert!(is_native_session_file(
@@ -5638,6 +6253,202 @@ mod tests {
         anyhow::ensure!(
             !still_matches,
             "same-size Copilot replacement inherited pinned recorder trust; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// An identity match against the pre-spawn baseline is a baseline file only
+    /// when the creation times agree (or one is unknown). The inode-reuse case
+    /// is simulated: the candidate carries a baseline `(dev, ino)` but was
+    /// created later, as a new file given a deleted baseline file's number is.
+    #[test]
+    fn baseline_identity_match_with_a_later_creation_time_is_a_recycled_inode() -> Result<()> {
+        let log = RecorderIngestTestLog::new("baseline-recycled-inode-identity")?;
+        let reused = NativeSessionFileIdentity {
+            primary: 7,
+            secondary: 42,
+        };
+        let unknown_birth = NativeSessionFileIdentity {
+            primary: 7,
+            secondary: 43,
+        };
+        let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let after = before + Duration::from_millis(1);
+        let mut baseline = NativeSessionWatchBaseline::default();
+        baseline.identities.insert(reused, Some(before));
+        baseline.identities.insert(unknown_birth, None);
+        let cases = [
+            ("recycled", reused, Some(after), false),
+            ("renamed", reused, Some(before), true),
+            ("candidate_birth_unknown", reused, None, true),
+            ("baseline_birth_unknown", unknown_birth, Some(after), true),
+            (
+                "unrelated",
+                NativeSessionFileIdentity {
+                    primary: 7,
+                    secondary: 44,
+                },
+                Some(after),
+                false,
+            ),
+        ];
+        for (case, identity, created, expected) in cases {
+            let held = baseline.holds_object(identity, created);
+            log.append(format!("{case}: held={held}"))?;
+            anyhow::ensure!(
+                held == expected,
+                "{case}: holds_object={held}, expected {expected}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A pre-spawn rollout renamed within the watched root keeps its identity
+    /// and creation time, so it stays a baseline object.
+    #[test]
+    fn renamed_baseline_rollout_stays_a_baseline_object() -> Result<()> {
+        let log = RecorderIngestTestLog::new("renamed-baseline-rollout-stays-baseline")?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create expected workspace")?;
+        let original = sessions.join("rollout-before.jsonl");
+        std::fs::write(&original, codex_session(&workspace, "pre-spawn"))
+            .context("write pre-spawn rollout")?;
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        let plan = prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
+        let renamed = sessions.join("rollout-after.jsonl");
+        std::fs::rename(&original, &renamed).context("rename pre-spawn rollout")?;
+        let metadata = std::fs::symlink_metadata(&renamed).context("stat renamed rollout")?;
+        let identity = native_session_file_identity(&renamed, &metadata);
+        let created = metadata.created().ok();
+        let held = plan.baseline.holds_object(identity, created);
+        log.append(format!(
+            "identity={identity:?} created={created:?} held={held}"
+        ))?;
+        anyhow::ensure!(
+            held,
+            "a renamed pre-spawn rollout must stay ineligible; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// ext4 hands a deleted file's inode number to the next file it creates,
+    /// so a session file created after a pre-spawn file is deleted can carry
+    /// that file's `(dev, ino)`. The recorder must still record it. APFS does
+    /// not reuse numbers that quickly, so the reuse is simulated in the
+    /// baseline: the new rollout's identity is entered with the deleted
+    /// file's creation time, exactly what a recycled number leaves behind.
+    #[tokio::test]
+    async fn new_rollout_given_a_deleted_baseline_files_inode_is_recorded() -> Result<()> {
+        let log = RecorderIngestTestLog::new("new-rollout-recycled-baseline-inode")?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create expected workspace")?;
+        let deleted = sessions.join("rollout-deleted.jsonl");
+        std::fs::write(&deleted, codex_session(&workspace, "pre-spawn"))
+            .context("write pre-spawn rollout")?;
+        // The fix tells a recycled inode number apart by the creation (birth)
+        // time, so the test needs a filesystem that reports one; without it
+        // the recorder keeps its identity-only behaviour, which this test
+        // cannot tell from the fix. Skip, visibly, rather than fail or pass.
+        if let Err(error) =
+            std::fs::symlink_metadata(&deleted).context("stat pre-spawn rollout")?.created()
+        {
+            let reason = format!(
+                "the filesystem under {} reports no file creation (birth) time ({error}); the \
+                 recycled-inode check needs one",
+                temp.path().display()
+            );
+            log.append(format!("result=skipped reason={reason}"))?;
+            {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "SKIP: new_rollout_given_a_deleted_baseline_files_inode_is_recorded: {reason}"
+                );
+            }
+            ci_skip_tracker::skip!(reason.as_str());
+        }
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        let mut plan =
+            prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
+        let deleted_metadata = std::fs::symlink_metadata(&deleted).context("stat pre-spawn")?;
+        let deleted_identity = native_session_file_identity(&deleted, &deleted_metadata);
+        let deleted_created = plan
+            .baseline
+            .identities
+            .remove(&deleted_identity)
+            .context("the pre-spawn rollout is in the baseline")?;
+        anyhow::ensure!(
+            deleted_created.is_some(),
+            "the filesystem reports a creation time, but the baseline did not record it; {}",
+            log.failure_hint()
+        );
+        std::fs::remove_file(&deleted).context("delete pre-spawn rollout")?;
+
+        let current = sessions.join("rollout-current.jsonl");
+        std::fs::write(&current, codex_session(&workspace, "current recording"))
+            .context("write current rollout")?;
+        let current_metadata = std::fs::symlink_metadata(&current).context("stat current")?;
+        let current_identity = native_session_file_identity(&current, &current_metadata);
+        plan.baseline.identities.insert(current_identity, deleted_created);
+        log.append(format!(
+            "deleted={deleted_identity:?}@{deleted_created:?} current={current_identity:?}@{:?}",
+            current_metadata.created().ok()
+        ))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
+                    return Some(event);
+                }
+            }
+            None
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "the new rollout was skipped as a baseline file; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
+        stop.store(true, Ordering::Relaxed);
+        log.append(format!("first_event={:?}", event.entry_type))?;
+        anyhow::ensure!(
+            matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content } if content.contains("current recording")
+            ),
+            "unexpected first event {:?}; {}",
+            event.entry_type,
             log.failure_hint()
         );
         log.append("result=ok")?;

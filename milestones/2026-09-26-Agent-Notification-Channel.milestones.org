@@ -5,9 +5,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M5, M7, M8, and M9 are completed; M10 phase 1 (the real `HangDiagnosticEngine` behind `AntiHaltingMonitor::check_hang_conditions`, with macOS process inspection, classification, `sample(1)` stacks, libproc sockets and progress signals) is done on `m4`. Next on `m4`: M10 phase 2 (instantiate the monitor in `CommandTraceBridge` and `ah-rest-server`'s executor, `ah-output-guard` on chunks, `StallIncident` → `AntiHaltingResumeConfirmed`, M7's `LadderEventForwarder` / `AntiHaltingChannel` on every live monitor, and M10's two bridge tests), then M11 → M12 (M11 sets each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]`, resolving `mode = "auto"` against M9's `NotificationCapability::acts_during_foreground_command`); execute M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend` and the M10 monitor test on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
-  :last_updated: 2026-10-17
-  :current_milestone: M10
+  :next_steps: M1, M2, M3, M4, M5, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`). Next on `m4`: M11 phase 2 (the `auto_background` takeover — replace `in_band_takeover_fallback` in `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`, which publishes in-band conclusions on the queue until then — plus `ah-proc-contain` handles on `BackgroundProcess` and session-end teardown), then phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI, whose commands then join the reminders' `follow_up`) → M12; execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :last_updated: 2026-10-18
+  :current_milestone: M11
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
   :END:
 
@@ -163,7 +163,7 @@
       file: crates/ah-notification-routing/src/sinks/agent_session_dispatch.rs
 
     - test_name: proptest_queue_read_from_any_id_is_a_suffix
-      description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost
+      description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost. Since M11 the sequences also replace standing correlated entries (`supersede`), ask to replace entries that do not stand (refused, nothing changes) and retract replaced entries (no line added): a replaced entry is never handed out again, also to a reader holding its id
       status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue_properties.rs
 
@@ -1428,7 +1428,7 @@
 
 ** M10: Wire `ah-hang-diag`, `ah-proc-inspect`, `ah-output-guard`, and `StallIncident` into `AntiHaltingMonitor` and `CommandTraceBridge`
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M7, M9
    :complexity: large
    :END:
@@ -1468,7 +1468,11 @@
       L0 snapshot, L1 CPU/syscall deltas, L2 `sample(1)` stacks), `sample(1)`
       stack sampling (`stack/macos/`), libproc sockets (`network/macos/`) and
       progress signals (`progress/macos/`); confidences per level are documented
-      in `specs/Agent-Anti-Halting.md` § "macOS: confidence by level". The Linux
+      in `specs/Agent-Anti-Halting.md` § "macOS: confidence by level" (a busy
+      loop is judged on the loop its samples stay in, and on the CPU its thread
+      wanted — a thread that used CPU without a single system call was
+      runnable throughout — so a loaded host neither splits its stacks nor
+      starves it below the documented 0.9). The Linux
       backend compiles for `aarch64-unknown-linux-gnu`; M13 runs it. Each
       progress sample re-reads the tree, so a build whose compilers are
       shorter-lived than a level still reads as progressing. A diagnosis that
@@ -1482,17 +1486,129 @@
       captured as Agent Harbor's findings, and `--detail` prints the captured
       process tree, descriptors, stacks, sockets and runtime dumps under the
       external-input label; `--json` is the whole bundle)
-    - [ ] Instantiate `AntiHaltingMonitor` inside `CommandTraceBridge`
+    - [X] Instantiate `AntiHaltingMonitor` inside `CommandTraceBridge`
       (`crates/ah-agents/src/command_trace_bridge.rs`) and `ah-rest-server` task
       execution (`crates/ah-rest-server/src/executor.rs`), feeding live
       `CommandStart`, `CommandChunk` (through `ah-output-guard`), `CommandEnd`,
       and `FileWrite` events into the monitor
-    - [ ] Wire `StallIncident::open` and `StallIncident::try_confirm`
+      (phase 2. `CommandTraceBridgeConfig::with_anti_halting(LiveAntiHaltingSetup)`
+      makes the bridge run a `LiveAntiHalting`
+      (`crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`) fed
+      synchronously from the bridge's request handler: one `AntiHaltingMonitor`
+      per live command, all sharing one `HangDiagnosticEngine`, on a task of its
+      own that checks them every `sample_interval`. A monitored command is a
+      shell invoked on a command string (`sh`/`bash`/`zsh`/… `-c` among the
+      shell's leading options, `cmd /c`, `pwsh -Command`, also behind a wrapper
+      such as `sandbox-exec`) **started by the agent** and not inside an
+      already-monitored command's tree. Agent-side processes are never
+      commands: the recorded command (a child of the recorder or of its command
+      supervisor); every process an Agent Harbor launcher marks as the agent or
+      its launch wrapper (`AH_AGENT_LAUNCHED_BY`, naming the marked process's
+      parent: `ah agent start`, the `sh -c` stdin-prompt wrappers of Claude,
+      Codex, Gemini, Amp and the in-VM services, the request-capture launcher,
+      every ACP launch) together with everything between it and the recorder;
+      and everything an agent-side process starts that is not a command-string
+      shell — the agent's runtime whatever its shape (Gemini CLI's relaunch,
+      npm Codex's native binary, Qwen 0.23's `cli.js`, a forked child until it
+      executes a command string) and the helpers it runs directly. A process
+      the reports leave unplaced (its start not yet reported, an untraced image
+      in between) is placed by walking its ancestry with the inspector. The
+      agent's internal shells are not commands, nor is anything they run:
+      Agent Harbor's own hooks, Claude Code's harness shells (`AI_AGENT=…_harness`),
+      hooks the agents mark (Gemini, Qwen, Grok), shell-environment snapshots
+      and probes (Claude Code, Codex, Goose, Grok). A package runner's script
+      (`npx` starting a package's program: the agent itself under
+      `npx @google/gemini-cli`, or an MCP server) is launch plumbing, and the
+      program it starts is agent-side; the shells a helper (an MCP or language
+      server) starts are monitored, as tool calls the agent waits on. A command
+      whose first standard-output message is JSON-RPC and one running Agent
+      Harbor's `ah agent monitor` are released. The per-agent shapes (Claude
+      Code, Codex native and npm, Gemini CLI, Qwen Code, Goose, opencode, Amp,
+      Grok; Copilot CLI and Cursor CLI untraced) are recorded in
+      `specs/Agent-Anti-Halting.md`. A command whose reported parent is not its
+      parent on this host (PID-namespace pids) is not monitored (namespace
+      mapping: M13). Its descendants are members of its tree, so a member's
+      output (through the monitor's `OutputGuard`) is the command's output.
+      Resources are bounded: at most 64 live commands (`with_max_commands`),
+      4096 members per tree, 4096 agent-side processes, 8 MiB of queued output,
+      64 open incidents; a command whose process vanishes without a reported
+      end stops being monitored after a 1 s grace. `FileWrite` comes from the
+      shim and from the agent's own successful file-writing tool calls
+      (`AgentFileWrites` over the session watcher). The shim names every
+      message by the process it is about (`command_id = pid`,
+      `ah_command_trace_proto::command_id_for_pid`; it sent 0 for everything,
+      so a `CommandEnd`, which carries no pid, could not be paired with its
+      command), and registers every child it forks as well as those it
+      spawns, so a parent's `wait` hooks report the end and exit code of a
+      command whose image does not load the shim (a system shell on a
+      SIP-enabled Mac). On Windows the `CreateProcessW` start carries the
+      command line split as the C runtime splits it
+      (`split_windows_command_line`) and the launch marker, and since that
+      shim reports no end the monitor ends a command from a process handle
+      with its exit code. On macOS nothing injects the shim into an image that
+      cannot take it (`exec_image_compat`, used by the `stackable-hooks`
+      propagation hooks, the recorder and the ACP client): an `arm64e` image
+      is judged by the kernel's own pointer-authentication decision, observed
+      on the image started suspended (`/bin/bash`, `/bin/zsh` keep the shim;
+      `env`, `git`, `ls`, `/bin/dash` are withheld), an `arm64e` image whose
+      decision cannot be observed, a foreign-architecture image or a Node.js
+      single executable application is withheld. The observation never blocks
+      the process it runs in (the kill re-sent, the reaping polled and bounded,
+      no probe left suspended) and is shared with every child the process
+      forks (an anonymous shared mapping made at load), so a shell observes an
+      image once; a script is judged by its interpreter's image. A
+      `#!/usr/bin/env NAME` script (every npm-installed agent) is started as
+      `env` would start it, minus `env` — `NAME` found as `env`'s `execvp`
+      finds it, `argv[0]` `NAME` — by the propagation hooks, both recorder
+      paths and the ACP client, so such an agent is traced at all; only when
+      that is exactly what would happen untraced (the `#!` line as the kernel
+      reads it, no `\r`, within 512 bytes; an executable script on an
+      executable file system; not set-ID), and otherwise not at all. The exec
+      hooks read `PATH` with the C library's `getenv`, never Rust's
+      environment lock. Live: `ah agent
+      record` builds the setup (`crates/ah-cli/src/live_anti_halting.rs`) from
+      the resolved `[anti_halting]` config (every key honoured or reported once
+      with its owning milestone, `settings_notices`), the session id and
+      `--repo` (evidence anchor), and runs the bridge in both recorder paths —
+      interactive (shim forced into the agent's environment even when
+      snapshots are off, except for agents that do not run with it: Copilot
+      CLI and Cursor CLI, for which the recorder warns that no stall will be
+      detected) and `--passthrough`; `AntiHaltingResumeConfirmed` is written to
+      the AHR and the daemon's session events; a command-trace endpoint the
+      launcher already set for the session is relayed to rather than shadowed,
+      and the ACP client's own bridge (`ah tui acp-client` with a task-manager
+      socket) relays to the recorder's, so an ACP agent's commands reach the
+      session's monitor.
+      The REST executor launches every task through `ah agent record
+      --passthrough --headless`, so the monitor runs in that recorder — the
+      executor instantiates none of its own and passes the recorder the
+      session's queue (`AH_DAEMON_DB_PATH` from its SQLite database,
+      `AH_TENANT_ID` the task's org, both replacing operator overrides), or,
+      for a PostgreSQL-backed server, which keeps no agent notification queue,
+      `AH_NOTIFICATION_QUEUE_UNAVAILABLE`, so the recorder publishes nowhere
+      rather than into a default database. The ACP client's bridge runs no
+      monitor, because the recorder it launches hosts it. Hardening of the
+      engine and inspector: libproc reads are bracketed by a start-time check
+      so a pid recycled between reads (or between levels, or between progress
+      samples) is reported gone instead of describing another process;
+      dual-stack (IPv4-mapped) listening sockets render as IPv6; the focus
+      `shape` is linear; `[anti_halting.redaction]` `redact_private_ips`,
+      `redact_credentials_in_urls`, `custom_patterns` and `sensitive_paths`
+      apply to commands, argv, paths and socket endpoints, and credential
+      socket paths are always redacted)
+    - [X] Wire `StallIncident::open` and `StallIncident::try_confirm`
       (`crates/ah-command-trace-server/src/anti_halting/events.rs`) into the live
       `CommandTraceBridge` event loop so a qualifying recovery action (`CommandEnd`
       with exit code 0 or `FileWrite`) emits `SessionEvent::AntiHaltingResumeConfirmed`
       into `ah-analytics`'s `PreventedHaltsDerivation`
-    - [ ] Attach M7's class-1 producer to every live monitor: install
+      (phase 2. A conclusion opens `StallIncident::open_for(session, conclusion)`;
+      `StallIncident::try_confirm(RecoveryAction)` confirms on the stalled
+      command's own end with exit 0 and no signal, on the end with exit 0 of a
+      command started after the conclusion (one already running then is not
+      the recovery), or on a file write; the event goes to the setup's session
+      sink, which the recorder writes into the AHR and the daemon's session
+      events, the input of `PreventedHaltsDerivation`)
+    - [X] Attach M7's class-1 producer to every live monitor: install
       `LadderEventForwarder` (beside the existing emitters, through
       `BroadcastEventEmitter`) on each instantiated `AntiHaltingMonitor`, run
       `AntiHaltingChannel::run` (`ProgressChannel::anti_halting_channel`) for
@@ -1502,10 +1618,40 @@
       command's `ProgressMonitoringStopped` retracts it (M7 shipped the
       producer, the consumer and the conclusion signal; no production process
       instantiates the monitor until this milestone)
+      (phase 2. Each live monitor's emitter is a `BroadcastEventEmitter` of a
+      conclusion tap and a `LadderEventForwarder`; one `AntiHaltingChannel::run`
+      per recording publishes to the queue of the session the recorder records,
+      resolved as `ah agent monitor` resolves it (`session_database_path()`,
+      `authenticated_org()`), and the bridge's shutdown drains it. A command's
+      end stops its monitor, whose `ProgressMonitoringStopped` retracts a
+      published conclusion. `[anti_halting] enabled = false` and `--no-monitoring`
+      run no monitor. A live monitor notifies and never terminates: its `Kill`
+      recommendation is not acted on, and every conclusion keeps the default
+      `StallDelivery::Monitor`, which M11 sets from `[anti_halting.process_timeouts]`)
+    - [X] Tear down the whole process tree every live test starts, however the
+      test ends (review follow-up: failed runs of the live `ah agent record`
+      tests had left their stand-in agents, MCP helpers and `sleep`s running,
+      found 11–19 hours later). The test-support crate `ah-test-process-tree`
+      (`ProcessTree`, Unix) spawns each root in its own process group with a
+      per-tree environment marker; its teardown freezes (`SIGSTOP`) everything
+      its nets reach before killing anything — the roots' groups, the roots'
+      descendants proven by parent links (`ah_proc_contain::walk`, which
+      survive `setsid`), every process of the user carrying the marker
+      (macOS `KERN_PROCARGS2`, Linux `/proc/<pid>/environ`), whatever its
+      group, session or parent, and the process groups marked processes lead —
+      then kills it all and sweeps the marker until nothing carries it. It runs
+      when the tree is dropped (success, failed assertion, deadline panic) and,
+      for every live tree, on `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT` before the
+      signal's default action (cargo-nextest's `slow-timeout` signals the test's
+      process group, which the roots have left). Used by
+      `crates/ah-cli/tests/live_anti_halting_record.rs` (the recorder, `git`,
+      the untraced wrapper run), `crates/ah-command-trace-e2e-tests/tests/
+      shim_process_identity.rs` (the traced shells, the env-script runs) and the
+      real shells of the `ah-agents` bridge and live-monitor tests
 
 *** Verification
     - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
-      description: Spawning a real `ah-hang-diag-fixtures` binary (`hang_stdin_block`, `hang_deadlock`, `hang_busyloop_cpu`) under `AntiHaltingMonitor` invokes `HangDiagnosticEngine`, classifies the hang category with >= required confidence, and writes a redacted `HangEvidenceBundle`
+      description: Spawning a real `ah-hang-diag-fixtures` binary (`hang_stdin_block`, `hang_deadlock`, `hang_busyloop_cpu`) under `AntiHaltingMonitor` invokes `HangDiagnosticEngine`, classifies the hang category with >= required confidence, and writes a redacted `HangEvidenceBundle`. Stressed: 10 runs of the whole `ah-command-trace-server` package with 14 CPU burners on the 16-core host, all passing (the busy loop concluded at 0.99 with 93–97% of a CPU; a phase-1 run under load had concluded it at 0.84 — see `test_a_busy_loop_split_between_its_frames_is_concluded_above_0_9`)
       status: passing
       falsifying_mutation: Starting no engine at the deadline (`spawn_diagnosis` replaced by an error, i.e. concluding without a diagnosis as the stub did): "hang_stdin_block: the deadline starts the engine"; and, separately, not redacting the process tree's argv (`process.cmdline = process.cmdline.clone()` in `redact_evidence_bundle`): "hang_stdin_block: 'ghp_0123456789abcdefghijklmnopqrstuvwxyz' reached the persisted bundle"
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
@@ -1679,18 +1825,464 @@
       file: crates/ah-cli/src/agent/evidence.rs
 
     - test_name: test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed
-      description: Streaming `CommandStart` -> stall intervention -> qualifying `CommandEnd { exit_code: 0 }` through `CommandTraceBridge` opens a `StallIncident` and emits `SessionEvent::AntiHaltingResumeConfirmed`, incrementing the `anti_halting` counter in `PreventedHaltsDerivation`
-      status: pending
+      description: Streaming `CommandStart` -> stall intervention -> qualifying `CommandEnd { exit_code: 0 }` through `CommandTraceBridge` opens a `StallIncident` and emits `SessionEvent::AntiHaltingResumeConfirmed`, incrementing the `anti_halting` counter in `PreventedHaltsDerivation`. Real `/bin/sh -c` processes, framed SSZ requests on the bridge's socket as the shim writes them, the real engine; the conclusion alone emits nothing and a repeated end does not count twice
+      status: passing
+      falsifying_mutation: Not confirming the incident at a command's end (the `self.confirm(&RecoveryAction::CommandEnded { .. }, Some(key))` call in `LiveCommands::finish_command` replaced by `let _ = (exit_code, signal);`): "the recovery emits AntiHaltingResumeConfirmed"
       file: crates/ah-agents/src/command_trace_bridge.rs
 
     - test_name: test_live_monitor_conclusion_reaches_the_session_queue
       description: A command that stalls under `CommandTraceBridge` with the monitor live publishes exactly one `stall.concluded` into the session's queue, read back by a real `ah agent monitor`, whose `follow_up` resolves to the persisted bundle; nothing is published while the ladder escalates, and the line is retracted when the command ends
-      status: pending
+      status: passing
+      falsifying_mutation: Not installing the `LadderEventForwarder` (`drop(forwarder)` instead of pushing it into the `BroadcastEventEmitter`): "ah agent monitor printed the stall's conclusion"; and, separately, not stopping the monitor at the command's end (`stop_command` replaced by an error in `finish_command`): "ending the command retracts the conclusion"
       file: crates/ah-agents/src/command_trace_bridge.rs
+
+    - test_name: test_live_monitor_tracks_concurrent_commands_independently
+      description: Two concurrent commands each run under their own monitor: the stalled one is concluded (one line, for its pid), the one doing file I/O is extended and never concluded, and its normal end neither retracts the other's line nor confirms the incident (it was already running at the conclusion); a command started after the conclusion that succeeds does confirm it
+      status: passing
+      falsifying_mutation: Attributing every command's successful end to an open incident (`Some(_key) => true` in `LiveCommands::confirm`): "a command already running at the conclusion is not the recovery"
+      file: crates/ah-agents/src/command_trace_bridge.rs
+
+    - test_name: test_live_monitor_disabled_by_configuration
+      description: `[anti_halting] enabled = false` runs no monitor: the bridge still traces and forwards its session events, but a stalling command is never diagnosed, concluded, persisted or published
+      status: passing
+      falsifying_mutation: Ignoring `enabled` in `LiveAntiHalting::start` (`if false && !setup.config.enabled`): "no monitor runs"
+      file: crates/ah-agents/src/command_trace_bridge.rs
+
+    - test_name: test_bridge_relays_notifications_to_an_upstream_bridge
+      description: A recorder bridge given an upstream command-trace endpoint (the one its launcher set for the session — the REST executor's own bridge with command tracing on) forwards every start and end it receives to that upstream bridge, so neither shadows the other
+      status: passing
+      falsifying_mutation: Not forwarding (`let _ = relay;` in place of `relay.forward(&request)` in the bridge's request handler): "the upstream bridge receives the start and the end: []"
+      file: crates/ah-agents/src/command_trace_bridge.rs
+
+    - test_name: shell_command_invocations_are_the_monitored_unit
+      description: What an agent runs a tool command as is a monitored command — `sh`/`bash`/`zsh` with `-c` among the shell's leading options (combined as `-lc`/`-eo`, after `-o`/`-O`/`+o` and their arguments or `--rcfile <file>`), behind `sandbox-exec … --`, `fish -c`/`--command=`, `cmd /c` after `/d /s`, `pwsh -Command`/`-c` after valued parameters, `powershell` with a positional command or `-EncodedCommand` — and what is not a command string is not: a script file, an interactive or login shell, a `-c` after the shell's first operand (`bash -e /nix/…/codex -c model=…`, a nixpkgs wrapper script given Codex's own overrides) or after `--`, `fish -C` taking `-c` as its value, `cmd` after a script, `pwsh -File`, `npx` and a server binary
+      status: passing
+      falsifying_mutation: Scanning past the shell's first operand for `-c` (`(None, None) => continue` in `runs_command_string`): fails on `["bash", "-e", "/nix/store/y-codex/bin/codex", "-c", "model=\"gpt-5\"", "exec"]`
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_live_command_selection_and_attribution
+      description: Which processes become monitored commands (scripted inspector): a command-string shell the agent starts (re-described when it executes), not the recorded command (a child of the recorder or of its command supervisor), not the `sh -c` npm runs an `npx`-launched MCP server with (a package runner's script: launch plumbing), not a process inside a monitored tree (a program it runs and a nested shell join it and their output is the command's, also when a start arrives before its shell's); at most `max_commands` at once; a process whose reported parent (the agent) is not its parent on this host — PID-namespace pids naming another host process — or that already vanished is not monitored
+      status: passing
+      falsifying_mutation: Not recognising the command supervisor (`&& false` on `is_command_supervisor(ppid)` in `is_recorded_command`): "so is the recorded command behind the supervisor"; separately, not joining a process to its command's tree (`self.tree_of(ppid).filter(|_| false)` in `LiveCommands::started`): "its output is the command's", left None right Some(5006); not cross-checking the reported parent with the inspector's (`Ok(info) if false && ppid != 0 && info.ppid != ppid`): "a mismatched parent is not this process", left [5006, 5009] right [5006]
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_agent_launch_plumbing_is_never_a_command
+      description: The production launch shape (scripted inspector): the recorder's `ah agent start --no-record` launcher, the `sh -c` stdin-prompt wrapper it marks and the agent the wrapper marks (`AH_AGENT_LAUNCHED_BY`) are not commands, only the agent's own `zsh -c` is; a wrapper reported before the agent's mark is released once the agent shows it is its launcher; under a script that runs the agent, a forked child reporting the script's argv is not a command until it executes a command string; the marker counts only on the process whose parent it names
+      status: passing
+      falsifying_mutation: Ignoring the launch marker (`if false && marks.launched_agent` in `LiveCommands::started`), and separately not reading it from the start's environment (`launched_agent: false && …` in `StartMarks::read`): "only the agent's own command", left [4000004] (the wrapper) right [8001]; not re-judging a forked child that executes a command string (`if false && side.by_parentage && …`): "the command it executes is", left [8001] right [8001, 8003]
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_servers_and_the_notification_monitor_are_released
+      description: A command whose first standard-output message is JSON-RPC (a stdio MCP or language server launched through a shell; decided once that message is complete, and by the first one only) is released, as is a command running Agent Harbor's `ah agent monitor`; a command's ordinary output keeps it monitored
+      status: passing
+      falsifying_mutation: Not releasing a JSON-RPC peer (`Some(true) => protocol = None::<()>` in `LiveCommands::output`): "a JSON-RPC peer is a server, not a command", left [9001, 9003] right [9003]; and, separately, not recognising `ah agent monitor` (`if false && is_agent_harbor_monitor(..)` in `LiveCommands::started`): "the notification monitor waits by design", left [9003, 9004] right [9003]
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_live_command_without_a_reported_end_is_noticed_gone
+      description: A monitored command whose process vanishes without a reported end keeps its monitor for a 1 s grace (for the end to arrive) and is then no longer monitored
+      status: passing
+      falsifying_mutation: Never dropping a vanished command (`if since.elapsed() >= GONE_GRACE && false` in `LiveCommands::check`): "then it is no longer monitored"
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: shim_incompatible_agents_are_recognised
+      description: Copilot CLI and Cursor CLI, which do not run with the shim loaded, are recognised as the recorded executable, as an `ah` launcher's subcommand or `--agent` value, and by the recording's agent tag; other agents and incidental words are not
+      status: passing
+      falsifying_mutation: Dropping Cursor CLI's names from `SHIM_INCOMPATIBLE_AGENTS`: "assertion failed: blocked(\"cursor-agent\", &[\"-p\", \"fix it\"], None)"
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: snapshot_indicator_cursor_tui
+      description: (Existing `ah-tui` snapshot test, the regression the reviewer found.) Cursor CLI recorded interactively with the live monitor on completes its tool commands and takes snapshots, because the monitor alone does not force the shim into an agent that does not run with it; the whole `snapshot_indicator_integration` target is back to its base results (93 run, 90 passed; the three failures — goose and the two Cursor transparent-capture tests — fail on base 42831e6d6 too)
+      status: passing
+      falsifying_mutation: Forcing the shim for the monitor regardless of the agent (`agent_blocker.is_none() || true` in `record.rs`): "Expected at least one snapshot (counter or gutter indicator) for cursor_tui" (polling ended with max_snapshot_count=0); `snapshot_indicator_copilot` still passes under that mutation, because `stackable-hooks` withholds the shim from Copilot's Node.js single executable image itself
+      file: crates/ah-tui/tests/snapshot_indicator_integration.rs
+
+    - test_name: the_prompt_wrapper_runs_the_agent_marked_as_launched
+      description: The real stdin-prompt wrapper script (`/bin/sh -c`, as Claude, Codex, Gemini and the in-VM services run it) is marked with its launcher's pid and starts the agent with its stdin from the prompt file and `AH_AGENT_LAUNCHED_BY` naming the wrapper — the agent's parent
+      status: passing
+      falsifying_mutation: Leaving the marker out of `PROMPT_STDIN_WRAPPER_SCRIPT`: "the agent names its parent, the wrapper: marker=50371 parent=50565" (the agent inherited the wrapper's own mark)
+      file: crates/ah-agents/src/prompt_stdin.rs
+
+    - test_name: the_marker_names_the_parent_of_the_launched_process
+      description: `AH_AGENT_LAUNCHED_BY` marks only the process whose parent it names: an inherited copy in that process's children, a malformed or zero value, and a zero parent are not a mark
+      status: passing
+      falsifying_mutation: Accepting any marker value (`agent_launched_by(env).is_some()` in `is_launched_agent`): "an inherited copy names another process"
+      file: crates/ah-command-trace-proto/src/agent_launch.rs
+
+    - test_name: test_windows_command_lines_split_like_the_c_runtime
+      description: `split_windows_command_line` splits a `CreateProcessW` command line into argv by the Microsoft C runtime's rules (the program name ends at its closing quote or first whitespace; backslashes are literal unless before a quote, where 2n yield n and a delimiter, 2n+1 yield n and a literal quote; `""` inside quotes is a literal quote), checked against the documented examples, so `cmd.exe /c …` and `pwsh -Command …` are recognised on Windows
+      status: passing
+      falsifying_mutation: Treating an odd backslash run before a quote as even (`backslashes % 2 == 2`): `prog "ab\"c" "\\" d`, left ["prog", "abc \\ d"] right ["prog", "ab\"c", "\\", "d"]
+      file: crates/ah-command-trace-proto/src/windows_command_line.rs
+
+    - test_name: agent_file_writes_are_successful_file_writing_tool_calls
+      description: The agent's own file edits (Write/Edit/MultiEdit/NotebookEdit/apply_patch/… tool calls) are `FileWrite` recovery actions when their result succeeds — reported once, at the result; failed edits, reads and commands are not
+      status: passing
+      falsifying_mutation: Reporting the write at the tool use instead of its successful result (`Some(path)` from the `ToolUse` arm of `AgentFileWrites::observe`): "a tool use is not yet a write", left Some("/r/a.rs") right None
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_agent_record_runs_a_live_monitor_for_the_recorded_session
+      description: The real `ah agent record --headless` (interactive recorder, `--hooks-available`, so no snapshot needs the shim) runs a live monitor for the session it records: a stand-in agent's stalled `bash -c` is concluded into the session's queue (`AH_HOME`/`AH_TENANT_ID` resolution, exactly the conclusion — of the agent's command, not the agent — and its retraction), `follow_up` names the bundle under the configured `artifacts_dir`, the command's end reaches the monitor with exit code 0, and the agent's unblocking of the command is recorded in the AHR as one `AntiHaltingResumeConfirmed`
+      status: passing
+      falsifying_mutation: Not forcing the shim for the monitor (`monitor_wants_shim && agent_blocker.is_none() && false` in `record.rs`): "the recorded session's stalled command reached its queue as stall.concluded"; and, separately, dropping the monitor's session events in the recorder's main loop (`drop(event)` instead of `record_anti_halting_event`): "the stalled command's successful end is recorded as the recovery", left 0 right 1
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_passthrough_agent_record_runs_a_live_monitor_for_the_recorded_session
+      description: The same through `ah agent record --passthrough --headless` (the recorder shape the REST executor launches every session in); in both, the stand-in agent is a script that forks a subshell which executes its command's `bash -c`
+      status: passing
+      falsifying_mutation: Discarding the setup in the `agent record` dispatch (`let _discarded = setup_for_recording(..)` in `main.rs`): "the recorded session's stalled command reached its queue as stall.concluded"; and, separately, not re-judging a forked child that executes a command string: "the stall concluded is the agent's command \"sleep 600; :\", not \"sleep 600\"" (the agent's forked child stayed agent-side when it executed the command string)
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_executor_launch_shape_monitors_the_agents_commands_only
+      description: The REST executor's production launch shape — `ah agent record --passthrough --headless` around `ah agent start --agent claude --no-record --non-interactive`, which runs the agent (a Node.js stand-in, `AH_CLAUDE_BINARY`) through the `sh -c` stdin-prompt wrapper; the agent spawns an MCP server through `npx` (npm runs its bin with `sh -c`: a package runner's script), a JSON-RPC server through `bash -c`, three shells it runs for itself that idle past every deadline (Agent Harbor's notification hook, a Claude Code harness shell tagged `AI_AGENT=…_harness`, a shell-environment snapshot `zsh -c -l 'SNAPSHOT_FILE=…'`), and its stalled command through `/bin/zsh -c`. Exactly one conclusion, for the agent's `/bin/zsh -c` command (not the launcher, the wrapper, the agent, a server, its package script or an internal shell), and after the agent unblocks it its exit-0 end is recorded as the one `AntiHaltingResumeConfirmed`; the recorder's log says why each other process is not monitored
+      status: passing
+      falsifying_mutation: Not reading the launch marker from the start's environment (`launched_agent: false && …` in `StartMarks::read`): "the recorded session's stalled command reached its queue as stall.concluded" (the wrapper became the command, the agent's command a member of its tree); not releasing a JSON-RPC peer: "only the stalled command is concluded (not the agent, its launchers or its servers)", left 2 right 1
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_system_bash_command_is_monitored_with_its_exit_code
+      description: A stalled command run by Apple's `/bin/bash -c` (which loads the shim: the kernel runs it with pointer authentication disabled), spawned as Node.js `child_process.spawn` spawns it, is concluded, its end reaches the monitor with exit code 0, and the recovery is confirmed
+      status: passing
+      falsifying_mutation: Withholding the exit code from the open incidents (`exit_code.filter(|_| false)` in the `confirm` of `finish_command`): "the stalled command's end reached the monitor with its exit code"
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_system_zsh_command_is_monitored_with_its_exit_code
+      description: The same with Apple's `/bin/zsh -c`
+      status: passing
+      falsifying_mutation: The same mutation: "the stalled command's successful end is recorded as the recovery", left 0 right 1
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_a_shell_without_the_shim_is_ended_by_its_spawning_parent
+      description: A command whose shell does not load the shim (`/bin/dash`, which the kernel runs with pointer authentication enabled, so `stackable-hooks` withholds the shim — the position every system shell is in on a SIP-enabled Mac), `posix_spawn`ed by its agent: its start comes from the parent's spawn hook and its end with exit code 0 from the parent's wait hook, so it is concluded and its recovery confirmed
+      status: passing
+      falsifying_mutation: Not registering `posix_spawn`ed children in the shim (`register_spawned_child` removed from the spawn hooks): "the stalled command's end reached the monitor with its exit code"
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_a_shell_without_the_shim_is_ended_by_its_forking_parent
+      description: The same for a `/bin/dash -c` started with `fork`+`exec` by a shimmed `bash` agent: the shim registers every child it forks, so the parent's wait hook reports the end and exit code
+      status: passing
+      falsifying_mutation: Not registering forked children (`if pid > 0 && false` in the shim's `fork` hook): "the stalled command's end reached the monitor with its exit code"
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_live_monitor_setup_follows_configuration_and_flags
+      description: The recorder's setup follows the resolved `[anti_halting]` table (spec defaults, `enabled = false`, malformed values fall back to defaults with a warning) and `--no-monitoring`, needs a session id, anchors a relative evidence directory at `--repo`, publishes to an existing session database, and publishes nowhere when the launcher says the server keeps no queue (`AH_NOTIFICATION_QUEUE_UNAVAILABLE`)
+      status: passing
+      falsifying_mutation: Ignoring `--no-monitoring` in `setup_for_recording` (`let _ = no_monitoring;`): "--no-monitoring disables the monitor"; and, separately, ignoring the no-queue marker (`.filter(|_| false)` on it in `session_channel`): "no queue when the server keeps none"
+      file: crates/ah-cli/src/live_anti_halting.rs
+
+    - test_name: anti_halting_recorder_env_names_the_session_queue
+      description: The REST executor gives the `ah agent record` it launches the session's queue — `AH_DAEMON_DB_PATH` (its SQLite database) and `AH_TENANT_ID` (the task's org), replacing an operator's `agent_env_overrides` of either (warned) — and, for a server whose database is not a SQLite file (PostgreSQL), `AH_NOTIFICATION_QUEUE_UNAVAILABLE` and no database, removing an override's database
+      status: passing
+      falsifying_mutation: Keeping operator overrides (`true` from the `retain` in `apply_anti_halting_recorder_env`): left ["org-operator", "org-7"] right ["org-7"]; and, separately, never passing the database (`match session_database.filter(|_| false)` in `anti_halting_recorder_env`): left [("AH_TENANT_ID", "org-7"), ("AH_NOTIFICATION_QUEUE_UNAVAILABLE", …)] right [("AH_TENANT_ID", "org-7"), ("AH_DAEMON_DB_PATH", "/srv/ah/daemon.sqlite")]
+      file: crates/ah-rest-server/src/executor.rs
+
+    - test_name: sqlite_database_file_names_only_a_file
+      description: The executor's session database is the SQLite file behind the server's database URL (`sqlite:` / `sqlite://` prefixes and `?` options stripped); in-memory and Postgres databases name none
+      status: passing
+      falsifying_mutation: Keeping the URL's options (no `split('?')` in `sqlite_database_file`): "sqlite:///srv/ah/daemon.sqlite?mode=rwc", left Some("/srv/ah/daemon.sqlite?mode=rwc") right Some("/srv/ah/daemon.sqlite")
+      file: crates/ah-rest-server/src/dependencies.rs
+
+    - test_name: real_shim_names_each_process_in_its_command_id
+      description: The production shim, loaded into a real shell, names every start, output chunk and end by the process it is about (`command_id = pid`), so a `CommandEnd` (which carries no pid) names the process that ended, with its exit code
+      status: passing
+      falsifying_mutation: Sending the unattributed id in the shim's end (`|_| UNATTRIBUTED_COMMAND_ID` in `posix.rs`): "the shell's end names it, with its exit code"
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: traced_processes_can_run_arm64e_system_tools
+      description: A shimmed process runs Apple's `arm64e` tools (`/usr/bin/env`, `/bin/ls`, `/usr/bin/git`) — the shim is withheld from those the kernel runs with pointer authentication enabled — instead of having them killed by dyld, and stays traced itself
+      status: passing
+      falsifying_mutation: Propagating into every image (`if true || can_load_injected_libraries(image)` in `withhold_from_incompatible_image`): "the system tools ran (an aborted one exits 134)", status 34304
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: test_system_tools_follow_the_kernels_pointer_authentication_decision
+      description: On this Mac's real system tools the injection verdict is the kernel's pointer-authentication decision, observed on the image started suspended (`ptrauth_disabled=1` among its apple strings): `/bin/sh`, `/bin/bash`, `/bin/zsh`, `perl` are compatible; `/usr/bin/env`, `/bin/ls`, `/bin/cat`, `/bin/date`, `/usr/bin/git`, `/bin/dash` are not; set-user-ID `/bin/ps` is not withheld; a script is judged by its interpreter's image (a `#!/usr/bin/env` script incompatible — also a set-user-ID one, whose interpreter is no restricted image —, a `#!/bin/bash` one compatible, one the kernel refuses not judged); a missing path and a FIFO (opened non-blocking) are not judged
+      status: passing
+      falsifying_mutation: Not observing the kernel's decision (every `arm64e` image unobserved in `macho::verdict`): "/bin/sh loads arm64 libraries", left Incompatible(PointerAuthenticationUnobserved) right Compatible; separately, opening the exec target blocking (no `O_NONBLOCK`): "a FIFO named as the target never blocks", left Err(Timeout) right Ok(NotJudged); judging a script by its own set-ID bits (round 3's `SetId` on the script): left Incompatible(PointerAuthentication)… the set-user-ID script read NotJudged, its `env` then killed by dyld in `a_setuid_script_is_left_as_it_is`
+      file: crates/exec-image-compat/src/lib.rs
+
+    - test_name: arm64e_and_foreign_images_cannot_load_arm64_libraries
+      description: The Mach-O slice decision on synthetic thin and fat headers: an `arm64` slice loads the library unless it is a Node.js single executable application (`NODE_SEA` segment); an `arm64e`-only image (with or without the capability bits) is left to the kernel's decision; a foreign-architecture or 32-bit image cannot; non-images are not judged
+      status: passing
+      falsifying_mutation: Ignoring the `NODE_SEA` segment (`if false && has_node_sea_segment(..)`): left Compatible right NodeSea; and, separately, comparing the raw subtype without clearing the capability bits (`cpusubtype == CPU_SUBTYPE_ARM64E` in `is_arm64e`): left Compatible right Arm64eOnly (and the system-tools test: "/usr/bin/env runs with pointer authentication enabled")
+      file: crates/exec-image-compat/src/lib.rs
+
+    - test_name: test_probing_never_hangs_under_stress
+      description: 10,000 uncached observations of `/bin/date` in this process and 3,000 in 1,000 forked children all finish, each observing the image (pointer authentication enabled), within a hard 240 s bound (the run takes about 2 s): no probe blocks its caller — a lost first `SIGKILL` is re-sent, the reaping is polled — and every probe is reaped
+      status: passing
+      falsifying_mutation: The pre-fix disposal (one `SIGKILL`, then a blocking `waitpid` in `observe`): "the stress run did not finish within 240s: a probe hung"
+      file: crates/exec-image-compat/src/probe.rs
+
+    - test_name: test_an_unkillable_probe_is_given_up_at_the_bound_and_then_killed
+      description: The timeout path: a probe the polling signal does not kill (no signal sent) is given up at the bound — the caller is blocked no longer than it — and then killed by the last-resort `SIGKILL`s, so no suspended (or zombie) probe is left
+      status: passing
+      falsifying_mutation: No last-resort phase (`false && reap_until(..)` after the bound in `dispose`): "the last-resort SIGKILL reaped the probe"; and, separately, a blocking `waitpid` (no `WNOHANG`) in `reaped`: "the disposal did not finish within 10s: a probe hung"
+      file: crates/exec-image-compat/src/probe.rs
+
+    - test_name: a_probe_reaped_elsewhere_is_gone
+      description: A probe another waiter of the process reaped first (a `SIGCHLD` handler, a reaper thread) ends the disposal at once (`ECHILD`)
+      status: passing
+      falsifying_mutation: Treating `ECHILD` as still running (`_ => return false` in `reaped`): "assertion failed: dispose(pid, &DISPOSAL)"
+      file: crates/exec-image-compat/src/probe.rs
+
+    - test_name: observations_made_in_forked_children_reach_the_parent
+      description: What a forked child observes (`/usr/bin/cmp`) is found by its parent without probing again — the table is an anonymous shared mapping made before the fork
+      status: passing
+      falsifying_mutation: A private mapping (`MAP_PRIVATE` in `map_table`): "the parent found its child's observation without probing", left 1 right 0
+      file: crates/exec-image-compat/src/probe.rs
+
+    - test_name: outcomes_are_found_by_their_file_identity
+      description: The shared table returns a recorded outcome for its file identity only (the first one recorded stays), and a full table records nothing more rather than misreading
+      status: passing
+      falsifying_mutation: Matching a slot regardless of its key (`… == word || true` in `Slot::holds`): "a full table records nothing more"
+      file: crates/exec-image-compat/src/shared_cache.rs
+
+    - test_name: test_env_scripts_run_through_their_interpreter_directly
+      description: A `#!/usr/bin/env NAME` script resolves to `NAME` found in the script's search path as `execvp` finds it (a non-executable file of that name earlier in the path passed over) when that image takes the libraries — and only when the kernel and `env` would run it so. Left as written: `env` options, assignments, several words, a missing interpreter, an interpreter that refuses the libraries (`ls`), a non-script, a script without an execute bit or with one only others have, a set-user-ID or set-group-ID script, a `\r` in the line (even with a `NAME\r` to find), a line past the kernel's 512 bytes; a `# comment` and extra blanks are read as the kernel reads them
+      status: passing
+      falsifying_mutation: Not checking executability (`executable_by_caller` skipped in `env_script_name`): "no execute bit", left Some(…) right None; separately, accepting a `\r` line: "\"#!/usr/bin/env ah-test-interpreter\\r\"", left Some(EnvScriptInterpreter { … \"ah-test-interpreter\\r\" }) right None; rewriting set-ID scripts: "set-user-ID", left Some(…) right None; not checking the interpreter's own verdict (round 3): left Some(EnvScriptInterpreter { path: "/bin/ls", name: "ls" }) right None
+      file: crates/exec-image-compat/src/lib.rs
+
+    - test_name: env_scripts_are_executed_through_their_interpreter
+      description: The propagation hooks' rewrite of an exec of a `#!/usr/bin/env NAME` script executes the interpreter found in the exec's own `PATH` with `[NAME, script, args…]` — what `env` would execute — and leaves other execs alone
+      status: passing
+      falsifying_mutation: Dropping the script from the rewritten argument vector: left ["ah-test-node", "--print", "hello"] right ["ah-test-node", "<script>", "--print", "hello"]
+      file: crates/stackable-hooks/src/env_script_rewrite.rs
+
+    - test_name: an_env_shebang_script_run_by_a_traced_process_is_traced
+      description: A `#!/usr/bin/env bash` script run by a traced shell is traced: its interpreter (the development shell's `bash`, which loads the shim) reports itself with `[bash, script]`, as `env` would have started it
+      status: passing
+      falsifying_mutation: Not rewriting in the `execve` hook (`if false && !modified_envp.is_null()` around `EnvScriptRewrite::for_exec`): "the script's interpreter (bash, given [bash, script] as env would) reported itself from the shim"
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: a_traced_shell_runs_an_arm64e_tool_hundreds_of_times
+      description: A traced shell runs `/bin/date` 400 times, each judged in the child it forks, and finishes within 120 s (about 13 s: the shim's own per-process reporting, not the probe, which runs once)
+      status: passing
+      falsifying_mutation: Not falsified by one mutation run — with the pre-fix probe (a blocking `waitpid` and a per-process cache) a 400-exec run passed, no first `SIGKILL` being lost in it; it guards the integration, and the deterministic falsifiers of the hang are the probe tests above
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: test_the_agents_runtime_starts_its_commands_whatever_its_shape
+      description: Every process the agent runs that is not a command string is its runtime, and the shells it starts are commands (scripted inspector): Gemini CLI's relaunched child, npm Codex's native binary (also sandboxed), a same-image child, a relaunched agent whose own start arrives after its shell's and an untraced `/usr/bin/env` between the agent and a shell (both placed through the inspector), a forked child that executes a command; a shell outside the agent's tree is not a command; a package runner's script is plumbing, the helper it starts (an MCP server) agent-side, and the helper's tool shell a command
+      status: passing
+      falsifying_mutation: Making only the children of agent-side shells agent-side (the phase-2 rule): "the relaunched agent's shell is a command", left [] right [7002]; separately, never placing an unplaced parent (`if true || self.placing` in `place_ancestry`): left [7002, 7012, 7013, 7022] right [7002, 7012, 7013, 7022, 7032]; treating an unplaced parent as the agent: "assertion failed: !monitored(&live).contains(&7_051)"; treating a package script as an internal shell (round 3's rule): "the helper's tool shell is a command: [7002, 7012, 7013, 7022, 7032, 7042, 7061]"
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_the_agents_internal_shells_are_never_commands
+      description: The shells an agent runs for itself are not commands, nor is anything they run (also a forked child executing a hook): Agent Harbor's notification, snapshot and compaction-observer hooks (built by the real builders), a Claude Code harness hook (`AI_AGENT=…_harness`), Claude Code's shell snapshot and `-c env` probe, Gemini CLI's, Qwen Code's and Grok's hooks, Codex's snapshot capture and validation, Goose's PATH probe; the tool shells next to them that carry the agent's tool tag (`AI_AGENT=…_agent`, `GEMINI_CLI=1`), and an untagged command, are commands
+      status: passing
+      falsifying_mutation: Not recognising Agent Harbor's hooks: "no internal shell is a command: [9501, 9503]"; separately, ignoring the harness tag: "… [9504]"; ignoring the snapshot markers: "… [9505, 9510]"
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: a_full_agent_side_table_forgets_departed_processes
+      description: A full agent-side table forgets the processes gone without a reported end before refusing a new one, so a long session's agent keeps being recognised
+      status: passing
+      falsifying_mutation: No pruning in `insert_agent_side`: "the departed made room"
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: an_env_shebang_acp_agent_that_loads_the_shim_starts_through_its_interpreter
+      description: A `#!/usr/bin/env NAME` ACP agent that is to load the shim (handed it, or inheriting it) starts as `env` would start it — the interpreter found in the agent's own `PATH`, `argv[0]` `NAME` (`CommandExt::arg0`), then the script and its arguments — even when the ACP client itself is not traced; one that is not to load it starts as given
+      status: passing
+      falsifying_mutation: Never rewriting (`(traced && false)` in `agent_launch_command`): left AgentLaunch { program: "<script>", argv0: None, … } right AgentLaunch { program: "<bin>/ah-test-node", argv0: Some("ah-test-node"), … }; separately, no `argv[0]` (`argv0: None`): "the interpreter env would run, given the argv[0] env would give it", left argv0: None
+      file: crates/ah-agents/src/agent_init.rs
+
+    - test_name: test_a_self_relaunching_agent_s_commands_are_monitored
+      description: A self-relaunching agent (Gemini CLI's shape: the process started runs a child of its own image, same script, larger heap, which runs the tools), recorded by the passthrough recorder: its `/bin/zsh -c` command is concluded and its exit-0 end confirmed
+      status: passing
+      falsifying_mutation: Making only the children of agent-side shells agent-side: "the recorded session's stalled command reached its queue as stall.concluded"
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_an_npm_wrapped_native_agent_s_commands_are_monitored
+      description: An npm-installed agent wrapping a native binary (npm Codex's shape: a `#!/usr/bin/env node` wrapper that runs the native binary — a Python stand-in — as its child), recorded by the passthrough recorder, which starts the wrapper as `env` would (its PTY spawns `node`, finding the file `env` would): the native child's `/bin/bash -c` command is concluded and its exit-0 end confirmed, and the argument vector the wrapper was started with equals an untraced start through `env`: `["node", "<script>", "--model", "m1"]`
+      status: passing
+      falsifying_mutation: Making only the children of agent-side shells agent-side, and separately never starting an env script through its interpreter (`env_script_interpreter(..).filter(|_| false)` in `env_script_launch`): both "the recorded session's stalled command reached its queue as stall.concluded"; spawning the interpreter by its path (`(launch.interpreter, launch.args)`): "the recorder starts the script exactly as env does", left ["/nix/store/…-nodejs-24.14.1/bin/node", …] right ["node", …]
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_an_env_shebang_agent_is_traced_by_the_foreground_recorder
+      description: The same npm-wrapped agent under the foreground recorder (the direct launchers'), whose command supervisor `execvp`s `node` exactly as `env` does: concluded, confirmed, and started with the argument vector of an untraced start through `env`
+      status: passing
+      falsifying_mutation: Never starting an env script through its interpreter: "the recorded session's stalled command reached its queue as stall.concluded"; handing the supervisor the interpreter's path (`(launch.interpreter, launch.args)`): "the recorder starts the script exactly as env does", left ["/nix/store/…-nodejs-24.14.1/bin/node", …] right ["node", …]
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_an_acp_agent_s_commands_are_monitored_through_the_acp_client
+      description: An ACP session through `ah acp client`, recorded by the passthrough recorder with a task-manager socket (Agent Harbor's recording aggregator): the client is `ah tui acp-client`, which gives its ACP agent (a Node.js stand-in that runs its tool command itself) its own command-trace bridge; that bridge relays to the recorder's, so the agent's `/bin/zsh -c` command is concluded and its exit-0 end confirmed
+      status: passing
+      falsifying_mutation: Not relaying the ACP client's bridge upstream (`let _ = upstream;` in place of `with_upstream` in `setup_command_tracing`): "the recorded session's stalled command reached its queue as stall.concluded"
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape
+      description: The same in the REST executor's shape (the direct task-event socket: the in-process ACP session), the agent launched through a shell wrapper (`sh -c 'exec "$0" "$@"' agent.js`): the launch mark keeps the wrapper from being taken for a command, the agent's `/bin/zsh -c` command is concluded and its exit-0 end confirmed
+      status: passing
+      falsifying_mutation: Not marking the ACP agent (no `mark_agent_launch` in `spawn_and_initialize`): the wrapper is monitored as a command until its JSON-RPC output releases it, and "the monitor logged \"an Agent Harbor launcher started the agent\"" fails (in a first run of this mutation the recording also did not end within 60 s of the unblock; the unmutated test passed 8 of 8 runs)
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: shebang_lines_are_read_as_the_kernel_reads_them
+      description: The `#!` line is parsed as XNU's `exec_shell_imgact` parses it: words split on spaces and tabs, the line ending at the first `\n` or `#`, which must lie within the first 512 bytes (`IMG_SHSIZE`: an end at index 511 is read, at 512 not), a file without an end of line refused, a `\r` kept in its word — checked against the kernel's own behaviour on this host (a `#` mid-line ends it, a 518-byte line is `ENOEXEC`, a line without a newline is `ENOEXEC`)
+      status: passing
+      falsifying_mutation: Ignoring the 512-byte limit: left Some(["/usr/bin/env", "node"]) right None; separately, not ending the line at `#`: left Some(["/bin/echo", "hi", "#", "there"]) right Some(["/bin/echo", "hi"])
+      file: crates/exec-image-compat/src/lib.rs
+
+    - test_name: names_are_resolved_as_execvp_resolves_them
+      description: A name is found on a search path as `execvp` finds it — the first regular file the caller may execute (a non-executable file and a directory of that name earlier in the path are passed over); a name with a slash as given
+      status: passing
+      falsifying_mutation: Accepting any regular file (`regular || faccessat(..)`): "a non-executable file is passed over", left Some("<first>/tool") right Some("<second>/tool")
+      file: crates/exec-image-compat/src/lib.rs
+
+    - test_name: an_env_script_runs_through_its_interpreter_exactly_as_env_runs_it
+      description: Traced versus untraced (a shim-loading `bash` running `./plain one 'two words'`, and a script whose `#!` line ends at index 511): traced, the interpreter gets the shim and exactly the argument vector, output and status of the untraced run through `env` — `argc=4 [ah-showargs] [./plain] [one] [two words]`
+      status: passing
+      falsifying_mutation: Not rewriting in the `execve` hook (round 3's `m09`): "the shim reached the interpreter"
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: scripts_env_would_not_run_fail_as_they_do_untraced
+      description: Traced versus untraced, identical output and status: a script without an execute bit (`Permission denied`, 126), a CRLF script whose `NAME\r` exists (run by `env`, untraced, in both), a CRLF script whose `NAME\r` does not (`No such file or directory`), a `#!` line past 512 bytes (`ENOEXEC`: bash runs it itself); no interpreter gets the shim
+      status: passing
+      falsifying_mutation: Not checking executability: "./noexec x: traced as untraced", left "status=Some(0) … traced=yes" right "status=Some(126) … Permission denied"; separately, accepting a `\r` line: "./crlf x: traced as untraced", left "… [ah-showargs\\r] [./crlf] [x] traced=yes" right "… traced=no"
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: a_setuid_script_is_left_as_it_is
+      description: Traced versus untraced, a set-user-ID `#!/usr/bin/env` script: not rewritten, it runs as untraced, its interpreter without the shim (`argc=3 [ah-showargs] [./setuid] [x] traced=no`) — and its `env` is withheld from rather than killed
+      status: passing
+      falsifying_mutation: Rewriting set-ID scripts: left "… traced=yes" right "… traced=no"; separately, judging a script by its own set-ID bits (round 3): left "status=None … dyld[…]: terminating because inserted dylib … could not be loaded" right "status=Some(0) …"
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: a_script_on_a_noexec_file_system_fails_as_it_does_untraced
+      description: Traced versus untraced, a `#!/usr/bin/env` script on a disk image's APFS volume the test mounts `noexec` itself (`hdiutil attach -nomount`, `mount -t apfs -o noexec`; no privileges): not rewritten, it fails as untraced (`/usr/bin/env: bad interpreter: Permission denied`), no interpreter started. On macOS `faccessat(X_OK)` already refuses a file on a `noexec` file system, so the `MNT_NOEXEC` check in `executable_by_caller` is a second guard that a mutation of it alone leaves this test passing
+      status: passing
+      falsifying_mutation: Not checking executability (`executable_by_caller` skipped in `env_script_name`): "traced as untraced", the interpreter ran with the shim instead of the kernel's refusal
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: path_searches_find_the_script_they_find_untraced
+      description: Traced versus untraced, Python's `os.execvp` and `os.posix_spawnp` of `tool` with a non-executable `tool` script earlier in `PATH`: both find the executable one, which runs through its interpreter (traced) with the same argument vector and status as untraced
+      status: passing
+      falsifying_mutation: Not falsified by the resolver mutations (`regular || X_OK`; `for_spawnp` resolving nothing): `posix_spawnp` in the C library runs `posix_spawn` for each candidate, whose own hook rewrites the executable one — the redundancy the test confirms; the resolver itself is falsified by `names_are_resolved_as_execvp_resolves_them`
+      file: crates/ah-command-trace-e2e-tests/tests/shim_process_identity.rs
+
+    - test_name: test_a_loop_is_stable_however_its_samples_divide_between_its_frames
+      description: A busy loop calling a function, its 20 samples split 16/4 between the callee and the loop's frame (the shape of the run concluded at 0.84 under load): the raw stacks look under 97% stable, the loop window sees one loop — every sample the same callers, one frame of the body below — and the classifier concludes a busy loop at ≥ 0.9; stacks parting through different callers, deeper than one frame below the shared ones, sharing only the entry frames, or spread over many rare stacks are no loop
+      status: passing
+      falsifying_mutation: A two-frame loop body (`LOOP_BODY_FRAMES = 2`): "different callers"; separately, never forming a loop window (`if true || shared < 2`): "one loop"
+      file: crates/ah-hang-diag/src/stack/macos/mod.rs
+
+    - test_name: test_a_busy_loop_split_between_its_frames_is_concluded_above_0_9
+      description: macOS L2 on that sample shape: a thread at 100% of a CPU is concluded a busy loop at ≥ 0.9; given 26% of a CPU (40 burners on 16 cores) without a single system call it still is — it was runnable throughout, and the evidence says so — while the same share with system calls is not read as a full CPU
+      status: passing
+      falsifying_mutation: Not using the loop window in `classify_stacks`: "classified" (the 100% case concluded below 0.9, at 0.84); separately, not taking a syscall-free thread's demand as a full CPU: "classified" (the 26% case not a busy loop)
+      file: crates/ah-hang-diag/src/macos/l2_stack.rs
+
+    - test_name: test_an_agent_started_through_npx_runs_monitored_commands
+      description: An agent the user starts through `npx` (scripted inspector): the recorded `npx`, its package script and the agent it starts are not commands; the agent's commands — which inherit the launch's npm variables — are; a helper the agent starts through `npx` is plumbing in the same way
+      status: passing
+      falsifying_mutation: Treating a package script as an internal shell (round 3's rule): "the agent's command is monitored", left [] right [7104]
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_an_agent_started_through_npx_is_monitored
+      description: The real recorder (`--passthrough`) recording `npx --no-install agent-cli`, whose bin is the Node.js stand-in agent run through `sh -c agent-cli`: the agent's `/bin/zsh -c` command is concluded and its exit-0 end confirmed; the recorder's log says the package script is plumbing
+      status: passing
+      falsifying_mutation: Treating a package script as an internal shell: "the recorded session's stalled command reached its queue as stall.concluded"
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_shape_is_linear_on_the_largest_tree
+      description: The focus `shape` of a 4096-process chain (the inspector's `MAX_TREE_PROCESSES`), listed root first or leaf first, takes well under 2 s, and a ppid cycle neither loops nor panics
+      status: passing
+      falsifying_mutation: Restoring phase 1's per-process chain walk (linear `find` and a clone per step): "root first: shaping a 4096-process chain took 21.36s; it must be linear"
+      file: crates/ah-hang-diag/src/engine/focus.rs
+
+    - test_name: test_macos_pid_reuse_is_detected_between_reads
+      description: A pid whose start time changed between libproc reads names another process, and the read reports the original process gone (`ProcessExited`) instead of describing the new one
+      status: passing
+      falsifying_mutation: Comparing the start time with itself in `ensure_same_process`: "a pid whose start time changed names another process: the one being read exited", left Ok(()) right Err(ProcessExited(..))
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_macos_pid_reuse_between_levels_aborts_the_reading
+      description: A snapshot of a pid recycled between diagnostic levels is not continued: the reading ends as gone
+      status: passing
+      falsifying_mutation: `ProcessSnapshot::same_process` comparing pids only: "a pid that now names another process ends the reading as gone"
+      file: crates/ah-hang-diag/src/macos/tests.rs
+
+    - test_name: a_recycled_pid_is_a_new_process_not_negative_progress
+      description: Progress sampling treats a recycled pid (another start time) as a new process whose counters are all progress, not a negative delta against the old one
+      status: passing
+      falsifying_mutation: Ignoring the remembered start time (`Some((_started, counters)) => counters`): "the new process's I/O is progress", left 0 right 300000
+      file: crates/ah-hang-diag/src/engine/progress.rs
+
+    - test_name: test_macos_dual_stack_listener_renders_as_ipv6
+      description: A real dual-stack listener (`[::]:0`) renders as `[::]:port`, and the IPv4 client it accepted as `[::ffff:127.0.0.1]:port` (also `dual_stack_sockets_render_as_ipv6` on decoded `socket_fdinfo`)
+      status: passing
+      falsifying_mutation: Deciding the rendering by the `INI_IPV4` flag before the socket family: left Some("0.0.0.0:63386") right Some("[::]:63386") (and the unit test: left Some("0.0.0.0:8080") right Some("[::]:8080"))
+      file: crates/ah-proc-inspect/src/macos/tests.rs
+
+    - test_name: test_redact_socket_endpoints_and_private_ips
+      description: Credential-looking socket paths are always redacted, in L3's socket table and the descriptors' socket info; private addresses are kept by default, and with `redact_private_ips` the private IPv4 and IPv6 addresses (RFC 1918, ULA, also IPv4-mapped) are redacted in socket endpoints, descriptors and the command line while loopback, public addresses and every port stay
+      status: passing
+      falsifying_mutation: Not redacting L3's socket table (`None::<&mut NetworkDiagnostics>` in `redact_evidence_bundle_with`): "a credential in a socket path survived"
+      file: crates/ah-hang-diag/src/evidence/redaction.rs
+
+    - test_name: test_anti_halting_settings_follow_the_spec
+      description: The spec-shaped `[anti_halting]` table maps onto the monitor: extensions = ceil((max − base) / increment), the first deadline never before `min_runtime_before_stuck_check` (default 30 s), the engine's `progress_threshold`, `stuck_threshold`, `ewma_alpha`, `stable_stack_samples` and `interactive_patterns`, `[diagnostics] freeze_before_capture` parsed, `[redaction] redact_private_ips`, `redact_credentials_in_urls`, `custom_patterns` (an account id no built-in pattern knows) and `sensitive_paths`, and `[output_guard] max_lines`, `max_bytes`, `line_rate_limit` and the preview lines
+      status: passing
+      falsifying_mutation: Rounding the number of extensions down (`headroom.as_nanos() / increment.as_nanos()`): "ceil(3s / 2s)", left 1 right 2; separately, not applying the scoring keys (`let _ = threshold;`): left 0.1 right 0.4; ignoring `min_runtime_before_stuck_check`: left 2s right 30s; dropping `line_rate_limit`: left (500, 4096, 1000) right (500, 4096, 50); not applying custom patterns (`.take(0)`): left "deploy acct-123456 https://u:p@h/x" right "deploy [ACCOUNT] https://u:p@h/x"; ignoring `redact_credentials_in_urls = false`: left "deploy [ACCOUNT] https://[CREDENTIALS]@h/x"; ignoring `sensitive_paths`: "looks_like_secret_path_with(\"/srv/vault/token\", ..)" failed
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+
+    - test_name: test_unhonoured_anti_halting_keys_are_reported
+      description: Every `[anti_halting]` key that is set and not honoured is reported once with the milestone that will honour it (`[interactive_background]`, `[process_grouping]`: M11; `[loop_detector]`, `[thinking_stall]`: M12; the output guard's redirection keys: Agent-Anti-Halting M23; `freeze_before_capture`: M13, debug-level on macOS; `[diagnostic_agent]`: no milestone), or why it is refused (`[redaction] enabled = false`, `redact_env_vars = false`); out-of-range values, invalid patterns and unknown keys are reported; honoured keys and harmless values are not. Since M11 phase 1 `[process_timeouts]` is honoured: it is no longer reported as such, but its unusable values (a multiplier below 1, a cap below `initial_timeout`) and unknown keys are
+      status: passing
+      falsifying_mutation: Not looking up deferred tables (`&& false` in the `DEFERRED_TABLES` lookup of `settings_notices`): `[diagnostic_agent]` reported as "is not an [anti_halting] key and is ignored" instead of with its owner; M11: not reporting `[process_timeouts]` problems (`validated().1.into_iter().take(0)`): the `process_timeouts.backoff_multiplier` notice missing from the reported list
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
+
+    - test_name: test_stuck_threshold_separates_marginal_progress_from_a_stall
+      description: `stuck_threshold`: below it a command short of progress is diagnosed; between it and `progress_threshold` it gets a short extension; unset, it is half of `progress_threshold`
+      status: passing
+      falsifying_mutation: Ignoring a configured `stuck_threshold` (always half of `progress_threshold`): "above the stuck threshold: marginal progress", left TriggerDiagnosis right ExtendDeadline(5s)
+      file: crates/ah-hang-diag/src/progress/decision.rs
+
+    - test_name: test_stable_stack_needs_the_configured_samples
+      description: `stable_stack_samples`: a stable stack is read only from at least that many samples
+      status: passing
+      falsifying_mutation: Using the built-in minimum instead of the configured count in `classify_from_window_with`: "three samples are not five", left BusyLoop right Indeterminate
+      file: crates/ah-hang-diag/src/stack/classify.rs
+
+    - test_name: test_configured_interactive_patterns_are_prompts
+      description: `interactive_patterns` add to the engine's built-in prompts (which stay); an invalid one is skipped
+      status: passing
+      falsifying_mutation: Not adding the configured patterns in `HangDiagnosticEngine::new`: "assertion failed: engine.prompts.matches(\"Deploy to production? \")"
+      file: crates/ah-hang-diag/src/engine/tests.rs
+
+    - test_name: try_confirm_requires_forward_progress
+      description: `StallIncident::try_confirm` confirms on an end with exit 0 and no signal or on a file write, and never on a failing or signalled end
+      status: passing
+      falsifying_mutation: Counting a signalled end as progress (`*exit_code == Some(0) || signal.is_some()`): "CommandEnded { exit_code: None, signal: Some(9) }", left true right false
+      file: crates/ah-command-trace-server/src/anti_halting/events.rs
+
+    - test_name: test_a_run_that_fails_mid_flight_leaves_no_process_behind
+      description: The REST executor's launch shape through the real `ah agent record --passthrough` is failed on purpose (an `AbortedMidFlight` panic) as soon as its stall is concluded — the recorder, the stdin-prompt wrapper, the stand-in agent, both MCP servers, the idling shells, the stalled `/bin/zsh -c`, the `sleep`s, and a stray the agent leaves in a session of its own whose parent has exited (outside the recorder's process group and parent links) all running and carrying the test's marker — and once the failure has unwound, no process carrying the marker is left and every process running at the failure has exited. Also observed: the whole `live_anti_halting_record` target run 3 times with no leftover (`pgrep` for every process shape the tests start, and every marked process), once with every scenario forced to fail right after its conclusion (13 failures, no leftover), and the executor-shape test's process group sent `SIGTERM` mid-flight as nextest's timeout does (13 marked processes, none left)
+      status: passing
+      falsifying_mutation: Reducing `ProcessTree`'s drop to the old failure path (kill and reap the recorder only): "no process the failed run started is left running: [MarkedProcess { … mcp-test-server }, MarkedProcess { … command: \"sleep 600\" } …]" — and the stand-in agent, the stdin-prompt wrapper (re-parented to `launchd`), both MCP servers, `npm exec`, the idling shells and five `sleep 600`s were found running after the run
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_teardown_kills_the_group_the_tree_below_and_escaped_orphans
+      description: A real root (the test binary in a fixture role) runs six `sleep`s, each reachable by only some nets — in its group; `setsid` children with and without the environment; a `setsid` orphan; an environment-less orphan in its group; and an environment-less orphan in a marked `setsid` leader's group (the orphans ignore `SIGHUP`, so the freeze of an orphaned group does not end them) — and tearing the tree down leaves none of them, the root or any marked process running, reports no survivor, and spares a `sleep` the test started outside the tree
+      status: passing
+      falsifying_mutation: Not walking parent links (`walk::Guard::new(..).filter(|_| false)`): still running ["unmarked Unmarked { pid: 45335, … }"] (the environment-less `setsid` child); not killing the groups marked processes lead (`&& process.pid < 0`): still running the environment-less orphan in the marked leader's group; no marker sweep (no freeze of marked processes, `sweep` returning at once): "the teardown reports no survivor" (the marked `setsid` orphan). Not killing the roots' groups alone stays green by design: the root carries the marker and leads its group, so the sweep reaches the group too
+      file: crates/ah-test-process-tree/tests/process_tree.rs
+
+    - test_name: test_a_panicking_test_tears_its_tree_down
+      description: A test body that panics with the escaping root's processes running tears its tree down while unwinding
+      status: passing
+      falsifying_mutation: A drop that does not tear down (`let survivors: Vec<MarkedProcess> = Vec::new();`): "nothing the test started is running: marked [MarkedProcess { pid: 50724, … sleep 600 }, …]"
+      file: crates/ah-test-process-tree/tests/process_tree.rs
+
+    - test_name: test_teardown_spares_lookalike_markers_and_other_trees
+      description: The marker sweep matches the tree's variable name exactly. Processes the test starts outside every tree whose environment or arguments only resemble the marker (a variable named the marker plus a digit or a suffix, or one character short of it, a value holding `<marker>=`, the marker as an argument) are neither killed nor stopped by the teardown, and neither is the process of another live tree with the same test name. Only the tree's own process is marked and torn down. Also observed: two processes holding trees intact (never stopped or killed, checked every 50 ms for 40 s) while six rounds of the whole `process_tree` target and pairs of concurrent same-name teardowns ran beside them
+      status: passing
+      falsifying_mutation: Matching the marker without its `=` (`format!("{marker}")`): "only the tree's own process carries its marker" (the marker-plus-digit, marker-plus-suffix and marker-as-argument bystanders marked); matching it anywhere in a string (`windows(..).any(..)` for `starts_with`): the same failure (the bystander whose value holds `<marker>=` marked)
+      file: crates/ah-test-process-tree/tests/process_tree.rs
+
+    - test_name: test_a_termination_signal_tears_every_live_tree_down
+      description: A process owning a tree around an escaping root, sent `SIGTERM` (what cargo-nextest sends a test that overruns its `slow-timeout`), tears the tree down and then dies of the signal (default action); the inner tree's processes also carry the outer tree's marker (trees nest)
+      status: passing
+      falsifying_mutation: Not starting the termination-signal thread (`let _ = tear_down_on_termination_signals as fn();`): "nothing the test started is running: marked [MarkedProcess { pid: 49722, … }, …]" (the owner died with its tree running)
+      file: crates/ah-test-process-tree/tests/process_tree.rs
 
 ** M11: Wire `[anti_halting.process_timeouts]` delivery (`monitor` exponential backoff vs `auto_background`) and `ah-background-proc` CLI
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M10
    :complexity: large
    :END:
@@ -1702,20 +2294,85 @@
     expose the background-process interaction subcommands in `ah-cli`.
 
 *** Deliverables
-    - [ ] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
+    M11 lands in three phases: phase 1 (configuration, per-command mode
+    resolution, `monitor` delivery with backoff reminders — done), phase 2 (the
+    `auto_background` takeover and `ah-proc-contain` handles with session-end
+    teardown), phase 3 (crash-recovery leases and the `ah agent` background-process
+    CLI).
+
+    - [X] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
       `initial_timeout`, `backoff_multiplier`, `max_notification_interval`)
-      resolved with the third-party agent's `NotificationCapability`
-    - [ ] `monitor` delivery mode: publishes Class 1 process-timeout events onto
+      resolved with the third-party agent's `NotificationCapability` — phase 1:
+      `ProcessTimeoutSettings` → `ProcessTimeouts`
+      (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`; the
+      spec's defaults `auto`, 60 s, 2.0, 30 m; durations need a unit; a zero
+      `initial_timeout`, a multiplier below 1 or not finite, a cap below
+      `initial_timeout` are each reported once and replaced), resolved through the
+      configuration's file layers, then `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*`, then
+      `ah agent record --process-timeouts-mode`; M10's "set but not honoured"
+      notice for the table is gone (its unusable values and unknown keys are still
+      reported). `initial_timeout` is the first **delivery** interval — conclusion
+      to first reminder — and never moves the conclusion, which
+      `[anti_halting.timeouts] base_timeout` and the ladder decide (decided and
+      documented in `specs/Agent-Anti-Halting.md` § "Process Timeout Delivery and
+      Periodic Backoff"). Per command, before every check, the live monitor
+      resolves the delivery (`ProcessTimeouts::resolve`) and the conclusion records
+      it as its `StallDelivery`: a command the agent reported it left running in
+      the background → `monitor`; explicit `monitor` / `auto_background`; `auto` →
+      `monitor` only when the capability record says the agent acts on `ah agent
+      monitor` output during a foreground command
+      (`NotificationCapability::foreground_delivery`), looked up for the agent and
+      version the command itself reports (Claude Code's
+      `AI_AGENT=claude-code_<version>_agent`, `ReportedAgent`) or the recorded
+      agent's (`--agent-software`, unversioned: unverified); Claude Code, every
+      agent without a verified stream tool and an unknown agent resolve to
+      `auto_background`. Foreground vs background is what the agent reports in its
+      native session file when a tool call returns while its command runs
+      (`AgentBackgroundLaunches`: Claude Code's output file "Output is being
+      written to: <path>" matched against the command's descriptor 1, Gemini CLI's
+      "PID: <pid>", Codex's "Process running with session ID" with its call's
+      `cmd` in the result's header), fed by the recorder's session watcher — every
+      surveyed agent backgrounds by changing its own state, not the process, so
+      the process tree cannot tell; foreground is the safe default. Each wording
+      is read only in its own agent's results (`AgentBackgroundLaunches::for_agent`,
+      the recorded agent's watcher), and Claude Code's only for a command whose
+      `AI_AGENT` tag reports a version it was verified for (2.1.140–2.1.300);
+      Gemini CLI and Codex report no version, so theirs are pinned to the agent
+      alone
+    - [X] `monitor` delivery mode: publishes Class 1 process-timeout events onto
       the session notification queue on the exponential backoff schedule
       (`min(initial_timeout * backoff_multiplier^k, max_notification_interval)`),
       each carrying `supersedes` for the prior timeout event of that process and
-      retracting the standing entry when the process exits or is killed
+      retracting the standing entry when the process exits or is killed — phase 1:
+      the monitor's `ReminderSchedule` (anchored at the conclusion and each due
+      time, never bursting after a late check, on an injectable `MonitorClock`)
+      re-diagnoses the still-running command when a reminder is due and sends a
+      `StallReminder` (`LadderEvent::Reminded`), published as the new class-1 kind
+      `process.timeout` (registered beside `stall.concluded`; pinned registry and
+      the spec's kinds updated) that **replaces** the standing entry through the
+      queue's new `AgentEventQueue::supersede` — appended at the tail with
+      `supersedes`, the replaced entry never handed to a reader that had not
+      reached it (`retracted = 2`), so a live `ah agent monitor` gets one line per
+      reminder and a late reader (stream, hook drain, proxy note) only the latest;
+      the command's end retracts whichever entry stands. A conclusion resolved to
+      `auto_background` records `InBand` and, until the phase-2 takeover exists, is
+      published on the queue through one named fallback
+      (`LiveCommands::in_band_takeover_fallback`) — nothing is dropped
     - [ ] `auto_background` delivery mode: wires `ah-background-proc`
       (`BackgroundProcessManager`, `PtyScreenBuffer`, `KeySequence`) into
       `ah-recorder` / command execution so hung foreground commands detach with
       synthetic exit code `130` and `[AH-ANTI-HALT]` tool output, then transition
       subsequent reminders while backgrounded to the exponential-backoff
-      `monitor` schedule
+      `monitor` schedule — phase 2: replaces `in_band_takeover_fallback` (keeping it
+      for a takeover that fails); the reminders already follow an in-band
+      conclusion (the first is appended, nothing standing). It must not take over a
+      command no tool call waits on: Claude Code's `Monitor` tool reports no
+      identity of the command it starts, so such commands still resolve as
+      foreground; Gemini CLI's and Codex's background reports are pinned to the
+      agent but not to a version (neither reports one to the recorder), so the
+      takeover needs their verified versions first; and a background report that
+      arrives after the conclusion (a late Ctrl+B) cannot undo a takeover already
+      made
     - [ ] Attach an `ah-proc-contain` containment handle to each
       `BackgroundProcess` in `ah-background-proc` so `cleanup_expired()` and
       session teardown (`BackgroundProcessManager::terminate_all()` / `Drop`)
@@ -1734,13 +2391,95 @@
 
 *** Verification
     - test_name: test_process_timeouts_mode_selects_monitor_vs_auto_background
-      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode)
+      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode). Phase 2 writes it, for the `auto_background` takeover; the selection half is phase 1's `test_process_timeouts_resolve_the_delivery_and_monitor_publishes` (passing), whose matrix it extends with the takeover's synthetic exit code and `[AH-ANTI-HALT]` output
       status: pending
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
+    - test_name: test_process_timeouts_resolve_the_delivery_and_monitor_publishes
+      description: Phase 1 of the selection test. The resolution matrix of `ProcessTimeouts::resolve` — explicit `monitor` and `auto_background`; `auto` for a foreground command against Claude Code verified (→ `auto_background`), a record that acts during a foreground command (→ `monitor`), an unverified version and an unknown agent (→ `auto_background`); a background-launched command (→ `monitor` whatever the mode) — and, on two real monitors concluded through their deadline, the resolved delivery recorded on the conclusion and on the forwarded `StallConcluded`, the `monitor` one published as one class-1 `stall.concluded` by the production consumer into a real queue and the in-band one publishing nothing there
+      status: passing
+      falsifying_mutation: Concluding with `StallDelivery::Monitor` instead of the resolved delivery in `conclude_stall`: "pid 4100202: the conclusion records the delivery resolved for its command", left Monitor right InBand; separately, inverting the capability test in `resolve` (`if !agent.acts_during_foreground_command`): "mode = auto, Foreground, claude_code 2.1.272: its Monitor output waits until a foreground tool call returns", left (Monitor, Monitor) right (AutoBackground, InBand)
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
     - test_name: test_process_timeout_monitor_emits_exponential_backoff_notifications
-      description: While a non-terminating process remains alive in `monitor` mode, notifications are emitted at exponentially increasing intervals (`initial_timeout * backoff_multiplier^k` capped at `max_notification_interval`), each superseding the prior event for that process, and the standing entry is retracted when the process terminates
-      status: pending
+      description: While a non-terminating process remains alive in `monitor` mode, notifications are emitted at exponentially increasing intervals (`initial_timeout * backoff_multiplier^k` capped at `max_notification_interval`), each superseding the prior event for that process, and the standing entry is retracted when the process terminates. On a `ManualClock`, a real monitor (scripted engine) reminds 1, 2, 4, 8, 16, 30 and 30 minutes after the conclusion and each previous reminder — none a second early — each a fresh re-diagnosis (its own persisted bundle) with the updated elapsed time and the next interval, published through the production consumer into a real queue as one `process.timeout` replacing the standing entry; a live reader (`read_from` with its cursor, as `ah agent monitor`) gets exactly one line per reminder, `supersedes` naming the line it replaces; a late reader — from the start, and a hook's first drain — gets only the latest; the kill (the command's end without an exit code) retracts it, and no reminder follows
+      status: passing
+      falsifying_mutation: Ignoring the multiplier in `BackoffSchedule::interval` (`powi(exponent * 0)`): "the next interval", left 60s right 120s; separately, handing replaced entries to readers (`read_from`'s `retracted <> ?` made `retracted <> ? + 7`): "a late reader sees only the latest entry", left 8 right 1
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_is_killed
+      description: A real `ah agent record --passthrough` session with `[anti_halting.process_timeouts] mode = "monitor"`, `initial_timeout = "1s"`, `backoff_multiplier = 2.0`, `max_notification_interval = "4s"`: the stand-in agent's command stalls and a real `ah agent monitor` streaming the session prints the conclusion and then three `process.timeout` reminders, none before its due time (1 s, 3 s, 7 s after the conclusion), each superseding the line before it and stating the next interval (2 s, 4 s, 4 s), each pointing at its own bundle; a second `ah agent monitor` attaching then prints only the latest reminder; the agent kills the command with `SIGKILL` (seen by the monitor as a signalled end), the live stream's last line is the retraction of the standing reminder, no reminder follows, and the queue then holds only the withdrawn reminder and its retraction. Every process (recorder, both monitors) is a root of an `ah-test-process-tree`
+      status: passing
+      falsifying_mutation: Reminders never falling due (`reminders.is_due(now) && false` in `check_hang_conditions`): "the conclusion and three reminders are streamed while the command is stuck" after the 90 s wait — the live stream held only the conclusion
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_live_monitor_resolves_each_commands_delivery_and_reminds
+      description: The live layer resolves each command's delivery itself — `auto` against the capability record of the agent and version the command reports (`AI_AGENT=claude-code_2-1-272_agent` → `auto_background`, the reason naming `claude_code 2.1.272`) and against the agent's background reports, by pid, by command string, by output file (the command's descriptor 1, of a command reporting a verified Claude Code version) and by a report that arrived before the command's start (→ `monitor`), while an output-file report naming a command that reports an unverified version (2.1.139) is not read (→ `auto_background`) — and each conclusion records it; the in-band conclusions are published on the queue exactly once each through the phase-1 fallback; on a `ManualClock` every command is reminded about once, each reminder replacing its conclusion (a late reader sees one line per command); session end retracts them all
+      status: passing
+      falsifying_mutation: Dropping the phase-1 fallback (`conclusion.delivery == StallDelivery::InBand && false`): "every conclusion reaches the queue once", left 4 right 6 (the in-band conclusions reached no one); separately, ignoring background reports (`if true || matches!(command.launch, …)` in `mark_background`): "pid 6002", left InBand right Monitor; separately, not pinning Claude Code's report to a version (`background_reports_verified` returning true): "pid 6006", left Monitor right InBand
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_agent_background_launches_are_read_from_tool_results
+      description: The agents' reports of a command left running in the background are read from their native session entries — Claude Code's output file in each phrasing (run in background, timeout auto-backgrounding, Ctrl+B, moved to deliver a message, the colon-less task form), Gemini CLI's pid in both phrasings, Codex's unified exec "Process running with session ID" in the result's header with its call's `cmd` — and a finished command, a Codex result with an exit code (also one whose own output quotes the header), a result without its call or another tool's output report nothing; each agent's wording is read only in its own results (`AgentBackgroundLaunches::for_agent`), so another agent's, Qwen's, Goose's, an unknown agent's or an unnamed reader's report nothing; the command string never reaches the log
+      status: passing
+      falsifying_mutation: Not recognising Codex's running session (`.filter(|_| false)`): left None right Some(CommandString("cargo build --release")); separately, reading the whole Codex result instead of its header: left Some(CommandString("cat notes.txt")) right None; separately, reading Claude Code's wording for every other agent (`_ => Some(BackgroundReporter::ClaudeCode)`): left Some(OutputFile(…)) right None
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_a_command_reports_its_agent_and_version
+      description: A Claude Code Bash-tool shell's `AI_AGENT=claude-code_<version>_agent` reports the agent and its dotted version (pre-release kept); other tags, malformed versions and other variables report nothing; its background reports are read only at 2.1.140–2.1.300 (not 2.1.139, 2.1.301 or an unparsable version); the reported version's capability record answers
+      status: passing
+      falsifying_mutation: Not re-dotting the version (`release.join("-")`): left Some(ReportedAgent { version: "2-1-272" }) right Some(ReportedAgent { version: "2.1.272" })
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_the_capability_record_selects_the_process_timeout_delivery
+      description: Through the production `ProcessTimeouts::resolve`, the real capability record resolves `auto`: Claude Code 2.1.272 foreground → `auto_background` (the reason naming the row and its `Monitor`), background → `monitor`; Claude Code unverified or unreported, Codex and an unknown agent → `auto_background`; a verified row acting during a foreground command → `monitor`
+      status: passing
+      falsifying_mutation: `foreground_delivery` claiming every agent acts during a foreground command (`true || …`): left Monitor right InBand for Claude Code 2.1.272
+      file: crates/ah-agents/src/notification_capability/capability.rs
+
+    - test_name: test_a_replacement_reaches_live_readers_once_and_late_readers_alone
+      description: `AgentEventQueue::supersede` appends the replacement at the tail with `supersedes` and the condition's correlation (moved off the replaced entry), a live reader gets exactly one line per replacement, the condition's live entry is the latest, a late reader, a hook drain and a proxy-note peek are handed only the latest (replaced entries not counted as waiting); an external replacement, a replaced entry, another condition's entry, an entry without correlation and an unknown id are refused and change nothing; retracting the latest withdraws it, and retracting a replaced entry does not bring it back
+      status: passing
+      falsifying_mutation: Handing replaced entries to readers (`read_from`'s `retracted <> ? + 7`): left [1, 2, 3, 4] right [1, 4]; separately, not moving the correlation off the replaced entry: "supersede the standing entry: … UNIQUE constraint failed: agent_session_events.org_id, …kind, …correlation_id"
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: test_process_timeout_settings_follow_the_spec
+      description: `[anti_halting.process_timeouts]` loads with the spec's defaults (`auto`, 60 s, 2.0, 30 m) and every key's documented spelling; a bare-number duration and an unknown mode are refused
+      status: passing
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_process_timeout_settings_are_validated
+      description: A zero `initial_timeout`, a `backoff_multiplier` below 1 or not finite, and a `max_notification_interval` below `initial_timeout` are each reported and replaced as reported (the default, the default, the first interval); a multiplier of exactly 1 is a constant schedule
+      status: passing
+      falsifying_mutation: Accepting a multiplier below 1 (`>= 0.0`): the report lacks `backoff_multiplier` ("[… initial_timeout …, … max_notification_interval …]")
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_process_timeout_overrides_parse_like_the_file
+      description: Environment and flag overrides set each key from text parsed as the file's value (dashed keys and mode accepted); an unknown key or an unusable value is refused and changes nothing
+      status: passing
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_backoff_intervals_grow_geometrically_up_to_the_cap
+      description: `Δt_k` with the defaults is 1, 2, 4, 8, 16 then 30 minutes for good, also where the power overflows
+      status: passing
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_reminder_schedule_is_anchored_and_never_bursts
+      description: The reminder schedule is anchored at the conclusion and each due time (a late send does not delay the next), restarts from now after a very late check instead of bursting, and a deferred slot is retried an interval later uncounted
+      status: passing
+      falsifying_mutation: Measuring the next slot from the send (`self.due = now + next_in`): the due time after a send 5 s late is 5 s later than anchored (left/right `Instant`s 5 s apart)
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_process_timeouts_resolve_through_the_configuration_chain
+      description: The file layers, then `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` (key by key; an unusable value leaves the file's), then `--process-timeouts-mode`; the recorded agent named with `--agent-software` gives the capability for commands that report none (Claude Code unversioned, Codex, unknown: blocked by a foreground command), carried by the recorder's setup
+      status: passing
+      falsifying_mutation: Not applying the environment (`PROCESS_TIMEOUT_ENV.iter().take(0)`): left AutoBackground right Monitor
+      file: crates/ah-cli/src/live_anti_halting.rs
+
+    - test_name: test_initial_timeout_paces_reminders_not_the_conclusion
+      description: `initial_timeout` is the first delivery interval, not the detection deadline: with a 1 ms `initial_timeout` and a ten-minute ladder deadline nothing is concluded or reminded however far the reminder clock moves (and past 1 ms of real time); with a 5 ms deadline and an hour's `initial_timeout` the stall is concluded at the deadline and its first reminder is due an hour after the conclusion
+      status: passing
+      falsifying_mutation: Taking `initial_timeout` for the ladder's deadline (`deadline: now + config.process_timeouts.backoff.initial()` in `MonitoredProcess::new`): "nothing happens before the ladder's deadline"
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
     - test_name: test_session_end_terminates_all_taken_over_background_processes

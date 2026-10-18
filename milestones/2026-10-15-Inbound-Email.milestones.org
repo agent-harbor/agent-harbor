@@ -296,13 +296,15 @@
 
 ** M3B: Production login-mailbox entry point
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M3
    :complexity: medium
    :requires: os.linux
    :END:
 
-   Proposed — awaiting review. Spec (draft): specs/Email-Login-Link-Forwarding.md
+   In progress (2026-10-18) in the credential-automation workspace on
+   gpu-server-002, as the Credential-Automation M23 CM5 broker-wiring
+   deliverable; other sessions should leave M3B to it. Spec (draft): specs/Email-Login-Link-Forwarding.md
    "Production Login-Mailbox Entry Point". Resolves M3 production gap (a) and the
    CM5 broker-wiring deliverable of Credential-Automation M23; named purposes
    (gap (c)), ForwardingSetupSession and the forwarding playbooks stay out of

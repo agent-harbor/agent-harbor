@@ -585,7 +585,7 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
 /// notification channel's recipient is the session **waiting on** this launch,
 /// which until M6 was read out of the same variable — so a recorded
 /// sub-session's confirmation was addressed to itself
-/// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+/// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
 /// So the value being displaced is carried on under its own name, together with
 /// the database that holds its queue, by
 /// [`crate::session_progress::supervisor_channel_env_for_children`]: one
@@ -2190,7 +2190,7 @@ impl AgentLaunch {
         // `AH_SESSION_ID` — run as a session the caller was never told about,
         // while the printed id had nothing attached to it, so every
         // `ah session prompt <printed id>` was refused
-        // (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+        // (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
         // This is the same pinning `DETACHED_RUN_DIR_ENV` exists for in
         // `ah review`, whose documentation calls an unpinned child "the single
         // worst outcome available here".
@@ -2343,6 +2343,7 @@ impl AgentLaunch {
             session_id: Some(session_id),
             agent_software: Some(agent.cli_arg().to_string()),
             agent_model,
+            process_timeouts_mode: None,
             rows: None,
             headless,
             overlay_key: 2,
@@ -2378,7 +2379,21 @@ impl AgentLaunch {
                 .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false),
             remote_starting_point,
+            anti_halting: None,
         };
+        // M10: the session's live Anti-Halting Monitor (the recorder's
+        // command-trace bridge runs it over the agent's commands).
+        record_args.anti_halting = crate::live_anti_halting::setup_for_recording(
+            record_args.session_id.as_deref(),
+            record_args.no_monitoring,
+            record_args.repo.as_deref().map(std::path::Path::new),
+            &crate::live_anti_halting::settings_for(
+                record_args.repo.as_deref().map(std::path::Path::new),
+            ),
+            record_args.agent_software.as_deref(),
+        )
+        .await
+        .map(Box::new);
 
         if recording_backend == RecordingBackend::PassthroughApi {
             // Simple headless mode: use the passthrough API when the
@@ -3738,7 +3753,7 @@ mod tests {
     /// notification channel's recipient is the session **waiting on** this
     /// launch, and reading it out of the same variable made a recorded
     /// sub-session publish to itself, in a database nobody had open
-    /// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+    /// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
     /// So the displaced value is asserted to survive under
     /// `AH_SUPERVISOR_SESSION_ID`, with the database that holds its queue
     /// beside it — "not lost" and "not the session id" are different claims and

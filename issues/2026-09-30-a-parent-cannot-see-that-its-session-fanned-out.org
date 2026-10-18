@@ -102,7 +102,7 @@
   - `specs/Agent-Notification-Channel.md` § "2. Progress from sessions this agent spawned", § "Keeping the bar high"
   - `milestones/2026-10-01-agentic-ux-improvements.milestones.org` § M1, § M2 — what closed the rest of this file
   - `crates/ah-notification-routing/src/fan_out_parent.rs` — `FanOutParent`, which already reasons over the child set
-  - `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md` — why a child's row is not real-time, which M3 addresses
+  - issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2` — why a child's row is not real-time, which M3 addresses
 
 * What this file no longer records
 

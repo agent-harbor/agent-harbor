@@ -32,6 +32,7 @@ use ah_agents::agy_session::source::{
     self as agy_source, AgyDataRoots, AgyResolveOptions, AgySourceError, LossyFallback,
 };
 use ah_agents::claude_code::installed_version as claude_installed_version;
+use ah_agents::codex_session::installed_version as codex_installed_version;
 use ah_agents::session_identity::{
     self, CwdSource, FidelityReport, IdentityOverrides, LiveStateItem, ResolvedIdentity,
     SessionIdSource, SourceIdentity, TargetIdentityRules,
@@ -58,7 +59,7 @@ use ah_recorder::format::{
 };
 use ah_recorder::{AhrEvent, AhrReader, AhrWriter, Record, WriterConfig};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionToolStatus, WorkspaceStatus};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
 use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -124,7 +125,8 @@ impl SessionSourceArgs {
 pub struct SessionIdentityArgs {
     /// Session ID for the converted session. Defaults to the source's own ID
     /// (its metadata, else its path, e.g. AntiGravity brain/<id>/); a target
-    /// that needs a UUID gets a fresh one when the source ID is not a UUID.
+    /// whose IDs have a fixed format (a UUID; opencode's `ses_…`) gets a fresh
+    /// one when the source ID does not fit.
     #[arg(long = "session-id", value_name = "ID")]
     pub session_id: Option<String>,
     /// Working directory for the converted session. Defaults to the one the
@@ -204,8 +206,9 @@ pub struct SessionFileConvertArgs {
     #[arg(long = "message")]
     pub message: Option<String>,
     /// Agent version to stamp when the target format carries one. A Claude
-    /// Code target defaults to the installed `claude --version` (the first
-    /// claude on PATH) and fails when that cannot be determined.
+    /// Code (Codex) target defaults to the installed `claude --version`
+    /// (`codex --version`) of the first claude (codex) on PATH, and fails
+    /// when that cannot be determined.
     #[arg(long = "target-version", value_name = "VERSION")]
     pub target_version: Option<String>,
     /// Replace existing output files.
@@ -520,8 +523,9 @@ pub(crate) struct PrepareConversionOptions<'a> {
     pub(crate) lossy_fallback: Option<LossyFallback>,
     pub(crate) up_to_event_index: Option<usize>,
     pub(crate) message: Option<&'a str>,
-    /// `--target-version`; without it a Claude Code target is stamped with
-    /// the installed `claude --version` ([`resolve_target_version`]).
+    /// `--target-version`; without it a Claude Code (Codex) target is stamped
+    /// with the installed `claude --version` (`codex --version`)
+    /// ([`resolve_target_version`]).
     pub(crate) target_version: Option<&'a str>,
 }
 
@@ -877,11 +881,11 @@ pub(crate) fn print_identity_warnings(identity: &ResolvedIdentity) {
 
 /// The version a `target` session is stamped with (R5, T10).
 ///
-/// `--target-version` wins. Otherwise a Claude Code target gets the version
-/// of the installed `claude` (the first on `PATH`, the one the printed
-/// `claude --resume` runs); when that cannot be determined the conversion
-/// fails, naming `--target-version`, rather than stamping a placeholder.
-/// Codex keeps its writer's default; the other writers stamp no version.
+/// `--target-version` wins. Otherwise a Claude Code (Codex) target gets the
+/// version of the installed `claude` (`codex`): the first on `PATH`, the one
+/// the printed resume command runs. When that cannot be determined the
+/// conversion fails, naming `--target-version`, rather than stamping a
+/// placeholder. The other writers stamp no version.
 pub(crate) async fn resolve_target_version(
     target: SessionFileAgent,
     flag: Option<&str>,
@@ -897,22 +901,35 @@ pub(crate) async fn resolve_target_version(
             binary: None,
         }));
     }
-    if target != SessionFileAgent::ClaudeCode {
-        return Ok(None);
-    }
-    match claude_installed_version::installed_claude_version().await {
-        Ok((binary, version)) => Ok(Some(TargetVersion {
-            version,
-            source: TargetVersionSource::Installed,
-            binary: Some(binary),
-        })),
-        Err(err) => bail!(
-            "cannot determine the installed Claude Code version: {err}. A converted Claude Code \
-             session is stamped with the version of the `claude` that will resume it; install \
-             Claude Code, or pass --target-version <version> (the `claude --version` of the \
-             machine that will resume it)"
-        ),
-    }
+    let installed = match target {
+        SessionFileAgent::ClaudeCode => {
+            claude_installed_version::installed_claude_version().await.map_err(|err| {
+                anyhow!(
+                    "cannot determine the installed Claude Code version: {err}. A converted \
+                     Claude Code session is stamped with the version of the `claude` that will \
+                     resume it; install Claude Code, or pass --target-version <version> (the \
+                     `claude --version` of the machine that will resume it)"
+                )
+            })?
+        }
+        SessionFileAgent::Codex => {
+            codex_installed_version::installed_codex_version().await.map_err(|err| {
+                anyhow!(
+                    "cannot determine the installed Codex version: {err}. A converted Codex \
+                     session records the `cli_version` of the `codex` that will resume it; \
+                     install Codex, or pass --target-version <version> (the `codex --version` \
+                     of the machine that will resume it)"
+                )
+            })?
+        }
+        _ => return Ok(None),
+    };
+    let (binary, version) = installed;
+    Ok(Some(TargetVersion {
+        version,
+        source: TargetVersionSource::Installed,
+        binary: Some(binary),
+    }))
 }
 
 /// Resolve the converted session's ID and working directory for `target`
@@ -1398,6 +1415,24 @@ async fn read_native_session(
     }
 
     let (mut watcher, source_agent) = create_watcher(path, options.source_agent).await?;
+    // An OpenCode SQLite store: its `session` row is the source's identity
+    // (R3, R4). Pin the parser to that session so the events and the identity
+    // come from the same one, even if the store changes while it is read.
+    let opencode_session = if source_agent == SessionFileAgent::Opencode
+        && path.extension().is_some_and(|extension| extension == "db")
+    {
+        let session = OpenCodeSessionWatcher::select_sqlite_session(path)
+            .with_context(|| format!("failed to read the session table of {}", path.display()))?;
+        if let Some(session) = &session {
+            watcher = Box::new(OpenCodeSessionWatcher::new_pinned(
+                path.to_path_buf(),
+                session.id.clone(),
+            ));
+        }
+        session
+    } else {
+        None
+    };
     // R2: refuse input that is not what a JSONL parser expects before it runs.
     let scan = if reads_jsonl(source_agent, path) {
         Some(scan_jsonl_input(path, source_agent, options.agy_data_dirs)?)
@@ -1450,9 +1485,13 @@ async fn read_native_session(
         }
     }
     // R3/R4: what the source says about its own identity. For AntiGravity
-    // that is the conversation database next to the transcript.
+    // that is the conversation database next to the transcript; for an
+    // OpenCode store, the session row read above.
     let agent_type = source_agent.to_agent_type();
     let mut identity = SourceIdentity::from_session_events(&agent_type, path, &events);
+    if let Some(session) = &opencode_session {
+        identity = identity.with_opencode_session(path, session);
+    }
     let mut agy_database = None;
     if source_agent == SessionFileAgent::AntiGravity {
         agy_database = options
@@ -2101,9 +2140,13 @@ fn writer_for_agent(
             };
             Box::new(ClaudeCodeSessionWriter::new(version))
         }
-        SessionFileAgent::Codex => Box::new(CodexSessionWriter::new(
-            version.unwrap_or_else(|| "0.1.0".to_string()),
-        )),
+        SessionFileAgent::Codex => {
+            // Likewise: the installed `codex --version` or --target-version.
+            let Some(version) = version else {
+                bail!("no Codex version to stamp; pass --target-version <version>")
+            };
+            Box::new(CodexSessionWriter::new(version))
+        }
         SessionFileAgent::Goose => Box::new(GooseSessionWriter::new()),
         SessionFileAgent::Opencode => Box::new(OpenCodeSessionWriter::new()),
         SessionFileAgent::Grok => Box::new(GrokSessionWriter::new()),
@@ -2535,12 +2578,20 @@ impl SessionFileAgent {
         }
     }
 
+    /// The extension of a converted file (`<session-id>.<ext>`, R3); it is
+    /// the writer's [`AgentSessionWriter::file_extension`], which
+    /// `default_extension_is_the_writers_file_extension` checks for every
+    /// agent with a writer.
     fn default_extension(self) -> &'static str {
         match self {
             SessionFileAgent::ClaudeCode => "jsonl",
             SessionFileAgent::Codex => "rollout.jsonl",
-            SessionFileAgent::Goose => "jsonl",
-            SessionFileAgent::Opencode => "json",
+            // Both writers produce a SQLite store, like goose's own
+            // `sessions.db` and opencode's `opencode.db` (or
+            // `opencode-<channel>.db`). A `.jsonl` (`.json`) name would also
+            // send ah's reader down the legacy JSONL (single-JSON) path.
+            SessionFileAgent::Goose => "db",
+            SessionFileAgent::Opencode => "db",
             SessionFileAgent::Grok => "jsonl",
             SessionFileAgent::Gemini => "jsonl",
             SessionFileAgent::Qwen => "jsonl",
@@ -2586,6 +2637,29 @@ mod tests {
     use ah_recorder::format::{RecData, RecInput, RecMark};
     use std::io::Write as _;
     use tempfile::TempDir;
+
+    /// A converted file is named with the extension of the format its writer
+    /// produces, for every agent that has a writer (Copilot is read-only), so
+    /// the two cannot drift apart again (they did for Goose and OpenCode).
+    #[test]
+    fn default_extension_is_the_writers_file_extension() {
+        let version = TargetVersion {
+            version: "1.2.3".to_string(),
+            source: TargetVersionSource::Flag,
+            binary: None,
+        };
+        for agent in SessionFileAgent::value_variants() {
+            match writer_for_agent(*agent, Some(&version)) {
+                Ok(writer) => assert_eq!(
+                    agent.default_extension(),
+                    writer.file_extension(),
+                    "{}",
+                    agent.as_str()
+                ),
+                Err(_) => assert_eq!(*agent, SessionFileAgent::Copilot, "{}", agent.as_str()),
+            }
+        }
+    }
 
     struct SessionFileTestLog {
         path: PathBuf,
@@ -3435,7 +3509,7 @@ mod tests {
             "codex",
             Some(&output),
             &IdentityOverrides::default(),
-            None,
+            Some("0.128.0"),
         )
         .await
         .expect("export AHR");
@@ -3503,6 +3577,9 @@ mod tests {
         let content = CodexSessionWriter::new("0.128.0".to_string())
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
             .expect("generate codex fixture");
+        // The fixture's session ID is not a UUID, so the rollout is stored
+        // under a fresh thread UUID, which is what Codex (and the import) see.
+        let thread_id = content.native_session_id.clone().expect("the rollout's thread id");
         std::fs::write(&input, content.bytes).expect("write codex session");
 
         let result =
@@ -3518,10 +3595,7 @@ mod tests {
         assert_eq!(events.len(), result.output_events);
         let (imported_timeline, _) =
             ahr_events_to_timeline(&output, AgentType::Codex, &events).expect("AHR to timeline");
-        assert_eq!(
-            imported_timeline.session.session_id,
-            "session-file-cli-test"
-        );
+        assert_eq!(imported_timeline.session.session_id, thread_id);
         assert!(
             imported_timeline.events.iter().any(|event| matches!(
                 &event.kind,
@@ -3557,7 +3631,7 @@ mod tests {
                 allow_missing_cwd: true,
                 ..IdentityOverrides::default()
             },
-            None,
+            Some("0.128.0"),
         )
         .await
         .expect("export imported AHR");

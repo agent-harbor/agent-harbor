@@ -1180,6 +1180,7 @@ mod session_metadata_tests {
     fn minimal_record_args() -> RecordArgs {
         RecordArgs {
             before_teardown: None,
+            anti_halting: None,
             command: "echo".to_string(),
             args: Vec::new(),
             env_vars: Vec::new(),
@@ -1190,6 +1191,7 @@ mod session_metadata_tests {
             session_id: None,
             agent_software: None,
             agent_model: None,
+            process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
             remote_starting_point: None,
@@ -2950,6 +2952,14 @@ impl ShimSnapshotGate {
     }
 }
 
+/// Pairs the agent's direct-child `CommandStart`s with their `CommandEnd`s.
+///
+/// The shim names the process every message is about in its execution id
+/// (`ah_command_trace_proto::command_id_for_pid`), so an end pops exactly the
+/// start of the process that ended. A producer that sends no process identity
+/// sends the unattributed id `"0"` for every message; those starts and ends
+/// still pair, first-in first-out within that shared id, which is the only
+/// pairing such a producer allows.
 #[derive(Default)]
 struct DirectChildTracker {
     by_execution_id: HashMap<String, VecDeque<DirectChildKey>>,
@@ -3041,6 +3051,13 @@ pub struct RecordArgs {
     /// Launcher-owned observation before recording teardown destroys process evidence.
     #[arg(skip)]
     pub before_teardown: Option<ah_recorder::passthrough_recorder::SessionExitObserver>,
+    /// The session's live Anti-Halting Monitor (`[anti_halting]`, the
+    /// session's notification channel), resolved by the launcher. `None`
+    /// records without one; `--no-monitoring` disables it regardless. Boxed:
+    /// the setup carries the whole monitor configuration, and these
+    /// arguments are a variant of the CLI's command enum.
+    #[arg(skip)]
+    pub anti_halting: Option<Box<ah_agents::LiveAntiHaltingSetup>>,
     /// Command to execute
     #[arg(required = true)]
     pub command: String,
@@ -3081,6 +3098,18 @@ pub struct RecordArgs {
     /// Agent model metadata for daemon-recorded foreground sessions.
     #[arg(long = "agent-model", value_name = "MODEL", hide = true)]
     pub agent_model: Option<String>,
+
+    /// How a stalled command is delivered to the agent: `auto` (the agent's
+    /// capability record decides), `monitor` (on the session's notification
+    /// queue, with backoff reminders) or `auto_background`. Overrides
+    /// `[anti_halting.process_timeouts] mode` and
+    /// `AH_ANTI_HALTING_PROCESS_TIMEOUTS_MODE`.
+    #[arg(
+        long = "process-timeouts-mode",
+        value_name = "MODE",
+        value_parser = ["auto", "monitor", "auto_background"]
+    )]
+    pub process_timeouts_mode: Option<String>,
 
     /// Terminal rows (default: current terminal height)
     #[arg(long, value_parser = parse_nonzero_terminal_dimension)]
@@ -4571,6 +4600,46 @@ fn scan_dir_for_shim_lib(dir: &Path) -> Option<PathBuf> {
 }
 
 /// Merge a shim path into an existing preload env variable, avoiding duplicates.
+/// The environment that loads the command-trace shim into a recorded
+/// command's processes and points it at the bridge at `socket_path`:
+/// `AH_CMDTRACE_SOCKET`, the shim's own logging off unless the operator set
+/// it, and the shim library prepended to `DYLD_INSERT_LIBRARIES` (macOS) or
+/// `LD_PRELOAD`. Without a built shim library the socket is still exported
+/// and nothing is preloaded (logged).
+fn command_trace_shim_env_vars(socket_path: &Path) -> Vec<(String, String)> {
+    let mut env_vars = vec![(
+        "AH_CMDTRACE_SOCKET".to_string(),
+        socket_path.to_string_lossy().into_owned(),
+    )];
+    if env::var_os("AH_CMDTRACE_LOG").is_none() {
+        env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+    }
+    if env::var_os("STACKABLE_HOOKS_LOG").is_none() {
+        env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+    }
+
+    // Inject the shim library (LD_PRELOAD / DYLD_INSERT_LIBRARIES) so the
+    // shim is loaded into agent child processes. This is a no-op if the
+    // shim binary is not found (e.g. not built).
+    if let Some(shim_lib) = find_command_trace_shim_lib() {
+        let preload_var = if cfg!(target_os = "macos") {
+            "DYLD_INSERT_LIBRARIES"
+        } else {
+            "LD_PRELOAD"
+        };
+        let merged = prepend_preload_path(preload_var, &shim_lib);
+        env_vars.push((preload_var.into(), merged));
+        debug!(
+            shim = %shim_lib.display(),
+            preload_var,
+            "Injecting command trace shim for child processes"
+        );
+    } else {
+        debug!("Command trace shim library not found; shim injection skipped");
+    }
+    env_vars
+}
+
 fn prepend_preload_path(var: &str, shim_path: &Path) -> String {
     let shim = shim_path.to_string_lossy();
     let existing = std::env::var(var).unwrap_or_default();
@@ -4955,14 +5024,145 @@ fn spawn_passthrough_lifecycle_shutdown(
     }))
 }
 
+/// Start the passthrough recorder's command-trace bridge with the session's
+/// live Anti-Halting Monitor, and add the shim environment that makes the
+/// agent's commands report to it to `env_vars`. `None` (logged) when the
+/// bridge cannot start: the session is recorded unmonitored rather than not
+/// at all.
+/// Whether a PTY spawn of `name` runs `interpreter`: portable-pty resolves a
+/// relative program against the child's working directory first, then the
+/// first `PATH` entry it may execute (`CommandBuilder::search_path`), and
+/// gives it `argv[0]` `name` — which is what `env` gives the interpreter it
+/// finds with `execvp`, but only when both find the same file.
+#[cfg(unix)]
+fn pty_spawn_runs(
+    name: &str,
+    path: Option<&std::ffi::OsStr>,
+    cwd: &Path,
+    interpreter: &str,
+) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let same_file =
+        |candidate: &Path| match (std::fs::metadata(candidate), std::fs::metadata(interpreter)) {
+            (Ok(found), Ok(wanted)) => found.dev() == wanted.dev() && found.ino() == wanted.ino(),
+            _ => false,
+        };
+    let program = Path::new(name);
+    if program.is_absolute() {
+        return same_file(program);
+    }
+    let in_cwd = cwd.join(program);
+    if in_cwd.exists() {
+        return same_file(&in_cwd);
+    }
+    if name.contains('/') {
+        return false;
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    for dir in std::env::split_paths(path) {
+        let candidate = dir.join(program);
+        let Ok(c_candidate) = std::ffi::CString::new(candidate.as_os_str().as_encoded_bytes())
+        else {
+            continue;
+        };
+        // SAFETY: a valid C string.
+        if unsafe { libc::access(c_candidate.as_ptr(), libc::X_OK) } == 0 {
+            return same_file(&candidate);
+        }
+    }
+    false
+}
+
+#[cfg(not(unix))]
+fn pty_spawn_runs(
+    _name: &str,
+    _path: Option<&std::ffi::OsStr>,
+    _cwd: &Path,
+    _interpreter: &str,
+) -> bool {
+    false
+}
+
+async fn start_passthrough_anti_halting(
+    setup: ah_agents::LiveAntiHaltingSetup,
+    events: mpsc::UnboundedSender<SessionEvent>,
+    env_vars: &mut Vec<(String, String)>,
+) -> Option<(
+    ah_core::task_manager_wire::ScopedSocketPath,
+    CommandTraceBridge,
+)> {
+    let socket = match allocate_scoped_recorder_socket("trace-", "cmdtrace.sock") {
+        Ok(socket) => socket,
+        Err(error) => {
+            warn!(%error, "No command-trace socket for the live anti-halting monitor; commands are not monitored");
+            return None;
+        }
+    };
+    let mut config = CommandTraceBridgeConfig::new(socket.path())
+        .with_anti_halting(setup.with_session_events(events).with_agent_host(std::process::id()));
+    // A bridge the launcher set up for the session (the REST executor's, with
+    // command tracing enabled) keeps receiving everything through a relay.
+    if let Some(upstream) = env::var_os("AH_CMDTRACE_SOCKET").filter(|value| !value.is_empty()) {
+        config = config.with_upstream(PathBuf::from(upstream));
+    }
+    // Nothing on this path consumes the bridge's broadcast of trace events;
+    // the monitor is fed directly.
+    let (trace_events, _) = broadcast::channel::<CoreSessionEvent>(16);
+    match CommandTraceBridge::start(config, trace_events).await {
+        Ok(bridge) => {
+            env_vars.extend(command_trace_shim_env_vars(socket.path()));
+            info!(
+                socket_path = %socket.path().display(),
+                "Command trace bridge started for the live anti-halting monitor"
+            );
+            Some((socket, bridge))
+        }
+        Err(error) => {
+            warn!(%error, "Failed to start the command trace bridge; commands are not monitored for stalls");
+            None
+        }
+    }
+}
+
+/// Record one session event the live Anti-Halting Monitor produced
+/// (`AntiHaltingResumeConfirmed`) with the session: in the AHR, where the
+/// REST server's event replay and analytics read it, and to the daemon.
+async fn record_anti_halting_event(
+    session: &RecordingSession,
+    daemon_client: &mut Option<DaemonEventForwarder>,
+    agent_event_idx: &mut u32,
+    event: SessionEvent,
+) {
+    match write_session_event_record(session, &event, *agent_event_idx, EVENT_TAG_SESSION_INFO) {
+        Ok(()) => *agent_event_idx = agent_event_idx.saturating_add(1),
+        Err(error) => warn!(%error, "Failed to write an anti-halting session event to AHR"),
+    }
+    if let Err(error) = send_sse_event(daemon_client, event).await {
+        warn!(%error, "Failed to forward an anti-halting session event to the daemon");
+    }
+}
+
 async fn forward_passthrough_activity(
     feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
     events: Option<&mpsc::Sender<SessionEvent>>,
     event: SessionEvent,
 ) -> Result<()> {
+    forward_passthrough_session_event(feed, events, event, EVENT_TAG_AGENT_MESSAGE).await
+}
+
+/// Record `event` in the passthrough recording (under `event_kind_tag`) and
+/// send it to the session's event sink (the REST task-manager socket).
+async fn forward_passthrough_session_event(
+    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    events: Option<&mpsc::Sender<SessionEvent>>,
+    event: SessionEvent,
+    event_kind_tag: u8,
+) -> Result<()> {
     feed.send(ah_recorder::passthrough_recorder::SessionEventFeed {
         tool_use_id: None,
-        event_kind_tag: EVENT_TAG_AGENT_MESSAGE,
+        event_kind_tag,
         payload: serde_json::to_vec(&event)?,
         expects_snapshot: false,
     })
@@ -5132,6 +5332,71 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         )?,
         None => None,
     };
+    // M10: the session's live Anti-Halting Monitor. This path has no
+    // command-trace bridge of its own otherwise, so the monitor brings one —
+    // and the shim, so the agent's commands report to it. Commands executed
+    // remotely are monitored where they run, not here.
+    let (anti_halting_events_tx, anti_halting_events_rx) =
+        mpsc::unbounded_channel::<SessionEvent>();
+    // A `#!/usr/bin/env NAME` agent starts as `env` would start it, so the
+    // shim reaches it (`/usr/bin/env` cannot take it): the PTY spawns `NAME`,
+    // with `argv[0]` `NAME`, provided it finds `NAME` where `env` would. If it
+    // would not, the agent is not given the shim at all.
+    let child_path = env_vars
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os("PATH"));
+    let env_script = ah_agents::env_script_launch(&args.command, &args.args, child_path.as_deref());
+    let env_script_spawn = env_script.clone().filter(|launch| {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        pty_spawn_runs(
+            &launch.argv0,
+            child_path.as_deref(),
+            &cwd,
+            &launch.interpreter,
+        )
+    });
+    let passthrough_image_blocker = match (&env_script, &env_script_spawn) {
+        (Some(_), Some(_)) => None,
+        (Some(_), None) => Some(
+            "the recorded command is a `#!/usr/bin/env` script whose interpreter this recorder \
+             cannot start exactly as `env` would (a file of that name in the working directory \
+             would be found first), and `/usr/bin/env` cannot take the shim",
+        ),
+        (None, _) => ah_agents::recorded_image_blocker_in(&args.command, child_path.as_deref()),
+    };
+    let anti_halting_bridge = match args
+        .anti_halting
+        .clone()
+        .filter(|_| !args.no_monitoring && remote_command_socket.is_none())
+    {
+        Some(setup) => match passthrough_image_blocker.or_else(|| {
+            ah_agents::agent_shim_incompatibility(
+                &args.command,
+                &args.args,
+                args.agent_software.as_deref(),
+            )
+        }) {
+            Some(reason) => {
+                warn!(
+                    session_id = ?args.session_id,
+                    "The live anti-halting monitor cannot observe this agent's commands, so no \
+                     stalled command will be detected in this session: {reason}"
+                );
+                None
+            }
+            None => {
+                start_passthrough_anti_halting(*setup, anti_halting_events_tx, &mut env_vars).await
+            }
+        },
+        None => None,
+    };
+    let anti_halting_input = anti_halting_bridge
+        .as_ref()
+        .and_then(|(_, bridge)| bridge.anti_halting())
+        .map(ah_agents::LiveAntiHalting::input);
+
     let passthrough_session_id = args.session_id.clone();
     let passthrough_no_monitoring = args.no_monitoring;
     let passthrough_session_metadata = session_metadata_event(&args);
@@ -5149,11 +5414,19 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         hook_socket.to_string_lossy().into_owned(),
     ));
 
+    // The `#!/usr/bin/env NAME` agent the shim was injected for starts as
+    // `env` would start it (see `env_script_spawn` above).
+    let (passthrough_command, passthrough_args) =
+        match env_script_spawn.filter(|_| anti_halting_bridge.is_some()) {
+            Some(launch) => (launch.argv0, launch.args),
+            None => (args.command, args.args),
+        };
+
     // Configure the passthrough recorder
     let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
         before_teardown: args.session_id.clone().zip(args.before_teardown.clone()),
-        command: args.command,
-        args: args.args,
+        command: passthrough_command,
+        args: passthrough_args,
         env_vars,
         session_socket_path: args.session_socket.map(PathBuf::from),
         pty_cols,
@@ -5288,7 +5561,13 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             ) {
                 let feed_tx = feed_tx.clone();
                 let structured_event_tx = event_forwarder.as_ref().map(|sink| sink.sender());
+                let anti_halting_input = anti_halting_input.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
+                    let mut agent_file_writes = ah_agents::AgentFileWrites::default();
+                    // M11: the watched agent's own wording for a command it
+                    // left running in the background, read in its results only.
+                    let mut background_launches =
+                        ah_agents::AgentBackgroundLaunches::for_agent(&structured_agent_type);
                     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
                     let mut api_projector = ah_agents::NativeSessionApiProjector::default();
                     let mut seen_codex_user_messages = HashSet::new();
@@ -5308,6 +5587,23 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                                 continue;
                             }
                         };
+                        // M10: the agent's own successful file edits are the
+                        // live Anti-Halting Monitor's file-write signal.
+                        if let (Some(input), Some(path)) = (
+                            anti_halting_input.as_ref(),
+                            agent_file_writes.observe(&ev.entry_type),
+                        ) {
+                            input.record_file_write(path, 0);
+                        }
+                        // M11: a command the agent left running in the
+                        // background is not a foreground tool call's, so its
+                        // stall is delivered on the queue.
+                        if let (Some(input), Some(launch)) = (
+                            anti_halting_input.as_ref(),
+                            background_launches.observe(&ev.entry_type),
+                        ) {
+                            input.record_background_launch(launch);
+                        }
                         if let Some(event) =
                             settle.as_mut().and_then(|s| s.observe(&ev, std::time::Instant::now()))
                         {
@@ -5367,6 +5663,53 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
+    // M10: record the live monitor's session events (resume confirmations)
+    // in the recording and on the REST socket. The recorder stops native
+    // producers when the child exits (`session_watcher_stop`) and waits for
+    // their feed senders to close, so this one closes on the same signal.
+    let anti_halting_forwarder = anti_halting_bridge.as_ref().map(|_| {
+        let mut events = anti_halting_events_rx;
+        let feed = feed_tx.clone();
+        let sink = event_forwarder.as_ref().map(|forwarder| forwarder.sender());
+        let stop = session_watcher_stop.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    event = events.recv() => match event {
+                        Some(event) => {
+                            if let Err(error) = forward_passthrough_session_event(
+                                &feed,
+                                sink.as_ref(),
+                                event,
+                                EVENT_TAG_SESSION_INFO,
+                            )
+                            .await
+                            {
+                                warn!(%error, "Failed to record an anti-halting session event");
+                            }
+                        }
+                        None => break,
+                    },
+                    _ = tick.tick() => {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            while let Ok(event) = events.try_recv() {
+                                let _ = forward_passthrough_session_event(
+                                    &feed,
+                                    sink.as_ref(),
+                                    event,
+                                    EVENT_TAG_SESSION_INFO,
+                                )
+                                .await;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        })
+    });
+
     // Passthrough mode has its own event loop and therefore must install the
     // same wrapper-signal lifecycle bridge as the foreground recorder path.
     // The sendable shutdown handle wakes the recorder so it can terminate and
@@ -5403,6 +5746,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 let _ = handle.await;
             }
         }
+    }
+
+    // Session end for the live Anti-Halting Monitor: every monitored command
+    // stops and each standing stall notification is retracted.
+    if let Some((_socket_scope, bridge)) = anti_halting_bridge {
+        bridge.shutdown().await;
+    }
+    if let Some(forwarder) = anti_halting_forwarder {
+        let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
     }
 
     // Send a terminal status event reflecting the actual exit. Bug B in
@@ -6055,10 +6407,34 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let (cmdtrace_event_tx, _) = broadcast::channel::<CoreSessionEvent>(256);
     let mut cmdtrace_event_rx = cmdtrace_event_tx.subscribe();
 
-    let cmdtrace_bridge_config = CommandTraceBridgeConfig {
-        socket_path: cmdtrace_socket_path.clone(),
-    };
-    let _cmdtrace_bridge =
+    // M10: the session's live Anti-Halting Monitor runs on this bridge — the
+    // one the shim in the agent's commands reports to. `--no-monitoring`
+    // disables it with the rest of the monitoring; `[anti_halting] enabled =
+    // false` makes the bridge start none (`LiveAntiHalting::start`). Its
+    // `AntiHaltingResumeConfirmed` events come back here to be recorded with
+    // the session (AHR + daemon), like every other session event.
+    let (anti_halting_setup, mut anti_halting_events_rx) =
+        match args.anti_halting.clone().filter(|_| !args.no_monitoring) {
+            Some(setup) => {
+                let (events_tx, events_rx) = mpsc::unbounded_channel::<SessionEvent>();
+                (
+                    Some(setup.with_session_events(events_tx).with_agent_host(std::process::id())),
+                    Some(events_rx),
+                )
+            }
+            None => (None, None),
+        };
+    let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone());
+    if let Some(setup) = anti_halting_setup {
+        cmdtrace_bridge_config = cmdtrace_bridge_config.with_anti_halting(setup);
+    }
+    // The shim this recorder injects reports here, not to a bridge its
+    // launcher set up for the session (the REST executor's, with command
+    // tracing enabled): that one keeps receiving everything through a relay.
+    if let Some(upstream) = env::var_os("AH_CMDTRACE_SOCKET").filter(|value| !value.is_empty()) {
+        cmdtrace_bridge_config = cmdtrace_bridge_config.with_upstream(PathBuf::from(upstream));
+    }
+    let mut cmdtrace_bridge =
         match CommandTraceBridge::start(cmdtrace_bridge_config, cmdtrace_event_tx).await {
             Ok(bridge) => {
                 info!(
@@ -6087,45 +6463,56 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // remains authoritative.
     let transparent_request_capture_active =
         transparent_request_capture_active_from_env(&pty_config.env_vars);
-    let inject_command_trace_shim = !args.no_monitoring
+    // Shim-triggered snapshots keep exactly the conditions they always had.
+    let shim_snapshot_triggers = !args.no_monitoring
         && (transparent_request_capture_active
             || (!args.hooks_available
                 && !uses_protocol_tool_result_snapshots
                 && !uses_terminal_marker_snapshots)
             || args.agent_activity_ui);
+    // The live Anti-Halting Monitor needs the shim's command events whatever
+    // snapshot mechanism the agent uses; when it is the only reason the shim
+    // runs, the shim triggers no snapshots (see the forwarding task below).
+    let anti_halting_input = cmdtrace_bridge
+        .as_ref()
+        .and_then(CommandTraceBridge::anti_halting)
+        .map(ah_agents::LiveAntiHalting::input);
+    // The shim is never injected into an image that cannot run with it
+    // (dyld would kill the agent), and the monitor alone does not force it on
+    // an agent known not to run with it loaded; without it the monitor sees
+    // no command, which is said rather than left silent.
+    let recorded_path = pty_config
+        .env_vars
+        .iter()
+        .find(|(key, _)| key == "PATH")
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| std::env::var_os("PATH"));
+    let image_blocker =
+        ah_agents::recorded_image_blocker_in(&args.command, recorded_path.as_deref());
+    let agent_blocker = ah_agents::agent_shim_incompatibility(
+        &args.command,
+        &args.args,
+        args.agent_software.as_deref(),
+    );
+    let monitor_wants_shim = !args.no_monitoring && anti_halting_input.is_some();
+    let inject_command_trace_shim = image_blocker.is_none()
+        && (shim_snapshot_triggers || (monitor_wants_shim && agent_blocker.is_none()));
+    if let Some(reason) = image_blocker {
+        warn!(
+            command = %args.command,
+            "Not injecting the command-trace shim into the recorded command: {reason}"
+        );
+    }
+    if monitor_wants_shim && !inject_command_trace_shim {
+        warn!(
+            session_id = ?args.session_id,
+            "The live anti-halting monitor cannot observe this agent's commands, so no stalled \
+             command will be detected in this session: {}",
+            agent_blocker.or(image_blocker).unwrap_or("the command-trace shim is not injected")
+        );
+    }
     if inject_command_trace_shim {
-        // Propagate AH_CMDTRACE_SOCKET to child processes so the shim knows
-        // where to send events.
-        pty_config.env_vars.push((
-            "AH_CMDTRACE_SOCKET".into(),
-            cmdtrace_socket_path.to_string_lossy().into_owned(),
-        ));
-        if env::var_os("AH_CMDTRACE_LOG").is_none() {
-            pty_config.env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
-        }
-        if env::var_os("STACKABLE_HOOKS_LOG").is_none() {
-            pty_config.env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
-        }
-
-        // Inject the shim library (LD_PRELOAD / DYLD_INSERT_LIBRARIES) so the
-        // shim is loaded into agent child processes. This is a no-op if the
-        // shim binary is not found (e.g. not built).
-        if let Some(shim_lib) = find_command_trace_shim_lib() {
-            let preload_var = if cfg!(target_os = "macos") {
-                "DYLD_INSERT_LIBRARIES"
-            } else {
-                "LD_PRELOAD"
-            };
-            let merged = prepend_preload_path(preload_var, &shim_lib);
-            pty_config.env_vars.push((preload_var.into(), merged));
-            debug!(
-                shim = %shim_lib.display(),
-                preload_var,
-                "Injecting command trace shim for child processes"
-            );
-        } else {
-            debug!("Command trace shim library not found; shim injection skipped");
-        }
+        pty_config.env_vars.extend(command_trace_shim_env_vars(&cmdtrace_socket_path));
     } else if args.hooks_available {
         debug!("Native snapshot hooks available; command trace shim injection skipped");
     } else {
@@ -6682,7 +7069,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             spawn_args.extend(args.args.iter().cloned());
             (program, spawn_args)
         }
-        None => (args.command.clone(), args.args.clone()),
+        // A `#!/usr/bin/env NAME` agent the shim is injected into starts as
+        // `env` would start it (`/usr/bin/env` cannot take the shim): the
+        // command supervisor runs `NAME` with `execvp`, exactly as `env`
+        // does — the same search of the same `PATH`, `argv[0]` `NAME`.
+        None => inject_command_trace_shim
+            .then(|| {
+                ah_agents::env_script_launch(&args.command, &args.args, recorded_path.as_deref())
+            })
+            .flatten()
+            .map_or_else(
+                || (args.command.clone(), args.args.clone()),
+                |launch| (launch.argv0, launch.args),
+            ),
     };
 
     // Keep process ownership even when an adapter changes groups or double-forks.
@@ -6772,7 +7171,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         ));
 
         loop {
-            match cmdtrace_event_rx.recv().await {
+            let received = cmdtrace_event_rx.recv().await;
+            if !shim_snapshot_triggers && received.is_ok() {
+                // The shim runs only for the live Anti-Halting Monitor (which
+                // the bridge feeds directly); its events trigger no snapshots.
+                continue;
+            }
+            match received {
                 Ok(CoreSessionEvent::CommandStart {
                     execution_id,
                     parent_pid,
@@ -7080,6 +7485,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut direct_api_projector = ah_agents::NativeSessionApiProjector::default();
     let use_settle_heuristic = args.agent_software.as_deref() == Some("codex");
     let mut turn_settle = NativeTurnSettle::default();
+    // M11: the watched agent's own wording for a command it left running in
+    // the background, read in its results only (none without a watcher).
+    let mut background_launches = recorder_watcher_agent_type
+        .as_ref()
+        .map(ah_agents::AgentBackgroundLaunches::for_agent)
+        .unwrap_or_default();
     if session_watcher_active {
         if let (Some(agent_type), Some(session_watcher_plan)) =
             (recorder_watcher_agent_type, session_watcher_plan)
@@ -7447,6 +7858,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
+    let mut agent_file_writes = ah_agents::AgentFileWrites::default();
     let mut llm_request_events_written: usize = 0;
     loop {
         trace!("Main loop tick start");
@@ -8087,6 +8499,23 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                 }
             }
+            // M10: a live command's stall recovered — record it with the
+            // session like every other session event.
+            anti_halting_event = async {
+                if let Some(rx) = anti_halting_events_rx.as_mut() {
+                    rx.recv().await
+                } else {
+                    future::pending().await
+                }
+            } => {
+                match anti_halting_event {
+                    Some(event) => {
+                        record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event).await;
+                    }
+                    // The monitor is gone: stop polling its channel.
+                    None => anti_halting_events_rx = None,
+                }
+            }
             llm_request_event = llm_request_event_rx.recv() => {
                 if let Some(event) = llm_request_event {
                     if let Err(error) = write_session_event_record(
@@ -8113,6 +8542,22 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }
             } => {
                 if let Some(ev) = session_file_event {
+                    // M10: the agent's own successful file edits are the live
+                    // Anti-Halting Monitor's file-write signal.
+                    if let (Some(input), Some(path)) =
+                        (anti_halting_input.as_ref(), agent_file_writes.observe(&ev.entry_type))
+                    {
+                        input.record_file_write(path, 0);
+                    }
+                    // M11: a command the agent left running in the background
+                    // is not a foreground tool call's, so its stall is
+                    // delivered on the queue.
+                    if let (Some(input), Some(launch)) = (
+                        anti_halting_input.as_ref(),
+                        background_launches.observe(&ev.entry_type),
+                    ) {
+                        input.record_background_launch(launch);
+                    }
                     if use_settle_heuristic {
                         if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
                             let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
@@ -9054,6 +9499,19 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
         if let Err(error) = session.flush_fusion_all() {
             warn!(%error, "Failed to flush fusion buffer at session end");
+        }
+    }
+
+    // Session end for the live Anti-Halting Monitor: every monitored command
+    // stops (retracting each standing stall notification), and what it
+    // reported last is recorded before the AHR is finalized.
+    if let Some(bridge) = cmdtrace_bridge.take() {
+        bridge.shutdown().await;
+    }
+    if let Some(rx) = anti_halting_events_rx.as_mut() {
+        while let Ok(event) = rx.try_recv() {
+            record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event)
+                .await;
         }
     }
 
@@ -10776,6 +11234,40 @@ mod shim_snapshot_gate_tests {
         assert!(delayed_duplicate.is_none());
         assert_eq!(second_end.as_deref(), Some("0:pid:1002"));
         assert!(empty.is_none());
+    }
+
+    /// With the shim naming each process in its execution id, an end pops
+    /// the start of the process that ended — not the oldest direct child —
+    /// so a grandchild's (or another child's) end never triggers a direct
+    /// child's snapshot early.
+    #[test]
+    fn direct_child_tracker_pairs_ends_with_the_process_they_name() {
+        let mut log = TestLog::new("direct_child_tracker_pairs_ends_with_the_process_they_name");
+        let mut tracker = DirectChildTracker::default();
+
+        let first = tracker.track_start("3001".to_string(), 3001);
+        let second = tracker.track_start("3002".to_string(), 3002);
+        let unrelated_end = tracker.pop_end("4444");
+        let second_end = tracker.pop_end("3002");
+        let first_end = tracker.pop_end("3001");
+        let duplicate_end = tracker.pop_end("3001");
+
+        let _ = writeln!(
+            log.file,
+            "first={first:?} second={second:?} unrelated_end={unrelated_end:?} \
+             second_end={second_end:?} first_end={first_end:?} duplicate_end={duplicate_end:?}"
+        );
+        assert_eq!(first.as_deref(), Some("3001:pid:3001"));
+        assert!(
+            unrelated_end.is_none(),
+            "an untracked process's end pops nothing"
+        );
+        assert_eq!(second_end.as_deref(), Some("3002:pid:3002"));
+        assert_eq!(first_end.as_deref(), Some("3001:pid:3001"));
+        assert!(
+            duplicate_end.is_none(),
+            "the second end of a process (exit hook and parent's wait) pops nothing"
+        );
     }
 
     #[test]

@@ -1299,6 +1299,39 @@ fn set_owner_only_socket_dir_permissions(base_dir: &std::path::Path) -> std::io:
     Ok(())
 }
 
+/// The daemon PID file that owns a direct task-manager route.
+///
+/// `ah agent start` sets it beside `AH_TASK_MANAGER_DIRECT_SOCKET=1` when it
+/// hands a recorded ACP launch the direct route to the daemon's own
+/// task-manager socket. On a cold start that socket appears only once the
+/// daemon the recorder is spawning has bound it, and the Harbor ACP wrapper
+/// (`ah tui acp-client`) reads this file — with the daemon's instance lock and
+/// the clients' spawn lock beside it — to keep waiting only while a daemon is
+/// running or being started, and to fail promptly, naming the daemon, once it
+/// is gone. Without it the route belongs to a caller that bound the socket
+/// before spawning the wrapper (the REST executor, `LocalTaskHarness`), and a
+/// missing socket means that caller is gone.
+///
+/// Like the route itself this is Harbor control-plane state, never the
+/// delegated agent's: it is listed in
+/// [`crate::agent_paths::ACP_AGENT_FORBIDDEN_ENV_KEYS`].
+pub const TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV: &str =
+    "AH_TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE";
+
+/// Whether two spellings name the same socket, even before it exists: the
+/// directories are compared canonicalized when they exist (so a symlinked or
+/// relative spelling matches), the file names as they are.
+pub fn same_socket_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let normalized = |path: &std::path::Path| match (
+        path.parent().and_then(|dir| dir.canonicalize().ok()),
+        path.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => path.to_path_buf(),
+    };
+    normalized(a) == normalized(b)
+}
+
 /// Path for the shared task manager socket used by recorder ↔ task manager IPC
 pub fn task_manager_socket_path() -> std::path::PathBuf {
     #[cfg(windows)]

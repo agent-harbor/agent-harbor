@@ -671,16 +671,33 @@ async fn run() -> Result<()> {
                 {
                     return Ok(());
                 }
+                // M10: the recorded session's live Anti-Halting Monitor, from
+                // the `[anti_halting]` configuration and the session's queue.
+                let mut args = args.clone();
+                args.anti_halting = ah_cli::live_anti_halting::setup_for_recording(
+                    args.session_id.as_deref(),
+                    args.no_monitoring,
+                    args.repo.as_deref().map(std::path::Path::new),
+                    &ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
+                        ah_cli::live_anti_halting::settings_from_resolved(
+                            &config_result.resolved_json,
+                        ),
+                        args.process_timeouts_mode.as_deref(),
+                    ),
+                    args.agent_software.as_deref(),
+                )
+                .await
+                .map(Box::new);
                 // For headless passthrough mode, skip expensive TuiDependencies initialization
                 // since execute_with_passthrough_api doesn't use them. This avoids blocking
                 // operations like VcsRepo::new() and DatabaseManager::new() that can fail
                 // or hang when the recorder is spawned in non-standard environments.
                 if args.passthrough && args.headless {
-                    return ah_tui::record::execute_with_passthrough_api(args.clone()).await;
+                    return ah_tui::record::execute_with_passthrough_api(args).await;
                 }
                 let deps =
                     get_record_tui_dependencies(&cli, &config_result.config, args.headless).await?;
-                ah_tui::record::execute(deps, args.clone()).await
+                ah_tui::record::execute(deps, args).await
             }
             AgentCommands::Replay(args) => ah_tui::replay::execute(args.clone()).await,
             AgentCommands::BranchPoints(args) => {

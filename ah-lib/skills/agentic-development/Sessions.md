@@ -86,24 +86,23 @@ If a turn fails on a model the bridge chose, that is this defect.
 | Form                                                                                  | Use when                                                                                                   |
 | ------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `ah session new`                                                                      | Default. Resolves the agent from the `default-agents` configuration; `--agent TYPE[@VERSION]` overrides it |
-| `ah claude`, `ah codex`, `ah gemini`, `ah goose`, `ah copilot`, `ah amp`, `ah cursor` | You need one specific agent's launcher — with the current caveats below                                    |
+| `ah claude`, `ah codex`, `ah gemini`, `ah goose`, `ah copilot`, `ah amp`, `ah cursor` | You need one specific agent's launcher                                                                     |
 
 Prefer `ah session new`: it leaves the agent choice with configuration instead of
 hard-coding your preference into a script.
 
-Direct launchers currently carry three defects, each recorded as an open Agent
-Harbor issue:
+Direct launchers used to carry three defects, now fixed:
 
-- **`ah <agent> --detach` without `--non-interactive` or `--no-viewer` never
-  runs.** It prints coordinates and exits 0 while the detached child dies setting
-  up a terminal; pass one of those flags
-  (`2026-10-12-a-detached-launch-without-no-viewer-dies-setting-up-a-terminal-it-cannot-have`).
-- **An interactive CLI-launched session cannot be prompted**: `ah session prompt`
-  is refused with `no live prompt subscriber`
-  (`2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted`). Use the
-  empty start above for a conversation.
-- **Its logs and terminal stream are empty** (`ah session logs`, `view`, the
-  terminal SSE): read the detached log or the recording instead
+- `ah <agent> --detach` without `--non-interactive` or `--no-viewer` used to die
+  setting up a terminal. A launch with no terminal now records headless
+  (issue `2026-10-12-a-detached-launch-without-no-viewer-dies-setting-up-a-terminal-it-cannot-have`,
+  fixed in `e13746a5d0`).
+- An interactive CLI-launched session could not be prompted, attached or viewed.
+  These now reach it through the per-user daemon
+  (issue `2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted`,
+  fixed in `1b11fd05ba`).
+- Its logs and terminal stream (`ah session logs`, `view`, the terminal SSE) were
+  empty. The recorder now streams them to the daemon
   ([Observing Runs § Logs](Observing-Runs.md#logs)).
 
 ## Driving a session

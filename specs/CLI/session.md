@@ -54,8 +54,16 @@ OPTIONS
   --all                       Request the full unbounded session list
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
+  --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
   --remote-server <NAME|URL>  Target remote server
 ```
+
+Every REST-backed `ah session` command accepts `--server <NAME|URL>`. The value
+is resolved exactly as `ah login --server` resolves it and authenticated with
+the session `ah login` stored for that server (renewed when it has expired or is
+refused) or else the catalog entry's API key; an explicit `--api-key` /
+`--bearer-token` wins (Self-Hosted-Fleet.md §3.5). A server that answers `401`
+fails the command with a message naming `ah login`.
 
 Under auto-daemonization, `ah session` commands (`list`, `view`, `attach`, `stop`, `prompt`, `diff`, `timeline`) connect to the local resident daemon via its local control socket (`control_sock`). If the daemon is not running, it is auto-spawned on demand.
 
@@ -133,19 +141,44 @@ parent UUID is not abbreviated. `ah session join` does not resolve prefixes: its
 ### ah session attach
 
 ```text
-ah session attach <SESSION_ID> [--read-only] [--server <URL>]
+ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
+                               [--split <none|horizontal|vertical|auto>]
+                               [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+ah session attach --running [--executor <ID>] [--server <NAME|URL>]
+                            [--split <MODE>] [--multiplexer <MULTIPLEXER>]
+                            [--read-only] [--backlog <screen|N|none>]
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
                          the session, not merely in this client.
-  --server <URL>         Origin to ask about fleet sessions. Defaults to the
-                         configured / logged-in server.
+  --server <NAME|URL>    Server to ask about fleet sessions: a [servers.<name>]
+                         catalog name or a URL. Defaults to the configured /
+                         logged-in server. Its stored session or catalog API
+                         key authenticates the lookup and the WebSocket upgrade.
   --backlog <screen|N|none>
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.
   --token <TOKEN>        Capability token, when the id names a session shared
-                         from outside your fleet. Alias: `--st`.
+                         from outside your fleet. Alias: `--st`. Not accepted
+                         with --split or --running (see PLACEMENT).
+  --split <MODE>         Open the attachment in the terminal multiplexer
+                         instead of this terminal: `none` in a new full window
+                         named after the session, `horizontal` / `vertical` /
+                         `auto` as a split of the current window. See
+                         PLACEMENT.
+  --title <TITLE>        With --split: the title of a window opened by
+                         `--split none` (default `ah-attach-<SESSION_ID>`).
+  --multiplexer <MULTIPLEXER>
+                         With --split or --running: where to place it (`tmux`,
+                         `zellij`, `screen`, `wezterm`, `kitty`, …). Default:
+                         the configured `terminal-multiplexer` (or the TUI's
+                         `multiplexer`; `auto` counts as unset), else the
+                         multiplexer this command runs in.
+  --running              Open a placement for every running session of the
+                         server that has none yet. Idempotent. `--split`
+                         defaults to `none` here.
+  --executor <ID>        With --running: only sessions placed on this executor.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that
@@ -189,7 +222,60 @@ BEHAVIOR
     truncated screen; detaching may grow it back.
   - `--read-only` attaches without the ability to send input. Read-only is
     enforced on the machine running the session, not merely in your client.
-  - A dropped network connection detaches; it never kills the session.
+  - A dropped network connection detaches; it never kills the session. The
+    client reconnects by itself, with backoff capped at 30 s, also across a
+    restart of the server, and the reattach repaints the screen.
+
+ATTACH IS NOT A LOG VIEWER
+  Attach connects to the PTY the agent runs under: the agent's own full-screen
+  TUI is repainted in your terminal and your keystrokes drive it.
+  `ah session logs --follow` and `ah session watch` stream a read-only text
+  feed of the session instead; they cannot show or drive a full-screen TUI.
+
+PLACEMENT (--split, --running)
+  With --split the attachment opens in your terminal multiplexer instead of
+  this terminal, through the same SplitMode placement the TUI dashboard's
+  session launcher uses: `none` opens a new full window named after the
+  session (--title overrides), the natural choice for a full-screen agent TUI;
+  `horizontal` puts a new pane below the current one, `vertical` and `auto`
+  beside it. A split asked for outside any pane of that multiplexer opens a
+  window instead and says so. Inside tmux the placement goes to the server and
+  session you are in, not to Agent Harbor's dashboard server.
+
+  The new window or pane runs the plain form, `ah session attach [--server
+  <NAME|URL>] [--read-only] [--backlog …] <SESSION_ID>`, with the server you
+  named (or the default this command would have used). It never receives a
+  credential, on its command line or in its environment: it authenticates as
+  any `ah` you start does (the session `ah login` stored, or the catalog
+  entry's `api_key_file`). For that reason --api-key, --bearer-token and
+  --token are refused with --split and --running.
+
+  A pane already attached to the session is focused instead of duplicated. It
+  is recognised by a marker the multiplexer keeps on the pane, and only a
+  live pane counts (one whose attach has exited does not block a new one):
+
+  - tmux: the pane user option `@ah_attach_session`, set on every placement;
+  - zellij (0.44 or later): the pane's name, `ah_attach_session=<SESSION_ID>`,
+    set on every placement; the tab of a `none` placement keeps its own name
+    (`ah-attach-<SESSION_ID>` or --title). Only the zellij session the
+    command runs in is searched;
+  - GNU screen: a split's window is titled `ah_attach_session=<SESSION_ID>`; a
+    `none` window keeps the title it was opened with and is recognised by it,
+    so --title must be given again to find a window opened with --title;
+  - every other backend (WezTerm, kitty, …) has no pane markers: a `none`
+    placement is recognised by its window title, but a split pane is not
+    recognised again. Placing a split there succeeds and prints a warning
+    that placing the same session again opens another pane; use `--split
+    none` where that matters.
+
+  On zellij and GNU screen the window opened by `none` runs the attach
+  itself (it is not an idle shell the attach is typed into).
+
+  --running opens one placement (default: a window) for every running session
+  of the server, or of one executor with --executor, that has none yet, and
+  leaves the others alone — so running it again after a reboot restores one
+  window per running session, and running it later opens only the sessions
+  started since.
 
 AUTHORIZATION
   Read-write attachment requires the `executor.attach_terminal` permission,
@@ -338,6 +424,8 @@ OPTIONS
 ### ah session migrate
 
 Specified by [Native-Session-Migration.md](../Native-Session-Migration.md) R5.
+User guide:
+[Migrating a session to another agent](../../docs/guides/migrating-sessions.md).
 
 ```text
 ah session migrate <SOURCE> --to <AGENT> [OPTIONS]
@@ -401,10 +489,38 @@ DESCRIPTION
   the copy, and that the source should be stopped before the copy is used
   for anything but reading. The source is never stopped.
 
+  Verification (R5, --verify). Before installing, the installed claude (the
+  first on PATH) resumes the exact bytes to be installed with
+  `claude -p --resume <id> --fork-session --no-session-persistence <probe>`,
+  run in the session's working directory from a temporary copy of the store
+  (a temporary CLAUDE_CONFIG_DIR and HOME), so the operator's Claude Code
+  state is neither read nor changed. Its model endpoint is a loopback
+  endpoint in ah that answers every request with a fixed reply, and every
+  proxy variable points at a blocking proxy in ah that refuses any other
+  destination (loopback is exempt through NO_PROXY). The child gets a
+  cleared environment with a dummy API key and, when its --help lists
+  them, the flags --setting-sources "", --settings carrying the endpoint and
+  the proxy, --bare and --strict-mcp-config (a claude that lists neither
+  the --settings nor the --setting-sources flag is not run).
+  Administrator-managed Claude Code settings cannot be switched off, so
+  verification refuses to run when the managed settings files (or, on macOS,
+  the managed preferences) set model routing, credentials or proxies in env,
+  or cannot be read. The session verifies when claude exits successfully and
+  a request it sent carries the session's first and last message, each
+  starting a text of the request other than the probe (the result does not
+  depend on any model answer). "No conversation found", a failure, a request
+  refused by the blocking proxy, no request at all, or a request missing
+  either message fails the command and installs nothing. With --dry-run the
+  planned bytes are verified and nothing is installed. After a real install the
+  installed file is read back and must equal the verified bytes.
+
   With --json the same data is one JSON object (the `ah session-file
   convert` result plus installed_path, resume_command, dry_run, installed,
-  rearm_prompt, rearm_prompt_file {path, written} and live_source {live,
-  holders, stale_presence_locks, warning}).
+  rearm_prompt, rearm_prompt_file {path, written}, live_source {live,
+  holders, stale_presence_locks, warning} and verification: null without
+  --verify, else {verified, claude_binary, claude_version, command,
+  markers {first_message, last_message, message_count}, loaded {requests,
+  history_messages}, method}).
 
   Only claude-code is supported as an install target; use
   `ah session-file convert` to write other formats to a file.
@@ -428,10 +544,14 @@ OPTIONS
   --dry-run                    Print the path, resume command and report;
                                write nothing (not the re-arm prompt file
                                either)
-  --verify                     Load the installed session in the target agent
-                               non-interactively without persisting anything;
-                               may cost model tokens. Not implemented yet: the
-                               command refuses it
+  --verify                     Before installing, check that the installed
+                               claude resumes the session with its whole
+                               history (non-interactive, nothing persisted,
+                               model requests answered by ah on a loopback
+                               port, other destinations refused; may cost
+                               model tokens only when managed settings ah
+                               cannot read route claude elsewhere). Failure
+                               installs nothing. Works with --dry-run
   --rearm-prompt-file <PATH>   Also write the re-arm prompt to this file
                                (not written with --dry-run, or when there is
                                nothing to re-arm or drop)
@@ -595,8 +715,9 @@ going to Claude Code); `inspect` has no target and leaves it null.
 
 `convert` is a file-to-file primitive. To install a converted session where
 the target agent resumes it, use [`ah session migrate`](#ah-session-migrate).
-`--target-version` defaults, for a Claude Code target, to the installed
-`claude --version`; there is no fixed placeholder version.
+`--target-version` defaults, for a Claude Code (Codex) target, to the
+installed `claude --version` (`codex --version`); there is no fixed
+placeholder version.
 
 SUPPORTED NATIVE FORMATS
 `claude-code`, `codex`, `goose`, `opencode`, and `grok`. When `--agent`/`--from` is

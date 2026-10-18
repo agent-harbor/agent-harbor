@@ -13,7 +13,7 @@
 #   2. No unit gives the daemon a private mount namespace. Every
 #      filesystem-namespacing directive hides the clones the daemon mounts from
 #      the clients it mounts them for
-#      (issues/2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay.md).
+#      (issue 2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay, closed in 35425c1f9e).
 #   3. The socket unit listens on the machine-wide path the client resolves
 #      (LINUX_SYSTEM_SOCKET_DIR in crates/ah-domain-types/src/workspace.rs), and
 #      the service passes that same path to the daemon.

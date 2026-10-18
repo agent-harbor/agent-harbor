@@ -154,12 +154,49 @@ pub struct UnifiedServerConfig {
     /// API-key exchange mints (so `ah login` sessions survive restarts too).
     /// `None` keeps the per-process ephemeral token key.
     pub token_signing_key: Option<Arc<ah_rest_server::enrollment::persistent::TokenSigningKey>>,
+
+    /// Self-Hosted-Fleet M5: the signer of enrolled executors'
+    /// recording-upload tokens shared with this process's fleet gateway
+    /// (`AccessPointArgs::recording_upload_tokens`). `None`: the REST stack
+    /// derives it from its session secret, if it has one.
+    pub recording_upload_tokens:
+        Option<ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
+}
+
+/// The hub's session signing secret: `AH_JWT_SECRET`, or, on an
+/// API-key-authenticated hub with a persistent token-signing key, the secret
+/// derived from that key (Self-Hosted-Fleet.md §3.3).
+///
+/// Never derived for an unauthenticated server: a JWT secret alone would make
+/// every unauthenticated loopback client fail. This is the one resolution both
+/// the REST stack (which signs and verifies sessions and recording-upload
+/// tokens) and the fleet gateway (which issues recording-upload tokens to
+/// enrolled executors, §3.5) use, so the two cannot disagree about the key.
+pub fn session_signing_secret(
+    token_signing_key: Option<&ah_rest_server::enrollment::persistent::TokenSigningKey>,
+    api_key_auth_configured: bool,
+) -> Option<String> {
+    nonempty_env("AH_JWT_SECRET").or_else(|| {
+        api_key_auth_configured
+            .then(|| token_signing_key.map(|key| key.session_jwt_secret()))
+            .flatten()
+    })
+}
+
+/// Whether the process environment configures REST API-key authentication
+/// (`AH_API_KEY`, `AH_API_KEY_FILE` or `AH_API_KEYS_DIR`). An unreadable key
+/// source counts as not configured here; the REST stack refuses to start on
+/// it.
+pub fn api_key_auth_configured_from_env() -> bool {
+    ah_rest_server::config::ApiKeySources::from_process_env()
+        .resolve()
+        .is_ok_and(|(shared, named)| shared.is_some() || named.is_some())
 }
 
 /// Environment variable selecting the daemon's production sandbox VM backend.
@@ -536,6 +573,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         host_registry,
         executor_session_router,
         token_signing_key,
+        recording_upload_tokens,
     } = config;
 
     // Convert to absolute paths so the PID file always records canonical
@@ -730,11 +768,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // derived from that key, so `ah login` works out of the box and sessions
     // survive restarts. Never derived for an unauthenticated server: a JWT
     // secret alone would make every unauthenticated loopback client fail.
-    let env_jwt_secret = nonempty_env("AH_JWT_SECRET").or_else(|| {
-        api_key_auth_configured
-            .then(|| token_signing_key.as_ref().map(|key| key.session_jwt_secret()))
-            .flatten()
-    });
+    let env_jwt_secret =
+        session_signing_secret(token_signing_key.as_deref(), api_key_auth_configured);
     let rest_auth_configured = env_jwt_secret.is_some() || api_key_auth_configured;
     let mut recording_index_pool: Option<ah_local_db::AnyPool> = None;
     // The REST server's task controller, handed to the recording aggregator so
@@ -962,6 +997,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             public_base_url,
             platform_bot_token_source,
             named_api_keys: env_named_api_keys.clone(),
+            recording_upload_tokens,
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -3040,6 +3076,7 @@ mod tests {
             host_registry: None,
             executor_session_router: None,
             token_signing_key: None,
+            recording_upload_tokens: None,
         };
 
         assert_send(run_unified_server(config));

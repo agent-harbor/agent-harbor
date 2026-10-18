@@ -305,7 +305,7 @@
   - `milestones/2026-09-26-Agent-Notification-Channel.milestones.org` — the
     verification entry that records this case as `passing`. If the case is
     rewritten, that entry's description must move with it.
-  - `issues/2026-09-30-sharing-auto-approval-duplicate-delivery-test-times-out-under-load.md`
+  - issue `2026-09-30-sharing-auto-approval-duplicate-delivery-test-times-out-under-load`, fixed in `db64361f37`
     — the same shape one subsystem over: a deadline that holds on an idle host.
   - `milestones/2026-10-01-agentic-ux-improvements.milestones.org` M3, during
     which this was handed over as a known pre-existing flake and deliberately not

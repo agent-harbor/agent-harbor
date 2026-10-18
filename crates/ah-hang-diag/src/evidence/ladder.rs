@@ -25,9 +25,16 @@
 //!     state. It deliberately does not carry the bundle itself: the bundle
 //!     quotes the stalled command's output, and the reader decides whether to
 //!     spend context on it by following the reference.
+//!   * [`LadderEvent::Reminded`] — the concluded command is **still**
+//!     running, and the periodic reminder `[anti_halting.process_timeouts]`
+//!     schedules for it is due (`specs/Agent-Anti-Halting.md` § "Process
+//!     Timeout Delivery and Periodic Backoff"). It carries a
+//!     [`StallReminder`]: a fresh diagnosis of the command, as substrate-only
+//!     as a conclusion, so a consumer restates the standing condition with the
+//!     updated elapsed time and diagnostics rather than repeating the first.
 //!   * [`LadderEvent::Resolved`] — the command stopped being monitored (it
-//!     exited or was stopped), so a standing conclusion about it no longer
-//!     applies and a consumer should retract it.
+//!     exited or was stopped), so a standing conclusion (or reminder) about it
+//!     no longer applies and a consumer should retract it.
 //!
 //! The vocabulary lives here, next to [`HangEvidenceBundle`] and
 //! [`DiagnosticLevel`], because both sides of the boundary already depend on
@@ -101,10 +108,18 @@ pub enum EscalationStep {
 ///     second copy of it.
 ///
 /// The monitor records which one applies on every conclusion, so the consumer
-/// never has to re-derive it. Resolving the mode from configuration and
-/// capability, and the takeover itself, are the process-timeout delivery
-/// milestone's work; until a monitor is configured for in-band delivery every
-/// conclusion is [`StallDelivery::Monitor`].
+/// never has to re-derive it: the owner of a live monitor resolves the mode
+/// per command — from the configuration, the recorded agent's capability
+/// record, and whether the command blocks a foreground tool call — and sets
+/// it on the monitor before the conclusion is reached
+/// (`ah_command_trace_server::anti_halting::ProcessTimeouts::resolve`). A
+/// monitor nobody configured concludes with [`StallDelivery::Monitor`].
+///
+/// [`StallDelivery::InBand`] states what the resolution **chose**; a consumer
+/// that sees it publishes nothing for the conclusion. Whoever owns the
+/// in-band takeover is therefore also responsible for delivering the
+/// conclusion on the queue when the takeover does not happen
+/// (`ah_agents`' live monitor does, through one named fallback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StallDelivery {
@@ -175,6 +190,41 @@ impl StallConclusion {
     }
 }
 
+/// A periodic reminder that a concluded command is **still** running
+/// (`specs/Agent-Anti-Halting.md` § "Process Timeout Delivery and Periodic
+/// Backoff"): while it stays alive, reminder `k` follows the previous
+/// notification of it after `min(initial_timeout × backoff_multiplier^(k-1),
+/// max_notification_interval)`, so a live reader is reminded `O(log T)` times
+/// and never left silent by a stream cursor that already moved past the
+/// conclusion.
+///
+/// A reminder is a **re-diagnosis**, not a repeat: [`Self::diagnosis`] is a
+/// fresh [`StallConclusion`] of the command as it stands at the reminder —
+/// its own persisted, redacted bundle, its closed-vocabulary category, the
+/// level reached and how long the command has now been running — built by
+/// [`StallConclusion::from_bundle`], so it carries no bundle prose either.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StallReminder {
+    /// The command as diagnosed for this reminder. Its `stalled_for` is how
+    /// long the command has been running at the reminder; its `delivery` is
+    /// always [`StallDelivery::Monitor`]: reminders go to the queue whatever
+    /// delivered the conclusion.
+    pub diagnosis: StallConclusion,
+    /// Which reminder this is for the command: 1 for the first.
+    pub reminder: u32,
+    /// How long after this reminder the next one is due, if the command is
+    /// still running then.
+    pub next_in: Duration,
+}
+
+impl StallReminder {
+    /// The command the reminder is about.
+    #[must_use]
+    pub fn subject(&self) -> &StallSubject {
+        &self.diagnosis.subject
+    }
+}
+
 /// What the ladder reports to its observers. See the module documentation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
@@ -188,8 +238,11 @@ pub enum LadderEvent {
     },
     /// The monitor concluded a stall.
     Concluded(StallConclusion),
-    /// The command stopped being monitored; a standing conclusion about it no
-    /// longer applies.
+    /// A concluded command is still running and its next periodic reminder is
+    /// due: the condition stands, restated with a fresh diagnosis.
+    Reminded(StallReminder),
+    /// The command stopped being monitored; a standing conclusion (or
+    /// reminder) about it no longer applies.
     Resolved {
         /// The command that stopped.
         subject: StallSubject,
@@ -279,15 +332,22 @@ mod tests {
             .is_conclusion()
         );
         let bundle = HangEvidenceBundle::new(7, Classification::unknown());
+        let conclusion = StallConclusion::from_bundle(
+            subject,
+            &bundle,
+            None,
+            Duration::ZERO,
+            StallDelivery::default(),
+        );
+        // A reminder restates a standing conclusion; it is not a second one.
         assert!(
-            LadderEvent::Concluded(StallConclusion::from_bundle(
-                subject,
-                &bundle,
-                None,
-                Duration::ZERO,
-                StallDelivery::default(),
-            ))
+            !LadderEvent::Reminded(StallReminder {
+                diagnosis: conclusion.clone(),
+                reminder: 1,
+                next_in: Duration::from_secs(120),
+            })
             .is_conclusion()
         );
+        assert!(LadderEvent::Concluded(conclusion).is_conclusion());
     }
 }

@@ -3655,6 +3655,27 @@ async fn validate_real_hosted_ported_background_worker(
     Ok(())
 }
 
+/// The file a SQLite `database_path` names (`/path/db.sqlite`,
+/// `sqlite:/path/db.sqlite`, `sqlite:///path/db.sqlite?mode=rwc`), or `None`
+/// for an in-memory or PostgreSQL database — nothing another process could
+/// open.
+fn sqlite_database_file(database_path: &str) -> Option<std::path::PathBuf> {
+    let trimmed = database_path.trim();
+    if trimmed.is_empty()
+        || trimmed == ":memory:"
+        || trimmed.starts_with("postgres:")
+        || trimmed.starts_with("postgresql:")
+    {
+        return None;
+    }
+    let path = trimmed
+        .strip_prefix("sqlite://")
+        .or_else(|| trimmed.strip_prefix("sqlite:"))
+        .unwrap_or(trimmed);
+    let path = path.split('?').next().unwrap_or(path);
+    (!path.is_empty() && path != ":memory:").then(|| std::path::PathBuf::from(path))
+}
+
 fn background_database_path(config: &ServerConfig, real_hosted: bool) -> Result<&str> {
     if real_hosted {
         config.platform.worker_database_url.as_deref().ok_or_else(|| {
@@ -3765,12 +3786,20 @@ impl BuildOptions {
     }
 }
 
+/// The future of [`DefaultServerDependencies::build`], on the heap.
+///
+/// Awaited unboxed, `build`'s state machine would be embedded in its caller's
+/// future and in its caller's caller's, and in an unoptimized build each of
+/// their poll frames keeps stack slots for it as well. Server start-up is
+/// already deep (see [`crate::server::ServerFuture`]), so every public
+/// constructor returns this boxed future and its callers hold only a pointer.
+type BuildFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<DefaultServerDependencies>> + Send>>;
+
 impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
-    pub fn new(
-        config: ServerConfig,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'static>> {
-        Box::pin(async move { Self::build(config, BuildOptions::serving()).await })
+    pub fn new(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::serving())
     }
 
     /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
@@ -3778,13 +3807,13 @@ impl DefaultServerDependencies {
     /// point of its launch only).
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub async fn new_with_launch_probe(
+    pub fn new_with_launch_probe(
         config: ServerConfig,
         probe: Arc<dyn crate::launch_fence::LaunchProbe>,
-    ) -> Result<Self> {
+    ) -> BuildFuture {
         let mut options = BuildOptions::serving();
         options.launch_probe = Some(probe);
-        Self::build(config, options).await
+        Self::build_boxed(config, options)
     }
 
     /// Build dependencies for read-only replay/inspection.
@@ -3792,8 +3821,13 @@ impl DefaultServerDependencies {
     /// This wires the same database and session-store stack as `new()`, but does
     /// not start the task executor. Historical replay servers must not pick up
     /// queued persisted sessions and execute them as fresh work.
-    pub async fn new_read_only(config: ServerConfig) -> Result<Self> {
-        Self::build(config, BuildOptions::read_only()).await
+    pub fn new_read_only(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::read_only())
+    }
+
+    /// [`Self::build`] behind a pointer ([`BuildFuture`]).
+    fn build_boxed(config: ServerConfig, options: BuildOptions) -> BuildFuture {
+        Box::pin(Self::build(config, options))
     }
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
@@ -4807,7 +4841,8 @@ fn build_default_task_executor(
     .with_operation_execution(
         Arc::new(config.operations.clone()),
         config.operation_execution_lease,
-    );
+    )
+    .with_session_database(sqlite_database_file(background_database_path));
     let executor = match config.execution.max_concurrent_sessions {
         Some(max) => executor.with_max_concurrent_tasks(max),
         None => executor,
@@ -5473,6 +5508,35 @@ mod tests {
         Mutex,
         atomic::{AtomicBool, Ordering},
     };
+
+    /// The executor hands a session's recorder the server's session database
+    /// only when it is a file: a SQLite path in any of its spellings, never an
+    /// in-memory or PostgreSQL database.
+    #[test]
+    fn sqlite_database_file_names_only_a_file() {
+        for (path, file) in [
+            ("/srv/ah/daemon.sqlite", Some("/srv/ah/daemon.sqlite")),
+            (
+                "sqlite:/srv/ah/daemon.sqlite",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (
+                "sqlite:///srv/ah/daemon.sqlite?mode=rwc",
+                Some("/srv/ah/daemon.sqlite"),
+            ),
+            (":memory:", None),
+            ("sqlite::memory:", None),
+            ("postgres://worker@db/ah", None),
+            ("postgresql://worker@db/ah", None),
+            ("", None),
+        ] {
+            assert_eq!(
+                sqlite_database_file(path),
+                file.map(std::path::PathBuf::from),
+                "{path}"
+            );
+        }
+    }
 
     struct TestLog {
         path: PathBuf,
@@ -6150,6 +6214,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(4),
             recording_frame(4, &running),
         )
@@ -6167,6 +6232,7 @@ mod tests {
             Extension(tenant.clone()),
             State(state.clone()),
             AxumPath(session_id.to_string()),
+            None,
             Json(RecordingFinalizeRequest { final_event_seq: 4 }),
         )
         .await
@@ -6187,6 +6253,7 @@ mod tests {
             Extension(tenant),
             State(state),
             AxumPath(session_id.to_string()),
+            None,
             recording_append_headers(5),
             recording_frame(5, &SessionEvent::status(SessionStatus::Running, 4)),
         )

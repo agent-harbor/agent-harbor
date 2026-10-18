@@ -18,8 +18,46 @@ fn git_runtime_config_args() -> [&'static str; 4] {
     ["-c", "gc.auto=0", "-c", "maintenance.auto=false"]
 }
 
+/// The environment variables that tell Git *which* repository, index, object
+/// store or ref namespace to operate on, overriding the working directory and
+/// `-C`. They are the repository-locating variables of git(1), "ENVIRONMENT
+/// VARIABLES" -> "The Git Repository":
+/// <https://git-scm.com/docs/git#_the_git_repository>.
+///
+/// Git exports some of them to the processes it starts: hooks run with
+/// `GIT_DIR` set (and `GIT_INDEX_FILE` in `pre-commit`), and a
+/// `git bisect run` script inherits the environment of the shell that started
+/// it. A test started from there that runs `git init` in a temporary directory
+/// re-initializes the exported repository instead, without a work tree — that
+/// is how a bisect of this repository set `core.bare=true` in the real
+/// checkout's `.git/config`. Fixtures that build their own repositories must
+/// never inherit these.
+pub const REPOSITORY_LOCATING_GIT_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+/// Remove every [`REPOSITORY_LOCATING_GIT_ENV`] variable from `command`, so
+/// the Git it runs finds its repository from its working directory (or `-C`)
+/// alone. Every Git invocation a test fixture makes should go through this.
+pub fn isolate_from_ambient_repository(
+    command: &mut std::process::Command,
+) -> &mut std::process::Command {
+    for variable in REPOSITORY_LOCATING_GIT_ENV {
+        command.env_remove(variable);
+    }
+    command
+}
+
 fn std_git_command() -> std::process::Command {
     let mut command = std::process::Command::new("git");
+    isolate_from_ambient_repository(&mut command);
     // Test repositories are short-lived and frequently created in parallel.
     // Disable automatic Git maintenance so helper calls do not leave detached
     // `git maintenance`/`git gc --auto` processes behind after a test returns.
@@ -34,6 +72,7 @@ fn std_git_command() -> std::process::Command {
 
 fn git_command() -> Command {
     let mut command = Command::new("git");
+    isolate_from_ambient_repository(command.as_std_mut());
     command.args(git_runtime_config_args());
     command.env("GIT_TERMINAL_PROMPT", "0");
     command
@@ -428,6 +467,178 @@ mod tests {
             })
             .flatten();
         assert_eq!(terminal_prompt.as_deref(), Some("0"));
+    }
+
+    /// Set in the child process of
+    /// [`fixtures_ignore_an_inherited_repository_environment`]; the child test
+    /// [`ambient_git_env_child`] does its work only when it is present.
+    const AMBIENT_GIT_ENV_CHILD: &str = "AH_REPO_TEST_AMBIENT_GIT_ENV_CHILD";
+    /// Printed by the child once all of its work succeeded, so the parent can
+    /// tell "ran and passed" from "the filter matched nothing".
+    const AMBIENT_GIT_ENV_CHILD_DONE: &str = "ambient-git-env-child: done";
+
+    /// Everything a Git command run in the sentinel could have changed: its
+    /// configuration (`core.bare` is what a stray `git init` flips), `HEAD`,
+    /// index, and every ref.
+    fn sentinel_state(sentinel: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>, String) {
+        let git_dir = sentinel.join(".git");
+        let refs = std_git_command()
+            .args(["for-each-ref", "--format=%(refname) %(objectname)"])
+            .current_dir(sentinel)
+            .output()
+            .expect("list sentinel refs");
+        assert!(refs.status.success(), "for-each-ref in the sentinel");
+        (
+            std::fs::read(git_dir.join("config")).expect("sentinel config"),
+            std::fs::read(git_dir.join("HEAD")).expect("sentinel HEAD"),
+            std::fs::read(git_dir.join("index")).expect("sentinel index"),
+            String::from_utf8_lossy(&refs.stdout).into_owned(),
+        )
+    }
+
+    /// Re-run this test binary's [`ambient_git_env_child`] with `ambient` set,
+    /// then check `sentinel` came out byte-for-byte unchanged and the child did
+    /// all of its work.
+    fn run_child_against_sentinel(case: &str, sentinel: &Path, ambient: &[(&str, PathBuf)]) {
+        let before = sentinel_state(sentinel);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "test_helpers::tests::ambient_git_env_child",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(AMBIENT_GIT_ENV_CHILD, "1")
+            .stdin(Stdio::null());
+        for (variable, value) in ambient {
+            command.env(variable, value);
+        }
+        let output = command.output().expect("run the child test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        // The sentinel first: it is the claim under test, and a fixture that
+        // followed the inherited variables usually also fails the child, which
+        // would otherwise hide what it did to the sentinel.
+        assert_eq!(
+            sentinel_state(sentinel),
+            before,
+            "{case}: a fixture wrote into the repository named by the inherited \
+             environment\nchild stderr:\n{stderr}"
+        );
+        assert!(
+            output.status.success(),
+            "{case}: child failed: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        assert!(
+            stdout.contains(AMBIENT_GIT_ENV_CHILD_DONE),
+            "{case}: the child test did not run its body\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    /// Regression: the fixtures used to inherit `GIT_DIR` and friends, so a
+    /// test run from a Git hook or `git bisect run` re-initialized and
+    /// committed into the exported repository (and set `core.bare=true` in it)
+    /// instead of its temporary one.
+    ///
+    /// The ambient environment is process-global, so it is set on a child
+    /// re-execution of this test binary rather than with `set_var` here, where
+    /// it would leak into concurrently running tests. Two cases: `GIT_DIR`
+    /// alone, which is what a hook exports and what flipped `core.bare` (a
+    /// `git init` with no work tree), and every repository-locating variable
+    /// at once.
+    #[test]
+    fn fixtures_ignore_an_inherited_repository_environment() {
+        let sentinel_dir = TempDir::new().expect("sentinel dir");
+        let sentinel = sentinel_dir.path();
+        initialize_git_repo(sentinel).expect("sentinel repository");
+        let git_dir = sentinel.join(".git");
+
+        run_child_against_sentinel("GIT_DIR alone", sentinel, &[("GIT_DIR", git_dir.clone())]);
+        run_child_against_sentinel(
+            "every repository-locating variable",
+            sentinel,
+            &[
+                ("GIT_DIR", git_dir.clone()),
+                ("GIT_WORK_TREE", sentinel.to_path_buf()),
+                ("GIT_INDEX_FILE", git_dir.join("index")),
+                ("GIT_COMMON_DIR", git_dir.clone()),
+                ("GIT_OBJECT_DIRECTORY", git_dir.join("objects")),
+                ("GIT_NAMESPACE", PathBuf::from("ambient")),
+            ],
+        );
+    }
+
+    /// The child half of [`fixtures_ignore_an_inherited_repository_environment`]:
+    /// drives every fixture entry point with the repository-locating variables
+    /// set to the parent's sentinel, and checks each fixture landed in its own
+    /// temporary repository. A no-op unless the parent started it.
+    #[tokio::test]
+    async fn ambient_git_env_child() {
+        if std::env::var_os(AMBIENT_GIT_ENV_CHILD).is_none() {
+            return;
+        }
+        assert!(
+            std::env::var_os("GIT_DIR").is_some(),
+            "the parent exports GIT_DIR to the child"
+        );
+
+        let rev_of = |repo: &Path, rev: &str| {
+            let output = std_git_command()
+                .args(["rev-parse", rev])
+                .current_dir(repo)
+                .output()
+                .expect("rev-parse");
+            assert!(
+                output.status.success(),
+                "rev-parse {rev} in {}",
+                repo.display()
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+
+        let simple = create_git_repo(None).await.expect("create_git_repo");
+        let commit = create_commit(&simple.path, "a.txt", "a", "add a").await.expect("commit");
+        assert_eq!(
+            rev_of(&simple.path, "HEAD"),
+            commit,
+            "the commit is in the fixture"
+        );
+        stage_file(&simple.path, "b.txt", "b").await.expect("stage");
+        let status = git_status(&simple.path).await.expect("status");
+        assert_eq!(status.trim(), "A  b.txt", "the fixture's own index");
+
+        let with_remote = create_git_repo_with_remote(None).await.expect("with remote");
+        push_to_remote(&with_remote.local_path).await.expect("push");
+        assert_eq!(
+            rev_of(&with_remote.remote_path, "refs/heads/main"),
+            rev_of(&with_remote.local_path, "HEAD"),
+            "the push reached the fixture's own remote"
+        );
+
+        let workspace = multi_repo::WorkspaceFixture::builder()
+            .member("alpha")
+            .build()
+            .expect("workspace fixture");
+        let alpha = workspace.member("alpha").expect("alpha");
+        let alpha_commit = workspace
+            .commit_files(&alpha, &[("c.txt", "c")], "add c")
+            .expect("commit_files");
+        assert_eq!(
+            rev_of(&alpha, "HEAD"),
+            alpha_commit,
+            "the member's own commit"
+        );
+
+        // Straight to stdout: the parent reads it, and `--nocapture` passes it through.
+        let mut stdout = std::io::stdout().lock();
+        std::io::Write::write_all(
+            &mut stdout,
+            format!("{AMBIENT_GIT_ENV_CHILD_DONE}\n").as_bytes(),
+        )
+        .expect("report completion to the parent");
     }
 
     /// Verifies that create_git_repo creates a valid git repo with initial commit.

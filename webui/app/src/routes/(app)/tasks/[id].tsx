@@ -101,6 +101,7 @@ import {
   type PreventedHaltSourceEvent,
 } from '../../../viewmodel/task-health-chips-vm';
 import { StartingPointSummary } from '../../../components/task-details/StartingPointSummary';
+import { ContextReconstructionHint } from '../../../components/task-details/ContextReconstructionHint';
 import { StartingPointMaintenanceStatus } from '../../../components/task-details/StartingPointMaintenanceStatus';
 import { StartingPointImageGcStatus } from '../../../components/task-details/StartingPointImageGcStatus';
 import {
@@ -154,6 +155,7 @@ import {
   resolveSelectedLeafSessionId,
 } from '../../../viewmodel/task-details-session-resolution-vm';
 import { buildTaskDetailsStartingPointSummary } from '../../../viewmodel/task-details-starting-point-summary-vm';
+import { buildTaskDetailsContextReconstructionHint } from '../../../viewmodel/task-details-context-reconstruction-vm';
 import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../../viewmodel/task-details-starting-point-maintenance-vm';
 import { buildTaskDetailsStartingPointImageGcStatus } from '../../../viewmodel/task-details-starting-point-image-gc-vm';
 import {
@@ -1388,6 +1390,11 @@ function TaskDetailsPageInner() {
     getRepoName(task()?.vcs?.repo_url, task()?.workspace?.mountPath),
   );
   const startingPointSummary = createMemo(() => buildTaskDetailsStartingPointSummary(task()));
+  // A session restored by prompt replay (`contextReconstruction: "replay"`,
+  // specs/Agent-Time-Travel.md) is marked with the server's warning.
+  const contextReconstructionHint = createMemo(() =>
+    buildTaskDetailsContextReconstructionHint(task()),
+  );
   const [branchMaintenanceStatusData] = createResource(browserTaskId, async id => {
     if (!id) return null;
     try {
@@ -2347,6 +2354,10 @@ function TaskDetailsPageInner() {
             </Show>
 
             <StartingPointSummary summary={startingPointSummary()} class="w-full sm:w-auto" />
+            <ContextReconstructionHint
+              hint={contextReconstructionHint()}
+              class="w-full sm:w-auto"
+            />
             <StartingPointMaintenanceStatus
               status={startingPointMaintenanceStatus()}
               class="w-full sm:w-auto"

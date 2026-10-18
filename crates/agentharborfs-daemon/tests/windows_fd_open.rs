@@ -1471,7 +1471,7 @@ fn test_daemon_windows_listing_leads_with_dot_entries() {
 /// Its own open of the object's backstore copy cannot tell: the resolver
 /// has made the copy by then. Until 2026-10-06 the reply did not say, and
 /// every forwarded open reported a file it found
-/// (`issues/2026-10-05-replacing-a-workspace-file-reports-a-new-file.md`).
+/// (issue `2026-10-05-replacing-a-workspace-file-reports-a-new-file`, fixed in `ec3e088bb3`).
 #[test]
 fn test_daemon_windows_open_says_whether_it_made_the_object() {
     const TEST: &str = "test_daemon_windows_open_says_whether_it_made_the_object";
@@ -1815,7 +1815,7 @@ fn reply_errno(response: &Response) -> Option<u32> {
 /// delete-on-close object was removed at the marking open's close, and the
 /// disposition's removal failed on the delete-pending copy and was lost: the
 /// name stayed after the last close
-/// (`issues/2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object.org`).
+/// (issue `2026-10-07-a-delete-marked-through-one-open-completes-while-another-open-holds-the-object`, fixed in `fd8c6ddce3`).
 #[test]
 fn test_daemon_windows_a_delete_waits_for_every_open_of_the_object() {
     use agentharborfs_proto::DELETE_PENDING_ERRNO;
