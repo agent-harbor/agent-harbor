@@ -585,7 +585,7 @@ fn recording_infrastructure_env_vars() -> Vec<String> {
 /// notification channel's recipient is the session **waiting on** this launch,
 /// which until M6 was read out of the same variable — so a recorded
 /// sub-session's confirmation was addressed to itself
-/// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+/// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
 /// So the value being displaced is carried on under its own name, together with
 /// the database that holds its queue, by
 /// [`crate::session_progress::supervisor_channel_env_for_children`]: one
@@ -1962,6 +1962,15 @@ impl AgentLaunch {
             // for an agent that would then fail.
             self.common.acp = true;
         }
+        // Arguments after `--` go to the agent's own command line. Refuse,
+        // before anything is provisioned or detached, a route that has none —
+        // after the empty-start ACP selection above, which is one of them.
+        if let Some(refusal) = crate::common_agent_flags::passthrough_args_refusal(
+            &self.extra_args,
+            self.common.passthrough_route(),
+        ) {
+            anyhow::bail!(refusal);
+        }
         // Agentic-UX M9: on a Direct-API dispatch the command's own output IS
         // its output — there is no local agent process whose format
         // `--output-format` would govern — and the global `--json` documents
@@ -2119,13 +2128,10 @@ impl AgentLaunch {
         if let Some(p) = prompt {
             args.prompt = Some(p);
         }
-        if !self.extra_args.is_empty() {
-            let extra = self.extra_args.join(" ");
-            args.agent_flags = Some(match args.agent_flags {
-                Some(existing) => format!("{existing} {extra}"),
-                None => extra,
-            });
-        }
+        // Handed over as the list clap parsed, never joined: a joined string
+        // was re-split on whitespace and only its `KEY=VALUE` tokens survived
+        // (as environment variables), so nothing after `--` reached the agent.
+        args.passthrough_args = self.extra_args;
         args.run().await
     }
 
@@ -2184,7 +2190,7 @@ impl AgentLaunch {
         // `AH_SESSION_ID` — run as a session the caller was never told about,
         // while the printed id had nothing attached to it, so every
         // `ah session prompt <printed id>` was refused
-        // (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+        // (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
         // This is the same pinning `DETACHED_RUN_DIR_ENV` exists for in
         // `ah review`, whose documentation calls an unpinned child "the single
         // worst outcome available here".
@@ -2372,7 +2378,20 @@ impl AgentLaunch {
                 .map(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"))
                 .unwrap_or(false),
             remote_starting_point,
+            anti_halting: None,
         };
+        // M10: the session's live Anti-Halting Monitor (the recorder's
+        // command-trace bridge runs it over the agent's commands).
+        record_args.anti_halting = crate::live_anti_halting::setup_for_recording(
+            record_args.session_id.as_deref(),
+            record_args.no_monitoring,
+            record_args.repo.as_deref().map(std::path::Path::new),
+            &crate::live_anti_halting::settings_for(
+                record_args.repo.as_deref().map(std::path::Path::new),
+            ),
+        )
+        .await
+        .map(Box::new);
 
         if recording_backend == RecordingBackend::PassthroughApi {
             // Simple headless mode: use the passthrough API when the
@@ -3732,7 +3751,7 @@ mod tests {
     /// notification channel's recipient is the session **waiting on** this
     /// launch, and reading it out of the same variable made a recorded
     /// sub-session publish to itself, in a database nobody had open
-    /// (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+    /// (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
     /// So the displaced value is asserted to survive under
     /// `AH_SUPERVISOR_SESSION_ID`, with the database that holds its queue
     /// beside it — "not lost" and "not the session id" are different claims and

@@ -1097,23 +1097,12 @@ pub async fn cancel_scheduled_task_run(
         return (StatusCode::OK, Json(serde_json::to_value(&run).unwrap())).into_response();
     }
 
-    // Best-effort cancel the regular workspace task.  We do not have
-    // access to the in-process `FireDispatcher` from the REST surface
-    // (it lives inside the Runner); instead we mirror the production
-    // `RestFireDispatcher::cancel` shape with an in-process reqwest
-    // call against our own loopback.  A non-OK / non-404 response is
-    // logged but does NOT block the row flip -- the Cancelled state
-    // is the authoritative signal for the operator.
-    //
-    // S.6 deviation note: the spec calls for a direct dispatcher
-    // cancel call.  Because the REST handler does not own the
-    // dispatcher we accept the small extra HTTP round-trip in
-    // exchange for keeping the REST → Runner boundary clean.  A
-    // future refactor can plumb the dispatcher onto AppState.
+    // Best-effort cancel of the downstream task, in process through the
+    // task-cancel route's body (`DELETE /api/v1/tasks/{id}`). A refusal
+    // is logged but does NOT block the row flip -- the Cancelled state is
+    // the authoritative signal for the operator.
     if let Some(target_task_id) = run.target_task_id.as_deref() {
-        // Best-effort; ignore errors.  The task surface uses
-        // DELETE /api/v1/tasks/{id} (see handlers/tasks.rs).
-        let _ = try_cancel_workspace_task(&state, target_task_id).await;
+        try_cancel_workspace_task(&state, &tenant_ctx, target_task_id).await;
     }
 
     let now = Utc::now();
@@ -1131,25 +1120,35 @@ pub async fn cancel_scheduled_task_run(
     }
 }
 
-/// Best-effort cancel a workspace task via the in-process REST
-/// surface.  Used by [`cancel_scheduled_task_run`] when the run has a
-/// `target_task_id` populated; failure is swallowed (logged at debug)
-/// because the run row's Cancelled state is the authoritative signal
-/// regardless of the downstream surface's response.
-async fn try_cancel_workspace_task(_state: &AppState, target_task_id: &str) {
-    // We deliberately avoid taking a build-time dep on a concrete
-    // task-cancel transport.  Production deployments wire the Runner
-    // with a `RestFireDispatcher` whose `cancel` calls
-    // `POST /api/v1/tasks/{id}/cancel`; the REST surface itself
-    // exposes `DELETE /api/v1/tasks/{id}`.  For the S.6 handler we
-    // log the intent at debug-level and let the operator wire the
-    // dispatcher cancel if they want at-most-once semantics.  See the
-    // S.6 deferral note in `Scheduled-Tasks.milestones.org` for the
-    // longer rationale.
-    tracing::debug!(
-        target = %target_task_id,
-        "scheduled-task run cancel: downstream workspace-task cancel is left to the Runner's natural concurrency-policy pass"
-    );
+/// Best-effort cancel of a run's downstream task, through the task-cancel
+/// route's body in process (the same call the Runner's dispatcher makes for
+/// `Replace` and `timeout_secs`). Used by [`cancel_scheduled_task_run`] when
+/// the run has a `target_task_id`; a failure is logged and swallowed because
+/// the run row's Cancelled state is the authoritative signal regardless of
+/// the downstream task's answer.
+async fn try_cancel_workspace_task(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    target_task_id: &str,
+) {
+    match crate::handlers::tasks::cancel_task_in_process(
+        state.clone(),
+        tenant_ctx.clone(),
+        target_task_id.to_string(),
+    )
+    .await
+    {
+        Ok(response) => tracing::info!(
+            target = %target_task_id,
+            status = ?response.status,
+            "scheduled-task run cancel: downstream task cancelled"
+        ),
+        Err(error) => tracing::warn!(
+            target = %target_task_id,
+            %error,
+            "scheduled-task run cancel: the downstream task could not be cancelled"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------

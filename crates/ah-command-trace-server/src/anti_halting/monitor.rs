@@ -83,7 +83,7 @@ use std::time::{Duration, Instant};
 use ah_hang_diag::{
     ArtifactStore, BlockedCategory, Classification, DiagError, DiagnosisOutcome, DiagnosisProgress,
     DiagnosisRequest, DiagnosticLevel, HangDiagnosticEngine, HangEvidenceBundle, OutputSample,
-    StallConclusion, StallDelivery, StallSubject, Verdict, redact_evidence_bundle,
+    StallConclusion, StallDelivery, StallSubject, Verdict, redact_evidence_bundle_with,
 };
 use ah_loop_detector::{AgentAction, LoopDetector};
 use ah_output_guard::{OutputGuard, OutputSummary};
@@ -353,7 +353,7 @@ impl AntiHaltingMonitor {
     #[must_use]
     pub fn new(config: AntiHaltingConfig) -> Self {
         let engine = Arc::new(HangDiagnosticEngine::for_current_platform(
-            config.diagnostics.to_engine_config(),
+            config.to_engine_config(),
         ));
         Self::with_engine(config, engine)
     }
@@ -465,6 +465,26 @@ impl AntiHaltingMonitor {
         self.check_loop_detection();
 
         Ok(())
+    }
+
+    /// Re-describe the monitored command — a later report about the same
+    /// process (it `exec`ed another program) says better what is running.
+    /// The deadline and everything observed so far are kept: it is still the
+    /// same command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no process is being monitored.
+    pub fn update_command(&mut self, command: impl Into<String>) -> MonitorResult<()> {
+        let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
+        process.command = command.into();
+        Ok(())
+    }
+
+    /// The description of the monitored command, if any.
+    #[must_use]
+    pub fn active_command(&self) -> Option<&str> {
+        self.active_process.as_ref().map(|p| p.command.as_str())
     }
 
     /// Stops monitoring the current command.
@@ -902,9 +922,10 @@ impl AntiHaltingMonitor {
     /// This is the end of the escalation ladder and the only step an agent is
     /// told about. In order:
     ///
-    ///   1. the bundle is redacted (`ah_hang_diag::redact_evidence_bundle`), so
-    ///      nothing persisted or referenced carries a credential the command
-    ///      printed;
+    ///   1. the bundle is redacted (`ah_hang_diag::redact_evidence_bundle_with`
+    ///      under [`AntiHaltingConfig::redaction`]), so nothing persisted or
+    ///      referenced carries a credential the command printed (nor, with
+    ///      `redact_private_ips`, a private network address);
     ///   2. it is persisted under [`AntiHaltingConfig::evidence_dir`] (unless
     ///      `[anti_halting.diagnostics] store_artifacts` is off), and its
     ///      absolute path becomes the conclusion's reference;
@@ -932,6 +953,7 @@ impl AntiHaltingMonitor {
     ) -> MonitorResult<StallConclusion> {
         let evidence_dir = self.config.evidence_dir.clone();
         let store_artifacts = self.config.diagnostics.store_artifacts;
+        let redaction = self.config.redaction.clone();
         let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
         let subject = StallSubject::new(process.command_id.clone(), process.pid);
         let stalled_for = process.elapsed();
@@ -948,7 +970,7 @@ impl AntiHaltingMonitor {
             return Ok(first);
         }
 
-        redact_evidence_bundle(&mut bundle);
+        redact_evidence_bundle_with(&mut bundle, &redaction);
         let persisted = if store_artifacts {
             persist_bundle(&evidence_dir, &bundle)
         } else {

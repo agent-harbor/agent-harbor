@@ -229,6 +229,7 @@ mod tests {
             refresh_token: "rt".into(),
             access_token_expires_at: None,
             device_name: None,
+            kind: None,
         };
         let mut store = SessionStore::default();
         store.upsert(entry);

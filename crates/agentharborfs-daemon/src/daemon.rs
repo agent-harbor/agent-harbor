@@ -7677,7 +7677,7 @@ mod error_translation_tests {
 /// What the daemon sends for a path that names nothing: a missing last
 /// component stays `ENOENT`, a missing directory on the way is
 /// `PATH_NOT_FOUND_ERRNO` on Windows (`Local-Sandboxing-on-Windows.md`
-/// § 1.2; `issues/2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found.md`).
+/// § 1.2; issue `2026-10-06-listing-a-missing-workspace-directory-reports-file-not-found-not-path-not-found`, fixed in `9d939c3f7f`).
 #[cfg(test)]
 mod path_not_found_tests {
     use super::{fs_error_to_errno, path_error_to_errno, rename_error_to_errno};

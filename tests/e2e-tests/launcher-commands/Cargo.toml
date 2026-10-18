@@ -66,6 +66,9 @@ tokio = { version = "1", features = ["full"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+# `launcher_basic.rs` installs `ah-agents`' cross-platform `fake_agent_cli` stand-in
+# under each agent's name to record the argv a launch hands the agent.
+ah-agents = { workspace = true }
 anyhow = { workspace = true }
 assert_cmd = "2.0"
 ci-skip-tracker = { workspace = true }

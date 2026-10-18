@@ -74,7 +74,7 @@ struct QwenMessage {
 ///
 /// ```rust
 /// use ah_agents::qwen_session::QwenSessionWriter;
-/// use ah_core::AgentType;
+/// use ah_core::{AgentSessionWriter, AgentType};
 ///
 /// let writer = QwenSessionWriter::new();
 /// assert_eq!(writer.agent_type(), AgentType::Qwen);

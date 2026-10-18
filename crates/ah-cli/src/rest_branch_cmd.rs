@@ -562,7 +562,7 @@ impl BranchRmArgs {
     /// exactly as by `delete`. Before, `rm` reaped the ledger alone, found
     /// nothing for such a branch, retired it anyway and exited 0 — leaking the
     /// working copy with no command left that could reclaim it
-    /// (`issues/2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it.md`).
+    /// (issue `2026-10-07-branch-rm-retires-a-worktree-branch-without-reclaiming-it`, fixed in `55faa2ff58`).
     ///
     /// An unconfirmed `rm` removes nothing and **fails**: "Cancelled." with exit
     /// 0 was indistinguishable from a removal to any caller that was not

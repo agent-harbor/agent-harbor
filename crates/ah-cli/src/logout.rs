@@ -60,7 +60,7 @@ impl LogoutArgs {
         let credentials_dir = credentials_dir(config)?;
         let session_path = SessionStore::path_in(&credentials_dir);
 
-        let mut store = SessionStore::load(&session_path)?;
+        let store = SessionStore::load(&session_path)?;
 
         // 1) Best-effort remote sign-out (--all).
         let mut remote_signed_out = false;
@@ -72,16 +72,17 @@ impl LogoutArgs {
         }
 
         // 2) Revoke the local session token(s).
-        let removed = match server.as_deref() {
+        //    Re-read under the store lock, so a renewal or login that wrote the
+        //    store since it was loaded above is neither undone nor resurrected.
+        let removed = SessionStore::update(&session_path, |store| match server.as_deref() {
             Some(server) => store.remove(server).is_some(),
             // No specific server resolved: clear every stored session.
             None => {
                 let was_empty = store.is_empty();
-                store = SessionStore::default();
+                *store = SessionStore::default();
                 !was_empty
             }
-        };
-        store.save(&session_path)?;
+        })?;
 
         // 2b) Fleet Connect M2: tear down this server's automatic enrollment
         //     and wipe its identity material (Executor-Enrollment.md §2.4.4).

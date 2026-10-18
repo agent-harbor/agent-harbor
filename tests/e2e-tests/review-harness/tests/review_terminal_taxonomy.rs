@@ -5,7 +5,7 @@
 //!
 //! ## What was wrong without this
 //!
-//! `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+//! issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
 //! measured it thirty minutes into a live three-reviewer run: the
 //! `security-injection` reviewer had written its status file with exit 0 and
 //! its agent process was gone, while its session row — and both its siblings'

@@ -597,6 +597,10 @@ pub struct HandlerContext {
     /// the ambient turn-cluster as attributed context rather than an anonymous
     /// block. `None` when there is no buffered context (DM / legacy path).
     pub ambient_buffer: Option<String>,
+    /// The `channel_messages` row the dispatcher recorded the inbound
+    /// message as, when it recorded one (conversation dispatch keeps it on
+    /// the dispatch it records).
+    pub inbound_message_id: Option<i64>,
 }
 
 impl HandlerContext {
@@ -614,6 +618,7 @@ impl HandlerContext {
             tenant,
             sender: None,
             ambient_buffer: None,
+            inbound_message_id: None,
         }
     }
 }
@@ -631,143 +636,6 @@ pub trait MessageHandler: Send + Sync {
         message: &InboundMessage,
         ctx: &HandlerContext,
     ) -> anyhow::Result<Option<HandlerReply>>;
-}
-
-/// Handler that shells out to a real coding agent (`claude`, `codex`, …)
-/// in non-interactive mode for each inbound message.
-///
-/// The agent binary is invoked once per message with the inbound text
-/// passed as the prompt argument (via the agent-specific `--print` /
-/// `--prompt` flag).  Stdout is captured and returned as the reply.
-///
-/// **No session continuity yet** — the agent is spawned fresh per
-/// message and has no memory of prior turns in the same conversation.
-/// Multi-turn session reuse is a follow-up that hooks into
-/// `TaskController::inject_message`.
-pub struct RealAgentHandler {
-    /// Binary name (resolved against `$PATH`) or absolute path.
-    binary: String,
-    /// Extra args inserted before the prompt arg.
-    extra_args: Vec<String>,
-    /// Working directory the agent runs in.
-    workspace: std::path::PathBuf,
-    /// How the prompt is passed.  `claude` uses `--print <text>`;
-    /// `codex` uses `--prompt <text>`.  Anything else: caller picks.
-    prompt_flag: String,
-    /// Cap on agent runtime per message.
-    timeout: Duration,
-}
-
-impl RealAgentHandler {
-    /// Build a handler for one of the agents this codebase already knows
-    /// about (`claude`, `codex`).  Falls back to `--prompt` for unknown
-    /// names; configure further with [`with_prompt_flag`].
-    pub fn for_agent(agent: &str, workspace: std::path::PathBuf) -> Self {
-        let prompt_flag = match agent {
-            "claude" => "--print",
-            _ => "--prompt",
-        };
-        Self {
-            binary: agent.to_string(),
-            extra_args: Vec::new(),
-            workspace,
-            prompt_flag: prompt_flag.to_string(),
-            timeout: Duration::from_secs(120),
-        }
-    }
-
-    pub fn with_extra_args(mut self, args: Vec<String>) -> Self {
-        self.extra_args = args;
-        self
-    }
-
-    pub fn with_prompt_flag(mut self, flag: impl Into<String>) -> Self {
-        self.prompt_flag = flag.into();
-        self
-    }
-
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-}
-
-#[async_trait::async_trait]
-impl MessageHandler for RealAgentHandler {
-    async fn handle(
-        &self,
-        message: &InboundMessage,
-        _ctx: &HandlerContext,
-    ) -> anyhow::Result<Option<HandlerReply>> {
-        let mut cmd = tokio::process::Command::new(&self.binary);
-        cmd.args(&self.extra_args);
-        cmd.arg(&self.prompt_flag);
-        cmd.arg(&message.content);
-        // cwd and `$PWD` together — `self.binary` is a real agent CLI, and the
-        // Node/Bun ones resolve their project root from `$PWD`. See
-        // `ah_core::child_working_dir`.
-        ah_core::child_working_dir::set_tokio_child_working_dir(&mut cmd, &self.workspace);
-        cmd.stdin(std::process::Stdio::null());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        info!(
-            agent = %self.binary,
-            cwd = %self.workspace.display(),
-            "spawning agent for inbound chat message"
-        );
-
-        let child = match cmd.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                warn!(error = %e, agent = %self.binary, "failed to spawn agent");
-                return Ok(Some(HandlerReply::text(format!(
-                    "Sorry — couldn't launch `{}`: {}",
-                    self.binary, e
-                ))));
-            }
-        };
-
-        let output = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                warn!(error = %e, "agent subprocess error");
-                return Ok(Some(HandlerReply::text(format!(
-                    "Agent subprocess error: {e}"
-                ))));
-            }
-            Err(_) => {
-                warn!(timeout_secs = self.timeout.as_secs(), "agent timed out");
-                return Ok(Some(HandlerReply::text(format!(
-                    "Agent did not respond within {}s.",
-                    self.timeout.as_secs()
-                ))));
-            }
-        };
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            warn!(
-                status = ?output.status,
-                stderr = %stderr,
-                "agent exited with non-zero status"
-            );
-            return Ok(Some(HandlerReply::text(format!(
-                "Agent exited with {}: {}",
-                output.status,
-                stderr.lines().next().unwrap_or("").trim()
-            ))));
-        }
-
-        let reply_text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if reply_text.is_empty() {
-            Ok(Some(HandlerReply::text(
-                "(agent produced no output)".to_string(),
-            )))
-        } else {
-            Ok(Some(HandlerReply::text(reply_text)))
-        }
-    }
 }
 
 /// Trivial default handler that acknowledges every inbound message with a
@@ -812,6 +680,14 @@ pub struct ChannelInboundDispatcher {
     /// Some(this_row_id)`.  When `None`, the dispatcher accepts any
     /// token whose `bot_channel_id` is `None` (M2 platform-bot path).
     bot_channel_id: Option<String>,
+    /// The organizations this dispatcher dispatched conversation messages
+    /// for: its own, and every binding-resolved tenant since it started. Its
+    /// conversation delivery serves them.
+    delivery_scope: crate::conversation_dispatch::DeliveryScope,
+    /// Conversation dispatch (WA5): when set, the handler is a
+    /// [`crate::conversation_dispatch::ConversationTaskHandler`] on this
+    /// server and [`Self::run`] delivers its replies.
+    conversation_state: Option<crate::state::AppState>,
 }
 
 impl ChannelInboundDispatcher {
@@ -822,6 +698,8 @@ impl ChannelInboundDispatcher {
         tenant: TenantContext,
         handler: Arc<dyn MessageHandler>,
     ) -> Self {
+        let delivery_scope =
+            crate::conversation_dispatch::DeliveryScope::new(tenant.org_id().as_str());
         Self {
             db,
             router,
@@ -832,6 +710,8 @@ impl ChannelInboundDispatcher {
             purposes: std::collections::HashMap::new(),
             platform_hooks: None,
             bot_channel_id: None,
+            delivery_scope,
+            conversation_state: None,
         }
     }
 
@@ -875,6 +755,42 @@ impl ChannelInboundDispatcher {
         self
     }
 
+    /// Conversation dispatch (WA5): every inbound message becomes a task
+    /// through admission on `state`'s server
+    /// ([`crate::conversation_dispatch::ConversationTaskHandler`]), and the
+    /// replies are delivered in order by the delivery [`Self::run`] (or the
+    /// caller, through [`Self::conversation_delivery`]) runs beside the
+    /// dispatch loop.
+    pub fn with_conversation_dispatch(mut self, state: crate::state::AppState) -> Self {
+        self.handler = Arc::new(crate::conversation_dispatch::ConversationTaskHandler::new(
+            state.clone(),
+        ));
+        self.conversation_state = Some(state);
+        self
+    }
+
+    /// The reply delivery of this dispatcher's conversations, when it
+    /// dispatches them onto tasks ([`Self::with_conversation_dispatch`]):
+    /// replies are posted through this dispatcher's router and recorded in
+    /// its message store.
+    pub fn conversation_delivery(
+        &self,
+    ) -> Option<crate::conversation_dispatch::ConversationDelivery> {
+        let state = self.conversation_state.clone()?;
+        // Exactly the channels this dispatcher's router posts through: a
+        // dispatch another bot of the organization received is that bot's to
+        // answer.
+        Some(crate::conversation_dispatch::ConversationDelivery::new(
+            state,
+            self.delivery_scope.clone(),
+            self.registry.channels.values().cloned(),
+            Arc::new(RouterReplySink {
+                db: self.db.clone(),
+                router: self.router.clone(),
+            }),
+        ))
+    }
+
     /// Run the dispatch loop until the inbound stream closes.
     ///
     /// Returns `Ok(())` when the underlying channel router drops the
@@ -890,11 +806,17 @@ impl ChannelInboundDispatcher {
             channels = ?self.registry.channels.keys().collect::<Vec<_>>(),
             "channel inbound dispatcher started"
         );
+        // Conversation dispatch delivers its replies beside the loop, for as
+        // long as the loop runs.
+        let delivery = self
+            .conversation_delivery()
+            .map(|delivery| AbortOnDrop(tokio::spawn(delivery.run())));
         while let Some(msg) = inbound.recv().await {
             if let Err(e) = self.handle_one(msg).await {
                 warn!(error = %e, "channel inbound dispatch error");
             }
         }
+        drop(delivery);
         info!("channel inbound dispatcher stopped");
         Ok(())
     }
@@ -949,7 +871,7 @@ impl ChannelInboundDispatcher {
             .resolve_session_id(&store, &msg.channel_type, &conv.conversation_id)
             .await?;
 
-        store
+        let inbound_message_id = store
             .insert(&ChannelMessageRecord {
                 id: 0,
                 channel_type: msg.channel_type.clone(),
@@ -964,11 +886,13 @@ impl ChannelInboundDispatcher {
             })
             .await?;
 
-        let ctx = HandlerContext::new(
+        self.delivery_scope.add(target_tenant.org_id().as_str());
+        let mut ctx = HandlerContext::new(
             session_id.clone(),
             registration.clone(),
             target_tenant.clone(),
         );
+        ctx.inbound_message_id = Some(inbound_message_id);
 
         let reply = match self.handler.handle(&msg, &ctx).await {
             Ok(Some(reply)) => reply,
@@ -1385,7 +1309,7 @@ impl ChannelInboundDispatcher {
             let session_id = self
                 .resolve_session_id(&store, &msg.channel_type, &conv.conversation_id)
                 .await?;
-            store
+            let inbound_message_id = store
                 .insert(&ChannelMessageRecord {
                     id: 0,
                     channel_type: msg.channel_type.clone(),
@@ -1481,12 +1405,14 @@ impl ChannelInboundDispatcher {
             // Invoke path: hand off to the agent handler.  The handler
             // sees the message as-is, plus the resolved sender identity
             // and the attributed ambient buffer on the HandlerContext.
+            self.delivery_scope.add(target_tenant.org_id().as_str());
             let ctx = HandlerContext {
                 session_id: session_id.clone(),
                 registration: registration.clone(),
                 tenant: target_tenant.clone(),
                 sender: Some(sender),
                 ambient_buffer,
+                inbound_message_id: Some(inbound_message_id),
             };
             let reply = match self.handler.handle(&msg, &ctx).await {
                 Ok(Some(reply)) => reply,
@@ -1927,6 +1853,72 @@ impl ChannelInboundDispatcher {
         // session_id, but any future messages within the new window will
         // glue onto this one.
         Ok(format!("chat-{}", uuid::Uuid::new_v4()))
+    }
+}
+
+/// Aborts a spawned task when dropped, so a helper task never outlives the
+/// loop it serves.
+pub struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Posts conversation replies through a dispatcher's [`ChannelRouter`] and
+/// records each as the conversation's outbound `channel_messages` row, whose
+/// id is the delivery receipt. The reply threads off the inbound message it
+/// answers (`ConversationContext.thread_id`), as a synchronous reply does.
+struct RouterReplySink {
+    db: Arc<Database>,
+    router: Arc<ChannelRouter>,
+}
+
+#[async_trait::async_trait]
+impl crate::conversation_dispatch::ReplySink for RouterReplySink {
+    async fn deliver(
+        &self,
+        tenant: &TenantContext,
+        dispatch: &ah_local_db::StoredDispatch,
+        reply: &str,
+    ) -> anyhow::Result<Option<i64>> {
+        let thread_id = dispatch.message_key.strip_prefix("msg:").map(str::to_string);
+        let outbound = ChannelMessage {
+            id: MessageId::new(),
+            content: reply.to_string(),
+            urgency: Urgency::Normal,
+            title: None,
+            category: Some("chat_reply".to_string()),
+            conversation: Some(ConversationContext {
+                conversation_id: dispatch.conversation_id.clone(),
+                thread_id,
+                channel_type: dispatch.channel_type.clone(),
+                reply_to: None,
+                chat_kind: None,
+            }),
+        };
+        // Sent first: a reply the network refused is not recorded, and the
+        // dispatch stays undelivered for the next pass.
+        self.router
+            .route_to_channel(&dispatch.channel_type, &outbound)
+            .map_err(|error| anyhow::anyhow!("route the reply: {error}"))?;
+        let store = ChannelMessageStore::new(self.db.pool(), tenant);
+        let receipt = store
+            .insert(&ChannelMessageRecord {
+                id: 0,
+                channel_type: dispatch.channel_type.clone(),
+                conversation_id: dispatch.conversation_id.clone(),
+                external_message_id: None,
+                timestamp: chrono::Utc::now().timestamp(),
+                direction: ChannelMessageDirection::Outbound,
+                sender: "agent".to_string(),
+                content: reply.to_string(),
+                session_id: None,
+                created_at: String::new(),
+            })
+            .await?;
+        Ok(Some(receipt))
     }
 }
 

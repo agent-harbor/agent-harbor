@@ -111,7 +111,7 @@
   - `specs/Agent-Notification-Channel.md` § "What a run's terminal state is derived from, and what the report states" — the rule this violates, added by the fix for the closed half
   - `specs/Task-Resource-Management.md` § "Summary" — "anything unresolved is surfaced to a human"
   - `issues/2026-09-29-a-workspace-with-time-travel-snapshots-can-never-be-released.org` — teardown missing from the outcome, from the other end
-  - `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md` — the vocabulary that made `stopping` expressible as an outcome
+  - issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2` — the vocabulary that made `stopping` expressible as an outcome
 
 * What this file is now about
 

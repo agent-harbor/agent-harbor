@@ -7,6 +7,7 @@
 //! as specified in REST-Service.md. These types are shared between
 //! the mock server, production server, and REST client implementations.
 
+pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod domain;
@@ -28,6 +29,7 @@ pub mod validation;
 pub mod workflow;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
+pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use domain::*;
@@ -233,6 +235,14 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             ContractLlmPolicy,
             ExecutionContract,
             ExecutionContractRecord,
+            PutBindingBudgetRequest,
+            BindingLedgerSession,
+            BindingLedgerTask,
+            UnfinishedObligation,
+            BindingLedger,
+            ConversationDispatchState,
+            ConversationDispatch,
+            ConversationDispatchList,
             FleetInfo,
             FollowerInfo,
             SessionEndpoints,

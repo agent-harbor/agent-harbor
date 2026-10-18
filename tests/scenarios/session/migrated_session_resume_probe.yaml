@@ -1,0 +1,23 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Native-Session-Migration M5: the scenario mock LLM's side of
+# `e2e_migrated_agy_session_resumes_in_real_claude`
+# (crates/ah-cli/tests/session_migration_cli.rs). The real `claude` resumes a
+# session migrated from a synthetic AntiGravity conversation with
+# `claude -p --resume <id> --fork-session --no-session-persistence <probe>`;
+# `llm-api-proxy test-server` answers its request with one fixed line and logs
+# the request body, which the test inspects for the converted history.
+
+name: migrated_session_resume_probe
+description: One fixed reply to a resumed, migrated Claude Code session
+tags:
+  - session
+  - resume
+  - claude-code
+  - migration
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: MIGRATED-SESSION-MOCK-REPLY
+            relativeTime: 10

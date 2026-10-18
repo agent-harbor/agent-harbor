@@ -61,7 +61,24 @@ else
   sep='/'
 fi
 
+# The tests build and drive their own Git repositories, so they must not
+# inherit the variables that point Git at some *other* repository (git(1),
+# "The Git Repository": https://git-scm.com/docs/git#_the_git_repository).
+# A Git hook exports GIT_DIR (and GIT_INDEX_FILE in pre-commit) and a
+# `git bisect run` script inherits its caller's environment; a fixture's
+# `git init` in a temporary directory then re-initializes the exported
+# repository — a bisect of this checkout set `core.bare=true` in its
+# `.git/config` that way. The shared fixtures in `ah_repo::test_helpers`
+# remove them per command too; this covers every other test that runs Git.
 exec env \
+  -u GIT_DIR \
+  -u GIT_WORK_TREE \
+  -u GIT_INDEX_FILE \
+  -u GIT_OBJECT_DIRECTORY \
+  -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  -u GIT_COMMON_DIR \
+  -u GIT_NAMESPACE \
+  -u GIT_CEILING_DIRECTORIES \
   "AH_CLI_BINARY=${target_debug}${sep}ah${exe_suffix}" \
   "CARGO_BIN_EXE_ah=${target_debug}${sep}ah${exe_suffix}" \
   "CARGO_BIN_EXE_mock-agent=${target_debug}${sep}mock-agent${exe_suffix}" \

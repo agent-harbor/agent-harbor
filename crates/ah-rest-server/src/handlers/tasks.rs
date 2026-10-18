@@ -1019,12 +1019,37 @@ pub(crate) async fn create_task_from_body(
             AGENT_HARBOR_ENGINE_NOT_HOSTED.to_string(),
         ));
     }
-    let hosted_byo_request = session_execution
+    // Self-Hosted-Fleet M4 (§3.4): a single-user hub places a native task that
+    // names an executor or declares `requires` on one of its enrolled
+    // executors, through the hosted placement path below rather than a second
+    // one. An orchestrated task naming an executor would otherwise run HERE
+    // while the caller believes it runs there, so it is refused instead.
+    let names_executor = requested_hosted_executor_id(&request.labels).is_some();
+    let single_user_placement = crate::hosted_placement::single_user_places_on_enrolled_executor(
+        &state.config,
+        requested_engine == TaskExecutorEngineConfig::Native,
+        names_executor,
+        &request.requires,
+    );
+    if state.config.deployment_mode == DeploymentMode::SingleUser
+        && state.config.platform.byo_executor_enabled
+        && names_executor
+        && requested_engine != TaskExecutorEngineConfig::Native
+    {
+        return Err(ServerError::BadRequest(
+            "This server places only native sessions on an enrolled executor; an orchestrated \
+             task (task_executor.engine 'agent-harbor' or 'manager-harness') runs on the server \
+             itself and cannot name an executor (agentHarbor.executorId)"
+                .to_string(),
+        ));
+    }
+    let hosted_byo_request = (session_execution
         == crate::hosted_placement::SessionExecution::OrgExecutor
         && matches!(
             requested_engine,
             TaskExecutorEngineConfig::Native | TaskExecutorEngineConfig::ManagerHarness
-        );
+        ))
+        || single_user_placement;
     if !hosted_byo_request && request.llm_provider.is_none() {
         if let Some(ref default_url) = state.config.execution.default_llm_provider_url {
             tracing::info!(
@@ -1203,6 +1228,16 @@ pub(crate) async fn create_task_from_body(
             &state.config,
             "taskContextFiles (task context files)",
         )?;
+        // The same reason on a single-user hub: a placed task's workspace is
+        // on the enrolled executor, not on this server.
+        if single_user_placement {
+            return Err(ServerError::NotImplemented(
+                "taskContextFiles (task context files) are not available for a task placed on \
+                 an enrolled executor yet: its workspace is on that executor, and this server \
+                 never reads or writes it"
+                    .to_string(),
+            ));
+        }
         let ws_path = request.workspace_path.as_deref().ok_or_else(|| {
             ServerError::BadRequest(
                 "workspace_path is required when taskContextFiles are provided".to_string(),
@@ -1256,16 +1291,39 @@ pub(crate) async fn create_task_from_body(
         // The task's `requires` is the outer bound of its envelope and binds its
         // own sessions too (API.md §Create Task / Session).
         let active_team_selection = team_ctx.team().map(|t| t.as_str().to_string());
+        // A single-user deployment resolves no user id; its executors are
+        // anchored to the deployment's one principal, which `owner_principal`
+        // names exactly as the self-enroll mint did (Fleet Connect M1 §2.4.5).
+        let owner_user = if single_user_placement {
+            crate::handlers::executor_enrollment::owner_principal(
+                state.config.deployment_mode,
+                principal.user_id.as_deref(),
+            )
+        } else {
+            principal.user_id.clone()
+        };
         let query = crate::hosted_placement::PlacementQuery {
             team: active_team_selection.as_deref(),
             required_executor: requested_hosted_executor_id(&request.labels),
             preferred_executor: None,
             required_features: &request.requires,
-            owner_user: principal.user_id.as_deref(),
+            owner_user: owner_user.as_deref(),
         };
-        let executor_id = crate::hosted_placement::choose_executor(&state, &tenant_ctx, &query)
-            .await?
-            .map_err(crate::hosted_placement::PlacementRefusal::into_unavailable)?;
+        let executor_id =
+            match crate::hosted_placement::choose_executor(&state, &tenant_ctx, &query).await? {
+                Ok(executor_id) => executor_id,
+                // The single user owns every executor, so the refusal lists them.
+                Err(refusal) if single_user_placement => {
+                    return Err(crate::hosted_placement::single_user_refusal(
+                        &state,
+                        &tenant_ctx,
+                        &query,
+                        refusal,
+                    )
+                    .await);
+                }
+                Err(refusal) => return Err(refusal.into_unavailable()),
+            };
         Some(executor_id)
     } else {
         None
@@ -3814,6 +3872,21 @@ pub async fn cancel_task(
     Path(task_id): Path<String>,
 ) -> ServerResult<(StatusCode, Json<TaskControlResponse>)> {
     task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Cancel).await
+}
+
+/// The body of `DELETE /api/v1/tasks/{task_id}` for an in-process caller:
+/// the scheduled-task runner cancels a run's downstream task through it
+/// (`crate::scheduled_launch::AdmittingFireDispatcher`), so a `Replace`
+/// overlap or a `timeout_secs` expiry reaches the task the same way a
+/// client's cancel does, without a loopback request.
+pub(crate) async fn cancel_task_in_process(
+    state: AppState,
+    tenant_ctx: TenantContext,
+    task_id: String,
+) -> ServerResult<TaskControlResponse> {
+    task_lifecycle_fanout(tenant_ctx, state, task_id, TaskLifecycleOperation::Cancel)
+        .await
+        .map(|(_, Json(response))| response)
 }
 
 /// Body of `POST /api/v1/tasks/{id}/close`.

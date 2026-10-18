@@ -788,7 +788,7 @@ async fn send_initial_prompt(
 /// Treating it as one turn withheld the reverse prompt channel from it and
 /// discarded any socket prompt that did arrive, so the documented loop could
 /// not deliver a single prompt
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
 ///
 /// What still follows the plain `--non-interactive` flag is everything about a
 /// *person at a terminal*: whether the viewer shows a task entry and whether its
@@ -2896,12 +2896,39 @@ fn find_installed_shim() -> Option<PathBuf> {
 /// - env_vars: Environment variables to pass to agent (LD_PRELOAD, etc.)
 /// - event_rx: Receiver for command trace events (or None if no bridge)
 /// - temp_dir: Temporary directory for socket (kept alive for bridge lifetime)
-async fn setup_command_tracing() -> anyhow::Result<(
+///
+/// The shim is not injected into an agent that cannot run with it — an image
+/// dyld would terminate for it (`ah_agents::recorded_image_blocker`: an
+/// `arm64e` image the kernel runs with pointer authentication enabled, such as
+/// the `/usr/bin/env` of a `#!/usr/bin/env …` script; a Node.js single
+/// executable application) or an agent known not to run with it loaded
+/// (`ah_agents::agent_shim_incompatibility`): the agent's commands are then not
+/// traced, which is said, rather than the agent killed at launch.
+///
+/// The bridge relays every notification to the command-trace endpoint this
+/// client was itself given (`AH_CMDTRACE_SOCKET`: the recorder hosting the
+/// session, whose bridge runs the session's live Anti-Halting Monitor), so the
+/// agent's commands reach that monitor although the agent reports here.
+async fn setup_command_tracing(
+    acp_command: &AcpLaunchCommand,
+) -> anyhow::Result<(
     Option<CommandTraceBridge>,
     Vec<(String, String)>,
     Option<tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>>,
     Option<TempDir>,
 )> {
+    let binary = acp_command.binary.to_string_lossy();
+    if let Some(reason) = ah_agents::recorded_image_blocker(&binary)
+        .or_else(|| ah_agents::agent_shim_incompatibility(&binary, &acp_command.args, None))
+    {
+        tracing::warn!(
+            agent = %binary,
+            "Not injecting the command-trace shim into the ACP agent, so its commands are not \
+             traced (and no stalled command of it will be detected): {reason}"
+        );
+        return Ok((None, Vec::new(), None, None));
+    }
+
     // Find shim library
     let shim_path = match find_installed_shim() {
         Some(path) => path,
@@ -2920,9 +2947,15 @@ async fn setup_command_tracing() -> anyhow::Result<(
     let (event_tx, event_rx) = tokio::sync::broadcast::channel(1024);
 
     // Start CommandTraceBridge
-    let config = CommandTraceBridgeConfig {
-        socket_path: socket_path.clone(),
-    };
+    // Traced without the Anti-Halting Monitor: the ACP client's own bridge
+    // forwards the ACP agent's command events to the task manager, and the
+    // session's live monitor runs in the recorder hosting this client — so
+    // every notification is relayed there too.
+    let mut config = CommandTraceBridgeConfig::new(socket_path.clone());
+    if let Some(upstream) = std::env::var_os("AH_CMDTRACE_SOCKET").filter(|value| !value.is_empty())
+    {
+        config = config.with_upstream(PathBuf::from(upstream));
+    }
     let bridge = CommandTraceBridge::start(config, event_tx).await?;
 
     // Get shim environment variables
@@ -3081,6 +3114,20 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
         libc::signal(libc::SIGTTIN, libc::SIG_IGN);
     }
 
+    // The agent leads a process group of its own, which none of the signals
+    // that end this client reaches (the executor's retirement of the launch,
+    // the recorder's termination of its PTY child, a hang-up). So a client
+    // told to terminate retires the agent's group first: SIGTERM, a second's
+    // grace, SIGKILL (`specs/REST-Service/API.md` § "Task-level Pause /
+    // Resume / Stop"). Installed before the agent is spawned, so its startup
+    // is covered too.
+    if let Err(error) = ah_agents::agent_process_group::retire_agents_on_termination_signals() {
+        tracing::warn!(
+            %error,
+            "Could not install ACP agent retirement on termination signals"
+        );
+    }
+
     // Test/watchdog helper: when set, hard-exit after the given duration to
     // prevent harness timeouts while we stabilize ACP client lifecycle inside
     // the recorder. This is only enabled in tests via an explicit env var.
@@ -3217,7 +3264,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
     // Set up command tracing if task_manager_socket is configured
     let (command_trace_bridge, shim_env_vars, event_rx, _trace_temp_dir) =
         if config.task_manager_socket.is_some() {
-            setup_command_tracing().await?
+            setup_command_tracing(&config.acp_command).await?
         } else {
             (None, Vec::new(), None, None)
         };

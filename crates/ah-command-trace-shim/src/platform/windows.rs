@@ -247,7 +247,7 @@ fn send_initial_self_start_if_needed() {
     CLIENT.with(|slot| {
         if let Some(client) = slot.borrow_mut().as_mut() {
             let _ = client.send_command_start(CommandStart {
-                command_id: 0,
+                command_id: ah_command_trace_proto::command_id_for_pid(pid),
                 pid,
                 ppid: 0,
                 cwd,
@@ -273,7 +273,7 @@ fn send_command_chunk(stream_type: u8, data: &[u8]) {
                 .unwrap_or_default()
                 .as_nanos() as u64;
             let chunk = CommandChunk {
-                command_id: 0,
+                command_id: ah_command_trace_proto::command_id_for_pid(std::process::id()),
                 stream_type,
                 sequence_no: 0,
                 data: data.to_vec(),
@@ -298,7 +298,7 @@ fn send_command_chunk(stream_type: u8, data: &[u8]) {
                     .unwrap_or_default()
                     .as_nanos() as u64;
                 let chunk = CommandChunk {
-                    command_id: 0,
+                    command_id: ah_command_trace_proto::command_id_for_pid(std::process::id()),
                     stream_type,
                     sequence_no: 0,
                     data: data.to_vec(),
@@ -326,6 +326,61 @@ unsafe fn utf16_ptr_to_string(ptr: *const u16) -> Option<String> {
     }
     let slice = std::slice::from_raw_parts(ptr, len);
     Some(String::from_utf16_lossy(slice))
+}
+
+/// `CREATE_UNICODE_ENVIRONMENT`: `lpEnvironment` is a UTF-16 block
+/// (<https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags>).
+const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+
+/// The Agent Harbor launch marker ([`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`])
+/// in the environment a `CreateProcessW` call gives its child: its
+/// `lpEnvironment` block — a sequence of NUL-terminated `NAME=value` strings
+/// ended by an empty one, UTF-16 when `CREATE_UNICODE_ENVIRONMENT` is set —
+/// or, when that is NULL, this process's own environment, which the child
+/// inherits. Only the marker is reported: it is all a consumer of the start
+/// reads from the environment on Windows.
+unsafe fn launch_marker_env(environment: *const c_void, creation_flags: u32) -> Vec<Vec<u8>> {
+    let name = ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV;
+    let wanted = |entry: &str| {
+        entry
+            .split_once('=')
+            .is_some_and(|(key, _)| key.eq_ignore_ascii_case(name))
+            .then(|| entry.as_bytes().to_vec())
+    };
+    if environment.is_null() {
+        return std::env::var(name)
+            .ok()
+            .map(|value| vec![format!("{name}={value}").into_bytes()])
+            .unwrap_or_default();
+    }
+    let mut entries = Vec::new();
+    if creation_flags & CREATE_UNICODE_ENVIRONMENT != 0 {
+        let mut cursor = environment.cast::<u16>();
+        loop {
+            let mut len = 0usize;
+            while *cursor.add(len) != 0 {
+                len += 1;
+            }
+            if len == 0 {
+                break;
+            }
+            let entry = String::from_utf16_lossy(std::slice::from_raw_parts(cursor, len));
+            entries.extend(wanted(&entry));
+            cursor = cursor.add(len + 1);
+        }
+    } else {
+        let mut cursor = environment.cast::<u8>();
+        loop {
+            let entry = std::ffi::CStr::from_ptr(cursor.cast());
+            let bytes = entry.to_bytes();
+            if bytes.is_empty() {
+                break;
+            }
+            cursor = cursor.add(bytes.len() + 1);
+            entries.extend(wanted(&String::from_utf8_lossy(bytes)));
+        }
+    }
+    entries
 }
 
 fn now_ns() -> u64 {
@@ -459,13 +514,18 @@ stackable_hooks::hook! {
         if result != 0 && !lpProcessInformation.is_null() {
             let child_pid = (*lpProcessInformation).dwProcessId;
             let parent_pid = std::process::id();
+            // The argument vector the child's C runtime builds from the one
+            // command-line string (`split_windows_command_line`), argv[0]
+            // first, as every other start reports it.
+            let argv: Vec<String> = utf16_ptr_to_string(lpCommandLine as *const u16)
+                .map(|line| ah_command_trace_proto::split_windows_command_line(&line))
+                .unwrap_or_default();
             let executable = utf16_ptr_to_string(lpApplicationName)
-                .or_else(|| utf16_ptr_to_string(lpCommandLine as *const u16))
+                .or_else(|| argv.first().cloned())
                 .unwrap_or_else(|| "<unknown>".to_string())
                 .into_bytes();
-            let args = utf16_ptr_to_string(lpCommandLine as *const u16)
-                .map(|s| vec![s.into_bytes()])
-                .unwrap_or_default();
+            let args = argv.into_iter().map(String::into_bytes).collect();
+            let env = launch_marker_env(lpEnvironment, dwCreationFlags);
             let cwd = utf16_ptr_to_string(lpCurrentDirectory)
                 .unwrap_or_else(|| {
                     std::env::current_dir()
@@ -475,13 +535,13 @@ stackable_hooks::hook! {
                 })
                 .into_bytes();
             send_command_start(CommandStart {
-                command_id: 0,
+                command_id: ah_command_trace_proto::command_id_for_pid(child_pid),
                 pid: child_pid,
                 ppid: parent_pid,
                 cwd,
                 executable,
                 args,
-                env: Vec::new(),
+                env,
                 start_time_ns: now_ns(),
             });
         }

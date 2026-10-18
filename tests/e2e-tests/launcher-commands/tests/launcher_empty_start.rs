@@ -687,7 +687,7 @@ struct EmptyStart {
 /// in it, and `ah session prompt <the printed id>` delivering a turn.
 ///
 /// Every step of it was broken
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`),
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`),
 /// and each failure hid the next, so the cell asserts them in the order a caller
 /// meets them:
 ///
@@ -695,7 +695,7 @@ struct EmptyStart {
 ///    minting a second id the caller was never told about;
 /// 2. that session is recorded in the branch's working copy, with the branch's
 ///    provider, not as `in_place` on the checkout it was launched from
-///    (`issues/2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session.md`);
+///    (issue `2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session`, fixed in `842444bfe7`);
 /// 3. a prompt to it is `delivered` — the session's ACP client registered as a
 ///    prompt subscriber (an empty start is not one turn), the daemon's
 ///    `task_manager_sock` accepted that registration instead of refusing
@@ -851,7 +851,7 @@ fn test_the_documented_empty_start_loop_delivers_a_prompt_to_the_printed_id() {
 /// "failed after 4s" and pointed at a `--detail` that read "(no worker left an
 /// account)", while the cause existed only in the detached run's log — whose
 /// path the finished report had also dropped from its artifacts
-/// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
+/// (issue `2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log`, fixed in `2466217bd8`).
 ///
 /// What is asserted about the reason is that it is **the run's own error**, not
 /// its outer wrapper's: a detached launch is a recorder process around the
@@ -944,7 +944,7 @@ fn test_a_failed_detached_launch_reports_its_own_failure_reason() {
 /// Such a session is owned by its launch's detached child, not by the daemon
 /// that receives the stop, so `stop` used to mark the row and leave the
 /// launcher, the recorder, the ACP client and the agent all running
-/// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+/// (issue `2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running`, fixed in `2466217bd8`).
 /// The agent here is the scenario-driven stand-in, which stays alive waiting for
 /// a prompt — so a tree that survives the stop is observable, rather than one
 /// that would have exited anyway.

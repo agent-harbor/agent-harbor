@@ -516,7 +516,7 @@ impl RunSessions {
     /// `completed` happened to be true.
     ///
     /// The measured cost of that, from
-    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`:
+    /// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`:
     /// thirty minutes into a live three-reviewer run, one reviewer had exited
     /// with status 0 and its row — and both its siblings' — still read
     /// `running`. A supervising agent polling the fan-out saw no progress at
@@ -1663,7 +1663,7 @@ mod tests {
     /// `finish_reviewer` used to be reachable only as a batch: every child
     /// written in one loop immediately before the parent published. The
     /// measurement in
-    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+    /// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
     /// is what that cost — thirty minutes into a live three-reviewer run, the
     /// `security-injection` reviewer had exited with status 0 and its row, and
     /// both its siblings', still read `running`:

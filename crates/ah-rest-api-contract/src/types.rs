@@ -231,7 +231,7 @@ pub enum SessionStatus {
     /// `Running` says the work is going. A sub-session whose agent has exited
     /// while its workspace clone is deliberately preserved fitted neither, so
     /// it had to claim `running` -- and
-    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+    /// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
     /// measured a reviewer doing exactly that for twenty minutes after it
     /// exited.
     ///
@@ -2527,7 +2527,7 @@ pub struct CreateTaskRequest {
     ///
     /// The REST surface of the launch-time Extra overrides. Carries `with` /
     /// `without` reference lists, resolved on the executor after the layered
-    /// `[extras] default` merges under the monotonic policy floor. Omitting it
+    /// `[extensions] default` merges under the monotonic policy floor. Omitting it
     /// (serde default) falls through to the layered defaults. See
     /// `specs/Extras.md`.
     ///
@@ -6996,6 +6996,16 @@ pub struct SessionInfoResponse {
     pub working_copy_mode: Option<String>,
     pub fleet: FleetInfo,
     pub endpoints: SessionEndpoints,
+    /// The enrolled executor the server routes this session to, when it runs
+    /// on one (`None` for a server-resident session). Lets a client select
+    /// sessions by executor (`ah session attach --running --executor <ID>`,
+    /// Self-Hosted-Fleet.md §3.5) without a listing filter of its own.
+    #[serde(
+        rename = "executorId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub executor_id: Option<String>,
 }
 
 /// Fleet information for session
@@ -7309,7 +7319,7 @@ pub struct ManagerRequest {
 /// Overrides").
 ///
 /// Carried on `CreateTaskRequest.extras`. Resolved on the executor **after** the
-/// layered `[extras] default` merges (and passes through the monotonic policy
+/// layered `[extensions] default` merges (and passes through the monotonic policy
 /// floor): `effective = (layered_default ∪ with) \ without`. Omitting the field
 /// (serde default) falls through to the layered defaults, exactly as
 /// `manager.autoAnswer` is carried and defaulted.
@@ -7516,7 +7526,7 @@ impl<'de> Deserialize<'de> for ExtrasWithEntry {
 // =============================================================================
 // The list/info/add/remove/install management endpoints used by the CLI, GUI,
 // and Marketplace. See `specs/Extras.md` §"REST surface". The scope of an
-// `add`/`remove` is the config scope its `[extras] default` edit lands in
+// `add`/`remove` is the config scope its `[extensions] default` edit lands in
 // (`user` | `repo` | `repo-user`); the workspace scopes are untrusted and
 // surface the EX3 monotonic policy floor.
 
@@ -7676,7 +7686,7 @@ pub struct ExtrasMutationResponse {
     pub scope: String,
     /// The Extra reference that was added/removed.
     pub reference: String,
-    /// The resulting `[extras] default` list at the edited scope.
+    /// The resulting `[extensions] default` list at the edited scope.
     pub default: Vec<String>,
     /// An honest warning when a privileged Extra is added at an untrusted scope
     /// (the monotonic policy floor may clamp it at launch).

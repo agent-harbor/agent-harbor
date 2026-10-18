@@ -389,7 +389,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
                             // are logged but never abort the new
                             // fire (the run row's Replaced state is
                             // the authoritative signal).
-                            if let Err(e) = self.dispatcher.cancel(target_task_id.as_deref()).await
+                            if let Err(e) =
+                                self.dispatcher.cancel(&row.org_id, target_task_id.as_deref()).await
                             {
                                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, task_id = %row.id, run_id = %old_run_id, error = %e, "dispatcher.cancel reported error; continuing");
                             }
@@ -1261,7 +1262,8 @@ impl<C: Clock, F: FireDispatcher> Runner<C, F> {
             // Best-effort cancel the downstream task / session.  An
             // error here is non-fatal; the run row's Failed state
             // already documents the timeout.
-            if let Err(e) = self.dispatcher.cancel(row.target_task_id.as_deref()).await {
+            if let Err(e) = self.dispatcher.cancel(&row.org_id, row.target_task_id.as_deref()).await
+            {
                 warn!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %row.run_id, error = %e, "timeout_watch: dispatcher.cancel reported error");
             }
             info!(target: "ah_scheduled_tasks_runtime", tag = %tag, run_id = %row.run_id, "timeout_watch: flipped run to Failed(failure_reason=\"Timeout\")");

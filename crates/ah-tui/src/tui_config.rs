@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 pub struct TuiConfig {
     /// Terminal multiplexer choice
     pub multiplexer: Option<String>,
+    /// The user's terminal multiplexer (`terminal-multiplexer`,
+    /// `specs/Configuration.md`): where `ah session attach --split` places an
+    /// attachment when `--multiplexer` is not given. Read in preference to
+    /// [`TuiConfig::multiplexer`] there.
+    pub terminal_multiplexer: Option<String>,
     /// Default editor command
     pub editor: Option<String>,
     /// TUI symbol style (unicode/nerdfont/ascii)

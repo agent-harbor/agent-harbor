@@ -1051,6 +1051,9 @@ async fn run_enrollment_task(
         live,
         agent_results,
     } = channels;
+    // Self-Hosted-Fleet M4: the advertised feature inventory, kept across
+    // this enrollment's reconnects (see [`FeatureAdvertiser`]).
+    let features = Arc::new(FeatureAdvertiser::default());
     // 1-indexed attempt counter that drives the
     // `BackoffPolicy::delay_for_attempt` schedule. The first connect
     // happens immediately (no delay); each failed attempt advances the
@@ -1121,6 +1124,7 @@ async fn run_enrollment_task(
                         activity: &activity,
                         live: &live,
                         agent_results: &agent_results,
+                        features: &features,
                     },
                     config.heartbeat,
                 )
@@ -1526,6 +1530,7 @@ struct DriveHandles<'a> {
     activity: &'a Arc<Mutex<EnrollmentActivity>>,
     live: &'a Arc<RwLock<Option<LiveConnection>>>,
     agent_results: &'a Arc<crate::server::agent_result_retention::AgentResultRetention>,
+    features: &'a Arc<FeatureAdvertiser>,
 }
 
 async fn drive_connection(
@@ -1541,6 +1546,7 @@ async fn drive_connection(
         activity,
         live,
         agent_results,
+        features,
     } = handles;
     // SC3 / LR4: derive the Hello payload from the bootstrap.json if
     // present (vm_id, org_id, project_id are pinned there by the
@@ -1548,8 +1554,11 @@ async fn drive_connection(
     // enrollment entry's `name` for legacy operator-edited setups
     // that don't have a bootstrap payload on disk.
     let hello_ident = derive_hello_identity(entry).await;
+    // Self-Hosted-Fleet M4: the executor-feature inventory this Hello carries.
+    // Only the first connection waits for the probes; see `FeatureAdvertiser`.
+    let features = features.for_hello(name).await;
 
-    match send_hello_and_await_ack(name, conn, &hello_ident).await {
+    match send_hello_and_await_ack(name, conn, &hello_ident, features).await {
         Ok(HelloOutcome::Accepted) => {}
         // Fleet Connect M3 / §2.4.1: the server did not refuse *this attempt*,
         // it refused the identity. Reconnecting cannot fix that; the caller
@@ -1628,7 +1637,14 @@ async fn drive_connection(
     let default_cwd = pick_in_vm_default_cwd();
     let mut in_vm_services = crate::server::in_vm_local_services::InVmLocalServices::new()
         .with_server_url(entry.remote_server.clone())
-        .with_vm_id(hello_ident.executor_id.clone());
+        .with_vm_id(hello_ident.executor_id.clone())
+        // Self-Hosted-Fleet M5: a placed session's recording upload
+        // authenticates with a token the hub issues over this enrollment's
+        // SVID-authenticated connection — the live slot, so a run that
+        // outlives this connection asks over the next one.
+        .with_recording_credentials(
+            crate::server::recording_credentials::FleetRecordingCredentials::new((*live).clone()),
+        );
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }
@@ -1866,10 +1882,117 @@ enum HelloOutcome {
     IdentityRefused(String),
 }
 
+/// One enrollment's advertised feature inventory, kept across its reconnects.
+///
+/// The probes can take seconds (the network-egress probe alone allows 3 s, a
+/// container probe shells out), and a reconnect after an access-point restart
+/// must not wait for them (§6.7.1 reattach window). So only the FIRST `Hello`
+/// waits for [`advertised_features`]; every later one sends the cached
+/// inventory immediately and starts a background re-probe whose result the
+/// next `Hello` carries. A capability installed, or withdrawn in the manifest,
+/// is therefore advertised from the reconnect after the one that started the
+/// re-probe (or at the next daemon start).
+#[derive(Default)]
+struct FeatureAdvertiser {
+    cached: RwLock<Option<Vec<ah_domain_types::executor_features::FeatureDescriptor>>>,
+    refreshing: std::sync::atomic::AtomicBool,
+}
+
+impl FeatureAdvertiser {
+    /// The inventory to send in this connection's `Hello`.
+    async fn for_hello(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Vec<ah_domain_types::executor_features::FeatureDescriptor> {
+        use std::sync::atomic::Ordering;
+        let cached = self.cached.read().await.clone();
+        let Some(cached) = cached else {
+            let fresh = advertised_features(name).await;
+            *self.cached.write().await = Some(fresh.clone());
+            return fresh;
+        };
+        // At most one background re-probe at a time.
+        if !self.refreshing.swap(true, Ordering::SeqCst) {
+            let this = Arc::clone(self);
+            let name = name.to_string();
+            tokio::spawn(async move {
+                let fresh = advertised_features(&name).await;
+                *this.cached.write().await = Some(fresh);
+                this.refreshing.store(false, Ordering::SeqCst);
+            });
+        }
+        cached
+    }
+}
+
+/// The executor-feature inventory this machine advertises at `Hello`
+/// (Executor-Enrollment.md §6.8, Self-Hosted-Fleet.md §3.4).
+///
+/// Every probe the `ah-executor-features` library ships runs in parallel, each
+/// bounded by its own timeout, so a hung probe delays the `Hello` by at most
+/// that bound and never blocks it. The operator manifest
+/// (`AH_EXECUTOR_FEATURES_MANIFEST`, else the platform default path) is then
+/// merged on top: it can add features no probe detects and patch the health or
+/// attributes of probed ones (e.g. withdraw a capability by marking it
+/// `unavailable`).
+///
+/// Advertisement is best-effort by design: an unreadable or malformed manifest
+/// is logged and the probed set is advertised alone, because refusing to
+/// connect would take the executor out of the fleet over a capability list.
+/// The OS probe always reports on Linux, macOS and Windows, so placement by
+/// `os.*` works even with no manifest at all.
+async fn advertised_features(
+    name: &str,
+) -> Vec<ah_domain_types::executor_features::FeatureDescriptor> {
+    use ah_executor_features::{FeatureManifest, ProbeRunner, merge_with_manifest};
+
+    let mut runner = ProbeRunner::new();
+    runner.register_default_probes();
+    let probed = runner.run_all().await;
+    for (probe, error) in &probed.errored {
+        info!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            probe = %probe,
+            error = %error,
+            "feature probe failed; the feature is not advertised"
+        );
+    }
+    let manifest = match FeatureManifest::load_default().await {
+        Ok(manifest) => manifest,
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %err,
+                "executor features manifest is unusable; advertising probed features only"
+            );
+            FeatureManifest::default()
+        }
+    };
+    let merged = merge_with_manifest(probed.features, &manifest);
+    if !merged.unmatched_overrides.is_empty() {
+        warn!(
+            component = "ah-enrollment-pool",
+            enrollment = %name,
+            unmatched = ?merged.unmatched_overrides,
+            "executor features manifest overrides name features this host does not advertise"
+        );
+    }
+    info!(
+        component = "ah-enrollment-pool",
+        enrollment = %name,
+        features = ?merged.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+        "advertising executor features at Hello"
+    );
+    merged.features
+}
+
 async fn send_hello_and_await_ack(
     name: &str,
     conn: &quinn::Connection,
     ident: &HelloIdentity,
+    features: Vec<ah_domain_types::executor_features::FeatureDescriptor>,
 ) -> Result<HelloOutcome> {
     use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
     use anyhow::Context;
@@ -1888,7 +2011,12 @@ async fn send_hello_and_await_ack(
     // enrollment channel's `Hello`"), which is this message.
     let hello = Hello::new(ident.executor_id.clone(), authz)
         .with_label("os", std::env::consts::OS)
-        .with_label("arch", std::env::consts::ARCH);
+        .with_label("arch", std::env::consts::ARCH)
+        // Self-Hosted-Fleet M4: the capabilities placement matches against.
+        // Labels are display-only and not persisted; the feature inventory is
+        // what the access point records (`executor_features`) and what
+        // `--requires` / a task's `requires` are matched with.
+        .with_features(features);
     let bytes = serde_json::to_vec(&ControlMessage::Hello(hello)).context("serialize Hello")?;
 
     let (mut send, mut recv) = conn.open_bi().await.context("open bidi control stream")?;

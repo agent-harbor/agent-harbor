@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `FireDispatcher` trait + the production [`RestFireDispatcher`]
+//! `FireDispatcher` trait + the HTTP [`RestFireDispatcher`]
 //! implementation.
 //!
 //! The trait abstracts "what to do when a scheduled task fires".  The
@@ -14,21 +14,25 @@
 //!
 //! ## Production wiring
 //!
-//! [`RestFireDispatcher`] is wired against an in-process [`reqwest`]
-//! client pointed at the host's own REST surface.
+//! The REST server runs its runner with its own in-process dispatcher
+//! (`ah_rest_server::scheduled_launch::AdmittingFireDispatcher`): a
+//! `task` target is created through admission, a
+//! `delegated_agent_inbound` target goes through the inbound handler's
+//! session path, and a cancel through the task-cancel handler's body,
+//! all without a loopback URL, a port or a credential.
+//!
+//! [`RestFireDispatcher`] does the same over HTTP against a server's REST
+//! surface, for a runner outside the server process:
 //!
 //! - [`ScheduledTaskSpec::Task`] posts to `POST /api/v1/tasks` with the
-//!   stored `task_payload_json` body.  This route exists today
-//!   (`ah-rest-server/src/handlers/tasks.rs`) so the production path is
-//!   live.
+//!   stored `task_payload_json` body.
 //! - [`ScheduledTaskSpec::DelegatedAgentInbound`] posts to
 //!   `POST /api/v1/delegated-agents/{agent_id}/inbound` with a
 //!   [`SynthesizeInboundRequest`]-shaped body carrying the configured
 //!   `scope_key` + `inbound_payload_json`.  The handler runs the F.7
 //!   engagement filter (and F.13 quota gate when wired), then either
-//!   resolves an existing session or creates a fresh one.  The S.4
-//!   follow-on (June 2026) landed this route; the dispatcher's
-//!   `dispatch_delegated_inbound` method now wires through end-to-end.
+//!   resolves an existing session or creates a fresh one.
+//! - A cancel sends `DELETE /api/v1/tasks/{id}`.
 //!
 //! See the milestone status entry under §S.4 in
 //! `milestones/Scheduled-Tasks.milestones.org` for the wiring
@@ -180,13 +184,17 @@ pub trait FireDispatcher: Send + Sync + 'static {
     /// enforcement (S.5): when a new fire arrives while a previous
     /// run is still in-flight, the Runner flips the older run row to
     /// [`ah_domain_types::scheduled_task::RunState::Replaced`] and
-    /// asks the dispatcher to cancel the downstream task.
+    /// asks the dispatcher to cancel the downstream task. `org_id` is
+    /// the organization of the scheduled task (and so of its task).
     ///
     /// Semantics:
     ///
-    /// * The production [`RestFireDispatcher`] POSTs
-    ///   `/api/v1/tasks/{id}/cancel`; a 404 (the task already finished)
-    ///   is treated as a successful no-op.
+    /// * The REST server's dispatcher
+    ///   (`ah_rest_server::scheduled_launch::AdmittingFireDispatcher`)
+    ///   cancels the task in process, through the task-cancel handler's
+    ///   body (`DELETE /api/v1/tasks/{id}`); a task that no longer exists
+    ///   is a successful no-op.
+    /// * [`RestFireDispatcher`] sends `DELETE {base}/tasks/{id}`.
     /// * Stub implementations record the request for test inspection
     ///   and return `Ok(())`.
     /// * `target_task_id` is `None` when the previous fire was claimed
@@ -197,7 +205,11 @@ pub trait FireDispatcher: Send + Sync + 'static {
     /// The default implementation is a no-op so existing dispatcher
     /// impls don't break source compatibility; callers that need
     /// cancellation semantics override it explicitly.
-    async fn cancel(&self, _target_task_id: Option<&str>) -> Result<(), DispatchError> {
+    async fn cancel(
+        &self,
+        _org_id: &str,
+        _target_task_id: Option<&str>,
+    ) -> Result<(), DispatchError> {
         Ok(())
     }
 }
@@ -436,20 +448,26 @@ impl FireDispatcher for RestFireDispatcher {
         }
     }
 
-    async fn cancel(&self, target_task_id: Option<&str>) -> Result<(), DispatchError> {
+    async fn cancel(
+        &self,
+        _org_id: &str,
+        target_task_id: Option<&str>,
+    ) -> Result<(), DispatchError> {
         let Some(id) = target_task_id else {
             // The previous fire was claimed but never reached dispatch
             // (state = Pending).  No downstream task exists yet; the
             // Runner's flip-to-Replaced is sufficient on its own.
             return Ok(());
         };
-        let url = format!("{}/tasks/{id}/cancel", self.base_url);
-        let builder = self.http_client.post(&url);
+        // The server cancels a task with `DELETE /api/v1/tasks/{id}` (the
+        // `cancel_task` handler); there is no `/tasks/{id}/cancel` route.
+        let url = format!("{}/tasks/{id}", self.base_url);
+        let builder = self.http_client.delete(&url);
         let response = self
             .attach_auth(builder)
             .send()
             .await
-            .map_err(|e| DispatchError::Transport(format!("POST {url} failed: {e}")))?;
+            .map_err(|e| DispatchError::Transport(format!("DELETE {url} failed: {e}")))?;
         let status = response.status();
         // 404 means the regular task already terminated (or never
         // existed).  Treat as a successful no-op since the
@@ -460,7 +478,7 @@ impl FireDispatcher for RestFireDispatcher {
         }
         let body = response.text().await.unwrap_or_default();
         Err(DispatchError::Rejected(format!(
-            "POST {url} returned {status}: {body}"
+            "DELETE {url} returned {status}: {body}"
         )))
     }
 }

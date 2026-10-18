@@ -2264,8 +2264,11 @@ reaping).
 `FireDispatcher`, `SystemTaskHandler`.
 
 **`FireDispatcher` impls.**
-`fire_dispatcher.rs::RestFireDispatcher` (production; POSTs to
-the REST surface); `stubs.rs::StubFireDispatcher` (stub).
+`crates/ah-rest-server/src/scheduled_launch.rs::AdmittingFireDispatcher`
+(production; every target in process: tasks through admission, the
+delegated-agent inbound and task cancels through their route bodies);
+`fire_dispatcher.rs::RestFireDispatcher` (HTTP, for a runner outside the
+server); `stubs.rs::StubFireDispatcher` (stub).
 
 **`SystemTaskHandler` impls.**
 `crates/ah-rest-server/src/scheduled_task_system_handlers.rs::AuditLogReapHandler`

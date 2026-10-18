@@ -108,6 +108,9 @@
 // Backwards-compatible alias for consuming modules expecting `ah_extras`
 pub use ah_extensions as ah_extras;
 
+// `<agent> --version` probing for version-stamped session formats
+pub mod installed_version;
+
 // Claude Code session writer
 pub mod claude_code;
 
@@ -141,6 +144,7 @@ pub mod acp_session;
 pub mod agent_compaction;
 pub mod agent_fork;
 pub mod agent_init;
+pub mod agent_process_group;
 pub mod command_trace_bridge;
 pub mod credential_acquisition;
 pub mod credentials;
@@ -161,6 +165,7 @@ pub mod message_router;
 pub mod native_tui_question;
 pub mod notification_capability;
 pub mod oauth_key_exchange;
+pub mod passthrough_args;
 pub(crate) mod paths;
 pub mod pending_request;
 pub mod process_pool;
@@ -201,6 +206,10 @@ pub mod session_watchers;
 // Session identity and working directory of converted sessions
 // (specs/Native-Session-Migration.md R3, R4, R8)
 pub mod session_identity;
+
+// Live scheduled and background work of migrated sessions
+// (specs/Native-Session-Migration.md R6, R7)
+pub mod session_live_state;
 
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
@@ -334,8 +343,10 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    CommandTraceBridge, CommandTraceBridgeConfig, convert_command_end,
-    convert_request_to_session_event, shim_environment_vars,
+    AgentFileWrites, CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch,
+    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility,
+    convert_command_end, convert_request_to_session_event, env_script_launch,
+    recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
 };
 
 // Re-export message detector types
@@ -622,6 +633,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 
@@ -690,6 +702,91 @@ mod tests {
             "opencode is the agent this invariant was proven on and its \
              prepare_launch needs no installed binary, so it must always be \
              covered; it reported: {unavailable:?}"
+        );
+    }
+
+    /// Every CLI agent adapter puts the operator's arguments after `--` on the
+    /// agent's argv verbatim, contiguous and in order
+    /// (`specs/CLI/direct-launchers.md`; Host-Home Launch Composition HL2).
+    ///
+    /// Asserted on the prepared `Command`: with a non-interactive prompt, the
+    /// Unix adapters that feed the prompt on stdin wrap the agent in
+    /// `sh -c '… "$@" < file'`, and the arguments must survive that wrapper as
+    /// separate elements, which a contiguous window over the outer argv proves.
+    /// The ACP bridge and the GUI-class agents have no agent command line for
+    /// these arguments and are refused upstream, so they are not listed.
+    #[tokio::test]
+    async fn every_cli_adapter_forwards_passthrough_args_verbatim() {
+        const CLI_AGENTS: &[&str] = &[
+            #[cfg(feature = "claude")]
+            "claude",
+            #[cfg(feature = "codex")]
+            "codex",
+            #[cfg(feature = "gemini")]
+            "gemini",
+            "agy",
+            #[cfg(feature = "grok-build")]
+            "grok",
+            #[cfg(feature = "opencode")]
+            "opencode",
+            #[cfg(feature = "amp")]
+            "amp",
+            #[cfg(feature = "copilot-cli")]
+            "copilot-cli",
+            #[cfg(feature = "cursor-cli")]
+            "cursor",
+            #[cfg(feature = "qwen")]
+            "qwen",
+            #[cfg(feature = "goose")]
+            "goose",
+        ];
+        let passthrough: Vec<String> = [
+            "--permission-mode",
+            "plan",
+            "--flag=value",
+            "KEY=VALUE",
+            "two words",
+            "quote\"d 'arg'",
+            "--",
+            "after-inner-separator",
+        ]
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect();
+
+        let mut checked: Vec<&str> = Vec::new();
+        let mut unavailable: Vec<(&str, String)> = Vec::new();
+        for name in CLI_AGENTS {
+            let home = tempfile::TempDir::new().expect("create isolated agent home");
+            let work = tempfile::TempDir::new().expect("create isolated workspace");
+            let agent = agent_by_name(name).unwrap_or_else(|| {
+                panic!("agent_by_name({name:?}) must resolve a compiled-in agent")
+            });
+            let config = pinned_launch_config(home.path(), work.path())
+                .passthrough_args(passthrough.clone());
+            let cmd = match agent.prepare_launch(config).await {
+                Ok(cmd) => cmd,
+                // Same environment-gap allowance as the PWD test above, and the
+                // same guard below against it hollowing the test out.
+                Err(error) => {
+                    unavailable.push((name, error.to_string()));
+                    continue;
+                }
+            };
+            let argv: Vec<String> =
+                cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            assert!(
+                argv.windows(passthrough.len()).any(|window| window == passthrough.as_slice()),
+                "{name}: passthrough arguments must reach the argv verbatim, contiguous and \
+                 in order; argv: {argv:?}"
+            );
+            checked.push(name);
+        }
+
+        assert!(
+            checked.contains(&"opencode"),
+            "opencode's prepare_launch needs no installed binary, so it must always be \
+             covered; skipped as unavailable: {unavailable:?}"
         );
     }
 

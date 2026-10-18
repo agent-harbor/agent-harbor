@@ -5,7 +5,7 @@
 //! effective Extra set through the EX12 enablement resolver
 //! (`ah_extras::resolve_enablement`, surfaced on the launch seam as
 //! `ah_cli::agent::extras_launch::resolve_launch_enablement`) — OFF the EX3
-//! `[extras] default` array/floor model — and threads the per-task option map
+//! `[extensions] default` array/floor model — and threads the per-task option map
 //! (EX13) and per-role sets (EX14) into the materialized artifacts.
 //!
 //! This drives the REAL rewired launch functions end-to-end against a real Extra
@@ -125,7 +125,7 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     // A merged `extras` fragment (EX11 key model): all three enabled, plus the
     // admin removal → disabled fail-safe on `figma-bridge` (retains `enabled`,
     // adds `disabled = true` + remediation). This is the fragment the LIVE
-    // resolver reads — NOT an EX3 `[extras] default` array.
+    // resolver reads — NOT an EX3 `[extensions] default` array.
     let merged = serde_json::json!({
         "extras": {
             LIVE: { "enabled": true, "options": { "window": "90d" } },
@@ -149,7 +149,7 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     // ── LIVE resolution off the floor: the EX12 enablement resolver ──────────
     let launch = resolve_launch_enablement(
         &merged,
-        &[], // no file `[extras] default` array — the key model IS the source
+        &[], // no file `[extensions] default` array — the key model IS the source
         &config_core::provenance::Provenance::default(),
         &with,
         &[],

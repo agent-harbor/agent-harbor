@@ -10,7 +10,7 @@
 //! host object's attributes and an interposed create the ones the open
 //! names. Until 2026-10-06 every path query and listing of a workspace
 //! object reported `FILE_ATTRIBUTE_NORMAL` and a copy-up dropped the
-//! object's attributes (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+//! object's attributes (issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`).
 
 use super::windows_links::Session;
 use crate::platform::{O_CREAT, O_DIRECTORY, O_EXCL, O_RDONLY, O_WRONLY};

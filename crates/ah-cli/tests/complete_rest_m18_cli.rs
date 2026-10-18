@@ -302,7 +302,7 @@ async fn reject_structured_prompt(AxumPath(session_id): AxumPath<String>) -> Jso
 ///
 /// This cell previously asserted the opposite — exit 0 with
 /// `rejected: structured_prompt_unavailable` on stdout — which pinned the
-/// defect in `issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`
+/// defect in issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`
 /// rather than the contract: `specs/CLI/README.md` § "General Exit Codes" makes
 /// 0 mean success, and a caller that checked the status believed an
 /// undelivered prompt had been delivered. The assertions are not weaker; they

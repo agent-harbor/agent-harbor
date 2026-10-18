@@ -39,7 +39,9 @@
 //! // while let Some(event) = rx.recv().await { ... }
 //! ```
 
-use ah_hang_diag::{DiagnosticLevel, EscalationStep, LadderEvent, StallConclusion, StallSubject};
+use ah_hang_diag::{
+    BlockedCategory, DiagnosticLevel, EscalationStep, LadderEvent, StallConclusion, StallSubject,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -274,6 +276,58 @@ pub struct StallIncident {
     pub stall_type: String,
 }
 
+/// Something the session did after a stall was concluded, offered to
+/// [`StallIncident::try_confirm`] as evidence that forward progress resumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryAction<'a> {
+    /// A command ended, with its exit code (`None` when it was killed by a
+    /// signal or its status is unknown) and signal.
+    CommandEnded {
+        /// The exit code, when the command exited.
+        exit_code: Option<i32>,
+        /// The terminating signal, when a signal ended it.
+        signal: Option<i32>,
+    },
+    /// A file was written.
+    FileWritten {
+        /// The file.
+        path: &'a str,
+        /// How many bytes were written (0 when the source does not say).
+        bytes_written: u64,
+    },
+}
+
+impl RecoveryAction<'_> {
+    /// Whether this action shows forward progress: a command that **exited
+    /// successfully** (exit code 0, no signal), or a file written. A command
+    /// that failed or was killed — the usual end of a stalled command an
+    /// agent gave up on — resumes nothing.
+    #[must_use]
+    pub fn shows_progress(&self) -> bool {
+        match self {
+            Self::CommandEnded { exit_code, signal } => *exit_code == Some(0) && signal.is_none(),
+            Self::FileWritten { .. } => true,
+        }
+    }
+}
+
+/// The `stall_type` an incident records for a concluded stall's category —
+/// the per-category label the prevented-halts metric's breakdown uses
+/// (`specs/Prevented-Halts-Metric.md`).
+#[must_use]
+pub fn stall_type_for(category: BlockedCategory) -> &'static str {
+    match category {
+        BlockedCategory::Interactive => "interactive",
+        BlockedCategory::DeadlockOrContention => "deadlock",
+        BlockedCategory::Network => "network",
+        BlockedCategory::WaitingForEvent => "waiting_for_event",
+        BlockedCategory::FileIO => "file_io",
+        BlockedCategory::ResourceWait => "resource_wait",
+        BlockedCategory::BusyLoop => "busy_loop",
+        BlockedCategory::Unknown => "unknown",
+    }
+}
+
 impl StallIncident {
     /// Open a new incident with a freshly-minted `intervention_id`.
     #[must_use]
@@ -283,6 +337,27 @@ impl StallIncident {
             intervention_id: format!("intervention-{}", uuid_v4_like()),
             stall_type: stall_type.into(),
         }
+    }
+
+    /// Open the incident a concluded stall starts: the conclusion **is** the
+    /// intervention (the agent is told, with the evidence), so its incident
+    /// is opened when it is concluded, typed by what the command was found
+    /// blocked on.
+    #[must_use]
+    pub fn open_for(session_id: impl Into<String>, conclusion: &StallConclusion) -> Self {
+        Self::open(session_id, stall_type_for(conclusion.category))
+    }
+
+    /// Close the incident if `action` shows forward progress resumed,
+    /// returning the [`AntiHaltingEvent::ResumeConfirmed`] the prevented-halts
+    /// metric counts; `None` (and the incident stays open) otherwise.
+    ///
+    /// Which actions are attributable to the incident at all — the stalled
+    /// command itself, or work the session started after the conclusion — is
+    /// the caller's to decide; this decides whether the action is progress.
+    #[must_use]
+    pub fn try_confirm(&self, action: &RecoveryAction<'_>) -> Option<AntiHaltingEvent> {
+        action.shows_progress().then(|| self.resume_confirmed())
     }
 
     /// Close the incident with a resume-confirmed event: the intervention
@@ -945,6 +1020,61 @@ mod tests {
                 .to_session_event()
                 .is_none()
         );
+    }
+
+    /// `try_confirm` closes an incident only on an action that shows
+    /// progress: a successful exit or a file write — not a failed or killed
+    /// command, which is how an abandoned stall usually ends.
+    #[test]
+    fn try_confirm_requires_forward_progress() {
+        let incident = StallIncident::open("sess-y", stall_type_for(BlockedCategory::Interactive));
+        assert_eq!(incident.stall_type, "interactive");
+        for (action, progress) in [
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: Some(0),
+                    signal: None,
+                },
+                true,
+            ),
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: Some(1),
+                    signal: None,
+                },
+                false,
+            ),
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: None,
+                    signal: Some(9),
+                },
+                false,
+            ),
+            (
+                RecoveryAction::CommandEnded {
+                    exit_code: None,
+                    signal: None,
+                },
+                false,
+            ),
+            (
+                RecoveryAction::FileWritten {
+                    path: "/repo/src/lib.rs",
+                    bytes_written: 12,
+                },
+                true,
+            ),
+        ] {
+            let confirmed = incident.try_confirm(&action);
+            assert_eq!(confirmed.is_some(), progress, "{action:?}");
+            if let Some(AntiHaltingEvent::ResumeConfirmed {
+                intervention_id, ..
+            }) = confirmed
+            {
+                assert_eq!(intervention_id, incident.intervention_id);
+            }
+        }
     }
 
     #[test]

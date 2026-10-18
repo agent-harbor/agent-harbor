@@ -2405,6 +2405,34 @@ pub struct AgentStartArgs {
     #[arg(long = "executor", value_name = "ID")]
     pub executor: Option<String>,
 
+    /// Run on an executor advertising this feature
+    /// (`crate::common_agent_flags::CommonAgentFlags::requires`). Repeatable.
+    #[arg(long = "requires", value_name = "FEATURE[@VERSION_REQ]")]
+    pub requires: Vec<String>,
+
+    /// Start the session on this server instead of this machine: a
+    /// `[servers.<name>]` catalog name or an http(s) URL, resolved as
+    /// `ah login --server` resolves it and authenticated with the session
+    /// `ah login` stored for it (renewed when expired) or the catalog entry's
+    /// API key (Self-Hosted-Fleet.md §3.5). Like `--api-base-url`, which wins
+    /// when both are given, it makes this launch a thin REST client of that
+    /// server.
+    #[arg(long = "server", value_name = "NAME|URL")]
+    pub server: Option<String>,
+
+    /// Attach to the session once the server has created it: in this
+    /// terminal, or with `--split` through the terminal multiplexer, exactly
+    /// as `ah session attach [--split <MODE>]` (Self-Hosted-Fleet.md §3.5).
+    /// Needs a server target (`--server` or `--api-base-url`): a local launch
+    /// already runs in this terminal.
+    #[arg(long = "attach", default_value_t = false)]
+    pub attach: bool,
+
+    /// With `--attach`: place the attachment in the multiplexer (`none` = a
+    /// new window, else a split of the current window).
+    #[arg(long = "split", value_enum, value_name = "MODE")]
+    pub attach_split: Option<crate::session_attach_placement::AttachSplit>,
+
     /// Select this role's system prompt from the registry
     /// ([`crate::role_prompt`]).
     #[arg(long = "role", value_name = "NAME")]
@@ -2720,7 +2748,7 @@ pub struct AgentStartArgs {
 
     /// Add an Extra (by `name` or `name@version`) to the effective set for this
     /// launch. Repeatable. Resolved AFTER the config layers merge, mirroring
-    /// `--auto-answer`: `effective = (layered [extras] default ∪ --with) \
+    /// `--auto-answer`: `effective = (layered [extensions] default ∪ --with) \
     /// --without`. See `specs/Extras.md`.
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
@@ -2778,6 +2806,17 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
+    /// The arguments a direct launcher received after `--`
+    /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
+    /// and in order (`specs/CLI/direct-launchers.md`).
+    ///
+    /// Set programmatically by the launchers, not a CLI flag: `ah agent start`
+    /// keeps its own `--agent-flags`, whose `KEY=VALUE` tokens become agent
+    /// environment variables. A list rather than a joined string so that no
+    /// argument is ever re-split on whitespace or read as `KEY=VALUE`.
+    #[arg(skip)]
+    pub passthrough_args: Vec<String>,
 
     /// Disable AHR session recording (recording is ON by default for launcher commands).
     ///
@@ -3129,7 +3168,7 @@ fn default_allow_kvm() -> bool {
 /// that had egress — and said it for *every* failure, including a missing
 /// `slirp4netns` and a missing agent binary, sending the reader to a
 /// `--allow-network true` that fixes neither
-/// (`issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`).
+/// (issue `2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress`, closed in `2ef5b1a7f4`).
 ///
 /// So the headline names the failure only, and the egress note is added when
 /// the sandbox really had no egress — worded as a fact about the sandbox the
@@ -3587,6 +3626,11 @@ impl AgentStartArgs {
                 self.monitor_bootstrap.as_ref().map(|spec| Some(spec.agent_version.clone()))
             });
         let mut prepared = agent.prepare_launch(config).await?;
+        // This process starts what `prepared` runs (the agent, or its launch
+        // wrapper) — directly, or through the request-capture wrapper below,
+        // which copies the environment and marks its own child: never a
+        // command of the agent's (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`).
+        ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
         if !capture_requested {
             return Ok((prepared, false));
         }
@@ -5605,7 +5649,12 @@ impl AgentStartArgs {
     /// startup in `main.rs`) wins, then the `AH_API_BASE_URL` environment
     /// variable. `None` means this is an ordinary local/VM launch.
     pub(crate) fn direct_remote_base_url(&self) -> Option<String> {
+        // `--api-base-url` wins over every other target source
+        // (Remote-Mode.md §4); `--server <NAME|URL>` (Self-Hosted-Fleet.md
+        // §3.5) names the server otherwise. Either way this launch is a thin
+        // REST client of that server.
         crate::rest_cli::direct_api_base_url_for(&crate::rest_cli::RestTargetArgs::default())
+            .or_else(|| self.server.clone().filter(|server| !server.trim().is_empty()))
     }
 
     // ---------------------------------------------------------------------
@@ -5852,7 +5901,10 @@ impl AgentStartArgs {
             },
             webhooks: vec![],
             fleet: None,
-            requires: Vec::new(),
+            // Self-Hosted-Fleet M4: `--requires` is the task's `requires`,
+            // which the server's placement matches against the features its
+            // connected executors advertised.
+            requires: crate::executor::discovery::parse_required_features(&self.requires)?,
             from_snapshot: None,
             context_files: None,
             task_context_files: None,
@@ -5877,15 +5929,87 @@ impl AgentStartArgs {
     /// `ah_server::ensure_daemon_running` is unreachable from here.
     async fn dispatch_direct_remote(&self, base_url: &str) -> anyhow::Result<CreateTaskResponse> {
         let request = self.build_direct_remote_task_request()?;
+        // Self-Hosted-Fleet M5: `base_url` (a URL, or a `--server` catalog name)
+        // is resolved and authenticated by the resolver every REST-backed
+        // command shares: the session `ah login` stored for it (renewed when
+        // expired), else the catalog entry's API key. An explicit credential in
+        // the environment (`AH_API_KEY`, ...) still wins.
+        let cwd = self.cwd.as_ref().and_then(|cwd| cwd.to_str());
+        let ctx = match crate::config::load_config(cwd, None, None) {
+            Ok(config) => crate::server_access::ServerAccessContext::from_config_result(&config),
+            Err(_) => crate::server_access::ServerAccessContext::discover(),
+        };
         let target = crate::rest_cli::RestTargetArgs::default()
-            .client_for_base_url(base_url)
+            .client_for_server_in(base_url, &ctx)
             .with_context(|| format!("building Direct API REST client for {base_url}"))?;
         target
             .rest_client()
             .create_task(&request)
             .await
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(|e| anyhow::anyhow!("{}", crate::rest_cli::describe_rest_client_error(&e)))
             .with_context(|| format!("creating task on remote server {base_url}"))
+    }
+
+    /// The `--attach` / `--split` rules (Self-Hosted-Fleet M6), checked
+    /// before anything is sent to a server:
+    ///
+    /// - `--split` only places the attachment `--attach` makes;
+    /// - `--attach` needs a server target (`--server` / `--api-base-url`): a
+    ///   local launch already runs in this terminal.
+    ///
+    /// Checked here rather than with clap's `requires`, which counts
+    /// `--attach`'s default (`false`) as present.
+    pub(crate) fn validate_attach_flags(
+        attach: bool,
+        attach_split: Option<crate::session_attach_placement::AttachSplit>,
+        has_server_target: bool,
+    ) -> anyhow::Result<()> {
+        if attach_split.is_some() && !attach {
+            anyhow::bail!("--split places the attachment of --attach; pass --attach too");
+        }
+        if attach && !has_server_target {
+            anyhow::bail!(
+                "--attach needs a server to start the session on (--server <NAME|URL> or \
+                 --api-base-url); a local `ah agent start` already runs in this terminal"
+            );
+        }
+        Ok(())
+    }
+
+    /// `--attach`: hand the session the server just created to
+    /// `ah session attach` — the same command, flags and runtime a user would
+    /// run next, so attaching from here cannot behave differently from
+    /// attaching by hand. Run as a child of this binary in this terminal; it
+    /// receives the server as given (`--server`), never a credential.
+    fn attach_to_created_session(
+        &self,
+        base_url: &str,
+        response: &CreateTaskResponse,
+    ) -> anyhow::Result<()> {
+        let session_id = response
+            .session_ids
+            .first()
+            .context("the server created no session to attach to")?;
+        let ah = std::env::current_exe().context("resolve this ah binary to attach")?;
+        let mut command = std::process::Command::new(ah);
+        command.args(["session", "attach", "--server", base_url]);
+        if let Some(split) = self.attach_split {
+            use clap::ValueEnum as _;
+            let mode = split.to_possible_value().context("every --split mode has a spelling")?;
+            command.args(["--split", mode.get_name()]);
+        }
+        command.args(["--", session_id.as_str()]);
+        let status = command
+            .status()
+            .with_context(|| format!("run `ah session attach` for {session_id}"))?;
+        if !status.success() {
+            anyhow::bail!(
+                "session {session_id} was created on {base_url}, but attaching to it failed \
+                 ({status}); attach later with `ah session attach --server {base_url} \
+                 {session_id}`"
+            );
+        }
+        Ok(())
     }
 
     /// Render the outcome of a Direct API dispatch to stdout.
@@ -5905,11 +6029,11 @@ impl AgentStartArgs {
         } else {
             response.session_ids.join(", ")
         };
+        let session = response.session_ids.first().map(String::as_str).unwrap_or("<session-id>");
         crate::rest_cli::write_stdout_line(format!(
             "Task {} created on {base_url} (sessions: {sessions}). \
-             Attach with: ah --api-base-url {base_url} session attach {}",
+             Attach with: ah session attach --server {base_url} {session}",
             response.task_id,
-            response.session_ids.first().map(String::as_str).unwrap_or("<session-id>")
         ))
     }
 
@@ -6158,10 +6282,17 @@ impl AgentStartArgs {
         // no credential/workspace preparation, no local/VM executor, and no
         // auto-daemonization. This must be the first thing `run()` does so the
         // bypass is structural: nothing below can spawn or consult a daemon.
-        if let Some(base_url) = self.direct_remote_base_url() {
+        // The `--attach` / `--split` rules are checked first, so a refused
+        // combination never creates a session on the server.
+        let direct_remote = self.direct_remote_base_url();
+        Self::validate_attach_flags(self.attach, self.attach_split, direct_remote.is_some())?;
+        if let Some(base_url) = direct_remote {
             launch_preparation.handoff();
             let response = self.dispatch_direct_remote(&base_url).await?;
             self.print_direct_remote_response(&base_url, &response)?;
+            if self.attach {
+                return self.attach_to_created_session(&base_url, &response);
+            }
             return Ok(());
         }
 
@@ -6740,7 +6871,7 @@ impl AgentStartArgs {
         let _sudo_broker_guard = self.arm_sudo_broker(&mut config)?;
 
         // Extras (EX4): resolve the effective Extra set from the layered config
-        // (`[extras] default`) plus the `--with`/`--without` launch flags,
+        // (`[extensions] default`) plus the `--with`/`--without` launch flags,
         // materialize the per-agent artifacts on the local executor, inject the
         // required vault credentials into the child env, and arm teardown for
         // session end. This is a strict no-op when no Extras are configured or
@@ -7585,7 +7716,7 @@ impl AgentStartArgs {
                 // Without this line the sandboxed agent has no route to its
                 // supervisor at all, because the supervisor pair is dropped too
                 // — which is the defect
-                // `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`
+                // issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`
                 // recorded.
                 env_vars.retain(|(key, _)| {
                     key != crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET
@@ -8706,6 +8837,21 @@ impl AgentStartArgs {
         // a role is a typo, and a typo must cost nothing.
         self.resolve_role_prompt()?;
 
+        // `--requires`: a requirement only a server's placement can meet. A
+        // local launch would run here whatever this machine advertises, so it
+        // is refused rather than ignored, and a malformed value is refused
+        // before anything is sent.
+        if !self.requires.is_empty() {
+            crate::executor::discovery::parse_required_features(&self.requires)?;
+            if self.direct_remote_base_url().is_none() {
+                anyhow::bail!(
+                    "--requires places the session on a server's enrolled executor that \
+                     advertises the feature, and this launch has no server: pass \
+                     --server <NAME|URL> or --api-base-url <URL> (or set AH_API_BASE_URL)"
+                );
+            }
+        }
+
         // Validate task executor configuration
         let task_executor_config = self.build_task_executor_config()?;
         match task_executor_config.validate() {
@@ -8927,7 +9073,7 @@ impl AgentStartArgs {
     }
 
     /// Resolve the effective Extra set for this launch from the layered
-    /// `[extras] default` config plus the `--with`/`--without` launch flags,
+    /// `[extensions] default` config plus the `--with`/`--without` launch flags,
     /// **failing closed** (before any vault access) on a withheld / missing /
     /// unresolvable / revoked Extra. Returns the per-scope contributions (for the
     /// trust-tier posture) and the resolved set, or `None` when no Extras are
@@ -8954,7 +9100,7 @@ impl AgentStartArgs {
 
         // Load the merged configuration. Its `extras` subtree is the EX11 key
         // model (`extras.<name>.enabled` / `.disabled` / `.options`) the EX12
-        // resolver reads; the per-scope `[extras] default` array history feeds the
+        // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
         // must not break a launch that uses no Extras.
         let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
@@ -8976,7 +9122,7 @@ impl AgentStartArgs {
             crate::extras_resolve::layered_default_contributions(&config_result.provenance);
 
         // Strict no-op only when there is genuinely nothing to resolve: no
-        // `[extras] default` array at any scope, no merged `extras.<name>.enabled`
+        // `[extensions] default` array at any scope, no merged `extras.<name>.enabled`
         // key, and no `--with`. (A merged `enabled` key alone — e.g. from a
         // database `extras` fragment — is now a live launch, off the floor array.)
         let has_enabled_keys = !enabled_flags(&config_result.resolved_json).is_empty();
@@ -9013,7 +9159,7 @@ impl AgentStartArgs {
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
         // resolver over the merged `extras` fragment (union base +
         // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
-        // routing), with the file `[extras] default` array bridged into the key
+        // routing), with the file `[extensions] default` array bridged into the key
         // model under the monotonic floor.
         let launch = extras_launch::resolve_launch_enablement(
             &config_result.resolved_json,
@@ -9643,6 +9789,12 @@ impl AgentStartArgs {
             .env("AH_MONITORING", if self.no_monitoring { "0" } else { "1" })
             .env("AH_MONITORING_CAPABILITIES", monitoring_capabilities);
 
+        // A direct launcher's arguments after `--` reach the agent's argv as
+        // given. They are deliberately NOT scanned for `KEY=VALUE` below: that
+        // convention belongs to `--agent-flags` alone, and a launcher token such
+        // as `--flag=value` used to be exported as a variable named `--flag`.
+        config = config.passthrough_args(self.passthrough_args.clone());
+
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {
             for flag in flags.split_whitespace() {
@@ -9993,9 +10145,23 @@ impl AgentStartArgs {
             _ => self.model.clone(),
         };
 
-        if let Some(model) = model
-            .filter(|model| !model.trim().is_empty() && model != "default")
-            .or_else(|| ah_agents::native_policy_model(agent_software, &config))
+        let explicit_model = model.filter(|model| !model.trim().is_empty() && model != "default");
+        if config.passthrough_selects_model(agent_software) {
+            // A model chosen after `--` is the operator's word to the agent
+            // itself, so Agent Harbor adds no `--model` of its own: neither the
+            // policy default (`specs/Configuration.md` §"Quality-first model
+            // defaults" — native choices are not displaced) nor an explicit one,
+            // which would put two conflicting model arguments on one argv.
+            if let Some(explicit) = explicit_model {
+                tracing::warn!(
+                    agent = ?agent_software,
+                    ignored_model = %explicit,
+                    "the arguments after `--` choose the model; not passing Agent Harbor's \
+                     --model to the agent"
+                );
+            }
+        } else if let Some(model) =
+            explicit_model.or_else(|| ah_agents::native_policy_model(agent_software, &config))
         {
             config = config.model(model);
         }
@@ -11665,6 +11831,21 @@ impl AgentStartArgs {
             RUNNER_PROTOCOL_VERSION_CURRENT, RegisterRunnerPayload, TaskManagerMessage,
         };
         use ah_domain_types::{AgentActivitySink, AgentActivitySource};
+
+        // This process runs the ACP agent itself (`AcpAgentSession`), in a
+        // process group of the agent's own, which none of the signals that
+        // end this launcher reaches (the executor's retirement of the launch,
+        // the recorder's termination of its PTY child, a hang-up). So a
+        // launcher told to terminate retires the agent's group first:
+        // SIGTERM, a second's grace, SIGKILL (`specs/REST-Service/API.md`
+        // § "Task-level Pause / Resume / Stop"). Installed before the agent is
+        // spawned, so its startup is covered too.
+        if let Err(error) = ah_agents::agent_process_group::retire_agents_on_termination_signals() {
+            tracing::warn!(
+                %error,
+                "Could not install ACP agent retirement on termination signals"
+            );
+        }
 
         let socket_path = self.task_manager_socket.as_ref().unwrap();
         // Use the passed session ID, or generate a new one if not provided

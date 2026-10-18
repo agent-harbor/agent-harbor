@@ -6,7 +6,7 @@
 //! ## Why the suite needs one, and why `worktree` is not enough
 //!
 //! The defect this milestone is about
-//! (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`)
+//! (issue `2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces`, closed in `cbbdd10930`)
 //! is invisible in `worktree` mode: a `git worktree` shares the caller's object
 //! store and refs, so a reviewer's branch is already in the caller's
 //! repository the moment the reviewer commits, whether or not anything

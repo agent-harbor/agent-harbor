@@ -157,9 +157,7 @@ async fn test_bridge_receives_command_start() {
     let (event_tx, mut event_rx) = broadcast::channel(100);
 
     // Start the bridge
-    let config = CommandTraceBridgeConfig {
-        socket_path: socket_path.clone(),
-    };
+    let config = CommandTraceBridgeConfig::new(socket_path.clone());
     let bridge = CommandTraceBridge::start(config, event_tx)
         .await
         .expect("Failed to start bridge");
@@ -219,9 +217,7 @@ async fn test_bridge_receives_command_chunks() {
 
     let (event_tx, mut event_rx) = broadcast::channel(100);
 
-    let config = CommandTraceBridgeConfig {
-        socket_path: socket_path.clone(),
-    };
+    let config = CommandTraceBridgeConfig::new(socket_path.clone());
     let bridge = CommandTraceBridge::start(config, event_tx)
         .await
         .expect("Failed to start bridge");
@@ -271,9 +267,7 @@ async fn test_bridge_handles_multiple_commands() {
 
     let (event_tx, mut event_rx) = broadcast::channel(100);
 
-    let config = CommandTraceBridgeConfig {
-        socket_path: socket_path.clone(),
-    };
+    let config = CommandTraceBridgeConfig::new(socket_path.clone());
     let bridge = CommandTraceBridge::start(config, event_tx)
         .await
         .expect("Failed to start bridge");
@@ -328,9 +322,7 @@ async fn test_bridge_shutdown() {
 
     let (event_tx, _event_rx) = broadcast::channel(100);
 
-    let config = CommandTraceBridgeConfig {
-        socket_path: socket_path.clone(),
-    };
+    let config = CommandTraceBridgeConfig::new(socket_path.clone());
 
     // Start the bridge
     let bridge = CommandTraceBridge::start(config, event_tx)

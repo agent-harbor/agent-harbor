@@ -81,7 +81,7 @@ pub enum ProjectMaterializerError {
         /// Every violation.
         errors: Vec<String>,
     },
-    /// The sandbox a pure operation runs in could not be set up.
+    /// The sandbox an operation runs in could not be set up.
     #[error("cannot run {operation} in the sandbox: {message}")]
     Sandbox {
         /// The operation.

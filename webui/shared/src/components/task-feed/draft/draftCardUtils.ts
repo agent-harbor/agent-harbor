@@ -88,7 +88,7 @@ export const buildDraftTaskRequest = (input: {
    * The per-task Extra overrides assembled from the launch dialog's EX13/EX17
    * Extras toggles. Threaded straight onto {@link CreateTaskRequest.extras} so a
    * task launched with per-task Extras selected carries them to the server. Only
-   * attached when it actually deviates from the layered `[extras] default` set
+   * attached when it actually deviates from the layered `[extensions] default` set
    * (i.e. carries a `with` or `without` entry) — an empty request stays absent so
    * the server falls through to the layered defaults exactly as before.
    */
@@ -138,7 +138,7 @@ export const buildDraftTaskRequest = (input: {
  * Whether a {@link ExtrasRequest} actually carries a per-task override — a `with`
  * selector or a `without` removal. An empty request (the default when no offered
  * Extra deviates from its default) contributes nothing and is left off the
- * task-create request so the server keeps using the layered `[extras] default`.
+ * task-create request so the server keeps using the layered `[extensions] default`.
  */
 export const extrasRequestHasEntries = (
   extras: ExtrasRequest | undefined,

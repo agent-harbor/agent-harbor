@@ -328,7 +328,7 @@ pub fn data_root_for_app_data_dir(gemini_dir: &Path, value: &str) -> PathBuf {
 /// Is this process an `agy` CLI? Matches the executable name or the basename
 /// of `argv[0]` (a process may be started through a launcher that keeps
 /// `argv[0]` but not the executable name).
-fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
+pub(crate) fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
     let is_agy = |value: &std::ffi::OsStr| {
         Path::new(value)
             .file_name()
@@ -337,10 +337,19 @@ fn is_agy_process(name: &std::ffi::OsStr, cmd: &[OsString]) -> bool {
     is_agy(name) || cmd.first().is_some_and(|arg0| is_agy(arg0))
 }
 
+/// Is this process-table entry a process rather than one of its threads? On
+/// Linux, sysinfo lists every thread (`/proc/<pid>/task/<tid>`) as an entry
+/// of its own, with the process's name and arguments, so a multithreaded
+/// `agy` (a Go program) would otherwise be found once per thread, under
+/// thread IDs. Kernel threads are skipped too; they are never `agy`.
+pub(crate) fn is_whole_process(process: &sysinfo::Process) -> bool {
+    process.thread_kind().is_none()
+}
+
 /// Does a process with real user ID `uid` belong to the caller? A process
 /// whose owner is unknown is not the caller's.
 #[cfg(unix)]
-fn is_caller_process(uid: Option<&sysinfo::Uid>) -> bool {
+pub(crate) fn is_caller_process(uid: Option<&sysinfo::Uid>) -> bool {
     // SAFETY: getuid() takes no arguments, cannot fail and has no side effects.
     let caller = unsafe { libc::getuid() };
     uid.is_some_and(|uid| **uid == caller)
@@ -349,7 +358,7 @@ fn is_caller_process(uid: Option<&sysinfo::Uid>) -> bool {
 /// Off Unix the scan does not filter by owner (sysinfo reports a SID there,
 /// not a comparable user ID); the Gemini-home check still applies.
 #[cfg(not(unix))]
-fn is_caller_process(_uid: Option<&sysinfo::Uid>) -> bool {
+pub(crate) fn is_caller_process(_uid: Option<&sysinfo::Uid>) -> bool {
     true
 }
 
@@ -393,6 +402,7 @@ pub fn running_agy_data_roots(gemini_dir: &Path) -> Vec<AgyDataRoot> {
     let candidates: Vec<(Pid, String)> = system
         .processes()
         .iter()
+        .filter(|(_, process)| is_whole_process(process))
         .filter(|(_, process)| is_caller_process(process.user_id()))
         .filter(|(_, process)| is_agy_process(process.name(), process.cmd()))
         .filter_map(|(pid, process)| Some((*pid, app_data_dir_from_args(process.cmd())?)))
@@ -607,6 +617,81 @@ pub fn resolve_agy_source(
     Err(AgySourceError::NotAReference(reference.to_path_buf()))
 }
 
+/// The transcript of a logs directory that every AntiGravity reader uses:
+/// `transcript_full.jsonl` when `exists` accepts it, else the lossy
+/// `transcript.jsonl` when `exists` accepts that, else `None`.
+///
+/// This is the one place the precedence lives. `exists` decides what counts
+/// as present: [`transcript_in_logs_dir`] passes [`Path::is_file`], and the
+/// live recorder passes membership in its symlink-free discovery scan. The
+/// returned path is `logs_dir` joined with the file name, not canonicalized.
+pub fn preferred_transcript_in_logs_dir(
+    logs_dir: &Path,
+    mut exists: impl FnMut(&Path) -> bool,
+) -> Option<PathBuf> {
+    transcript_paths_in_logs_dir(logs_dir)
+        .into_iter()
+        .find(|candidate| exists(candidate))
+}
+
+/// Both transcript paths of a logs directory in reader precedence order:
+/// `transcript_full.jsonl`, then the lossy `transcript.jsonl`. Not
+/// canonicalized and not checked for existence.
+pub fn transcript_paths_in_logs_dir(logs_dir: &Path) -> [PathBuf; 2] {
+    [
+        logs_dir.join(TRANSCRIPT_FULL_FILE_NAME),
+        logs_dir.join(TRANSCRIPT_FILE_NAME),
+    ]
+}
+
+/// Keep one AntiGravity transcript per conversation from a set of discovered
+/// paths, for readers that consume every path they are handed (one watcher
+/// and one event stream per path).
+///
+/// `agy` writes the same steps to `transcript_full.jsonl` and the lossy
+/// `transcript.jsonl`, so consuming both duplicates every step. Per logs
+/// directory this keeps:
+///
+/// 1. the sibling `is_pinned` accepts (the one a reader already consumes),
+///    when `found` contains it. A pinned source is never switched: the other
+///    file's line offsets differ, so a reader that switched would re-emit
+///    every step already forwarded. If the pinned file is not in `found`, the
+///    conversation is dropped from this round rather than switched;
+/// 2. otherwise the [`preferred_transcript_in_logs_dir`] choice among `found`.
+///
+/// Paths that are not AntiGravity transcripts ([`is_agy_transcript_path`])
+/// pass through unchanged, and the relative order of `found` is kept.
+pub fn keep_one_transcript_per_conversation(
+    found: Vec<PathBuf>,
+    is_pinned: impl Fn(&Path) -> bool,
+) -> Vec<PathBuf> {
+    let found_set = found.iter().cloned().collect::<std::collections::HashSet<_>>();
+    found
+        .into_iter()
+        .filter(|path| {
+            if !is_agy_transcript_path(path) {
+                return true;
+            }
+            let Some(logs_dir) = path.parent() else {
+                return true;
+            };
+            let siblings = transcript_paths_in_logs_dir(logs_dir);
+            let kept = match siblings.iter().find(|sibling| is_pinned(sibling)) {
+                Some(pinned) => Some(pinned.clone()),
+                None => preferred_transcript_in_logs_dir(logs_dir, |candidate| {
+                    found_set.contains(candidate)
+                }),
+            };
+            kept.as_deref() == Some(path.as_path())
+        })
+        .collect()
+}
+
+/// Is `path` the lossy `transcript.jsonl` (by file name)?
+pub fn is_lossy_transcript_path(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == TRANSCRIPT_FILE_NAME)
+}
+
 /// Resolve the transcript in a logs directory: `transcript_full.jsonl`, else
 /// the lossy `transcript.jsonl`, else `None`. Shared with directory discovery
 /// so that both report the same file for a conversation.
@@ -614,29 +699,27 @@ pub fn transcript_in_logs_dir(
     logs_dir: &Path,
     options: AgyResolveOptions,
 ) -> Result<Option<FoundTranscript>, AgySourceError> {
-    let full = logs_dir.join(TRANSCRIPT_FULL_FILE_NAME);
-    if full.is_file() {
+    let Some(found) = preferred_transcript_in_logs_dir(logs_dir, Path::is_file) else {
+        return Ok(None);
+    };
+    if !is_lossy_transcript_path(&found) {
         return Ok(Some(FoundTranscript {
-            transcript: canonical_or_self(&full),
+            transcript: canonical_or_self(&found),
             lossy: None,
         }));
     }
-    let lossy = logs_dir.join(TRANSCRIPT_FILE_NAME);
-    if lossy.is_file() {
-        let missing_full = canonical_or_self(logs_dir).join(TRANSCRIPT_FULL_FILE_NAME);
-        let transcript = canonical_or_self(&lossy);
-        if options.require_full {
-            return Err(AgySourceError::FullTranscriptRequired {
-                missing_full,
-                fallback: transcript,
-            });
-        }
-        return Ok(Some(FoundTranscript {
-            transcript,
-            lossy: Some(LossyFallback { missing_full }),
-        }));
+    let missing_full = canonical_or_self(logs_dir).join(TRANSCRIPT_FULL_FILE_NAME);
+    let transcript = canonical_or_self(&found);
+    if options.require_full {
+        return Err(AgySourceError::FullTranscriptRequired {
+            missing_full,
+            fallback: transcript,
+        });
     }
-    Ok(None)
+    Ok(Some(FoundTranscript {
+        transcript,
+        lossy: Some(LossyFallback { missing_full }),
+    }))
 }
 
 /// A transcript found in a logs directory.
@@ -1003,6 +1086,78 @@ mod tests {
             );
             assert!(err.to_string().contains(TRANSCRIPT_FULL_FILE_NAME), "{err}");
         }
+    }
+
+    /// The one precedence rule, independent of what counts as present: the
+    /// live recorder passes its scan, `transcript_in_logs_dir` the filesystem.
+    #[test]
+    fn preferred_transcript_prefers_full_under_any_presence_test() {
+        let logs = Path::new("/r/brain/c/.system_generated/logs");
+        let full = logs.join(TRANSCRIPT_FULL_FILE_NAME);
+        let lossy = logs.join(TRANSCRIPT_FILE_NAME);
+        let pick = |present: &[&PathBuf]| {
+            preferred_transcript_in_logs_dir(logs, |candidate| {
+                present.iter().any(|path| path.as_path() == candidate)
+            })
+        };
+        assert_eq!(pick(&[&full, &lossy]), Some(full.clone()));
+        assert_eq!(pick(&[&lossy]), Some(lossy.clone()));
+        assert_eq!(pick(&[&full]), Some(full.clone()));
+        assert_eq!(pick(&[]), None);
+        assert!(is_lossy_transcript_path(&lossy) && !is_lossy_transcript_path(&full));
+    }
+
+    /// One transcript per conversation for readers that consume every path:
+    /// the full file when both are present, the lossy file alone as the
+    /// fallback, a pinned sibling never switched, other paths untouched.
+    #[test]
+    fn keep_one_transcript_per_conversation_prefers_full_and_honours_pins() {
+        let both = Path::new("/r/brain/a/.system_generated/logs");
+        let lossy_only = Path::new("/r/brain/b/.system_generated/logs");
+        let both_full = both.join(TRANSCRIPT_FULL_FILE_NAME);
+        let both_lossy = both.join(TRANSCRIPT_FILE_NAME);
+        let only_lossy = lossy_only.join(TRANSCRIPT_FILE_NAME);
+        let unrelated = PathBuf::from("/r/brain/a/.system_generated/logs/chunks.jsonl");
+        let found = vec![
+            both_lossy.clone(),
+            unrelated.clone(),
+            both_full.clone(),
+            only_lossy.clone(),
+        ];
+
+        assert_eq!(
+            keep_one_transcript_per_conversation(found.clone(), |_| false),
+            vec![unrelated.clone(), both_full.clone(), only_lossy.clone()],
+        );
+        assert_eq!(
+            keep_one_transcript_per_conversation(found.clone(), |path| path == both_lossy),
+            vec![both_lossy.clone(), unrelated.clone(), only_lossy.clone()],
+            "a pinned lossy transcript must not be switched to the late full one"
+        );
+        assert_eq!(
+            keep_one_transcript_per_conversation(vec![both_lossy.clone()], |path| path
+                == both_full),
+            Vec::<PathBuf>::new(),
+            "a pinned sibling that vanished must not hand the conversation to the other file"
+        );
+        assert_eq!(
+            transcript_paths_in_logs_dir(both),
+            [both_full.clone(), both_lossy.clone()]
+        );
+    }
+
+    /// The session forker (ah-core, which cannot depend on this crate) names
+    /// an AntiGravity fork after the complete transcript: the writer elides
+    /// nothing, so readers must not treat a fork as a lossy fallback.
+    #[test]
+    fn forked_transcript_is_named_after_the_full_transcript() {
+        assert_eq!(
+            ah_core::session_forker::ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME,
+            TRANSCRIPT_FULL_FILE_NAME
+        );
+        let fork = Path::new("/h/.gemini/antigravity-cli/brain/c/.system_generated/logs")
+            .join(ah_core::session_forker::ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME);
+        assert!(is_agy_transcript_path(&fork) && !is_lossy_transcript_path(&fork));
     }
 
     #[test]

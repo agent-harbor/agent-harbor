@@ -27,7 +27,7 @@
 //!
 //! `config-core` already records every key's ordered `(scope, value)` history in
 //! `Provenance::changes` — the same input `ah_extensions::floor` consumes for
-//! `extras.default`. This module reads that and nothing else, so the floor cannot
+//! `extensions.default`. This module reads that and nothing else, so the floor cannot
 //! disagree with `ah config <key> --explain` about who asked for what.
 
 use ah_config_types::policy_floor::{

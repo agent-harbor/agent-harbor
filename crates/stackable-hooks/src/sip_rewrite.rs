@@ -19,6 +19,10 @@ use std::os::raw::c_char;
 use std::path::Path;
 
 /// Environment variable name for the sandbox tools directory.
+const ENV_SANDBOX_TOOLS_DIR_C: &CStr = c"AH_SANDBOX_TOOLS_DIR";
+
+/// [`ENV_SANDBOX_TOOLS_DIR_C`] as a string, for the tests that set it.
+#[cfg(test)]
 const ENV_SANDBOX_TOOLS_DIR: &str = "AH_SANDBOX_TOOLS_DIR";
 
 /// Prefixes for SIP-protected binary directories on macOS.
@@ -44,8 +48,17 @@ pub fn rewrite_sip_path(path: &[u8]) -> Option<CString> {
         return None;
     }
 
-    // Get sandbox-tools directory
-    let tools_dir = std::env::var(ENV_SANDBOX_TOOLS_DIR).ok()?;
+    // Get sandbox-tools directory. Read with the C library's `getenv` — this
+    // runs inside exec hooks, often in a child just forked, where Rust's own
+    // environment lock could be held forever by a thread that no longer
+    // exists (the C library resets its own lock in a forked child).
+    // SAFETY: a NUL-terminated name; the value is copied at once.
+    let raw = unsafe { libc::getenv(ENV_SANDBOX_TOOLS_DIR_C.as_ptr()) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: getenv returned a valid C string.
+    let tools_dir = unsafe { CStr::from_ptr(raw) }.to_str().ok()?.to_owned();
     let tools_path = Path::new(&tools_dir);
 
     // Check if sandbox-tools has this binary

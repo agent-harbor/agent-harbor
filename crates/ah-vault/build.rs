@@ -19,8 +19,8 @@
 //! Also emits the `native_keystore` cfg — true when a platform-native OS keystore
 //! backend is linked: always on macOS (Keychain) and Windows (Credential
 //! Manager), whose store crates are unconditional target dependencies, and
-//! elsewhere only with the `os-keychain-native` feature (Secret Service / kernel
-//! keyutils via the `keyring` meta-crate, which needs libdbus).
+//! on Linux and FreeBSD only with the `os-keychain-native` feature (the Secret
+//! Service store, which needs libdbus; the feature links nothing elsewhere).
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(tpm_backend)");
     println!("cargo:rustc-check-cfg=cfg(native_keystore)");
@@ -29,7 +29,8 @@ fn main() {
         println!("cargo:rustc-cfg=tpm_backend");
     }
     if matches!(target_os.as_str(), "macos" | "windows")
-        || std::env::var("CARGO_FEATURE_OS_KEYCHAIN_NATIVE").is_ok()
+        || (matches!(target_os.as_str(), "linux" | "freebsd")
+            && std::env::var("CARGO_FEATURE_OS_KEYCHAIN_NATIVE").is_ok())
     {
         println!("cargo:rustc-cfg=native_keystore");
     }

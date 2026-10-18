@@ -12,17 +12,31 @@
 //!
 //! Claude Code session files are stored at:
 //! ```text
-//! ~/.claude/projects/<encoded-path>/<session-id>.jsonl
+//! $CLAUDE_CONFIG_DIR/projects/<slug>/<session-id>.jsonl   (CLAUDE_CONFIG_DIR defaults to ~/.claude)
 //! ```
 //!
-//! The path is encoded by replacing `/` with `-`, e.g., `/home/user/project` becomes
-//! `-home-user-project`.
+//! `<slug>` encodes the canonical working directory: every character other
+//! than an ASCII letter or digit becomes `-`, e.g. `/home/user/my.project`
+//! becomes `-home-user-my-project`. The exact rule, including the cap on long
+//! paths, and the installer live in [`super::session_store`].
+//!
+//! Every entry carries a Claude Code `version`, and there is no placeholder
+//! (`specs/Native-Session-Migration.md` R5, trap T10):
+//!
+//! - converters ([`ClaudeCodeSessionWriter::new`]) stamp the version they were
+//!   given: the installed `claude --version` ([`super::installed_version`]) or
+//!   an explicit `--target-version`;
+//! - the time-travel forker ([`ClaudeCodeSessionWriter::for_forks`]) stamps
+//!   the version recorded in the session it forks
+//!   ([`SessionMetadata::agent_version`]), else the version of the Claude Code
+//!   the fork launches, and refuses to write when neither is known.
 //!
 //! # Entry Types
 //!
 //! - **User messages**: `type: "user"` with `message.role: "user"` and string content
-//! - **Assistant messages**: `type: "assistant"` with `message.role: "assistant"` and
-//!   content array containing text blocks and/or tool_use blocks
+//! - **Assistant messages**: `type: "assistant"` with `message.role: "assistant"`,
+//!   content array containing text blocks and/or tool_use blocks, and always a
+//!   `message.model` (see [`SYNTHETIC_MODEL`])
 //! - **Tool use**: Part of assistant message content as `{"type": "tool_use", "id": "toolu_...", ...}`
 //! - **Tool result**: User message with content array containing `{"type": "tool_result", ...}`
 //!
@@ -39,6 +53,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
 /// MIME type for JSONL files.
@@ -47,11 +62,31 @@ const JSONL_MIME_TYPE: &str = "application/x-jsonlines";
 /// File extension for Claude Code session files.
 const FILE_EXTENSION: &str = "jsonl";
 
-/// Default Claude Code version string used when version is unknown.
-const DEFAULT_VERSION: &str = "1.0.0";
-
 /// User type for external users (the default for Claude Code sessions).
 const USER_TYPE_EXTERNAL: &str = "external";
+
+/// The `message.model` stamped on an assistant record whose source names no
+/// model (an AntiGravity transcript, for one, records none).
+///
+/// Every assistant record carries a `message.model`: Claude Code 2.1.195
+/// hangs forever resuming a session in which an assistant record lacks one
+/// (2.1.272 and 2.1.300 do not), and adding just the field fixes it. When the
+/// source names a model, that model is kept; when it names none, this is the
+/// value Claude Code itself stamps on the assistant messages it creates
+/// without a model (its constant for them, compared against throughout its
+/// bundle, e.g. `message.model === "<synthetic>"`). A real model name is
+/// never invented. Claude Code leaves such records out of its token-usage and
+/// served-model bookkeeping, which suits a converted turn: it carries no
+/// usage, and no model of Claude Code's served it.
+pub const SYNTHETIC_MODEL: &str = "<synthetic>";
+
+/// The `message.model` for an assistant record: the source's model, else
+/// [`SYNTHETIC_MODEL`]. An empty or blank model counts as none.
+fn assistant_model(model: Option<String>) -> String {
+    model
+        .filter(|model| !model.trim().is_empty())
+        .unwrap_or_else(|| SYNTHETIC_MODEL.to_string())
+}
 
 /// Claude Code session entry representing a single line in the JSONL file.
 ///
@@ -179,7 +214,8 @@ impl ClaudeSessionEntry {
     /// * `version` - Claude Code version string
     /// * `git_branch` - Optional git branch name
     /// * `parent_uuid` - UUID of the parent entry
-    /// * `model` - Optional model identifier
+    /// * `model` - The source's model identifier; `None` (or blank) stamps
+    ///   [`SYNTHETIC_MODEL`], so `message.model` is always present
     ///
     /// # Returns
     ///
@@ -207,7 +243,7 @@ impl ClaudeSessionEntry {
                 content: ClaudeContent::Blocks(vec![ClaudeContentBlock::Text { text: content }]),
                 id: Some(format!("msg_{}", Uuid::new_v4())),
                 message_type: Some("message".to_string()),
-                model,
+                model: Some(assistant_model(model)),
             },
             uuid: Uuid::new_v4().to_string(),
             timestamp: format_timestamp(Utc::now()),
@@ -228,7 +264,8 @@ impl ClaudeSessionEntry {
     /// * `version` - Claude Code version string
     /// * `git_branch` - Optional git branch name
     /// * `parent_uuid` - UUID of the parent entry
-    /// * `model` - Optional model identifier
+    /// * `model` - The source's model identifier; `None` (or blank) stamps
+    ///   [`SYNTHETIC_MODEL`], so `message.model` is always present
     ///
     /// # Returns
     ///
@@ -263,7 +300,7 @@ impl ClaudeSessionEntry {
                 }]),
                 id: Some(format!("msg_{}", Uuid::new_v4())),
                 message_type: Some("message".to_string()),
-                model,
+                model: Some(assistant_model(model)),
             },
             uuid: Uuid::new_v4().to_string(),
             timestamp: format_timestamp(Utc::now()),
@@ -348,7 +385,9 @@ pub struct ClaudeMessage {
     #[serde(rename = "type")]
     pub message_type: Option<String>,
 
-    /// Model identifier for assistant messages
+    /// Model identifier for assistant messages. The writer always sets it on
+    /// the assistant records it creates ([`SYNTHETIC_MODEL`] when the source
+    /// names none); it stays optional for the records it reads back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -465,13 +504,9 @@ fn format_timestamp(dt: DateTime<Utc>) -> String {
 ///
 /// The encoded path string suitable for use in a directory name.
 fn encode_project_path(path: &Path) -> String {
-    // Claude Code's bD() function: A.replace(/[^a-zA-Z0-9]/g, "-")
-    // Replaces ALL non-alphanumeric characters with '-', not just path separators.
-    let path_str = path.to_string_lossy();
-    path_str
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
+    // Claude Code's `A.replace(/[^a-zA-Z0-9]/g, "-")`, capped at 200
+    // characters plus a hash; one implementation for the whole workspace.
+    super::session_store::claude_project_slug(path)
 }
 
 /// Generate a tool use ID in the Claude format.
@@ -506,13 +541,73 @@ fn generate_tool_id() -> String {
 /// ```
 #[derive(Debug, Clone)]
 pub struct ClaudeCodeSessionWriter {
-    /// Claude Code version string for session entries.
-    version: String,
+    /// Where the `version` stamped on every entry comes from.
+    version: VersionStamp,
 }
 
-impl Default for ClaudeCodeSessionWriter {
-    fn default() -> Self {
-        Self::new(DEFAULT_VERSION.to_string())
+/// Where a [`ClaudeCodeSessionWriter`] gets the Claude Code `version` it
+/// stamps. There is deliberately no default version.
+#[derive(Debug, Clone)]
+enum VersionStamp {
+    /// A version the caller resolved (`--target-version`, or the installed
+    /// `claude --version` the CLI probed).
+    Fixed(String),
+    /// A fork: the forked session's recorded version, else the installed
+    /// Claude Code's.
+    Inherited(Arc<InstalledVersion>),
+}
+
+/// A function that reports the installed Claude Code version.
+type InstalledVersionProbe = dyn Fn() -> Result<String, String> + Send + Sync;
+
+/// The installed Claude Code version, asked for at most once successfully per
+/// writer, and only when a forked session records no version of its own. A
+/// failed probe is not cached, so a fork after `claude` is installed works.
+struct InstalledVersion {
+    probe: Box<InstalledVersionProbe>,
+    cached: OnceLock<String>,
+}
+
+impl std::fmt::Debug for InstalledVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstalledVersion").field("cached", &self.cached.get()).finish()
+    }
+}
+
+impl InstalledVersion {
+    fn get(&self) -> Result<String, String> {
+        if let Some(version) = self.cached.get() {
+            return Ok(version.clone());
+        }
+        let version = (self.probe)()?;
+        Ok(self.cached.get_or_init(|| version).clone())
+    }
+}
+
+impl VersionStamp {
+    /// The version for a session whose metadata is `metadata` (`None` when
+    /// the writer has no metadata, as when a message is injected into an
+    /// empty session).
+    fn resolve(&self, metadata: Option<&SessionMetadata>) -> AhResult<String> {
+        match self {
+            Self::Fixed(version) => Ok(version.clone()),
+            Self::Inherited(installed) => {
+                if let Some(recorded) = metadata
+                    .and_then(|metadata| metadata.agent_version.as_deref())
+                    .map(str::trim)
+                    .filter(|version| !version.is_empty())
+                {
+                    return Ok(recorded.to_string());
+                }
+                installed.get().map_err(|cause| {
+                    ah_core::Error::generic(format!(
+                        "cannot stamp a Claude Code version on the forked session: the session \
+                         being forked records none, and the installed Claude Code version is \
+                         unknown ({cause})"
+                    ))
+                })
+            }
+        }
     }
 }
 
@@ -531,7 +626,41 @@ impl ClaudeCodeSessionWriter {
     /// let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
     /// ```
     pub fn new(version: String) -> Self {
-        Self { version }
+        Self {
+            version: VersionStamp::Fixed(version),
+        }
+    }
+
+    /// The writer the time-travel forker registers
+    /// ([`crate::register_production_session_writers`]).
+    ///
+    /// A fork continues an existing Claude Code session, so each generated
+    /// file is stamped with the version that session recorded
+    /// ([`SessionMetadata::agent_version`]). When it recorded none, the file
+    /// is stamped with the version of the Claude Code the fork launches (the
+    /// binary `ClaudeAgent` resolves: `AH_CLAUDE_BINARY`, a user-local
+    /// install, then `PATH`), which is the one that reads it. When that cannot
+    /// be determined either, generating fails with an error saying so; no
+    /// placeholder is ever stamped (`specs/Native-Session-Migration.md` R5).
+    pub fn for_forks() -> Self {
+        Self::for_forks_with_installed_version(|| {
+            super::installed_version::launch_claude_version_blocking()
+                .map(|(_, version)| version)
+                .map_err(|err| err.to_string())
+        })
+    }
+
+    /// [`Self::for_forks`] with the installed-version lookup supplied, for
+    /// callers (and tests) that already know how to ask for it.
+    pub fn for_forks_with_installed_version(
+        probe: impl Fn() -> Result<String, String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            version: VersionStamp::Inherited(Arc::new(InstalledVersion {
+                probe: Box::new(probe),
+                cached: OnceLock::new(),
+            })),
+        }
     }
 
     /// Serialize session entries to JSONL bytes.
@@ -618,6 +747,7 @@ impl ClaudeCodeSessionWriter {
         timeline: &ObservedEventTimeline,
         up_to_event_index: usize,
         session_metadata: &SessionMetadata,
+        version: &str,
     ) -> Vec<ClaudeSessionEntry> {
         let mut entries: Vec<ClaudeSessionEntry> = Vec::new();
 
@@ -625,7 +755,7 @@ impl ClaudeCodeSessionWriter {
             let parent_uuid = entries.last().map(|e| e.uuid.clone());
             let session_id = session_metadata.session_id.clone();
             let cwd = session_metadata.cwd.to_string_lossy().to_string();
-            let version = self.version.clone();
+            let version = version.to_string();
             let git_branch = session_metadata.git_branch.clone();
             let model = session_metadata.model.clone();
 
@@ -722,7 +852,7 @@ impl ClaudeCodeSessionWriter {
             let last_uuid = entries.last().map(|e| e.uuid.clone());
             let session_id = session_metadata.session_id.clone();
             let cwd = session_metadata.cwd.to_string_lossy().to_string();
-            let version = self.version.clone();
+            let version = version.to_string();
             let git_branch = session_metadata.git_branch.clone();
 
             for (i, tool_id) in dangling_tool_ids.into_iter().enumerate() {
@@ -828,8 +958,10 @@ impl AgentSessionWriter for ClaudeCodeSessionWriter {
             )));
         }
 
-        // Convert observed events to session entries
-        let entries = self.events_to_entries(timeline, up_to_event_index, session_metadata);
+        // Every entry carries the same version (see `VersionStamp`).
+        let version = self.version.resolve(Some(session_metadata))?;
+        let entries =
+            self.events_to_entries(timeline, up_to_event_index, session_metadata, &version);
 
         // Serialize to JSONL
         let bytes = self.entries_to_jsonl(entries.iter()).map_err(|e| {
@@ -895,27 +1027,25 @@ impl AgentSessionWriter for ClaudeCodeSessionWriter {
         })?;
 
         // Get parent UUID and session context from the last entry
-        let (parent_uuid, session_id, cwd, version, git_branch) = existing_entries
-            .last()
-            .map(|e| {
-                (
-                    Some(e.uuid.clone()),
-                    e.session_id.clone(),
-                    e.cwd.clone(),
-                    e.version.clone(),
-                    e.git_branch.clone(),
-                )
-            })
-            .unwrap_or_else(|| {
-                // If empty, create default context
-                (
-                    None,
-                    Uuid::new_v4().to_string(),
-                    ".".to_string(),
-                    self.version.clone(),
-                    None,
-                )
-            });
+        let (parent_uuid, session_id, cwd, version, git_branch) = match existing_entries.last() {
+            Some(e) => (
+                Some(e.uuid.clone()),
+                e.session_id.clone(),
+                e.cwd.clone(),
+                e.version.clone(),
+                e.git_branch.clone(),
+            ),
+            // An empty session has no context to continue: a fresh one, with
+            // the writer's version (a fork's comes from the installed Claude
+            // Code, since there is no forked entry to read it from).
+            None => (
+                None,
+                Uuid::new_v4().to_string(),
+                ".".to_string(),
+                self.version.resolve(None)?,
+                None,
+            ),
+        };
 
         // Create a user message entry
         let entry = ClaudeSessionEntry::user_message(
@@ -1445,20 +1575,16 @@ mod tests {
         assert_eq!(writer.agent_type(), AgentType::ClaudeCode);
     }
 
-    /// Test Default implementation.
-    #[test]
-    fn test_default() {
-        let writer: ClaudeCodeSessionWriter = Default::default();
-        assert_eq!(writer.agent_type(), AgentType::ClaudeCode);
-    }
-
     /// Test Clone implementation.
     #[test]
     fn test_clone() {
         let writer1 = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let writer2 = writer1.clone();
         assert_eq!(writer1.agent_type(), writer2.agent_type());
-        assert_eq!(writer1.version, writer2.version);
+        assert!(matches!(
+            (&writer1.version, &writer2.version),
+            (VersionStamp::Fixed(a), VersionStamp::Fixed(b)) if a == b && a == "2.0.15"
+        ));
     }
 
     /// Test ClaudeSessionEntry serialization round-trip.
@@ -1970,5 +2096,219 @@ mod tests {
         // Verify the result can be serialized to valid JSONL
         let jsonl = writer.entries_to_jsonl(entries.iter()).expect("Should serialize");
         assert!(!jsonl.is_empty());
+    }
+
+    // -- Version stamping without a placeholder (Native-Session-Migration R5) --
+
+    /// Every entry's `version` in generated JSONL.
+    fn stamped_versions(bytes: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("JSONL line");
+                value["version"].as_str().expect("every entry carries a version").to_string()
+            })
+            .collect()
+    }
+
+    /// A fork writer whose installed-version lookup answers `answer` and
+    /// counts how often it was asked.
+    fn fork_writer(
+        answer: Result<&'static str, &'static str>,
+    ) -> (ClaudeCodeSessionWriter, Arc<std::sync::atomic::AtomicUsize>) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = calls.clone();
+        let writer = ClaudeCodeSessionWriter::for_forks_with_installed_version(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            answer.map(str::to_string).map_err(str::to_string)
+        });
+        (writer, calls)
+    }
+
+    #[test]
+    fn a_fork_is_stamped_with_the_version_its_source_session_recorded() {
+        let (writer, calls) = fork_writer(Ok("9.9.9"));
+        let mut timeline = create_test_timeline();
+        timeline.session = timeline.session.clone().with_agent_version("2.1.42");
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        let versions = stamped_versions(&content.bytes);
+        assert!(!versions.is_empty());
+        assert!(versions.iter().all(|v| v == "2.1.42"), "{versions:?}");
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the installed claude is not asked when the source records a version"
+        );
+    }
+
+    #[test]
+    fn a_fork_without_a_recorded_version_gets_the_installed_one_asked_once() {
+        let (writer, calls) = fork_writer(Ok("2.1.300"));
+        let timeline = create_test_timeline();
+        assert_eq!(timeline.session.agent_version, None);
+        for _ in 0..2 {
+            let content = writer
+                .generate_session_file(&timeline, timeline.len(), &timeline.session)
+                .expect("generate");
+            let versions = stamped_versions(&content.bytes);
+            assert!(!versions.is_empty());
+            assert!(versions.iter().all(|v| v == "2.1.300"), "{versions:?}");
+        }
+        // A blank recorded version counts as none.
+        let mut blank = timeline.clone();
+        blank.session.agent_version = Some("  ".to_string());
+        let content = writer
+            .generate_session_file(&blank, blank.len(), &blank.session)
+            .expect("generate");
+        assert!(stamped_versions(&content.bytes).iter().all(|v| v == "2.1.300"));
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the installed version is cached by the writer"
+        );
+    }
+
+    #[test]
+    fn a_fork_with_no_version_anywhere_is_refused_and_never_stamps_a_placeholder() {
+        let (writer, calls) = fork_writer(Err("`claude` was not found on PATH"));
+        let timeline = create_test_timeline();
+        let err = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect_err("no version to stamp");
+        let message = err.to_string();
+        assert!(message.contains("records none"), "{message}");
+        assert!(message.contains("not found on PATH"), "{message}");
+        // Injecting into an empty session needs a version too.
+        let mut empty = SessionFileContent::with_auto_checksum(Vec::new(), JSONL_MIME_TYPE);
+        assert!(writer.inject_message(&mut empty, "hello").is_err());
+        assert!(empty.bytes.is_empty(), "nothing was written");
+        // A failure is not cached: each attempt asks again.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn an_injected_turn_keeps_the_forked_version() {
+        let (writer, calls) = fork_writer(Ok("2.1.300"));
+        let mut timeline = create_test_timeline();
+        timeline.session.agent_version = Some("2.1.42".to_string());
+        let mut content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate");
+        writer.inject_message(&mut content, "continue").expect("inject");
+        let versions = stamped_versions(&content.bytes);
+        assert!(versions.iter().all(|v| v == "2.1.42"), "{versions:?}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        // Into an empty session (a fork at event 0) the installed version
+        // goes, as there is no forked entry to read one from.
+        let mut empty = SessionFileContent::with_auto_checksum(Vec::new(), JSONL_MIME_TYPE);
+        writer.inject_message(&mut empty, "first").expect("inject into empty");
+        assert_eq!(stamped_versions(&empty.bytes), vec!["2.1.300".to_string()]);
+    }
+
+    // -- `message.model` on every assistant record (Native-Session-Migration R5) --
+
+    /// `(type, message.model)` of every entry in generated JSONL.
+    fn stamped_models(bytes: &[u8]) -> Vec<(String, Option<String>)> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).expect("JSONL line");
+                (
+                    value["type"].as_str().expect("every entry has a type").to_string(),
+                    value["message"]["model"].as_str().map(str::to_string),
+                )
+            })
+            .collect()
+    }
+
+    /// Generated JSONL for the test timeline with `model` as the source's.
+    fn generated_with_model(model: Option<&str>) -> Vec<u8> {
+        let writer = ClaudeCodeSessionWriter::new("2.1.195".to_string());
+        let mut timeline = create_test_timeline();
+        timeline.session.model = model.map(str::to_string);
+        writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate")
+            .bytes
+    }
+
+    #[test]
+    fn assistant_records_keep_the_model_the_source_names() {
+        let models = stamped_models(&generated_with_model(Some("gemini-3-pro")));
+        let assistant: Vec<_> = models.iter().filter(|(kind, _)| kind == "assistant").collect();
+        assert!(
+            assistant.len() >= 2,
+            "vacuity guard: a text and a tool_use assistant record: {models:?}"
+        );
+        assert!(
+            assistant.iter().all(|(_, model)| model.as_deref() == Some("gemini-3-pro")),
+            "{models:?}"
+        );
+    }
+
+    /// Claude Code 2.1.195 hangs resuming a session with an assistant record
+    /// that lacks `message.model`, so a source without a model (AntiGravity)
+    /// gets Claude Code's own model-less marker, never a missing field and
+    /// never an invented model name.
+    #[test]
+    fn assistant_records_without_a_source_model_get_the_synthetic_marker() {
+        assert_eq!(SYNTHETIC_MODEL, "<synthetic>");
+        for source in [None, Some(""), Some("   ")] {
+            let bytes = generated_with_model(source);
+            let models = stamped_models(&bytes);
+            let assistant: Vec<_> = models.iter().filter(|(kind, _)| kind == "assistant").collect();
+            assert!(assistant.len() >= 2, "vacuity guard: {models:?}");
+            assert!(
+                assistant.iter().all(|(_, model)| model.as_deref() == Some(SYNTHETIC_MODEL)),
+                "{source:?}: {models:?}"
+            );
+            // User records (prompts and tool results) carry no model, as in
+            // Claude Code's own files.
+            assert!(
+                models
+                    .iter()
+                    .filter(|(kind, _)| kind == "user")
+                    .all(|(_, model)| model.is_none()),
+                "{source:?}: {models:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&bytes)
+                    .lines()
+                    .filter(|line| line.contains("\"type\":\"assistant\""))
+                    .all(|line| line.contains("\"model\":\"<synthetic>\"")),
+                "the field is serialized, not just defaulted on read"
+            );
+        }
+    }
+
+    #[test]
+    fn the_assistant_constructors_always_set_a_model() {
+        let text = ClaudeSessionEntry::assistant_message(
+            "hi".to_string(),
+            "s".to_string(),
+            "/w".to_string(),
+            "2.1.195".to_string(),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(text.message.model.as_deref(), Some(SYNTHETIC_MODEL));
+        let tool = ClaudeSessionEntry::tool_use(
+            "Read".to_string(),
+            "toolu_1".to_string(),
+            serde_json::json!({}),
+            "s".to_string(),
+            "/w".to_string(),
+            "2.1.195".to_string(),
+            None,
+            None,
+            Some("claude-opus-4-6".to_string()),
+        );
+        assert_eq!(tool.message.model.as_deref(), Some("claude-opus-4-6"));
     }
 }

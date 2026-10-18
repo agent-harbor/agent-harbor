@@ -319,6 +319,10 @@ impl AgentExecutor for QwenAgent {
             }
         }
 
+        // The operator's arguments after `--`, verbatim. The prompt travels as
+        // an option value, so their relative order is immaterial.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
+
         debug!("Qwen command prepared successfully");
         Ok(cmd)
     }
@@ -453,6 +457,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 

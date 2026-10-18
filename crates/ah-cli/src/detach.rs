@@ -638,7 +638,7 @@ pub struct DetachableWork {
     /// telling the caller its work landed in the original working copy, the
     /// opposite of what happened — and `ah session diff` diffed that untouched
     /// checkout
-    /// (`issues/2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session.md`).
+    /// (issue `2026-10-07-session-show-reports-the-live-checkout-for-a-branch-session`, fixed in `842444bfe7`).
     pub branch: Option<String>,
     /// Where the agent's own final message is in the detached log, for a
     /// direct agent launch whose output has a readable one; `None` for every
@@ -1671,7 +1671,7 @@ mod tests {
     /// The innermost process's report is the one taken, causes and all, from
     /// both shapes `ah` prints, and coloured log lines around it neither start
     /// nor extend it. The sample is the measured log of a failed launch
-    /// (`issues/2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log.md`).
+    /// (issue `2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log`, fixed in `2466217bd8`).
     #[test]
     fn the_first_recorded_error_report_is_the_deepest_cause() {
         let log = "\u{1b}[2m2026-10-07T12:15:57Z\u{1b}[0m DEBUG ah_tui::record: Spawned command\n\
@@ -1834,7 +1834,7 @@ mod tests {
     /// down: a recorded terminal (CRLF, colour, the terminal reset the recorder
     /// writes on exit), earlier `codex` sections, tool output between them, and
     /// the final message closed by `tokens used`
-    /// (`issues/2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion.org`).
+    /// (issue `2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion`, fixed in `5fce08c08c`).
     const CODEX_EXEC_LOG: &str = "OpenAI Codex v0.159.2\r\n--------\r\n\
         workdir: /tmp/work\r\n--------\r\n\
         \u{1b}[36muser\u{1b}[0m\r\n# Task: fix two fixtures\r\n\r\n\

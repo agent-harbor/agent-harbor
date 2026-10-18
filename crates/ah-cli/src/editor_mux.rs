@@ -8,7 +8,7 @@
 //! editor/client process rooted at the selected branch workspace.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use ah_mux_core::{CommandOptions, Multiplexer, SplitDirection, WindowOptions};
 use ah_tui::click_to_open::EditorPlacement;
@@ -172,44 +172,15 @@ pub fn detect_editor_mux_host() -> EditorMuxHost {
 
 fn open_tmux(cwd: &Path, title: &str, command_line: &str) -> Result<()> {
     let mux: Box<dyn Multiplexer + Send + Sync> =
-        if let Some((socket, session)) = current_tmux_target()? {
-            Box::new(ah_mux::TmuxMultiplexer::with_socket_and_existing_session(
-                socket, session,
-            ))
-        } else {
-            Box::new(ah_mux::multiplexer_by_name("tmux").context("creating tmux mux adapter")?)
+        match ah_mux::TmuxMultiplexer::for_current_client()
+            .map_err(|err| anyhow::anyhow!("detecting current tmux session: {err}"))?
+        {
+            Some(current) => Box::new(current),
+            None => {
+                Box::new(ah_mux::multiplexer_by_name("tmux").context("creating tmux mux adapter")?)
+            }
         };
     open_window(&*mux, cwd, title, command_line)
-}
-
-fn current_tmux_target() -> Result<Option<(String, String)>> {
-    let Some(tmux) = std::env::var("TMUX").ok() else {
-        return Ok(None);
-    };
-    let socket = tmux
-        .split(',')
-        .next()
-        .and_then(|path| std::path::Path::new(path).file_name())
-        .and_then(|name| name.to_str())
-        .map(ToOwned::to_owned)
-        .context("TMUX did not contain a socket name")?;
-    let output = Command::new("tmux")
-        .args(["display-message", "-p", "#S"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .context("detecting current tmux session")?;
-    if !output.status.success() {
-        bail!(
-            "tmux display-message failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let session = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if session.is_empty() {
-        bail!("tmux display-message returned an empty session name");
-    }
-    Ok(Some((socket, session)))
 }
 
 fn open_with_mux(host: &str, cwd: &Path, title: &str, command_line: &str) -> Result<()> {

@@ -1,0 +1,87 @@
+#+TITLE: About 200 test and library call sites run git with the caller's GIT_DIR, so a run from a hook or a bisect acts on the real repository
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ 38079acad (`agents`)
+  :area: every `Command::new("git")` outside `ah_repo::test_helpers` that does not remove the repository-locating variables; `crates/*/tests/`, `tests/e2e-tests/`, `tests/unified-e2e/`, `tests/ide-e2e/`, and the library modules listed below
+  :END:
+
+* Observed
+
+  During a =git bisect run= of this checkout (reported by the agent running it), test fixtures that create their own
+  repositories in temporary directories ran =git init= / =git commit= with the
+  =GIT_DIR= the bisect environment carried. Git then operated on the real
+  repository instead: it was re-initialized without a work tree and its shared
+  =.git/config= was left with =core.bare=true=.
+
+  Git exports these variables to the processes it starts — hooks run with
+  =GIT_DIR= (and =GIT_INDEX_FILE= in =pre-commit=) — and they take precedence over
+  the working directory and =-C= (git(1), "ENVIRONMENT VARIABLES" -> "The Git
+  Repository", <https://git-scm.com/docs/git#_the_git_repository>).
+
+  The shared fixtures are fixed in the same change that records this issue:
+  =ah_repo::test_helpers= (=std_git_command=, =git_command=) and
+  =ah_repo::test_helpers::multi_repo::WorkspaceFixture::git= now remove
+  =REPOSITORY_LOCATING_GIT_ENV= through =isolate_from_ambient_repository=, with the
+  regression test
+  =test_helpers::tests::fixtures_ignore_an_inherited_repository_environment=; and
+  =scripts/rust-test-binary-env.sh=, which every =just test-*= recipe runs nextest
+  through, unsets the same variables. What remains:
+
+  #+begin_example
+  $ git grep -lE 'Command::new\("git"\)' -- crates tests \
+      | xargs grep -L 'env_remove("GIT_DIR")' | grep -v crates/ah-repo/src/test_helpers | wc -l
+  201
+  #+end_example
+
+  By area: =crates/ah-cli= 66, =tests/e2e-tests= 42, =crates/ah-rest-server= 29,
+  =tests/unified-e2e= 8, =tests/ide-e2e= 8, =crates/ah-starting-point= 7,
+  =crates/ah-workspace-delta= 6, others 35. 152 of the files are under a =tests/= directory; 49 are
+  under =src/= (some only in their =#[cfg(test)]= modules), among them
+  =ah-cli/src/agent/start.rs=, =ah-cli/src/review/{merge,conflict,subject,cleanup}.rs=,
+  =ah-rest-server/src/{session_git,executor,auto_snapshot,workspace_feed}.rs=,
+  =ah-git-materializer/src/git.rs=, =ah-fs-snapshots/src/git.rs= and
+  =ah-local-db/src/session_git_state.rs=.
+
+  Precedent for doing it per call: =ah-core/src/workspace_source.rs= =git_stdout=,
+  =ah-core/src/repository_isolation.rs= =git=, =ah-vm-recipe/src/{git_seed,docker}.rs=.
+
+* Expected
+
+  Not specified. Proposed: a test that builds its own repository runs Git against
+  that repository only, whatever environment the test process inherited; and a
+  library that runs Git on a path it was given runs it on that path. The tests can
+  then be run from a hook, a =git bisect run= script or any wrapper that exports
+  =GIT_DIR= without touching the developer's checkout.
+
+* Evidence
+
+  - The regression test above, with the scrub removed from
+    =isolate_from_ambient_repository=, fails with
+    =GIT_DIR alone: a fixture wrote into the repository named by the inherited environment=
+    (the sentinel repository's =.git/config= changes).
+  - The remaining-call-site count is the command quoted under Observed.
+  - The =just= wrapper covers test runs started through =just=; a direct
+    =cargo nextest run= / =cargo test= still exports the caller's environment to
+    the tests, and production =ah= invoked from a Git hook (the developer's agent
+    hooks run =ah=) is not covered by it at all. *Inferred*, not reproduced: no
+    production misbehaviour was observed.
+
+* Suggested direction
+
+  Route test Git invocations through the =ah_repo::test_helpers= builders (or call
+  =isolate_from_ambient_repository= on the command) instead of bare
+  =Command::new("git")=, crate by crate, starting with the files that run
+  =git init=, =commit= or =config= (154 of the 201 contain an ="init"= argument).
+  For library code the variables are sometimes meaningful (an =ah= command run
+  inside a worktree a user selected with =GIT_DIR=), so each site needs a decision,
+  not a blanket scrub; a clippy =disallowed_methods= entry for
+  =std::process::Command::new= with "git" is not expressible, so a grep-based lint
+  in =prek= is the cheaper guard.
+
+* Related
+
+  - =crates/ah-repo/src/test_helpers.rs= =REPOSITORY_LOCATING_GIT_ENV=.
+  - =scripts/rust-test-binary-env.sh=.

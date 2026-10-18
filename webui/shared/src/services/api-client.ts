@@ -376,7 +376,7 @@ export interface ApiClient {
   readonly getExtra: (name: string) => Effect.Effect<ExtraInfo, Error>;
 
   /**
-   * Adds an Extra to the `[extras] default` set at the chosen scope.
+   * Adds an Extra to the `[extensions] default` set at the chosen scope.
    *
    * @param request - The Extra reference plus optional scope/source
    * @returns Effect that yields the mutation result
@@ -384,7 +384,7 @@ export interface ApiClient {
   readonly addExtra: (request: AddExtraRequest) => Effect.Effect<ExtrasMutationResponse, Error>;
 
   /**
-   * Removes an Extra from the `[extras] default` set at the chosen scope.
+   * Removes an Extra from the `[extensions] default` set at the chosen scope.
    *
    * @param name - The Extra name to remove
    * @param options - Optional scope and purge flag

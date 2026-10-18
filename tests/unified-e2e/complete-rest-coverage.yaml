@@ -535,6 +535,38 @@ endpoints:
   - endpoint: GET /api/v1/sessions/{id}/execution-contract
     scenarios:
       [e2e_wa5_sdk_sub_session_and_gw1_operation_parity, test_child_scope_widening_rejected]
+  - endpoint: GET /api/v1/binding-budgets/{binding}
+    scenarios:
+      [
+        e2e_wa5_budget_ledger_counts_children,
+        test_conversation_dispatches_and_binding_budgets_are_the_owning_orgs_authority,
+      ]
+  - endpoint: PUT /api/v1/binding-budgets/{binding}
+    scenarios:
+      [
+        e2e_wa5_budget_ledger_counts_children,
+        test_conversation_dispatches_and_binding_budgets_are_the_owning_orgs_authority,
+      ]
+  - endpoint: DELETE /api/v1/binding-budgets/{binding}
+    scenarios: [test_conversation_dispatches_and_binding_budgets_are_the_owning_orgs_authority]
+  - endpoint: GET /api/v1/conversation-dispatches
+    scenarios:
+      [
+        e2e_wa5_conversation_dispatch_creates_tasks,
+        test_conversation_dispatches_and_binding_budgets_are_the_owning_orgs_authority,
+      ]
+  - endpoint: POST /api/v1/conversation-dispatches/{id}/approve
+    scenarios:
+      [
+        e2e_wa5_conversation_dispatch_creates_tasks,
+        test_conversation_dispatches_and_binding_budgets_are_the_owning_orgs_authority,
+      ]
+  - endpoint: POST /api/v1/conversation-dispatches/{id}/reject
+    scenarios:
+      [
+        e2e_wa5_conversation_dispatch_creates_tasks,
+        test_conversation_dispatches_and_binding_budgets_are_the_owning_orgs_authority,
+      ]
   - endpoint: POST /api/v1/workspaces/prepare
     scenarios: [prepare_workspace_inplace_returns_remote_handle]
   - endpoint: POST /api/v1/workspaces/cleanup

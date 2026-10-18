@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :status: planned
-:last_updated: 2026-10-16
+:last_updated: 2026-10-18
 :current_milestone: SDS1
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
 :next_steps: Execute SDS1 (key-handling defects and sandbox hiding of Agent Harbor state). SDS2 (SQLCipher compatibility spike) can run in parallel with SDS1.
@@ -22,6 +22,19 @@ fixes those defects first, then moves history into a page-encrypted database
 with an on-disk FTS5 index. It then puts every read behind daemon
 authentication, grants, budgets, step-up, masking and audit, and composes data
 sources with the repository LLM routing model.
+
+* Executor
+
+| Host              | Milestones                                                        |
+|-------------------+-------------------------------------------------------------------|
+| nixos-ci-bare-002 | SDS1, SDS2 (Linux), SDS3, SDS11, SDS12, SDS4, SDS5, SDS6, SDS7, SDS8, SDS9, SDS10 |
+| m1                | SDS2 (macOS)                                                      |
+
+The Windows part of SDS2 runs on the Windows CI runners through a pull
+request's checks, not on a campaign host. SDS3 and later change the history
+store that the History Sidebar Filters (HSF) and History Backfill Robustness
+(HBR) campaigns are also changing: SDS3 starts only after HSF2 and HBR4 are
+=completed= in their milestone files.
 
 * Milestones
 
@@ -88,6 +101,7 @@ sources with the repository LLM routing model.
 - [ ] Migration from the current tables in =daemon.sqlite=: decrypt with the old hierarchy, copy, drop, =VACUUM=. Idempotent and resumable.
 - [ ] =daemon.sqlite= opened with a daemon key from the OS store. Existing plaintext databases are migrated with =sqlcipher_export=.
 - [ ] =ah chat-history= CLI, REST and WebUI unchanged in behaviour; search uses FTS5.
+- [ ] Bring the specs that describe history indexing up to the FTS5 design: =specs/WebUI-PRD.md=, =specs/Federated-Session-Search.md=, =specs/AHR-Event-Fusion.md=, =specs/Agent-Session-Supervision.md=, =specs/Local-Mode.md= and =specs/Native-Session-Migration.md= (no remaining blind-index or in-memory snapshot descriptions).
 
 *** Verification
 
@@ -243,3 +257,48 @@ sources with the repository LLM routing model.
   description: A granted session runs SELECT through the brokered Postgres port and gets rows; an UPDATE is refused; the credential string is absent from the session's environment, files and captured traffic; an ungranted session cannot connect.
   status: pending
   falsifying_mutation: Passing the password through in the connection URL makes the absence assertion fail.
+
+** SDS11: Background history backfill in the daemon
+:PROPERTIES:
+:status: planned
+:depends_on: SDS3
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] When =[ask] backfill-history= is enabled, the daemon schedules incremental sweeps per (provider, profile) at the configured interval, with the configured batch size, using the same backfill engine as =ah chat-history backfill=. Off by default; disabling it stops scheduling at once.
+- [ ] Sweeps run one at a time per account, back off after throttling, and record their outcome per (provider, profile) in =ah chat-history status= and the WebUI status endpoint.
+- [ ] A sweep never runs while history is locked without spooling (SDS4), and never for a profile whose session is reported stale or not authenticated until it is refreshed.
+
+*** Verification
+
+- test_name: test_daemon_backfill_schedules_only_when_enabled
+  description: With the setting off, no sweep runs over several intervals; turning it on schedules a sweep per profile; turning it off cancels pending sweeps.
+  status: pending
+  falsifying_mutation: Ignoring the setting makes the disabled case run a sweep.
+- test_name: test_daemon_backfill_skips_not_authenticated_profiles
+  description: A profile whose last outcome was not-authenticated is not swept again until its credentials change.
+  status: pending
+
+** SDS12: Coding sessions in the unified history
+:PROPERTIES:
+:status: planned
+:depends_on: SDS3
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Agent Harbor coding sessions (supervised tasks and their =.ahr= recordings) are written to the unified history store as =session_kind = coding=, with title, agent, workspace, timestamps and a searchable transcript extracted from the recording, at session end and by a one-time import of existing recordings.
+- [ ] The WebUI history list and search return coding sessions alongside chats, and opening one shows its task view.
+
+*** Verification
+
+- test_name: test_coding_session_indexed_at_session_end
+  description: A recorded test session appears in the history store with kind coding and is found by a word from its transcript.
+  status: pending
+- test_name: test_existing_recordings_imported_once
+  description: The import of a directory of recordings adds each session once and is idempotent.
+  status: pending
+

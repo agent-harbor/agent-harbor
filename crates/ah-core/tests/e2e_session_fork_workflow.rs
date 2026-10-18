@@ -278,6 +278,12 @@ impl FsSnapshotProvider for MockSnapshotProvider {
     }
 }
 
+/// The session ID the mock writer reports for an OpenCode session.
+const MOCK_OPENCODE_SESSION_ID: &str = "ses_e2efork";
+
+/// The session ID the mock writer reports for a Goose session.
+const MOCK_GOOSE_SESSION_ID: &str = "20260101_7";
+
 /// Mock session writer for testing the forking workflow.
 ///
 /// This writer records calls and produces simple session content for verification.
@@ -336,10 +342,17 @@ impl ah_core::AgentSessionWriter for MockSessionWriter {
                 r#"{{"type":"mock_session","events_included":{},"agent":"{:?}"}}"#,
                 up_to_event_index, self.agent_type
             );
-            Ok(SessionFileContent::with_auto_checksum(
+            let content = SessionFileContent::with_auto_checksum(
                 content.into_bytes(),
                 "application/x-jsonlines",
-            ))
+            );
+            // Like the real opencode and goose writers, report the ID the
+            // session is stored under: those agents resume by it.
+            Ok(match self.agent_type {
+                AgentType::OpenCode => content.with_native_session_id(MOCK_OPENCODE_SESSION_ID),
+                AgentType::Goose => content.with_native_session_id(MOCK_GOOSE_SESSION_ID),
+                _ => content,
+            })
         }
     }
 
@@ -818,11 +831,23 @@ async fn e2e_session_fork_workflow_goose_agent() {
         session_path_str
     );
 
-    // Verify CLI args for Goose
+    // Verify CLI args for Goose: `--resume --session-id <id>` with the ID
+    // the writer stored, never `--session` or the store's path.
     let cli_args = forked.launch_config.to_cli_args();
+    assert_eq!(
+        cli_args.get(..3),
+        Some(
+            &[
+                "--resume".to_string(),
+                "--session-id".to_string(),
+                MOCK_GOOSE_SESSION_ID.to_string()
+            ][..]
+        ),
+        "Goose resumes by session ID: {cli_args:?}"
+    );
     assert!(
-        cli_args.contains(&"--session".to_string()),
-        "Goose should have --session flag"
+        !cli_args.contains(&"--session".to_string()),
+        "Goose has no --session flag: {cli_args:?}"
     );
 }
 
@@ -871,10 +896,20 @@ async fn e2e_session_fork_workflow_opencode_agent() {
     );
 
     // Verify CLI args for OpenCode
+    // opencode continues a session by ID (`--session <id>`), never by
+    // `--resume` or a path.
     let cli_args = forked.launch_config.to_cli_args();
+    let session_pos = cli_args
+        .iter()
+        .position(|arg| arg == "--session")
+        .unwrap_or_else(|| panic!("OpenCode should have --session flag: {cli_args:?}"));
+    assert_eq!(
+        cli_args.get(session_pos + 1).map(String::as_str),
+        Some(MOCK_OPENCODE_SESSION_ID)
+    );
     assert!(
-        cli_args.contains(&"--resume".to_string()),
-        "OpenCode should have --resume flag"
+        !cli_args.contains(&"--resume".to_string()),
+        "OpenCode has no --resume flag: {cli_args:?}"
     );
 }
 
@@ -1414,8 +1449,8 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
     let test_cases = vec![
         (AgentType::ClaudeCode, "--resume", false),
         (AgentType::Codex, "--session", false),
-        (AgentType::Goose, "--session", false),
-        (AgentType::OpenCode, "--resume", false),
+        (AgentType::Goose, "--resume", false),
+        (AgentType::OpenCode, "--session", false),
         (AgentType::MockAgent, "--resume", false),
         (
             AgentType::Unknown("custom-agent".to_string()),
@@ -1425,11 +1460,15 @@ fn e2e_session_fork_workflow_cli_args_all_agents() {
     ];
 
     for (agent_type, expected_flag, _) in test_cases {
-        let config = AgentLaunchConfig::new_for_fork(
+        let mut config = AgentLaunchConfig::new_for_fork(
             agent_type.clone(),
             PathBuf::from("/workspace"),
             PathBuf::from("/workspace/session.jsonl"),
         );
+        if agent_type == AgentType::OpenCode {
+            // opencode resumes by session ID only.
+            config = config.with_resume_identifier("ses_e2eargs");
+        }
 
         let args = config.to_cli_args();
 

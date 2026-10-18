@@ -14,7 +14,7 @@
 //! commits straight onto the caller's branch, so no in-place case can tell a run
 //! that COLLECTS reviewer work from one that silently drops it — which is how
 //! `ah review` shipped without branch collection and a reviewer's fix was lost
-//! (`issues/2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces.org`;
+//! (issue `2026-09-28-ah-review-never-collects-reviewer-branches-from-isolated-workspaces`, closed in `cbbdd10930`;
 //! `milestones/2026-09-28-ah-review-as-an-ah-lib-workflow.milestones.org`, M3).
 //!
 //! ## Why a worktree, and why a detached HEAD

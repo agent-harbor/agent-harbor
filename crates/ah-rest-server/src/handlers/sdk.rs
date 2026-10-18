@@ -675,6 +675,24 @@ async fn task_budget_snapshot_for(
     sessions: &[Session],
 ) -> ServerResult<crate::budget::BudgetSnapshot> {
     let ceiling = task_budget_ceiling(sessions)?;
+    let spends: Vec<crate::budget::SessionSpend> = session_spends(state, sessions, ceiling.unit)
+        .await
+        .into_iter()
+        .map(|(spend, _)| spend)
+        .collect();
+    Ok(crate::budget::snapshot(&ceiling, &spends))
+}
+
+/// Each session's spend in `unit`, read off its event log (one batched read),
+/// with its latest status, in the order of `sessions`: the derivation behind a task's budget and a
+/// binding's ledger (`crate::binding_ledger`), which must agree on what a
+/// session spent.
+pub(crate) async fn session_spends(
+    state: &AppState,
+    sessions: &[Session],
+    unit: crate::budget::BudgetUnit,
+) -> Vec<(crate::budget::SessionSpend, SessionStatus)> {
+    let ceiling = crate::budget::BudgetCeiling { unit, total: None };
     let session_ids: Vec<String> = sessions.iter().map(|session| session.id.clone()).collect();
     // A failed BATCH is not an empty task. The default `get_session_events_batch`
     // fails the whole call on the first session that errors, so treating the
@@ -749,16 +767,19 @@ async fn task_budget_snapshot_for(
                 Ok(estimate) => (estimate, false),
                 Err(_) => (0.0, true),
             };
-        let terminal = crate::budget::is_terminal(status);
-        spends.push(crate::budget::SessionSpend {
-            role,
-            terminal,
-            actual: reading.actual,
-            estimate,
-            unpriced: reading.unpriced || (unpriced_estimate && !terminal),
-        });
+        let terminal = crate::budget::is_terminal(status.clone());
+        spends.push((
+            crate::budget::SessionSpend {
+                role,
+                terminal,
+                actual: reading.actual,
+                estimate,
+                unpriced: reading.unpriced || (unpriced_estimate && !terminal),
+            },
+            status,
+        ));
     }
-    Ok(crate::budget::snapshot(&ceiling, &spends))
+    spends
 }
 
 /// `GET /api/v1/tasks/{id}/budget` — the ceiling, the spend, and the headroom.
@@ -1546,6 +1567,9 @@ pub(crate) async fn create_sub_session_admitted(
                     origin_field: "SpawnSessionRequest.execution".to_string(),
                     launch_slot,
                 }),
+                // Child accounting: the child counts against its parent's
+                // binding, whose ledger must still admit it.
+                binding: parent.stored.binding.clone(),
                 configured_accounts: None,
             };
             match crate::admission::admit(&state, &scope, spec).await? {
@@ -5211,9 +5235,13 @@ mod tests {
             request.continues_from = from.map(str::to_string);
             request
         };
+        // Boxed: in an unoptimized build the handler's future is large, and
+        // the test body's poll frame keeps a stack slot for every future it
+        // awaits; awaited inline at its four call sites, it overflowed the
+        // 2 MiB test thread.
         let call = |state: AppState, tenant: TenantContext, task: &str, request| {
             let task = task.to_string();
-            async move {
+            Box::pin(async move {
                 spawn_sub_session(
                     Extension(tenant.clone()),
                     Extension(sdk_context(&task, &tenant, "manager")),
@@ -5223,7 +5251,7 @@ mod tests {
                 )
                 .await
                 .map(|(_, Json(info))| info)
-            }
+            })
         };
         let row = |state: AppState, id: String| async move {
             state.session_store.get_session(&id).await.unwrap().expect("a durable row")

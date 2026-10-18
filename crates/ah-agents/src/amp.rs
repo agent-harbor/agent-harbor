@@ -490,10 +490,16 @@ impl AgentExecutor for AmpAgent {
             shell_cmd.arg("-c");
             // Use env vars and "$@" to safely pass the prompt and preserve any
             // later Amp flags such as --mcp-config or --dangerously-allow-all.
-            shell_cmd.arg("printf '%s\\n' \"$AMP_PROMPT\" | \"$AMP_BINARY\" \"$@\"");
+            // The agent it runs is marked with this shell's pid
+            // (`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`), as the shell
+            // itself is with the launcher's: neither is a command.
+            shell_cmd.arg(
+                "printf '%s\\n' \"$AMP_PROMPT\" | AH_AGENT_LAUNCHED_BY=$$ \"$AMP_BINARY\" \"$@\"",
+            );
             shell_cmd.arg("amp");
             shell_cmd.env("AMP_PROMPT", prompt);
             shell_cmd.env("AMP_BINARY", &self.binary_path);
+            crate::prompt_stdin::mark_agent_launch(shell_cmd.as_std_mut());
             shell_cmd
         } else {
             crate::binary_resolver::agent_command(&self.binary_path)
@@ -646,6 +652,10 @@ impl AgentExecutor for AmpAgent {
             })?;
             info!("Amp: Installed skill '{}' at {:?}", skill.name, skill_path);
         }
+
+        // The operator's arguments after `--`, verbatim. On the interactive
+        // shell-wrapper path they become `"$@"` of the wrapped `amp` call.
+        crate::passthrough_args::append(&mut cmd, &config.passthrough_args);
 
         let diagnostic_args: Vec<String> =
             cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
@@ -888,6 +898,7 @@ mod tests {
             compaction: None,
             notification_hook: None,
             monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
         }
     }
 

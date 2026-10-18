@@ -1,10 +1,11 @@
 # Shared Execution Profiles
 
 > **Status:** 🚧 Schema, resolution, normalization, revisions and the pure
-> preview are implemented (WA4). Admission is implemented for manual,
-> scheduled, delegated-agent, SDK sub-session and GW1 operation launches
-> (WA5, first part); conversation dispatch, the binding-level budget ledger
-> and confined materializer fetches are planned.
+> preview are implemented (WA4). Admission is implemented for every existing
+> caller (manual, scheduled, delegated-agent, SDK sub-session, GW1 operation
+> and conversation-dispatch launches), with the binding-level budget ledger
+> and confined materializer fetches (WA5). Graph workflow operations, trigger
+> bindings and persistent agents adopt it as they land (WA5b).
 
 ## Overview
 
@@ -227,7 +228,7 @@ the preview moves none of them.
 
 ## Admission
 
-✓ (WA5, first part) Every launch the server performs is admitted through one
+✓ (WA5) Every launch the server performs is admitted through one
 path (`ah_rest_server::admission`, with its pure half in
 `ah_execution_profiles::admission`):
 
@@ -251,7 +252,10 @@ path (`ah_rest_server::admission`, with its pure half in
    Placement (fleet assignment, the executor feature matcher) and spending
    rights (the spend ceiling and its reservation) are authorized by the launch
    paths that own them, on the request rebuilt from the contract, before
-   anything exists. A refusal is `422` with `{ error: "admission_refused",
+   anything exists. A launch a binding started (a schedule, a conversation
+   channel; a child is its parent's) is refused first when the binding's
+   ledger is exhausted ("Binding budgets" below). A refusal is `422` with
+   `{ error: "admission_refused",
 detail, diagnostics }`.
    The repository LLM policy (`RAR3`) is part of the same resolution, not a
    second check: when the launch carries `LaunchSettings::repo_llm_policy`,
@@ -322,6 +326,7 @@ which is bound at launch).
 | Delegated agent                         | `SessionManager::with_admission`: a new session's contract (caller `delegated-agent`, reference `<agent>/<scope key>`) is persisted, keyed by the session's label, before anything is materialized, and the session is provisioned from it; the concurrency cap is checked first, and the template, owner, monthly budget and concurrency stay the agent's. ⚠ The REST server does not construct a delegated-agent session runtime yet ([Delegated Agent Layer](Delegated-Agent-Layer.md)), so no delegated-agent session launches in a served deployment; the runtime must be built `with_admission` when it lands |
 | SDK sub-session                         | narrowed from the task's contract (caller `sub-session`), `spawnSession.execution` and `launchSlot` resolved against it ([Task Orchestration SDK](Task-Orchestration-SDK.md#the-sub-sessions-execution-contract))                                                                                                                                                                                                                                                                                                                                                                                                    |
 | GW1 session operation                   | its session's contract (caller `operation`, reference the operation id); the `task_operations` record names it (`executionContract`)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Conversation dispatch                   | an inbound chat message becomes a task through the same path ([External Conversation Routing](External-Conversation-Routing.md#conversation-dispatch)): caller `conversation`, reference `<channel>/<conversation>/<message>`, the dispatch as its idempotency key and the channel (`conversation:<channel-id>`) as its binding; the settings come only from the channel's registration (`execution_profile`), never from the message text                                                                                                                                                                           |
 
 ## Planned Changes
 
@@ -383,8 +388,39 @@ cannot widen its envelope: repositories, capabilities, credential references and
 network allowances must be subsets of the parent's; executor requirements may only
 be added; a child budget is carved out of the parent's remaining budget, and
 `max-runtime` cannot exceed the parent's remaining runtime. Budget accounting
-includes child operations/sessions. Today only per-task budgets exist
-(`ah-rest-server/src/budget.rs`); binding-level and cross-run budgets are new.
+includes child operations/sessions. A run's own budget is the per-task one
+(`ah-rest-server/src/budget.rs`); the cross-run budget of a binding is the
+ledger below.
+
+### Binding budgets
+
+✓ (WA5) A **binding** starts launches on its own: a schedule
+(`schedule:<id>`) or a conversation channel (`conversation:<channel-id>`, the
+channel's `channels` row id, so each bot of an organization has its own
+ledger; the channel type for a registration without a row). Admission records the binding on each launch's contract record (caller-owned,
+outside the digest), and a child launch narrowed from it (an SDK sub-session,
+an operation's session) inherits its parent's. A delegated agent is not a
+ledger binding: it keeps its own monthly budget and concurrency.
+
+A binding may carry a **lifetime spend ceiling with explicit top-ups**
+(`binding_budgets`; `GET|PUT|DELETE /api/v1/binding-budgets/{binding}`,
+organization owner or operator): raising `total` is the top-up, and nothing
+resets per period. Only the ceiling is stored. The ledger
+(`ah_rest_server::binding_ledger`) is derived on every read from the sessions
+of every task admitted under the binding, child sessions included (a child is
+a session its task admitted a child contract for), by the same derivation as
+a task's own budget, so it survives a restart and no reservation can leak:
+`spent`, `childSpent`, `remaining = total - spent`, and `exhausted` once
+`remaining <= 0` (or when some usage cannot be priced in the unit).
+
+**Exhaustion refuses the next launch, never the running work.** Admission
+refuses any further launch of an exhausted binding before resolving anything
+(`422`, diagnostic `binding-budget-exhausted` naming the binding, its spend and
+its ceiling), its children included; a schedule occurrence fails its run with
+the refusal and a conversation message is answered with it. Sessions already
+running keep running and stay listed as the ledger's `unfinishedObligations`
+(task, session, status, whether it is a child) until they finish, so what is
+still owed stays visible.
 
 ### Shared launch contract
 
@@ -474,8 +510,8 @@ changed evidence recorded.
 
 The first four exist today and are adapted first (WA5), together with the session
 operations of [Graph Workflows](Graph-Workflows.md) GW1, which already admit
-through the SDK's sub-session creation; ✓ all but conversation dispatch are
-adapted ("Admission" above). Graph workflow operations (GW2), webhook
+through the SDK's sub-session creation; ✓ all of them are adapted
+("Admission" above). Graph workflow operations (GW2), webhook
 bindings ([Trigger Bindings](Trigger-Bindings.md), GW8) and persistent agents
 ([Persistent Agents](Persistent-Agents.md), EP11) are themselves planned; each
 adopts the profile when it lands (WA5b). Until then a practice-owned
@@ -520,9 +556,13 @@ another launch engine. Today there are at least six, with different field sets:
 creation, the CLI's `TaskCreateArgs` and the local `CreateTaskParams`, scheduled
 tasks (which store a `CreateTaskRequest` as opaque JSON), delegated-agent templates,
 and conversation dispatch. Conversation dispatch (`RealAgentHandler` behind
-`MessageHandler` in `ah-rest-server/src/channel_inbound.rs`) starts an agent process
-directly and never creates a task, so adapting it means moving it onto ordinary
-task creation, not adding a field. Adapt manual CLI/REST creation, scheduled-task
+`MessageHandler` in `ah-rest-server/src/channel_inbound.rs`) started an agent
+process directly and never created a task, so adapting it meant moving it onto
+ordinary task creation, not adding a field: ✓ (WA5) `RealAgentHandler` is
+gone, and `ah_rest_server::conversation_dispatch::ConversationTaskHandler`
+creates a task through admission for every inbound message
+([External Conversation Routing](External-Conversation-Routing.md#conversation-dispatch)).
+Adapt manual CLI/REST creation, scheduled-task
 launch settings, delegated-agent templates, conversation dispatch and the existing
 session operations first; adapt graph workflow operations, trigger bindings and
 persistent agents as those land. Preserve existing APIs: old inline fields
@@ -551,19 +591,29 @@ campaign file lists each test with its assurance fields.
   at zero (and a control call that does launch moves them).
 - ✓ One admission-parity test per adapted caller, comparing its resolved
   contract with the manual launch of the same settings (schedule, delegated
-  agent, SDK sub-session, GW1 operation; conversation dispatch is planned).
+  agent, SDK sub-session, GW1 operation, conversation dispatch).
 - ✓ Negative tests: a child requesting a wider repository, capability or
   budget; a grant revoked while a launch waits; a closure outside the grant; a
-  retry recovering its persisted contract. Planned: message text naming a
-  profile, tenant or credential.
+  retry recovering its persisted contract; message text naming a profile,
+  tenant, credential or permission (the same change through the channel's
+  authenticated registration takes effect).
+- ✓ A binding's ledger counts its tasks' child sessions; an exhausted binding
+  refuses its next occurrence and its next child while the running sessions
+  stay listed as unfinished obligations, and a top-up admits again.
+- ✓ Confined materializer fetches: a fixture materializer writing outside the
+  cache or staging directory, reaching the network without `network.fetch` or
+  asking for an unreleased credential fails each attempt, while the plain Git
+  adapter fetches a repository behind a released credential.
 
 ## Open Questions
 
 - The capability vocabulary is product-owned and closed today (WA4). Should
   Extensions contribute names per connector, with the product owning only the
   namespace rules?
-- Should a binding-level budget reset per period (like delegated agents' monthly
-  budget) or be a lifetime ceiling with explicit top-ups?
+- Decided (WA5): a binding-level budget is a lifetime ceiling with explicit
+  top-ups ("Binding budgets"), not a per-period reset like a delegated agent's
+  monthly budget. Should a periodic reset be offered as an option when a
+  binding kind needs one?
 
 ## Acceptance Criteria
 

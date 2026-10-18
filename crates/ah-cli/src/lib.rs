@@ -60,6 +60,8 @@ pub mod implement;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
+/// M10: the live Anti-Halting Monitor of a recorded session.
+pub mod live_anti_halting;
 pub mod login;
 pub mod login_acquisition;
 pub mod logout;
@@ -95,9 +97,11 @@ pub mod search;
 pub mod secret_source_consent;
 pub mod security_floor;
 pub mod server;
+pub mod server_access;
 pub mod server_catalog;
 pub mod service;
 pub mod session_attach;
+pub mod session_attach_placement;
 pub mod session_attach_resolve;
 pub mod session_attach_terminal;
 pub mod session_cmd;
@@ -107,6 +111,7 @@ pub mod session_file_cmd;
 pub mod session_fork;
 pub mod session_id_resolve;
 pub mod session_join;
+pub mod session_migrate_cmd;
 pub mod session_progress;
 pub mod session_report;
 pub mod session_settle;
@@ -447,7 +452,11 @@ pub enum Commands {
     Messages(messages::MessagesArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
-    /// Session management commands (export, import, resume)
+    /// Session management commands (export, import, resume, migrate)
+    ///
+    /// To move a session to another agent (for example an AntiGravity `agy`
+    /// conversation to Claude Code), use `ah session migrate`; the guide
+    /// "Migrating a session to another agent" is docs/guides/migrating-sessions.md.
     Session {
         #[command(subcommand)]
         subcommand: session_cmd::SessionCommands,

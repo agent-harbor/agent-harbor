@@ -1248,6 +1248,13 @@ Notes:
 - `deadlines`: Contains hard (`absolute_stop`) and soft (`checkpoint_after`) cut-offs.
 - `restart`: Governs auto-retry for transient executor failures.
 - `stream_tokens`: Bearer tokens the executor uses to publish timeline/log events back to ah-serve.
+  Implemented for the recording channel of a session placed on a
+  daemon-enrolled executor: the executor requests the token itself, over its
+  SVID-authenticated connection, when the run starts and again when the hub
+  refuses an expired one, rather than receiving it in the launch payload, so no
+  durable command or launch request carries it. It is scoped to the recording
+  append/finalize routes of that one session and to the executor it was issued
+  to (Self-Hosted-Fleet.md §3.5, "The executor's recording credential").
 
 `SessionSpec` consolidates everything the task spawner needs in one structure:
 
@@ -1738,9 +1745,15 @@ answers with a `FeaturesReannounceResponse` on a stream of its own, which the
 access point persists as that organization's full inventory, exactly like a
 `Hello`'s. While a request is outstanding (30 s) a further mismatching
 heartbeat does not repeat it, and a response nobody requested is ignored.
-The enrollment daemon does not send these frames yet: it heartbeats with a
-short marker on a unidirectional stream and its `Hello` carries no
-features (the executor-side half of milestone M8.d in
+The enrollment daemon's `Hello` carries its features: the default probe set
+merged with the executor-side manifest below (Self-Hosted-Fleet M4,
+[Self-Hosted-Fleet.md §3.4](Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)).
+Only the first `Hello` waits for the probes; each later one sends the previous
+result and re-probes in the background, so a reconnect is never delayed and a
+change is advertised from the reconnect after that. It does not send the heartbeat
+frames yet: it heartbeats with a short marker on a unidirectional stream, so
+neither a hash mismatch nor a health diff reaches the server between
+connections (the executor-side half of milestone M8.d in
 [Executor-Enrollment.plan.org](../milestones/Executor-Enrollment.plan.org)).
 
 The executor also opens a stream of its own to redeem the credentials of an

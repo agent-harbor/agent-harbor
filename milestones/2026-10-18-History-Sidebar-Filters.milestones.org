@@ -1,0 +1,134 @@
+#+TITLE: History Sidebar Filter Language Milestones
+
+* Document
+:PROPERTIES:
+:status: in_progress
+:last_updated: 2026-10-18
+:current_milestone: HSF2
+:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser done; it narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
+:next_steps: Execute HSF2 (REST filters and facets), mapping parameters as historyQueryToRestParams in webui/shared/src/lib/history-query.ts emits them (after/before as RFC 3339 UTC, origin=agent_ask for ask); then HSF3 (search box, panel, toggle removal).
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: Let a user browse the history of one account, provider or profile quickly, and combine those filters with full-text search, without leaving the sidebar.
+:related_specs: specs/Encrypted-Chat-History-Database.md, specs/WebUI-PRD.md, specs/Federated-Session-Search.md
+:END:
+
+The contract is the section "Filter language and advanced search in the
+history sidebar" under Planned Changes in
+=specs/Encrypted-Chat-History-Database.md=. Every milestone below implements
+part of it. A deviation from it is recorded in the spec in the same commit.
+
+* Executor
+
+| Host | Milestones |
+|------+------------------|
+| arch | HSF1, HSF2, HSF3 |
+
+All three milestones are platform-neutral. The macOS Electron app picks the
+change up from the WebUI build; deploying it on the operator's workstation is
+the operator's step, not part of this campaign.
+
+* Milestones
+
+** HSF1: Shared query parser
+:PROPERTIES:
+:status: completed
+:depends_on:
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [x] A UI-independent TypeScript module in =webui/shared= that parses query text into filters, free text, and per-term spans and errors, and serializes filters back to canonical text.
+- [x] Every key and rule of the spec's query syntax: quoting, comma alternatives, negation, case rules, relative and absolute dates resolved in the viewer's time zone (=after= inclusive, =before= exclusive).
+- [x] Unknown keys and invalid enumerated values are reported as errors with their spans and excluded from the structured result, never treated as free text.
+- [x] A function that maps the structured result to the REST query parameters of HSF2.
+
+*** Verification
+
+- test_name: query_parser_covers_every_key_and_rule
+  file: webui/shared/src/lib/history-query.test.ts
+  description: Unit tests for each key, quoting, commas, negation, repeated keys, case-insensitivity, and the prefix rule of =model=.
+  status: passing 2026-10-18
+- test_name: query_parser_dates_cross_month_and_dst
+  file: webui/shared/src/lib/history-query.test.ts
+  description: Relative dates resolve correctly across a month boundary and a DST change in a fixed IANA zone.
+  status: passing 2026-10-18
+  falsifying_mutation: Resolving relative dates in UTC instead of the viewer's zone fails the DST case. Checked 2026-10-18: passing "UTC" as the zone to term parsing fails this test (2026-10-27T00:00:00Z instead of 2026-10-27T04:00:00Z) and only this test.
+- test_name: query_parser_reports_errors_with_spans
+  file: webui/shared/src/lib/history-query.test.ts
+  description: Unknown keys and invalid values produce errors whose spans cover exactly the offending term, and the term is absent from both filters and free text.
+  status: passing 2026-10-18
+- test_name: query_parser_round_trips
+  file: webui/shared/src/lib/history-query.test.ts
+  description: parse, serialize, parse yields the same structure for a generated corpus of queries.
+  status: passing 2026-10-18
+  vacuity_guard: 2000 seeded queries (mulberry32, seed 0x5eed); asserts more than 1500 of them contain a recognized filter, and that the re-parsed canonical text has no errors and is a serialization fixed point.
+
+** HSF2: Structured REST filters and the facets endpoint
+:PROPERTIES:
+:status: planned
+:depends_on: HSF1
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] =GET /api/v1/chat-history/sessions= accepts the structured parameters of the spec (=kind=, =provider=, =not_provider=, =account=, =profile=, =origin=, =model=, =after=, =before=, =has=) alongside =q= and =limit=. =kind=all= stays accepted.
+- [ ] Filters on plaintext routing columns are SQL predicates applied before decryption. =model= and =has= are evaluated after decryption, only on rows surviving the other filters.
+- [ ] =GET /api/v1/chat-history/facets= returns providers, accounts, profiles and models with counts. Models are cached in daemon memory and the cache is invalidated on session writes. The response carries no titles or content.
+- [ ] Invalid parameter values return 400 with the parameter named.
+- [ ] Update =specs/Encrypted-Chat-History-Database.md= §7.1 to document the parameters and the endpoint.
+
+*** Verification
+
+- test_name: chat_history_sessions_structured_filters
+  description: Against a real store with invented fixtures, each parameter alone and in combination returns exactly the expected sessions, including =not_provider= and comma alternatives.
+  status: pending
+- test_name: chat_history_post_decryption_filters_only_touch_survivors
+  description: =model= and =has= are applied after the SQL filters; a counting decryptor shows rows excluded by SQL are never decrypted.
+  status: pending
+  falsifying_mutation: Applying =model= before the SQL predicates decrypts every row and fails the count.
+- test_name: chat_history_facets_have_no_content
+  description: Facet counts match the store, and the serialized response contains no title, snippet or turn text of any fixture.
+  status: pending
+- test_name: chat_history_facets_cache_invalidated_on_write
+  description: A new session with a new model appears in the facets after it is written.
+  status: pending
+
+** HSF3: Search box completion, advanced-search panel, and toggle removal
+:PROPERTIES:
+:status: planned
+:depends_on: HSF1 HSF2
+:complexity: high
+:END:
+
+*** Deliverables
+
+- [ ] The sidebar search becomes its own component (out of =webui/app/src/routes/(app)/tasks/[id].tsx=). It renders recognized filters as token chips and underlines invalid terms.
+- [ ] A completion popup for keys and for values: enumerations, plus facet values ordered by count, narrowed by the typed prefix and by any =provider:= filter already present. Keyboard: arrow keys, Enter or Tab to accept, Esc to close; accepting never submits.
+- [ ] An Advanced search toggle button at the end of the search box opens a panel below it, with one control per key. The panel and the text edit the same query in both directions. Clear removes filter terms and keeps the free text.
+- [ ] Clicking a provider or account tag on a sidebar item adds the corresponding filter.
+- [ ] The query is reflected in the URL (=?q==) and restored on reload.
+- [ ] The All/Coding/Chat toggle is removed; the default view shows all sessions.
+- [ ] Mark the spec section ✓ with an Implementation Status note, and update §7.2.
+
+*** Verification
+
+- test_name: history_search_completion_keyboard
+  description: In a real browser against a WebUI served with fixture data, typing a key prefix completes the key and then its values with the keyboard, narrowed by an existing =provider:= filter.
+  status: pending
+- test_name: history_advanced_panel_two_way_sync
+  description: Changing panel controls rewrites the query text, and editing the text updates the controls, including negation and comma alternatives.
+  status: pending
+- test_name: history_tag_click_adds_filter
+  description: Clicking an account tag on a sidebar item adds =account:<value>= and narrows the list to that account.
+  status: pending
+- test_name: history_query_url_round_trip
+  description: A filtered view survives a reload through the URL.
+  status: pending
+- test_name: history_sidebar_has_no_kind_toggle
+  description: The kind toggle is absent and the default list contains both coding and chat sessions.
+  status: pending

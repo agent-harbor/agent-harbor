@@ -10,7 +10,9 @@ use crate::core::{self, ShimState};
 use crate::hook_safe_io::HookSafeIO;
 use crate::passthrough::{EnvBuffers, PassthroughConfig, RewriteBuffers, SudoInterceptConfig};
 use ah_command_trace_client::{ClientConfig, CommandTraceClient};
-use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart};
+use ah_command_trace_proto::{
+    CommandChunk, CommandEnd, CommandStart, UNATTRIBUTED_COMMAND_ID, command_id_for_pid,
+};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, OsString, c_void};
@@ -319,7 +321,7 @@ pub fn send_command_start(
             .as_nanos() as u64;
 
         let command_start = CommandStart {
-            command_id: 0, // Will be assigned by server
+            command_id: command_id_for_pid(pid),
             pid,
             ppid,
             cwd,
@@ -346,7 +348,8 @@ pub fn send_command_chunk(fd: i32, data: &[u8]) {
             .as_nanos() as u64;
 
         let chunk = CommandChunk {
-            command_id: 0, // Server resolves this
+            // The writer is this process: its output is attributed to it.
+            command_id: command_id_for_pid(std::process::id()),
             stream_type: stream_type as u8,
             sequence_no: 0,
             data: data.to_vec(),
@@ -397,7 +400,10 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: O
             .as_nanos() as u64;
 
         let command_end = CommandEnd {
-            command_id: 0, // Server resolves this based on PID
+            // The message carries no pid; the id is what names the process
+            // that ended (this process from an exit hook, the reaped child
+            // from a wait hook).
+            command_id: u32::try_from(pid).map_or(UNATTRIBUTED_COMMAND_ID, command_id_for_pid),
             exit_code,
             signal,
             end_time_ns,
@@ -460,7 +466,7 @@ fn build_self_command_start() -> CommandStart {
         .as_nanos() as u64;
 
     CommandStart {
-        command_id: 0,
+        command_id: command_id_for_pid(pid),
         pid,
         ppid,
         cwd,
@@ -576,10 +582,22 @@ stackable_hooks::hook! {
         // Post-fork mutex hygiene is handled by the `pthread_atfork` child
         // handler registered in `ensure_atfork_installed`: it resets the
         // inherited static mutexes to a fresh, unlocked state and stamps
-        // the new owner PID. We deliberately do no extra work in this hook
-        // — any blocking lock here could deadlock on a mutex held by a
+        // the new owner PID. We deliberately do no extra work in the child
+        // — any blocking lock there could deadlock on a mutex held by a
         // non-forking thread in the parent at the moment of fork().
-        stackable_hooks::call_next!()
+        let pid = stackable_hooks::call_next!();
+        // In the parent: the child is a process this one will reap, so its
+        // end (and exit code) is reported from the wait hooks, as for a
+        // `posix_spawn`ed child. That is the only report of it when the image
+        // the child executes does not load the shim — a system shell on a
+        // SIP-enabled Mac (dyld ignores `DYLD_*` there), or an image the
+        // shim is withheld from — and the only way a command started with
+        // fork+exec can be seen to end with its exit code.
+        // `register_spawned_child` never blocks (`try_lock`).
+        if pid > 0 {
+            register_spawned_child(pid);
+        }
+        pid
     }
 }
 
@@ -1375,7 +1393,7 @@ stackable_hooks::hook! {
 
 /// Send a CommandEnd event for the current process with the given exit code.
 fn send_self_command_end(exit_code: i32) {
-    // Use the current PID as the command_id (will be resolved by the server)
+    // The end is about this process: `send_command_end` names it by its pid.
     let pid = unsafe { libc::getpid() };
 
     // Construct a wait-style status value where WIFEXITED is true

@@ -50,6 +50,42 @@ use crate::rest_cli::{RestTargetArgs, print_json, write_stdout_line};
 /// *earlier*, capability-aware half of the same refusal.
 pub const EXECUTOR_PLACEMENT_LABEL: &str = "agentHarbor.executorId";
 
+/// Parse `--requires` values into the task's `requires`
+/// (`specs/Self-Hosted-Fleet.md` §3.4).
+///
+/// Each value is `<feature>` or `<feature>@<semver requirement>`
+/// (`os.linux`, `gpu.cuda@>=12`). The feature name must be a valid
+/// `<group>.<name>` catalog name; a non-canonical one is accepted, exactly as
+/// the server accepts an executor advertising one. The value is parsed through
+/// the same permissive wire form the REST contract accepts
+/// (`{"feature": …, "versionReq": …}`), so the CLI cannot accept a requirement
+/// the server would read differently. Refused values name the flag and the
+/// value, before anything is sent.
+pub fn parse_required_features(
+    values: &[String],
+) -> Result<Vec<ah_domain_types::executor_features::RequiredFeature>> {
+    values
+        .iter()
+        .map(|value| {
+            let value = value.trim();
+            let (name, version_req) = match value.split_once('@') {
+                Some((name, req)) => (name.trim(), Some(req.trim())),
+                None => (value, None),
+            };
+            let mut wire = serde_json::json!({ "feature": name });
+            if let Some(req) = version_req {
+                wire["versionReq"] = serde_json::Value::String(req.to_string());
+            }
+            serde_json::from_value(wire).map_err(|err| {
+                anyhow::anyhow!(
+                    "--requires '{value}' is not a feature requirement ({err}); expected \
+                     <group>.<name>[@<semver requirement>], e.g. os.linux or gpu.cuda@>=12"
+                )
+            })
+        })
+        .collect()
+}
+
 /// The page size `show` and the capability gate request.
 ///
 /// Both need "the whole visible fleet" rather than a page of it, and the
@@ -420,6 +456,28 @@ mod tests {
             org_id: None,
             source: None,
             capabilities,
+        }
+    }
+
+    /// Self-Hosted-Fleet M4: `--requires` accepts a catalog name with an
+    /// optional version requirement, and refuses anything else by value.
+    #[test]
+    fn test_parse_required_features_accepts_names_and_version_requirements() {
+        let parsed =
+            parse_required_features(&["os.linux".to_string(), " gpu.cuda@>=12.0 ".to_string()])
+                .expect("valid requirements");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name.as_str(), "os.linux");
+        assert_eq!(parsed[0].version_req.to_string(), "*");
+        assert_eq!(parsed[1].name.as_str(), "gpu.cuda");
+        assert_eq!(parsed[1].version_req.to_string(), ">=12.0");
+        assert!(parse_required_features(&[]).expect("empty").is_empty());
+
+        for bad in ["linux", "os.", "os.linux@not-a-version", ""] {
+            let err = parse_required_features(&[bad.to_string()])
+                .expect_err("an invalid requirement is refused")
+                .to_string();
+            assert!(err.contains(&format!("--requires '{bad}'")), "{err}");
         }
     }
 

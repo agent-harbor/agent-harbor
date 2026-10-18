@@ -7684,7 +7684,7 @@ fn session_prompt_delivery_response(
     // session nothing is subscribed to from a transport that failed mid-send,
     // and before this the only place the difference was written down was the
     // daemon's own error. See
-    // `issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`.
+    // issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`.
     let structured_prompt_unavailable_reason = structured_prompt_unavailable;
     let structured_prompt_unavailable = structured_prompt_unavailable_reason.is_some();
 
@@ -11245,6 +11245,14 @@ pub async fn get_session_info(
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),
         },
+        // The same routing decision the terminal attach and every pull-RPC
+        // handler make, so "runs on executor X" here is where an attach goes.
+        executor_id: match route_verified_session(&state, &tenant_ctx, &session_id).await {
+            Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) => {
+                Some(executor_id)
+            }
+            _ => None,
+        },
     };
     Ok(Json(response))
 }
@@ -11463,7 +11471,7 @@ mod tests {
     /// boolean, so the reason `map_delivery_error` had carried — and the error
     /// the durable operation had recorded — stopped here, and a caller saw
     /// `structured_prompt_unavailable` or `delivery_uncertain` with nothing to
-    /// act on (`issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`).
+    /// act on (issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`).
     #[test]
     fn an_undelivered_prompt_reports_its_cause_and_a_delivered_one_does_not() {
         use ah_local_db::SessionDeliveryState;
