@@ -1151,10 +1151,41 @@ fn only_a_hidepid_or_unreadable_proc_mount_is_restricted() {
                     "{line:?} (truncated {truncated}): got {got}, want {expected}"
                 );
             }
-            // This test's own /proc (a test namespace without hidepid) is not.
+            // This test's own /proc is whatever the host mounted, and that is
+            // not ours to assume: the CI runners mount it
+            // `hidepid=invisible` (measured on gpu-server-001 and -002), so
+            // asserting `!own` asserted the environment rather than the code
+            // and failed there with "this test namespace's /proc reads as
+            // restricted".
+            //
+            // Assert instead that the reader AGREES with this host's own
+            // mount line. That still exercises what matters -- `proc_
+            // restricted` has to find the line in real `mountinfo` and
+            // classify it the same way `mount_restricts` does above, so a
+            // reader that cannot parse the real format answers `false` while
+            // the extracted line says otherwise -- and it holds on a
+            // hardened host and a plain one alike.
             let own = proc_restricted();
-            log.line(format!("own /proc restricted: {own}"));
-            ensure!(log, !own, "this test namespace's /proc reads as restricted");
+            let line = std::fs::read_to_string("/proc/self/mountinfo")
+                .ok()
+                .and_then(|text| {
+                    text.lines().find(|line| line.contains(" /proc ")).map(str::to_owned)
+                });
+            log.line(format!("own /proc restricted: {own}; mount line: {line:?}"));
+            match line {
+                Some(line) => {
+                    let expected = mount_restricts(line.as_bytes(), false);
+                    ensure!(
+                        log,
+                        own == expected,
+                        "proc_restricted() says {own} but this host's /proc line says \
+                         {expected}: {line:?}"
+                    );
+                }
+                // No `/proc` line to compare against: nothing to check here
+                // rather than a guess about what the reader should answer.
+                None => log.line("no /proc line in mountinfo; skipped the cross-check"),
+            }
             Ok(())
         },
     );
