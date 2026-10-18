@@ -3765,12 +3765,20 @@ impl BuildOptions {
     }
 }
 
+/// The future of [`DefaultServerDependencies::build`], on the heap.
+///
+/// Awaited unboxed, `build`'s state machine would be embedded in its caller's
+/// future and in its caller's caller's, and in an unoptimized build each of
+/// their poll frames keeps stack slots for it as well. Server start-up is
+/// already deep (see [`crate::server::ServerFuture`]), so every public
+/// constructor returns this boxed future and its callers hold only a pointer.
+type BuildFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<DefaultServerDependencies>> + Send>>;
+
 impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
-    pub fn new(
-        config: ServerConfig,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Self>> + Send + 'static>> {
-        Box::pin(async move { Self::build(config, BuildOptions::serving()).await })
+    pub fn new(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::serving())
     }
 
     /// [`Self::new`], with a [`crate::launch_fence::LaunchProbe`] installed on
@@ -3778,13 +3786,13 @@ impl DefaultServerDependencies {
     /// point of its launch only).
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
-    pub async fn new_with_launch_probe(
+    pub fn new_with_launch_probe(
         config: ServerConfig,
         probe: Arc<dyn crate::launch_fence::LaunchProbe>,
-    ) -> Result<Self> {
+    ) -> BuildFuture {
         let mut options = BuildOptions::serving();
         options.launch_probe = Some(probe);
-        Self::build(config, options).await
+        Self::build_boxed(config, options)
     }
 
     /// Build dependencies for read-only replay/inspection.
@@ -3792,8 +3800,13 @@ impl DefaultServerDependencies {
     /// This wires the same database and session-store stack as `new()`, but does
     /// not start the task executor. Historical replay servers must not pick up
     /// queued persisted sessions and execute them as fresh work.
-    pub async fn new_read_only(config: ServerConfig) -> Result<Self> {
-        Self::build(config, BuildOptions::read_only()).await
+    pub fn new_read_only(config: ServerConfig) -> BuildFuture {
+        Self::build_boxed(config, BuildOptions::read_only())
+    }
+
+    /// [`Self::build`] behind a pointer ([`BuildFuture`]).
+    fn build_boxed(config: ServerConfig, options: BuildOptions) -> BuildFuture {
+        Box::pin(Self::build(config, options))
     }
 
     async fn build(config: ServerConfig, options: BuildOptions) -> Result<Self> {
