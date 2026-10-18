@@ -178,17 +178,25 @@
   Alternatively the runners could mount =/proc= without =hidepid=, but that weakens a
   hardened host to suit a test, and the spec treats =hidepid= as a first-class case.
 
-** Noted on the way: one real deviation, not covered by any failing test
+** RETRACTED (2026-10-18): the "deviation" in command_supervisor was my misreading
 
-  =ah-proc-contain/src/command_supervisor.rs:243= reads
+  This note previously claimed =ah-proc-contain/src/command_supervisor.rs:243= deviated from
+  the spec by reading =let retired = empty && walker.verify_dead(&guard);=, making the "no
+  child left" proof insufficient on its own. *That was wrong.* I grepped the line and quoted
+  it without reading the three lines above it, which are a =cfg=:
 
   #+begin_src rust
   // Linux: a subreaper with no child left has no descendant left.
+  #[cfg(target_os = "linux")]
+  let retired = empty;
+  #[cfg(not(target_os = "linux"))]
   let retired = empty && walker.verify_dead(&guard);
   #+end_src
 
-  That =and= makes the "no child left" proof insufficient on its own, where the spec makes it
-  the proof that works *instead of* the =/proc= view behind a restricted =/proc= -- the shape
-  =serve.rs:546= uses. Behind =hidepid= this supervisor can therefore never report a tree
-  retired, even as a subreaper with no child left. No test here exercises it, which is why it
-  is recorded rather than changed.
+  On Linux it is =empty= alone -- exactly what the spec prescribes, and exactly the shape
+  =serve.rs= uses. The =and= applies only where there is no subreaper to give the proof, which
+  is the right behaviour there. There is no deviation and nothing to change.
+
+  Recorded rather than deleted because the claim was committed and may have been read: a
+  grep that returns one line of a =cfg=-split binding shows whichever branch matches the
+  pattern, not the one that compiles on the platform being discussed.
