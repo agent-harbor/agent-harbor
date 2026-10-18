@@ -487,6 +487,28 @@ fn a_listing_that_marks_everything_reaches_only_the_tree() {
     logged(
         "a_listing_that_marks_everything_reaches_only_the_tree",
         |log| {
+            // Every assertion below rests on a COMPLETE listing, and a
+            // `hidepid` `/proc` can never give one: `proc_restricted()`
+            // holds, `list()` answers `Partial`, and "a partial walk proves
+            // nothing" by design. The CI runners mount `/proc`
+            // `hidepid=invisible`, where this reads as "process table
+            // unreadable" / "the dead tree was not proven dead" / "a walk did
+            // not grow past its initial capacity" -- the host's posture, not
+            // a defect. Unlike the kill-acknowledgement tests, which have a
+            // documented degraded answer to assert, there is nothing to check
+            // here without the premise, so record a tracked skip the way this
+            // crate already does for absent user namespaces.
+            // Linux-only: `proc_restricted` and the skip tracker are both
+            // gated to it (the tracker is a `cfg(target_os = "linux")`
+            // dev-dependency), and no other platform has a `hidepid` to be
+            // restricted by.
+            #[cfg(target_os = "linux")]
+            if proc_restricted() {
+                ci_skip_tracker::skip!(
+                    "this host mounts /proc with hidepid, so a walk is always Listing::Partial \
+                     and the complete listing this test needs is unreachable"
+                );
+            }
             let tree = Tree::spawn("sleep 600 & sleep 600 & wait")?;
             let members = tree.descendants(2)?;
             let outsider_tree = Tree::spawn("exec sleep 600")?;
@@ -836,6 +858,28 @@ fn a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead() {
     logged(
         "a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead",
         |log| {
+            // Every assertion below rests on a COMPLETE listing, and a
+            // `hidepid` `/proc` can never give one: `proc_restricted()`
+            // holds, `list()` answers `Partial`, and "a partial walk proves
+            // nothing" by design. The CI runners mount `/proc`
+            // `hidepid=invisible`, where this reads as "process table
+            // unreadable" / "the dead tree was not proven dead" / "a walk did
+            // not grow past its initial capacity" -- the host's posture, not
+            // a defect. Unlike the kill-acknowledgement tests, which have a
+            // documented degraded answer to assert, there is nothing to check
+            // here without the premise, so record a tracked skip the way this
+            // crate already does for absent user namespaces.
+            // Linux-only: `proc_restricted` and the skip tracker are both
+            // gated to it (the tracker is a `cfg(target_os = "linux")`
+            // dev-dependency), and no other platform has a `hidepid` to be
+            // restricted by.
+            #[cfg(target_os = "linux")]
+            if proc_restricted() {
+                ci_skip_tracker::skip!(
+                    "this host mounts /proc with hidepid, so a walk is always Listing::Partial \
+                     and the complete listing this test needs is unreachable"
+                );
+            }
             let tree = Tree::spawn("sleep 600 & sleep 600 & sleep 600 & wait")?;
             let members = tree.descendants(3)?;
             // Room for two at first: it grows.
@@ -1028,6 +1072,28 @@ fn a_tree_is_not_proven_dead_while_a_remembered_orphan_lives() {
     logged(
         "a_tree_is_not_proven_dead_while_a_remembered_orphan_lives",
         |log| {
+            // Every assertion below rests on a COMPLETE listing, and a
+            // `hidepid` `/proc` can never give one: `proc_restricted()`
+            // holds, `list()` answers `Partial`, and "a partial walk proves
+            // nothing" by design. The CI runners mount `/proc`
+            // `hidepid=invisible`, where this reads as "process table
+            // unreadable" / "the dead tree was not proven dead" / "a walk did
+            // not grow past its initial capacity" -- the host's posture, not
+            // a defect. Unlike the kill-acknowledgement tests, which have a
+            // documented degraded answer to assert, there is nothing to check
+            // here without the premise, so record a tracked skip the way this
+            // crate already does for absent user namespaces.
+            // Linux-only: `proc_restricted` and the skip tracker are both
+            // gated to it (the tracker is a `cfg(target_os = "linux")`
+            // dev-dependency), and no other platform has a `hidepid` to be
+            // restricted by.
+            #[cfg(target_os = "linux")]
+            if proc_restricted() {
+                ci_skip_tracker::skip!(
+                    "this host mounts /proc with hidepid, so a walk is always Listing::Partial \
+                     and the complete listing this test needs is unreachable"
+                );
+            }
             let tree = Tree::spawn("sh -c 'sleep 600 & wait' & wait")?;
             let members = tree.descendants(2)?;
             let mut guard = armed(&tree)?;
