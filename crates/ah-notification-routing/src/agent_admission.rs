@@ -278,7 +278,13 @@ mod tests {
         assert_eq!(
             registered,
             vec![
-                // Class 1 — halting and stall detection (M7).
+                // Class 1 — halting and stall detection: the conclusion (M7)
+                // and its periodic reminder while the command stays stuck
+                // (M11, `[anti_halting.process_timeouts]`).
+                (
+                    "process.timeout".to_string(),
+                    AdmissionClass::HaltingAndStalls
+                ),
                 (
                     "stall.concluded".to_string(),
                     AdmissionClass::HaltingAndStalls
@@ -317,7 +323,7 @@ mod tests {
             "the registered set changed: update the spec's enumerated kinds and this \
              assertion together, deliberately",
         );
-        assert_eq!(allowlist.len(), 8);
+        assert_eq!(allowlist.len(), 9);
 
         // Everything the spec explicitly refuses stays refused — `register`
         // admits a kind, never a neighbourhood of it.

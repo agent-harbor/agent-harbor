@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M5, M7, M8, M9, and M10 are completed; M10 put the live Anti-Halting Monitor into `ah agent record` (one `AntiHaltingMonitor` per live command inside `CommandTraceBridge`, the `HangDiagnosticEngine` behind each, conclusions on the recorded session's queue through M7's `AntiHaltingChannel`, `StallIncident` → `AntiHaltingResumeConfirmed`; the REST executor's tasks run in that recorder). Next on `m4`: M11 (set each conclusion's `StallDelivery` from `[anti_halting.process_timeouts]` in `LiveAntiHalting` — the seam is the conclusion tap in `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs` — resolving `mode = "auto"` against M9's `NotificationCapability::acts_during_foreground_command`, plus `ah-proc-contain` session-end and crash-recovery reaping and the `ah agent` background-process CLI) → M12; execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :next_steps: M1, M2, M3, M4, M5, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`). Next on `m4`: M11 phase 2 (the `auto_background` takeover — replace `in_band_takeover_fallback` in `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`, which publishes in-band conclusions on the queue until then — plus `ah-proc-contain` handles on `BackgroundProcess` and session-end teardown), then phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI, whose commands then join the reminders' `follow_up`) → M12; execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
   :last_updated: 2026-10-18
   :current_milestone: M11
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
@@ -163,7 +163,7 @@
       file: crates/ah-notification-routing/src/sinks/agent_session_dispatch.rs
 
     - test_name: proptest_queue_read_from_any_id_is_a_suffix
-      description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost
+      description: Property test over arbitrary append/read/coalesce/retract sequences — for every id K ever observed, read-from-K returns a contiguous suffix of the appended order, and no admitted event is ever lost. Since M11 the sequences also replace standing correlated entries (`supersede`), ask to replace entries that do not stand (refused, nothing changes) and retract replaced entries (no line added): a replaced entry is never handed out again, also to a reader holding its id
       status: passing
       file: crates/ah-notification-routing/tests/agent_session_queue_properties.rs
 
@@ -2221,9 +2221,9 @@
       file: crates/ah-command-trace-server/src/anti_halting/config.rs
 
     - test_name: test_unhonoured_anti_halting_keys_are_reported
-      description: Every `[anti_halting]` key that is set and not honoured is reported once with the milestone that will honour it (`[process_timeouts]`, `[interactive_background]`, `[process_grouping]`: M11; `[loop_detector]`, `[thinking_stall]`: M12; the output guard's redirection keys: Agent-Anti-Halting M23; `freeze_before_capture`: M13, debug-level on macOS; `[diagnostic_agent]`: no milestone), or why it is refused (`[redaction] enabled = false`, `redact_env_vars = false`); out-of-range values, invalid patterns and unknown keys are reported; honoured keys and harmless values are not
+      description: Every `[anti_halting]` key that is set and not honoured is reported once with the milestone that will honour it (`[interactive_background]`, `[process_grouping]`: M11; `[loop_detector]`, `[thinking_stall]`: M12; the output guard's redirection keys: Agent-Anti-Halting M23; `freeze_before_capture`: M13, debug-level on macOS; `[diagnostic_agent]`: no milestone), or why it is refused (`[redaction] enabled = false`, `redact_env_vars = false`); out-of-range values, invalid patterns and unknown keys are reported; honoured keys and harmless values are not. Since M11 phase 1 `[process_timeouts]` is honoured: it is no longer reported as such, but its unusable values (a multiplier below 1, a cap below `initial_timeout`) and unknown keys are
       status: passing
-      falsifying_mutation: Not looking up deferred tables (`&& false` in the `DEFERRED_TABLES` lookup of `settings_notices`): `[diagnostic_agent]` reported as "is not an [anti_halting] key and is ignored" instead of with its owner
+      falsifying_mutation: Not looking up deferred tables (`&& false` in the `DEFERRED_TABLES` lookup of `settings_notices`): `[diagnostic_agent]` reported as "is not an [anti_halting] key and is ignored" instead of with its owner; M11: not reporting `[process_timeouts]` problems (`validated().1.into_iter().take(0)`): the `process_timeouts.backoff_multiplier` notice missing from the reported list
       file: crates/ah-command-trace-server/src/anti_halting/config.rs
 
     - test_name: test_stuck_threshold_separates_marginal_progress_from_a_stall
@@ -2282,7 +2282,7 @@
 
 ** M11: Wire `[anti_halting.process_timeouts]` delivery (`monitor` exponential backoff vs `auto_background`) and `ah-background-proc` CLI
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M10
    :complexity: large
    :END:
@@ -2294,20 +2294,85 @@
     expose the background-process interaction subcommands in `ah-cli`.
 
 *** Deliverables
-    - [ ] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
+    M11 lands in three phases: phase 1 (configuration, per-command mode
+    resolution, `monitor` delivery with backoff reminders — done), phase 2 (the
+    `auto_background` takeover and `ah-proc-contain` handles with session-end
+    teardown), phase 3 (crash-recovery leases and the `ah agent` background-process
+    CLI).
+
+    - [X] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
       `initial_timeout`, `backoff_multiplier`, `max_notification_interval`)
-      resolved with the third-party agent's `NotificationCapability`
-    - [ ] `monitor` delivery mode: publishes Class 1 process-timeout events onto
+      resolved with the third-party agent's `NotificationCapability` — phase 1:
+      `ProcessTimeoutSettings` → `ProcessTimeouts`
+      (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`; the
+      spec's defaults `auto`, 60 s, 2.0, 30 m; durations need a unit; a zero
+      `initial_timeout`, a multiplier below 1 or not finite, a cap below
+      `initial_timeout` are each reported once and replaced), resolved through the
+      configuration's file layers, then `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*`, then
+      `ah agent record --process-timeouts-mode`; M10's "set but not honoured"
+      notice for the table is gone (its unusable values and unknown keys are still
+      reported). `initial_timeout` is the first **delivery** interval — conclusion
+      to first reminder — and never moves the conclusion, which
+      `[anti_halting.timeouts] base_timeout` and the ladder decide (decided and
+      documented in `specs/Agent-Anti-Halting.md` § "Process Timeout Delivery and
+      Periodic Backoff"). Per command, before every check, the live monitor
+      resolves the delivery (`ProcessTimeouts::resolve`) and the conclusion records
+      it as its `StallDelivery`: a command the agent reported it left running in
+      the background → `monitor`; explicit `monitor` / `auto_background`; `auto` →
+      `monitor` only when the capability record says the agent acts on `ah agent
+      monitor` output during a foreground command
+      (`NotificationCapability::foreground_delivery`), looked up for the agent and
+      version the command itself reports (Claude Code's
+      `AI_AGENT=claude-code_<version>_agent`, `ReportedAgent`) or the recorded
+      agent's (`--agent-software`, unversioned: unverified); Claude Code, every
+      agent without a verified stream tool and an unknown agent resolve to
+      `auto_background`. Foreground vs background is what the agent reports in its
+      native session file when a tool call returns while its command runs
+      (`AgentBackgroundLaunches`: Claude Code's output file "Output is being
+      written to: <path>" matched against the command's descriptor 1, Gemini CLI's
+      "PID: <pid>", Codex's "Process running with session ID" with its call's
+      `cmd` in the result's header), fed by the recorder's session watcher — every
+      surveyed agent backgrounds by changing its own state, not the process, so
+      the process tree cannot tell; foreground is the safe default. Each wording
+      is read only in its own agent's results (`AgentBackgroundLaunches::for_agent`,
+      the recorded agent's watcher), and Claude Code's only for a command whose
+      `AI_AGENT` tag reports a version it was verified for (2.1.140–2.1.300);
+      Gemini CLI and Codex report no version, so theirs are pinned to the agent
+      alone
+    - [X] `monitor` delivery mode: publishes Class 1 process-timeout events onto
       the session notification queue on the exponential backoff schedule
       (`min(initial_timeout * backoff_multiplier^k, max_notification_interval)`),
       each carrying `supersedes` for the prior timeout event of that process and
-      retracting the standing entry when the process exits or is killed
+      retracting the standing entry when the process exits or is killed — phase 1:
+      the monitor's `ReminderSchedule` (anchored at the conclusion and each due
+      time, never bursting after a late check, on an injectable `MonitorClock`)
+      re-diagnoses the still-running command when a reminder is due and sends a
+      `StallReminder` (`LadderEvent::Reminded`), published as the new class-1 kind
+      `process.timeout` (registered beside `stall.concluded`; pinned registry and
+      the spec's kinds updated) that **replaces** the standing entry through the
+      queue's new `AgentEventQueue::supersede` — appended at the tail with
+      `supersedes`, the replaced entry never handed to a reader that had not
+      reached it (`retracted = 2`), so a live `ah agent monitor` gets one line per
+      reminder and a late reader (stream, hook drain, proxy note) only the latest;
+      the command's end retracts whichever entry stands. A conclusion resolved to
+      `auto_background` records `InBand` and, until the phase-2 takeover exists, is
+      published on the queue through one named fallback
+      (`LiveCommands::in_band_takeover_fallback`) — nothing is dropped
     - [ ] `auto_background` delivery mode: wires `ah-background-proc`
       (`BackgroundProcessManager`, `PtyScreenBuffer`, `KeySequence`) into
       `ah-recorder` / command execution so hung foreground commands detach with
       synthetic exit code `130` and `[AH-ANTI-HALT]` tool output, then transition
       subsequent reminders while backgrounded to the exponential-backoff
-      `monitor` schedule
+      `monitor` schedule — phase 2: replaces `in_band_takeover_fallback` (keeping it
+      for a takeover that fails); the reminders already follow an in-band
+      conclusion (the first is appended, nothing standing). It must not take over a
+      command no tool call waits on: Claude Code's `Monitor` tool reports no
+      identity of the command it starts, so such commands still resolve as
+      foreground; Gemini CLI's and Codex's background reports are pinned to the
+      agent but not to a version (neither reports one to the recorder), so the
+      takeover needs their verified versions first; and a background report that
+      arrives after the conclusion (a late Ctrl+B) cannot undo a takeover already
+      made
     - [ ] Attach an `ah-proc-contain` containment handle to each
       `BackgroundProcess` in `ah-background-proc` so `cleanup_expired()` and
       session teardown (`BackgroundProcessManager::terminate_all()` / `Drop`)
@@ -2326,13 +2391,95 @@
 
 *** Verification
     - test_name: test_process_timeouts_mode_selects_monitor_vs_auto_background
-      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode)
+      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode). Phase 2 writes it, for the `auto_background` takeover; the selection half is phase 1's `test_process_timeouts_resolve_the_delivery_and_monitor_publishes` (passing), whose matrix it extends with the takeover's synthetic exit code and `[AH-ANTI-HALT]` output
       status: pending
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
+    - test_name: test_process_timeouts_resolve_the_delivery_and_monitor_publishes
+      description: Phase 1 of the selection test. The resolution matrix of `ProcessTimeouts::resolve` — explicit `monitor` and `auto_background`; `auto` for a foreground command against Claude Code verified (→ `auto_background`), a record that acts during a foreground command (→ `monitor`), an unverified version and an unknown agent (→ `auto_background`); a background-launched command (→ `monitor` whatever the mode) — and, on two real monitors concluded through their deadline, the resolved delivery recorded on the conclusion and on the forwarded `StallConcluded`, the `monitor` one published as one class-1 `stall.concluded` by the production consumer into a real queue and the in-band one publishing nothing there
+      status: passing
+      falsifying_mutation: Concluding with `StallDelivery::Monitor` instead of the resolved delivery in `conclude_stall`: "pid 4100202: the conclusion records the delivery resolved for its command", left Monitor right InBand; separately, inverting the capability test in `resolve` (`if !agent.acts_during_foreground_command`): "mode = auto, Foreground, claude_code 2.1.272: its Monitor output waits until a foreground tool call returns", left (Monitor, Monitor) right (AutoBackground, InBand)
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
     - test_name: test_process_timeout_monitor_emits_exponential_backoff_notifications
-      description: While a non-terminating process remains alive in `monitor` mode, notifications are emitted at exponentially increasing intervals (`initial_timeout * backoff_multiplier^k` capped at `max_notification_interval`), each superseding the prior event for that process, and the standing entry is retracted when the process terminates
-      status: pending
+      description: While a non-terminating process remains alive in `monitor` mode, notifications are emitted at exponentially increasing intervals (`initial_timeout * backoff_multiplier^k` capped at `max_notification_interval`), each superseding the prior event for that process, and the standing entry is retracted when the process terminates. On a `ManualClock`, a real monitor (scripted engine) reminds 1, 2, 4, 8, 16, 30 and 30 minutes after the conclusion and each previous reminder — none a second early — each a fresh re-diagnosis (its own persisted bundle) with the updated elapsed time and the next interval, published through the production consumer into a real queue as one `process.timeout` replacing the standing entry; a live reader (`read_from` with its cursor, as `ah agent monitor`) gets exactly one line per reminder, `supersedes` naming the line it replaces; a late reader — from the start, and a hook's first drain — gets only the latest; the kill (the command's end without an exit code) retracts it, and no reminder follows
+      status: passing
+      falsifying_mutation: Ignoring the multiplier in `BackoffSchedule::interval` (`powi(exponent * 0)`): "the next interval", left 60s right 120s; separately, handing replaced entries to readers (`read_from`'s `retracted <> ?` made `retracted <> ? + 7`): "a late reader sees only the latest entry", left 8 right 1
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_is_killed
+      description: A real `ah agent record --passthrough` session with `[anti_halting.process_timeouts] mode = "monitor"`, `initial_timeout = "1s"`, `backoff_multiplier = 2.0`, `max_notification_interval = "4s"`: the stand-in agent's command stalls and a real `ah agent monitor` streaming the session prints the conclusion and then three `process.timeout` reminders, none before its due time (1 s, 3 s, 7 s after the conclusion), each superseding the line before it and stating the next interval (2 s, 4 s, 4 s), each pointing at its own bundle; a second `ah agent monitor` attaching then prints only the latest reminder; the agent kills the command with `SIGKILL` (seen by the monitor as a signalled end), the live stream's last line is the retraction of the standing reminder, no reminder follows, and the queue then holds only the withdrawn reminder and its retraction. Every process (recorder, both monitors) is a root of an `ah-test-process-tree`
+      status: passing
+      falsifying_mutation: Reminders never falling due (`reminders.is_due(now) && false` in `check_hang_conditions`): "the conclusion and three reminders are streamed while the command is stuck" after the 90 s wait — the live stream held only the conclusion
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_live_monitor_resolves_each_commands_delivery_and_reminds
+      description: The live layer resolves each command's delivery itself — `auto` against the capability record of the agent and version the command reports (`AI_AGENT=claude-code_2-1-272_agent` → `auto_background`, the reason naming `claude_code 2.1.272`) and against the agent's background reports, by pid, by command string, by output file (the command's descriptor 1, of a command reporting a verified Claude Code version) and by a report that arrived before the command's start (→ `monitor`), while an output-file report naming a command that reports an unverified version (2.1.139) is not read (→ `auto_background`) — and each conclusion records it; the in-band conclusions are published on the queue exactly once each through the phase-1 fallback; on a `ManualClock` every command is reminded about once, each reminder replacing its conclusion (a late reader sees one line per command); session end retracts them all
+      status: passing
+      falsifying_mutation: Dropping the phase-1 fallback (`conclusion.delivery == StallDelivery::InBand && false`): "every conclusion reaches the queue once", left 4 right 6 (the in-band conclusions reached no one); separately, ignoring background reports (`if true || matches!(command.launch, …)` in `mark_background`): "pid 6002", left InBand right Monitor; separately, not pinning Claude Code's report to a version (`background_reports_verified` returning true): "pid 6006", left Monitor right InBand
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_agent_background_launches_are_read_from_tool_results
+      description: The agents' reports of a command left running in the background are read from their native session entries — Claude Code's output file in each phrasing (run in background, timeout auto-backgrounding, Ctrl+B, moved to deliver a message, the colon-less task form), Gemini CLI's pid in both phrasings, Codex's unified exec "Process running with session ID" in the result's header with its call's `cmd` — and a finished command, a Codex result with an exit code (also one whose own output quotes the header), a result without its call or another tool's output report nothing; each agent's wording is read only in its own results (`AgentBackgroundLaunches::for_agent`), so another agent's, Qwen's, Goose's, an unknown agent's or an unnamed reader's report nothing; the command string never reaches the log
+      status: passing
+      falsifying_mutation: Not recognising Codex's running session (`.filter(|_| false)`): left None right Some(CommandString("cargo build --release")); separately, reading the whole Codex result instead of its header: left Some(CommandString("cat notes.txt")) right None; separately, reading Claude Code's wording for every other agent (`_ => Some(BackgroundReporter::ClaudeCode)`): left Some(OutputFile(…)) right None
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_a_command_reports_its_agent_and_version
+      description: A Claude Code Bash-tool shell's `AI_AGENT=claude-code_<version>_agent` reports the agent and its dotted version (pre-release kept); other tags, malformed versions and other variables report nothing; its background reports are read only at 2.1.140–2.1.300 (not 2.1.139, 2.1.301 or an unparsable version); the reported version's capability record answers
+      status: passing
+      falsifying_mutation: Not re-dotting the version (`release.join("-")`): left Some(ReportedAgent { version: "2-1-272" }) right Some(ReportedAgent { version: "2.1.272" })
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_the_capability_record_selects_the_process_timeout_delivery
+      description: Through the production `ProcessTimeouts::resolve`, the real capability record resolves `auto`: Claude Code 2.1.272 foreground → `auto_background` (the reason naming the row and its `Monitor`), background → `monitor`; Claude Code unverified or unreported, Codex and an unknown agent → `auto_background`; a verified row acting during a foreground command → `monitor`
+      status: passing
+      falsifying_mutation: `foreground_delivery` claiming every agent acts during a foreground command (`true || …`): left Monitor right InBand for Claude Code 2.1.272
+      file: crates/ah-agents/src/notification_capability/capability.rs
+
+    - test_name: test_a_replacement_reaches_live_readers_once_and_late_readers_alone
+      description: `AgentEventQueue::supersede` appends the replacement at the tail with `supersedes` and the condition's correlation (moved off the replaced entry), a live reader gets exactly one line per replacement, the condition's live entry is the latest, a late reader, a hook drain and a proxy-note peek are handed only the latest (replaced entries not counted as waiting); an external replacement, a replaced entry, another condition's entry, an entry without correlation and an unknown id are refused and change nothing; retracting the latest withdraws it, and retracting a replaced entry does not bring it back
+      status: passing
+      falsifying_mutation: Handing replaced entries to readers (`read_from`'s `retracted <> ? + 7`): left [1, 2, 3, 4] right [1, 4]; separately, not moving the correlation off the replaced entry: "supersede the standing entry: … UNIQUE constraint failed: agent_session_events.org_id, …kind, …correlation_id"
+      file: crates/ah-notification-routing/tests/agent_session_queue.rs
+
+    - test_name: test_process_timeout_settings_follow_the_spec
+      description: `[anti_halting.process_timeouts]` loads with the spec's defaults (`auto`, 60 s, 2.0, 30 m) and every key's documented spelling; a bare-number duration and an unknown mode are refused
+      status: passing
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_process_timeout_settings_are_validated
+      description: A zero `initial_timeout`, a `backoff_multiplier` below 1 or not finite, and a `max_notification_interval` below `initial_timeout` are each reported and replaced as reported (the default, the default, the first interval); a multiplier of exactly 1 is a constant schedule
+      status: passing
+      falsifying_mutation: Accepting a multiplier below 1 (`>= 0.0`): the report lacks `backoff_multiplier` ("[… initial_timeout …, … max_notification_interval …]")
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_process_timeout_overrides_parse_like_the_file
+      description: Environment and flag overrides set each key from text parsed as the file's value (dashed keys and mode accepted); an unknown key or an unusable value is refused and changes nothing
+      status: passing
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_backoff_intervals_grow_geometrically_up_to_the_cap
+      description: `Δt_k` with the defaults is 1, 2, 4, 8, 16 then 30 minutes for good, also where the power overflows
+      status: passing
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_reminder_schedule_is_anchored_and_never_bursts
+      description: The reminder schedule is anchored at the conclusion and each due time (a late send does not delay the next), restarts from now after a very late check instead of bursting, and a deferred slot is retried an interval later uncounted
+      status: passing
+      falsifying_mutation: Measuring the next slot from the send (`self.due = now + next_in`): the due time after a send 5 s late is 5 s later than anchored (left/right `Instant`s 5 s apart)
+      file: crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs
+
+    - test_name: test_process_timeouts_resolve_through_the_configuration_chain
+      description: The file layers, then `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` (key by key; an unusable value leaves the file's), then `--process-timeouts-mode`; the recorded agent named with `--agent-software` gives the capability for commands that report none (Claude Code unversioned, Codex, unknown: blocked by a foreground command), carried by the recorder's setup
+      status: passing
+      falsifying_mutation: Not applying the environment (`PROCESS_TIMEOUT_ENV.iter().take(0)`): left AutoBackground right Monitor
+      file: crates/ah-cli/src/live_anti_halting.rs
+
+    - test_name: test_initial_timeout_paces_reminders_not_the_conclusion
+      description: `initial_timeout` is the first delivery interval, not the detection deadline: with a 1 ms `initial_timeout` and a ten-minute ladder deadline nothing is concluded or reminded however far the reminder clock moves (and past 1 ms of real time); with a 5 ms deadline and an hour's `initial_timeout` the stall is concluded at the deadline and its first reminder is due an hour after the conclusion
+      status: passing
+      falsifying_mutation: Taking `initial_timeout` for the ladder's deadline (`deadline: now + config.process_timeouts.backoff.initial()` in `MonitoredProcess::new`): "nothing happens before the ladder's deadline"
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
     - test_name: test_session_end_terminates_all_taken_over_background_processes

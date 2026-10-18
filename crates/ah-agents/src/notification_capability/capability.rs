@@ -552,6 +552,40 @@ impl NotificationCapability {
         )
     }
 
+    /// What `[anti_halting.process_timeouts] mode = "auto"` resolves a
+    /// foreground command's stall against
+    /// (`ah_command_trace_server::anti_halting::ProcessTimeouts::resolve`):
+    /// [`Self::acts_during_foreground_command`], and — for the log — the row
+    /// and version it rests on, or why there is none.
+    pub fn foreground_delivery(
+        &self,
+    ) -> ah_command_trace_server::anti_halting::ForegroundDeliveryCapability {
+        let version = self.reported_version.as_deref().unwrap_or("(no version reported)");
+        let basis = match &self.stream {
+            StreamTier::Verified {
+                tool,
+                acts_during_foreground_command: true,
+                ..
+            } => format!(
+                "{} {version}: its verified `{}` stream tool delivers output while a foreground \
+                 command runs",
+                self.agent, tool.name
+            ),
+            StreamTier::Verified { tool, .. } => format!(
+                "{} {version}: output of its `{}` stream tool waits until a foreground tool call \
+                 returns",
+                self.agent, tool.name
+            ),
+            StreamTier::Unverified { reason, .. } | StreamTier::Absent { reason } => {
+                format!("{reason}, so it is treated as blocked by a foreground command")
+            }
+        };
+        ah_command_trace_server::anti_halting::ForegroundDeliveryCapability {
+            acts_during_foreground_command: self.acts_during_foreground_command(),
+            basis,
+        }
+    }
+
     /// The tier a session of this agent is delivered through.
     ///
     /// A verified background stream-watching tool is `native-stream` when the
@@ -821,6 +855,76 @@ mod tests {
             assert!(degraded.stream_degradation().is_some());
             assert_eq!(degraded.delivery_tier(true), NotificationTier::ProxyInject);
         }
+    }
+
+    /// The record's answer for `[anti_halting.process_timeouts] mode = "auto"`
+    /// (Agent Notification Channel M11): Claude Code at a verified version
+    /// cannot act on `ah agent monitor` output during a foreground command, so
+    /// its foreground stalls resolve to `auto_background`; neither can an
+    /// unverified version or an agent with no verified stream tool; a verified
+    /// row that can resolves to `monitor`. Pins the record → resolution path
+    /// end to end, through the production `ProcessTimeouts::resolve`.
+    #[test]
+    fn test_the_capability_record_selects_the_process_timeout_delivery() {
+        use ah_command_trace_server::anti_halting::{
+            CommandLaunch, ProcessTimeoutMode, ProcessTimeouts,
+        };
+        use ah_hang_diag::StallDelivery;
+
+        let auto = ProcessTimeouts::default();
+        assert_eq!(auto.mode, ProcessTimeoutMode::Auto);
+        let resolve = |capability: &NotificationCapability, launch: &CommandLaunch| {
+            auto.resolve(launch, &capability.foreground_delivery())
+        };
+        let foreground = CommandLaunch::Foreground;
+        let background = CommandLaunch::Background {
+            evidence: "left running".into(),
+        };
+
+        let claude = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
+        let resolved = resolve(&claude, &foreground);
+        assert_eq!(resolved.delivery, StallDelivery::InBand, "{resolved:?}");
+        assert_eq!(resolved.mode, ProcessTimeoutMode::AutoBackground);
+        assert!(
+            resolved.reason.contains("claude_code 2.1.272") && resolved.reason.contains("Monitor"),
+            "{}",
+            resolved.reason
+        );
+        assert_eq!(
+            resolve(&claude, &background).delivery,
+            StallDelivery::Monitor,
+            "a background command never blocks the agent"
+        );
+
+        for (agent, version) in [
+            (AgentType::ClaudeCode, Some("2.1.139")),
+            (AgentType::ClaudeCode, None),
+            (AgentType::Codex, Some("0.162.1")),
+            (AgentType::Unknown("frobnicator".into()), None),
+        ] {
+            let capability = notification_capability(&agent, version);
+            let resolved = resolve(&capability, &foreground);
+            assert_eq!(
+                resolved.delivery,
+                StallDelivery::InBand,
+                "{agent:?} {version:?}: no verified stream tool — treated like Claude Code: {}",
+                resolved.reason
+            );
+        }
+
+        // A verified row that acts during a foreground command (none is
+        // recorded yet) is delivered on the queue.
+        let mut acting = claude.clone();
+        if let StreamTier::Verified {
+            acts_during_foreground_command,
+            ..
+        } = &mut acting.stream
+        {
+            *acts_during_foreground_command = true;
+        }
+        let resolved = resolve(&acting, &foreground);
+        assert_eq!(resolved.delivery, StallDelivery::Monitor, "{resolved:?}");
+        assert!(resolved.reason.contains("delivers output while a foreground command runs"));
     }
 
     #[test]

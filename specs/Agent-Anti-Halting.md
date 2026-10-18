@@ -1429,6 +1429,106 @@ backoff_multiplier = 2.0
 max_notification_interval = "30m"
 ```
 
+#### How the table is resolved, and what a reminder is
+
+The table is `ProcessTimeoutSettings`, validated into the `ProcessTimeouts` a live monitor
+runs with (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`).
+
+- **The configuration chain.** The `[anti_halting.process_timeouts]` table of the merged
+  configuration ([Configuration.md](Configuration.md): system, user, repository, `--config`),
+  then the environment variables `AH_ANTI_HALTING_PROCESS_TIMEOUTS_MODE`,
+  `AH_ANTI_HALTING_PROCESS_TIMEOUTS_INITIAL_TIMEOUT`,
+  `AH_ANTI_HALTING_PROCESS_TIMEOUTS_BACKOFF_MULTIPLIER` and
+  `AH_ANTI_HALTING_PROCESS_TIMEOUTS_MAX_NOTIFICATION_INTERVAL`, then
+  `ah agent record --process-timeouts-mode <auto|monitor|auto_background>`. An override is
+  parsed as the file's value would be; one that does not parse is reported and ignored.
+- **Validation.** Durations need a unit (`"60s"`, `"30m"`): a bare number is refused, as
+  everywhere in `[anti_halting]`, and so is an unknown `mode` (the table is then unusable and
+  the defaults are used, said once). A zero `initial_timeout` is replaced by the default 60 s;
+  a `backoff_multiplier` below 1 or not finite — below 1 the reminders would grow more frequent
+  the longer a command stays stuck — by 2; a `max_notification_interval` shorter than
+  `initial_timeout` is raised to it. Each replacement is reported once, naming what is used.
+- **`initial_timeout` is not `base_timeout`.** `[anti_halting.timeouts] base_timeout` (5
+  minutes) is the **detection** deadline: when the escalation ladder starts on a command, which
+  with its progress-aware extensions decides when a stall is concluded. `initial_timeout` (60
+  seconds) is the first **delivery** interval: the time from the conclusion — the first
+  notification — to the first reminder. This table configures delivery only ("what is
+  configurable under `[anti_halting.process_timeouts]` … is **how** a … notification is
+  delivered"), so it never moves a conclusion: no command is reported before the ladder
+  concluded it, and a long build that keeps progressing is never "timed out" by
+  `initial_timeout`. (The table's comment, "Initial timeout before the first process timeout
+  intervention / notification", read both ways; this is the reading Agent Harbor implements.)
+- **The schedule.** Reminder `k` is due `Δt_(k-1)` after reminder `k-1` was due, the conclusion
+  being reminder 0 — with the defaults 1, 3, 7, 15, 31, 61, 91 … minutes after the conclusion.
+  It is anchored at due times, so a slow re-diagnosis does not push the rest back; a check so
+  late that the next slot has passed restarts from now instead of sending a burst. It runs on
+  the monitor's clock (`MonitorClock`: real time in production; a test drives it with
+  `ManualClock`).
+- **A reminder is a re-diagnosis.** When a reminder is due the monitor runs the full ladder
+  again (not progress-aware) on the engine's thread, persists its redacted bundle, and sends a
+  `StallReminder` — a fresh `StallConclusion` (category, level, degradation, the bundle's
+  reference) with how long the command has now been running, the reminder's number and the next
+  interval — published as one class-1 `process.timeout` that **replaces** the standing entry
+  for the command ([Agent-Notification-Channel.md § 1](Agent-Notification-Channel.md#1-halting-and-stall-detection)).
+  A re-diagnosis that finds the process gone sends nothing (its end is on its way) and is tried
+  again one interval later; one that cannot inspect the process sends a degraded reminder. Its
+  `follow_up` is `ah agent evidence show <bundle>`; the background-process commands
+  (`ah agent pty-snapshot|send-keys|kill <id>`) join it when they exist (M11 phase 3).
+- **The mode, per command.** Before every check the live monitor resolves the command's
+  delivery (`ProcessTimeouts::resolve`), and a conclusion records the one in force: (1) a
+  command launched in the background → `monitor`, whatever the mode — no tool call waits on it,
+  so there is no tool result to carry `[AH-ANTI-HALT]` and the agent's turn is free to read the
+  queue; (2) `mode = "monitor"` → `monitor`; (3) `mode = "auto_background"` → in-band; (4)
+  `mode = "auto"` → `monitor` when the capability record says the agent acts on
+  `ah agent monitor` output during a foreground command, in-band otherwise — Claude Code, and
+  every agent with no verified stream tool, an unverified version, or that is not known.
+- **Which agent, which version.** The record is looked up for the agent and version the
+  **command itself** reports — Claude Code tags every shell of its Bash tool
+  `AI_AGENT=claude-code_<version>_agent` (the version's dots as dashes), the exact version of
+  the binary running the command — and otherwise for the agent the session is recorded for
+  (`ah agent record --agent-software`, which the direct launchers and the REST executor pass),
+  at an unreported version. No `--version` probe is run: Claude Code is the only agent with a
+  verified stream tool and reports its version on every command, and an agent that reports
+  none resolves as unverified — the safe answer.
+- **Foreground or background.** Every surveyed agent backgrounds a command by changing **its
+  own** state, not the process: Claude Code's `run_in_background`, its timeout
+  auto-backgrounding, Ctrl+B and an interrupted turn all keep the same shell, started the same
+  way (standard output to a task output file, detached; `g7()` in the 2.1.272 bundle); Gemini
+  CLI's `is_background` promotes the running process after a delay (`shell.ts`, 0.64); Codex's
+  unified exec returns after its yield time with the process still running. Nothing in the
+  process tree tells such a command from a foreground one, and a shell that backgrounds its own
+  job (`cmd &`, `nohup`, `setsid`) exits at once and stops being monitored, so it is never
+  concluded. The signal is therefore what the agent reports in its native session file when a
+  tool call returns while its command keeps running (`AgentBackgroundLaunches`, fed by the
+  recorder's session watcher): Claude Code's "Output is being written to: `<path>`" (on every
+  way a Bash command reaches the background, 2.1.140–2.1.300) names the command whose standard
+  output is that file; Gemini CLI's "Command is running in background. PID: `<pid>`." / "moved
+  to background (PID: `<pid>`)" names its process; Codex's "Process running with session ID
+  `<n>`" in a result's header (not in the command's own output after `Output:`) names its
+  call's `cmd`, the shell's command string. Each agent's wording is read only in **that
+  agent's** results — the recorded agent's session watcher — so one agent's phrase quoted in
+  another's tool output names nothing, and an agent whose wording was not read (every other
+  agent, Gemini CLI forks included) reports nothing. Like a capability record, a wording is
+  pinned to the versions it was verified for where the command reports one: Claude Code's
+  output file names only a command whose `AI_AGENT` tag reports 2.1.140–2.1.300. Gemini CLI
+  and Codex report no version to the recorder and none is probed, so theirs are pinned to the
+  agent alone — a changed wording matches nothing and the command stays foreground; before
+  the in-band takeover (M11 phase 2) relies on them, they need a version to be pinned to. A
+  command is **foreground** until
+  the agent says otherwise — the safe default: a foreground command taken for a background one
+  would leave a blocked agent waiting for a queue line it cannot read until its tool call
+  returns. Without a session watcher (a recording without `--out-file`, an agent without one)
+  every command is foreground. Claude Code's `Monitor` tool reports no identity of the command
+  it starts ("Monitor started (task …)"), so its commands stay foreground too — which changes
+  nothing while every delivery reaches the queue, and which the in-band takeover (M11 phase 2)
+  must account for before it takes over a command no tool call waits on.
+- **The in-band takeover is M11 phase 2.** Until it lands, a conclusion resolved to in-band has
+  reached no one, so the live monitor publishes it on the queue instead, through one named
+  fallback (`in_band_takeover_fallback` in
+  `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`) that phase 2 replaces with
+  the takeover. The conclusion still records `InBand`; its reminders go to the queue as every
+  concluded command's do.
+
 #### The conclusion, and what reaches the agent's queue
 
 The ladder's end is a **conclusion**: `AntiHaltingMonitor::conclude_stall(bundle)` redacts the
@@ -1444,9 +1544,10 @@ channel publishes nothing for it; the conclusion becomes exactly one class-1
 `stall.concluded` event whose `follow_up` is `ah agent evidence show <bundle>`, and the
 monitor's `ProgressMonitoringStopped` for the command retracts it
 ([Agent-Notification-Channel.md § 1](Agent-Notification-Channel.md#1-halting-and-stall-detection)).
-Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`) so the
-`[anti_halting.process_timeouts]` mode selection below decides, per command, whether the
-conclusion goes to the queue or rode the `[AH-ANTI-HALT]` tool result instead.
+Each conclusion records its delivery (`StallDelivery::Monitor` or `InBand`), the
+`[anti_halting.process_timeouts]` mode the live monitor resolved for the command (above), so the
+conclusion goes to the queue or rides the `[AH-ANTI-HALT]` tool result instead. While the
+concluded command keeps running, its reminders follow on the backoff schedule.
 
 What calls it is `AntiHaltingMonitor::check_hang_conditions`
 (`crates/ah-command-trace-server/src/anti_halting/monitor.rs`), which the owner of the monitor
@@ -1593,10 +1694,12 @@ relays every trace notification to it, so no bridge shadows another.
 - **At a conclusion the monitor notifies; it does not terminate.** The conclusion is published
   as one class-1 `stall.concluded` on the session's own queue (M7's `AntiHaltingChannel`, run for
   the session, with the `LadderEventForwarder` installed on every monitor through a
-  `BroadcastEventEmitter`), and the command's end retracts it. `HangAction::Kill` is a
-  recommendation no live monitor acts on: § "Mitigation Actions" terminates a stuck tree only
-  "when termination is configured", and every live conclusion's `StallDelivery` is `Monitor` —
-  the seam the `[anti_halting.process_timeouts]` delivery modes plug into.
+  `BroadcastEventEmitter`), its `process.timeout` reminders replace it while the command stays
+  stuck, and the command's end retracts whichever stands. `HangAction::Kill` is a recommendation
+  no live monitor acts on: § "Mitigation Actions" terminates a stuck tree only "when termination
+  is configured". Each conclusion's `StallDelivery` is the `[anti_halting.process_timeouts]`
+  delivery resolved for its command (§ "Process Timeout Delivery and Periodic Backoff"); an
+  in-band one is published on the queue until the takeover (M11 phase 2) exists.
 - **Recovery.** Each conclusion opens a `StallIncident` for the session. The first qualifying
   recovery attributable to it (`StallIncident::try_confirm`) — the stalled command itself
   exiting 0, a command the agent started after the conclusion exiting 0, or a file written —
@@ -2846,14 +2949,19 @@ mapped onto the monitor by `AntiHaltingSettings::to_monitor_config`. **Honoured:
 - `[anti_halting.redaction]` — § "Evidence Redaction Policy";
 - `[anti_halting.output_guard]` `max_lines`, `max_bytes`, `line_rate_limit`,
   `preview_head_lines`, `preview_tail_lines` — the output guard the live monitor feeds a
-  command's output through.
+  command's output through;
+- `[anti_halting.process_timeouts]` `mode`, `initial_timeout`, `backoff_multiplier`,
+  `max_notification_interval` — each conclusion's delivery and its reminders' backoff
+  (§ "Process Timeout Delivery and Periodic Backoff"; the environment and
+  `ah agent record --process-timeouts-mode` override them). `mode = "auto_background"` (and
+  `auto` resolving to it) is recorded on the conclusion and delivered on the queue until the
+  in-band takeover — Agent Notification Channel M11 phase 2 — lands.
 
 **Not honoured yet** — set, each is reported once with its owner (`settings_notices`), never
 silently accepted:
 
-- `[anti_halting.process_timeouts]`, `[anti_halting.interactive_background]` and
-  `[anti_halting.process_grouping]`: Agent Notification Channel M11 (process-timeout delivery,
-  background process management, process containment);
+- `[anti_halting.interactive_background]` and `[anti_halting.process_grouping]`: Agent
+  Notification Channel M11 (background process management, process containment);
 - `[anti_halting.loop_detector]` and `[anti_halting.thinking_stall]`: Agent Notification Channel
   M12;
 - `[anti_halting.output_guard]` `enabled`, `output_dir`, `warn_patterns`,

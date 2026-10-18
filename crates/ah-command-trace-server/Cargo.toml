@@ -47,3 +47,9 @@ tracing = "0.1"
 # The anti-halting monitor tests run the real diagnostic engine on these
 # stuck fixture binaries (built by `just build-rust-test-binaries`).
 ah-hang-diag-fixtures = { workspace = true }
+# The process-timeout delivery tests (Agent Notification Channel M11) publish
+# the monitor's conclusions and reminders through the production class-1
+# consumer into a real session queue, and read it back the way
+# `ah agent monitor` and a late reader do. A dev-dependency only: the channel
+# depends on this crate's vocabulary (`ah-hang-diag`), never on this crate.
+ah-notification-routing = { workspace = true }

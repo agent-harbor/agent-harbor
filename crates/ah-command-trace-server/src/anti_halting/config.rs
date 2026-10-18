@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use super::process_timeouts::{PROCESS_TIMEOUT_KEYS, ProcessTimeoutSettings, ProcessTimeouts};
+
 /// Default initial timeout before diagnostic escalation begins.
 pub const DEFAULT_INITIAL_TIMEOUT_SECS: u64 = 30;
 
@@ -346,6 +348,14 @@ pub struct AntiHaltingConfig {
     /// interactive_patterns`).
     #[serde(default)]
     pub engine_tuning: EngineTuning,
+
+    /// How a concluded stall is delivered and how often it is reminded
+    /// (`[anti_halting.process_timeouts]`, validated). The monitor reads the
+    /// reminder schedule from it; the mode is resolved per command by the
+    /// monitor's owner ([`ProcessTimeouts::resolve`]) and handed to the
+    /// monitor as the delivery its conclusion records.
+    #[serde(skip)]
+    pub process_timeouts: ProcessTimeouts,
 }
 
 fn default_true() -> bool {
@@ -425,6 +435,7 @@ impl Default for AntiHaltingConfig {
             redaction: ah_hang_diag::RedactionPolicy::default(),
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
+            process_timeouts: ProcessTimeouts::default(),
         }
     }
 }
@@ -465,6 +476,7 @@ impl AntiHaltingConfig {
             redaction: ah_hang_diag::RedactionPolicy::default(),
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
+            process_timeouts: ProcessTimeouts::default(),
         }
     }
 
@@ -497,6 +509,7 @@ impl AntiHaltingConfig {
             redaction: ah_hang_diag::RedactionPolicy::default(),
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
+            process_timeouts: ProcessTimeouts::default(),
         }
     }
 
@@ -626,6 +639,13 @@ impl AntiHaltingConfig {
         self
     }
 
+    /// Sets the process-timeout delivery policy (`[anti_halting.process_timeouts]`).
+    #[must_use]
+    pub fn with_process_timeouts(mut self, process_timeouts: ProcessTimeouts) -> Self {
+        self.process_timeouts = process_timeouts;
+        self
+    }
+
     /// How long a deadline is extended when the command is making progress:
     /// [`Self::extension_increment`], or half of the initial timeout.
     #[must_use]
@@ -688,6 +708,7 @@ impl AntiHaltingConfig {
 /// | `[diagnostics]` | [`DiagnosticsConfig`] (with `artifacts_dir` the evidence directory) |
 /// | `[redaction] redact_private_ips`, `redact_credentials_in_urls`, `custom_patterns`, `sensitive_paths` | [`ah_hang_diag::RedactionPolicy`] |
 /// | `[output_guard] max_lines`, `max_bytes`, `line_rate_limit`, `preview_head_lines`, `preview_tail_lines` | the output guard the monitor feeds |
+/// | `[process_timeouts] mode`, `initial_timeout`, `backoff_multiplier`, `max_notification_interval` | [`ProcessTimeouts`]: each conclusion's delivery and its reminder schedule |
 ///
 /// Every other key is reported by [`settings_notices`] — with the milestone
 /// that will honour it, or why it is refused — never silently accepted.
@@ -706,6 +727,9 @@ pub struct AntiHaltingSettings {
     pub redaction: ah_hang_diag::RedactionPolicy,
     /// `[anti_halting.output_guard]`.
     pub output_guard: OutputGuardSettings,
+    /// `[anti_halting.process_timeouts]`.
+    #[serde(alias = "process-timeouts")]
+    pub process_timeouts: ProcessTimeoutSettings,
 }
 
 impl Default for AntiHaltingSettings {
@@ -717,6 +741,7 @@ impl Default for AntiHaltingSettings {
             diagnostics: DiagnosticsConfig::default(),
             redaction: ah_hang_diag::RedactionPolicy::default(),
             output_guard: OutputGuardSettings::default(),
+            process_timeouts: ProcessTimeoutSettings::default(),
         }
     }
 }
@@ -822,7 +847,8 @@ impl AntiHaltingSettings {
             .with_max_timeout_extensions(u32::try_from(extensions).unwrap_or(u32::MAX))
             .with_sampling_interval(timeouts.sample_interval.max(Duration::from_millis(10)))
             .with_diagnostics(self.diagnostics.clone())
-            .with_redaction(self.redaction.clone());
+            .with_redaction(self.redaction.clone())
+            .with_process_timeouts(self.process_timeouts.validated().0);
         if let Some(dir) = &self.diagnostics.artifacts_dir {
             config = config.with_evidence_dir(dir.clone());
         }
@@ -876,11 +902,6 @@ pub struct SettingsNotice {
 
 /// Tables of `[anti_halting]` owned by later milestones, and who owns them.
 const DEFERRED_TABLES: &[(&str, &str)] = &[
-    (
-        "process_timeouts",
-        "Agent Notification Channel M11 (milestones/2026-09-26-Agent-Notification-Channel.milestones.org) \
-         honours it; every conclusion is delivered on the notification queue until then",
-    ),
     (
         "interactive_background",
         "Agent Notification Channel M11 honours it (background process management)",
@@ -983,6 +1004,30 @@ pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
                         notices.push(warn(
                             "interactive_patterns".into(),
                             format!("{pattern} is not a valid regular expression and is ignored"),
+                        ));
+                    }
+                }
+            }
+            "process_timeouts" => {
+                for inner in value.as_object().into_iter().flatten().map(|(inner, _)| inner) {
+                    let inner_normalized = inner.replace('-', "_");
+                    if !PROCESS_TIMEOUT_KEYS.contains(&inner_normalized.as_str()) {
+                        notices.push(warn(
+                            format!("process_timeouts.{inner_normalized}"),
+                            "is not an [anti_halting] key and is ignored".into(),
+                        ));
+                    }
+                }
+                // A value of the wrong type makes the whole table unusable,
+                // which the loader reports with the parse error; what parses
+                // but cannot be used is reported here, with what replaces it.
+                if let Ok(settings) =
+                    serde_json::from_value::<ProcessTimeoutSettings>(normalized_keys(value))
+                {
+                    for problem in settings.validated().1 {
+                        notices.push(warn(
+                            format!("process_timeouts.{}", problem.key),
+                            problem.message,
                         ));
                     }
                 }
@@ -1109,6 +1154,21 @@ pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
     notices
 }
 
+/// `table` with its keys spelled with underscores (the configuration may
+/// spell them with dashes), dropping keys that are not known so a typo is
+/// reported once, as unknown, rather than again as a parse failure.
+fn normalized_keys(table: &serde_json::Value) -> serde_json::Value {
+    let Some(map) = table.as_object() else {
+        return table.clone();
+    };
+    serde_json::Value::Object(
+        map.iter()
+            .map(|(key, value)| (key.replace('-', "_"), value.clone()))
+            .filter(|(key, _)| PROCESS_TIMEOUT_KEYS.contains(&key.as_str()))
+            .collect(),
+    )
+}
+
 /// Module for humantime-based serialization of Duration.
 ///
 /// This allows Duration fields to be serialized as human-readable strings
@@ -1147,7 +1207,7 @@ mod humantime_serde {
 /// Durations as `"<n>ms"` text, read from `"250ms"`, `"5s"`, `"2m"` or
 /// `"1h"` — the form `specs/Agent-Anti-Halting.md`'s configuration examples
 /// use. The unit is required (see [`DiagnosticsConfig`]).
-mod duration_text {
+pub(crate) mod duration_text {
     use serde::{Deserialize, Deserializer, Serializer, de};
     use std::time::Duration;
 
@@ -1158,7 +1218,7 @@ mod duration_text {
         serializer.serialize_str(&format!("{}ms", duration.as_millis()))
     }
 
-    pub(super) fn parse(text: &str) -> Option<Duration> {
+    pub(crate) fn parse(text: &str) -> Option<Duration> {
         let text = text.trim();
         let digits = text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len());
         let value: u64 = text[..digits].parse().ok()?;
@@ -1265,9 +1325,9 @@ mod tests {
     /// maps onto the monitor: `base_timeout` is the deadline, the extensions
     /// between it and `max_extended_timeout` are counted in
     /// `extension_increment`s, `artifacts_dir` is the evidence directory and
-    /// `redact_private_ips` the redaction policy; M11's
-    /// `[anti_halting.process_timeouts]` and the keys this does not model are
-    /// accepted and ignored.
+    /// `redact_private_ips` the redaction policy, and
+    /// `[anti_halting.process_timeouts]` the monitor's delivery policy; the
+    /// keys this does not model are accepted and ignored.
     #[test]
     fn test_anti_halting_settings_follow_the_spec() {
         let defaults = AntiHaltingSettings::default().to_monitor_config();
@@ -1296,7 +1356,12 @@ mod tests {
         let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
             "enabled": false,
             "interactive_patterns": ["Deploy to production\\?"],
-            "process_timeouts": { "mode": "auto_background", "initial_timeout": "60s" },
+            "process_timeouts": {
+                "mode": "auto_background",
+                "initial_timeout": "90s",
+                "backoff_multiplier": 3.0,
+                "max_notification_interval": "1h"
+            },
             "timeouts": {
                 "base_timeout": "2s",
                 "max_extended_timeout": "5s",
@@ -1322,6 +1387,33 @@ mod tests {
         let config = settings.to_monitor_config();
         assert!(!config.enabled);
         assert_eq!(config.initial_timeout, Duration::from_secs(2));
+        // `[process_timeouts]`: the delivery policy, separate from the
+        // ladder's deadline above.
+        assert_eq!(
+            config.process_timeouts.mode,
+            super::super::ProcessTimeoutMode::AutoBackground
+        );
+        assert_eq!(
+            config.process_timeouts.backoff.initial(),
+            Duration::from_secs(90)
+        );
+        assert_eq!(config.process_timeouts.backoff.multiplier(), 3.0);
+        assert_eq!(
+            config.process_timeouts.backoff.cap(),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            defaults.process_timeouts,
+            super::super::ProcessTimeouts::default(),
+            "unset, the spec's defaults (auto, 60s, 2.0, 30m)"
+        );
+        let dashed: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "process-timeouts": { "mode": "monitor", "initial-timeout": "5s" }
+        }))
+        .expect("the dashed spelling loads");
+        let dashed = dashed.to_monitor_config().process_timeouts;
+        assert_eq!(dashed.mode, super::super::ProcessTimeoutMode::Monitor);
+        assert_eq!(dashed.backoff.initial(), Duration::from_secs(5));
         assert_eq!(config.extension_duration(), Duration::from_secs(2));
         assert_eq!(config.max_timeout_extensions, 2, "ceil(3s / 2s)");
         assert_eq!(config.sampling_interval, Duration::from_millis(100));
@@ -1402,7 +1494,13 @@ mod tests {
         let notices = settings_notices(&serde_json::json!({
             "enabled": true,
             "interactive_patterns": ["ok", "(unclosed"],
-            "process_timeouts": { "mode": "monitor" },
+            "process_timeouts": {
+                "mode": "monitor",
+                "initial_timeout": "2m",
+                "backoff_multiplier": 0.5,
+                "max_notification_interval": "1m",
+                "jitter": "5s"
+            },
             "interactive_background": { "enabled": true },
             "process_grouping": { "linux_use_cgroup_v2": true },
             "loop_detector": { "enabled": true },
@@ -1423,7 +1521,27 @@ mod tests {
                 .iter()
                 .any(|notice| notice.key == key && notice.message.contains(needle))
         };
-        assert!(said("process_timeouts", "M11"), "{notices:#?}");
+        // `[process_timeouts]` is honoured (M11): nothing says it is not, but
+        // what cannot be used is reported, with what replaces it.
+        assert!(
+            !notices.iter().any(|notice| notice.key == "process_timeouts"),
+            "{notices:#?}"
+        );
+        assert!(
+            said("process_timeouts.backoff_multiplier", "at least 1"),
+            "{notices:#?}"
+        );
+        assert!(said(
+            "process_timeouts.max_notification_interval",
+            "shorter than initial_timeout"
+        ));
+        assert!(said("process_timeouts.jitter", "not an [anti_halting] key"));
+        for honoured in ["process_timeouts.mode", "process_timeouts.initial_timeout"] {
+            assert!(
+                !notices.iter().any(|notice| notice.key == honoured),
+                "{honoured}: {notices:#?}"
+            );
+        }
         assert!(said("interactive_background", "M11"));
         assert!(said("process_grouping", "M11"));
         assert!(said("loop_detector", "M12"));

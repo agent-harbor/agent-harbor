@@ -486,7 +486,7 @@ pub(crate) async fn probe_agent_version(
 }
 
 /// The capability-record agent type of `agent`, for the agents that have one.
-fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
+pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
     use ah_core::AgentType;
     Some(match agent {
         AgentSoftware::Claude => AgentType::ClaudeCode,

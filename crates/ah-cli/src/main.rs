@@ -670,9 +670,13 @@ async fn run() -> Result<()> {
                     args.session_id.as_deref(),
                     args.no_monitoring,
                     args.repo.as_deref().map(std::path::Path::new),
-                    &ah_cli::live_anti_halting::settings_from_resolved(
-                        &config_result.resolved_json,
+                    &ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
+                        ah_cli::live_anti_halting::settings_from_resolved(
+                            &config_result.resolved_json,
+                        ),
+                        args.process_timeouts_mode.as_deref(),
                     ),
+                    args.agent_software.as_deref(),
                 )
                 .await
                 .map(Box::new);

@@ -83,7 +83,8 @@ use std::time::{Duration, Instant};
 use ah_hang_diag::{
     ArtifactStore, BlockedCategory, Classification, DiagError, DiagnosisOutcome, DiagnosisProgress,
     DiagnosisRequest, DiagnosticLevel, HangDiagnosticEngine, HangEvidenceBundle, OutputSample,
-    StallConclusion, StallDelivery, StallSubject, Verdict, redact_evidence_bundle_with,
+    StallConclusion, StallDelivery, StallReminder, StallSubject, Verdict,
+    redact_evidence_bundle_with,
 };
 use ah_loop_detector::{AgentAction, LoopDetector};
 use ah_output_guard::{OutputGuard, OutputSummary};
@@ -95,6 +96,7 @@ use super::events::{AntiHaltingEvent, EventEmitter, NoOpEventEmitter, uuid_v4_li
 use super::feedback::{
     AgentFeedback, feedback_from_classification, feedback_from_loop_pattern, feedback_from_stall,
 };
+use super::process_timeouts::{MonitorClock, ReminderSchedule, SystemClock};
 
 /// The most output kept per command for the evidence bundle's sample and
 /// prompt detection.
@@ -125,6 +127,8 @@ struct InFlightDiagnosis {
     progress: Receiver<DiagnosisProgress>,
     result: Receiver<Result<DiagnosisOutcome, DiagError>>,
     cancel: Arc<AtomicBool>,
+    /// What the diagnosis decides: the command's deadline, or a reminder.
+    purpose: DiagnosisPurpose,
     progress_aware: bool,
     started_at: Instant,
     /// When the monitor stops waiting: the engine's hard cap plus
@@ -136,6 +140,17 @@ impl Drop for InFlightDiagnosis {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+/// Why a diagnosis was started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiagnosisPurpose {
+    /// The command passed its deadline: the diagnosis extends it or concludes
+    /// the stall.
+    Deadline,
+    /// The concluded command's next reminder is due: the diagnosis is what the
+    /// reminder restates.
+    Reminder,
 }
 
 /// What polling an in-flight diagnosis found.
@@ -173,6 +188,11 @@ pub enum MonitorError {
     /// Configuration error.
     #[error("configuration error: {0}")]
     Configuration(String),
+
+    /// A reminder was asked for a command whose stall was not concluded:
+    /// there is no standing condition to restate.
+    #[error("the monitored command's stall was not concluded; there is nothing to remind about")]
+    NotConcluded,
 }
 
 /// Result type for monitor operations.
@@ -192,6 +212,14 @@ struct MonitoredProcess {
     /// concluded at most once: re-running the ladder on a command whose stall
     /// was already reported must not write a second bundle or report it again.
     concluded: Option<StallConclusion>,
+
+    /// When the concluded command's reminders are due
+    /// (`[anti_halting.process_timeouts]`); started at the conclusion.
+    reminders: Option<ReminderSchedule>,
+
+    /// When the stall was concluded, on the monitor's clock: a reminder's
+    /// elapsed time is the conclusion's plus the time since, on that clock.
+    concluded_at: Option<Instant>,
 
     /// Command string.
     command: String,
@@ -234,6 +262,8 @@ impl MonitoredProcess {
             pid,
             command_id: format!("cmd-{}", uuid_v4_like()),
             concluded: None,
+            reminders: None,
+            concluded_at: None,
             command,
             started_at: now,
             deadline: now + config.initial_timeout,
@@ -344,6 +374,14 @@ pub struct AntiHaltingMonitor {
     /// The diagnostic escalation ladder run when a command passes its
     /// deadline.
     engine: Arc<HangDiagnosticEngine>,
+
+    /// The time the reminder schedule runs on ([`SystemClock`] unless a test
+    /// drives it).
+    clock: Arc<dyn MonitorClock>,
+
+    /// How the next conclusion reaches the agent, as the monitor's owner
+    /// resolved it ([`super::ProcessTimeouts::resolve`]).
+    stall_delivery: StallDelivery,
 }
 
 impl AntiHaltingMonitor {
@@ -373,7 +411,57 @@ impl AntiHaltingMonitor {
             event_emitter: Arc::new(NoOpEventEmitter),
             pending_feedback: Vec::new(),
             engine,
+            clock: Arc::new(SystemClock),
+            stall_delivery: StallDelivery::Monitor,
         }
+    }
+
+    /// Run the reminder schedule on `clock` instead of real time.
+    pub fn set_clock(&mut self, clock: Arc<dyn MonitorClock>) {
+        self.clock = clock;
+    }
+
+    /// How a conclusion of the monitored command reaches the agent — the
+    /// delivery `[anti_halting.process_timeouts]` resolved for it
+    /// ([`super::ProcessTimeouts::resolve`]). The monitor's owner sets it
+    /// before each check, since what it rests on (whether the command still
+    /// blocks a foreground tool call, what the agent's capability record says)
+    /// can change while the command runs; the conclusion records the delivery
+    /// in force when it is reached.
+    pub fn set_stall_delivery(&mut self, delivery: StallDelivery) {
+        self.stall_delivery = delivery;
+    }
+
+    /// The delivery the next conclusion records.
+    #[must_use]
+    pub fn stall_delivery(&self) -> StallDelivery {
+        self.stall_delivery
+    }
+
+    /// The monitored command's conclusion, once its stall was concluded.
+    #[must_use]
+    pub fn concluded(&self) -> Option<&StallConclusion> {
+        self.active_process.as_ref().and_then(|process| process.concluded.as_ref())
+    }
+
+    /// The number of reminders sent for the concluded command, if it was
+    /// concluded.
+    #[must_use]
+    pub fn reminders_sent(&self) -> Option<u32> {
+        self.active_process
+            .as_ref()
+            .and_then(|process| process.reminders.as_ref())
+            .map(ReminderSchedule::sent)
+    }
+
+    /// When the concluded command's next reminder is due, on the monitor's
+    /// clock.
+    #[must_use]
+    pub fn next_reminder_due(&self) -> Option<Instant> {
+        self.active_process
+            .as_ref()
+            .and_then(|process| process.reminders.as_ref())
+            .map(ReminderSchedule::due)
     }
 
     /// The diagnostic engine.
@@ -629,6 +717,15 @@ impl AntiHaltingMonitor {
     /// bundle that says so (`specs/Agent-Anti-Halting.md` § "Safety
     /// Invariants" 3: diagnostics failing must not suppress the conclusion).
     ///
+    /// A concluded command that keeps running is **reminded** about on the
+    /// `[anti_halting.process_timeouts]` backoff schedule, read on the
+    /// monitor's clock ([`Self::set_clock`]): when a reminder is due the check
+    /// starts a full (not progress-aware) re-diagnosis on the engine's thread,
+    /// and the check that finds it finished sends the reminder through
+    /// [`Self::remind_stall`] and returns it in [`HangCheckResult::reminder`].
+    /// A re-diagnosis that finds the process gone sends nothing (its end is on
+    /// its way) and tries again one interval later.
+    ///
     /// # Returns
     ///
     /// `Some(result)` when the check did something the caller may act on,
@@ -639,6 +736,7 @@ impl AntiHaltingMonitor {
     ///
     /// Returns an error if no process is being monitored.
     pub fn check_hang_conditions(&mut self) -> MonitorResult<Option<HangCheckResult>> {
+        let now = self.clock.now();
         let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
 
         // A diagnosis in flight: relay what it did, act on what it decided.
@@ -650,8 +748,36 @@ impl AntiHaltingMonitor {
             };
         }
 
-        // A concluded stall stands until the command stops.
+        // A concluded stall stands until the command stops; while it does, its
+        // reminders fall due.
         if let Some(conclusion) = &process.concluded {
+            if process.reminders.as_ref().is_some_and(|reminders| reminders.is_due(now)) {
+                let request = Self::diagnosis_request(process, false);
+                match Self::spawn_diagnosis(
+                    Arc::clone(&self.engine),
+                    request,
+                    false,
+                    DiagnosisPurpose::Reminder,
+                ) {
+                    Ok(diagnosis) => {
+                        tracing::debug!(
+                            component = "ah-command-trace-server",
+                            operation = "anti_halting_remind",
+                            pid = process.pid,
+                            command_id = %process.command_id,
+                            "a concluded command is still running and its reminder is due; \
+                             re-diagnosing it"
+                        );
+                        process.diagnosis = Some(diagnosis);
+                    }
+                    // No thread for the re-diagnosis: remind on what is known.
+                    Err(error) => {
+                        return self.finish_reminder(Err(DiagError::InspectionError(format!(
+                            "could not start the diagnostic engine thread: {error}"
+                        ))));
+                    }
+                }
+            }
             let feedback = AgentFeedback::stuck_process(format!(
                 "The command is still running after its stall was concluded ({})",
                 conclusion.category.description()
@@ -662,6 +788,7 @@ impl AntiHaltingMonitor {
                 feedback,
                 action: HangAction::Kill,
                 conclusion: None,
+                reminder: None,
             }));
         }
 
@@ -674,18 +801,15 @@ impl AntiHaltingMonitor {
         // runs and its classification is the conclusion.
         let progress_aware = self.config.progress_aware
             && process.extension_count < self.config.max_timeout_extensions;
-        let request = DiagnosisRequest::new(process.pid)
-            .with_command(process.command.clone())
-            .with_running_for(process.elapsed())
-            .with_output_bytes(Arc::clone(&process.output_counter))
-            .with_progress_aware(progress_aware);
-        let request = match process.recent_output() {
-            Some(output) => request.with_recent_output(output),
-            None => request,
-        };
+        let request = Self::diagnosis_request(process, progress_aware);
         let pid = process.pid;
         let command = process.command.clone();
-        let started = Self::spawn_diagnosis(Arc::clone(&self.engine), request, progress_aware);
+        let started = Self::spawn_diagnosis(
+            Arc::clone(&self.engine),
+            request,
+            progress_aware,
+            DiagnosisPurpose::Deadline,
+        );
         match started {
             Ok(diagnosis) => {
                 tracing::info!(
@@ -706,6 +830,7 @@ impl AntiHaltingMonitor {
                     feedback,
                     action: HangAction::TriggerDiagnosis,
                     conclusion: None,
+                    reminder: None,
                 }))
             }
             // No thread for the diagnosis: conclude on what is known rather
@@ -716,11 +841,25 @@ impl AntiHaltingMonitor {
         }
     }
 
+    /// What the engine is asked about `process`.
+    fn diagnosis_request(process: &MonitoredProcess, progress_aware: bool) -> DiagnosisRequest {
+        let request = DiagnosisRequest::new(process.pid)
+            .with_command(process.command.clone())
+            .with_running_for(process.elapsed())
+            .with_output_bytes(Arc::clone(&process.output_counter))
+            .with_progress_aware(progress_aware);
+        match process.recent_output() {
+            Some(output) => request.with_recent_output(output),
+            None => request,
+        }
+    }
+
     /// Start `engine` on a thread of its own.
     fn spawn_diagnosis(
         engine: Arc<HangDiagnosticEngine>,
         request: DiagnosisRequest,
         progress_aware: bool,
+        purpose: DiagnosisPurpose,
     ) -> std::io::Result<InFlightDiagnosis> {
         let (progress_tx, progress_rx) = sync_channel::<DiagnosisProgress>(PROGRESS_BUFFER);
         let (result_tx, result_rx) = sync_channel(1);
@@ -739,6 +878,7 @@ impl AntiHaltingMonitor {
             progress: progress_rx,
             result: result_rx,
             cancel,
+            purpose,
             progress_aware,
             started_at: Instant::now(),
             abandon_after,
@@ -773,10 +913,15 @@ impl AntiHaltingMonitor {
         let initial_timeout = self.config.initial_timeout;
         let max_extensions = self.config.max_timeout_extensions;
         let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
-        let (progress_aware, took) =
-            process.diagnosis.take().map_or((false, Duration::ZERO), |d| {
-                (d.progress_aware, d.started_at.elapsed())
+        let (progress_aware, took, purpose) = process
+            .diagnosis
+            .take()
+            .map_or((false, Duration::ZERO, DiagnosisPurpose::Deadline), |d| {
+                (d.progress_aware, d.started_at.elapsed(), d.purpose)
             });
+        if purpose == DiagnosisPurpose::Reminder {
+            return self.finish_reminder(result);
+        }
         let pid = process.pid;
 
         let bundle = match result {
@@ -808,6 +953,7 @@ impl AntiHaltingMonitor {
                     feedback,
                     action: HangAction::ExtendDeadline(extension),
                     conclusion: None,
+                    reminder: None,
                 }));
             }
             Ok(outcome) => {
@@ -845,20 +991,14 @@ impl AntiHaltingMonitor {
                     "the diagnostic engine could not inspect the command; concluding on degraded \
                      evidence: {error}"
                 );
-                let mut bundle = HangEvidenceBundle::new(
-                    pid,
-                    Classification::new(BlockedCategory::Unknown, 0.0).with_evidence(format!(
+                degraded_bundle(
+                    process,
+                    &format!(
                         "the command ran past its deadline and the diagnostic engine could not \
                          inspect it: {error}"
-                    )),
+                    ),
+                    &error,
                 )
-                .with_command(process.command.clone())
-                .with_diagnostic_level(DiagnosticLevel::L0)
-                .with_degradation(format!("no diagnosis: {error}"));
-                if let Some(output) = process.recent_output() {
-                    bundle = bundle.with_output(OutputSample::from_output(&output, 10, 20));
-                }
-                bundle
             }
         };
 
@@ -872,7 +1012,139 @@ impl AntiHaltingMonitor {
             feedback,
             action: HangAction::Kill,
             conclusion: (!already_concluded).then_some(conclusion),
+            reminder: None,
         }))
+    }
+
+    /// Act on a finished reminder re-diagnosis: send the reminder, or — the
+    /// process is gone — nothing, trying again one interval later.
+    fn finish_reminder(
+        &mut self,
+        result: Result<DiagnosisOutcome, DiagError>,
+    ) -> MonitorResult<Option<HangCheckResult>> {
+        let now = self.clock.now();
+        let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
+        let pid = process.pid;
+        let bundle = match result {
+            // Whatever the verdict: a reminder restates the standing
+            // conclusion with what the command is found doing now.
+            Ok(outcome) => outcome.bundle,
+            Err(DiagError::ProcessNotFound(_)) => {
+                tracing::debug!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_remind",
+                    pid,
+                    "the concluded command's process is gone; no reminder (its end is on its way)"
+                );
+                if let Some(reminders) = process.reminders.as_mut() {
+                    reminders.defer(now);
+                }
+                return Ok(None);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-command-trace-server",
+                    operation = "anti_halting_remind",
+                    pid,
+                    "the diagnostic engine could not re-inspect the concluded command; reminding \
+                     on degraded evidence: {error}"
+                );
+                degraded_bundle(
+                    process,
+                    &format!(
+                        "the command is still running after its stall was concluded and the \
+                         diagnostic engine could not inspect it again: {error}"
+                    ),
+                    &error,
+                )
+            }
+        };
+        let reminder = self.remind_stall(bundle)?;
+        let feedback = AgentFeedback::stuck_process(format!(
+            "The command is still running {:?} after it started; its stall was concluded and \
+             reminder #{} was sent ({})",
+            reminder.diagnosis.stalled_for,
+            reminder.reminder,
+            reminder.diagnosis.category.description()
+        ))
+        .with_pid(pid);
+        Ok(Some(HangCheckResult {
+            feedback,
+            action: HangAction::Kill,
+            conclusion: None,
+            reminder: Some(reminder),
+        }))
+    }
+
+    /// **Remind** the agent that the monitored command, whose stall was
+    /// concluded, is still running — on the evidence of a fresh `bundle`.
+    ///
+    /// The `[anti_halting.process_timeouts]` counterpart of
+    /// [`Self::conclude_stall`], and handled the same way: the bundle is
+    /// redacted, persisted (not when `store_artifacts` is off; a failure to
+    /// persist does not suppress the reminder) and turned into a
+    /// substrate-only [`StallReminder`], emitted as
+    /// [`AntiHaltingEvent::StallReminded`]. The reminder counts as the one
+    /// that was due: the schedule moves to the next interval.
+    ///
+    /// Called by [`Self::check_hang_conditions`] when a reminder's
+    /// re-diagnosis finishes; public so the owner of an in-band takeover can
+    /// remind about a command it moved to the background with evidence of its
+    /// own.
+    ///
+    /// # Errors
+    ///
+    /// No process is being monitored, or its stall was not concluded.
+    pub fn remind_stall(&mut self, mut bundle: HangEvidenceBundle) -> MonitorResult<StallReminder> {
+        let now = self.clock.now();
+        let evidence_dir = self.config.evidence_dir.clone();
+        let store_artifacts = self.config.diagnostics.store_artifacts;
+        let redaction = self.config.redaction.clone();
+        let backoff = self.config.process_timeouts.backoff;
+        let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
+        let Some(conclusion) = process.concluded.as_ref() else {
+            return Err(MonitorError::NotConcluded);
+        };
+        let subject = conclusion.subject.clone();
+        let concluded_at = *process.concluded_at.get_or_insert(now);
+        let running_for = conclusion
+            .stalled_for
+            .saturating_add(now.saturating_duration_since(concluded_at));
+
+        redact_evidence_bundle_with(&mut bundle, &redaction);
+        let bundle_path = persist_evidence(&evidence_dir, store_artifacts, &bundle, &subject);
+        let (number, next_in) = process
+            .reminders
+            .get_or_insert_with(|| ReminderSchedule::start(backoff, concluded_at))
+            .record_sent(now);
+        let reminder = StallReminder {
+            diagnosis: StallConclusion::from_bundle(
+                subject,
+                &bundle,
+                bundle_path,
+                running_for,
+                StallDelivery::Monitor,
+            ),
+            reminder: number,
+            next_in,
+        };
+        tracing::info!(
+            component = "ah-command-trace-server",
+            operation = "anti_halting_remind",
+            command_id = %reminder.subject().command_id,
+            pid = reminder.subject().pid,
+            reminder = reminder.reminder,
+            diagnosis_id = %reminder.diagnosis.diagnosis_id,
+            category = reminder.diagnosis.category.code(),
+            running_for_secs = running_for.as_secs(),
+            next_in_secs = next_in.as_secs(),
+            "a concluded command is still running; reminded"
+        );
+        self.event_emitter.emit(AntiHaltingEvent::StallReminded {
+            reminder: reminder.clone(),
+            timestamp_secs: current_timestamp(),
+        });
+        Ok(reminder)
     }
 
     /// Report that the diagnostic engine started `level` of the escalation
@@ -931,7 +1203,10 @@ impl AntiHaltingMonitor {
     ///      absolute path becomes the conclusion's reference;
     ///   3. [`AntiHaltingEvent::StallConcluded`] is emitted with a
     ///      [`StallConclusion`] — the reference plus the bundle's
-    ///      substrate-classified fields, never its prose.
+    ///      substrate-classified fields, never its prose — recording the
+    ///      delivery in force ([`Self::set_stall_delivery`]);
+    ///   4. the command's reminder schedule starts
+    ///      (`[anti_halting.process_timeouts]`, [`Self::remind_stall`]).
     ///
     /// A failure to persist does **not** suppress the conclusion
     /// (`specs/Agent-Anti-Halting.md` § "Safety Invariants" 3: evidence
@@ -951,9 +1226,12 @@ impl AntiHaltingMonitor {
         &mut self,
         mut bundle: HangEvidenceBundle,
     ) -> MonitorResult<StallConclusion> {
+        let now = self.clock.now();
         let evidence_dir = self.config.evidence_dir.clone();
         let store_artifacts = self.config.diagnostics.store_artifacts;
         let redaction = self.config.redaction.clone();
+        let delivery = self.stall_delivery;
+        let backoff = self.config.process_timeouts.backoff;
         let process = self.active_process.as_mut().ok_or(MonitorError::NoActiveProcess)?;
         let subject = StallSubject::new(process.command_id.clone(), process.pid);
         let stalled_for = process.elapsed();
@@ -971,37 +1249,13 @@ impl AntiHaltingMonitor {
         }
 
         redact_evidence_bundle_with(&mut bundle, &redaction);
-        let persisted = if store_artifacts {
-            persist_bundle(&evidence_dir, &bundle)
-        } else {
-            Err(std::io::Error::other(
-                "[anti_halting.diagnostics] store_artifacts is disabled",
-            ))
-        };
-        let bundle_path = match persisted {
-            Ok(path) => Some(path),
-            Err(error) => {
-                tracing::warn!(
-                    component = "ah-command-trace-server",
-                    operation = "anti_halting_conclude",
-                    command_id = %subject.command_id,
-                    diagnosis_id = %bundle.diagnosis_id,
-                    evidence_dir = %evidence_dir.display(),
-                    "could not persist the evidence bundle; the stall is still concluded and \
-                     reported without a reference: {error}"
-                );
-                None
-            }
-        };
+        let bundle_path = persist_evidence(&evidence_dir, store_artifacts, &bundle, &subject);
 
-        let conclusion = StallConclusion::from_bundle(
-            subject,
-            &bundle,
-            bundle_path,
-            stalled_for,
-            StallDelivery::Monitor,
-        );
+        let conclusion =
+            StallConclusion::from_bundle(subject, &bundle, bundle_path, stalled_for, delivery);
         process.concluded = Some(conclusion.clone());
+        process.concluded_at = Some(now);
+        process.reminders = Some(ReminderSchedule::start(backoff, now));
         tracing::info!(
             component = "ah-command-trace-server",
             operation = "anti_halting_conclude",
@@ -1009,6 +1263,7 @@ impl AntiHaltingMonitor {
             pid = conclusion.subject.pid,
             diagnosis_id = %conclusion.diagnosis_id,
             category = conclusion.category.code(),
+            delivery = ?conclusion.delivery,
             "concluded a stall"
         );
         self.event_emitter.emit(AntiHaltingEvent::StallConcluded {
@@ -1208,6 +1463,9 @@ pub struct HangCheckResult {
     /// exhausted its extensions. `None` while the ladder is still working,
     /// and on a command whose stall was already concluded.
     pub conclusion: Option<StallConclusion>,
+    /// The reminder this check sent about an already concluded command, when
+    /// one was due (`[anti_halting.process_timeouts]`).
+    pub reminder: Option<StallReminder>,
 }
 
 /// Hand one engine progress event to the monitor without ever blocking the
@@ -1223,6 +1481,57 @@ fn relay_progress(sender: &SyncSender<DiagnosisProgress>, event: DiagnosisProgre
             "diagnostic progress buffer full; dropping an escalation event"
         ),
     }
+}
+
+/// Persist the redacted `bundle` about `subject` — unless `store_artifacts` is
+/// off — and return its absolute path, or `None` (logged) when it was not
+/// persisted: evidence collection must not suppress the conclusion or reminder
+/// it supports (`specs/Agent-Anti-Halting.md` § "Safety Invariants" 3).
+fn persist_evidence(
+    evidence_dir: &std::path::Path,
+    store_artifacts: bool,
+    bundle: &HangEvidenceBundle,
+    subject: &StallSubject,
+) -> Option<PathBuf> {
+    let persisted = if store_artifacts {
+        persist_bundle(evidence_dir, bundle)
+    } else {
+        Err(std::io::Error::other(
+            "[anti_halting.diagnostics] store_artifacts is disabled",
+        ))
+    };
+    match persisted {
+        Ok(path) => Some(path),
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-command-trace-server",
+                operation = "anti_halting_conclude",
+                command_id = %subject.command_id,
+                diagnosis_id = %bundle.diagnosis_id,
+                evidence_dir = %evidence_dir.display(),
+                "could not persist the evidence bundle; the stall is still reported, without a \
+                 reference: {error}"
+            );
+            None
+        }
+    }
+}
+
+/// The bundle of a command the engine could not inspect: an `Unknown`
+/// classification saying `why`, at L0, degraded by `error`, with the output
+/// the monitor saw.
+fn degraded_bundle(process: &MonitoredProcess, why: &str, error: &DiagError) -> HangEvidenceBundle {
+    let mut bundle = HangEvidenceBundle::new(
+        process.pid,
+        Classification::new(BlockedCategory::Unknown, 0.0).with_evidence(why.to_string()),
+    )
+    .with_command(process.command.clone())
+    .with_diagnostic_level(DiagnosticLevel::L0)
+    .with_degradation(format!("no diagnosis: {error}"));
+    if let Some(output) = process.recent_output() {
+        bundle = bundle.with_output(OutputSample::from_output(&output, 10, 20));
+    }
+    bundle
 }
 
 /// Persist `bundle` under `evidence_dir` and return its absolute path.

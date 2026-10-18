@@ -20,7 +20,16 @@
 //!     `agent::monitor::authenticated_org`), and published through the
 //!     session-progress channel's class-1 producer
 //!     (`session_progress::ProgressChannel::anti_halting_channel`). A stall in
-//!     a command of the agent's **own** session is reported to that session.
+//!     a command of the agent's **own** session is reported to that session;
+//!   * **how a stall is delivered** (Agent Notification Channel M11) —
+//!     `[anti_halting.process_timeouts]`, overridden by the
+//!     `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` environment variables and by
+//!     `ah agent record --process-timeouts-mode`, and, for `mode = "auto"`,
+//!     what the capability record of the agent the session is recorded for
+//!     (`--agent-software`) says about a foreground command. The record is
+//!     looked up again per command for the agent and version the command
+//!     itself reports (Claude Code's `AI_AGENT` tag), which names the running
+//!     binary exactly; this is the answer for commands that report none.
 //!
 //! The monitor runs only for a session (there is no queue without one), and
 //! `--no-monitoring` or `[anti_halting] enabled = false` disables it.
@@ -28,7 +37,10 @@
 use std::path::{Path, PathBuf};
 
 use ah_agents::LiveAntiHaltingSetup;
-use ah_command_trace_server::anti_halting::AntiHaltingSettings;
+use ah_command_trace_server::anti_halting::{
+    AntiHaltingSettings, ForegroundDeliveryCapability, ProcessTimeoutMode,
+};
+use ah_domain_types::AgentSoftware;
 use tracing::{debug, info, warn};
 
 use crate::session_progress::ProgressChannel;
@@ -40,7 +52,28 @@ pub const ANTI_HALTING_KEY: &str = "anti_halting";
 /// (and the way the `AH_*` environment overlay produces them).
 const ANTI_HALTING_KEBAB_KEY: &str = "anti-halting";
 
-/// The `[anti_halting]` settings in a merged configuration document.
+/// The environment variables that override `[anti_halting.process_timeouts]`
+/// (`specs/Configuration.md` § "Mapping Rules": the dotted key, upper-cased,
+/// `AH_`-prefixed), with the key each sets.
+pub const PROCESS_TIMEOUT_ENV: &[(&str, &str)] = &[
+    ("AH_ANTI_HALTING_PROCESS_TIMEOUTS_MODE", "mode"),
+    (
+        "AH_ANTI_HALTING_PROCESS_TIMEOUTS_INITIAL_TIMEOUT",
+        "initial_timeout",
+    ),
+    (
+        "AH_ANTI_HALTING_PROCESS_TIMEOUTS_BACKOFF_MULTIPLIER",
+        "backoff_multiplier",
+    ),
+    (
+        "AH_ANTI_HALTING_PROCESS_TIMEOUTS_MAX_NOTIFICATION_INTERVAL",
+        "max_notification_interval",
+    ),
+];
+
+/// The `[anti_halting]` settings in a merged configuration document, with the
+/// process environment's `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` overrides
+/// ([`PROCESS_TIMEOUT_ENV`]) applied over the file layers.
 ///
 /// Absent, the spec's defaults. Malformed, **also** the defaults — but said
 /// loudly, naming the problem: refusing to record a session over a typo in
@@ -48,6 +81,21 @@ const ANTI_HALTING_KEBAB_KEY: &str = "anti-halting";
 /// defaults, and silence would make the typo undiscoverable.
 #[must_use]
 pub fn settings_from_resolved(resolved: &serde_json::Value) -> AntiHaltingSettings {
+    let mut settings = file_settings(resolved);
+    apply_process_timeout_overrides(
+        &mut settings,
+        PROCESS_TIMEOUT_ENV.iter().filter_map(|(variable, key)| {
+            std::env::var(variable)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| (*variable, *key, value))
+        }),
+    );
+    settings
+}
+
+/// The `[anti_halting]` table of the configuration's file layers.
+fn file_settings(resolved: &serde_json::Value) -> AntiHaltingSettings {
     let Some(table) =
         resolved.get(ANTI_HALTING_KEY).or_else(|| resolved.get(ANTI_HALTING_KEBAB_KEY))
     else {
@@ -65,6 +113,95 @@ pub fn settings_from_resolved(resolved: &serde_json::Value) -> AntiHaltingSettin
             AntiHaltingSettings::default()
         }
     }
+}
+
+/// Apply `(source, key, value)` overrides of `[anti_halting.process_timeouts]`
+/// — environment variables, a command-line flag — in order. A value that does
+/// not parse is said, naming its source, and leaves the key as it was; one
+/// that parses but cannot be used is said with what replaces it.
+fn apply_process_timeout_overrides<'a>(
+    settings: &mut AntiHaltingSettings,
+    overrides: impl IntoIterator<Item = (&'a str, &'a str, String)>,
+) {
+    let mut applied = false;
+    for (source, key, value) in overrides {
+        match settings.process_timeouts.apply_override(key, &value) {
+            Ok(()) => {
+                applied = true;
+                debug!(
+                    component = "ah-cli",
+                    operation = "live_anti_halting",
+                    source,
+                    key,
+                    "[anti_halting.process_timeouts] {key} overridden"
+                );
+            }
+            Err(error) => warn!(
+                component = "ah-cli",
+                operation = "live_anti_halting",
+                source,
+                "{source} is ignored: {error}"
+            ),
+        }
+    }
+    if applied {
+        for problem in settings.process_timeouts.validated().1 {
+            warn!(
+                component = "ah-cli",
+                operation = "live_anti_halting",
+                key = problem.key,
+                "[anti_halting.process_timeouts] {} {}",
+                problem.key,
+                problem.message
+            );
+        }
+    }
+}
+
+/// `settings` with `ah agent record --process-timeouts-mode` applied: the
+/// flag outranks the environment and the file layers.
+#[must_use]
+pub fn with_process_timeouts_mode_flag(
+    mut settings: AntiHaltingSettings,
+    mode: Option<&str>,
+) -> AntiHaltingSettings {
+    if let Some(mode) = mode {
+        apply_process_timeout_overrides(
+            &mut settings,
+            [("--process-timeouts-mode", "mode", mode.to_string())],
+        );
+    }
+    settings
+}
+
+/// What `[anti_halting.process_timeouts] mode = "auto"` resolves a command
+/// that reports no agent of its own against: the capability record of the
+/// agent the session is recorded for (`agent_software`, the recorder's
+/// `--agent-software`) at an unreported version.
+///
+/// The version is left to the commands: an agent whose stream tool the record
+/// verifies reports it on every command (Claude Code's `AI_AGENT` tag, read by
+/// the live monitor), so no `--version` probe is spawned. Without one, a
+/// verified row degrades to "unverified" — assumed blocked by a foreground
+/// command, which is also what every agent without a verified stream tool is.
+#[must_use]
+pub fn recorded_agent_capability(agent_software: Option<&str>) -> ForegroundDeliveryCapability {
+    let Some(named) = agent_software.map(str::trim).filter(|name| !name.is_empty()) else {
+        return ForegroundDeliveryCapability::unknown_agent(
+            "the recording names no agent (--agent-software), so no capability record applies",
+        );
+    };
+    let Some(agent_type) = named
+        .parse::<AgentSoftware>()
+        .ok()
+        .and_then(crate::agent::start::notification_agent_type)
+    else {
+        return ForegroundDeliveryCapability::unknown_agent(format!(
+            "no notification capability record is kept for the agent {named:?}"
+        ));
+    };
+    ah_agents::notification_capability::notification_capability(&agent_type, None)
+        .foreground_delivery()
 }
 
 /// Say once per process each `[anti_halting]` key that is set but not
@@ -130,12 +267,14 @@ pub fn settings_for(repo: Option<&Path>) -> AntiHaltingSettings {
 ///
 /// `repo` is the session's working tree: a relative evidence directory
 /// (`.ah/diagnostics` by default) is placed there, next to the commands it is
-/// about, whatever directory the recorder process runs in.
+/// about, whatever directory the recorder process runs in. `agent_software`
+/// names the recorded agent ([`recorded_agent_capability`]).
 pub async fn setup_for_recording(
     session_id: Option<&str>,
     no_monitoring: bool,
     repo: Option<&Path>,
     settings: &AntiHaltingSettings,
+    agent_software: Option<&str>,
 ) -> Option<LiveAntiHaltingSetup> {
     if no_monitoring {
         return None;
@@ -159,7 +298,26 @@ pub async fn setup_for_recording(
     }
     let mut config = settings.to_monitor_config();
     config.evidence_dir = anchored_evidence_dir(&config.evidence_dir, repo);
-    let mut setup = LiveAntiHaltingSetup::new(config, session_id);
+    let capability = recorded_agent_capability(agent_software);
+    info!(
+        component = "ah-cli",
+        operation = "live_anti_halting",
+        session_id,
+        mode = %config.process_timeouts.mode,
+        agent_capability = %capability.basis,
+        "stalls in the session's commands are delivered per [anti_halting.process_timeouts]"
+    );
+    if config.process_timeouts.mode == ProcessTimeoutMode::AutoBackground {
+        info!(
+            component = "ah-cli",
+            operation = "live_anti_halting",
+            session_id,
+            "[anti_halting.process_timeouts] mode = \"auto_background\": the in-band takeover \
+             is Agent Notification Channel M11 phase 2; until it lands, those stalls are \
+             delivered on the session's queue"
+        );
+    }
+    let mut setup = LiveAntiHaltingSetup::new(config, session_id).with_agent_capability(capability);
     match session_channel(session_id).await {
         Some(channel) => setup = setup.with_channel(channel.anti_halting_channel(session_id)),
         None => debug!(
@@ -285,7 +443,7 @@ mod tests {
         );
 
         let repo = tempfile::tempdir().expect("repo");
-        let setup = setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &settings)
+        let setup = setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &settings, None)
             .await
             .expect("a recorded session is monitored");
         assert_eq!(setup.session_id(), "ses_cfg");
@@ -294,23 +452,25 @@ mod tests {
         assert_eq!(setup.config().evidence_dir, repo.path().join("diag"));
 
         assert!(
-            setup_for_recording(Some("ses_cfg"), true, Some(repo.path()), &settings)
+            setup_for_recording(Some("ses_cfg"), true, Some(repo.path()), &settings, None)
                 .await
                 .is_none(),
             "--no-monitoring disables the monitor"
         );
         assert!(
-            setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &kebab)
+            setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &kebab, None)
                 .await
                 .is_none(),
             "[anti_halting] enabled = false disables the monitor"
         );
         assert!(
-            setup_for_recording(None, false, Some(repo.path()), &settings).await.is_none(),
+            setup_for_recording(None, false, Some(repo.path()), &settings, None)
+                .await
+                .is_none(),
             "no session, no queue, no monitor"
         );
         assert!(
-            setup_for_recording(Some("  "), false, Some(repo.path()), &settings)
+            setup_for_recording(Some("  "), false, Some(repo.path()), &settings, None)
                 .await
                 .is_none()
         );
@@ -322,9 +482,10 @@ mod tests {
         unsafe {
             std::env::set_var("AH_DAEMON_DB_PATH", &database);
         }
-        let with_queue = setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &settings)
-            .await
-            .expect("monitored");
+        let with_queue =
+            setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &settings, None)
+                .await
+                .expect("monitored");
         assert!(
             with_queue.has_channel(),
             "the session database holds the queue"
@@ -338,7 +499,7 @@ mod tests {
             std::env::set_var(marker, "PostgreSQL");
         }
         let without_queue =
-            setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &settings).await;
+            setup_for_recording(Some("ses_cfg"), false, Some(repo.path()), &settings, None).await;
         #[allow(unused_unsafe)]
         unsafe {
             std::env::remove_var(marker);
@@ -348,5 +509,129 @@ mod tests {
             !without_queue.has_channel(),
             "no queue when the server keeps none"
         );
+    }
+
+    /// `[anti_halting.process_timeouts]` resolves through the standard chain
+    /// (`specs/Configuration.md`): the file layers, then the
+    /// `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` environment variables, then
+    /// `--process-timeouts-mode`; an unusable override is ignored (the key
+    /// keeps its lower layer's value). The recorded agent named with
+    /// `--agent-software` supplies the capability `mode = "auto"` resolves
+    /// against for commands that report none — Claude Code's, at no reported
+    /// version, unverified and so blocked by a foreground command; an unknown
+    /// or unnamed agent is treated the same way.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_process_timeouts_resolve_through_the_configuration_chain() {
+        struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in self.0.drain(..) {
+                    #[allow(unused_unsafe)]
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+        let _restore = Restore(
+            PROCESS_TIMEOUT_ENV
+                .iter()
+                .map(|(name, _)| (*name, std::env::var_os(name)))
+                .collect(),
+        );
+        let set = |name: &str, value: Option<&str>| {
+            // SAFETY (edition 2024 marks this unsafe): serialised with every
+            // other environment-mutating test by `serial(env)`.
+            #[allow(unused_unsafe)]
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        };
+        for (name, _) in PROCESS_TIMEOUT_ENV {
+            set(name, None);
+        }
+
+        let file = serde_json::json!({
+            "anti_halting": { "process_timeouts": {
+                "mode": "auto_background",
+                "initial_timeout": "90s",
+                "backoff_multiplier": 3.0,
+                "max_notification_interval": "1h"
+            } }
+        });
+        let from_file = settings_from_resolved(&file).to_monitor_config().process_timeouts;
+        assert_eq!(from_file.mode, ProcessTimeoutMode::AutoBackground);
+        assert_eq!(from_file.backoff.initial(), Duration::from_secs(90));
+
+        // The environment outranks the file, key by key.
+        set("AH_ANTI_HALTING_PROCESS_TIMEOUTS_MODE", Some("monitor"));
+        set(
+            "AH_ANTI_HALTING_PROCESS_TIMEOUTS_INITIAL_TIMEOUT",
+            Some("2s"),
+        );
+        set(
+            "AH_ANTI_HALTING_PROCESS_TIMEOUTS_BACKOFF_MULTIPLIER",
+            Some("not a number"),
+        );
+        let from_env = settings_from_resolved(&file);
+        let policy = from_env.to_monitor_config().process_timeouts;
+        assert_eq!(policy.mode, ProcessTimeoutMode::Monitor);
+        assert_eq!(policy.backoff.initial(), Duration::from_secs(2));
+        assert_eq!(
+            policy.backoff.multiplier(),
+            3.0,
+            "an unusable override leaves the file's value"
+        );
+        assert_eq!(policy.backoff.cap(), Duration::from_secs(3600));
+
+        // The flag outranks both.
+        let flagged = with_process_timeouts_mode_flag(from_env.clone(), Some("auto"));
+        assert_eq!(
+            flagged.to_monitor_config().process_timeouts.mode,
+            ProcessTimeoutMode::Auto
+        );
+        assert_eq!(
+            with_process_timeouts_mode_flag(from_env.clone(), None),
+            from_env,
+            "no flag, no change"
+        );
+
+        // The recorded agent's capability, for commands that report none.
+        let claude = recorded_agent_capability(Some("claude"));
+        assert!(!claude.acts_during_foreground_command);
+        assert!(
+            claude.basis.contains("claude_code reported no version"),
+            "{}",
+            claude.basis
+        );
+        for unknown in [None, Some(""), Some("frobnicator")] {
+            assert!(!recorded_agent_capability(unknown).acts_during_foreground_command);
+        }
+        let codex = recorded_agent_capability(Some("codex"));
+        assert!(!codex.acts_during_foreground_command);
+        assert!(codex.basis.contains("polling"), "{}", codex.basis);
+
+        let repo = tempfile::tempdir().expect("repo");
+        let setup = setup_for_recording(
+            Some("ses_cfg"),
+            false,
+            Some(repo.path()),
+            &flagged,
+            Some("claude"),
+        )
+        .await
+        .expect("monitored");
+        assert_eq!(
+            setup.config().process_timeouts.mode,
+            ProcessTimeoutMode::Auto
+        );
+        assert_eq!(setup.agent_capability(), &claude);
     }
 }

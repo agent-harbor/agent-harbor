@@ -1533,6 +1533,7 @@ dependencies = [
  "ah-hang-diag-fixtures",
  "ah-ipc",
  "ah-loop-detector",
+ "ah-notification-routing",
  "ah-output-guard",
  "ah-proc-contain",
  "ah-proc-inspect",

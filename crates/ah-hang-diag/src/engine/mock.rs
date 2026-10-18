@@ -99,6 +99,14 @@ impl MockBackend {
         self
     }
 
+    /// Give `pid` the open descriptors `fds` (what an enumeration of them
+    /// reads back).
+    #[must_use]
+    pub fn with_fds(mut self, pid: u32, fds: Vec<ah_proc_inspect::FdInfo>) -> Self {
+        self.inspector.set_fds(pid, fds);
+        self
+    }
+
     /// Make every inspection of `pid` fail with `error` (a process the
     /// platform refuses to describe).
     #[must_use]
