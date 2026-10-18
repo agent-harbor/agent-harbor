@@ -171,3 +171,37 @@
   darwin shard passes, or the tests that cannot hold on macOS say so instead of panicking on a
   missing =/proc=. The same judgement the =hidepid= work needed: assert the platform you are
   on, not the one the code was written for.
+
+* 2026-10-18: reproduced locally, and the confident correction above was over-stated
+
+  The three =agentharborfs-core= failures reproduce on a macOS workstation, not just on the
+  CI runner -- =374 tests run: 371 passed, 3 failed=, the same three. So they are real and
+  debuggable locally, which is the useful half of this update.
+
+  The other half is a correction to the correction. Calling them "defects in =FsCore= on this
+  platform" was more confident than the evidence supports. What is actually known:
+
+  - The junction is *created* and =link_query= returns it correctly; both assertions before
+    the failure pass, as does "never a reparse point in the backstore".
+  - Only *following* it fails: =s.read(&s.ws("l_junc").join("inner.txt"))= answers =NotFound=
+    at =windows_links.rs:297=.
+  - The three that fail all involve an absolute or out-of-workspace target in NT form
+    (=\??\= plus an absolute path). The relative file-symlink case in the same module passes
+    and resolves to =s.bs("tfile.txt")=.
+  - =win_host_object=, the module that builds junction host objects, is
+    =#[cfg(windows)] pub mod win_host_object;=. The resolver =read= uses
+    (=vfs::resolve_path_impl=) is not gated.
+
+  That =#[cfg(windows)]= is evidence for the *first* reading in this note -- Windows-only
+  behaviour exercised on a macOS host -- which I had talked myself out of. It is not
+  conclusive either: the resolver itself is cross-platform, and a junction stored in the
+  branch is branch data, not a host object.
+
+  So the crux is intent, and it is not readable from the code in reasonable time: is
+  =vfs::resolve_path_impl= *meant* to follow an NT =\??\= target on a POSIX host? Whoever owns
+  =agentharborfs-core= can answer that in a minute; inferring it from ~5000 lines of =vfs.rs=
+  is how a wrong answer gets written down confidently for the third time.
+
+  Pending that answer, treat the group as *unclassified* rather than as either "gate it away"
+  or "fix the product" -- the two answers lead to opposite patches, and gating would hide a
+  real bug if the resolver is meant to work.
