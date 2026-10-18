@@ -10642,25 +10642,33 @@ mod tests {
         ));
         std::fs::create_dir_all(log.parent().expect("log parent")).expect("create log directory");
         let _failure_log = M19FailureLog(log.clone());
+        let thread_id = "0199f0a0-1111-7222-8333-444455556666";
         let config = ah_core::AgentLaunchConfig::new_for_fork(
             AgentType::Codex,
             "/workspace/exact-resume".into(),
-            "/workspace/exact-resume/.codex/session.jsonl".into(),
+            format!(
+                "/workspace/exact-resume/.codex/sessions/2026/10/18/\
+                 rollout-2026-10-18T07-05-09-{thread_id}.jsonl"
+            )
+            .into(),
         )
+        .with_resume_identifier(thread_id)
         .with_extra_args(["--model", "gpt-test"]);
 
         let args = resumed_agent_cli_args(&config);
         std::fs::write(&log, format!("agent=codex args={args:?}\n")).expect("write test log");
         assert_eq!(resumed_agent_cli_name(&config.agent_type).unwrap(), "codex");
-        assert_eq!(args.first().map(String::as_str), Some("--"));
+        // `codex resume <uuid>`, after the `--` that hands the rest of the
+        // command line to the native agent: the exact regenerated thread.
         assert_eq!(
-            args.iter().filter(|arg| arg.as_str() == "--session").count(),
-            1
+            args[..3],
+            [
+                "--".to_string(),
+                "resume".to_string(),
+                thread_id.to_string()
+            ]
         );
-        assert!(
-            args.iter().any(|arg| arg == "/workspace/exact-resume/.codex/session.jsonl"),
-            "exact regenerated native session must reach the launched process"
-        );
+        assert!(!args.iter().any(|arg| arg == "--session"), "{args:?}");
         assert!(
             !args.iter().any(|arg| arg == "--cwd"),
             "executor supplies the restored workspace as cwd; native args must not request a second workspace"

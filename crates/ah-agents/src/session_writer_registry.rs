@@ -257,10 +257,7 @@ mod tests {
         let header: serde_json::Value =
             serde_json::from_str(text.lines().next().expect("a header")).expect("JSON header");
         assert_eq!(header["type"], "session_meta");
-        header["payload"]["meta"]["cli_version"]
-            .as_str()
-            .expect("cli_version")
-            .to_string()
+        header["payload"]["cli_version"].as_str().expect("cli_version").to_string()
     }
 
     /// The production registration keeps the forked Codex session's
@@ -316,6 +313,85 @@ mod tests {
             let written = std::fs::read(&forked.session_file_path).expect("read fork");
             assert_eq!(rollout_cli_version(&written), expected, "{recorded:?}");
         }
+    }
+
+    /// A Codex time-travel fork through the production writer is a rollout
+    /// `codex resume <uuid>` finds and loads: in the dated
+    /// `rollout-<timestamp>-<uuid>.jsonl` layout under the fork's
+    /// CODEX_HOME, with a flat `session_meta` header whose `id` is the UUID
+    /// in the file name and whose `cwd` is the fork's directory, followed by
+    /// `response_item`/`event_msg` lines; the launch resumes that UUID.
+    #[tokio::test]
+    async fn codex_fork_is_a_rollout_codex_resume_finds() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let workspace = temp.path().join("fork-workspace");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let forker = production_session_forker(Arc::new(RegistryTestProvider {
+            workspace: workspace.clone(),
+        }));
+        let snapshot = SnapshotRef {
+            id: "snap".to_string(),
+            label: None,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            meta: HashMap::new(),
+        };
+        // The recorded session ID is an Agent Harbor ID, not a thread UUID.
+        let timeline = codex_timeline(Some("0.162.1"));
+        assert!(uuid::Uuid::parse_str(&timeline.session.session_id).is_err());
+        let forked = forker
+            .fork_session_with_messages(
+                &snapshot,
+                &timeline,
+                timeline.len(),
+                &["queued turn".to_string()],
+                AgentType::Codex,
+            )
+            .await
+            .expect("time-travel fork");
+
+        let thread_id = forked.session_content.native_session_id.clone().expect("a thread id");
+        uuid::Uuid::parse_str(&thread_id).expect("the thread id is a UUID");
+        let codex_home = workspace.join(".codex");
+        assert_eq!(
+            forked.session_file_path,
+            codex_home.join(ah_core::agent_paths::codex_rollout_relative_path(
+                &thread_id,
+                timeline.session.started_at,
+            ))
+        );
+
+        let written = std::fs::read_to_string(&forked.session_file_path).expect("read fork");
+        let lines: Vec<serde_json::Value> =
+            written.lines().map(|line| serde_json::from_str(line).expect("JSON")).collect();
+        let header = &lines[0];
+        assert_eq!(header["type"], "session_meta");
+        assert!(header["payload"].get("meta").is_none(), "{header}");
+        assert_eq!(header["payload"]["id"], thread_id.as_str());
+        assert_eq!(
+            header["payload"]["cwd"],
+            workspace.to_string_lossy().as_ref()
+        );
+        for line in &lines[1..] {
+            let kind = line["type"].as_str().expect("a line type");
+            assert!(
+                matches!(kind, "response_item" | "event_msg"),
+                "codex skips any other body line: {line}"
+            );
+        }
+        let last_message = lines
+            .iter()
+            .rev()
+            .find(|line| line["type"] == "response_item")
+            .expect("a response item");
+        assert_eq!(last_message["payload"]["role"], "user");
+        assert_eq!(last_message["payload"]["content"][0]["text"], "queued turn");
+
+        let args = forked.launch_config.to_cli_args();
+        assert_eq!(args[..2], ["resume".to_string(), thread_id.clone()]);
+        assert!(forked.launch_config.env_vars.contains(&(
+            "CODEX_HOME".to_string(),
+            codex_home.to_string_lossy().to_string()
+        )));
     }
 
     /// The time-travel fork (snapshot branch + regenerated session + queued

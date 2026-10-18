@@ -154,8 +154,8 @@ that participant. See [Multi-Participant Sessions](Multi-Participant-Sessions.md
 
 Resuming a dormant session reuses existing machinery: `SessionForker` restores the filesystem
 snapshot, regenerates the agent's native session file from the canonical AHR history, injects
-any queued inbox messages, and produces the per-agent launch (`claude --resume`,
-`codex --session`, …). The resumed process is a new `RunningAgent` adopted by the same
+any queued inbox messages, and produces the per-agent launch (`claude --resume <id>`,
+`codex resume <uuid>`, …). The resumed process is a new `RunningAgent` adopted by the same
 `Session` (same session id, continuous history). Whether a turn is served by the original
 process or a freshly resumed one is invisible above the `Session` boundary.
 

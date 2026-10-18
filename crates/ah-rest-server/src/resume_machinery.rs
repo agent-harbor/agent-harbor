@@ -17,7 +17,7 @@
 //! 2. **`SessionForker`** — restores the filesystem snapshot, regenerates the
 //!    agent's *native* session file from that timeline, and injects the queued
 //!    inbox messages, producing an [`AgentLaunchConfig`] whose CLI args carry
-//!    the per-agent resume flag (`claude --resume`, `codex --session`, …).
+//!    the per-agent resume arguments (`claude --resume <id>`, `codex resume <uuid>`, …).
 //! 3. **[`AgentExecutor::import_session`]** — the durable agent state
 //!    (the regenerated native session file) is exported into a session archive
 //!    and imported into the resumed process's HOME, so the fresh process boots

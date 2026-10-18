@@ -5,23 +5,40 @@
 //!
 //! This module provides [`CodexSessionWriter`] that generates session files
 //! in the JSONL "rollout" format used by Codex CLI. The format features a
-//! session_meta header on the first line followed by rollout items (messages,
-//! shell calls, function calls, etc.).
+//! session_meta header on the first line followed by rollout items.
 //!
 //! # Rollout File Structure
 //!
-//! Codex session files are stored at:
+//! Codex finds a thread by its UUID under `$CODEX_HOME/sessions`, in files
+//! named after it:
 //! ```text
-//! ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
+//! $CODEX_HOME/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl
 //! ```
+//! [`ah_core::agent_paths::codex_rollout_relative_path`] builds that path;
+//! the forker writes a fork there and resumes it with `codex resume <uuid>`.
 //!
-//! # Entry Types
+//! # Entry Types the writer emits
 //!
-//! - **session_meta**: First line with session metadata and git state
-//! - **message**: User or assistant messages with role and content blocks
-//! - **local_shell_call**: Shell command executions (Bash tool results)
-//! - **function_call**: Generic tool/function calls
-//! - **event_msg**: Informational events
+//! These are the shapes `codex` 0.162 itself persists and reads back on
+//! resume; lines of any other shape are skipped by `codex` without an error:
+//!
+//! - **session_meta**: First line. The thread fields (`id`, `timestamp`,
+//!   `cwd`, `originator`, `cli_version`, `source`) sit directly under
+//!   `payload`, next to the optional `git` state. `id` is the thread UUID
+//!   `codex resume` takes.
+//! - **response_item**: The model-visible history: `message` (user
+//!   `input_text`, assistant `output_text`), `function_call` and the
+//!   `function_call_output` that answers it.
+//! - **event_msg**: What `codex` shows for the thread (`user_message`,
+//!   `agent_message`, `agent_reasoning`) and lists it by.
+//!
+//! Reasoning is written only as an `agent_reasoning` event: a `reasoning`
+//! response item is sent back to the model on the next turn, and one without
+//! the encrypted content the API issued cannot be.
+//!
+//! The legacy item shapes ([`CodexRolloutItem::Message`],
+//! [`CodexRolloutItem::LocalShellCall`], ...) are still parsed, for rollouts
+//! written by older tools, but are never written.
 //!
 //! # References
 //!
@@ -60,6 +77,22 @@ const FILE_EXTENSION: &str = "rollout.jsonl";
 
 /// Default originator identifier for Codex CLI sessions.
 const DEFAULT_ORIGINATOR: &str = "codex-cli";
+
+/// The `source` a written thread records. `codex resume`'s picker lists
+/// interactive sources (`cli`, `vscode`) by default; resuming by ID finds the
+/// thread whatever it records.
+const DEFAULT_SOURCE: &str = "cli";
+
+/// The thread UUID a rollout written for `session_id` is stored under:
+/// `session_id` itself when it is a UUID (a Codex session being forked),
+/// else a fresh one, because `codex resume` takes only a UUID or a thread
+/// name.
+fn thread_id_for(session_id: &str) -> String {
+    match Uuid::parse_str(session_id.trim()) {
+        Ok(uuid) => uuid.hyphenated().to_string(),
+        Err(_) => Uuid::now_v7().hyphenated().to_string(),
+    }
+}
 
 // ============================================================================
 // Data Structures for Codex Rollout Format
@@ -116,7 +149,10 @@ impl CodexRolloutLine {
 pub enum CodexRolloutItem {
     /// Session metadata header (always first line)
     SessionMeta { payload: CodexSessionMetaPayload },
-    /// User or assistant message
+    /// A model-visible history item, as current Codex persists it. This is
+    /// the shape the writer emits.
+    ResponseItem { payload: CodexResponseItem },
+    /// User or assistant message (legacy shape; read, never written)
     Message { payload: CodexMessagePayload },
     /// Local shell command execution (mapped from Bash tool)
     LocalShellCall { payload: CodexLocalShellCallPayload },
@@ -132,14 +168,48 @@ pub enum CodexRolloutItem {
 
 /// Payload for session_meta header entries.
 ///
-/// Contains session metadata and optional git state information.
+/// Contains session metadata and optional git state information. The
+/// [`CodexMeta`] fields are serialized directly under `payload`, as `codex`
+/// writes and requires them; a header that nests them under `payload.meta`
+/// (the shape older Agent Harbor writers produced) is still accepted when
+/// read.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "CodexSessionMetaPayloadRepr")]
 pub struct CodexSessionMetaPayload {
     /// Core session metadata
+    #[serde(flatten)]
     pub meta: CodexMeta,
     /// Optional git repository state
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git: Option<CodexGitState>,
+}
+
+/// The header shapes [`CodexSessionMetaPayload`] reads.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CodexSessionMetaPayloadRepr {
+    /// `payload.meta.{id,…}`: written by older Agent Harbor writers only.
+    Nested {
+        meta: CodexMeta,
+        #[serde(default)]
+        git: Option<CodexGitState>,
+    },
+    /// `payload.{id,…}`: what `codex` writes.
+    Flat {
+        #[serde(flatten)]
+        meta: CodexMeta,
+        #[serde(default)]
+        git: Option<CodexGitState>,
+    },
+}
+
+impl From<CodexSessionMetaPayloadRepr> for CodexSessionMetaPayload {
+    fn from(repr: CodexSessionMetaPayloadRepr) -> Self {
+        match repr {
+            CodexSessionMetaPayloadRepr::Nested { meta, git }
+            | CodexSessionMetaPayloadRepr::Flat { meta, git } => Self { meta, git },
+        }
+    }
 }
 
 /// Core session metadata fields.
@@ -157,8 +227,11 @@ pub struct CodexMeta {
     pub originator: String,
     /// CLI version string
     pub cli_version: String,
+    /// Where the thread was started (`cli`, `vscode`, `exec`, ...)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     /// Optional custom instructions provided to the session
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
 }
 
@@ -178,7 +251,53 @@ pub struct CodexGitState {
     pub repository_url: Option<String>,
 }
 
-/// Payload for message entries.
+/// A `response_item` payload: one item of the model-visible history, in the
+/// shape `codex` persists and replays to the model on resume.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CodexResponseItem {
+    /// A user or assistant message.
+    Message {
+        /// `user` or `assistant` (`developer` for instructions `codex` adds)
+        role: String,
+        /// The message's content parts
+        content: Vec<CodexResponseContent>,
+    },
+    /// A tool call made by the model.
+    FunctionCall {
+        /// Function/tool name
+        name: String,
+        /// JSON-encoded arguments string
+        arguments: String,
+        /// Identifier the matching `function_call_output` answers
+        call_id: String,
+    },
+    /// The result of a `function_call`.
+    FunctionCallOutput {
+        /// The `call_id` of the call this answers
+        call_id: String,
+        /// The tool's output
+        output: String,
+    },
+}
+
+/// A content part of a [`CodexResponseItem::Message`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum CodexResponseContent {
+    /// Text the user (or `codex`) sent to the model
+    InputText {
+        /// The text
+        text: String,
+    },
+    /// Text the model produced
+    OutputText {
+        /// The text
+        text: String,
+    },
+}
+
+/// Payload for legacy message entries.
 ///
 /// Represents user or assistant messages with role-based content.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -259,14 +378,34 @@ pub struct CodexFunctionCallOutputPayload {
 
 /// Payload for event_msg entries.
 ///
-/// Informational events that occur during the session.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Events `codex` records next to the model-visible history: what it shows
+/// for the thread (`user_message` and `agent_message` carry `message`,
+/// `agent_reasoning` carries `text`) and other informational events.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct CodexEventMsgPayload {
+    /// The event type (`user_message`, `agent_message`, `agent_reasoning`, ...)
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Event message content
-    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// Event text (reasoning events)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
     /// Optional event level (info, warn, error)
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<String>,
+}
+
+impl CodexEventMsgPayload {
+    /// An event of type `kind` carrying `message`.
+    fn with_message(kind: &str, message: &str) -> Self {
+        Self {
+            kind: Some(kind.to_string()),
+            message: Some(message.to_string()),
+            ..Self::default()
+        }
+    }
 }
 
 // ============================================================================
@@ -479,6 +618,7 @@ impl CodexSessionWriter {
     /// # Returns
     ///
     /// A vector of rollout lines parsed from the content.
+    #[cfg(test)]
     fn parse_jsonl(
         &self,
         content: &[u8],
@@ -501,26 +641,24 @@ impl CodexSessionWriter {
         Ok(lines)
     }
 
-    /// Create the session_meta header line.
+    /// Create the session_meta header line for the thread `thread_id`.
     ///
-    /// # Arguments
-    ///
-    /// * `session_metadata` - Session metadata to include in the header
-    ///
-    /// # Returns
-    ///
-    /// A [`CodexRolloutLine`] containing the session_meta header.
+    /// The fields sit directly under `payload`, as `codex` requires: a header
+    /// that nests them under `payload.meta` makes `codex` report the rollout
+    /// as empty.
     fn create_session_meta_header(
         &self,
         session_metadata: &SessionMetadata,
+        thread_id: &str,
         cli_version: &str,
     ) -> CodexRolloutLine {
         let meta = CodexMeta {
-            id: session_metadata.session_id.clone(),
+            id: thread_id.to_string(),
             timestamp: format_timestamp(session_metadata.started_at),
             cwd: session_metadata.cwd.to_string_lossy().to_string(),
             originator: DEFAULT_ORIGINATOR.to_string(),
             cli_version: cli_version.to_string(),
+            source: Some(DEFAULT_SOURCE.to_string()),
             instructions: None,
         };
 
@@ -538,21 +676,79 @@ impl CodexSessionWriter {
         )
     }
 
+    /// The lines of one user turn: the `response_item` message the model sees
+    /// and the `user_message` event `codex` shows and previews the thread by.
+    fn user_turn_lines(timestamp: DateTime<Utc>, text: &str) -> [CodexRolloutLine; 2] {
+        [
+            CodexRolloutLine::with_timestamp(
+                timestamp,
+                CodexRolloutItem::ResponseItem {
+                    payload: CodexResponseItem::Message {
+                        role: "user".to_string(),
+                        content: vec![CodexResponseContent::InputText {
+                            text: text.to_string(),
+                        }],
+                    },
+                },
+            ),
+            CodexRolloutLine::with_timestamp(
+                timestamp,
+                CodexRolloutItem::EventMsg {
+                    payload: CodexEventMsgPayload::with_message("user_message", text),
+                },
+            ),
+        ]
+    }
+
+    /// The lines of one tool call: the `function_call` and the
+    /// `function_call_output` that answers it. A call is never written
+    /// without its output, which the model API would reject.
+    fn tool_call_lines(
+        timestamp: DateTime<Utc>,
+        name: &str,
+        arguments: String,
+        output: String,
+    ) -> [CodexRolloutLine; 2] {
+        let call_id = generate_call_id();
+        [
+            CodexRolloutLine::with_timestamp(
+                timestamp,
+                CodexRolloutItem::ResponseItem {
+                    payload: CodexResponseItem::FunctionCall {
+                        name: name.to_string(),
+                        arguments,
+                        call_id: call_id.clone(),
+                    },
+                },
+            ),
+            CodexRolloutLine::with_timestamp(
+                timestamp,
+                CodexRolloutItem::ResponseItem {
+                    payload: CodexResponseItem::FunctionCallOutput { call_id, output },
+                },
+            ),
+        ]
+    }
+
     /// Convert observed events to Codex rollout lines.
     ///
-    /// This method handles the conversion of observed events to Codex rollout
-    /// format, mapping different event types to their corresponding rollout items:
-    /// - `UserMessage` -> Message with role "user"
-    /// - `AgentMessage` -> Message with role "assistant"
-    /// - `ToolExecution` (Bash) -> LocalShellCall
-    /// - `ToolExecution` (other) -> FunctionCall
-    /// - `TerminalCommand` -> LocalShellCall
+    /// Each event maps to the items `codex` itself records for it:
+    /// - `UserMessage` -> `response_item` user message + `user_message` event
+    /// - `AgentMessage` -> `response_item` assistant message + `agent_message`
+    ///   event
+    /// - `AgentMessage` (thinking) -> `agent_reasoning` event only (see the
+    ///   module docs)
+    /// - `ToolExecution` -> `function_call` (the tool's own name and
+    ///   arguments) + `function_call_output`
+    /// - `TerminalCommand` -> a `Bash` `function_call` + a
+    ///   `function_call_output` stating how the command exited
     ///
     /// # Arguments
     ///
     /// * `timeline` - The event timeline to convert
     /// * `up_to_event_index` - Convert events up to (but not including) this index
     /// * `session_metadata` - Session metadata for the header
+    /// * `thread_id` - The thread UUID the header records
     ///
     /// # Returns
     ///
@@ -562,55 +758,57 @@ impl CodexSessionWriter {
         timeline: &ObservedEventTimeline,
         up_to_event_index: usize,
         session_metadata: &SessionMetadata,
+        thread_id: &str,
         cli_version: &str,
     ) -> Vec<CodexRolloutLine> {
         let mut lines: Vec<CodexRolloutLine> = Vec::new();
 
         // Always start with the session_meta header
-        lines.push(self.create_session_meta_header(session_metadata, cli_version));
+        lines.push(self.create_session_meta_header(session_metadata, thread_id, cli_version));
 
         for event in timeline.events.iter().take(up_to_event_index) {
             match &event.kind {
                 ObservedEventKind::AgentMessage {
                     content,
-                    is_thinking,
+                    is_thinking: true,
                 } => {
-                    // Map agent messages to Message items
-                    let content_block = if *is_thinking {
-                        CodexContentBlock::Thinking {
-                            thinking: content.clone(),
-                        }
-                    } else {
-                        CodexContentBlock::Text {
-                            text: content.clone(),
-                        }
-                    };
-
-                    let line = CodexRolloutLine::with_timestamp(
+                    lines.push(CodexRolloutLine::with_timestamp(
                         event.started_at,
-                        CodexRolloutItem::Message {
-                            payload: CodexMessagePayload {
-                                role: "assistant".to_string(),
-                                content: vec![content_block],
+                        CodexRolloutItem::EventMsg {
+                            payload: CodexEventMsgPayload {
+                                kind: Some("agent_reasoning".to_string()),
+                                text: Some(content.clone()),
+                                ..CodexEventMsgPayload::default()
                             },
                         },
-                    );
-                    lines.push(line);
+                    ));
                 }
 
-                ObservedEventKind::UserMessage { content } => {
-                    let line = CodexRolloutLine::with_timestamp(
+                ObservedEventKind::AgentMessage {
+                    content,
+                    is_thinking: false,
+                } => {
+                    lines.push(CodexRolloutLine::with_timestamp(
                         event.started_at,
-                        CodexRolloutItem::Message {
-                            payload: CodexMessagePayload {
-                                role: "user".to_string(),
-                                content: vec![CodexContentBlock::Text {
+                        CodexRolloutItem::ResponseItem {
+                            payload: CodexResponseItem::Message {
+                                role: "assistant".to_string(),
+                                content: vec![CodexResponseContent::OutputText {
                                     text: content.clone(),
                                 }],
                             },
                         },
-                    );
-                    lines.push(line);
+                    ));
+                    lines.push(CodexRolloutLine::with_timestamp(
+                        event.started_at,
+                        CodexRolloutItem::EventMsg {
+                            payload: CodexEventMsgPayload::with_message("agent_message", content),
+                        },
+                    ));
+                }
+
+                ObservedEventKind::UserMessage { content } => {
+                    lines.extend(Self::user_turn_lines(event.started_at, content));
                 }
 
                 ObservedEventKind::ToolExecution {
@@ -619,62 +817,14 @@ impl CodexSessionWriter {
                     result,
                     ..
                 } => {
-                    let call_id = generate_call_id();
-
-                    // Determine status based on result
-                    let status = if result.is_error {
-                        "failed"
-                    } else {
-                        "completed"
-                    }
-                    .to_string();
-
-                    if tool_name == "Bash" || tool_name == "bash" {
-                        // Map Bash tool to LocalShellCall
-                        let command =
-                            args.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                        let cwd = args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
-
-                        let line = CodexRolloutLine::with_timestamp(
-                            event.started_at,
-                            CodexRolloutItem::LocalShellCall {
-                                payload: CodexLocalShellCallPayload {
-                                    call_id,
-                                    status,
-                                    action: CodexShellAction { command, cwd },
-                                    output: Some(result.content.clone()),
-                                },
-                            },
-                        );
-                        lines.push(line);
-                    } else {
-                        // Map other tools to FunctionCall
-                        let arguments =
-                            serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
-
-                        let line = CodexRolloutLine::with_timestamp(
-                            event.started_at,
-                            CodexRolloutItem::FunctionCall {
-                                payload: CodexFunctionCallPayload {
-                                    name: tool_name.clone(),
-                                    arguments,
-                                    call_id: call_id.clone(),
-                                },
-                            },
-                        );
-                        lines.push(line);
-
-                        let output_line = CodexRolloutLine::with_timestamp(
-                            event.started_at,
-                            CodexRolloutItem::FunctionCallOutput {
-                                payload: CodexFunctionCallOutputPayload {
-                                    call_id,
-                                    output: result.content.clone(),
-                                },
-                            },
-                        );
-                        lines.push(output_line);
-                    }
+                    let arguments =
+                        serde_json::to_string(args).unwrap_or_else(|_| "{}".to_string());
+                    lines.extend(Self::tool_call_lines(
+                        event.started_at,
+                        tool_name,
+                        arguments,
+                        result.content.clone(),
+                    ));
                 }
 
                 ObservedEventKind::TerminalCommand {
@@ -683,35 +833,22 @@ impl CodexSessionWriter {
                     exit_code,
                     ..
                 } => {
-                    // Map terminal commands to LocalShellCall
                     let full_command = if args.is_empty() {
                         command.clone()
                     } else {
                         format!("{} {}", command, args.join(" "))
                     };
-
-                    let status = match exit_code {
-                        Some(0) => "completed",
-                        Some(_) => "failed",
-                        None => "failed", // Killed by signal
-                    }
-                    .to_string();
-
-                    let line = CodexRolloutLine::with_timestamp(
+                    let arguments = serde_json::json!({ "command": full_command }).to_string();
+                    let output = match exit_code {
+                        Some(code) => format!("exit code {code}"),
+                        None => "terminated by a signal".to_string(),
+                    };
+                    lines.extend(Self::tool_call_lines(
                         event.started_at,
-                        CodexRolloutItem::LocalShellCall {
-                            payload: CodexLocalShellCallPayload {
-                                call_id: generate_call_id(),
-                                status,
-                                action: CodexShellAction {
-                                    command: full_command,
-                                    cwd: None,
-                                },
-                                output: None,
-                            },
-                        },
-                    );
-                    lines.push(line);
+                        "Bash",
+                        arguments,
+                        output,
+                    ));
                 }
 
                 ObservedEventKind::FileModification { .. }
@@ -741,8 +878,18 @@ impl CodexSessionWriter {
                 CodexRolloutItem::FunctionCall { payload } => {
                     call_ids.push(payload.call_id.clone());
                 }
+                CodexRolloutItem::ResponseItem {
+                    payload: CodexResponseItem::FunctionCall { call_id, .. },
+                } => {
+                    call_ids.push(call_id.clone());
+                }
                 CodexRolloutItem::FunctionCallOutput { payload } => {
                     output_ids.insert(payload.call_id.clone());
+                }
+                CodexRolloutItem::ResponseItem {
+                    payload: CodexResponseItem::FunctionCallOutput { call_id, .. },
+                } => {
+                    output_ids.insert(call_id.clone());
                 }
                 _ => {}
             }
@@ -752,11 +899,26 @@ impl CodexSessionWriter {
     }
 }
 
+/// The thread ID in the `session_meta` header of the rollout `lines`, flat
+/// (`payload.id`) or legacy-nested (`payload.meta.id`).
+fn header_thread_id(lines: &[serde_json::Value]) -> Option<String> {
+    let header = lines.first().filter(|line| line.get("type") == Some(&"session_meta".into()))?;
+    let payload = header.get("payload")?;
+    payload
+        .get("id")
+        .or_else(|| payload.get("meta").and_then(|meta| meta.get("id")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
 impl AgentSessionWriter for CodexSessionWriter {
     fn agent_type(&self) -> AgentType {
         AgentType::Codex
     }
 
+    /// The content reports the thread UUID it stores
+    /// ([`SessionFileContent::native_session_id`]), which `codex resume`
+    /// takes: the recorded session ID when it is a UUID, else a fresh one.
     fn generate_session_file(
         &self,
         timeline: &ObservedEventTimeline,
@@ -773,22 +935,33 @@ impl AgentSessionWriter for CodexSessionWriter {
         }
 
         let cli_version = self.version.resolve(session_metadata)?;
+        let thread_id = thread_id_for(&session_metadata.session_id);
 
         // Convert observed events to rollout lines
-        let lines =
-            self.events_to_lines(timeline, up_to_event_index, session_metadata, &cli_version);
+        let lines = self.events_to_lines(
+            timeline,
+            up_to_event_index,
+            session_metadata,
+            &thread_id,
+            &cli_version,
+        );
 
         // Serialize to JSONL
         let bytes = self.lines_to_jsonl(lines.iter()).map_err(|e| {
             ah_core::Error::generic(format!("Failed to serialize session lines: {}", e))
         })?;
 
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            JSONL_MIME_TYPE,
-        ))
+        Ok(
+            SessionFileContent::with_auto_checksum(bytes, JSONL_MIME_TYPE)
+                .with_native_session_id(thread_id),
+        )
     }
 
+    /// Keeps the `session_meta` header and the first `up_to_event_index`
+    /// lines after it, whatever their type: a rollout `codex` wrote carries
+    /// line types this writer never emits (`turn_context`, `world_state`,
+    /// ...), and they are kept verbatim. The content reports the header's
+    /// thread ID.
     fn trim_session_file(
         &self,
         original_path: &Path,
@@ -804,14 +977,28 @@ impl AgentSessionWriter for CodexSessionWriter {
             ))
         })?;
 
-        // Parse the JSONL content
-        let lines = self.parse_jsonl(&content).map_err(|e| {
-            ah_core::Error::generic(format!(
-                "Failed to parse session file '{}': {}",
-                original_path.display(),
-                e
-            ))
-        })?;
+        // Parse each line as JSON; the line types are not interpreted.
+        let mut lines: Vec<serde_json::Value> = Vec::new();
+        for (line_num, line) in BufReader::new(content.as_slice()).lines().enumerate() {
+            let line = line.map_err(|e| {
+                ah_core::Error::generic(format!(
+                    "Failed to read session file '{}': {}",
+                    original_path.display(),
+                    e
+                ))
+            })?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            lines.push(serde_json::from_str(&line).map_err(|e| {
+                ah_core::Error::generic(format!(
+                    "Failed to parse session file '{}': line {}: {}",
+                    original_path.display(),
+                    line_num + 1,
+                    e
+                ))
+            })?);
+        }
 
         // Always keep the session_meta header (first line)
         // Then trim the remaining lines based on the event index
@@ -820,19 +1007,22 @@ impl AgentSessionWriter for CodexSessionWriter {
 
         // Also validate against the timeline if it has fewer events
         let actual_count = std::cmp::min(line_count, timeline.len() + 1);
-
-        // Trim to the specified event boundary
-        let trimmed_lines: Vec<&CodexRolloutLine> = lines.iter().take(actual_count).collect();
+        lines.truncate(actual_count);
 
         // Serialize back to JSONL
-        let bytes = self.lines_to_jsonl(trimmed_lines.into_iter()).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to serialize trimmed session: {}", e))
-        })?;
+        let mut bytes = Vec::new();
+        for line in &lines {
+            serde_json::to_writer(&mut bytes, line).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to serialize trimmed session: {}", e))
+            })?;
+            bytes.push(b'\n');
+        }
 
-        Ok(SessionFileContent::with_auto_checksum(
-            bytes,
-            JSONL_MIME_TYPE,
-        ))
+        let trimmed = SessionFileContent::with_auto_checksum(bytes, JSONL_MIME_TYPE);
+        Ok(match header_thread_id(&lines) {
+            Some(thread_id) => trimmed.with_native_session_id(thread_id),
+            None => trimmed,
+        })
     }
 
     fn inject_message(
@@ -840,24 +1030,14 @@ impl AgentSessionWriter for CodexSessionWriter {
         session_content: &mut SessionFileContent,
         message: &str,
     ) -> AhResult<()> {
-        // Create a user message line
-        let line = CodexRolloutLine::new(CodexRolloutItem::Message {
-            payload: CodexMessagePayload {
-                role: "user".to_string(),
-                content: vec![CodexContentBlock::Text {
-                    text: message.to_string(),
-                }],
-            },
-        });
-
-        // Serialize the line
-        let line_json = serde_json::to_string(&line).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to serialize user message: {}", e))
-        })?;
-
-        // Append to the content (with newline)
-        session_content.bytes.extend_from_slice(line_json.as_bytes());
-        session_content.bytes.push(b'\n');
+        // A user turn, as `codex` records one.
+        for line in Self::user_turn_lines(Utc::now(), message) {
+            let line_json = serde_json::to_string(&line).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to serialize user message: {}", e))
+            })?;
+            session_content.bytes.extend_from_slice(line_json.as_bytes());
+            session_content.bytes.push(b'\n');
+        }
 
         // Update the checksum
         session_content.checksum = SessionFileContent::compute_checksum(&session_content.bytes);
@@ -975,11 +1155,17 @@ mod tests {
         // Verify it's a session_meta item
         match &line.item {
             CodexRolloutItem::SessionMeta { payload } => {
-                // Verify meta fields
-                assert_eq!(payload.meta.id, "test-session-001");
+                // The recorded ID is not a UUID, so the header carries a
+                // fresh thread UUID, which the content reports.
+                Uuid::parse_str(&payload.meta.id).expect("the thread id is a UUID");
+                assert_eq!(
+                    content.native_session_id.as_deref(),
+                    Some(payload.meta.id.as_str())
+                );
                 assert_eq!(payload.meta.cwd, "/home/user/project");
                 assert_eq!(payload.meta.originator, "codex-cli");
                 assert_eq!(payload.meta.cli_version, "0.130.0");
+                assert_eq!(payload.meta.source.as_deref(), Some("cli"));
                 assert!(payload.meta.instructions.is_none());
 
                 // Verify git state
@@ -995,7 +1181,89 @@ mod tests {
         }
     }
 
-    /// Test that rollout items match Codex RolloutItem variants.
+    /// The thread fields sit directly under `payload`, as `codex` requires:
+    /// it reports a rollout whose header nests them under `payload.meta` as
+    /// empty.
+    #[test]
+    fn session_meta_fields_are_flat_under_payload() {
+        let writer = CodexSessionWriter::new("0.162.1".to_string());
+        let timeline = create_test_timeline();
+        let content =
+            writer.generate_session_file(&timeline, 0, &timeline.session).expect("generate");
+        let header: serde_json::Value =
+            serde_json::from_str(content.as_str().expect("UTF-8").lines().next().expect("header"))
+                .expect("JSON");
+        assert_eq!(header["type"], "session_meta");
+        let payload = &header["payload"];
+        assert!(payload.get("meta").is_none(), "no nested meta: {payload}");
+        for field in [
+            "id",
+            "timestamp",
+            "cwd",
+            "originator",
+            "cli_version",
+            "source",
+        ] {
+            assert!(
+                payload[field].is_string(),
+                "payload.{field} missing: {payload}"
+            );
+        }
+        assert_eq!(payload["git"]["branch"], "main");
+    }
+
+    /// A header in the nested shape older Agent Harbor writers produced is
+    /// still read.
+    #[test]
+    fn legacy_nested_session_meta_is_still_read() {
+        let line: CodexRolloutLine = serde_json::from_str(
+            r#"{"timestamp":"2025-01-15T12:00:00.000Z","type":"session_meta","payload":{"meta":{"id":"legacy-1","timestamp":"2025-01-15T12:00:00.000Z","cwd":"/workspace","originator":"codex-cli","cli_version":"0.1.0"},"git":{"branch":"main"}}}"#,
+        )
+        .expect("parse legacy header");
+        match line.item {
+            CodexRolloutItem::SessionMeta { payload } => {
+                assert_eq!(payload.meta.id, "legacy-1");
+                assert_eq!(payload.meta.cwd, "/workspace");
+                assert_eq!(
+                    payload.git.and_then(|git| git.branch).as_deref(),
+                    Some("main")
+                );
+            }
+            other => panic!("expected session_meta, got {other:?}"),
+        }
+    }
+
+    /// A recorded session ID that is a UUID (a Codex thread being forked) is
+    /// kept; anything else gets a fresh UUID, because `codex resume` takes
+    /// only a UUID or a thread name. Either way the content reports it.
+    #[test]
+    fn thread_id_is_the_recorded_uuid_or_a_fresh_one() {
+        let writer = CodexSessionWriter::new("0.162.1".to_string());
+        let recorded = "0199f0a0-1111-7222-8333-444455556666";
+        let timeline = ObservedEventTimeline::new(
+            AgentType::Codex,
+            SessionMetadata::new(recorded.to_string(), PathBuf::from("/w")),
+        );
+        let content = writer.generate_session_file(&timeline, 0, &timeline.session).expect("gen");
+        assert_eq!(content.native_session_id.as_deref(), Some(recorded));
+        assert_eq!(session_meta_id(&content.bytes), recorded);
+
+        let timeline = ObservedEventTimeline::new(
+            AgentType::Codex,
+            SessionMetadata::new("ah-session-42".to_string(), PathBuf::from("/w")),
+        );
+        let first = writer.generate_session_file(&timeline, 0, &timeline.session).expect("gen");
+        let second = writer.generate_session_file(&timeline, 0, &timeline.session).expect("gen");
+        let minted = first.native_session_id.clone().expect("a thread id");
+        Uuid::parse_str(&minted).expect("a UUID");
+        assert_eq!(session_meta_id(&first.bytes), minted);
+        assert_ne!(
+            second.native_session_id, first.native_session_id,
+            "each generated rollout is a new thread"
+        );
+    }
+
+    /// Test that rollout items match the items current Codex records.
     ///
     /// Verification requirement: test_codex_rollout_item_types
     #[test]
@@ -1009,50 +1277,53 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
-        // Verify we have the expected number of lines:
-        // 1 session_meta + 4 timeline events + 1 FunctionCallOutput paired
-        // with the non-Bash ToolExecution.
-        assert_eq!(lines.len(), 6, "Should have 6 lines");
+        // 1 session_meta + per agent message a response_item and an
+        // agent_message event + per tool a function_call and its output.
+        assert_eq!(lines.len(), 9, "Should have 9 lines");
 
-        // Verify types in order:
-        // 0: session_meta
-        assert!(
-            matches!(&lines[0].item, CodexRolloutItem::SessionMeta { .. }),
-            "Line 0 should be SessionMeta"
-        );
-
-        // 1: message (agent message)
-        assert!(
-            matches!(&lines[1].item, CodexRolloutItem::Message { .. }),
-            "Line 1 should be Message"
-        );
-
-        // 2: local_shell_call (Bash tool)
-        assert!(
-            matches!(&lines[2].item, CodexRolloutItem::LocalShellCall { .. }),
-            "Line 2 should be LocalShellCall"
-        );
-
-        // 3: function_call (Read tool)
-        assert!(
-            matches!(&lines[3].item, CodexRolloutItem::FunctionCall { .. }),
-            "Line 3 should be FunctionCall"
-        );
-
-        // 4: function_call_output (Read tool result)
-        assert!(
-            matches!(&lines[4].item, CodexRolloutItem::FunctionCallOutput { .. }),
-            "Line 4 should be FunctionCallOutput"
-        );
-
-        // 5: message (agent message)
-        assert!(
-            matches!(&lines[5].item, CodexRolloutItem::Message { .. }),
-            "Line 5 should be Message"
-        );
+        assert!(matches!(
+            &lines[0].item,
+            CodexRolloutItem::SessionMeta { .. }
+        ));
+        assert!(matches!(
+            &lines[1].item,
+            CodexRolloutItem::ResponseItem { payload: CodexResponseItem::Message { role, .. } }
+                if role == "assistant"
+        ));
+        assert!(matches!(
+            &lines[2].item,
+            CodexRolloutItem::EventMsg { payload } if payload.kind.as_deref() == Some("agent_message")
+        ));
+        for (index, tool) in [(3, "Bash"), (5, "Read")] {
+            assert!(
+                matches!(
+                    &lines[index].item,
+                    CodexRolloutItem::ResponseItem {
+                        payload: CodexResponseItem::FunctionCall { name, .. }
+                    } if name == tool
+                ),
+                "line {index} should be the {tool} function_call: {:?}",
+                lines[index].item
+            );
+            assert!(matches!(
+                &lines[index + 1].item,
+                CodexRolloutItem::ResponseItem {
+                    payload: CodexResponseItem::FunctionCallOutput { .. }
+                }
+            ));
+        }
+        assert!(matches!(
+            &lines[7].item,
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::Message { .. }
+            }
+        ));
+        assert!(matches!(&lines[8].item, CodexRolloutItem::EventMsg { .. }));
+        assert!(CodexSessionWriter::find_dangling_function_call_ids(&lines).is_empty());
     }
 
-    /// Test LocalShellCall serialization format.
+    /// A Bash tool execution is a `function_call` named after the tool with
+    /// its own arguments, answered by a `function_call_output`.
     ///
     /// Verification requirement: test_codex_local_shell_call_format
     #[test]
@@ -1066,51 +1337,51 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
-        // Find the LocalShellCall line (index 2)
-        let shell_call_line = &lines[2];
-
-        match &shell_call_line.item {
-            CodexRolloutItem::LocalShellCall { payload } => {
-                // Verify call_id format
+        let call_id = match &lines[3].item {
+            CodexRolloutItem::ResponseItem {
+                payload:
+                    CodexResponseItem::FunctionCall {
+                        name,
+                        arguments,
+                        call_id,
+                    },
+            } => {
+                assert_eq!(name, "Bash");
                 assert!(
-                    payload.call_id.starts_with("call_"),
+                    call_id.starts_with("call_"),
                     "call_id should start with 'call_'"
                 );
+                let args: serde_json::Value =
+                    serde_json::from_str(arguments).expect("Arguments should be valid JSON");
+                assert_eq!(args["command"], "ls -la");
+                assert_eq!(args["cwd"], "/home/user/project");
+                call_id.clone()
+            }
+            other => panic!("Expected the Bash function_call, got {other:?}"),
+        };
+        match &lines[4].item {
+            CodexRolloutItem::ResponseItem {
+                payload:
+                    CodexResponseItem::FunctionCallOutput {
+                        call_id: id,
+                        output,
+                    },
+            } => {
+                assert_eq!(id, &call_id);
                 assert!(
-                    payload.call_id.len() > 5,
-                    "call_id should have content after prefix"
-                );
-
-                // Verify status
-                assert_eq!(payload.status, "completed", "Status should be 'completed'");
-
-                // Verify action
-                assert_eq!(payload.action.command, "ls -la", "Command should match");
-                assert_eq!(
-                    payload.action.cwd,
-                    Some("/home/user/project".to_string()),
-                    "cwd should match"
-                );
-
-                // Verify output
-                assert!(payload.output.is_some(), "Output should be present");
-                assert!(
-                    payload.output.as_ref().unwrap().contains("file1.txt"),
+                    output.contains("file1.txt"),
                     "Output should contain file listing"
                 );
             }
-            _ => panic!(
-                "Expected LocalShellCall item, got {:?}",
-                shell_call_line.item
-            ),
+            other => panic!("Expected the Bash function_call_output, got {other:?}"),
         }
 
         // Verify JSON serialization roundtrip
-        let json = serde_json::to_string(shell_call_line).expect("Failed to serialize");
+        let json = serde_json::to_string(&lines[3]).expect("Failed to serialize");
         let deserialized: CodexRolloutLine =
             serde_json::from_str(&json).expect("Failed to deserialize");
         assert_eq!(
-            shell_call_line, &deserialized,
+            lines[3], deserialized,
             "Serialization roundtrip should preserve data"
         );
     }
@@ -1129,23 +1400,25 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
-        // Find the FunctionCall line (index 3)
-        let function_call_line = &lines[3];
+        // The Read function_call (index 5)
+        let function_call_line = &lines[5];
 
         match &function_call_line.item {
-            CodexRolloutItem::FunctionCall { payload } => {
-                // Verify name
-                assert_eq!(payload.name, "Read", "Function name should be 'Read'");
-
-                // Verify call_id format
+            CodexRolloutItem::ResponseItem {
+                payload:
+                    CodexResponseItem::FunctionCall {
+                        name,
+                        arguments,
+                        call_id,
+                    },
+            } => {
+                assert_eq!(name, "Read", "Function name should be 'Read'");
                 assert!(
-                    payload.call_id.starts_with("call_"),
+                    call_id.starts_with("call_"),
                     "call_id should start with 'call_'"
                 );
-
-                // Verify arguments is a valid JSON string
-                let args: serde_json::Value = serde_json::from_str(&payload.arguments)
-                    .expect("Arguments should be valid JSON");
+                let args: serde_json::Value =
+                    serde_json::from_str(arguments).expect("Arguments should be valid JSON");
                 assert!(
                     args.get("file_path").is_some(),
                     "Arguments should contain file_path"
@@ -1156,6 +1429,12 @@ mod tests {
                 function_call_line.item
             ),
         }
+
+        // The raw line is `codex`'s shape.
+        let raw: serde_json::Value =
+            serde_json::to_value(function_call_line).expect("Failed to serialize");
+        assert_eq!(raw["type"], "response_item");
+        assert_eq!(raw["payload"]["type"], "function_call");
 
         // Verify JSON serialization roundtrip
         let json = serde_json::to_string(function_call_line).expect("Failed to serialize");
@@ -1229,18 +1508,34 @@ mod tests {
             .map(|line| serde_json::from_str(line).expect("line should parse"))
             .collect();
 
-        assert_eq!(lines.len(), 2, "session_meta plus one user message");
+        assert_eq!(
+            lines.len(),
+            3,
+            "session_meta plus the user message and its user_message event"
+        );
         match &lines[1].item {
-            CodexRolloutItem::Message { payload } => {
-                assert_eq!(payload.role, "user");
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::Message { role, content },
+            } => {
+                assert_eq!(role, "user");
                 assert_eq!(
-                    payload.content,
-                    vec![CodexContentBlock::Text {
+                    content,
+                    &vec![CodexResponseContent::InputText {
                         text: "Please inspect the failing tests.".to_string()
                     }]
                 );
             }
             other => panic!("expected user message line, got {other:?}"),
+        }
+        match &lines[2].item {
+            CodexRolloutItem::EventMsg { payload } => {
+                assert_eq!(payload.kind.as_deref(), Some("user_message"));
+                assert_eq!(
+                    payload.message.as_deref(),
+                    Some("Please inspect the failing tests.")
+                );
+            }
+            other => panic!("expected user_message event, got {other:?}"),
         }
     }
 
@@ -1272,6 +1567,43 @@ mod tests {
 
         // Verify checksum is valid
         assert!(trimmed.verify_checksum());
+
+        // The trimmed rollout reports the thread it stores.
+        assert_eq!(trimmed.native_session_id, full_content.native_session_id);
+    }
+
+    /// Trimming a rollout `codex` wrote keeps line types the writer never
+    /// emits, verbatim, and reports the header's thread ID.
+    #[test]
+    fn trim_keeps_line_types_the_writer_does_not_model() {
+        let writer = CodexSessionWriter::new("0.162.1".to_string());
+        let timeline = create_test_timeline();
+        let rollout = [
+            r#"{"timestamp":"2026-10-18T10:00:00.000Z","type":"session_meta","payload":{"id":"0199f0a0-1111-7222-8333-444455556666","timestamp":"2026-10-18T10:00:00.000Z","cwd":"/w","originator":"codex-cli","cli_version":"0.162.1"}}"#,
+            r#"{"timestamp":"2026-10-18T10:00:01.000Z","type":"turn_context","payload":{"cwd":"/w","model":"m"}}"#,
+            r#"{"timestamp":"2026-10-18T10:00:02.000Z","type":"world_state","payload":{"full":true}}"#,
+            r#"{"timestamp":"2026-10-18T10:00:03.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"x"}]}}"#,
+        ];
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let path = temp_dir.path().join("rollout.jsonl");
+        std::fs::write(&path, rollout.join("\n") + "\n").expect("write rollout");
+
+        let trimmed = writer.trim_session_file(&path, 2, &timeline).expect("trim");
+        let lines: Vec<serde_json::Value> = trimmed
+            .as_str()
+            .expect("UTF-8")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect();
+        let expected: Vec<serde_json::Value> = rollout[..3]
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("JSON"))
+            .collect();
+        assert_eq!(lines, expected);
+        assert_eq!(
+            trimmed.native_session_id.as_deref(),
+            Some("0199f0a0-1111-7222-8333-444455556666")
+        );
     }
 
     /// Test message injection works correctly.
@@ -1307,27 +1639,42 @@ mod tests {
         let lines: Vec<&str> = content_str.lines().collect();
         assert_eq!(
             lines.len(),
-            7,
-            "Should have 7 lines after injection (6 generated lines + 1 injected message)"
+            11,
+            "Should have 11 lines after injection (9 generated lines + the injected turn's 2)"
         );
 
-        // Verify last line is the injected user message
-        let last_line: CodexRolloutLine =
-            serde_json::from_str(lines.last().expect("missing injected line"))
-                .expect("Failed to parse last line");
-        match &last_line.item {
-            CodexRolloutItem::Message { payload } => {
-                assert_eq!(payload.role, "user", "Role should be 'user'");
-                assert_eq!(payload.content.len(), 1, "Should have one content block");
-                match &payload.content[0] {
-                    CodexContentBlock::Text { text } => {
-                        assert_eq!(text, "Please continue with the analysis.");
-                    }
-                    _ => panic!("Expected Text content block"),
-                }
+        // The injected user turn: the message the model sees, then the event.
+        let message: CodexRolloutLine =
+            serde_json::from_str(lines[9]).expect("Failed to parse injected message");
+        match &message.item {
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::Message { role, content },
+            } => {
+                assert_eq!(role, "user", "Role should be 'user'");
+                assert_eq!(
+                    content,
+                    &vec![CodexResponseContent::InputText {
+                        text: "Please continue with the analysis.".to_string()
+                    }]
+                );
             }
-            _ => panic!("Expected Message item, got {:?}", last_line.item),
+            _ => panic!("Expected a user message, got {:?}", message.item),
         }
+        let event: CodexRolloutLine =
+            serde_json::from_str(lines[10]).expect("Failed to parse injected event");
+        match &event.item {
+            CodexRolloutItem::EventMsg { payload } => {
+                assert_eq!(payload.kind.as_deref(), Some("user_message"));
+                assert_eq!(
+                    payload.message.as_deref(),
+                    Some("Please continue with the analysis.")
+                );
+            }
+            _ => panic!("Expected a user_message event, got {:?}", event.item),
+        }
+
+        // Injection does not change the thread the content is stored under.
+        assert!(content.native_session_id.is_some());
     }
 
     /// Test generating partial session file.
@@ -1343,8 +1690,8 @@ mod tests {
 
         let content_str = content.as_str().expect("Content should be valid UTF-8");
         let lines: Vec<&str> = content_str.lines().collect();
-        // 1 session_meta header + 1 event = 2 lines
-        assert_eq!(lines.len(), 2, "Should have 2 lines");
+        // 1 session_meta header + the agent message's response_item and event
+        assert_eq!(lines.len(), 3, "Should have 3 lines");
     }
 
     /// Test generating empty session file (just header).
@@ -1445,6 +1792,17 @@ mod tests {
         let line: CodexRolloutLine = serde_json::from_str(first).expect("parse header");
         match line.item {
             CodexRolloutItem::SessionMeta { payload } => payload.meta.cli_version,
+            other => panic!("expected session_meta first, got {other:?}"),
+        }
+    }
+
+    /// The thread `id` of the `session_meta` header in `bytes`.
+    fn session_meta_id(bytes: &[u8]) -> String {
+        let text = std::str::from_utf8(bytes).expect("UTF-8");
+        let first = text.lines().next().expect("a session_meta header");
+        let line: CodexRolloutLine = serde_json::from_str(first).expect("parse header");
+        match line.item {
+            CodexRolloutItem::SessionMeta { payload } => payload.meta.id,
             other => panic!("expected session_meta first, got {other:?}"),
         }
     }
@@ -1581,35 +1939,39 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
-        // Should have header + 2 messages = 3 lines
-        assert_eq!(lines.len(), 3);
+        // Header + the reasoning event + the response's item and event
+        assert_eq!(lines.len(), 4);
 
-        // Verify thinking message
+        // Thinking is an agent_reasoning event, never a model-visible item.
         match &lines[1].item {
-            CodexRolloutItem::Message { payload } => {
-                assert_eq!(payload.content.len(), 1);
-                match &payload.content[0] {
-                    CodexContentBlock::Thinking { thinking } => {
-                        assert_eq!(thinking, "Let me think about this...");
-                    }
-                    _ => panic!("Expected Thinking content block"),
-                }
+            CodexRolloutItem::EventMsg { payload } => {
+                assert_eq!(payload.kind.as_deref(), Some("agent_reasoning"));
+                assert_eq!(payload.text.as_deref(), Some("Let me think about this..."));
             }
-            _ => panic!("Expected Message item"),
+            other => panic!("Expected agent_reasoning event, got {other:?}"),
         }
 
         // Verify regular message
         match &lines[2].item {
-            CodexRolloutItem::Message { payload } => {
-                assert_eq!(payload.content.len(), 1);
-                match &payload.content[0] {
-                    CodexContentBlock::Text { text } => {
-                        assert_eq!(text, "Here is my response.");
-                    }
-                    _ => panic!("Expected Text content block"),
-                }
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::Message { role, content },
+            } => {
+                assert_eq!(role, "assistant");
+                assert_eq!(
+                    content,
+                    &vec![CodexResponseContent::OutputText {
+                        text: "Here is my response.".to_string()
+                    }]
+                );
             }
-            _ => panic!("Expected Message item"),
+            other => panic!("Expected assistant message, got {other:?}"),
+        }
+        match &lines[3].item {
+            CodexRolloutItem::EventMsg { payload } => {
+                assert_eq!(payload.kind.as_deref(), Some("agent_message"));
+                assert_eq!(payload.message.as_deref(), Some("Here is my response."));
+            }
+            other => panic!("Expected agent_message event, got {other:?}"),
         }
     }
 
@@ -1644,19 +2006,19 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
-        // Should have header + 1 shell call = 2 lines
-        assert_eq!(lines.len(), 2);
+        // Header + the call + its output
+        assert_eq!(lines.len(), 3);
 
-        // Check LocalShellCall entry
-        match &lines[1].item {
-            CodexRolloutItem::LocalShellCall { payload } => {
-                assert_eq!(payload.status, "failed", "Status should be 'failed'");
+        match &lines[2].item {
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::FunctionCallOutput { output, .. },
+            } => {
                 assert!(
-                    payload.output.as_ref().unwrap().contains("No such file"),
+                    output.contains("No such file"),
                     "Output should contain error message"
                 );
             }
-            _ => panic!("Expected LocalShellCall item"),
+            other => panic!("Expected function_call_output, got {other:?}"),
         }
     }
 
@@ -1680,14 +2042,16 @@ mod tests {
 
         let content_str = content.as_str().expect("Should be valid UTF-8");
         let lines: Vec<&str> = content_str.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 3);
 
-        let last_line: CodexRolloutLine = serde_json::from_str(lines[1]).expect("Should parse");
-        match &last_line.item {
-            CodexRolloutItem::Message { payload } => {
-                assert_eq!(payload.role, "user");
+        let message: CodexRolloutLine = serde_json::from_str(lines[1]).expect("Should parse");
+        match &message.item {
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::Message { role, .. },
+            } => {
+                assert_eq!(role, "user");
             }
-            _ => panic!("Expected Message item"),
+            other => panic!("Expected a user message, got {other:?}"),
         }
     }
 
@@ -1713,8 +2077,8 @@ mod tests {
 
         let trimmed_str = trimmed.as_str().expect("Should be valid UTF-8");
         let lines: Vec<&str> = trimmed_str.lines().collect();
-        // Should get header + 1 event = 2 lines
-        assert_eq!(lines.len(), 2);
+        // Should get every line of the partial rollout: header + 2
+        assert_eq!(lines.len(), 3);
     }
 
     /// Test trimming file that doesn't exist.
@@ -1770,7 +2134,7 @@ mod tests {
         assert_ne!(call_id, call_id2, "Generated call IDs should be unique");
     }
 
-    /// Test TerminalCommand mapping to LocalShellCall.
+    /// Test TerminalCommand mapping to a Bash function call.
     #[test]
     fn test_terminal_command_mapping() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
@@ -1798,19 +2162,32 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
-        // Should have header + 1 shell call = 2 lines
-        assert_eq!(lines.len(), 2);
+        // Header + the call + its output
+        assert_eq!(lines.len(), 3);
 
         match &lines[1].item {
-            CodexRolloutItem::LocalShellCall { payload } => {
+            CodexRolloutItem::ResponseItem {
+                payload:
+                    CodexResponseItem::FunctionCall {
+                        name, arguments, ..
+                    },
+            } => {
+                assert_eq!(name, "Bash");
+                let args: serde_json::Value = serde_json::from_str(arguments).expect("JSON");
                 assert_eq!(
-                    payload.action.command, "cargo test --release",
+                    args["command"], "cargo test --release",
                     "Command should include args"
                 );
-                assert_eq!(payload.status, "completed", "Status should be 'completed'");
             }
-            _ => panic!("Expected LocalShellCall item"),
+            other => panic!("Expected a Bash function_call, got {other:?}"),
         }
+        match &lines[2].item {
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::FunctionCallOutput { output, .. },
+            } => assert_eq!(output, "exit code 0"),
+            other => panic!("Expected function_call_output, got {other:?}"),
+        }
+        assert!(CodexSessionWriter::find_dangling_function_call_ids(&lines).is_empty());
     }
 
     /// Test CodexRolloutLine serialization roundtrip.
@@ -1825,6 +2202,7 @@ mod tests {
                         cwd: "/workspace".to_string(),
                         originator: "codex-cli".to_string(),
                         cli_version: "0.130.0".to_string(),
+                        source: Some("cli".to_string()),
                         instructions: None,
                     },
                     git: Some(CodexGitState {
@@ -1862,8 +2240,26 @@ mod tests {
             }),
             CodexRolloutLine::new(CodexRolloutItem::EventMsg {
                 payload: CodexEventMsgPayload {
-                    message: "Session started".to_string(),
+                    message: Some("Session started".to_string()),
                     level: Some("info".to_string()),
+                    ..CodexEventMsgPayload::default()
+                },
+            }),
+            CodexRolloutLine::new(CodexRolloutItem::EventMsg {
+                payload: CodexEventMsgPayload::with_message("user_message", "Hello!"),
+            }),
+            CodexRolloutLine::new(CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::Message {
+                    role: "assistant".to_string(),
+                    content: vec![CodexResponseContent::OutputText {
+                        text: "Hi".to_string(),
+                    }],
+                },
+            }),
+            CodexRolloutLine::new(CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::FunctionCallOutput {
+                    call_id: "call_456".to_string(),
+                    output: "ok".to_string(),
                 },
             }),
         ];
@@ -1922,6 +2318,7 @@ mod tests {
                         cwd: "/workspace".to_string(),
                         originator: "codex-cli".to_string(),
                         cli_version: "0.130.0".to_string(),
+                        source: None,
                         instructions: None,
                     },
                     git: None,
@@ -1997,14 +2394,21 @@ mod tests {
             "completed FunctionCall generation should emit header + function_call + output"
         );
         assert!(
-            matches!(&lines[1].item, CodexRolloutItem::FunctionCall { .. }),
-            "completed non-Bash tools should serialize as FunctionCall"
+            matches!(
+                &lines[1].item,
+                CodexRolloutItem::ResponseItem {
+                    payload: CodexResponseItem::FunctionCall { .. }
+                }
+            ),
+            "completed tools should serialize as a function_call"
         );
         match &lines[2].item {
-            CodexRolloutItem::FunctionCallOutput { payload } => {
-                assert_eq!(payload.output, "file contents");
+            CodexRolloutItem::ResponseItem {
+                payload: CodexResponseItem::FunctionCallOutput { output, .. },
+            } => {
+                assert_eq!(output, "file contents");
             }
-            other => panic!("Expected FunctionCallOutput item, got {:?}", other),
+            other => panic!("Expected function_call_output item, got {:?}", other),
         }
 
         // Verify the compatibility helper can still identify an unmatched

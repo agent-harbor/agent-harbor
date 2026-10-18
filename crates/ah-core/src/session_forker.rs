@@ -24,7 +24,7 @@
 //! # Session Paths by Agent Type
 //!
 //! - **Claude Code**: `~/.claude/projects/<encoded-path>/<session-id>.jsonl`
-//! - **Codex**: `~/.codex/sessions/<date>/<session>.rollout.jsonl`
+//! - **Codex**: `~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<uuid>.jsonl`
 //! - **Goose**: `<goose data dir>/sessions/sessions.db` (SQLite; platform-specific,
 //!   see [`crate::agent_paths::goose_sessions_db_path`])
 //! - **OpenCode**: `~/.local/share/opencode/opencode.db` (SQLite)
@@ -469,11 +469,22 @@ impl AgentLaunchConfig {
                         );
                     }
                     AgentType::Codex => {
-                        // Wrong: `codex` has no `--session`; it resumes with
-                        // `resume <uuid>` over a rollout it can find
-                        // (`issues/2026-10-18-codex-forks-launch-with-a-session-flag-codex-does-not-have.org`).
-                        args.push("--session".to_string());
-                        args.push(session_path.to_string_lossy().to_string());
+                        // `codex` (interactive and `exec` alike) resumes with
+                        // the `resume [SESSION_ID]` subcommand, where the ID
+                        // is the thread UUID the writer stored in the
+                        // rollout's `session_meta` header and file name; it
+                        // has no `--session` option. The Codex launcher puts
+                        // these arguments after its own options, where
+                        // `codex` parses a subcommand, and the prompt (if
+                        // any) after them, as `resume`'s `[PROMPT]`. Without
+                        // an ID, `--last` resumes the most recent thread in
+                        // the `CODEX_HOME` `codex` runs with; the Codex writer
+                        // always reports the ID, so a fork never relies on it.
+                        args.push("resume".to_string());
+                        match &self.resume_identifier {
+                            Some(id) => args.push(id.clone()),
+                            None => args.push("--last".to_string()),
+                        }
                     }
                     AgentType::Goose => {
                         // goose (`session` and `run` alike) resumes with
@@ -1263,7 +1274,25 @@ impl SessionForker {
             .ok_or_else(|| ForkError::UnsupportedAgent(agent_type.clone()))?;
 
         // 3. Generate session file trimmed to fork point
-        let session_metadata = &event_timeline.session;
+        let codex_metadata;
+        let session_metadata = if agent_type == AgentType::Codex {
+            // The fork runs in the branched workspace, and the rollout must
+            // record that directory: an interactive `codex resume` of a
+            // thread recorded elsewhere stops to ask which directory to use.
+            //
+            // A fork is a new thread, so it gets a fresh thread UUID even when
+            // the recorded session is a Codex thread: the launcher may carry
+            // the rollout into a CODEX_HOME shared with the parent (the
+            // isolated session home), where the parent's own thread ID
+            // resolves to the parent's untrimmed rollout.
+            let mut metadata = event_timeline.session.clone();
+            metadata.cwd = workspace.exec_path.clone();
+            metadata.session_id = uuid::Uuid::now_v7().hyphenated().to_string();
+            codex_metadata = metadata;
+            &codex_metadata
+        } else {
+            &event_timeline.session
+        };
         let mut session_content =
             writer.generate_session_file(event_timeline, up_to_event_index, session_metadata)?;
 
@@ -1273,13 +1302,18 @@ impl SessionForker {
         }
 
         // 5. Write session file to workspace
-        let session_metadata = &event_timeline.session;
         let grok_session_id = (agent_type == AgentType::Grok).then(generate_grok_fork_session_id);
+        // Codex finds the rollout by the thread UUID the writer stored.
+        let fork_session_id = match agent_type {
+            AgentType::Grok => grok_session_id.as_deref(),
+            AgentType::Codex => session_content.native_session_id.as_deref(),
+            _ => None,
+        };
         let session_file_path = self.compute_session_path_for_metadata(
             &workspace,
             &agent_type,
             session_metadata,
-            grok_session_id.as_deref(),
+            fork_session_id,
         )?;
 
         // Ensure parent directory exists
@@ -1325,8 +1359,21 @@ impl SessionForker {
                 );
         } else if let Some(native_id) = session_content.native_session_id.clone() {
             // The writer chose the ID the session is stored under (opencode
-            // mints a fresh `ses_…` ID when the recorded one does not fit).
+            // mints a fresh `ses_…` ID when the recorded one does not fit,
+            // Codex a fresh thread UUID).
             launch_config = launch_config.with_resume_identifier(native_id);
+        }
+        if launch_config.agent_type == AgentType::Codex {
+            // The rollout is under the workspace's `.codex`; name it as the
+            // fork's CODEX_HOME so a CODEX_HOME inherited by the launcher
+            // cannot point `codex` at a home without it. A launch that runs
+            // Codex in an isolated session CODEX_HOME (the user's projected
+            // credentials live there, never in the workspace) carries this
+            // thread's rollout into it (`ah_agents` Codex launcher).
+            launch_config = launch_config.with_env_var(
+                "CODEX_HOME",
+                workspace.exec_path.join(".codex").to_string_lossy().to_string(),
+            );
         }
 
         // 7. Validate the agent's restore support level and fall back to
@@ -1587,7 +1634,8 @@ impl SessionForker {
     /// # Session Path Conventions
     ///
     /// - **Claude Code**: `.claude/projects/forked-session.jsonl`
-    /// - **Codex**: `.codex/sessions/forked.rollout.jsonl`
+    /// - **Codex**: `.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<thread-uuid>.jsonl`
+    ///   (see [`crate::agent_paths::codex_rollout_relative_path`])
     /// - **Goose**: `<goose data dir>/sessions/sessions.db` (SQLite; platform-specific,
     ///   see [`crate::agent_paths::goose_sessions_db_path`])
     /// - **OpenCode**: `.local/share/opencode/opencode.db` (SQLite)
@@ -1622,8 +1670,15 @@ impl SessionForker {
                 base.join(".claude").join("projects").join("forked-session.jsonl")
             }
             AgentType::Codex => {
-                // Codex uses date-based directories; for forked sessions we use a simple path
-                base.join(".codex").join("sessions").join("forked.rollout.jsonl")
+                // `codex resume <uuid>` finds the thread among the rollouts
+                // under `$CODEX_HOME/sessions` by the UUID in the file name,
+                // which must be the one in the `session_meta` header. The
+                // workspace's `.codex` is the fork's CODEX_HOME.
+                let thread_id = fork_session_id.unwrap_or(session_metadata.session_id.as_str());
+                base.join(".codex").join(crate::agent_paths::codex_rollout_relative_path(
+                    thread_id,
+                    session_metadata.started_at,
+                ))
             }
             AgentType::Goose => {
                 // Current Goose (1.2x+) persists every session into a single
@@ -2006,6 +2061,8 @@ mod tests {
         should_error: bool,
         /// The native session ID the generated content reports, if any.
         native_session_id: Option<String>,
+        /// The session metadata each generate_session_file call received.
+        generate_metadata: Mutex<Vec<SessionMetadata>>,
     }
 
     impl MockSessionWriter {
@@ -2016,6 +2073,7 @@ mod tests {
                 inject_calls: Mutex::new(Vec::new()),
                 should_error: false,
                 native_session_id: None,
+                generate_metadata: Mutex::new(Vec::new()),
             }
         }
 
@@ -2048,9 +2106,10 @@ mod tests {
             &self,
             _timeline: &ObservedEventTimeline,
             up_to_event_index: usize,
-            _session_metadata: &SessionMetadata,
+            session_metadata: &SessionMetadata,
         ) -> crate::Result<SessionFileContent> {
             self.generate_calls.lock().unwrap().push(up_to_event_index);
+            self.generate_metadata.lock().unwrap().push(session_metadata.clone());
 
             if self.should_error {
                 Err(crate::Error::generic("Mock generate error"))
@@ -2523,13 +2582,35 @@ mod tests {
             claude_path.display()
         );
 
-        // Test Codex path
+        // Test Codex path: `codex resume <uuid>` finds the rollout by the
+        // thread ID in its name, in the dated layout under CODEX_HOME.
+        let thread_id = "0199f0a0-1111-7222-8333-444455556666";
+        let started_at = chrono::DateTime::parse_from_rfc3339("2026-10-18T07:05:09Z")
+            .expect("timestamp")
+            .with_timezone(&chrono::Utc);
+        let mut metadata = SessionMetadata::new(thread_id.to_string(), workspace.exec_path.clone());
+        metadata.started_at = started_at;
         let codex_path = forker
-            .compute_session_path(&workspace, &AgentType::Codex)
+            .compute_session_path_for_metadata(&workspace, &AgentType::Codex, &metadata, None)
+            .expect("Should compute Codex path");
+        assert_eq!(
+            codex_path,
+            workspace.exec_path.join(".codex").join(
+                "sessions/2026/10/18/rollout-2026-10-18T07-05-09-0199f0a0-1111-7222-8333-444455556666.jsonl"
+            ),
+        );
+        let minted = "0199f0a0-2222-7222-8333-444455556666";
+        let codex_path = forker
+            .compute_session_path_for_metadata(
+                &workspace,
+                &AgentType::Codex,
+                &metadata,
+                Some(minted),
+            )
             .expect("Should compute Codex path");
         assert!(
-            normalize(&codex_path).contains(".codex/sessions/forked.rollout.jsonl"),
-            "Codex path should be under .codex/sessions: {}",
+            normalize(&codex_path).ends_with(&format!("-{minted}.jsonl")),
+            "the writer's thread ID names the rollout: {}",
             codex_path.display()
         );
 
@@ -3257,14 +3338,32 @@ mod tests {
     /// Test CLI argument generation for different agent types.
     #[test]
     fn test_cli_args_for_different_agents() {
-        // Codex uses --session flag
+        // Codex resumes with the `resume <uuid>` subcommand; it has no
+        // `--session` and is never handed the rollout's path.
         let config = AgentLaunchConfig::new_for_fork(
             AgentType::Codex,
             PathBuf::from("/workspace"),
-            PathBuf::from("/workspace/.codex/session.jsonl"),
+            PathBuf::from(
+                "/workspace/.codex/sessions/2026/10/18/rollout-2026-10-18T07-05-09-0199f0a0-1111-7222-8333-444455556666.jsonl",
+            ),
         );
-        let args = config.to_cli_args();
-        assert!(args.contains(&"--session".to_string()));
+        assert_eq!(
+            config.to_cli_args(),
+            ["resume", "--last", "--cwd", "/workspace"],
+            "without an ID codex resumes the most recent thread"
+        );
+        let args = config
+            .with_resume_identifier("0199f0a0-1111-7222-8333-444455556666")
+            .to_cli_args();
+        assert_eq!(
+            args,
+            [
+                "resume",
+                "0199f0a0-1111-7222-8333-444455556666",
+                "--cwd",
+                "/workspace"
+            ]
+        );
 
         // Goose resumes with `--resume --session-id <id>`; it has no
         // `--session` and is never handed the store's path.
@@ -3500,6 +3599,88 @@ mod tests {
             args.get(session_pos + 1).map(String::as_str),
             Some("ses_written")
         );
+    }
+
+    /// A Codex fork is written where `codex resume <uuid>` finds it: under
+    /// the workspace's `.codex` (named as the fork's CODEX_HOME), in the
+    /// dated `rollout-<timestamp>-<uuid>.jsonl` layout, named after the
+    /// thread ID the writer reports, which the launch resumes. The rollout
+    /// records the fork's own directory and a fresh thread ID.
+    #[tokio::test]
+    async fn codex_restore_resumes_the_written_thread_by_uuid() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let workspace = PreparedWorkspace {
+            exec_path: temp_dir.path().to_path_buf(),
+            working_copy: WorkingCopyMode::CowOverlay,
+            provider: SnapshotProviderKind::AgentHarborFs,
+            cleanup_token: "codex-fork-cleanup".to_string(),
+        };
+        let provider = Arc::new(MockSnapshotProvider::new(workspace.clone()));
+        let mut forker = SessionForker::new(provider);
+        let thread_id = "0199f0a0-3333-7222-8333-444455556666";
+        let writer =
+            Arc::new(MockSessionWriter::new(AgentType::Codex).with_native_session_id(thread_id));
+        forker.register_writer(AgentType::Codex, writer.clone());
+        let timeline = create_test_timeline();
+        let forked = forker
+            .fork_session(
+                &create_test_snapshot(),
+                &timeline,
+                2,
+                "Continue",
+                AgentType::Codex,
+            )
+            .await
+            .expect("Codex restore");
+
+        assert_eq!(forked.restore_method, RestoreMethod::Resume);
+        assert_eq!(forked.restore_warning, None);
+        let codex_home = workspace.exec_path.join(".codex");
+        assert_eq!(
+            forked.session_file_path,
+            codex_home.join(crate::agent_paths::codex_rollout_relative_path(
+                thread_id,
+                timeline.session.started_at,
+            ))
+        );
+        assert!(forked.session_file_path.is_file(), "the rollout is written");
+        assert_eq!(
+            forked.launch_config.to_cli_args()[..2],
+            ["resume".to_string(), thread_id.to_string()]
+        );
+        assert!(
+            forked.launch_config.env_vars.contains(&(
+                "CODEX_HOME".to_string(),
+                codex_home.to_string_lossy().to_string()
+            )),
+            "{:?}",
+            forked.launch_config.env_vars
+        );
+        let recorded = writer.generate_metadata.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].cwd, workspace.exec_path);
+        // A fork is a new thread: never the recorded session's ID, which in
+        // a CODEX_HOME shared with the parent names the parent's rollout.
+        assert_ne!(recorded[0].session_id, timeline.session.session_id);
+        uuid::Uuid::parse_str(&recorded[0].session_id).expect("a fresh thread UUID");
+
+        // Even when the recorded session is itself a Codex thread.
+        let mut codex_timeline = create_test_timeline();
+        codex_timeline.session.session_id = "0199f0a0-4444-7222-8333-444455556666".to_string();
+        forker
+            .fork_session(
+                &create_test_snapshot(),
+                &codex_timeline,
+                2,
+                "Continue",
+                AgentType::Codex,
+            )
+            .await
+            .expect("Codex restore of a Codex thread");
+        let recorded = writer.generate_metadata.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert_ne!(recorded[1].session_id, codex_timeline.session.session_id);
+        uuid::Uuid::parse_str(&recorded[1].session_id).expect("a fresh thread UUID");
     }
 
     #[test]

@@ -2686,10 +2686,7 @@ fn test_r5_codex_target_is_stamped_with_the_installed_codex_version() {
         let header: Value =
             serde_json::from_str(text.lines().next().expect("a header")).expect("JSON header");
         assert_eq!(header["type"], "session_meta");
-        header["payload"]["meta"]["cli_version"]
-            .as_str()
-            .expect("cli_version")
-            .to_string()
+        header["payload"]["cli_version"].as_str().expect("cli_version").to_string()
     };
     let convert = |log: &mut FailureLog, label: &str, path: &str, extra: &[&str]| {
         let out = env.out_dir(&format!("r5-codex-{label}"));
