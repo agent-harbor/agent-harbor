@@ -10681,6 +10681,23 @@ mod tests {
         );
     }
 
+    /// A dormant session resumes under the agent CLI it was launched with:
+    /// the resume machinery's name-to-type mapping and the relaunch's
+    /// type-to-name mapping agree for every agent with a session writer.
+    #[test]
+    fn resumed_agent_cli_name_round_trips_the_resume_mapping() {
+        for name in [
+            "claude", "codex", "goose", "opencode", "gemini", "qwen", "grok", "agy",
+        ] {
+            let agent_type = crate::resume_machinery::agent_type_for_name(name);
+            assert_eq!(
+                resumed_agent_cli_name(&agent_type).unwrap(),
+                name,
+                "{agent_type:?}"
+            );
+        }
+    }
+
     /// A provisioned workspace is handed over to exactly one continuation.
     ///
     /// The release token moves from the explorer to its continuation; a second

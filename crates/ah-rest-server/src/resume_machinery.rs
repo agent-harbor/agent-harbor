@@ -177,13 +177,23 @@ pub struct ResumeOutcome {
     pub restore_events: Vec<RestSessionEvent>,
 }
 
-/// Map an agent CLI name (`AgentExecutor::name`) to the forker's [`AgentType`].
+/// Map an agent CLI name (`AgentExecutor::name`, the same spelling as
+/// `AgentSoftware::cli_arg`) to the forker's [`AgentType`].
+///
+/// Every agent with a session writer ([`register_default_writers`]) is mapped,
+/// so its dormant sessions resume through that writer. Copilot is mapped too,
+/// so a resume names it, rather than an unknown agent, when it is refused for
+/// want of a writer.
 pub fn agent_type_for_name(name: &str) -> AgentType {
     match name {
         "claude" => AgentType::ClaudeCode,
         "codex" => AgentType::Codex,
         "goose" => AgentType::Goose,
         "opencode" => AgentType::OpenCode,
+        "gemini" => AgentType::Gemini,
+        "qwen" => AgentType::Qwen,
+        "grok" => AgentType::Grok,
+        "copilot" => AgentType::Copilot,
         "agy" => AgentType::AntiGravity,
         "mock" | "mock-agent" => AgentType::MockAgent,
         other => AgentType::Unknown(other.to_string()),
@@ -900,6 +910,18 @@ fn register_default_writers(forker: &mut SessionForker) {
         AgentType::OpenCode,
         Arc::new(ah_agents::OpenCodeSessionWriter::new()),
     );
+    forker.register_writer(
+        AgentType::Gemini,
+        Arc::new(ah_agents::GeminiSessionWriter::new()),
+    );
+    forker.register_writer(
+        AgentType::Qwen,
+        Arc::new(ah_agents::QwenSessionWriter::new()),
+    );
+    forker.register_writer(
+        AgentType::Grok,
+        Arc::new(ah_agents::GrokSessionWriter::new()),
+    );
     // `agy` cannot resume a fork, so the forker restores it by prompt replay
     // (`ah_core::agent_restore_support`); the transcript it writes keeps the
     // history readable by Agent Harbor.
@@ -1469,4 +1491,104 @@ mod tests {
         );
     }
 
+    /// A provider the writer-registry tests never branch through.
+    struct UnusedProvider;
+
+    impl FsSnapshotProvider for UnusedProvider {
+        fn kind(&self) -> SnapshotProviderKind {
+            SnapshotProviderKind::AgentHarborFs
+        }
+        fn detect_capabilities(&self, _repo: &Path) -> ah_fs_snapshots::ProviderCapabilities {
+            ah_fs_snapshots::ProviderCapabilities {
+                kind: SnapshotProviderKind::AgentHarborFs,
+                score: 0,
+                supports_cow_overlay: false,
+                notes: vec![],
+                metadata: std::collections::HashMap::new(),
+            }
+        }
+        fn prepare_writable_workspace(
+            &self,
+            _repo: &Path,
+            _mode: ah_fs_snapshots::WorkingCopyMode,
+        ) -> ah_fs_snapshots::Result<ah_fs_snapshots::PreparedWorkspace> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn snapshot_now(
+            &self,
+            _ws: &ah_fs_snapshots::PreparedWorkspace,
+            _label: Option<&str>,
+        ) -> ah_fs_snapshots::Result<SnapshotRef> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots::Result<PathBuf> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn branch_from_snapshot(
+            &self,
+            _snap: &SnapshotRef,
+            _mode: ah_fs_snapshots::WorkingCopyMode,
+        ) -> ah_fs_snapshots::Result<ah_fs_snapshots::PreparedWorkspace> {
+            unreachable!("the registry tests do not fork")
+        }
+        fn list_snapshots(
+            &self,
+            _directory: &Path,
+        ) -> ah_fs_snapshots::Result<Vec<ah_fs_snapshots::SnapshotInfo>> {
+            Ok(Vec::new())
+        }
+        fn cleanup(&self, _token: &str) -> ah_fs_snapshots::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Every agent CLI name with a session writer maps to that writer's agent
+    /// type, so a dormant session of it resumes, including Gemini, Qwen and
+    /// Grok.
+    #[test]
+    fn every_agent_with_a_session_writer_is_mapped_by_its_cli_name() {
+        for (name, expected) in [
+            ("claude", AgentType::ClaudeCode),
+            ("codex", AgentType::Codex),
+            ("goose", AgentType::Goose),
+            ("opencode", AgentType::OpenCode),
+            ("gemini", AgentType::Gemini),
+            ("qwen", AgentType::Qwen),
+            ("grok", AgentType::Grok),
+            ("agy", AgentType::AntiGravity),
+            ("copilot", AgentType::Copilot),
+            ("mock", AgentType::MockAgent),
+        ] {
+            assert_eq!(agent_type_for_name(name), expected, "{name}");
+        }
+        assert_eq!(
+            agent_type_for_name("cursor-cli"),
+            AgentType::Unknown("cursor-cli".to_string())
+        );
+
+        let mut forker = SessionForker::new(Arc::new(UnusedProvider));
+        register_default_writers(&mut forker);
+        let mapped: Vec<AgentType> = ah_domain_types::AgentSoftware::all()
+            .iter()
+            .map(|software| agent_type_for_name(software.cli_arg()))
+            .collect();
+        // Each registered writer is reachable from an agent's CLI name ...
+        for agent_type in forker.registered_agent_types() {
+            assert!(
+                mapped.contains(agent_type),
+                "no agent CLI name maps to {agent_type:?}, which has a session writer"
+            );
+        }
+        // ... and each mapped agent other than Copilot (which has no writer)
+        // has one.
+        for agent_type in mapped {
+            if matches!(agent_type, AgentType::Unknown(_) | AgentType::Copilot) {
+                continue;
+            }
+            assert!(
+                forker.has_writer(&agent_type),
+                "{agent_type:?} is mapped but has no session writer"
+            );
+        }
+    }
 }

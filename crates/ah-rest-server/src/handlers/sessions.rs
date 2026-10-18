@@ -603,6 +603,8 @@ fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
         AgentSoftware::Goose => Some(CoreAgentType::Goose),
         AgentSoftware::Opencode => Some(CoreAgentType::OpenCode),
         AgentSoftware::Grok => Some(CoreAgentType::Grok),
+        AgentSoftware::Gemini => Some(CoreAgentType::Gemini),
+        AgentSoftware::Qwen => Some(CoreAgentType::Qwen),
         // `agy` cannot resume a fork; the forker writes its transcript and
         // restores it by prompt replay (`ah_core::agent_restore_support`).
         AgentSoftware::AntiGravity => Some(CoreAgentType::AntiGravity),
