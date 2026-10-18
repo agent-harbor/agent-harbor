@@ -107,7 +107,7 @@ pub struct Child {
 ///
 /// Before the two states existed, a writer had a choice between lying about
 /// the agent (`running`, which
-/// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+/// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
 /// measured for twenty minutes) and lying about the workspace (`completed`,
 /// over a clone still on disk). The batch in `RunSessions::finish_reviewer`
 /// existed to postpone that choice to a moment when it happened to be true.

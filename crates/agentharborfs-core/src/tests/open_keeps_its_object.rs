@@ -22,7 +22,7 @@
 //! The branch-explicit entry points the adapter removes and renames with
 //! also act on what only the lower layer has, and a removed lower name stays
 //! removed (agent-harbor
-//! `issues/2026-10-06-the-branch-explicit-entry-points-cannot-delete-a-host-only-file-or-directory.org`).
+//! issue `2026-10-06-the-branch-explicit-entry-points-cannot-delete-a-host-only-file-or-directory`, fixed in `51246f6dee`).
 
 use super::*;
 use crate::error::FsResult;

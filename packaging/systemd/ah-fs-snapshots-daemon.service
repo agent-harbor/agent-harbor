@@ -61,7 +61,7 @@ TimeoutStopSec=30
 # host, even with MountFlags=shared (measured on systemd 257, 2026-10-07).
 # They also buy little here: a root process holding CAP_SYS_ADMIN can remount
 # its way out of them. See
-# issues/2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay.md.
+# issue 2026-09-27-system-daemon-cannot-serve-zfs-cow-overlay, closed in 35425c1f9e.
 PrivateMounts=no
 # Not a capability control (the service is root either way): the daemon spawns
 # processes for users (RunElevated, sandbox launch) that may need setuid

@@ -406,7 +406,7 @@ fn eg3_network_isolated_launch_allows_only_its_llm_endpoint() {
 }
 
 /// The measured case from
-/// `issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`:
+/// issue `2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress`, closed in `2ef5b1a7f4`:
 /// a default launch (no `--allow-network`) whose agent's LLM endpoint is
 /// known. The planner gives that sandbox a restricted uplink, so a failure
 /// in it — the one measured was a missing `slirp4netns` — must not be

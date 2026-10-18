@@ -6974,7 +6974,7 @@ impl TaskExecutor {
     /// daemon's recording aggregator — where its recorder connects — keeps no
     /// control channel back to it. So `stop` and `cancel` marked the row and
     /// left every process running
-    /// (`issues/2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running.md`).
+    /// (issue `2026-10-07-session-stop-leaves-a-cli-launched-sessions-processes-running`, fixed in `2466217bd8`).
     ///
     /// The launcher records that child's pid as the session's `pid_agent`, and
     /// the child is a `setsid` session leader, so its process **group** is the
@@ -8222,7 +8222,7 @@ async fn build_session_link_resolver(
 /// ([`TaskExecutor::serve_prompt_subscriber`]). Before, that socket refused the
 /// frame ("expected RegisterSession"), so no session launched from the CLI
 /// could ever be driven by `ah session prompt`
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
 async fn serve_registered_prompt_subscriber(
     mut stream: BoxedIpcStream,
     session_id: String,

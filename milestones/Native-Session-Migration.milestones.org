@@ -288,7 +288,7 @@ transcripts; =infer_agent_type_from_path= recognizes the structural
 =brain/<id>/.system_generated/logs/transcript{,_full}.jsonl= tail under any
 root. The live recorder was left tailing the lossy =transcript.jsonl= here (its
 ownership chain was keyed on that path) and recorded as the issue
-=issues/2026-10-16-the-agy-recorder-tails-the-lossy-transcript.org=.
+=2026-10-16-the-agy-recorder-tails-the-lossy-transcript=, fixed in =7b0257ff77=.
 
 Resolved on 2026-10-17 (issue deleted): =recorder_ingest.rs= accepts both
 transcripts for classification and ownership, and
@@ -537,7 +537,7 @@ Spec interpretation:
   source.
 - R3's "check each writer": Gemini, Qwen and Codex also get UUID IDs, and
   Qwen is stem-keyed like Claude Code. OpenCode's =ses_= prefix was first
-  deferred to an issue (=2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix=),
+  deferred to an issue (=2026-10-17-the-opencode-writer-accepts-a-session-id-without-the-ses-prefix=, fixed in =fb83313eb4=),
   then enforced the same day, which closed it as fixed:
   - Evidence, from the JS bundle inside the installed =opencode= 1.19.0
     binary (structure-only search; no opencode run against any data): the

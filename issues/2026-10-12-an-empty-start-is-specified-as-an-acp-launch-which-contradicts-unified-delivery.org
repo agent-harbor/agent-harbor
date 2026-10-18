@@ -47,7 +47,7 @@
   The ACP rule exists because prompt delivery to a natively launched session is
   broken: the recorder's daemon handshake is rejected and injected input has no
   route back
-  (`issues/2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted.org`).
+  (issue `2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted`, fixed in `1b11fd05ba`).
   The spec turned that gap into a requirement. Its costs, measured today:
 
   - the agent is a third-party bridge with its own bundled SDK and model
@@ -85,6 +85,6 @@
 
 * Related
 
-  - `issues/2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted.org`
+  - issue `2026-10-12-a-cli-launched-interactive-session-cannot-be-prompted`, fixed in `1b11fd05ba`
   - `issues/2026-10-12-failed-turns-outside-acp-launches-are-unreported.org`
     (successor to the closed 2026-10-07 failed-turn issue)

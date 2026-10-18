@@ -2513,7 +2513,7 @@ async fn durable_status(server: &RunningServer, session: &str) -> String {
         .expect("the session row")
 }
 
-/// Regression for `issues/2026-10-14-the-scheduled-fire-dispatcher-posts-to-port-zero.org`
+/// Regression for issue `2026-10-14-the-scheduled-fire-dispatcher-posts-to-port-zero`, fixed in `da0ba3f457`
 /// (retired with its fix). The server's scheduled-task dispatcher cancels a
 /// run's downstream task in process, through the task-cancel route's body:
 /// the running session of the task is cancelled. It used to send
@@ -2525,7 +2525,7 @@ async fn durable_status(server: &RunningServer, session: &str) -> String {
 /// for the status alone cancelled a launch rather than a running agent
 /// (the launch cases are the `the_task_cancel_*` tests below). The agent
 /// process itself stops too, although it leads a process group of its own
-/// (`issues/2026-10-17-a-cancelled-sessions-acp-agent-keeps-running.org`,
+/// (issue `2026-10-17-a-cancelled-sessions-acp-agent-keeps-running`, fixed in `77196a6b3a`,
 /// retired with its fix).
 #[test]
 fn the_scheduled_dispatcher_cancels_a_runs_task_in_process() {
@@ -2586,7 +2586,7 @@ fn the_scheduled_dispatcher_cancels_a_runs_task_in_process() {
 /// `DELETE /api/v1/tasks/{id}` of a running session whose agent ignores end
 /// of input and `SIGTERM`, and keeps a busy helper in its process group: the
 /// cancel kills the whole group, the helper included
-/// (`issues/2026-10-17-a-cancelled-sessions-acp-agent-keeps-running.org`).
+/// (issue `2026-10-17-a-cancelled-sessions-acp-agent-keeps-running`, fixed in `77196a6b3a`).
 /// The ACP client gives the group a second after `SIGTERM`, then `SIGKILL`s
 /// it (`ah_agents::agent_process_group`); before that the agent and its
 /// helper ran on, reparented to init.
@@ -2927,7 +2927,7 @@ async fn wait_cancelled(server: &RunningServer, session: &str) {
 /// `specs/Scheduled-Tasks.md` § Concurrency policy, verification point 14:
 /// a `Replace` fire cancels the previous run's downstream task through the
 /// task-cancel route — the task's running session is cancelled, not only the run row marked `Replaced`
-/// (`issues/2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org`).
+/// (issue `2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing`, fixed in `5d3f6de9de`).
 #[test]
 fn a_replace_fire_cancels_the_previous_runs_running_task() {
     let mut env = Environment::new("a_replace_fire_cancels_the_previous_runs_running_task");
@@ -2976,7 +2976,7 @@ fn a_replace_fire_cancels_the_previous_runs_running_task() {
 /// run past its schedule's `timeout_secs` is failed with reason `Timeout`
 /// and its downstream task cancelled — the task's running session is
 /// cancelled
-/// (`issues/2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org`).
+/// (issue `2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing`, fixed in `5d3f6de9de`).
 #[test]
 fn a_timed_out_run_cancels_its_running_task() {
     let mut env = Environment::new("a_timed_out_run_cancels_its_running_task");

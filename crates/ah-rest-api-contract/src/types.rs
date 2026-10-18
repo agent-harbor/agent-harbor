@@ -231,7 +231,7 @@ pub enum SessionStatus {
     /// `Running` says the work is going. A sub-session whose agent has exited
     /// while its workspace clone is deliberately preserved fitted neither, so
     /// it had to claim `running` -- and
-    /// `issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md`
+    /// issue `2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live`, fixed in `d576f3b4e2`
     /// measured a reviewer doing exactly that for twenty minutes after it
     /// exited.
     ///

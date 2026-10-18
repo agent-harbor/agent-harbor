@@ -25,7 +25,7 @@
 //!     child cannot find the supervisor's ledger either.
 //!
 //! Two independent reasons, either sufficient
-//! (`issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md`).
+//! (issue `2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor`, fixed in `99ed7203c0`).
 //! So **neither cell here sets the recipient**: `AH_SESSION_ID` is exported for
 //! the top-level command only, exactly as a bootstrap does it, and what the
 //! producer resolves is whatever production put in front of it.
@@ -69,7 +69,7 @@
 //! being preferred by `ah agent issue` — and the sandboxed posture is the
 //! **default**, which is how a green suite over three `--no-sandbox` cells
 //! coexisted with a feature that did not work as shipped
-//! (`issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`,
+//! (issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`,
 //! closed by them).
 //!
 //! @tag notifications
@@ -712,7 +712,7 @@ async fn a_launched_sub_session_reaches_the_supervisor_that_launched_it() {
 ///
 /// The two cells around it pass `--no-sandbox`, and that is why neither saw the
 /// defect
-/// `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`
+/// issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`
 /// recorded. `ah claude`, `ah codex` and `ah review` sandbox by **default**
 /// (`ReviewCommon::no_sandbox` is a plain flag defaulting to `false`), and the
 /// Linux local sandbox builds an untrusted agent's environment from a closed

@@ -1307,7 +1307,7 @@
       HANDLE.  The receiver used to adopt a passed HANDLE with no delete
       state, so the object survived when the receiver held its last HANDLE
       (measured on every way of passing, files and directories:
-      =issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md=,
+      issue =2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost=, fixed in =918608689a=,
       closed by that change).  An open whose HANDLE is passed on is now a
       shared open in the daemon (=agentharborfs-daemon= =shared_opens=): one
       delete state and one hold per process that may hold a HANDLE of it;
@@ -1319,7 +1319,7 @@
     - [x] Follow-up (2026-10-07): a delete pending reads as one by name.  A
       workspace object whose delete disposition was set read as present to
       every by-name call while a HANDLE held it, passed or not
-      (=issues/2026-10-07-a-delete-pending-workspace-object-reads-as-present.md=,
+      (issue =2026-10-07-a-delete-pending-workspace-object-reads-as-present=, fixed in =e8fa7e4284=,
       closed by that change).  An open becomes a shared open at its first
       delete disposition (=Request::ShareOpen=), and the daemon answers a
       by-name request naming a shared open with a disposition set, or a name
@@ -1333,7 +1333,7 @@
       placeholder reported a plain directory or file and
       =FSCTL_GET_REPARSE_POINT= on it failed (measured on every way of
       passing, junctions and directory and file symbolic links:
-      =issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org=,
+      issue =2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process=, fixed in =2ad4c076a5=,
       closed by that change).  What a workspace HANDLE reports of its object
       is now one record per open (=agentharborfs_proto::OpenedObject=,
       =FdState::object=), filled from the open's reply and carried whole by

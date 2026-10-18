@@ -39,6 +39,6 @@
 
 * Related
 
-  `issues/2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing.org`
+  issue `2026-10-11-cancelling-a-scheduled-runs-downstream-task-does-nothing`, fixed in `5d3f6de9de`
   (retired).
   `milestones/2026-10-06-Enabled-Practices.milestones.org` EP5.

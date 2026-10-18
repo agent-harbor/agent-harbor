@@ -431,7 +431,7 @@ mod tests {
     }
 
     /// Production Linux clients must reach an installed machine-wide daemon
-    /// (issues/2026-10-07-linux-clients-never-find-a-machine-wide-snapshots-daemon.md)
+    /// (issue `2026-10-07-linux-clients-never-find-a-machine-wide-snapshots-daemon`, closed in `35425c1f9e`)
     /// without ever bypassing one. Real sockets and real directory permissions,
     /// no mocks: the decision is a filesystem observation.
     #[cfg(target_os = "linux")]

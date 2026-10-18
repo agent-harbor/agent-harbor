@@ -20,8 +20,8 @@
 //! did not exist yet: the daemon's `OPEN_ALWAYS` made it empty, its
 //! `OPEN_EXISTING` failed, and an exclusive create was opened
 //! `OPEN_EXISTING` on that missing path
-//! (`issues/2026-10-06-a-write-open-of-an-overlay-cache-file-loses-its-host-content.md`,
-//! `issues/2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing.md`).
+//! (issue `2026-10-06-a-write-open-of-an-overlay-cache-file-loses-its-host-content`, fixed in `5ccc30eed1`,
+//! issue `2026-10-06-an-exclusive-create-in-an-overlay-cache-is-opened-as-open-existing`, fixed in `5ccc30eed1`).
 
 use super::*;
 use crate::WindowsOpenTarget;

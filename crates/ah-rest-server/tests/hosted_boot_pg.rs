@@ -12425,7 +12425,7 @@ async fn hosted_byo_executor_credentials_reach_the_executor_only_through_a_singl
 
 /// An SDK token verifies on every replica of its deployment and after a
 /// restart (Batch S2, item 2;
-/// `issues/2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it.org`).
+/// issue `2026-10-14-an-sdk-token-verifies-only-on-the-server-process-that-minted-it`, fixed in `a086fb3a84`).
 ///
 /// A token minted by one replica is accepted by a second replica of the same
 /// deployment and by the first one after it restarts, because every replica
@@ -12508,7 +12508,7 @@ async fn hosted_byo_sdk_tokens_verify_on_every_replica_and_after_a_restart_scena
 /// ACP `session/list` lists what `GET /api/v1/sessions` lists for the same
 /// caller: its organization's sessions of the team it selected and the
 /// organization-level ones, never another team's (Batch S2, item 4;
-/// `issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`).
+/// issue `2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected`, fixed in `3c83108956`).
 #[tokio::test(flavor = "multi_thread")]
 async fn hosted_byo_acp_session_list_is_scoped_to_the_callers_active_team() {
     let cell = ByoCell::new("s2-acp-list-team", true).await;
@@ -12654,7 +12654,7 @@ async fn acp_notifications_within(
 
 /// An ACP subscription stops when its caller's membership is revoked (Batch
 /// S2, item 5;
-/// `issues/2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked.org`).
+/// issue `2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked`, fixed in `1539a99da4`).
 ///
 /// Org A's owner subscribes to two of its sessions over ACP, and a second
 /// member of the session's team subscribes to the second one. The first
@@ -12833,7 +12833,7 @@ fn bundle_manager_harness(
 }
 
 /// The manager harness creates its sessions on a hosted server (Batch S2,
-/// item 3; `issues/2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server.org`).
+/// item 3; issue `2026-10-10-the-manager-harness-cannot-create-sessions-on-a-hosted-server`, fixed in `f1d1b9a05a`).
 ///
 /// A hosted `manager-harness` task is placed on org A's executor. The
 /// executor redeems the command's credential reference and runs the product's

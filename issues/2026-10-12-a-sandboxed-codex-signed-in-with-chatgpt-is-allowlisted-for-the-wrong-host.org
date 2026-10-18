@@ -68,7 +68,7 @@
   say that the default depends on how the agent authenticates.
 
   For the headline, the deleted issue
-  =2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md=
+  =2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress=, closed in =2ef5b1a7f4=
   (closed by 35ed83a3c) quoted
   =docs/contributors/how-to-drive-agent-harbor-agentically.md=: "If output was
   literally accurate and you still drew a confident wrong conclusion from it,

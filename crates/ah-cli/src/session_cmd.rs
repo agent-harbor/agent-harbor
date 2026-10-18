@@ -4223,7 +4223,7 @@ pub(crate) fn format_session_run_progress(report: &crate::session_report::Sessio
 /// non-zero (`specs/CLI/README.md` § "General Exit Codes") with the stable code
 /// **and** the cause on stderr. Exiting 0 with `rejected: <code>` on stdout was
 /// how a caller came to believe an undelivered prompt had been delivered
-/// (`issues/2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected.md`).
+/// (issue `2026-10-07-session-prompt-exits-zero-when-the-prompt-is-rejected`, fixed in `3378bd7130`).
 /// Under `--json` the document has already been printed; the exit status is the
 /// same either way, so a machine caller can branch on it without parsing.
 fn prompt_outcome(session_id: &str, response: &SessionPromptResponse) -> Result<()> {

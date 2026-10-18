@@ -138,7 +138,7 @@ pub fn default_webui_pid_shim_path() -> PathBuf {
 /// namespace a live host daemon's pid does not exist, so a client there
 /// judged the daemon dead, deleted its PID file and control socket, and the
 /// next host command started a second daemon beside the first
-/// (issues/2026-10-07-a-second-per-user-daemon-starts-beside-a-live-one.org).
+/// (issue `2026-10-07-a-second-per-user-daemon-starts-beside-a-live-one`, fixed in `b25cf14af8`).
 pub fn instance_lock_path(pid_file: &Path) -> PathBuf {
     pid_file.with_extension("pid.instance-lock")
 }

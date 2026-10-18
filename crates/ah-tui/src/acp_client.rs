@@ -788,7 +788,7 @@ async fn send_initial_prompt(
 /// Treating it as one turn withheld the reverse prompt channel from it and
 /// discarded any socket prompt that did arrive, so the documented loop could
 /// not deliver a single prompt
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
 ///
 /// What still follows the plain `--non-interactive` flag is everything about a
 /// *person at a terminal*: whether the viewer shows a task entry and whether its
