@@ -767,6 +767,72 @@ OPTIONS
 `ah executors` is an alias of `ah executor`; both spellings reach this command.
 See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed.
 
+### ah servers proxy
+
+```text
+ah servers proxy [--server <NAME|URL>] register [--device-id <ID>] [--label <TEXT>]
+                                                [--ttl <DURATION>] [--output <FILE>]
+ah servers proxy [--server <NAME|URL>] status
+ah servers proxy [--server <NAME|URL>] tokens list [--kind device|service] [--device-id <ID>]
+ah servers proxy [--server <NAME|URL>] tokens revoke <TOKEN_ID>
+ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEXT>]
+ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
+ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
+                                                          [--ttl <DURATION>]
+
+DESCRIPTION
+  The remote LLM proxy's authority on an Agent Harbor server
+  ([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md); REST contract:
+  [API.md § Remote LLM Proxy](../REST-Service/API.md#remote-llm-proxy)).
+  `--server` resolves like every REST-backed command
+  ([login.md § Using the stored session](login.md)): the server is found
+  exactly as `ah login` finds it, and the command presents the session
+  `ah login` stored for it (renewed when expired), else the
+  `[servers.<NAME>]` catalog entry's API key (`Authorization: ApiKey`); an
+  explicit credential in the REST environment variables (`AH_API_KEY`, ...)
+  wins. Without `--server`, the server `ah login` resolves. A command
+  without any credential for the server fails before calling it.
+
+  register        Issue a device proxy token (`ahpx_...`) for this device (its
+                  `ah_device_id` device id, as executor self-enrollment derives
+                  it under the enrollment state directory) or for --device-id
+                  (32 lowercase hex). --ttl: seconds or an Ns/Nm/Nh suffix,
+                  1 hour to 365 days; the server default is 90 days. A revoked
+                  device is refused (llm_proxy_device_revoked).
+  status          The proxy's CA fingerprint report as the server vouches for
+                  it: URL, CA SHA-256, not_after, rotated_at, permitted names.
+                  Fails when no proxy has registered.
+  tokens list     The tokens visible to you, never their values (an owner or
+                  operator sees every token of the organization).
+  tokens revoke   Revoke a token by id.
+  devices revoke  Revoke a device: its tokens stop at the proxy's next check
+                  and it cannot be issued tokens until allowed again
+                  (owner/operator).
+  devices allow   Allow a revoked device to be issued tokens again; its old
+                  tokens stay revoked (owner/operator).
+  service-token mint
+                  Mint the proxy's service token (`ahps_...`) for
+                  `llm-api-proxy serve-remote --token-verifier server:<URL>
+                  --server-service-token-file <FILE>` (owner/operator).
+
+  A token value is in the server's issue response only (the server keeps its
+  SHA-256). With --output it is written to a new file with mode 0600 and not
+  printed; an existing file is never replaced. Without --output it is printed
+  once. Accepts the global `--json` flag.
+
+EXAMPLES
+  # On an operator's machine: mint the proxy's service token, then copy the
+  # file to the proxy host (it must stay mode 0600 there).
+  ah servers proxy --server home service-token mint --name proxy-1 --output proxy-1.token
+
+  # On a device: issue its proxy token.
+  ah servers proxy --server home register --output llm-proxy.token
+
+  # A lost laptop: revoke it, later allow it again.
+  ah servers proxy --server home devices revoke 0123456789abcdef0123456789abcdef --reason lost
+  ah servers proxy --server home devices allow 0123456789abcdef0123456789abcdef
+```
+
 ### ah executor enroll
 
 > **Deprecated since M9.** Prefer `ah enroll install` for declarative

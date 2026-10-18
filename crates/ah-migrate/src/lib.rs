@@ -516,6 +516,15 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///   runs a hosted subscriber must be designed and granted here when that
 ///   wiring lands.
 ///
+/// Remote LLM proxy authority (Remote-LLM-Proxy.md; migration
+/// `20261018000001_llm_proxy_tokens`), whose REST routes are mounted on the
+/// open server only (a remote proxy serves one user's or one team's devices;
+/// hosted multi-tenant proxying is a non-goal):
+///
+/// * `llm_proxy_tokens`: device and service token digests;
+/// * `llm_proxy_revoked_devices`: device revocations;
+/// * `llm_proxy_registrations`: the proxy's CA fingerprint report.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -523,7 +532,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 8] = [
+const UNSERVED_TENANT_TABLES: [&str; 11] = [
     "agents",
     "runtimes",
     "operations",
@@ -532,6 +541,9 @@ const UNSERVED_TENANT_TABLES: [&str; 8] = [
     "org_cell_route_cache",
     "org_cell_route_history",
     "workspace_feed_checkpoints",
+    "llm_proxy_tokens",
+    "llm_proxy_revoked_devices",
+    "llm_proxy_registrations",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

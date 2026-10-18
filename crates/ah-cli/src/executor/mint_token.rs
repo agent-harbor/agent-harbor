@@ -133,7 +133,7 @@ fn default_executor_id() -> String {
 }
 
 /// Parse a TTL as seconds or an `Ns`/`Nm`/`Nh` suffix.
-fn parse_ttl_seconds(raw: &str) -> Result<u64> {
+pub(crate) fn parse_ttl_seconds(raw: &str) -> Result<u64> {
     let raw = raw.trim();
     if raw.is_empty() {
         bail!("--ttl must not be empty");

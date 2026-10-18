@@ -512,23 +512,35 @@ fn check_state_dir(_dir: &Path) -> Result<(), CaStateError> {
     Ok(())
 }
 
-/// Read `ca-key.pem`, refusing a symlink, a non-regular file, a file owned by
-/// another user and one with any group or other permission bit.
+/// Why [`read_owner_only`] refused or failed.
+#[derive(Debug)]
+pub(crate) enum OwnerOnlyReadError {
+    /// An I/O step failed (`action` names it).
+    Io {
+        /// `open`, `stat` or `read`.
+        action: &'static str,
+        /// The underlying error.
+        source: io::Error,
+    },
+    /// The file is owned by another user or has a group or other bit set.
+    Permissions {
+        /// Its permission bits.
+        mode: u32,
+    },
+}
+
+/// Read a secret file, refusing a symlink, a non-regular file, a file owned
+/// by another user and one with any group or other permission bit.
 ///
 /// The file is opened with `O_NOFOLLOW` and checked through the open
 /// descriptor, so it cannot be swapped between the check and the read
 /// (<https://pubs.opengroup.org/onlinepubs/9699919799/functions/open.html>).
+/// Used for the CA key and for the proxy's server service token.
 #[cfg(unix)]
-fn read_key(path: &Path) -> Result<String, CaStateError> {
+pub(crate) fn read_owner_only(path: &Path) -> Result<String, OwnerOnlyReadError> {
     use std::io::Read as _;
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
-    let io_error = |action: &'static str| {
-        move |source| CaStateError::Io {
-            action,
-            path: path.to_path_buf(),
-            source,
-        }
-    };
+    let io_error = |action: &'static str| move |source| OwnerOnlyReadError::Io { action, source };
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -536,18 +548,14 @@ fn read_key(path: &Path) -> Result<String, CaStateError> {
         .map_err(io_error("open"))?;
     let metadata = file.metadata().map_err(io_error("stat"))?;
     if !metadata.file_type().is_file() {
-        return Err(CaStateError::Io {
+        return Err(OwnerOnlyReadError::Io {
             action: "open",
-            path: path.to_path_buf(),
             source: io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"),
         });
     }
     let mode = metadata.mode() & 0o777;
     if mode & 0o077 != 0 || metadata.uid() != effective_uid() {
-        return Err(CaStateError::KeyPermissions {
-            path: path.to_path_buf(),
-            mode,
-        });
+        return Err(OwnerOnlyReadError::Permissions { mode });
     }
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(io_error("read"))?;
@@ -555,10 +563,28 @@ fn read_key(path: &Path) -> Result<String, CaStateError> {
 }
 
 #[cfg(not(unix))]
+pub(crate) fn read_owner_only(path: &Path) -> Result<String, OwnerOnlyReadError> {
+    // Windows ACLs are not mode bits; the file's ACL is the operator's
+    // responsibility there.
+    fs::read_to_string(path).map_err(|source| OwnerOnlyReadError::Io {
+        action: "read",
+        source,
+    })
+}
+
+/// Read `ca-key.pem` through [`read_owner_only`].
 fn read_key(path: &Path) -> Result<String, CaStateError> {
-    // Windows ACLs are not mode bits; the state directory's ACL is the
-    // operator's responsibility there.
-    read_text(path)
+    read_owner_only(path).map_err(|error| match error {
+        OwnerOnlyReadError::Io { action, source } => CaStateError::Io {
+            action,
+            path: path.to_path_buf(),
+            source,
+        },
+        OwnerOnlyReadError::Permissions { mode } => CaStateError::KeyPermissions {
+            path: path.to_path_buf(),
+            mode,
+        },
+    })
 }
 
 /// Create the state directory (owner-only when this call creates it). An

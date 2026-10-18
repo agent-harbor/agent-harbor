@@ -7405,6 +7405,110 @@
         "type": "string",
         "description": "Idempotency key for POST requests (ULID format)"
       },
+      "IssueDeviceTokenRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/llm-proxy/device-tokens`.",
+        "required": [
+          "device_id"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The device the token is for: its 32 lowercase hexadecimal\n`ah_device_id::DeviceId`."
+          },
+          "expires_in_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Lifetime in seconds: 3600 (1 hour) to 31536000 (365 days);\n7776000 (90 days) when omitted.",
+            "minimum": 0
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional operator-facing name (at most 128 characters)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "IssueServiceTokenRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/llm-proxy/service-tokens`.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "expires_in_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Optional lifetime in seconds (at least 3600); no expiry when omitted.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Name of the proxy the token is for (1-128 characters)."
+          }
+        },
+        "additionalProperties": false
+      },
+      "IssuedLlmProxyToken": {
+        "type": "object",
+        "description": "A newly issued token. `token` appears in this response only; the server\nkeeps its SHA-256.",
+        "required": [
+          "token_id",
+          "token",
+          "kind",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Issue time."
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device (device tokens)."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Expiry (always set for device tokens)."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LlmProxyTokenKind",
+            "description": "Its kind."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The label or proxy name."
+          },
+          "token": {
+            "type": "string",
+            "description": "The token value (`ahpx_…` or `ahps_…`)."
+          },
+          "token_id": {
+            "type": "string",
+            "description": "The token's non-secret id (for listing and revocation)."
+          }
+        }
+      },
       "IssuedTokenCapability": {
         "type": "object",
         "description": "The \"mint a long-lived token\" grant for a provider.",
@@ -7938,6 +8042,329 @@
               "null"
             ],
             "description": "Model identifier to use for this task.\n\nExamples: \"gpt-4\", \"gpt-4-turbo\", \"claude-3-opus-20240229\"\nWhen not specified, the agent's default model is used."
+          }
+        }
+      },
+      "LlmProxyDeviceState": {
+        "type": "object",
+        "description": "A device's proxy access after a revoke or allow.",
+        "required": [
+          "device_id",
+          "revoked",
+          "tokens_revoked"
+        ],
+        "properties": {
+          "device_id": {
+            "type": "string",
+            "description": "The device."
+          },
+          "revoked": {
+            "type": "boolean",
+            "description": "Whether the device is revoked (cannot be issued tokens)."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was revoked, if revoked."
+          },
+          "tokens_revoked": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tokens revoked by this call (revoke only).",
+            "minimum": 0
+          }
+        }
+      },
+      "LlmProxyInactiveReason": {
+        "type": "string",
+        "description": "Why an introspected token is inactive.",
+        "enum": [
+          "unknown",
+          "revoked",
+          "expired"
+        ]
+      },
+      "LlmProxyIntrospectionRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/llm-proxy/tokens/introspect`.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The device token a client presented to the proxy."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxyIntrospectionResponse": {
+        "type": "object",
+        "description": "The introspection answer. An inactive token carries only `active` and\n`reason`; it is an answer, not an error, so a client never mistakes it\nfor a transient failure.",
+        "required": [
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "description": "Whether the token is usable now."
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device the token belongs to (active only)."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Expiry (active only)."
+          },
+          "org_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The organization (active only)."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/LlmProxyInactiveReason",
+                "description": "Why not (inactive only)."
+              }
+            ]
+          },
+          "token_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The token id (active only)."
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The user who issued it, when known (active only)."
+          }
+        }
+      },
+      "LlmProxyNameConstraints": {
+        "type": "object",
+        "description": "The name constraints of the proxy's CA (RFC 5280 §4.2.1.10), as the proxy\nreads them back from its certificate. iPAddress subtrees are CIDR strings.",
+        "properties": {
+          "excluded_dns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Excluded DNS subtrees."
+          },
+          "excluded_ip": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Excluded iPAddress subtrees."
+          },
+          "permitted_dns": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Permitted DNS subtrees."
+          },
+          "permitted_ip": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Permitted iPAddress subtrees."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxyRegistration": {
+        "type": "object",
+        "description": "The fingerprint report devices verify the proxy's CA against.",
+        "required": [
+          "url",
+          "sha256",
+          "not_after",
+          "rotated_at",
+          "name_constraints",
+          "updated_at"
+        ],
+        "properties": {
+          "name_constraints": {
+            "$ref": "#/components/schemas/LlmProxyNameConstraints",
+            "description": "The CA's name constraints."
+          },
+          "not_after": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The CA's `notAfter`."
+          },
+          "rotated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the CA was generated."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Lowercase hex SHA-256 of the CA certificate's DER encoding."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the proxy pushed this report."
+          },
+          "url": {
+            "type": "string",
+            "description": "The `https://` URL devices reach the proxy at."
+          }
+        }
+      },
+      "LlmProxyRegistrationRequest": {
+        "type": "object",
+        "description": "`PUT /api/v1/llm-proxy/registration`: the proxy's CA certificate\nfingerprint and metadata (never the key).",
+        "required": [
+          "url",
+          "sha256",
+          "not_after",
+          "rotated_at",
+          "name_constraints"
+        ],
+        "properties": {
+          "name_constraints": {
+            "$ref": "#/components/schemas/LlmProxyNameConstraints",
+            "description": "The CA's name constraints."
+          },
+          "not_after": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The CA's `notAfter`."
+          },
+          "rotated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the CA was generated (strictly increases across rotations)."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "Lowercase hex SHA-256 of the CA certificate's DER encoding."
+          },
+          "url": {
+            "type": "string",
+            "description": "The `https://` URL devices reach the proxy at."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LlmProxyTokenKind": {
+        "type": "string",
+        "description": "The kind of a proxy token.",
+        "enum": [
+          "device",
+          "service"
+        ]
+      },
+      "LlmProxyTokenList": {
+        "type": "object",
+        "description": "`GET /api/v1/llm-proxy/tokens`.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LlmProxyTokenSummary"
+            },
+            "description": "Newest first."
+          }
+        }
+      },
+      "LlmProxyTokenSummary": {
+        "type": "object",
+        "description": "A stored token, as listed. Never carries the value or its digest.",
+        "required": [
+          "token_id",
+          "kind",
+          "created_at",
+          "device_revoked",
+          "active"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "description": "Whether the token is usable now: not revoked, not expired, device not\nrevoked."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Issue time."
+          },
+          "device_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The device (device tokens)."
+          },
+          "device_revoked": {
+            "type": "boolean",
+            "description": "Whether the token's device is revoked."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Expiry, if any."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LlmProxyTokenKind",
+            "description": "Its kind."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The label or proxy name."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Revocation time, if revoked."
+          },
+          "token_id": {
+            "type": "string",
+            "description": "The token id."
+          },
+          "user_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The issuing user, when known."
           }
         }
       },
@@ -10578,6 +11005,20 @@
             "description": "Optional message to send to the agent when resuming"
           }
         }
+      },
+      "RevokeLlmProxyDeviceRequest": {
+        "type": "object",
+        "description": "`POST /api/v1/llm-proxy/devices/{device_id}/revoke` (optional body).",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why (at most 256 characters)."
+          }
+        },
+        "additionalProperties": false
       },
       "RiskClass": {
         "type": "string",

@@ -1,0 +1,794 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The remote proxy's server link (milestone M3 of
+//! `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`; decisions Q1, Q3,
+//! Q4): `ServerIntrospectionVerifier` against the real Agent Harbor server,
+//! and a running `serve-remote --token-verifier server:<URL>` that refuses a
+//! revoked token before any upstream connection and registers its CA
+//! fingerprint with the server.
+//!
+//! # Mocks
+//!
+//! - **None for the server.** The real `ah-rest-server` runs in-process on a
+//!   loopback port through `RestHarness`, with its real database and REST
+//!   authentication configured (an owner API key and a session secret).
+//!   Tokens are minted, revoked and introspected over real HTTP.
+//! - **Injected clock** (`ManualClock`) for the verifier's cache TTL: time is
+//!   advanced instead of slept through (duration reduction). The token's own
+//!   expiry is the real wall clock and lies far in the future.
+//! - **Introspection request count** is measured at the server's port by a
+//!   loopback TCP relay (`CountingRelay`) that forwards every byte unchanged
+//!   and counts the introspection request lines on their way to the server:
+//!   the server exposes no request counter, and counting inside the verifier
+//!   would trust the code under test. The relay is a transparent forwarder,
+//!   not a stand-in for the server.
+//! - **Loopback HTTPS provider simulator** (`tests/support/remote_proxy.rs`)
+//!   for the `serve-remote` test: external determinism, no metered API calls.
+//!
+//! Each test logs to its own file and prints the path only on failure.
+
+#[path = "support/remote_proxy.rs"]
+mod support;
+
+use std::collections::HashMap;
+
+use ah_rest_server::ServerConfig;
+use ah_rest_server::config::{AcpConfig, DeploymentMode};
+use ah_rest_server::test_harness::rest_harness::RestHarness;
+use ah_rest_server::test_harness::test_controller::TestTaskController;
+use llm_api_proxy::remote::auth::{AuthFailure, authenticate};
+use llm_api_proxy::remote::{
+    DeviceIdentity, DeviceTokenVerifier, ManualClock, ServerClient, ServerIntrospectionVerifier,
+    ServiceToken, TokenRejection, TokenVerdict, VerifierError,
+};
+use serde_json::{Value, json};
+use support::*;
+
+/// The real server, with the credentials the tests use.
+struct Server {
+    harness: RestHarness,
+    http: reqwest::Client,
+    owner_key: String,
+}
+
+impl Server {
+    async fn start() -> Self {
+        let owner_key = format!("owner-key-{}", uuid::Uuid::new_v4().simple());
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+            api_key: Some(owner_key.clone()),
+            api_keys: Some(HashMap::new()),
+            jwt_secret: Some(format!("session-secret-{}", uuid::Uuid::new_v4().simple())),
+            deployment_mode: DeploymentMode::SingleUser,
+            enable_cors: true,
+            acp: AcpConfig {
+                enabled: false,
+                bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+                ..AcpConfig::default()
+            },
+            ..ServerConfig::default()
+        };
+        let harness =
+            RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await;
+        Self {
+            harness,
+            http: reqwest::Client::new(),
+            owner_key,
+        }
+    }
+
+    fn url(&self) -> String {
+        self.harness.rest_url.clone()
+    }
+
+    async fn call(&self, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut request = self
+            .http
+            .request(method, format!("{}/api/v1/llm-proxy{path}", self.url()))
+            .header("authorization", format!("ApiKey {}", self.owner_key));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("server request");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("body");
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        )
+    }
+
+    /// Mint a service token; returns `(token, token_id)`.
+    async fn service_token(&self) -> (String, String) {
+        let (status, body) = self
+            .call(
+                reqwest::Method::POST,
+                "/service-tokens",
+                Some(json!({"name": "test-proxy"})),
+            )
+            .await;
+        assert_eq!(status, 201, "mint service token: {body}");
+        (
+            body["token"].as_str().expect("token").to_string(),
+            body["token_id"].as_str().expect("token_id").to_string(),
+        )
+    }
+
+    /// Issue a device token for `device`; returns `(token, token_id)`.
+    async fn device_token(&self, device: &str) -> (String, String) {
+        let (status, body) = self
+            .call(
+                reqwest::Method::POST,
+                "/device-tokens",
+                Some(json!({"device_id": device})),
+            )
+            .await;
+        assert_eq!(status, 201, "issue device token: {body}");
+        (
+            body["token"].as_str().expect("token").to_string(),
+            body["token_id"].as_str().expect("token_id").to_string(),
+        )
+    }
+
+    async fn revoke(&self, token_id: &str) {
+        let (status, body) = self
+            .call(
+                reqwest::Method::DELETE,
+                &format!("/tokens/{token_id}"),
+                None,
+            )
+            .await;
+        assert_eq!(status, 200, "revoke: {body}");
+    }
+
+    async fn registration(&self) -> Option<Value> {
+        let (status, body) = self.call(reqwest::Method::GET, "/registration", None).await;
+        (status == 200).then_some(body)
+    }
+}
+
+fn device_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn client(server_url: &str, service_token: &str) -> Arc<ServerClient> {
+    Arc::new(
+        // No connection reuse: the in-process server's open connections
+        // outlive its listener, and the unreachable phase must see the
+        // listener gone (see `ServerClient::without_connection_reuse`).
+        ServerClient::without_connection_reuse(
+            server_url,
+            ServiceToken::new(service_token).expect("service token"),
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .expect("server client"),
+    )
+}
+
+async fn verify(
+    verifier: &ServerIntrospectionVerifier,
+    token: &str,
+) -> Result<TokenVerdict, VerifierError> {
+    verifier.verify(&DeviceToken::new(token)).await
+}
+
+#[tokio::test]
+async fn server_introspection_verifier_caches_within_ttl_and_fails_closed_when_server_unreachable()
+{
+    let mut log = TestLog::new(
+        "server_introspection_verifier_caches_within_ttl_and_fails_closed_when_server_unreachable",
+    );
+    let server = Server::start().await;
+    // Every verifier reaches the server through the counting relay, so each
+    // phase asserts how many introspection requests the server received.
+    let relay = CountingRelay::start(&server.url()).await;
+    let (service, _) = server.service_token().await;
+    let device = device_id();
+    let (valid, valid_id) = server.device_token(&device).await;
+    let accepted = TokenVerdict::Accepted(DeviceIdentity {
+        device_id: device.clone(),
+    });
+
+    let ttl = Duration::from_secs(30);
+    let clock = Arc::new(ManualClock::default());
+    let verifier =
+        ServerIntrospectionVerifier::with_clock(client(&relay.url, &service), ttl, clock.clone());
+
+    // Phase 1: a valid token introspects once within the TTL.
+    for _ in 0..3 {
+        assert_eq!(verify(&verifier, &valid).await.expect("verdict"), accepted);
+        clock.advance(Duration::from_secs(5));
+    }
+    log.line(format!(
+        "phase 1: server saw {} introspections",
+        relay.count()
+    ));
+    assert_eq!(relay.count(), 1, "one introspection within the TTL");
+
+    // Phase 2: past the TTL it introspects again.
+    clock.advance(ttl);
+    assert_eq!(verify(&verifier, &valid).await.expect("verdict"), accepted);
+    assert_eq!(relay.count(), 2, "re-introspected after the TTL");
+
+    // Phase 3: an invalid token is checked on every request (never cached).
+    for round in 1..=3 {
+        assert_eq!(
+            verify(&verifier, "ahpx_not-issued-by-this-server").await.expect("verdict"),
+            TokenVerdict::Rejected(TokenRejection::Unknown)
+        );
+        assert_eq!(relay.count(), 2 + round, "a rejection is not cached");
+    }
+
+    // Phase 4: a revocation is unseen while the cached answer is fresh, seen
+    // once its TTL ends, and the rejection is then not cached either.
+    assert_eq!(verify(&verifier, &valid).await.expect("verdict"), accepted);
+    let fresh_count = relay.count();
+    server.revoke(&valid_id).await;
+    assert_eq!(
+        verify(&verifier, &valid).await.expect("verdict"),
+        accepted,
+        "within the TTL the cached answer stands (the bound Q1 accepts)"
+    );
+    assert_eq!(relay.count(), fresh_count, "served from the cache");
+    clock.advance(ttl + Duration::from_secs(1));
+    for round in 1..=2 {
+        assert_eq!(
+            verify(&verifier, &valid).await.expect("verdict"),
+            TokenVerdict::Rejected(TokenRejection::Revoked)
+        );
+        assert_eq!(relay.count(), fresh_count + round);
+    }
+    assert_eq!(
+        usize::try_from(verifier.introspections()).expect("count"),
+        relay.count(),
+        "the verifier's own count agrees with the server's"
+    );
+
+    // Negative control: with TTL 0 every request introspects.
+    let (fresh, _) = server.device_token(&device).await;
+    let uncached = ServerIntrospectionVerifier::with_clock(
+        client(&relay.url, &service),
+        Duration::ZERO,
+        clock.clone(),
+    );
+    let before = relay.count();
+    for round in 1..=3 {
+        assert_eq!(verify(&uncached, &fresh).await.expect("verdict"), accepted);
+        assert_eq!(relay.count(), before + round, "TTL 0 never caches");
+    }
+
+    // A server that refuses the service token gives no verdict: unavailable.
+    let wrong_service = ServerIntrospectionVerifier::with_clock(
+        client(&relay.url, "ahps_not-a-real-service-token"),
+        Duration::ZERO,
+        clock.clone(),
+    );
+    assert!(
+        matches!(
+            verify(&wrong_service, &fresh).await,
+            Err(VerifierError::Unavailable(_))
+        ),
+        "a refused service token is not a verdict"
+    );
+
+    // Server stopped: every request is refused (fail closed), through the
+    // same authentication path the listener uses.
+    let cached =
+        ServerIntrospectionVerifier::with_clock(client(&relay.url, &service), ttl, clock.clone());
+    assert_eq!(verify(&cached, &fresh).await.expect("verdict"), accepted);
+    let url = server.url();
+    server.harness.shutdown();
+    // Wait until the port refuses connections.
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while reqwest::get(format!("{url}/healthz")).await.is_ok() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the server did not stop"
+        );
+        sleep(Duration::from_millis(50)).await;
+    }
+    let outage_count = relay.count();
+    let header = vec![("Proxy-Authorization".to_string(), format!("Bearer {fresh}"))];
+    for verifier in [&uncached, &verifier] {
+        for _ in 0..2 {
+            let result = verify(verifier, &fresh).await;
+            log.line(format!("server stopped: {result:?}"));
+            assert!(
+                matches!(result, Err(VerifierError::Unavailable(_))),
+                "an unreachable server is never an acceptance: {result:?}"
+            );
+            assert_eq!(
+                authenticate(verifier, &header).await,
+                Err(AuthFailure::Unavailable),
+                "the listener refuses the request"
+            );
+        }
+    }
+    assert_eq!(
+        relay.count(),
+        outage_count,
+        "nothing reached a stopped server"
+    );
+    // A positive answer cached before the outage is still honoured until its
+    // TTL ends (Q1's bound), and then the request is refused too.
+    assert_eq!(
+        verify(&cached, &fresh).await.expect("cached verdict"),
+        accepted
+    );
+    clock.advance(ttl);
+    assert!(matches!(
+        verify(&cached, &fresh).await,
+        Err(VerifierError::Unavailable(_))
+    ));
+    assert_eq!(
+        authenticate(&cached, &header).await,
+        Err(AuthFailure::Unavailable)
+    );
+}
+
+/// Wait until the server's registration reports `sha256`.
+async fn wait_for_registration(server: &Server, sha256: &str, log: &mut TestLog) -> Value {
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    loop {
+        if let Some(registration) = server.registration().await {
+            if registration["sha256"] == sha256 {
+                log.line(format!("registration: {registration}"));
+                return registration;
+            }
+        }
+        if tokio::time::Instant::now() > deadline {
+            log.fail(format!("the server never reported CA {sha256}"));
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A base-URL request to the simulated provider with `auth`.
+async fn provider_request(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    let body = r#"{"model":"test-model","messages":[]}"#;
+    fetch(
+        proxy.addr(),
+        ca_pem,
+        &post(&format!("/p/{PROVIDER_HOST}/v1/messages"), Some(auth), body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca() {
+    let mut log = TestLog::new(
+        "serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca",
+    );
+    let server = Server::start().await;
+    let (service, _) = server.service_token().await;
+    let device = device_id();
+    let (token, token_id) = server.device_token(&device).await;
+    let (other_token, other_id) = server.device_token(&device_id()).await;
+    let (outage_token, _) = server.device_token(&device_id()).await;
+    // The proxy reaches the server through a relay that can sever every
+    // connection, so the outage phase below is a real unreachable server.
+    let server_relay = CountingRelay::start(&server.url()).await;
+
+    let work = tempfile::tempdir().expect("tempdir");
+    let mut provider = ProviderSim::start(work.path()).await;
+    let service_file = work.path().join("service-token");
+    std::fs::write(&service_file, format!("{service}\n")).expect("write service token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // A group-readable file is refused at start.
+        std::fs::set_permissions(&service_file, std::fs::Permissions::from_mode(0o640))
+            .expect("chmod");
+    }
+    let mut setup = ProxySetup::new(work.path()).await.with_provider(&provider);
+    setup.token_verifier_args = Some(vec![
+        "--token-verifier".to_string(),
+        format!("server:{}", server_relay.url),
+        "--server-service-token-file".to_string(),
+        service_file.display().to_string(),
+        "--token-cache-ttl".to_string(),
+        "0".to_string(),
+        "--token-revalidate-interval".to_string(),
+        "1".to_string(),
+        "--ca-watch-interval".to_string(),
+        "1".to_string(),
+    ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let refused = Command::new(env!("CARGO_BIN_EXE_llm-api-proxy"))
+            .arg("serve-remote")
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--public-name",
+                PUBLIC_NAME,
+                "--state-dir",
+            ])
+            .arg(work.path().join("refused-state"))
+            .args(setup.token_verifier_args.as_ref().expect("args"))
+            .output()
+            .expect("run serve-remote");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        log.line(format!("0640 service token: {} {stderr}", refused.status));
+        assert!(
+            !refused.status.success(),
+            "a group-readable service token file is refused"
+        );
+        assert!(
+            stderr.contains("0600"),
+            "the refusal names the required mode: {stderr}"
+        );
+        std::fs::set_permissions(&service_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+    }
+
+    let proxy = setup.start(&mut log, "server-verifier").await;
+    let ca_pem = setup.ca_pem();
+
+    // Registration at start: the server vouches for the CA the proxy serves.
+    let registration = wait_for_registration(&server, &proxy.ca_sha256, &mut log).await;
+    assert_eq!(
+        registration["url"],
+        format!("https://{PUBLIC_NAME}:{}", proxy.addr().port()).as_str()
+    );
+    let ca_json: Value = serde_json::from_str(
+        &std::fs::read_to_string(setup.state_dir.join("ca.json")).expect("ca.json"),
+    )
+    .expect("ca.json JSON");
+    assert_eq!(
+        registration["name_constraints"],
+        ca_json["name_constraints"]
+    );
+    for field in ["not_after", "rotated_at"] {
+        assert_eq!(
+            chrono::DateTime::parse_from_rfc3339(registration[field].as_str().expect(field))
+                .expect("rfc3339"),
+            chrono::DateTime::parse_from_rfc3339(ca_json[field].as_str().expect(field))
+                .expect("rfc3339"),
+            "{field}"
+        );
+    }
+
+    // A server-issued token serves (vacuity guard).
+    let session = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        &token,
+        &json!({"ah_session_id": "server-verifier-test", "agent": "claude"}),
+    )
+    .await;
+    assert_eq!(
+        session.status,
+        201,
+        "capture session: {}",
+        session.body_text()
+    );
+    let session_id = capture_session_id(&session);
+    let auth = basic(&session_id, &token);
+    let served = provider_request(&proxy, &ca_pem, &auth).await;
+    assert_eq!(served.status, 200, "served: {}", served.body_text());
+    let first = provider.next_request(&mut log).await;
+    assert!(
+        first.header_values("x-api-key").contains(&HOST_CLAUDE_KEY.to_string()),
+        "the proxy-host credential was injected"
+    );
+
+    // An open (HTTP/2) tunnel, admitted before the revocation.
+    let mut inner = h2_tunnel(&proxy, &ca_pem, PROVIDER_HOST, &auth).await;
+    let (status, _) = h2_post(&mut inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
+    assert_eq!(status, 200, "served in the tunnel before the revocation");
+    provider.next_request(&mut log).await;
+
+    // Revoke on the server. With TTL 0 the very next request is refused,
+    // before any upstream connection.
+    server.revoke(&token_id).await;
+    let accepted_before = provider.accepted();
+    let refused = provider_request(&proxy, &ca_pem, &auth).await;
+    log.line(format!(
+        "after revocation: {} {}",
+        refused.status,
+        refused.body_text()
+    ));
+    assert_eq!(refused.status, 401, "a revoked token is refused");
+    let refused_connect = connect_tunnel(
+        proxy.addr(),
+        &ca_pem,
+        &format!("{PROVIDER_HOST}:443"),
+        Some(&auth),
+    )
+    .await;
+    assert_eq!(
+        refused_connect.0, 401,
+        "a revoked token cannot open a tunnel"
+    );
+    let reissue = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        &token,
+        &json!({"ah_session_id": "server-verifier-test-2", "agent": "claude"}),
+    )
+    .await;
+    assert_eq!(
+        reissue.status, 401,
+        "a revoked token cannot open a capture session"
+    );
+
+    // The capture session issued under the token is closed: the tunnel opened
+    // before the revocation carries nothing more.
+    let session_dir = setup.state_dir.join("capture-sessions").join(&session_id);
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while !session_dir.join("session.closed.json").exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the capture session was not closed"
+        );
+        sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = h2_post(&mut inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
+    log.line(format!("in-tunnel after revocation: {status} {body}"));
+    assert_eq!(status, 502, "the stale tunnel is refused: {body}");
+    assert!(
+        body.contains("remote_proxy_capture_session_expired"),
+        "{body}"
+    );
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        provider.accepted(),
+        accepted_before,
+        "no upstream connection after the revocation"
+    );
+    assert!(
+        provider.drain().is_empty(),
+        "no request reached the provider after the revocation"
+    );
+
+    // Negative control: another device's token still serves.
+    let other_session = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        &other_token,
+        &json!({"ah_session_id": "server-verifier-other", "agent": "claude"}),
+    )
+    .await;
+    assert_eq!(other_session.status, 201);
+    let other_auth = basic(&capture_session_id(&other_session), &other_token);
+    assert_eq!(
+        provider_request(&proxy, &ca_pem, &other_auth).await.status,
+        200
+    );
+    provider.next_request(&mut log).await;
+
+    // Revalidation: a tunnel whose device makes no new connection still
+    // stops once its token is revoked (the open connection's token is
+    // verified again every second here).
+    let mut other_inner = h2_tunnel(&proxy, &ca_pem, PROVIDER_HOST, &other_auth).await;
+    let (status, _) = h2_post(&mut other_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
+    assert_eq!(status, 200);
+    provider.next_request(&mut log).await;
+    let other_session_dir = setup
+        .state_dir
+        .join("capture-sessions")
+        .join(capture_session_id(&other_session));
+    server.revoke(&other_id).await;
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while !other_session_dir.join("session.closed.json").exists() {
+        if tokio::time::Instant::now() > deadline {
+            log.line(proxy.output());
+            log.fail("revalidation did not close the open tunnel's capture session");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = h2_post(&mut other_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
+    assert_eq!(
+        status, 502,
+        "the open tunnel is refused after revalidation: {body}"
+    );
+    assert!(
+        body.contains("remote_proxy_capture_session_expired"),
+        "{body}"
+    );
+    sleep(Duration::from_millis(300)).await;
+    assert!(
+        provider.drain().is_empty(),
+        "nothing reached the provider after revalidation"
+    );
+
+    // Rotation: the running proxy pushes the new fingerprint.
+    let before_sha = proxy.ca_sha256.clone();
+    setup.rotate_ca(&mut log);
+    let rotated: Value = serde_json::from_str(
+        &std::fs::read_to_string(setup.state_dir.join("ca.json")).expect("ca.json"),
+    )
+    .expect("ca.json JSON");
+    let rotated_sha = rotated["sha256"].as_str().expect("sha256").to_string();
+    assert_ne!(rotated_sha, before_sha);
+    wait_for_registration(&server, &rotated_sha, &mut log).await;
+
+    // Outage: revalidation fails closed. A tunnel admitted while the server
+    // answered stops once the server cannot be reached (TTL 0 here, so no
+    // cached acceptance remains), exactly as a new connection is refused.
+    // New connections now present the rotated CA.
+    let ca_pem = setup.ca_pem();
+    let outage_session = open_capture_session(
+        proxy.addr(),
+        &ca_pem,
+        &outage_token,
+        &json!({"ah_session_id": "server-verifier-outage", "agent": "claude"}),
+    )
+    .await;
+    assert_eq!(outage_session.status, 201, "{}", outage_session.body_text());
+    let outage_session_id = capture_session_id(&outage_session);
+    let outage_auth = basic(&outage_session_id, &outage_token);
+    let mut outage_inner = h2_tunnel(&proxy, &ca_pem, PROVIDER_HOST, &outage_auth).await;
+    let (status, _) = h2_post(&mut outage_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
+    assert_eq!(status, 200, "served in the tunnel while the server answers");
+    provider.next_request(&mut log).await;
+    let outage_session_dir = setup.state_dir.join("capture-sessions").join(&outage_session_id);
+    assert!(
+        !outage_session_dir.join("session.closed.json").exists(),
+        "the session is open while the server answers"
+    );
+    server_relay.stop();
+    let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+    while !outage_session_dir.join("session.closed.json").exists() {
+        if tokio::time::Instant::now() > deadline {
+            log.line(proxy.output());
+            log.fail("an unreachable server did not close the open tunnel's capture session");
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    let (status, body) = h2_post(&mut outage_inner, PROVIDER_HOST, "ah-proxy-managed", "{}").await;
+    log.line(format!("in-tunnel during the outage: {status} {body}"));
+    assert_eq!(
+        status, 502,
+        "the open tunnel is refused during the outage: {body}"
+    );
+    assert!(
+        body.contains("remote_proxy_capture_session_expired"),
+        "{body}"
+    );
+    let unavailable = provider_request(&proxy, &ca_pem, &outage_auth).await;
+    assert_eq!(
+        unavailable.status,
+        503,
+        "a new connection is refused while the server is unreachable: {}",
+        unavailable.body_text()
+    );
+    sleep(Duration::from_millis(300)).await;
+    assert!(
+        provider.drain().is_empty(),
+        "nothing reached the provider during the outage"
+    );
+
+    // Secret hygiene: no token value in the proxy's output (RUST_LOG=trace).
+    let output = proxy.output();
+    for secret in [&service, &token, &other_token, &outage_token] {
+        assert!(
+            !output.contains(secret.as_str()),
+            "a token appeared in the proxy output"
+        );
+    }
+    assert!(
+        !output.contains(&setup.key_pem()),
+        "the CA key appeared in the proxy output"
+    );
+}
+
+/// The request line of an introspection request as it reaches the server.
+const INTROSPECTION_REQUEST_LINE: &[u8] = b"POST /api/v1/llm-proxy/tokens/introspect HTTP/1.1\r\n";
+
+/// A loopback TCP relay in front of the real server that counts the
+/// introspection requests reaching the server's port. It forwards every byte
+/// unchanged in both directions; it is not a mock (module documentation,
+/// "Mocks"). When the server is gone, the relay's upstream connect fails and
+/// it drops the client's connection, exactly as a closed port would look to
+/// the verifier after the TCP handshake.
+struct CountingRelay {
+    url: String,
+    introspections: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+    /// Set by [`CountingRelay::stop`]; every relayed connection ends on it.
+    stopped: tokio::sync::watch::Sender<bool>,
+}
+
+impl CountingRelay {
+    async fn start(server_url: &str) -> Self {
+        let upstream: SocketAddr = server_url
+            .strip_prefix("http://")
+            .expect("the harness serves plain HTTP on loopback")
+            .trim_end_matches('/')
+            .parse()
+            .expect("server socket address");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind relay");
+        let url = format!("http://{}", listener.local_addr().expect("relay addr"));
+        let introspections = Arc::new(AtomicUsize::new(0));
+        let counter = introspections.clone();
+        let (stopped, stop_signal) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut stop_signal = stop_signal.clone();
+                let connection = relay_connection(client, upstream, counter.clone());
+                tokio::spawn(async move {
+                    tokio::select! {
+                        () = connection => {}
+                        _ = stop_signal.wait_for(|stopped| *stopped) => {}
+                    }
+                });
+            }
+        });
+        Self {
+            url,
+            introspections,
+            task,
+            stopped,
+        }
+    }
+
+    /// Make the server unreachable through this relay: stop accepting (the
+    /// port then refuses connections) and sever every relayed connection, so
+    /// a client's pooled keep-alive connection cannot outlive the outage.
+    fn stop(&self) {
+        self.task.abort();
+        self.stopped.send_replace(true);
+    }
+
+    /// Introspection requests that reached the server's port so far.
+    fn count(&self) -> usize {
+        self.introspections.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for CountingRelay {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Relay one connection, counting introspection request lines sent to the
+/// server (a match split across reads is still counted once).
+async fn relay_connection(client: TcpStream, upstream: SocketAddr, counter: Arc<AtomicUsize>) {
+    let Ok(server) = TcpStream::connect(upstream).await else {
+        return; // Dropping `client` closes it: the server is unreachable.
+    };
+    let (mut client_read, mut client_write) = client.into_split();
+    let (mut server_read, mut server_write) = server.into_split();
+    let to_server = async move {
+        let mut buffer = [0u8; 8192];
+        let mut window: Vec<u8> = Vec::new();
+        loop {
+            let read = match client_read.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            window.extend_from_slice(&buffer[..read]);
+            let matches = window
+                .windows(INTROSPECTION_REQUEST_LINE.len())
+                .filter(|candidate| *candidate == INTROSPECTION_REQUEST_LINE)
+                .count();
+            // Count before forwarding, so the count is current once the
+            // verifier has its answer.
+            counter.fetch_add(matches, Ordering::SeqCst);
+            // Keep fewer bytes than one request line: a counted match can
+            // never be counted again, a split one completes next time.
+            let keep = INTROSPECTION_REQUEST_LINE.len() - 1;
+            if window.len() > keep {
+                window.drain(..window.len() - keep);
+            }
+            if server_write.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+        }
+        let _ = server_write.shutdown().await;
+    };
+    let to_client = async move {
+        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+        let _ = client_write.shutdown().await;
+    };
+    tokio::join!(to_server, to_client);
+}

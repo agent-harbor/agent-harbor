@@ -39,6 +39,7 @@ pub mod image_gc_reconciliation;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
+pub mod llm_proxy;
 pub mod migrations;
 pub mod models;
 pub mod operations;
@@ -153,6 +154,13 @@ pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 pub use inbound_login_mailboxes::{
     HoldOutcome, INBOUND_LOGIN_MAIL_KEY_ENV, InboundLoginMailboxStore, LoginAddressRow,
     LoginMailKey, LoginRequestRow, NewLoginRequest, TakeOutcome, login_token_sha256,
+};
+
+/// The remote LLM proxy's tokens, device revocations and fingerprint report
+/// (specs/Remote-LLM-Proxy.md).
+pub use llm_proxy::{
+    DeviceTokenRefusal, LlmProxyStore, NewProxyToken, ProxyRegistrationRow, ProxyTokenFilter,
+    ProxyTokenKind, ProxyTokenRow, RevokedDeviceRow,
 };
 
 /// Delegated Agent audit-log row (re-exported from the domain-types

@@ -100,6 +100,15 @@ use utoipa::OpenApi;
         crate::handlers::inbound_email::receive_mailgun,
         crate::handlers::inbound_email::receive_sendgrid,
         crate::handlers::inbound_email::receive_postmark,
+        crate::handlers::llm_proxy::issue_device_token,
+        crate::handlers::llm_proxy::issue_service_token,
+        crate::handlers::llm_proxy::list_tokens,
+        crate::handlers::llm_proxy::revoke_token,
+        crate::handlers::llm_proxy::revoke_device,
+        crate::handlers::llm_proxy::allow_device,
+        crate::handlers::llm_proxy::introspect,
+        crate::handlers::llm_proxy::put_registration,
+        crate::handlers::llm_proxy::get_registration,
     ),
     components(
         schemas(
@@ -138,6 +147,20 @@ use utoipa::OpenApi;
             ah_rest_api_contract::SwitchOsFencedFile,
             ah_rest_api_contract::SwitchOsResponse,
             ah_rest_api_contract::SwitchOsMaterialization,
+            ah_rest_api_contract::LlmProxyTokenKind,
+            ah_rest_api_contract::IssueDeviceTokenRequest,
+            ah_rest_api_contract::IssueServiceTokenRequest,
+            ah_rest_api_contract::IssuedLlmProxyToken,
+            ah_rest_api_contract::LlmProxyTokenSummary,
+            ah_rest_api_contract::LlmProxyTokenList,
+            ah_rest_api_contract::RevokeLlmProxyDeviceRequest,
+            ah_rest_api_contract::LlmProxyDeviceState,
+            ah_rest_api_contract::LlmProxyIntrospectionRequest,
+            ah_rest_api_contract::LlmProxyInactiveReason,
+            ah_rest_api_contract::LlmProxyIntrospectionResponse,
+            ah_rest_api_contract::LlmProxyNameConstraints,
+            ah_rest_api_contract::LlmProxyRegistrationRequest,
+            ah_rest_api_contract::LlmProxyRegistration,
             ah_rest_api_contract::Workspace,
             ah_rest_api_contract::WorkspaceEnrollment,
             ah_rest_api_contract::WorkspaceEnrollmentState,
@@ -192,7 +215,8 @@ use utoipa::OpenApi;
         (name = "capabilities", description = "System capabilities endpoints"),
         (name = "projects", description = "Project and repository management endpoints"),
         (name = "workspaces", description = "Workspace management endpoints"),
-        (name = "drafts", description = "Draft management endpoints")
+        (name = "drafts", description = "Draft management endpoints"),
+        (name = "llm-proxy", description = "Remote LLM proxy: device tokens, device revocation, the proxy service token, token introspection and the CA fingerprint report")
     )
 )]
 pub struct ApiDoc;

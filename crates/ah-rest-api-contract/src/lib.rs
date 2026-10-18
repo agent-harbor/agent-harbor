@@ -15,6 +15,7 @@ pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
 pub mod link_map;
+pub mod llm_proxy;
 pub mod org;
 pub mod recording;
 pub mod redaction;
@@ -40,6 +41,7 @@ pub use link_map::{
     LinkResolution, LinkSpan, LinkTarget, ResolvePathRequest, ResolvePathResponse, SPAN_ACTIVITY,
     SPAN_TERMINAL, SessionLinkSpansEvent,
 };
+pub use llm_proxy::*;
 pub use recording::*;
 pub use speculation::*;
 pub use sudo::*;
@@ -552,7 +554,22 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             switch_os::SwitchOsMaterialization,
             switch_os::SwitchOsAccountHandoff,
             switch_os::SwitchOsTargetAccount,
-            switch_os::AccountPortability
+            switch_os::AccountPortability,
+            // Remote LLM proxy (specs/Remote-LLM-Proxy.md) — /api/v1/llm-proxy/*
+            llm_proxy::LlmProxyTokenKind,
+            llm_proxy::IssueDeviceTokenRequest,
+            llm_proxy::IssueServiceTokenRequest,
+            llm_proxy::IssuedLlmProxyToken,
+            llm_proxy::LlmProxyTokenSummary,
+            llm_proxy::LlmProxyTokenList,
+            llm_proxy::RevokeLlmProxyDeviceRequest,
+            llm_proxy::LlmProxyDeviceState,
+            llm_proxy::LlmProxyIntrospectionRequest,
+            llm_proxy::LlmProxyInactiveReason,
+            llm_proxy::LlmProxyIntrospectionResponse,
+            llm_proxy::LlmProxyNameConstraints,
+            llm_proxy::LlmProxyRegistrationRequest,
+            llm_proxy::LlmProxyRegistration
         ))
     )]
     struct ApiDoc;

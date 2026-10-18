@@ -194,7 +194,7 @@ pub async fn tenant_middleware(
 ) -> Response {
     // Skip tenant resolution for certain paths that don't require tenant context
     let path = req.uri().path();
-    if is_tenant_exempt_path(path) {
+    if is_tenant_exempt_path(path) || is_llm_proxy_service_request(req.method(), path) {
         // Still inject a default tenant context for compatibility. The
         // TeamContext extension is injected on ALL paths (OT2) so handlers can
         // always extract it; exempt paths carry the org-level default.
@@ -507,6 +507,17 @@ fn is_tenant_exempt_path(path: &str) -> bool {
         || is_public_sso_path(path)
         // Mock control for E2E tests
         || path.starts_with("/__mock__")
+}
+
+/// The remote LLM proxy's service routes (`POST /api/v1/llm-proxy/tokens/introspect`,
+/// `PUT /api/v1/llm-proxy/registration`). They authenticate the proxy's
+/// service token themselves (`handlers::llm_proxy`), which no user resolver
+/// would accept, and take their organization from that token. Method-aware:
+/// `GET /api/v1/llm-proxy/registration` is a user route and is resolved
+/// normally.
+fn is_llm_proxy_service_request(method: &Method, path: &str) -> bool {
+    (method == Method::POST && path == crate::handlers::llm_proxy::INTROSPECT_PATH)
+        || (method == Method::PUT && path == crate::handlers::llm_proxy::REGISTRATION_PATH)
 }
 
 fn is_public_sso_path(path: &str) -> bool {
@@ -1763,6 +1774,28 @@ mod tests {
         assert!(!is_tenant_exempt_path("/api/v1/tasks"));
         assert!(!is_tenant_exempt_path("/api/v1/sessions"));
         assert!(!is_tenant_exempt_path("/api/v1/executors/bootstrap-token"));
+    }
+
+    #[test]
+    fn llm_proxy_service_exemption_is_method_and_path_exact() {
+        let introspect = "/api/v1/llm-proxy/tokens/introspect";
+        let registration = "/api/v1/llm-proxy/registration";
+        assert!(is_llm_proxy_service_request(&Method::POST, introspect));
+        assert!(is_llm_proxy_service_request(&Method::PUT, registration));
+        // The device's read of the report is a user route.
+        assert!(!is_llm_proxy_service_request(&Method::GET, registration));
+        assert!(!is_llm_proxy_service_request(&Method::GET, introspect));
+        for path in [
+            "/api/v1/llm-proxy/device-tokens",
+            "/api/v1/llm-proxy/service-tokens",
+            "/api/v1/llm-proxy/tokens",
+            "/api/v1/llm-proxy/registration/x",
+            "/api/v1/llm-proxy/tokens/introspect/x",
+        ] {
+            assert!(!is_llm_proxy_service_request(&Method::POST, path), "{path}");
+            assert!(!is_llm_proxy_service_request(&Method::PUT, path), "{path}");
+            assert!(!is_tenant_exempt_path(path), "{path}");
+        }
     }
 
     #[test]

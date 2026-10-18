@@ -99,6 +99,7 @@ pub mod security_floor;
 pub mod server;
 pub mod server_access;
 pub mod server_catalog;
+pub mod servers_proxy;
 pub mod service;
 pub mod session_attach;
 pub mod session_attach_placement;

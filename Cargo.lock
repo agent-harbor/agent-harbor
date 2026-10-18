@@ -11720,6 +11720,7 @@ dependencies = [
  "ah-local-db",
  "ah-notification-routing",
  "ah-rest-api-contract",
+ "ah-rest-server",
  "ah-scenario-format",
  "ah-static-inject",
  "aho-corasick",

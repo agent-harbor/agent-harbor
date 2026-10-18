@@ -5073,6 +5073,72 @@ not a marketplace-specific RPC.
   login by sender profile, take its link or code once, close it. User sessions only. Contract:
   [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
 
+#### Remote LLM Proxy
+
+The server is the authority a remote `llm-api-proxy serve-remote` defers to
+([Remote-LLM-Proxy.md](../Remote-LLM-Proxy.md) § Device authentication,
+§ Certificate distribution). Routes live under `/api/v1/llm-proxy`, on the
+open server only (a remote proxy serves one user's or one team's devices;
+hosted multi-tenant proxying is a non-goal). User routes need REST
+authentication configured on the server: a server that authenticates nobody
+answers `403` `llm_proxy_requires_authentication`, because anyone reaching it
+could mint tokens for a proxy that injects real credentials. Every row is
+scoped to the caller's organization. Contract types:
+`ah_rest_api_contract::llm_proxy`; schemas in `public-repo/api/openapi.json`.
+
+Tokens are 256 random bits, base64url, with a kind prefix: `ahpx_` (device
+proxy token) and `ahps_` (proxy service token). The server stores only the
+SHA-256 of a token; its value appears once, in the issue response.
+
+- `POST /api/v1/llm-proxy/device-tokens` (user session) → `201`
+  `IssuedLlmProxyToken`. Body `{ "device_id": "<32 lowercase hex>", "label"?:
+"...", "expires_in_seconds"?: 3600..31536000 }` (default 90 days). A revoked
+  device is refused with `403` `llm_proxy_device_revoked` until it is allowed
+  again.
+- `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
+  session) → `{ "tokens": [LlmProxyTokenSummary] }`, newest first: id, kind,
+  device, label, issuing user, times, `device_revoked` and `active`; never a
+  value or digest. An organization owner or operator sees every token, a
+  member the device tokens they issued.
+- `DELETE /api/v1/llm-proxy/tokens/{token_id}` (user session) → `200` the
+  summary, revoked. A token the caller may not manage answers `404` like a
+  missing one.
+- `POST /api/v1/llm-proxy/devices/{device_id}/revoke` (owner/operator; optional
+  body `{ "reason": "..." }`) → `200` `{ "device_id", "revoked": true,
+"revoked_at", "tokens_revoked" }`. Revokes every token of the device and
+  refuses it new ones. The device id is the one the issuing session reports,
+  so a device revocation stops that id only; cutting off a person also needs
+  their session or API key revoked.
+- `POST /api/v1/llm-proxy/devices/{device_id}/allow` (owner/operator) → `200`
+  `{ "device_id", "revoked": false, ... }`. The device may be issued tokens
+  again; its revoked tokens stay revoked.
+- `POST /api/v1/llm-proxy/service-tokens` (owner/operator) → `201`
+  `IssuedLlmProxyToken`. Body `{ "name": "...", "expires_in_seconds"?: ... }`
+  (no expiry by default). The proxy reads it from a file only it can read
+  (`--server-service-token-file`, mode `0600`).
+- `POST /api/v1/llm-proxy/tokens/introspect` (**proxy service token only**:
+  `Authorization: Bearer ahps_...`; tenant-exempt, the handler authenticates)
+  → `200`. Body `{ "token": "ahpx_..." }`. After
+  [RFC 7662](https://www.rfc-editor.org/rfc/rfc7662): an active token answers
+  `{ "active": true, "token_id", "device_id", "user_id"?, "org_id",
+"expires_at" }`; anything else answers `{ "active": false, "reason":
+"unknown" | "revoked" | "expired" }` — an answer, never an error a client
+  could take for a transient failure. A token of another organization is
+  `unknown`. Every other credential (no header, a user session, an API key,
+  a device token, a revoked or expired service token) gets `401`
+  `llm_proxy_service_token_required`.
+- `PUT /api/v1/llm-proxy/registration` (**proxy service token only**) → `200`
+  `LlmProxyRegistration`. Body `{ "url": "https://...", "sha256": "<CA DER
+SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
+"permitted_dns": [...], "permitted_ip": [...], "excluded_dns": [...],
+"excluded_ip": [...] } }` (unknown fields refused, so no key can be sent).
+  The proxy pushes it at start and after every CA rotation; one report per
+  organization, replaced by each push.
+- `GET /api/v1/llm-proxy/registration` (user session) → `200`
+  `LlmProxyRegistration` (the pushed fields plus `updated_at`), `404` when no
+  proxy registered. This is the authenticated fingerprint report a device
+  verifies the CA the proxy serves against.
+
 ### Authentication Examples
 
 - API Key: `Authorization: ApiKey <token>`

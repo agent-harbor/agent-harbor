@@ -2444,6 +2444,8 @@ impl Server {
                     put(handlers::vault_objects::put_object)
                         .get(handlers::vault_objects::get_object),
                 )
+                // Remote LLM proxy: open server only (`llm_proxy_routes`).
+                .merge(llm_proxy_routes())
         } else {
             api_routes
         };
@@ -3675,6 +3677,50 @@ fn start_imap_inbound_source(
     )
     .map_err(|e| ServerError::Internal(format!("inbound email IMAP source: {e}")))?;
     Ok(source.map(|(source, interval)| std::sync::Arc::new(source).spawn(interval).abort_handle()))
+}
+
+/// The remote LLM proxy routes, relative to `/api/v1` (specs/Remote-LLM-Proxy.md,
+/// milestone M3): device tokens, device revocation, the proxy service token,
+/// introspection and the CA fingerprint report. Mounted on the open server
+/// only: a remote proxy serves one user's or one team's devices; hosted
+/// multi-tenant proxying is a non-goal. `tokens/introspect` (POST) and
+/// `registration` (PUT) authenticate a proxy service token themselves and are
+/// tenant-exempt (`middleware::tenant::is_llm_proxy_service_request`). Built in
+/// a function of its own, like [`inbound_email_routes`], so its router
+/// temporaries do not enlarge `build_app`'s frame, which debug builds keep
+/// close to a test thread's stack size.
+#[inline(never)]
+fn llm_proxy_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/llm-proxy/device-tokens",
+            post(handlers::llm_proxy::issue_device_token),
+        )
+        .route(
+            "/llm-proxy/service-tokens",
+            post(handlers::llm_proxy::issue_service_token),
+        )
+        .route("/llm-proxy/tokens", get(handlers::llm_proxy::list_tokens))
+        .route(
+            "/llm-proxy/tokens/introspect",
+            post(handlers::llm_proxy::introspect),
+        )
+        .route(
+            "/llm-proxy/tokens/:token_id",
+            axum::routing::delete(handlers::llm_proxy::revoke_token),
+        )
+        .route(
+            "/llm-proxy/devices/:device_id/revoke",
+            post(handlers::llm_proxy::revoke_device),
+        )
+        .route(
+            "/llm-proxy/devices/:device_id/allow",
+            post(handlers::llm_proxy::allow_device),
+        )
+        .route(
+            "/llm-proxy/registration",
+            get(handlers::llm_proxy::get_registration).put(handlers::llm_proxy::put_registration),
+        )
 }
 
 /// The inbound-email routes, relative to `/api/v1`. Built in a function of
