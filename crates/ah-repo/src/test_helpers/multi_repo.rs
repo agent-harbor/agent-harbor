@@ -266,7 +266,9 @@ impl WorkspaceFixture {
     /// Run `git -C dir <args>` with the fixture's isolated configuration and
     /// return its trimmed stdout.
     pub fn git(&self, dir: &Path, args: &[&str]) -> Result<String, FixtureError> {
-        let output = std::process::Command::new("git")
+        let mut command = std::process::Command::new("git");
+        super::isolate_from_ambient_repository(&mut command);
+        let output = command
             .arg("-C")
             .arg(dir)
             .args(args)
