@@ -19,15 +19,65 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# These jobs run on the EPHEMERAL Incus runners, not the persistent bare-metal
+# ones, and that is load-bearing.
+#
+# The bare-metal runners are systemd services whose sandbox sets
+# `CapabilityBoundingSet=CAP_SYS_ADMIN`. Restricting the bounding set to that
+# one capability strips the DAC bypass root normally relies on, so the setuid
+# `fusermount3` cannot open what it needs and the mount fails with EACCES —
+# everywhere, so relocating the mountpoint does not help. These jobs failed at
+# their first mount while the identical harness passed by hand on the same
+# machine. It was not sudo (that user has NOPASSWD: ALL), not
+# `user_allow_other`, and not `ProtectSystem` (with the rest of the sandbox in
+# place, `ProtectSystem=no` fails too). Adding `CAP_DAC_READ_SEARCH` to the
+# bounding set fixes it, but that is host configuration.
+#
+# The ephemeral guests have none of that hardening: the in-guest runner service
+# is `User=runner` with no ProtectSystem/PrivateTmp/ProtectHome, `/dev/fuse` is
+# present, `fusermount3` is setuid root, and `runner` has passwordless sudo.
+# Measured on the vmh-linux-runner image, the runner user can mount FUSE; the
+# one thing missing is `user_allow_other` in /etc/fuse.conf, which the
+# prerequisite step below adds with that sudo. (Enabling it in the image recipe
+# would be the better long-term home.)
+#
+# The old `bare-metal` comment claimed FUSE "is not possible in an ephemeral
+# container". That is disproven — it is the only place it IS possible today.
+#
+# See issues/2026-10-12-fuse-mounts-are-impossible-inside-the-systemd-runners-sandbox.md
 jobs:
   fuse-harness:
     name: FUSE harness
-    # `bare-metal`: FUSE kernel mounts via sudo modprobe/mknod are not possible in an ephemeral container. (Was `microvm`, served by no agent-harbor runner.)
-    runs-on: [self-hosted, linux, x64, bare-metal]
-    timeout-minutes: 60
+    # `ephemeral`: the only runner class where FUSE can mount (see header).
+    runs-on: [self-hosted, linux, x64, ephemeral]
+    timeout-minutes: 180
 
     steps:
-      - uses: actions/checkout@v5
+      # The workspace has a private `platform` submodule, and `cargo` refuses to
+      # load the workspace manifest without it:
+      #   error: failed to load manifest for dependency `ah-platform-api`
+      #   failed to read .../platform/crates/ah-platform-api/Cargo.toml
+      # A plain checkout therefore cannot even build the FUSE host. Same
+      # short-lived, read-scoped app token ci.yml uses.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -36,6 +86,13 @@ jobs:
           trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
+
+      # Adds `user_allow_other` to /etc/fuse.conf with the runner's passwordless
+      # sudo, then proves this runner can actually mount FUSE as this user
+      # before any harness tries. The last check is a real mount, so a runner
+      # that cannot mount fails here with one line instead of inside a harness.
+      - name: Provide and check FUSE prerequisites
+        run: ./scripts/check-fuse-prereqs.sh --provision
 
       - name: Build AgentHarborFS FUSE binaries
         run: |
@@ -78,18 +135,80 @@ jobs:
           SKIP_FUSE_BUILD: 1
           SKIP_CONTROL_CLI_BUILD: 1
 
+      # Every harness above writes its diagnostics to logs/<harness>-<ts>/ and
+      # prints only a one-line summary to stdout. Without this, a failing job
+      # shows "Recipe `test-fuse-mount-cycle` failed with exit code 1" and
+      # nothing about the mount that actually failed — the `pjdfstest` job below
+      # already uploads its logs for exactly this reason.
+      - name: Upload FUSE harness logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuse-harness-logs
+          path: logs/
+          if-no-files-found: warn
+
+  # MANUAL ONLY (`workflow_dispatch`), unlike `fuse-harness` above.
+  #
+  # pjdfstest does not pass on either runner class today, for two different
+  # reasons, and only the first is understood.
+  #
+  # The bare-metal runners cannot mount FUSE at all: their sandbox sets
+  # `CapabilityBoundingSet=CAP_SYS_ADMIN`, which strips the DAC bypass the
+  # setuid fusermount3 needs. Isolated and measured; one token of host config
+  # (`CAP_DAC_READ_SEARCH`) fixes it.
+  #
+  # On an ephemeral runner the suite runs — all 237 files / 8784 tests — but
+  # ~33 programs fail against the baseline. The cause is one root failure with a
+  # large cascade: pjdfstest creates device nodes as fixtures, and Incus's
+  # `security.syscalls.intercept.mknod` only permits a whitelist of safe devices
+  # (null, zero, full, random, urandom, tty). `mknod c 1 2` is refused with
+  # EPERM, and every later assertion against the node that was never created
+  # reports ENOENT — 337 mknod EPERMs and 1127 ENOENTs out of 1817 failures.
+  #
+  # Making the instances privileged fixes it (measured: arbitrary mknod works
+  # there, and memory/cpu/disk containment is unaffected), which is the
+  # recommendation in the issue below. Until that lands, this stays manual.
+  #
+  # So it stays dispatch-only rather than reporting red on every pull request.
+  # See issues/2026-10-12-pjdfstest-has-no-runner-class-it-can-pass-on.md.
   pjdfstest:
     name: pjdfstest suite
-    needs: fuse-harness
-    # `bare-metal`: FUSE kernel mounts via sudo modprobe/mknod are not possible in an ephemeral container. (Was `microvm`, served by no agent-harbor runner.)
-    runs-on: [self-hosted, linux, x64, bare-metal]
-    timeout-minutes: 90
+    if: github.event_name == 'workflow_dispatch'
+    # `ephemeral`: the only class where FUSE mounts; see the note above for why
+    # that is necessary but not sufficient here.
+    runs-on: [self-hosted, linux, x64, ephemeral]
+    timeout-minutes: 180
 
     steps:
       - name: Test passwordless `sudo`
         run: sudo true
 
-      - uses: actions/checkout@v5
+      # The workspace has a private `platform` submodule, and `cargo` refuses to
+      # load the workspace manifest without it:
+      #   error: failed to load manifest for dependency `ah-platform-api`
+      #   failed to read .../platform/crates/ah-platform-api/Cargo.toml
+      # A plain checkout therefore cannot even build the FUSE host. Same
+      # short-lived, read-scoped app token ci.yml uses.
+      - name: Generate token for internal submodules
+        id: submodule-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: |
+            agent-harbor
+            agent-harbor-public
+            platform
+          permission-contents: read
+
+      - name: Checkout code with internal submodules
+        uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          token: ${{ steps.submodule-token.outputs.token }}
+          persist-credentials: false
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev
@@ -99,13 +218,24 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
+      # Adds `user_allow_other` to /etc/fuse.conf with the runner's passwordless
+      # sudo, then proves this runner can actually mount FUSE as this user
+      # before any harness tries. The last check is a real mount, so a runner
+      # that cannot mount fails here with one line instead of inside a harness.
+      - name: Provide and check FUSE prerequisites
+        run: ./scripts/check-fuse-prereqs.sh --provision
+
       - name: Build FUSE test binaries
         run: just build-fuse-test-binaries
 
       - name: Run full pjdfstest suite
         run: SKIP_FUSE_BUILD=1 just test-pjdfstest-full
 
+      # `if: always()`: this step existed to make a failing suite diagnosable and
+      # then did not run when the suite failed, so "Upload pjdfstest logs" had no
+      # path and failed too. Exactly backwards.
       - name: Capture pjdfstest logs path
+        if: always()
         run: |
           LOG_DIR=$(ls -td logs/pjdfstest-full-* 2>/dev/null | head -n 1 || true)
           if [ -z "$LOG_DIR" ]; then

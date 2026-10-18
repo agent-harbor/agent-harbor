@@ -14,6 +14,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 
+# `fusermount3` must come from NixOS's setuid wrapper directory. The plain store
+# binary is `-r-xr-xr-x` and cannot escalate, so an unprivileged mount through it
+# dies with "fusermount3: mount failed: Permission denied" — which is what broke
+# the `fuse-harness` CI job while the same harness passed on a developer shell
+# whose PATH happened to list /run/wrappers/bin first. The fuse host execs
+# `fusermount3` from the PATH it inherits from this script, so prepending here
+# fixes the host's lookup too.
+# shellcheck source=scripts/lib/suid-wrappers-path.sh
+source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
+
 is_mounted() {
   mountpoint -q "$mountpoint" 2>/dev/null
 }
@@ -176,9 +186,30 @@ attempt_mount() {
 
 if ! attempt_mount "$ALLOW_OTHER"; then
   if [ "$ALLOW_OTHER" = "1" ] && [ "$FALLBACK_ALLOW_OTHER" = "1" ]; then
-    echo "Retrying mount without --allow-other (user_allow_other likely missing on this runner)..." >&2
+    echo "Retrying mount without --allow-other (user_allow_other may be missing on this runner)..." >&2
     attempt_mount "0" || {
       echo "Mount failed even without --allow-other" >&2
+      # The earlier message blames user_allow_other, but a mount that fails
+      # BOTH ways is usually not about that option at all. The common cause is
+      # a non-setuid fusermount3: /etc/fuse.conf can be perfect and the mount
+      # will still return EPERM.
+      echo "" >&2
+      echo "Diagnostics:" >&2
+      echo "  fusermount3 in use: $(command -v fusermount3 2>/dev/null || echo '<not found>')" >&2
+      if command -v fusermount3 >/dev/null 2>&1; then
+        echo "  permissions:        $(ls -l "$(command -v fusermount3)" 2>/dev/null)" >&2
+        case "$(command -v fusermount3)" in
+        /run/wrappers/bin/*) ;;
+        *)
+          if [ -e /run/wrappers/bin/fusermount3 ]; then
+            echo "  NOTE: /run/wrappers/bin/fusermount3 exists but is not the one on PATH." >&2
+            echo "        Only the setuid wrapper can mount as a non-root user." >&2
+          fi
+          ;;
+        esac
+      fi
+      echo "  /etc/fuse.conf:     $(tr '\n' ' ' </etc/fuse.conf 2>/dev/null || echo '<absent>')" >&2
+      echo "  /dev/fuse:          $(ls -l /dev/fuse 2>/dev/null || echo '<absent>')" >&2
       exit 1
     }
   else

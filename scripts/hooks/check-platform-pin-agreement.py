@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Refuse a commit whose platform pin disagrees with itself.
 
-The `platform` revision is written in five places, and `scripts/nix-override-
+The `platform` revision is written in six places, and `scripts/nix-override-
 shim.sh` refuses to build unless they agree -- the override's whole point is
 one immutable identity:
 
@@ -13,6 +13,18 @@ one immutable identity:
      `tests/devops_modules_ci_contract.py`
   4. and 5. `PLATFORM_REV` / `PLATFORM_NAR` / `PLATFORM_LAST_MODIFIED` in the
      two `PLATFORM_IDENTITY_ORACLES` that contract parses
+  6. OT8's two identity sentences in `milestones/Org-Team.milestones.org` --
+     `reviewed platform commit =<rev>=.` and `reviewed platform lock NAR
+     =<nar>= with lastModified =<lastModified>=.` -- which
+     `tests/ah_migrate_reproducibility_contract.py` asserts separately
+
+The sixth was missing from this list and from the checks, and that is exactly
+how it drifted: the gitlink moved five times (5316eb413 -> 8c2e165 ->
+6f57659 -> 1abbc5a1 -> 4cd5d48 -> 8ad881e97) while every guarded place
+followed and this record stayed on 5316eb413, turning `Build package |
+x86_64-linux` red with a message about an OT8 identity that named no bump and
+no author. A guard that covers five of six places reports green on a tree the
+build rejects, which is worse than no guard at the sixth.
 
 `tests/devops_modules_ci_contract.py` already proves this in CI, which is the
 problem: a bump of the gitlink alone passes every local hook and turns `lint`
@@ -42,6 +54,18 @@ CONTRACT = ROOT / "tests" / "devops_modules_ci_contract.py"
 ORACLES = (
     ROOT / "tests" / "ah_migrate_reproducibility_contract.py",
     ROOT / "tests" / "nix_flake_output_contract.py",
+)
+OT8_MILESTONE = ROOT / "milestones" / "Org-Team.milestones.org"
+# The exact sentence ah_migrate_reproducibility_contract.py counts. Keeping the
+# spelling identical (including the trailing period) is the point: this hook
+# must fail for precisely the strings that contract fails for, never a near
+# miss that reads the same to a human.
+# OT8 records the identity twice, and both drifted: the revision, and the
+# lock's NAR plus lastModified. Guarding only the first would have let the
+# second fail the build on its own.
+OT8_SENTENCES = (
+    "reviewed platform commit ={rev}=.",
+    "reviewed platform lock NAR ={nar}= with lastModified ={lastModified}=.",
 )
 
 
@@ -121,13 +145,31 @@ def main() -> int:
             if got != want:
                 problems.append(f"{oracle.name}: {name} is {got}, expected {want}")
 
+    # The sixth place. The contract requires exactly one occurrence, so a
+    # stale copy left behind next to a fresh one fails there and must fail
+    # here too -- hence a count, not a substring test.
+    if OT8_MILESTONE.exists():
+        milestone = OT8_MILESTONE.read_text(encoding="utf-8")
+        for sentence in OT8_SENTENCES:
+            wanted = sentence.format(
+                rev=expected["rev"],
+                nar=expected["narHash"],
+                lastModified=expected["lastModified"],
+            )
+            seen = milestone.count(wanted)
+            if seen != 1:
+                problems.append(
+                    f"{OT8_MILESTONE.name}: expected exactly 1 occurrence of "
+                    f"{wanted!r}, found {seen}"
+                )
+
     if not problems:
         return 0
     print("platform pin disagrees with itself:", file=sys.stderr)
     for problem in problems:
         print(f"  - {problem}", file=sys.stderr)
     print(
-        "\nAll five must name one revision (see this hook's docstring).\n"
+        "\nAll six must name one revision (see this hook's docstring).\n"
         f"  nix flake prefetch github:agent-harbor/platform/{link} --json",
         file=sys.stderr,
     )

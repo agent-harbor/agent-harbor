@@ -2,6 +2,13 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Unmounting needs the setuid fusermount3 for the same reason mounting does: on
+# NixOS the plain store binary is 0555 and cannot escalate, so a PATH without
+# /run/wrappers/bin first fails with EPERM.
+# shellcheck source=scripts/lib/suid-wrappers-path.sh
+source "$SCRIPT_DIR/lib/suid-wrappers-path.sh"
+
 mountpoint="$1"
 
 is_mounted() {
