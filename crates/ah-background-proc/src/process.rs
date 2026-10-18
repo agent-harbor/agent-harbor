@@ -51,7 +51,7 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use uuid::Uuid;
 
 use crate::snapshot::PtySnapshot;
@@ -131,8 +131,20 @@ pub struct BackgroundProcess {
     /// Human-readable name or command description.
     pub name: String,
 
-    /// Timestamp when the process was registered with the manager.
+    /// Timestamp when the process was registered with the manager, or last
+    /// interacted with ([`Self::refresh_timeout`]) — the monotonic anchor of
+    /// its auto-termination deadline.
     pub created_at: Instant,
+
+    /// The same anchor on the wall clock. The auto-termination deadline is a
+    /// **wall-clock** deadline (`specs/Agent-Anti-Halting.md` § "Cleanup
+    /// Safety Guarantees" item 4): on macOS [`Instant`] does not advance while
+    /// the machine sleeps, so a monotonic deadline alone would let a
+    /// taken-over process outlive its timeout by however long the lid was
+    /// closed. The monotonic anchor is kept beside it so a wall clock set
+    /// backwards cannot postpone the deadline either: the process expires when
+    /// **either** clock says the timeout has passed.
+    pub wall_clock_anchor: SystemTime,
 
     /// Maximum duration the process can remain in the background before
     /// being considered expired and eligible for cleanup.
@@ -178,6 +190,7 @@ impl BackgroundProcess {
             pid,
             name,
             created_at: Instant::now(),
+            wall_clock_anchor: SystemTime::now(),
             timeout,
             status: ProcessStatus::Running,
             last_snapshot: None,
@@ -201,6 +214,7 @@ impl BackgroundProcess {
             pid,
             name,
             created_at: Instant::now(),
+            wall_clock_anchor: SystemTime::now(),
             timeout,
             status: ProcessStatus::Running,
             last_snapshot: None,
@@ -211,9 +225,11 @@ impl BackgroundProcess {
     ///
     /// Expired processes are eligible for cleanup by the manager's
     /// `cleanup_expired` method.
+    /// The deadline is wall-clock: time the machine spent asleep counts (see
+    /// [`Self::wall_clock_anchor`]).
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        self.created_at.elapsed() > self.timeout
+        self.elapsed_toward_timeout() > self.timeout
     }
 
     /// Returns the duration remaining before the process times out.
@@ -221,8 +237,20 @@ impl BackgroundProcess {
     /// Returns `Duration::ZERO` if the process has already expired.
     #[must_use]
     pub fn time_remaining(&self) -> Duration {
-        let elapsed = self.created_at.elapsed();
-        self.timeout.saturating_sub(elapsed)
+        self.timeout.saturating_sub(self.elapsed_toward_timeout())
+    }
+
+    /// How much of the timeout has elapsed: the larger of the monotonic and
+    /// the wall-clock time since the anchor, so sleep counts (wall clock) and
+    /// a clock set backwards does not (monotonic).
+    fn elapsed_toward_timeout(&self) -> Duration {
+        let monotonic = self.created_at.elapsed();
+        // A wall clock set backwards past the anchor reads as no time elapsed;
+        // the monotonic reading then decides.
+        let wall = SystemTime::now()
+            .duration_since(self.wall_clock_anchor)
+            .unwrap_or(Duration::ZERO);
+        monotonic.max(wall)
     }
 
     /// Returns the time since the process was registered.
@@ -255,6 +283,7 @@ impl BackgroundProcess {
     /// considered expired yet.
     pub fn refresh_timeout(&mut self) {
         self.created_at = Instant::now();
+        self.wall_clock_anchor = SystemTime::now();
     }
 }
 
@@ -307,6 +336,41 @@ mod tests {
         // Refresh should reset the timeout
         process.refresh_timeout();
         assert!(!process.is_expired());
+    }
+
+    /// The deadline is wall-clock: time that passed on the wall clock but not
+    /// on the monotonic clock (macOS sleep) still expires the process, and a
+    /// wall clock set backwards does not postpone a monotonic expiry.
+    #[test]
+    fn test_expiry_counts_wall_clock_time() {
+        let mut process =
+            BackgroundProcess::new(1, "slept through".to_string(), Duration::from_secs(60));
+        assert!(!process.is_expired());
+        // The machine slept for two minutes: the wall clock moved, the
+        // monotonic clock did not.
+        process.wall_clock_anchor = SystemTime::now() - Duration::from_secs(120);
+        assert!(process.is_expired(), "sleep time counts toward the timeout");
+        assert_eq!(process.time_remaining(), Duration::ZERO);
+
+        // A wall clock set backwards (anchor in the future) leaves the
+        // monotonic reading in charge.
+        let mut process =
+            BackgroundProcess::new(2, "clock set back".to_string(), Duration::from_millis(1));
+        process.wall_clock_anchor = SystemTime::now() + Duration::from_secs(3600);
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(
+            process.is_expired(),
+            "a backwards wall clock does not postpone expiry"
+        );
+
+        // Interaction re-anchors both clocks.
+        let mut process = BackgroundProcess::new(3, "touched".to_string(), Duration::from_secs(60));
+        process.wall_clock_anchor = SystemTime::now() - Duration::from_secs(120);
+        process.refresh_timeout();
+        assert!(
+            !process.is_expired(),
+            "interaction resets the wall-clock anchor too"
+        );
     }
 
     /// Test process status transitions

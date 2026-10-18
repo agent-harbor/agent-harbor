@@ -113,6 +113,9 @@ optional = true
 [dependencies.ah-acp-bridge]
 path = "../ah-acp-bridge"
 
+[dependencies.ah-background-proc]
+path = "../ah-background-proc"
+
 [dependencies.ah-cmdtrace-allowlist]
 path = "../ah-cmdtrace-allowlist"
 

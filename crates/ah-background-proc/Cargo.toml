@@ -16,12 +16,18 @@ default = []
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 uuid = { workspace = true }
+vt100 = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
+ah-proc-contain = { workspace = true }
 libc = { workspace = true }
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "signal", "process", "term"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+ah-test-process-tree = { workspace = true }

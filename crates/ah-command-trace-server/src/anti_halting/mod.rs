@@ -68,8 +68,8 @@ mod process_timeouts;
 
 pub use config::{
     AntiHaltingConfig, AntiHaltingSettings, DEFAULT_EVIDENCE_DIR, DiagnosticDepth,
-    DiagnosticsConfig, EngineTuning, NoticeLevel, OutputGuardSettings, SettingsNotice,
-    TimeoutSettings, settings_notices,
+    DiagnosticsConfig, EngineTuning, InteractiveBackgroundSettings, NoticeLevel,
+    OutputGuardSettings, SettingsNotice, TimeoutSettings, settings_notices,
 };
 pub use events::{
     AntiHaltingEvent, BroadcastEventEmitter, ChannelEventEmitter, EventEmitter,

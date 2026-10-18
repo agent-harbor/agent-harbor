@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1, M2, M3, M4, M5, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. Next on `m4`: M11 phase 2 (the `auto_background` takeover — replace `in_band_takeover_fallback` in `crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs`, which publishes in-band conclusions on the queue until then — plus `ah-proc-contain` handles on `BackgroundProcess` and session-end teardown), then phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI, whose commands then join the reminders' `follow_up`) → M12; execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
+  :next_steps: M1, M2, M3, M4, M5, M7, M8, M9, and M10 are completed; M11 phase 1 is done: `[anti_halting.process_timeouts]` is honoured (validated, file → `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` → `ah agent record --process-timeouts-mode`), each live command's delivery is resolved per command (`ProcessTimeouts::resolve` against the capability record of the agent and version the command reports, and the agent's own background reports, `AgentBackgroundLaunches`) and recorded on its conclusion, and `monitor` delivery's backoff reminders are published as `process.timeout`, each replacing the standing entry (`AgentEventQueue::supersede`) and saying so to every reader — `supersession: replacement` on the stream, "replaces event N: the same condition still holds" in the hook's and proxy note's header — so a reminder never reads as a retraction. M11 phase 2a is done: `ah-background-proc` attaches an `ah-proc-contain` `TreeContainment` to every taken-over command (`BackgroundProcessManager::take_over`) and terminates the whole tree — `setsid()` grandchildren included — on `cleanup_expired()` (a wall-clock deadline, checked by the live monitor's sampling tick), `terminate_all()`, `remove()`/`kill_taken_over()` and `Drop`, with the `SIGSTOP`→`SIGTERM`→`SIGKILL` sequence; it provides a `PtyScreenBuffer`-backed `TerminalSession` (snapshot) and `KeySequence` (send-keys, Ctrl-C proven against a real process) and renders the `[AH-ANTI-HALT]` block with synthetic exit 130 (the process's output quoted, control characters escaped); `[anti_halting.interactive_background]` is honoured; `in_band_takeover_fallback` is replaced by `LiveCommands::deliver_in_band`, which asks the manager first, drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end. **Phase 2b (pending) is the transport itself:** no `CommandTakeover` is installed yet, so every in-band conclusion still degrades to `monitor` delivery on the queue (phase 1's behaviour); `specs/Agent-Anti-Halting.md` § "Interactive Process Background Management" → "Implementation" records what each harness (Claude Code 2.1.272, Codex, Gemini CLI, opencode, Goose) waits for before its tool call completes. Next on `m4`: M11 phase 2b (a per-command Agent Harbor wrapper interposed on agent-spawned foreground commands, or a takeover in the shim's wait path, implementing `CommandTakeover`; then `test_process_timeouts_mode_selects_monitor_vs_auto_background` against a real waiting parent), then phase 3 (crash-recovery leases with `reap_orphaned_leases()` and the `ah agent pty-snapshot|send-keys|kill|list-background` CLI over a recorder control socket, whose commands then join the reminders' `follow_up`) → M12; execute M5 -> M6 -> M13 in parallel on Linux host `gpu-server-001` for full multi-platform coverage (M13 runs the engine's `LinuxBackend`, the M10 bridge and recorder tests on Linux; M5's proxy note composes with M9's fold of synthesized turns in `crates/llm-api-proxy/src/monitor_bootstrap.rs`).
   :last_updated: 2026-10-18
   :current_milestone: M11
   :executive_summary: Gives agents a default-deny push channel for substrate events, starting with the session-finished and session-slow signals a supervising agent cannot obtain by polling, and wiring the Anti-Halting Monitor, proxy first-response `ah agent monitor` bootstrap, `[anti_halting.process_timeouts]`, and crash-resilient process reaping across macOS and Linux.
@@ -2297,9 +2297,11 @@
 *** Deliverables
     M11 lands in three phases: phase 1 (configuration, per-command mode
     resolution, `monitor` delivery with backoff reminders — done), phase 2 (the
-    `auto_background` takeover and `ah-proc-contain` handles with session-end
-    teardown), phase 3 (crash-recovery leases and the `ah agent` background-process
-    CLI).
+    `auto_background` takeover — 2a: `ah-proc-contain` handles with
+    auto-termination and session-end teardown, the terminal, the
+    `[AH-ANTI-HALT]` block and the monitor's takeover seam, done; 2b: the
+    transport that detaches a hung command from the agent's tool call, pending),
+    phase 3 (crash-recovery leases and the `ah agent` background-process CLI).
 
     - [X] `[anti_halting.process_timeouts]` configuration (`mode = "auto" | "monitor" | "auto_background"`,
       `initial_timeout`, `backoff_multiplier`, `max_notification_interval`)
@@ -2388,12 +2390,58 @@
       agent but not to a version (neither reports one to the recorder), so the
       takeover needs their verified versions first; and a background report that
       arrives after the conclusion (a late Ctrl+B) cannot undo a takeover already
-      made
-    - [ ] Attach an `ah-proc-contain` containment handle to each
+      made.
+      **Phase 2a done; phase 2b (the transport) pending — so left unticked.**
+      Phase 2a replaced `in_band_takeover_fallback` with
+      `LiveCommands::deliver_in_band`: it asks the session's
+      `BackgroundProcessManager` whether it would accept another tree
+      (`ensure_can_take_over`: `[anti_halting.interactive_background]` enabled,
+      below `max_concurrent`) **before** anything is detached, builds the
+      `[AH-ANTI-HALT]` block (`ah_background_proc::AntiHaltBlock`: command, id,
+      pid, the classification's taxonomy name, the interaction commands, the
+      `ah_hang_diag::remediation` alternatives, `SYNTHETIC_EXIT_CODE` 130; the
+      process's output quoted with `| `, control characters escaped, none of
+      Codex's or Gemini CLI's sandbox-denial keywords in the fixed wording),
+      hands the command to a `CommandTakeover` transport and adopts the
+      surviving tree (named by its command) into the manager; with no
+      transport, a refusal or a failed transport it degrades to `monitor` queue
+      delivery, so the agent's call never hangs. **Phase 2b builds the
+      transport** — nothing yet detaches a command from the agent's tool call
+      (the agent runs `bash -c <cmd>` on its own pipes or output file, the shim
+      only observing), so no `CommandTakeover` is installed and every in-band
+      conclusion still degrades to the queue, exactly phase 1's behaviour.
+      What each harness waits for before its tool call completes — and so what
+      the transport must do (the agent's child exits normally with 130; a
+      supervising process stays between the agent and the kept tree; the tree
+      leaves the shell's group and session and moves fds 0/1/2 onto a
+      recorder-owned PTY) — is recorded with sources and versions in
+      `specs/Agent-Anti-Halting.md` § "Interactive Process Background
+      Management" → "Implementation"
+    - [X] Attach an `ah-proc-contain` containment handle to each
       `BackgroundProcess` in `ah-background-proc` so `cleanup_expired()` and
       session teardown (`BackgroundProcessManager::terminate_all()` / `Drop`)
       terminate the entire OS process tree of every taken-over command when it
-      expires or when the session ends
+      expires or when the session ends — done (phase 2a):
+      `BackgroundProcessManager::take_over` attaches a `TreeContainment` (macOS
+      `ah_proc_contain::ProcessTreeContainedProcess`, Linux identity-pinned
+      `walk` termination; never a bare pid) over the whole tree;
+      `cleanup_expired()`, `terminate_all()`, `kill_taken_over()`, `remove()`
+      and `Drop` run the `SIGSTOP`-freeze → `SIGTERM` → `SIGKILL` sequence,
+      reaching `setsid()` grandchildren the `killpg` a group signal would miss.
+      The auto-termination deadline is wall-clock (`BackgroundProcess` expires
+      when either the wall clock or the monotonic clock says the timeout has
+      passed, so macOS sleep counts and a clock set back does not postpone it),
+      and the live monitor's sampling tick is its watchdog (`LiveCommands::check`
+      calls `cleanup_expired()`); the live monitor calls `terminate_all()` at
+      session end (`LiveCommands::finish`), and dropping the monitor task drops
+      the manager, whose `Drop` terminates whatever is left (a recorder killed
+      with `SIGKILL` is phase 3's lease reaping).
+      `[anti_halting.interactive_background]` (`enabled`, `timeout`,
+      `max_concurrent`, `show_alternatives`; durations need a unit, unknown keys
+      reported) is honoured as the manager's `ManagerConfig`, and M10's "set but
+      not honoured" notice for it is gone (`[anti_halting.process_grouping]`'s
+      Linux cgroup/pidfd and Windows Job-Object keys remain Agent Notification
+      Channel M13)
     - [ ] Persist crash-recovery process leases (`~/.agent-harbor/run/leases/<session_id>.json`
       storing the owning Agent Harbor `(pid, start_time)`, Linux `cgroup_paths`,
       and `tracked_members: Vec<(pid, start_time)>`) combined with OS-level
@@ -2407,8 +2455,14 @@
 
 *** Verification
     - test_name: test_process_timeouts_mode_selects_monitor_vs_auto_background
-      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode). Phase 2 writes it, for the `auto_background` takeover; the selection half is phase 1's `test_process_timeouts_resolve_the_delivery_and_monitor_publishes` (passing), whose matrix it extends with the takeover's synthetic exit code and `[AH-ANTI-HALT]` output
+      description: With process_timeouts.mode configured or resolved from the agent capability model, a non-terminating command either publishes Class 1 process-timeout events to `ah agent monitor` (`monitor` mode) or detaches into BackgroundProcessManager with synthetic exit code 130 and `[AH-ANTI-HALT]` tool output (`auto_background` mode). Written with phase 2b's transport, against a real command whose waiting parent (a stand-in harness) is released with exit 130 and the block while the command's tree keeps running, taken over. Pending on phase 2b: phase 1's `test_process_timeouts_resolve_the_delivery_and_monitor_publishes` covers the selection, and phase 2a's `test_auto_background_block_and_containment_without_a_transport` the block and the containment — neither detaches anything
       status: pending
+      file: crates/ah-command-trace-server/src/anti_halting/tests.rs
+
+    - test_name: test_auto_background_block_and_containment_without_a_transport
+      description: Phase 2a, the parts of `auto_background` that exist before the transport. A command resolved to `monitor` (a real scripted monitor) publishes exactly one class-1 `stall.concluded` to a real queue and takes nothing over; for one resolved to `auto_background`, the `[AH-ANTI-HALT]` block is rendered with `Exit code: 130 (synthetic - process backgrounded)`, the pid, classification and confidence and the `ah agent pty-snapshot|send-keys|kill <id>` commands, and a real `sh` process tree handed to `BackgroundProcessManager::take_over` is managed and then reaped by `terminate_all()`; nothing but the monitor conclusion reaches the queue. Detaches nothing from a waiting parent (that is the pending selection test above)
+      status: passing
+      falsifying_mutation: Changing `ah_background_proc::SYNTHETIC_EXIT_CODE` 130 → 137: "the synthetic exit code is 130", left 137 right 130; the containment half is falsified by `test_session_end_terminates_all_taken_over_background_processes`'s mutations
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
     - test_name: test_process_timeouts_resolve_the_delivery_and_monitor_publishes
@@ -2547,9 +2601,39 @@
       file: crates/ah-command-trace-server/src/anti_halting/tests.rs
 
     - test_name: test_session_end_terminates_all_taken_over_background_processes
-      description: A process tree taken over by `auto_background` (which returned synthetic exit code 130 to the agent) is automatically terminated via `ah-proc-contain` — including `setsid()` grandchildren — when `cleanup_expired()` fires or when the session ends (`terminate_all` / `Drop`)
-      status: pending
+      description: A process tree taken over by `auto_background` (which returned synthetic exit code 130 to the agent) is automatically terminated via `ah-proc-contain` — including `setsid()` grandchildren — when `cleanup_expired()` fires or when the session ends (`terminate_all` / `Drop`). Real processes under an `ah-test-process-tree`: a `perl`(root) → `perl`(P2) → `perl`(G, `setsid` + `SIGTERM`-ignored) tree is proven (via `ps -o pgid=`) to have a leaf that escaped the process group, then taken over; the whole tree — the escapee leaf included — is terminated at `cleanup_expired()`, at `terminate_all()`, and on `Drop`
+      status: passing
+      falsifying_mutation: `TakenOver::terminate` doing only map removal (returning `Vec::new()` instead of `self.containment.terminate(...)`): "the taken-over tree rooted at 44691 was not terminated (members [44693, 44692, 44691])" in the `cleanup_expired()` phase (re-performed in review); separately, terminating by process group only (`kill(-getpgid(root), SIGKILL)` in the macOS `TreeContainment::terminate`): root and child died but the `setsid()` leaf survived ("post-terminate pid 46108 … terminated=false"), failing the same assertion
       file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it
+      description: The live monitor's in-band path with a `CommandTakeover` test double that reports a real, already-running `sh` tree as detached: an `auto_background` conclusion asks the transport exactly once with the command's pid and its rendered block (`COMMAND: /bin/sh -c 'sleep 100000'`, `CLASSIFICATION: interactive`, `Exit code: 130 (synthetic - process backgrounded)`), the tree is adopted under its command's name, nothing is published on the queue for the conclusion, the tree keeps running, and `LiveCommands::finish` terminates it
+      status: passing
+      falsifying_mutation: Dropping the session-end teardown in `LiveCommands::finish` (`let survivors: Vec<u32> = Vec::new()` instead of `self.background.terminate_all()`): "session end must terminate the taken-over tree (pid 97197)"; the test also caught the block naming the classification by its four-letter code (`CLASSIFICATION: INTR`), fixed in review to the taxonomy name
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_in_band_takeover_is_not_attempted_when_the_manager_would_refuse
+      description: With `[anti_halting.interactive_background] enabled = false`, and separately with `max_concurrent = 0`, the transport is never asked to detach anything (so the agent is never told a command ended that nobody would own), nothing is taken over, and the conclusion degrades to the queue
+      status: passing
+      falsifying_mutation: Skipping the pre-flight (`if false && !self.background_accepts_a_takeover(…)`): "disabled: the transport must not be asked to detach anything"
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick
+      description: With `[anti_halting.interactive_background] timeout = 200ms`, a real taken-over tree survives a tick before its timeout and is terminated by the first live-monitor tick after it, while the session is still running
+      status: passing
+      falsifying_mutation: Removing the watchdog from `LiveCommands::check` (`if false && !self.background.is_empty()`): "the expired tree is no longer managed", left 1 right 0
+      file: crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs
+
+    - test_name: test_takeover_terminal_ctrl_c_interrupts_the_process
+      description: A real reader blocked on a PTY that is its session's controlling terminal, taken over with that PTY's `TerminalSession`, is shown waiting by the `vt100` snapshot and ended by `send_keys` with a Ctrl-C `KeySequence` (the line discipline's `SIGINT`), its read interrupted rather than satisfied; `test_takeover_terminal_snapshot_send_keys_and_kill` covers snapshot, text + Enter and kill
+      status: passing
+      falsifying_mutation: `KeySequence::to_bytes` writing nothing for Ctrl-C: "Ctrl-C must end the blocked reader (and so its root)"
+      file: crates/ah-background-proc/src/manager.rs
+
+    - test_name: test_interactive_background_settings_follow_the_spec
+      description: `[anti_halting.interactive_background]` loads with the spec's defaults (enabled, 5m, 10, alternatives shown) and its documented and dashed spellings, rides `to_monitor_config()` and becomes the manager's `ManagerConfig` (`enabled`, `default_timeout`, `max_processes`, `show_alternatives`); a bare-number timeout is refused
+      status: passing
+      file: crates/ah-command-trace-server/src/anti_halting/config.rs
 
     - test_name: test_crash_recovery_reaps_orphaned_taken_over_processes
       description: When the owning Agent Harbor process crashes (simulated dead owner `(pid, start_time)` in lease file) leaving behind a taken-over process tree and a reparented `setsid()` child tagged with `AH_SESSION_ID`, `reap_orphaned_leases()` on restart discovers and terminates both via `(pid, start_time)` lease seeds and OS-level environment/cgroup inspection without touching recycled PIDs

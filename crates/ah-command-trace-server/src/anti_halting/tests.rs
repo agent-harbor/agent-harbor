@@ -1292,7 +1292,8 @@ fn check_until_reminded(
 /// (M11): the delivery `[anti_halting.process_timeouts]` resolves for each
 /// command, recorded on its conclusion, and the `monitor` path publishing a
 /// class-1 event. The in-band (`auto_background`) takeover itself — synthetic
-/// exit code 130 and `[AH-ANTI-HALT]` in the tool result — is M11 phase 2.
+/// exit code 130 and `[AH-ANTI-HALT]` in the tool result — needs the M11
+/// phase-2b detachment transport.
 ///
 /// The resolution matrix: explicit `monitor` and `auto_background`; `auto`
 /// against the capability record's answer for a **foreground** command —
@@ -1718,5 +1719,248 @@ fn test_initial_timeout_paces_reminders_not_the_conclusion() {
         monitor.next_reminder_due(),
         Some(concluded_at + Duration::from_secs(3600)),
         "the first reminder is due initial_timeout after the conclusion"
+    );
+}
+
+/// Agent Notification Channel M11 phase 2a — the parts of `auto_background`
+/// that exist before the detachment transport (phase 2b).
+///
+/// Beside phase 1's resolution matrix
+/// ([`test_process_timeouts_resolve_the_delivery_and_monitor_publishes`]): a
+/// command resolved to `monitor` publishes one class-1 `stall.concluded` to the
+/// queue and takes nothing over, while for a command resolved to
+/// `auto_background` the `[AH-ANTI-HALT]` block a transport would return as its
+/// tool output is rendered (synthetic exit code 130, the interaction commands)
+/// and a real process tree handed to the
+/// [`ah_background_proc::BackgroundProcessManager`] is contained and reaped at
+/// session end.
+///
+/// This is **not** the milestone's
+/// `test_process_timeouts_mode_selects_monitor_vs_auto_background`: nothing
+/// here detaches a command from a parent waiting on it, because no transport
+/// can yet (`ah_agents`' `CommandTakeover` seam has no implementation until
+/// phase 2b). That test, which must show a real command's waiting parent
+/// released with exit 130 and the block while the tree keeps running, is
+/// written with the transport.
+///
+/// Unix-only: process-tree containment (and `ah-test-process-tree`) exist only
+/// there.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_auto_background_block_and_containment_without_a_transport() {
+    use ah_background_proc::{AntiHaltBlock, BackgroundProcessManager, SYNTHETIC_EXIT_CODE};
+    use ah_hang_diag::{LadderEvent, StallDelivery};
+    use ah_notification_routing::{LadderOutcome, NO_EVENT_SEEN, STALL_CONCLUDED};
+    use ah_test_process_tree::ProcessTree;
+
+    let mut log = TestLog::new("auto_background_block_and_containment_without_a_transport");
+
+    // --- The selection matrix: monitor vs auto_background. ---
+    let claude_code_verified = ForegroundDeliveryCapability {
+        acts_during_foreground_command: false,
+        basis: "claude_code 2.1.272: its Monitor output waits for a foreground tool call".into(),
+    };
+    let acts_during_foreground = ForegroundDeliveryCapability {
+        acts_during_foreground_command: true,
+        basis: "a verified stream tool that reaches the agent during a foreground command".into(),
+    };
+    let foreground = CommandLaunch::Foreground;
+    let background = CommandLaunch::Background {
+        evidence: "the agent reported it left running".into(),
+    };
+    use ProcessTimeoutMode::{Auto, AutoBackground, Monitor};
+    let policy = |mode: ProcessTimeoutMode| {
+        ProcessTimeoutSettings {
+            mode,
+            ..ProcessTimeoutSettings::default()
+        }
+        .validated()
+        .0
+    };
+    let cases: [(
+        ProcessTimeoutMode,
+        &CommandLaunch,
+        &ForegroundDeliveryCapability,
+        StallDelivery,
+    ); 6] = [
+        (
+            Monitor,
+            &foreground,
+            &claude_code_verified,
+            StallDelivery::Monitor,
+        ),
+        (
+            AutoBackground,
+            &foreground,
+            &claude_code_verified,
+            StallDelivery::InBand,
+        ),
+        (
+            Auto,
+            &foreground,
+            &claude_code_verified,
+            StallDelivery::InBand,
+        ),
+        (
+            Auto,
+            &foreground,
+            &acts_during_foreground,
+            StallDelivery::Monitor,
+        ),
+        (
+            AutoBackground,
+            &background,
+            &claude_code_verified,
+            StallDelivery::Monitor,
+        ),
+        (
+            Auto,
+            &background,
+            &claude_code_verified,
+            StallDelivery::Monitor,
+        ),
+    ];
+    for (mode, launch, capability, expected) in cases {
+        let resolved = policy(mode).resolve(launch, capability);
+        log.line(format!("{mode} × {launch:?}: {resolved:?}"));
+        assert_eq!(
+            resolved.delivery, expected,
+            "mode {mode}, {launch:?}: {log}"
+        );
+    }
+
+    // --- The `monitor` half: one class-1 conclusion on a real queue, no takeover. ---
+    let queue = session_queue().await;
+    let evidence = tempfile::tempdir().expect("evidence dir");
+    let monitor_pid = 4_200_001;
+    let (mut monitor, mut ladder) =
+        process_timeout_monitor(monitor_pid, policy(Monitor), evidence.path());
+    monitor.set_stall_delivery(StallDelivery::Monitor);
+    monitor.start_command(monitor_pid, "pytest -x").expect("start");
+    std::thread::sleep(Duration::from_millis(20));
+    let monitor_conclusion = check_until_decided(&mut monitor, Duration::from_secs(10))
+        .last()
+        .and_then(|result| result.conclusion.clone())
+        .unwrap_or_else(|| panic!("the monitor command is concluded: {log}"));
+    assert_eq!(monitor_conclusion.delivery, StallDelivery::Monitor, "{log}");
+    let mut forwarded = Vec::new();
+    while let Ok(event) = ladder.try_recv() {
+        forwarded.push(event);
+    }
+    let concluded = forwarded
+        .iter()
+        .find_map(|event| match event {
+            LadderEvent::Concluded(conclusion) => Some(conclusion.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the conclusion is forwarded: {forwarded:?}"));
+    let outcome = queue
+        .channel
+        .observe(&LadderEvent::Concluded(concluded))
+        .await
+        .expect("observe");
+    assert!(
+        matches!(&outcome, LadderOutcome::Published(event)
+            if event.kind.as_str() == STALL_CONCLUDED),
+        "the monitor conclusion publishes to the queue: {outcome:?} {log}"
+    );
+
+    // --- The `auto_background` half: the [AH-ANTI-HALT] block (synthetic ---
+    // exit 130) and a real tree handed to the manager, contained and reaped. ---
+    let auto_resolved = policy(Auto).resolve(&foreground, &claude_code_verified);
+    assert_eq!(auto_resolved.delivery, StallDelivery::InBand, "{log}");
+    assert_eq!(auto_resolved.mode, AutoBackground, "{log}");
+
+    let mut tree = ProcessTree::new("mode_selects_auto_background");
+    let child = tree
+        .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
+        .expect("spawn a real foreground command");
+    let pid = child.id();
+
+    // The tool output a phase-2b transport returns to the agent.
+    let block = AntiHaltBlock {
+        command: "sh -c 'sleep 100000'".to_string(),
+        command_id: format!("cmd-{pid}"),
+        pid,
+        classification: "interactive".to_string(),
+        confidence: Some(0.95),
+        last_output: vec!["(waiting)".to_string()],
+        auto_terminate_in: Duration::from_secs(5 * 60),
+        alternatives: vec!["Run non-interactively: add --yes".to_string()],
+        show_alternatives: true,
+    };
+    let rendered = block.render();
+    log.line(&rendered);
+    assert_eq!(
+        SYNTHETIC_EXIT_CODE, 130,
+        "the synthetic exit code is 130: {log}"
+    );
+    assert!(rendered.starts_with("[AH-ANTI-HALT]"), "{log}");
+    assert!(
+        rendered.contains("Exit code: 130 (synthetic - process backgrounded)"),
+        "{log}"
+    );
+    assert!(rendered.contains(&format!("PID: {pid}")), "{log}");
+    assert!(
+        rendered.contains("CLASSIFICATION: interactive (confidence: 95%)"),
+        "{log}"
+    );
+    assert!(
+        rendered.contains(&format!("ah agent pty-snapshot cmd-{pid}")),
+        "{log}"
+    );
+    assert!(
+        rendered.contains(&format!("ah agent send-keys cmd-{pid}")),
+        "{log}"
+    );
+    assert!(
+        rendered.contains(&format!("ah agent kill cmd-{pid}")),
+        "{log}"
+    );
+
+    // Handed to the manager (as a transport's surviving tree would be), the
+    // real process keeps running, contained by it.
+    let mut manager = BackgroundProcessManager::default();
+    let id = manager
+        .take_over(pid, block.command.clone(), None)
+        .expect("take the hung tree over");
+    assert_eq!(manager.taken_over_count(), 1, "the tree is managed: {log}");
+    assert!(manager.is_taken_over(id), "{log}");
+
+    // Session end terminates the taken-over tree.
+    let survivors = manager.terminate_all();
+    assert!(
+        survivors.is_empty(),
+        "session end terminates it: {survivors:?} {log}"
+    );
+    let gone = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let alive = std::process::Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .map(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout);
+                    let s = s.trim();
+                    !(s.is_empty() || s.starts_with('Z'))
+                })
+                .unwrap_or(false);
+            if !alive || Instant::now() >= deadline {
+                break !alive;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    assert!(
+        gone,
+        "the taken-over process must be killed at session end: {log}"
+    );
+
+    // Nothing but the monitor conclusion ever reached the queue.
+    let events = queue.queue.read_from(PT_ORG, PT_SESSION, NO_EVENT_SEEN).await.expect("read");
+    assert_eq!(
+        events.len(),
+        1,
+        "only the monitor conclusion is on the queue: {events:#?} {log}"
     );
 }

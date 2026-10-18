@@ -1718,7 +1718,7 @@ From spec:
 
 ## Milestone 24: Interactive Background Management
 
-**Status**: Not Started
+**Status**: In Progress (the crate, manager, PTY snapshot/send-keys, auto-termination, process-tree containment, session-end teardown and the `[AH-ANTI-HALT]` agent-visible response landed with Agent Notification Channel M11 phase 2a; the block reaches an agent once M11 phase 2b's transport detaches a hung command from its tool call; the `ah agent` CLI and REST endpoints are M11 phase 3)
 
 **Target Crate**: `crates/ah-background-proc`
 
@@ -1728,15 +1728,15 @@ Implement PTY preservation for interactive processes.
 
 ### Deliverables
 
-- [ ] Create `ah-background-proc` crate with workspace membership
-- [ ] Define `BackgroundProcess` struct
-- [ ] Define `BackgroundProcessManager` with timeout cleanup
-- [ ] Implement PTY snapshot via recorder infrastructure
-- [ ] Implement `send_keys` (Enter, Ctrl-C, Ctrl-D, etc.)
-- [ ] Implement auto-termination on timeout
-- [ ] Implement CLI: `pty-snapshot`, `send-keys`, `kill`, `list-background`
-- [ ] Implement REST endpoints
-- [ ] Generate agent-visible response with instructions
+- [x] Create `ah-background-proc` crate with workspace membership
+- [x] Define `BackgroundProcess` struct
+- [x] Define `BackgroundProcessManager` with timeout cleanup — plus `take_over` (adopt a hung tree with an `ah-proc-contain` `TreeContainment`; `ensure_can_take_over` as the pre-flight), `terminate_all`, `kill_taken_over`, `remove` and `Drop`, running the `SIGSTOP`→`SIGTERM`→`SIGKILL` containment sequence
+- [x] Implement PTY snapshot — `pty_screen::TerminalSession` drives a `vt100` screen (the workspace's `vt100` fork the recorder uses) from the taken-over process's PTY master; `pty_snapshot(id)` renders it
+- [x] Implement `send_keys` (Enter, Ctrl-C, Ctrl-D, etc.) — `KeySequence` + `BackgroundProcessManager::send_keys`, resetting the auto-termination timer
+- [x] Implement auto-termination on timeout — `cleanup_expired()` with wall-clock deadlines (sleep counts; a clock set back does not postpone them) invokes the containment termination sequence, honouring `[anti_halting.interactive_background] timeout`; the live monitor's sampling tick is the watchdog
+- [ ] Implement CLI: `pty-snapshot`, `send-keys`, `kill`, `list-background` — Agent Notification Channel M11 phase 3
+- [ ] Implement REST endpoints — Agent Notification Channel M11 phase 3
+- [x] Generate agent-visible response with instructions — `AntiHaltBlock` renders the spec's `[AH-ANTI-HALT]` block (command/id/pid, classification, interaction commands, the process's last output quoted as data, auto-termination note, recommended alternatives, synthetic exit code 130); it is handed to the takeover transport, which is M11 phase 2b
 
 ### Key Source Files
 
@@ -1749,13 +1749,13 @@ Implement PTY preservation for interactive processes.
 
 ### Verification
 
-- [ ] `cargo test -p ah-background-proc test_register` — Process registered
-- [ ] `cargo test -p ah-background-proc test_snapshot` — PTY state captured
-- [ ] `cargo test -p ah-background-proc test_send_enter` — Enter key works
-- [ ] `cargo test -p ah-background-proc test_send_ctrl_c` — Ctrl-C terminates
-- [ ] `cargo test -p ah-background-proc test_auto_timeout` — Timeout cleanup
-- [ ] Integration: Background `cat`, send input, verify response
-- [ ] E2E: CLI commands work correctly
+- [x] `cargo test -p ah-background-proc test_register` — Process registered
+- [x] `cargo test -p ah-background-proc test_snapshot` — PTY state captured (`test_takeover_terminal_snapshot_send_keys_and_kill`: a real PTY-backed process's echoed input is rendered by the `vt100` snapshot)
+- [x] `cargo test -p ah-background-proc test_send_enter` — Enter key works (same test: `KeySequence::from_text("hello").enter()` reaches the process)
+- [x] `cargo test -p ah-background-proc test_send_ctrl_c` — Ctrl-C terminates (`keys::tests::test_send_ctrl_c` maps the key; `test_takeover_terminal_ctrl_c_interrupts_the_process` ends a real reader blocked on its controlling terminal through `send_keys`)
+- [x] `cargo test -p ah-background-proc test_auto_timeout` — Timeout cleanup (`test_session_end_terminates_all_taken_over_background_processes` terminates a real expired tree at `cleanup_expired()`; `process::tests::test_expiry_counts_wall_clock_time` the wall-clock deadline)
+- [x] Integration: Background a real process, send input, verify response — `test_takeover_terminal_snapshot_send_keys_and_kill`
+- [ ] E2E: CLI commands work correctly — Agent Notification Channel M11 phase 3
 
 ---
 
@@ -2121,8 +2121,8 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 - [x] Implement proxy first-response `ah agent monitor` bootstrap in `crates/llm-api-proxy/` (M9 of `2026-09-26-Agent-Notification-Channel.milestones.org`): `crates/llm-api-proxy/src/monitor_bootstrap.rs`, wired into the transparent-capture MITM (`raw-tls-mitm-launch --monitor-bootstrap`) and the managed proxy (`/prepare-session` `monitor_bootstrap`), resolved by `ah agent start` from the version-pinned `NotificationCapability` stream tier (Claude Code `Monitor`, 2.1.140–2.1.300), with own-monitor presence (`MonitorPresence`, read in the organization the spec names), the fold of the synthesized turn out of upstream requests, and the synthesized-turn audit ledger; a `Monitor` deferred behind tool search is bootstrapped from the version-pinned contract, only the session's own top-level conversation (pinned with `--session-id`, no sub-agent marker) can fire it, its first main-loop request decides, and the launch allows exactly the bound command under Claude Code's Bash permission rules. The record's `acts_during_foreground_command` (false for Claude Code) is the capability `[anti_halting.process_timeouts] mode = "auto"` resolves against
 - [x] Implement `[anti_halting.process_timeouts]` (`mode = "auto" | "monitor" | "auto_background"`, `initial_timeout`, `backoff_multiplier`, `max_notification_interval`) resolved against the third-party agent's version-pinned capability record — `ProcessTimeoutSettings` → `ProcessTimeouts` (`crates/ah-command-trace-server/src/anti_halting/process_timeouts.rs`; validated, the file layers then `AH_ANTI_HALTING_PROCESS_TIMEOUTS_*` then `ah agent record --process-timeouts-mode`), resolved per command by the live monitor (`ProcessTimeouts::resolve`) against the capability record of the agent and version the command reports (Claude Code's `AI_AGENT` tag) or the recorded agent's, and against whether the agent reported it left the command running in the background (`AgentBackgroundLaunches`), and recorded on each conclusion as its `StallDelivery` (Agent Notification Channel M11 phase 1)
 - [x] Wire `monitor` process-timeout delivery (periodic Class 1 notifications with exponential backoff on `ah agent monitor`) — each reminder a re-diagnosis published as `process.timeout`, replacing the standing entry (`AgentEventQueue::supersede`: one line per reminder for a live reader, only the latest for a late one), retracted at the command's end (Agent Notification Channel M11 phase 1)
-- [ ] Wire `auto_background` delivery (`ah-background-proc` detaching hung foreground commands with synthetic exit code `130` and `[AH-ANTI-HALT]` tool output) — Agent Notification Channel M11 phase 2; until then a conclusion resolved to `auto_background` records `InBand` and is published on the queue (`in_band_takeover_fallback`)
-- [ ] Attach `ah-proc-contain` handles to `BackgroundProcess`, terminate all taken-over processes on session end (`terminate_all()`), and persist crash-recovery process leases (`~/.agent-harbor/run/leases/<session_id>.json` + OS-level `AH_SESSION_ID` / cgroup inspection) so restarted Agent Harbor instances reap orphaned processes after a crash (`reap_orphaned_leases()`)
+- [ ] Wire `auto_background` delivery (`ah-background-proc` detaching hung foreground commands with synthetic exit code `130` and `[AH-ANTI-HALT]` tool output) — Agent Notification Channel M11 phase 2. **Phase 2a done:** `in_band_takeover_fallback` is replaced by `LiveCommands::deliver_in_band`, which asks the manager first (`ensure_can_take_over`), renders the `[AH-ANTI-HALT]` block (synthetic exit 130), drives a `CommandTakeover` transport, adopts the surviving tree and terminates it at session end, degrading to `monitor` queue delivery without one. **Phase 2b (pending)** builds the transport that detaches the command from the agent's tool call; until then no transport is installed and every in-band conclusion degrades to the queue. What each harness waits for is recorded in `specs/Agent-Anti-Halting.md` § "Interactive Process Background Management" → "Implementation"
+- [x] Attach `ah-proc-contain` handles to `BackgroundProcess` and terminate all taken-over processes on session end — done (M11 phase 2a): `BackgroundProcessManager::take_over` attaches a `TreeContainment` (macOS `ProcessTreeContainedProcess`; Linux `walk`) over the whole tree; `cleanup_expired()` (wall-clock deadline, the live monitor's tick as watchdog) / `terminate_all()` / `kill_taken_over()` / `remove()` / `Drop` run the `SIGSTOP`→`SIGTERM`→`SIGKILL` sequence (reaching `setsid()` grandchildren), the live monitor calls `terminate_all()` at session end, and `[anti_halting.interactive_background]` is honoured. **Crash-recovery process leases** (`~/.agent-harbor/run/leases/<session_id>.json` + OS-level `AH_SESSION_ID` / cgroup inspection, `reap_orphaned_leases()`) remain Agent Notification Channel M11 phase 3
 - [ ] Expose `ah-background-proc` CLI subcommands (`ah agent pty-snapshot`, `ah agent send-keys`, `ah agent kill`, `ah agent list-background`) in `crates/ah-cli/src/agent/`
 - [ ] Wire `ah_recorder::non_interactive` environment defaults and `get_command_auto_flags` into `ah-recorder` command spawning
 
@@ -2144,7 +2144,8 @@ Integrate all standalone diagnostic, containment, and detector crates into live 
 - [x] `cargo test -p llm-api-proxy --test monitor_bootstrap` — the proxy answers a capable agent's first request with the synthesized `ah agent monitor` launch turn (SSE and JSON) without contacting the upstream, forwards request #2 folded, skips unverified / non-streaming agents, fires at most once, leaves side requests alone, respects an attached monitor, and records the turn in the audit ledger, bootstraps a deferred `Monitor`, never a sub-agent's or another conversation's request, and reads presence in each session's own organization; `cargo test -p ah-cli --test monitor_bootstrap_harness` — a harness running the synthesized call starts the real `ah agent monitor`, which delivers queued events, and the real dev-shell-pinned claude-code binary runs the synthesized call with no permission prompt (tool search on and off), and the real `ah agent start --agent claude` hands the stand-in agent (`--session-id`, the one exact allow rule in `--settings`) and the proxy in its path (capture wrapper `--monitor-bootstrap`, managed `/prepare-session`) the same bootstrap — none for an unverified version or a launch with no proxy (Agent Notification Channel M9)
 - [x] `cargo test -p ah-agents test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed` — Live bridge drives monitor and emits `AntiHaltingResumeConfirmed` (with `test_live_monitor_conclusion_reaches_the_session_queue`, read back by a real `ah agent monitor`, and `cargo test -p ah-cli --test live_anti_halting_record` through the real `ah agent record` — interactive, `--passthrough`, the REST executor's `ah agent start --no-record` + stdin-prompt-wrapper launch shape, real `/bin/bash -c` and `/bin/zsh -c` commands, shells that do not load the shim, a self-relaunching agent, an npm-wrapped native agent behind `#!/usr/bin/env node` (both recorders, its argument vector as an untraced `env` start gives it), an agent started through `npx`, and ACP agents through `ah acp client` with a task-manager socket (the client's own bridge, and the REST direct shape), each concluded and then confirmed by its exit-0 end; a run failed mid-flight leaves none of the processes it started running — `test_a_run_that_fails_mid_flight_leaves_no_process_behind`, every live test's process tree torn down by `ah-test-process-tree`, `cargo test -p ah-test-process-tree`; Agent Notification Channel M10)
 - [x] `cargo test -p ah-command-trace-server test_process_timeout_monitor_emits_exponential_backoff_notifications` — Periodic exponential backoff on `ah agent monitor` (fake time: reminders 1, 2, 4, 8, 16 then 30 minutes apart, none early, each replacing the last, one line each for a live reader, only the latest for a late reader or a hook's first drain, the kill retracting it; with `test_process_timeouts_resolve_the_delivery_and_monitor_publishes`, `cargo test -p ah-agents test_live_monitor_resolves_each_commands_delivery_and_reminds` and, through the real `ah agent record` and two real `ah agent monitor` streams, `cargo test -p ah-cli --test live_anti_halting_record test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_is_killed`; Agent Notification Channel M11 phase 1)
-- [ ] `cargo test -p ah-background-proc test_session_end_terminates_all_taken_over_background_processes` — Session-end teardown of taken-over process trees
+- [x] `cargo test -p ah-background-proc test_session_end_terminates_all_taken_over_background_processes` — Session-end teardown of taken-over process trees (real `perl` tree with a `setsid`, `SIGTERM`-ignoring grandchild, terminated via `ah-proc-contain` at `cleanup_expired()`, `terminate_all()` and `Drop`); with `cargo test -p ah-agents test_in_band_takeover` and `test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick` (the live monitor's seam, pre-flight, watchdog and session-end teardown over real trees) and `cargo test -p ah-command-trace-server test_auto_background_block_and_containment_without_a_transport` (Agent Notification Channel M11 phase 2a)
+- [ ] `cargo test -p ah-command-trace-server test_process_timeouts_mode_selects_monitor_vs_auto_background` — a real command's waiting parent released with exit 130 and the `[AH-ANTI-HALT]` block while the tree keeps running, taken over (Agent Notification Channel M11 phase 2b)
 - [ ] `cargo test -p ah-background-proc test_crash_recovery_reaps_orphaned_taken_over_processes` — Crash-recovery reaping via persistent `(pid, start_time)` leases + OS-level `AH_SESSION_ID` / cgroup tags
 - [ ] `cargo test -p ah-cli --test background_proc_cli` — `pty-snapshot`, `send-keys`, `kill`, `list-background` CLI commands
 - [ ] `cargo test -p ah-recorder test_recorder_applies_non_interactive_env_and_auto_flags` — CI vars and auto-flags applied on spawn

@@ -356,6 +356,13 @@ pub struct AntiHaltingConfig {
     /// monitor as the delivery its conclusion records.
     #[serde(skip)]
     pub process_timeouts: ProcessTimeouts,
+
+    /// `[anti_halting.interactive_background]`: the `auto_background` takeover's
+    /// [`ah_background_proc::BackgroundProcessManager`] configuration. Resolved
+    /// by the monitor's owner, not the monitor itself, so it is skipped from
+    /// the monitor-config wire shape like [`Self::process_timeouts`].
+    #[serde(skip)]
+    pub interactive_background: InteractiveBackgroundSettings,
 }
 
 fn default_true() -> bool {
@@ -436,6 +443,7 @@ impl Default for AntiHaltingConfig {
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
             process_timeouts: ProcessTimeouts::default(),
+            interactive_background: InteractiveBackgroundSettings::default(),
         }
     }
 }
@@ -477,6 +485,7 @@ impl AntiHaltingConfig {
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
             process_timeouts: ProcessTimeouts::default(),
+            interactive_background: InteractiveBackgroundSettings::default(),
         }
     }
 
@@ -510,6 +519,7 @@ impl AntiHaltingConfig {
             line_rate_limit: default_line_rate_limit(),
             engine_tuning: EngineTuning::default(),
             process_timeouts: ProcessTimeouts::default(),
+            interactive_background: InteractiveBackgroundSettings::default(),
         }
     }
 
@@ -639,6 +649,17 @@ impl AntiHaltingConfig {
         self
     }
 
+    /// Sets the interactive background-management policy
+    /// (`[anti_halting.interactive_background]`).
+    #[must_use]
+    pub fn with_interactive_background(
+        mut self,
+        interactive_background: InteractiveBackgroundSettings,
+    ) -> Self {
+        self.interactive_background = interactive_background;
+        self
+    }
+
     /// Sets the process-timeout delivery policy (`[anti_halting.process_timeouts]`).
     #[must_use]
     pub fn with_process_timeouts(mut self, process_timeouts: ProcessTimeouts) -> Self {
@@ -730,6 +751,9 @@ pub struct AntiHaltingSettings {
     /// `[anti_halting.process_timeouts]`.
     #[serde(alias = "process-timeouts")]
     pub process_timeouts: ProcessTimeoutSettings,
+    /// `[anti_halting.interactive_background]`.
+    #[serde(alias = "interactive-background")]
+    pub interactive_background: InteractiveBackgroundSettings,
 }
 
 impl Default for AntiHaltingSettings {
@@ -742,7 +766,61 @@ impl Default for AntiHaltingSettings {
             redaction: ah_hang_diag::RedactionPolicy::default(),
             output_guard: OutputGuardSettings::default(),
             process_timeouts: ProcessTimeoutSettings::default(),
+            interactive_background: InteractiveBackgroundSettings::default(),
         }
+    }
+}
+
+/// `[anti_halting.interactive_background]` (`specs/Agent-Anti-Halting.md` §
+/// "Interactive Process Background Management" → "Configuration"), with the
+/// spec's defaults. This is the `auto_background` takeover's
+/// [`ah_background_proc::BackgroundProcessManager`] configuration: whether a
+/// hung foreground command may be taken over at all, how long a taken-over
+/// process survives without interaction before it is auto-terminated, how many
+/// may be managed at once, and whether the `[AH-ANTI-HALT]` block shows
+/// recommended non-interactive alternatives. Honoured from Agent Notification
+/// Channel M11 phase 2 (the takeover and its process-containment handles).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InteractiveBackgroundSettings {
+    /// Whether to take a hung foreground command over rather than only
+    /// notifying. Default `true`.
+    pub enabled: bool,
+    /// How long a taken-over process may remain in the background without
+    /// interaction before it is auto-terminated. Default 5 minutes; needs a
+    /// unit.
+    #[serde(with = "duration_text")]
+    pub timeout: Duration,
+    /// The most taken-over processes managed at once. Default 10.
+    #[serde(alias = "max-concurrent")]
+    pub max_concurrent: usize,
+    /// Whether the `[AH-ANTI-HALT]` block shows recommended non-interactive
+    /// alternatives. Default `true`.
+    #[serde(alias = "show-alternatives")]
+    pub show_alternatives: bool,
+}
+
+impl Default for InteractiveBackgroundSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            timeout: Duration::from_secs(5 * 60),
+            max_concurrent: 10,
+            show_alternatives: true,
+        }
+    }
+}
+
+impl InteractiveBackgroundSettings {
+    /// The configuration for the background process manager that enforces
+    /// these settings.
+    #[must_use]
+    pub fn to_manager_config(&self) -> ah_background_proc::ManagerConfig {
+        ah_background_proc::ManagerConfig::default()
+            .with_enabled(self.enabled)
+            .with_timeout(self.timeout)
+            .with_max_processes(self.max_concurrent)
+            .with_show_alternatives(self.show_alternatives)
     }
 }
 
@@ -848,7 +926,8 @@ impl AntiHaltingSettings {
             .with_sampling_interval(timeouts.sample_interval.max(Duration::from_millis(10)))
             .with_diagnostics(self.diagnostics.clone())
             .with_redaction(self.redaction.clone())
-            .with_process_timeouts(self.process_timeouts.validated().0);
+            .with_process_timeouts(self.process_timeouts.validated().0)
+            .with_interactive_background(self.interactive_background.clone());
         if let Some(dir) = &self.diagnostics.artifacts_dir {
             config = config.with_evidence_dir(dir.clone());
         }
@@ -903,12 +982,9 @@ pub struct SettingsNotice {
 /// Tables of `[anti_halting]` owned by later milestones, and who owns them.
 const DEFERRED_TABLES: &[(&str, &str)] = &[
     (
-        "interactive_background",
-        "Agent Notification Channel M11 honours it (background process management)",
-    ),
-    (
         "process_grouping",
-        "Agent Notification Channel M11 honours it (process containment)",
+        "its Linux cgroup v2 / pidfd and Windows Job Object keys are Agent Notification \
+         Channel M13 (macOS process-tree containment is wired)",
     ),
     (
         "loop_detector",
@@ -924,6 +1000,10 @@ const DEFERRED_TABLES: &[(&str, &str)] = &[
          names none)",
     ),
 ];
+
+/// The keys of `[anti_halting.interactive_background]`.
+const INTERACTIVE_BACKGROUND_KEYS: &[&str] =
+    &["enabled", "timeout", "max_concurrent", "show_alternatives"];
 
 /// The keys each honoured table models.
 const TIMEOUT_KEYS: &[&str] = &[
@@ -1028,6 +1108,17 @@ pub fn settings_notices(table: &serde_json::Value) -> Vec<SettingsNotice> {
                         notices.push(warn(
                             format!("process_timeouts.{}", problem.key),
                             problem.message,
+                        ));
+                    }
+                }
+            }
+            "interactive_background" => {
+                for inner in value.as_object().into_iter().flatten().map(|(inner, _)| inner) {
+                    let inner_normalized = inner.replace('-', "_");
+                    if !INTERACTIVE_BACKGROUND_KEYS.contains(&inner_normalized.as_str()) {
+                        notices.push(warn(
+                            format!("interactive_background.{inner_normalized}"),
+                            "is not an [anti_halting] key and is ignored".into(),
                         ));
                     }
                 }
@@ -1486,6 +1577,62 @@ mod tests {
         assert_eq!(wild.stable_stack_samples, calibrated.stable_stack_samples);
     }
 
+    /// `[anti_halting.interactive_background]` loads with the spec's defaults
+    /// (enabled, 5m, 10, alternatives shown) and every key's documented
+    /// spelling, rides the monitor configuration, and becomes the background
+    /// process manager's configuration — the `auto_background` takeover's
+    /// policy (Agent Notification Channel M11 phase 2).
+    #[test]
+    fn test_interactive_background_settings_follow_the_spec() {
+        let defaults = AntiHaltingSettings::default().to_monitor_config();
+        assert_eq!(
+            defaults.interactive_background,
+            InteractiveBackgroundSettings {
+                enabled: true,
+                timeout: Duration::from_secs(300),
+                max_concurrent: 10,
+                show_alternatives: true,
+            }
+        );
+        let manager = defaults.interactive_background.to_manager_config();
+        assert!(manager.enabled);
+        assert_eq!(manager.default_timeout, Duration::from_secs(300));
+        assert_eq!(manager.max_processes, 10);
+        assert!(manager.show_alternatives);
+
+        let settings: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "interactive_background": {
+                "enabled": false,
+                "timeout": "90s",
+                "max_concurrent": 2,
+                "show_alternatives": false
+            }
+        }))
+        .expect("the spec's table loads");
+        let manager = settings.to_monitor_config().interactive_background.to_manager_config();
+        assert!(!manager.enabled);
+        assert_eq!(manager.default_timeout, Duration::from_secs(90));
+        assert_eq!(manager.max_processes, 2);
+        assert!(!manager.show_alternatives);
+
+        let dashed: AntiHaltingSettings = serde_json::from_value(serde_json::json!({
+            "interactive-background": { "max-concurrent": 3, "show-alternatives": false }
+        }))
+        .expect("the dashed spelling loads");
+        let dashed = dashed.to_monitor_config().interactive_background;
+        assert_eq!(dashed.max_concurrent, 3);
+        assert!(!dashed.show_alternatives);
+        assert!(dashed.enabled, "an unset key keeps its default");
+
+        let bare: Result<AntiHaltingSettings, _> = serde_json::from_value(serde_json::json!({
+            "interactive_background": { "timeout": 300 }
+        }));
+        assert!(
+            bare.is_err(),
+            "a bare-number timeout is ambiguous and refused"
+        );
+    }
+
     /// Every key of `[anti_halting]` that is set and not honoured is
     /// reported, with the milestone that honours it or why it is refused;
     /// honoured keys and harmless values are not.
@@ -1501,7 +1648,7 @@ mod tests {
                 "max_notification_interval": "1m",
                 "jitter": "5s"
             },
-            "interactive_background": { "enabled": true },
+            "interactive_background": { "enabled": true, "max_concurrent": 4, "frobnicate": true },
             "process_grouping": { "linux_use_cgroup_v2": true },
             "loop_detector": { "enabled": true },
             "thinking_stall": { "enabled": true },
@@ -1542,8 +1689,26 @@ mod tests {
                 "{honoured}: {notices:#?}"
             );
         }
-        assert!(said("interactive_background", "M11"));
-        assert!(said("process_grouping", "M11"));
+        // `[interactive_background]` is honoured (M11 phase 2): its table is
+        // not reported as deferred, but an unknown key inside it still is.
+        assert!(
+            !notices.iter().any(|notice| notice.key == "interactive_background"),
+            "{notices:#?}"
+        );
+        assert!(said(
+            "interactive_background.frobnicate",
+            "not an [anti_halting] key"
+        ));
+        for honoured in [
+            "interactive_background.enabled",
+            "interactive_background.max_concurrent",
+        ] {
+            assert!(
+                !notices.iter().any(|notice| notice.key == honoured),
+                "{honoured}: {notices:#?}"
+            );
+        }
+        assert!(said("process_grouping", "M13"));
         assert!(said("loop_detector", "M12"));
         assert!(said("thinking_stall", "M12"));
         assert!(said("diagnostic_agent", "no milestone"));

@@ -144,11 +144,22 @@
 //!   monitored; it is never concluded.) Each agent's wording is read only in
 //!   its own results, and Claude Code's only for a command reporting a version
 //!   it was verified for ([`AgentBackgroundLaunches`]).
-//! * **The in-band takeover is M11 phase 2.** Until it exists, a conclusion
-//!   resolved to `InBand` has not been delivered in-band, so it is published on
-//!   the queue instead — through one named fallback,
-//!   `LiveCommands::in_band_takeover_fallback`, which phase 2 replaces with
-//!   the takeover (keeping it for a takeover that fails). Nothing is dropped.
+//! * **The in-band takeover ([`LiveCommands::deliver_in_band`]).** A conclusion
+//!   resolved to `InBand` is handed to the installed [`CommandTakeover`]
+//!   transport, which detaches the hung command from the agent (its tool call
+//!   returns exit 130 with the `[AH-ANTI-HALT]` block) and hands back the
+//!   surviving tree; the monitor adopts it into its
+//!   [`ah_background_proc::BackgroundProcessManager`] and publishes nothing for
+//!   the conclusion. When no transport is installed, or it cannot complete the
+//!   takeover cleanly, the conclusion is published on the queue as a `monitor`
+//!   delivery instead — the safe degradation, so nothing is dropped and the
+//!   agent's call never hangs. No transport is installed until Agent
+//!   Notification Channel M11 phase 2b builds one (nothing interposes between
+//!   the agent and its command yet), so today the queue degradation is the
+//!   path every in-band conclusion takes; see [`CommandTakeover`]. The
+//!   monitor's tick is also the auto-termination watchdog of the trees it has
+//!   taken over (`[anti_halting.interactive_background] timeout`), and session
+//!   end terminates the rest.
 //! * **While the concluded command stays alive** its monitor reminds about it
 //!   on the backoff schedule — each reminder a fresh `process.timeout` line
 //!   replacing the standing one — and the command's end retracts whichever
@@ -266,6 +277,85 @@ const SHELLS: &[&str] = &[
     "cmd",
 ];
 
+/// The seam the live monitor drives to perform an `auto_background` takeover.
+///
+/// A conclusion resolved to [`StallDelivery::InBand`] means the hung foreground
+/// command must be **detached from the agent** — its tool call completed with
+/// the synthetic exit code 130 and the `[AH-ANTI-HALT]` block as its output —
+/// while the process tree keeps running on a recorder-owned terminal
+/// (`specs/Agent-Anti-Halting.md` § "Interactive Process Background
+/// Management"). The detachment is performed by whoever owns the agent's I/O
+/// for the command (the passthrough recorder / the command-trace shim); the
+/// monitor drives it through this trait and then adopts the surviving tree
+/// into its [`BackgroundProcessManager`], so snapshot / send-keys / kill work.
+///
+/// **No transport is installed yet** — it is Agent Notification Channel M11
+/// phase 2b. Today the agent's foreground command runs on the agent's own
+/// pipes (or output file) and no Agent Harbor process interposes between the
+/// agent and the command, so nothing can yet hand the monitor a detached,
+/// PTY-backed tree; [`LiveCommands::deliver_in_band`] therefore degrades every
+/// in-band conclusion to `monitor` delivery on the queue — the agent's call is
+/// never left hanging and the process is never left half-detached. Phase 2b
+/// implements this trait (see `specs/Agent-Anti-Halting.md` § "Interactive
+/// Process Background Management" → "Implementation" for what each surveyed
+/// harness waits for) and installs it with
+/// [`LiveAntiHaltingSetup::with_takeover`]; the delivery logic does not change.
+///
+/// # Contract
+///
+/// * The monitor calls [`Self::take_over`] only after the session's
+///   [`BackgroundProcessManager`] has confirmed it will accept the tree
+///   (`[anti_halting.interactive_background]` enabled, below
+///   `max_concurrent`), so a successful detach is never followed by a refusal
+///   that would leave the tree unowned.
+/// * `Ok` means the agent's tool call **has completed** with
+///   [`ah_background_proc::SYNTHETIC_EXIT_CODE`] and the rendered block, and
+///   the returned tree is running detached from the agent; the monitor then
+///   owns it (snapshot / send-keys / kill, auto-termination, session-end
+///   teardown).
+/// * `Err` means nothing reached the agent and the command is still the
+///   agent's foreground command, untouched; the monitor degrades to queue
+///   delivery. A transport must never return `Err` after it has started
+///   detaching.
+pub trait CommandTakeover: Send + Sync {
+    /// Detach the command named by `request` from the agent, returning the
+    /// surviving tree to adopt, or an error when the takeover cannot be
+    /// completed cleanly (the caller then degrades to queue delivery, never
+    /// leaving the agent's call hanging). See the trait's contract.
+    fn take_over(
+        &self,
+        request: TakeoverRequest<'_>,
+    ) -> Result<TakeoverOutcome, TakeoverUnavailable>;
+}
+
+/// What the monitor asks a [`CommandTakeover`] to detach.
+#[derive(Debug)]
+pub struct TakeoverRequest<'a> {
+    /// The command-trace id (the root process's id) of the command.
+    pub command_id: &'a str,
+    /// The command's root pid.
+    pub pid: u32,
+    /// The rendered `[AH-ANTI-HALT]` block the transport returns to the agent
+    /// as the command's tool output.
+    pub block: &'a ah_background_proc::AntiHaltBlock,
+}
+
+/// The surviving tree a [`CommandTakeover`] hands back for the monitor to adopt.
+pub struct TakeoverOutcome {
+    /// The pid the surviving tree is now rooted at (the command's root; it keeps
+    /// running, reparented, detached from the agent).
+    pub root_pid: u32,
+    /// The recorder-owned terminal the tree now runs on, for snapshot /
+    /// send-keys; `None` when the takeover kept no interactive terminal.
+    #[cfg(unix)]
+    pub terminal: Option<ah_background_proc::TerminalSession>,
+}
+
+/// The takeover could not be completed; the monitor degrades to queue delivery.
+#[derive(Debug, thiserror::Error)]
+#[error("the auto_background takeover could not be completed: {0}")]
+pub struct TakeoverUnavailable(pub String);
+
 /// Everything a bridge needs to monitor a session's live commands.
 ///
 /// The configuration is resolved by whoever owns the session — the recorder
@@ -283,6 +373,7 @@ pub struct LiveAntiHaltingSetup {
     max_commands: usize,
     agent_capability: ForegroundDeliveryCapability,
     clock: Option<Arc<dyn MonitorClock>>,
+    takeover: Option<Arc<dyn CommandTakeover>>,
 }
 
 impl std::fmt::Debug for LiveAntiHaltingSetup {
@@ -300,6 +391,7 @@ impl std::fmt::Debug for LiveAntiHaltingSetup {
             .field("max_commands", &self.max_commands)
             .field("agent_capability", &self.agent_capability)
             .field("clock", &self.clock)
+            .field("takeover", &self.takeover.is_some())
             .finish()
     }
 }
@@ -321,7 +413,17 @@ impl LiveAntiHaltingSetup {
                  applies",
             ),
             clock: None,
+            takeover: None,
         }
+    }
+
+    /// Install the [`CommandTakeover`] transport the monitor drives for an
+    /// `auto_background` conclusion. Without one, in-band conclusions degrade
+    /// to `monitor` delivery on the queue.
+    #[must_use]
+    pub fn with_takeover(mut self, takeover: Arc<dyn CommandTakeover>) -> Self {
+        self.takeover = Some(takeover);
+        self
     }
 
     /// Resolve `[anti_halting.process_timeouts] mode = "auto"` for a command
@@ -850,11 +952,20 @@ struct LiveCommands {
     /// The monitors' reminder clock, when not real time.
     clock: Option<Arc<dyn MonitorClock>>,
     /// The class-1 producer's input, for conclusions this task publishes
-    /// itself ([`Self::in_band_takeover_fallback`]); `None` without a channel
-    /// and after session end.
+    /// itself ([`Self::deliver_in_band`]'s queue-delivery degradation); `None`
+    /// without a channel and after session end.
     ladder: Option<LadderEventForwarder>,
     /// Background-launch reports no monitored command matched yet.
     pending_launches: VecDeque<(Instant, BackgroundLaunch)>,
+    /// The taken-over commands of an `auto_background` delivery: Agent Harbor
+    /// owns their trees, so [`Self::finish`] terminates and reaps them at
+    /// session end ([`BackgroundProcessManager::terminate_all`]). Configured
+    /// by `[anti_halting.interactive_background]`.
+    background: ah_background_proc::BackgroundProcessManager,
+    /// The seam that detaches a hung foreground command from the agent; `None`
+    /// until M11 phase 2b installs a transport (the in-band conclusion then
+    /// degrades to queue delivery). See [`CommandTakeover`].
+    takeover: Option<Arc<dyn CommandTakeover>>,
 }
 
 impl LiveCommands {
@@ -869,6 +980,7 @@ impl LiveCommands {
             max_commands,
             agent_capability,
             clock,
+            takeover,
         } = setup;
         let engine = engine.unwrap_or_else(|| {
             Arc::new(HangDiagnosticEngine::for_current_platform(
@@ -911,6 +1023,9 @@ impl LiveCommands {
             agent_capability = %agent_capability.basis,
             "monitoring the session's live commands"
         );
+        let background = ah_background_proc::BackgroundProcessManager::new(
+            config.interactive_background.to_manager_config(),
+        );
         let process_timeouts = config.process_timeouts;
         Self {
             config,
@@ -939,6 +1054,8 @@ impl LiveCommands {
             clock,
             ladder,
             pending_launches: VecDeque::new(),
+            background,
+            takeover,
         }
     }
 
@@ -1761,7 +1878,7 @@ impl LiveCommands {
                  configured)"
             );
             if conclusion.delivery == StallDelivery::InBand {
-                self.in_band_takeover_fallback(&conclusion);
+                self.deliver_in_band(&conclusion, stalled);
             }
             if self.incidents.len() >= MAX_OPEN_INCIDENTS {
                 self.incidents.pop_front();
@@ -1841,6 +1958,23 @@ impl LiveCommands {
             }
         }
         self.take_conclusions();
+        // The auto-termination watchdog of the taken-over (`auto_background`)
+        // trees: every tick, a tree left without interaction for
+        // `[anti_halting.interactive_background] timeout` is terminated through
+        // its containment handle (`specs/Agent-Anti-Halting.md` § "Cleanup
+        // Safety Guarantees" item 4). Nothing to do while none is taken over.
+        if !self.background.is_empty() {
+            for expired in self.background.cleanup_expired() {
+                info!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid = expired.pid,
+                    "auto-terminated a taken-over command left without interaction for its \
+                     interactive_background timeout"
+                );
+            }
+        }
         for (key, code) in exited {
             debug!(
                 component = "ah-agents",
@@ -1862,28 +1996,47 @@ impl LiveCommands {
         }
     }
 
-    /// **M11 phase-1 fallback for in-band delivery — phase 2 replaces it.**
+    /// Deliver an `auto_background` (`StallDelivery::InBand`) conclusion.
     ///
-    /// `conclusion` resolved to `auto_background` (`StallDelivery::InBand`):
-    /// the hung foreground command should be taken over and the
-    /// `[AH-ANTI-HALT]` block returned in its tool result, so the class-1
-    /// producer publishes nothing for it. That takeover is Agent Notification
-    /// Channel M11 phase 2 and does not exist yet, so the conclusion has **not**
-    /// reached the agent: it is published on the session's queue instead, as a
-    /// `monitor` delivery, rather than dropped. Phase 2 performs the takeover
-    /// here and keeps this path for a takeover that fails. The conclusion
-    /// itself keeps recording the delivery that was resolved; the command's
-    /// reminders go to the queue either way.
-    fn in_band_takeover_fallback(&self, conclusion: &StallConclusion) {
+    /// The hung foreground command is taken over through the installed
+    /// [`CommandTakeover`] transport: its tool call completes with the
+    /// synthetic exit code 130 and the `[AH-ANTI-HALT]` block as its output,
+    /// and the surviving process tree is adopted into the
+    /// [`BackgroundProcessManager`] (snapshot / send-keys / kill, and
+    /// terminated at session end). The class-1 producer then publishes nothing
+    /// for the conclusion — it reached the agent in-band — while its reminders
+    /// still follow on the queue (phase 1).
+    ///
+    /// When no transport is installed, or the takeover cannot be completed
+    /// cleanly, the conclusion is instead published on the session's queue as a
+    /// `monitor` delivery — the safe degradation the deliverable requires, so
+    /// the agent's call is never left hanging and the process is never left
+    /// half-detached. Until Agent Notification Channel M11 phase 2b installs a
+    /// transport (the agent's command runs on its own pipes, with nothing yet
+    /// positioned to detach it), this is the path every in-band conclusion
+    /// takes; see [`CommandTakeover`] and `specs/Agent-Anti-Halting.md`.
+    fn deliver_in_band(&mut self, conclusion: &StallConclusion, stalled: u64) {
+        if self.try_take_over(conclusion, stalled) {
+            info!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                pid = conclusion.subject.pid,
+                diagnosis_id = %conclusion.diagnosis_id,
+                "took the hung foreground command over (auto_background); the agent's tool call \
+                 returned exit 130 with the [AH-ANTI-HALT] block, and Agent Harbor now owns its \
+                 tree"
+            );
+            return;
+        }
         info!(
             component = "ah-agents",
             operation = "live_anti_halting",
             session_id = %self.session_id,
             pid = conclusion.subject.pid,
             diagnosis_id = %conclusion.diagnosis_id,
-            "the stall resolved to auto_background, whose in-band takeover is not implemented \
-             yet (Agent Notification Channel M11 phase 2); delivering it on the session's queue \
-             instead"
+            "the stall resolved to auto_background but no takeover transport could complete it; \
+             delivering it on the session's queue instead (safe degradation)"
         );
         let Some(ladder) = &self.ladder else {
             return;
@@ -1897,6 +2050,145 @@ impl LiveCommands {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |since| since.as_secs()),
         });
+    }
+
+    /// Attempt the `auto_background` takeover of the command `stalled`.
+    ///
+    /// Returns `true` when the command was detached from the agent and its tree
+    /// adopted into the background manager (in-band delivery complete), `false`
+    /// when the caller must degrade to queue delivery.
+    fn try_take_over(&mut self, conclusion: &StallConclusion, stalled: u64) -> bool {
+        let Some(takeover) = self.takeover.clone() else {
+            return false;
+        };
+        let Some(command) = self.commands.get(&stalled) else {
+            return false;
+        };
+        // Ask the manager before detaching anything: once the agent has been
+        // told the command ended, a refusal would leave a tree nobody owns.
+        if !self.background_accepts_a_takeover(conclusion.subject.pid) {
+            return false;
+        }
+        let block = self.anti_halt_block(conclusion, command);
+        let request = TakeoverRequest {
+            command_id: conclusion.subject.command_id.as_str(),
+            pid: conclusion.subject.pid,
+            block: &block,
+        };
+        let outcome = match takeover.take_over(request) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid = conclusion.subject.pid,
+                    "the takeover transport could not detach the command: {error}"
+                );
+                return false;
+            }
+        };
+        self.adopt_taken_over(outcome, block.command)
+    }
+
+    /// Whether the session's background manager will accept a taken-over tree
+    /// now (`[anti_halting.interactive_background]` enabled and below
+    /// `max_concurrent`); logs why not.
+    #[cfg(unix)]
+    fn background_accepts_a_takeover(&self, pid: u32) -> bool {
+        match self.background.ensure_can_take_over() {
+            Ok(()) => true,
+            Err(error) => {
+                info!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid,
+                    "not taking the hung command over: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// No platform but Unix can contain a taken-over tree yet, so nothing is
+    /// ever detached there.
+    #[cfg(not(unix))]
+    fn background_accepts_a_takeover(&self, _pid: u32) -> bool {
+        false
+    }
+
+    /// Adopt a detached tree into the background manager. Returns `false` (so
+    /// the caller degrades) if the manager refuses it, which after the
+    /// pre-flight only happens when the tree can no longer be contained (it
+    /// already exited).
+    #[cfg(unix)]
+    fn adopt_taken_over(&mut self, outcome: TakeoverOutcome, name: String) -> bool {
+        match self.background.take_over(outcome.root_pid, name, outcome.terminal) {
+            Ok(_) => true,
+            Err(error) => {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid = outcome.root_pid,
+                    "the background process manager refused the taken-over tree: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Unreachable in practice: [`Self::background_accepts_a_takeover`] stops
+    /// a takeover before the transport runs on these platforms.
+    #[cfg(not(unix))]
+    fn adopt_taken_over(&mut self, _outcome: TakeoverOutcome, _name: String) -> bool {
+        false
+    }
+
+    /// Build the agent-visible `[AH-ANTI-HALT]` block for `command`'s
+    /// conclusion: its classification, the command line, the interaction
+    /// commands, and the recommended non-interactive alternatives from
+    /// `ah_hang_diag::remediation` when the configuration shows them.
+    fn anti_halt_block(
+        &self,
+        conclusion: &StallConclusion,
+        command: &LiveCommand,
+    ) -> ah_background_proc::AntiHaltBlock {
+        let settings = &self.config.interactive_background;
+        let alternatives = if settings.show_alternatives {
+            ah_hang_diag::remediation::get_remediation_actions(conclusion.category)
+                .into_iter()
+                .map(|action| match action.example {
+                    Some(example) => format!("{}: {example}", action.description),
+                    None => action.description,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ah_background_proc::AntiHaltBlock {
+            command: describe(
+                command.args.first().map(String::as_str).unwrap_or_default(),
+                &command.args,
+            ),
+            command_id: conclusion.subject.command_id.clone(),
+            pid: conclusion.subject.pid,
+            // The lowercase taxonomy name the incident and the spec's block
+            // use (`interactive`, `network`, …), not the four-letter code.
+            classification: ah_command_trace_server::anti_halting::stall_type_for(
+                conclusion.category,
+            )
+            .to_string(),
+            // The classification confidence stays behind the evidence-bundle
+            // reference with the rest of the diagnosis prose; the block names
+            // the category and points at `ah agent evidence show <bundle>`.
+            confidence: None,
+            last_output: Vec::new(),
+            auto_terminate_in: settings.timeout,
+            alternatives,
+            show_alternatives: settings.show_alternatives,
+        }
     }
 
     /// The agent left a command running in the background: mark the command
@@ -1988,6 +2280,21 @@ impl LiveCommands {
         }
         self.root_pids.clear();
         self.members.clear();
+        // Session end: Agent Harbor owns every taken-over (`auto_background`)
+        // process tree, because the agent harness was told the command exited
+        // 130, so terminate and reap them all before the session reaches a
+        // terminal state (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
+        // Guarantees" item 2). A session with no takeover leaves nothing to do.
+        let survivors = self.background.terminate_all();
+        if !survivors.is_empty() {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                ?survivors,
+                "some taken-over background process trees survived session-end teardown"
+            );
+        }
         if !self.incidents.is_empty() {
             debug!(
                 component = "ah-agents",
@@ -2978,6 +3285,7 @@ mod exit_watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_command_trace_server::anti_halting::InteractiveBackgroundSettings;
     use std::path::Path;
 
     fn args(words: &[&str]) -> Vec<String> {
@@ -4834,5 +5142,456 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    /// A [`CommandTakeover`] test double that reports a pre-detached real
+    /// process tree (rooted at `root_pid`), or a failure, so the live in-band
+    /// path can be driven both ways with real processes.
+    #[cfg(unix)]
+    struct StubTakeover {
+        root_pid: Option<u32>,
+        /// Every request the monitor made: the pid and the rendered block.
+        requests: std::sync::Mutex<Vec<(u32, String)>>,
+    }
+
+    #[cfg(unix)]
+    impl StubTakeover {
+        fn new(root_pid: Option<u32>) -> Arc<Self> {
+            Arc::new(Self {
+                root_pid,
+                requests: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<(u32, String)> {
+            self.requests.lock().map(|requests| requests.clone()).unwrap_or_default()
+        }
+    }
+
+    #[cfg(unix)]
+    impl CommandTakeover for StubTakeover {
+        fn take_over(
+            &self,
+            request: TakeoverRequest<'_>,
+        ) -> Result<TakeoverOutcome, TakeoverUnavailable> {
+            if let Ok(mut requests) = self.requests.lock() {
+                requests.push((request.pid, request.block.render()));
+            }
+            match self.root_pid {
+                Some(root_pid) => Ok(TakeoverOutcome {
+                    root_pid,
+                    #[cfg(unix)]
+                    terminal: None,
+                }),
+                None => Err(TakeoverUnavailable("stub: no terminal available".into())),
+            }
+        }
+    }
+
+    /// Whether `pid` has terminated (gone or a zombie).
+    #[cfg(unix)]
+    fn pid_terminated(pid: u32) -> bool {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output();
+        match output {
+            Ok(output) => {
+                let state = String::from_utf8_lossy(&output.stdout);
+                let state = state.trim();
+                state.is_empty() || state.starts_with('Z')
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Build a one-command live monitor (MockBackend, real queue, `ManualClock`)
+    /// whose single command resolves to `auto_background` (in-band), optionally
+    /// with `takeover` installed. Returns the monitor, the queue to read, and
+    /// the command's pid.
+    #[cfg(unix)]
+    async fn in_band_monitor(
+        pid: u32,
+        takeover: Option<Arc<dyn CommandTakeover>>,
+        interactive: InteractiveBackgroundSettings,
+        store: &ah_notification_routing::NotificationStore,
+    ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
+        use ah_command_trace_server::anti_halting::{
+            ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
+        };
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-m11p2";
+        const SESSION: &str = "ses_m11p2_inband";
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:m11p2"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let backend = ah_hang_diag::engine::mock::MockBackend::new()
+            .with_process(pid, std::process::id(), "sh")
+            .with_level(
+                pid,
+                DiagnosticLevel::L1,
+                LevelFindings::classified(Classification::new(BlockedCategory::Interactive, 0.95)),
+                Duration::ZERO,
+            );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence.path())
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::AutoBackground,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            )
+            .with_interactive_background(interactive);
+        let mut setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine)
+            .with_clock(Arc::new(ManualClock::new()));
+        if let Some(takeover) = takeover {
+            setup = setup.with_takeover(takeover);
+        }
+        // Keep the evidence dir alive for the monitor's lifetime.
+        std::mem::forget(evidence);
+        let live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        (live, queue)
+    }
+
+    /// Drive `live` until its single command is concluded.
+    #[cfg(unix)]
+    fn conclude(live: &mut LiveCommands) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        std::thread::sleep(Duration::from_millis(20));
+        while live.commands.values().any(|command| command.monitor.concluded().is_none()) {
+            assert!(Instant::now() < deadline, "the command is concluded");
+            live.check();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Poll until `pid` has terminated, for up to five seconds.
+    #[cfg(unix)]
+    async fn eventually_terminated(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if pid_terminated(pid) || Instant::now() >= deadline {
+                return pid_terminated(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Open a fresh queue database in `directory`.
+    #[cfg(unix)]
+    async fn queue_store(directory: &Path) -> ah_notification_routing::NotificationStore {
+        ah_notification_routing::NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            directory.join("queue.sqlite").display()
+        ))
+        .await
+        .expect("open the queue")
+    }
+
+    /// Deliverable 2: with a takeover transport, an `auto_background`
+    /// conclusion is delivered in-band — the transport is handed the command's
+    /// `[AH-ANTI-HALT]` block (synthetic exit code 130), the tree is adopted
+    /// into the background manager under the command's description and **not**
+    /// published on the queue — and session end terminates the taken-over tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it() {
+        use ah_notification_routing::STALL_CONCLUDED;
+        use ah_test_process_tree::ProcessTree;
+
+        let mut tree = ProcessTree::new("live_inband_takeover");
+        let child = tree
+            .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
+            .expect("spawn a real stand-in command");
+        let pid = child.id();
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let stub = StubTakeover::new(Some(pid));
+        let (mut live, queue) = in_band_monitor(
+            pid,
+            Some(stub.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1, "one takeover request: {requests:?}");
+        let (requested_pid, block) = &requests[0];
+        assert_eq!(*requested_pid, pid);
+        assert!(block.starts_with("[AH-ANTI-HALT]"), "{block}");
+        assert!(
+            block.contains("COMMAND: /bin/sh -c 'sleep 100000'\n"),
+            "{block}"
+        );
+        assert!(block.contains("CLASSIFICATION: interactive"), "{block}");
+        assert!(
+            block.contains("Exit code: 130 (synthetic - process backgrounded)"),
+            "{block}"
+        );
+        assert_eq!(live.background.taken_over_count(), 1, "the tree is adopted");
+        assert_eq!(
+            live.background
+                .list()
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["/bin/sh -c 'sleep 100000'"],
+            "the managed entry is named by its command"
+        );
+        let events = queue
+            .read_from(
+                "org-m11p2",
+                "ses_m11p2_inband",
+                ah_notification_routing::NO_EVENT_SEEN,
+            )
+            .await
+            .expect("read the queue");
+        assert!(
+            !events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "an in-band conclusion is not published on the queue: {events:#?}"
+        );
+
+        // Session end terminates the taken-over tree.
+        assert!(!pid_terminated(pid), "the taken-over tree keeps running");
+        live.finish().await;
+        assert!(
+            eventually_terminated(pid).await,
+            "session end must terminate the taken-over tree (pid {pid})"
+        );
+    }
+
+    /// The monitor's tick is the auto-termination watchdog: a taken-over tree
+    /// left without interaction for `[anti_halting.interactive_background]
+    /// timeout` is terminated while the session is still running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick() {
+        use ah_test_process_tree::ProcessTree;
+
+        let mut tree = ProcessTree::new("live_inband_watchdog");
+        let child = tree
+            .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
+            .expect("spawn a real stand-in command");
+        let pid = child.id();
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let interactive = InteractiveBackgroundSettings {
+            timeout: Duration::from_millis(200),
+            ..InteractiveBackgroundSettings::default()
+        };
+        let (mut live, _queue) =
+            in_band_monitor(pid, Some(StubTakeover::new(Some(pid))), interactive, &store).await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+        assert_eq!(live.background.taken_over_count(), 1, "the tree is adopted");
+        live.check();
+        assert_eq!(
+            live.background.taken_over_count(),
+            1,
+            "a tick before the timeout leaves it running"
+        );
+        assert!(!pid_terminated(pid), "still running before its timeout");
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        live.check();
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "the expired tree is no longer managed"
+        );
+        assert!(
+            eventually_terminated(pid).await,
+            "the monitor's tick must terminate the expired taken-over tree (pid {pid})"
+        );
+        live.finish().await;
+    }
+
+    /// The transport is never asked to detach a command the background
+    /// manager would then refuse (`[anti_halting.interactive_background]
+    /// enabled = false`, or at `max_concurrent`): the agent is never told a
+    /// command ended that nobody would own. The conclusion degrades to the
+    /// queue and the command is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_takeover_is_not_attempted_when_the_manager_would_refuse() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        for (label, interactive) in [
+            (
+                "disabled",
+                InteractiveBackgroundSettings {
+                    enabled: false,
+                    ..InteractiveBackgroundSettings::default()
+                },
+            ),
+            (
+                "max_concurrent = 0",
+                InteractiveBackgroundSettings {
+                    max_concurrent: 0,
+                    ..InteractiveBackgroundSettings::default()
+                },
+            ),
+        ] {
+            let pid = std::process::id();
+            let directory = tempfile::tempdir().expect("queue dir");
+            let store = queue_store(directory.path()).await;
+            let stub = StubTakeover::new(Some(pid));
+            let (mut live, queue) =
+                in_band_monitor(pid, Some(stub.clone()), interactive, &store).await;
+            live.started(
+                u64::from(pid),
+                pid,
+                std::process::id(),
+                "/bin/sh",
+                &args(&["/bin/sh", "-c", "read x"]),
+                StartMarks::default(),
+            );
+            conclude(&mut live);
+
+            assert!(
+                stub.requests().is_empty(),
+                "{label}: the transport must not be asked to detach anything"
+            );
+            assert_eq!(live.background.taken_over_count(), 0, "{label}");
+            let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+                events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+            })
+            .await;
+            assert!(
+                events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+                "{label}: the conclusion degrades to the queue: {events:#?}"
+            );
+            live.finish().await;
+        }
+    }
+
+    /// Deliverable 2 (safe degradation): with no takeover transport — every
+    /// session until M11 phase 2b installs one — an `auto_background`
+    /// conclusion is published on the queue instead, so the agent's call never
+    /// hangs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_without_a_transport_degrades_to_the_queue() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        let pid = std::process::id(); // a live pid the monitor can inspect
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let (mut live, queue) =
+            in_band_monitor(pid, None, InteractiveBackgroundSettings::default(), &store).await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "nothing is taken over without a transport"
+        );
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED
+                && event.summary.contains(&format!("pid {pid}"))),
+            "the conclusion degrades to the queue: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// A takeover transport that cannot complete the detach degrades to the
+    /// queue just like no transport at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_takeover_failure_degrades_to_the_queue() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        let pid = std::process::id();
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let stub = StubTakeover::new(None);
+        let (mut live, queue) = in_band_monitor(
+            pid,
+            Some(stub.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        assert_eq!(stub.requests().len(), 1, "the transport was asked once");
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "a failed takeover adopts nothing"
+        );
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "a failed takeover degrades to the queue: {events:#?}"
+        );
+        live.finish().await;
     }
 }

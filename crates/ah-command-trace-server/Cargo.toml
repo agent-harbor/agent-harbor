@@ -53,3 +53,7 @@ ah-hang-diag-fixtures = { workspace = true }
 # `ah agent monitor` and a late reader do. A dev-dependency only: the channel
 # depends on this crate's vocabulary (`ah-hang-diag`), never on this crate.
 ah-notification-routing = { workspace = true }
+# `test_auto_background_block_and_containment_without_a_transport` hands a real
+# process tree to the background process manager, so it is torn down through an
+# `ah-test-process-tree`.
+ah-test-process-tree = { workspace = true }
