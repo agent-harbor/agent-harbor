@@ -27,9 +27,9 @@ under Planned Changes in =specs/Encrypted-Chat-History-Database.md=.
 
 * Executor
 
-| Host | Milestones |
-|------+------------------------------|
-| arch | HBR1, HBR2, HBR3, HBR4, HBR5 |
+| Host           | Milestones                   |
+|----------------+------------------------------|
+| gpu-server-002 | HBR1, HBR2, HBR3, HBR4, HBR5 |
 
 HBR1 to HBR4 are platform-neutral. HBR5 runs the backfill on the executor
 host and imports the result on the operator's workstation, which is the
