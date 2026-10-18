@@ -1,0 +1,57 @@
+#+TITLE: Seven =ah-agents= doctests do not compile (session writers and =tui_session=)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ 72dbe8e8b3 (session-migration), found during the Linux verification of Native-Session-Migration and reproduced on macOS
+  :area: crates/ah-agents/src/{codex_session,gemini_session,goose,opencode_session,qwen_session}/session_writer.rs, crates/ah-agents/src/tui_session.rs
+  :END:
+
+* Observed
+
+  =cargo test --doc -p ah-agents= reports =13 passed; 7 failed; 67 ignored=. All seven failures
+  are doctests that no longer compile:
+
+  - =codex_session/session_writer.rs=, =CodexSessionWriter= (line 317) and
+    =CodexSessionWriter::new= (line 406): E0432, unresolved import
+    =ah_agents::codex::CodexSessionWriter= (it is re-exported as =ah_agents::CodexSessionWriter=).
+  - =gemini_session/session_writer.rs= =GeminiSessionWriter= (line 88),
+    =goose/session_writer.rs= =GooseSessionWriter= (line 328),
+    =opencode_session/session_writer.rs= =OpenCodeSessionWriter= (line 301) and
+    =qwen_session/session_writer.rs= =QwenSessionWriter= (line 75): E0599, no method
+    =agent_type= / =file_extension=, because the examples do not import the
+    =AgentSessionWriter= trait that provides them.
+  - =tui_session.rs= module docs (line 19; =no_run=, so still compiled): E0277,
+    =AcpLaunchCommand::from_command_string= returns =Result<_, String>=, which =?= cannot turn
+    into =anyhow::Error=.
+
+  The methods still exist; the examples are stale (a moved re-export, a missing trait import,
+  an error type that changed). No =justfile= recipe or =.github/workflows= job mentions
+  =--doc=: the repository tests with =cargo nextest=, which skips doctests, and =dev-bin/cargo=
+  refuses a bare =cargo test=, so they rot unnoticed.
+
+* Expected
+
+  The documentation examples compile (and the ones that are not =no_run= pass), or are marked
+  =ignore= with a reason.
+
+* Evidence
+
+  On macOS at 72dbe8e8b3, through the resource guard:
+  =./scripts/nix-env.sh -c 'scripts/run-test-suite.sh bash -c "cargo test --doc -p ah-agents --no-fail-fast"'=
+  gives the seven failures above. The Linux verification run of the campaign saw the same set.
+  (The =ah-agents= unit-test target does not affect this: doctests build against the library.)
+
+* Suggested direction
+
+  - Codex: =use ah_agents::CodexSessionWriter;= (or the full =codex_session::= path).
+  - Gemini, Goose, OpenCode, Qwen: add =use ah_core::AgentSessionWriter;= to each example.
+  - =tui_session=: =AcpLaunchCommand::from_command_string("opencode").map_err(anyhow::Error::msg)?=.
+  - Consider running =cargo test --doc= for the workspace (or at least =ah-agents=) in CI so the
+    examples stay compiled.
+
+* Related
+
+  - [[file:2026-10-18-ah-agents-tests-do-not-compile-on-macos.org][ah-agents tests do not compile on macOS]], a separate breakage of the unit-test target.
+  - [[file:../milestones/Native-Session-Migration.milestones.org][Native-Session-Migration.milestones.org]], whose Linux verification found it.
