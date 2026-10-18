@@ -2578,16 +2578,19 @@ impl SessionFileAgent {
         }
     }
 
-    /// The extension of a converted file (`<session-id>.<ext>`, R3); it must
-    /// match the format the writer produces.
+    /// The extension of a converted file (`<session-id>.<ext>`, R3); it is
+    /// the writer's [`AgentSessionWriter::file_extension`], which
+    /// `default_extension_is_the_writers_file_extension` checks for every
+    /// agent with a writer.
     fn default_extension(self) -> &'static str {
         match self {
             SessionFileAgent::ClaudeCode => "jsonl",
             SessionFileAgent::Codex => "rollout.jsonl",
-            SessionFileAgent::Goose => "jsonl",
-            // The writer produces a SQLite store, like opencode's own
-            // `opencode.db` (or `opencode-<channel>.db`). A `.json` name would
-            // also send ah's reader down the legacy single-JSON path.
+            // Both writers produce a SQLite store, like goose's own
+            // `sessions.db` and opencode's `opencode.db` (or
+            // `opencode-<channel>.db`). A `.jsonl` (`.json`) name would also
+            // send ah's reader down the legacy JSONL (single-JSON) path.
+            SessionFileAgent::Goose => "db",
             SessionFileAgent::Opencode => "db",
             SessionFileAgent::Grok => "jsonl",
             SessionFileAgent::Gemini => "jsonl",
@@ -2634,6 +2637,29 @@ mod tests {
     use ah_recorder::format::{RecData, RecInput, RecMark};
     use std::io::Write as _;
     use tempfile::TempDir;
+
+    /// A converted file is named with the extension of the format its writer
+    /// produces, for every agent that has a writer (Copilot is read-only), so
+    /// the two cannot drift apart again (they did for Goose and OpenCode).
+    #[test]
+    fn default_extension_is_the_writers_file_extension() {
+        let version = TargetVersion {
+            version: "1.2.3".to_string(),
+            source: TargetVersionSource::Flag,
+            binary: None,
+        };
+        for agent in SessionFileAgent::value_variants() {
+            match writer_for_agent(*agent, Some(&version)) {
+                Ok(writer) => assert_eq!(
+                    agent.default_extension(),
+                    writer.file_extension(),
+                    "{}",
+                    agent.as_str()
+                ),
+                Err(_) => assert_eq!(*agent, SessionFileAgent::Copilot, "{}", agent.as_str()),
+            }
+        }
+    }
 
     struct SessionFileTestLog {
         path: PathBuf,

@@ -1865,6 +1865,87 @@ fn test_r3_opencode_output_is_named_after_its_sqlite_store() {
     );
 }
 
+/// Like OpenCode, the Goose writer produces a SQLite store (goose's own is
+/// `sessions.db`), so a directory output is `<id>.db` (R3), not `<id>.jsonl`;
+/// under the old `.jsonl` name ah's own reader took the file for a legacy
+/// JSONL session.
+#[test]
+fn test_r3_goose_output_is_named_after_its_sqlite_store() {
+    let env = MigrationEnv::new();
+    let conv = env.conversation(AgyConversationSpec::new());
+    let mut log = FailureLog::new(SUITE, "r3-goose-db-name");
+
+    let out = env.out_dir("r3-goose-db");
+    let output = env.ah(
+        &mut log,
+        "convert",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "anti-gravity",
+            path_str(&conv.transcript_full_path),
+            "--to",
+            "goose",
+            "--output",
+            path_str(&out),
+        ],
+    );
+    assert!(output.status.success(), "conversion to goose succeeds");
+    let json = stdout_json(&output);
+    let id = json[0]["session_id"].as_str().expect("session_id").to_string();
+    let db = PathBuf::from(json[0]["output"].as_str().expect("output path"));
+    assert_eq!(
+        db,
+        out.join(format!("{id}.db")),
+        "the output is <session-id>.db"
+    );
+    let bytes = std::fs::read(&db).expect("read the written store");
+    assert!(
+        bytes.starts_with(b"SQLite format 3\0"),
+        "{} is a SQLite database",
+        db.display()
+    );
+
+    // ah's own Goose reader reads the written database back, with its
+    // session ID and working directory.
+    let back = env.out_dir("r3-goose-read-back");
+    let output = env.ah(
+        &mut log,
+        "read-back",
+        &[
+            "--json",
+            "session-file",
+            "convert",
+            "--from",
+            "goose",
+            path_str(&db),
+            "--to",
+            "goose",
+            "--output",
+            path_str(&back),
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "the written goose store reads back"
+    );
+    let json = stdout_json(&output);
+    assert_eq!(json[0]["session_id"], id.as_str());
+    assert_eq!(
+        PathBuf::from(json[0]["output"].as_str().expect("output path")),
+        back.join(format!("{id}.db"))
+    );
+    assert!(
+        json[0]["fidelity"]["parsed_entry_count"]
+            .as_u64()
+            .is_some_and(|count| count > 0),
+        "the read-back parses entries: {}",
+        json[0]["fidelity"]
+    );
+}
+
 /// An OpenCode SQLite source converts to Claude Code without `--cwd`: the
 /// working directory is the one its `session` row records (R4), and its
 /// `ses_` ID, which Claude Code (UUIDs) cannot keep, is replaced and reported

@@ -570,6 +570,11 @@ Spec interpretation:
     sessions. They are now =<id>.db=, the extension of opencode's own
     =opencode.db= (fixed 2026-10-17,
     =test_r3_opencode_output_is_named_after_its_sqlite_store=).
+  - Goose had the same mismatch: its writer produces a SQLite =sessions.db=
+    but directory outputs were named =<id>.jsonl=. They are now =<id>.db=
+    (fixed 2026-10-18, =test_r3_goose_output_is_named_after_its_sqlite_store=).
+    =default_extension_is_the_writers_file_extension= checks every agent's
+    output extension against its writer's =file_extension=.
   - An OpenCode SQLite source now takes its session ID and working
     directory from the selected =session= row (=id=, =directory=), so a
     conversion needs no =--cwd= and the ID is no longer the store's file
