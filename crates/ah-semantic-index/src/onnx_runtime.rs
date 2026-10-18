@@ -7,7 +7,7 @@
 //! into `ah.exe` but loaded from Microsoft's `onnxruntime.dll`, which the
 //! Windows package ships beside `ah.exe`. Linking pyke's prebuilt static ONNX
 //! Runtime made `ah.exe` die with STATUS_ILLEGAL_INSTRUCTION before `main` on
-//! CPUs without BMI2 (see
+//! CPUs without BMI2 (see the resolved issue, in git history:
 //! `issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org`).
 //!
 //! `ort` must never be handed a library it cannot load. Its lazy loading

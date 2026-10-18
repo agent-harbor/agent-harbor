@@ -9,8 +9,8 @@ for the build machine's CPU unless told otherwise: its CMake enables
 GGML_NATIVE whenever it is not cross-compiling and SOURCE_DATE_EPOCH is unset,
 and native mode on MSVC/clang-cl means /arch:AVX2. The resulting `ah.exe` died
 with STATUS_ILLEGAL_INSTRUCTION (a BMI2 `shlx`), before printing anything, on
-the eph-win-x64-release runner, failing the v0.6.5-v0.6.7 releases. See
-issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org.
+the eph-win-x64-release runner, failing the v0.6.5-v0.6.7 releases. See the
+resolved issue, in git history: issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org.
 
 The contract asks `just` itself what each Windows CLI recipe runs (`just
 --dry-run`, so the variable expansion is just's, not a re-implementation) and

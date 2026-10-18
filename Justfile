@@ -65,7 +65,7 @@ target_dir := env('CARGO_TARGET_DIR', 'target')
 # binary then dies with STATUS_ILLEGAL_INSTRUCTION, before printing anything,
 # on any CPU without AVX2/BMI2 -- including the eph-win-x64-release runner, where
 # the release check "Verify Windows ah.exe serves the embedded WebUI" failed for
-# v0.6.5-v0.6.7 (issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org).
+# v0.6.5-v0.6.7 (resolved issue issues/2026-10-11-windows-ah-exe-dies-with-illegal-instruction-on-cpus-without-bmi2.org, in git history).
 # Turning GGML_NATIVE off is not enough on x86: ggml then defaults SSE4.2, AVX,
 # AVX2, BMI2, FMA and F16C to ON (its INS_ENB rule), so each of those above the
 # portable baseline is switched off explicitly. SSE4.2 stays: every CPU
