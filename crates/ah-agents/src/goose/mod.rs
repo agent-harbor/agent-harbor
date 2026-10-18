@@ -556,10 +556,16 @@ impl AgentExecutor for GooseAgent {
                 // store is written to `ah_core::agent_paths::goose_sessions_dir`
                 // under the isolated home (platform-specific: XDG on unix,
                 // `%APPDATA%\Block\goose\data\sessions` on Windows).
+                //
+                // A resumed launch continues a stored session (`--resume`), which
+                // goose refuses together with `--no-session`.
                 if Self::preserve_native_session_files_requested(&config) {
                     debug!(
                         "Goose: AH_PRESERVE_NATIVE_SESSION_FILES set — persisting native session store"
                     );
+                } else if config.passthrough_args.iter().any(|arg| arg == "--resume" || arg == "-r")
+                {
+                    debug!("Goose: resuming a stored session — persisting native session store");
                 } else {
                     cmd.arg("--no-session");
                 }
@@ -1012,6 +1018,27 @@ mod tests {
             envs.get("GOOSE_PROVIDER").map(String::as_str),
             Some("openai")
         );
+    }
+
+    /// A non-interactive launch that resumes a stored session (`goose run
+    /// --resume --session-id <id>`, the session forker's resume arguments)
+    /// keeps the session store: goose refuses `--resume` with `--no-session`.
+    #[tokio::test]
+    async fn test_goose_noninteractive_resume_omits_no_session() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.passthrough_args = vec![
+            "--resume".to_string(),
+            "--session-id".to_string(),
+            "20261018_1000000007".to_string(),
+        ];
+
+        let args = command_args(&agent.prepare_launch(config).await.unwrap());
+
+        assert!(!args.contains(&"--no-session".to_string()), "{args:?}");
+        assert!(args.contains(&"--resume".to_string()), "{args:?}");
     }
 
     #[tokio::test]
