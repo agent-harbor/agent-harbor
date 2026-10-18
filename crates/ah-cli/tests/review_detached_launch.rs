@@ -538,7 +538,7 @@ async fn the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id()
 ///
 /// ## The live failure, at the boundary the other cells stop short of
 ///
-/// `issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md`: a
+/// issue `2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself`, fixed in `d5bb1517ba`: a
 /// detached three-reviewer run passed its soft threshold and published nothing
 /// at all, because `ProgressChannel::attach` took its recipient from
 /// `AH_SESSION_ID` and the launching shell had exported none. M5 made the run's

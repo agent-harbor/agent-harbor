@@ -5326,7 +5326,7 @@ impl FileSystemContext for AgentHarborFsWinFsp {
 ///
 /// Until 2026-10-05 every store reported the fixed 1 GiB, so a tool that
 /// checked free space before a large build saw a 1 GiB disk
-/// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+/// (issue `2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size`, fixed in `838b6c5efd`).
 #[cfg(target_os = "windows")]
 fn store_volume_space(config: &agentharborfs_core::FsConfig, bytes_held: u64) -> (u64, u64) {
     if let agentharborfs_core::BackstoreMode::HostFs { root, .. }
@@ -8527,7 +8527,7 @@ mod volume_space_tests {
     /// The AgentHarborFS volume reports the space of the host volume its
     /// overlay store is on — not the fixed 1 GiB it reported until
     /// 2026-10-05
-    /// (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+    /// (issue `2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size`, fixed in `838b6c5efd`).
     #[test]
     fn a_host_store_reports_the_space_of_its_volume() {
         let store = tempfile::tempdir().expect("tempdir");
@@ -8588,7 +8588,7 @@ mod file_identity_tests {
     //! directory's listing alike; a branch object has the identity the core
     //! gives it, kept through the copy-up an open makes. Until 2026-10-05
     //! every one of them was 0
-    //! (`issues/2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object.md`).
+    //! (issue `2026-10-05-the-winfsp-adapter-reports-file-index-0-for-every-object`, fixed in `9f1dbaff95`).
     use super::ghost_listing_tests::DIR_INFO_HEADER;
     use super::*;
     use agentharborfs_core::FsConfig;
@@ -9111,7 +9111,7 @@ mod passthrough_attribute_tests {
     //! set on the host object (`Local-Sandboxing-on-Windows.md` § 1.2). Until
     //! 2026-10-06 every such file reported `FILE_ATTRIBUTE_ARCHIVE` whatever
     //! the host's were, and `SetBasicInfo` on one did nothing at all
-    //! (`issues/2026-10-05-sandboxed-files-report-synthetic-attributes.md`).
+    //! (issue `2026-10-05-sandboxed-files-report-synthetic-attributes`, fixed in `9c0e2bd2d1`).
     use super::overwrite_tests::{attributes, fixture, set_attributes, with_open_file_info};
     use super::*;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -9306,7 +9306,7 @@ mod overwrite_tests {
     //! its identity, its attributes are replaced or merged, and its § 5.2 class
     //! decides whether it may be. Until 2026-10-05 the adapter had no
     //! `Overwrite` and every such open failed `STATUS_INVALID_DEVICE_REQUEST`
-    //! (`issues/2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function.md`).
+    //! (issue `2026-10-05-replacing-a-file-the-winfsp-adapter-serves-fails-with-incorrect-function`, fixed in `73213bebfe`).
     use super::*;
     use agentharborfs_core::FsConfig;
     use agentharborfs_core::config::{CopyUpMode, OverlayConfig};
@@ -9658,7 +9658,7 @@ mod delete_disposition_tests {
     //! and the removal `Cleanup` makes later cannot report a failure. Until
     //! 2026-10-06 `SetDelete` did not look: a non-empty workspace directory's
     //! disposition succeeded, and the close then kept it
-    //! (`issues/2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted.md`).
+    //! (issue `2026-10-06-a-delete-disposition-on-a-non-empty-workspace-directory-is-accepted`, fixed in `63da55ebab`).
     //!
     //! The check answers as the removal `Cleanup` makes would: for a branch
     //! path that is `rmdir_in_branch`, which since 2026-10-09 also removes a

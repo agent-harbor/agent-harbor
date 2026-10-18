@@ -97,14 +97,47 @@ const NATIVE_SESSION_PENDING_TOOL_LIMIT: usize = 4096;
 #[derive(Clone, Debug, Default)]
 struct NativeSessionWatchBaseline {
     files: HashSet<PathBuf>,
-    /// Filesystem objects already present before launch. Tracking identity in
-    /// addition to path prevents a pre-spawn source from becoming eligible by
-    /// being renamed within the watched root after the child starts.
-    identities: HashSet<NativeSessionFileIdentity>,
+    /// Filesystem objects already present before launch, with their creation
+    /// time where the platform reports one. Tracking identity in addition to
+    /// path prevents a pre-spawn source from becoming eligible by being
+    /// renamed within the watched root after the child starts. The creation
+    /// time tells such a source apart from a new file that was handed the
+    /// inode number of a baseline file deleted since: see
+    /// [`Self::holds_object`].
+    identities: HashMap<NativeSessionFileIdentity, Option<SystemTime>>,
     /// Identity and session IDs already present in a shared SQLite store.
     /// Missing identity or session IDs means the pre-spawn store could not be
     /// proved stable, so that path remains ineligible for the entire launch.
     shared_stores: HashMap<PathBuf, NativeSessionSharedStoreBaseline>,
+}
+
+impl NativeSessionWatchBaseline {
+    /// Whether the object with `identity`, created at `created`, is one of the
+    /// files present before launch (possibly renamed since).
+    ///
+    /// `(st_dev, st_ino)` names one object only while it exists. Baseline
+    /// files are not held open (a large native home has thousands of them),
+    /// so once one is deleted the filesystem may give its inode number to the
+    /// next file it creates, and ext4 does so at once: a new session file
+    /// would then carry a baseline identity. A rename keeps an object's
+    /// creation (birth) time, and a new object gets a new one, so an identity
+    /// match whose creation times differ is a recycled number, not a baseline
+    /// file. When either creation time is unknown the match is trusted, which
+    /// keeps the candidate ineligible: a renamed pre-spawn file must never
+    /// become a source.
+    fn holds_object(
+        &self,
+        identity: NativeSessionFileIdentity,
+        created: Option<SystemTime>,
+    ) -> bool {
+        match self.identities.get(&identity) {
+            None => false,
+            Some(&baseline_created) => match (baseline_created, created) {
+                (Some(before), Some(now)) => before == now,
+                _ => true,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -167,6 +200,11 @@ struct NativeSessionSourceProof {
     session_id: String,
     parent_session_id: Option<String>,
     identity: NativeSessionFileIdentity,
+    /// When the selected file was created, where the platform reports it;
+    /// read from the same `stat` as `identity`. It tells the file apart from
+    /// a pre-spawn file whose inode number it was given
+    /// ([`NativeSessionWatchBaseline::holds_object`]).
+    created: Option<SystemTime>,
     /// The selected file, open, so its inode number cannot be recycled
     /// (`None` on Windows and for shared SQLite stores).
     _inode_pin: Option<Arc<File>>,
@@ -179,6 +217,7 @@ impl PartialEq for NativeSessionSourceProof {
         self.session_id == other.session_id
             && self.parent_session_id == other.parent_session_id
             && self.identity == other.identity
+            && self.created == other.created
     }
 }
 
@@ -832,7 +871,7 @@ fn capture_native_session_watch_baseline(
         .filter_map(|path| {
             let metadata = std::fs::symlink_metadata(path).ok()?;
             let identity = native_session_file_identity(path, &metadata);
-            identity.is_available().then_some(identity)
+            identity.is_available().then(|| (identity, metadata.created().ok()))
         })
         .collect();
     let files = found.into_iter().collect();
@@ -2666,6 +2705,7 @@ fn native_session_file_source_proof(
         session_id: metadata.session_id?,
         parent_session_id: metadata.parent_session_id,
         identity,
+        created: file_metadata.created().ok(),
         _inode_pin: inode_pin,
     })
 }
@@ -2888,7 +2928,7 @@ async fn run_watch_loop(
             };
             let session_id = source_proof.session_id().to_owned();
             if baseline_shared_store.is_none()
-                && plan.baseline.identities.contains(&source_proof.identity)
+                && plan.baseline.holds_object(source_proof.identity, source_proof.created)
             {
                 continue;
             }
@@ -5181,6 +5221,7 @@ mod tests {
             session_id: "a".to_owned(),
             parent_session_id: None,
             identity: NativeSessionFileIdentity::default(),
+            created: None,
             _inode_pin: None,
         };
         let none_watched = HashMap::new();
@@ -6212,6 +6253,180 @@ mod tests {
         anyhow::ensure!(
             !still_matches,
             "same-size Copilot replacement inherited pinned recorder trust; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// An identity match against the pre-spawn baseline is a baseline file only
+    /// when the creation times agree (or one is unknown). The inode-reuse case
+    /// is simulated: the candidate carries a baseline `(dev, ino)` but was
+    /// created later, as a new file given a deleted baseline file's number is.
+    #[test]
+    fn baseline_identity_match_with_a_later_creation_time_is_a_recycled_inode() -> Result<()> {
+        let log = RecorderIngestTestLog::new("baseline-recycled-inode-identity")?;
+        let reused = NativeSessionFileIdentity {
+            primary: 7,
+            secondary: 42,
+        };
+        let unknown_birth = NativeSessionFileIdentity {
+            primary: 7,
+            secondary: 43,
+        };
+        let before = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let after = before + Duration::from_millis(1);
+        let mut baseline = NativeSessionWatchBaseline::default();
+        baseline.identities.insert(reused, Some(before));
+        baseline.identities.insert(unknown_birth, None);
+        let cases = [
+            ("recycled", reused, Some(after), false),
+            ("renamed", reused, Some(before), true),
+            ("candidate_birth_unknown", reused, None, true),
+            ("baseline_birth_unknown", unknown_birth, Some(after), true),
+            (
+                "unrelated",
+                NativeSessionFileIdentity {
+                    primary: 7,
+                    secondary: 44,
+                },
+                Some(after),
+                false,
+            ),
+        ];
+        for (case, identity, created, expected) in cases {
+            let held = baseline.holds_object(identity, created);
+            log.append(format!("{case}: held={held}"))?;
+            anyhow::ensure!(
+                held == expected,
+                "{case}: holds_object={held}, expected {expected}; {}",
+                log.failure_hint()
+            );
+        }
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A pre-spawn rollout renamed within the watched root keeps its identity
+    /// and creation time, so it stays a baseline object.
+    #[test]
+    fn renamed_baseline_rollout_stays_a_baseline_object() -> Result<()> {
+        let log = RecorderIngestTestLog::new("renamed-baseline-rollout-stays-baseline")?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create expected workspace")?;
+        let original = sessions.join("rollout-before.jsonl");
+        std::fs::write(&original, codex_session(&workspace, "pre-spawn"))
+            .context("write pre-spawn rollout")?;
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        let plan = prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
+        let renamed = sessions.join("rollout-after.jsonl");
+        std::fs::rename(&original, &renamed).context("rename pre-spawn rollout")?;
+        let metadata = std::fs::symlink_metadata(&renamed).context("stat renamed rollout")?;
+        let identity = native_session_file_identity(&renamed, &metadata);
+        let created = metadata.created().ok();
+        let held = plan.baseline.holds_object(identity, created);
+        log.append(format!(
+            "identity={identity:?} created={created:?} held={held}"
+        ))?;
+        anyhow::ensure!(
+            held,
+            "a renamed pre-spawn rollout must stay ineligible; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// ext4 hands a deleted file's inode number to the next file it creates,
+    /// so a session file created after a pre-spawn file is deleted can carry
+    /// that file's `(dev, ino)`. The recorder must still record it. APFS does
+    /// not reuse numbers that quickly, so the reuse is simulated in the
+    /// baseline: the new rollout's identity is entered with the deleted
+    /// file's creation time, exactly what a recycled number leaves behind.
+    #[tokio::test]
+    async fn new_rollout_given_a_deleted_baseline_files_inode_is_recorded() -> Result<()> {
+        let log = RecorderIngestTestLog::new("new-rollout-recycled-baseline-inode")?;
+        let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
+        let codex_home = temp.path().join(".codex");
+        let sessions = codex_home.join("sessions/2026/07/29");
+        std::fs::create_dir_all(&sessions).context("create Codex sessions directory")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create expected workspace")?;
+        let deleted = sessions.join("rollout-deleted.jsonl");
+        std::fs::write(&deleted, codex_session(&workspace, "pre-spawn"))
+            .context("write pre-spawn rollout")?;
+        let watcher_env = env(&[
+            (
+                "CODEX_HOME",
+                codex_home.to_str().context("UTF-8 Codex home")?,
+            ),
+            ("HOME", temp.path().to_str().context("UTF-8 test home")?),
+        ]);
+        let mut plan =
+            prepare_recorder_session_watcher(&AgentType::Codex, &watcher_env, &workspace)?;
+        let deleted_metadata = std::fs::symlink_metadata(&deleted).context("stat pre-spawn")?;
+        let deleted_identity = native_session_file_identity(&deleted, &deleted_metadata);
+        let deleted_created = plan
+            .baseline
+            .identities
+            .remove(&deleted_identity)
+            .context("the pre-spawn rollout is in the baseline")?;
+        anyhow::ensure!(
+            deleted_created.is_some(),
+            "the platform reports no creation time; {}",
+            log.failure_hint()
+        );
+        std::fs::remove_file(&deleted).context("delete pre-spawn rollout")?;
+
+        let current = sessions.join("rollout-current.jsonl");
+        std::fs::write(&current, codex_session(&workspace, "current recording"))
+            .context("write current rollout")?;
+        let current_metadata = std::fs::symlink_metadata(&current).context("stat current")?;
+        let current_identity = native_session_file_identity(&current, &current_metadata);
+        plan.baseline.identities.insert(current_identity, deleted_created);
+        log.append(format!(
+            "deleted={deleted_identity:?}@{deleted_created:?} current={current_identity:?}@{:?}",
+            current_metadata.created().ok()
+        ))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::Codex, plan, stop.clone())
+            .context("Codex recorder watcher unavailable")?;
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event.entry_type, SessionEntryType::UserMessage { .. }) {
+                    return Some(event);
+                }
+            }
+            None
+        })
+        .await
+        .with_context(|| {
+            format!(
+                "the new rollout was skipped as a baseline file; {}",
+                log.failure_hint()
+            )
+        })?
+        .with_context(|| format!("recorder watcher closed; {}", log.failure_hint()))?;
+        stop.store(true, Ordering::Relaxed);
+        log.append(format!("first_event={:?}", event.entry_type))?;
+        anyhow::ensure!(
+            matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content } if content.contains("current recording")
+            ),
+            "unexpected first event {:?}; {}",
+            event.entry_type,
             log.failure_hint()
         );
         log.append("result=ok")?;

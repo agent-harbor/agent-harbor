@@ -401,7 +401,7 @@
       an executor no lease of any organization records no longer blocks
       deletion forever (its host's lease id is withdrawn through the primary
       key, and the provisioner refuses to create on a withdrawn lease). The
-      issue =2026-10-03-org-deletion-blocks-indefinitely-on-a-lease-less-executor-row-with-no-operator-path.md=
+      issue =2026-10-03-org-deletion-blocks-indefinitely-on-a-lease-less-executor-row-with-no-operator-path=, fixed in =792599faf0=
       is closed; the deletions that still block with no release (a hidden
       lease, a host never confirmed gone) are M10.
 
@@ -519,7 +519,7 @@
    untenanted ones only), and the reconciler's lease liveness
    (=PresenceLiveness= reads the lease's own organization in a multi-tenant
    deployment). This closed
-   =issues/2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone.md=.
+   issue =2026-09-30-executor-gateway-ownership-lease-is-keyed-by-executor-id-alone=, fixed in =c9ce42dfad=.
    The same batch wired the heartbeat health diff (Executor-Enrollment M8.e)
    and gave the gateway login UPDATE of =executor_features= =health=,
    =health_detail= and =updated_at= only.

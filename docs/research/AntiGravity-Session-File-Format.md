@@ -147,6 +147,16 @@ whatever the file is named. A fork that a real `agy` could resume would need a
 `conversations/<id>.db` trajectory, which AH does not write (see "Two
 representations of the same session").
 
+AH therefore declares AntiGravity `stateless` in the forker's restore catalog
+(`ah_core::agent_restore_support`). A restore of an AntiGravity session still
+writes the transcript, so AH's readers keep the history, but it launches `agy`
+fresh with no resume flag. The user turns up to the fork point, followed by the
+queued turns, are replayed as its initial prompt, and the restore logs and
+returns a warning that it fell back to prompt replay
+(`specs/Agent-Time-Travel.md`, "Restarting the agent from a SessionMoment").
+Forks used to launch `agy --resume <transcript path>`, a flag `agy` does not
+have.
+
 ## Two representations of the same session
 
 `agy` persists each conversation twice.

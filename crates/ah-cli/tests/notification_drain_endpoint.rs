@@ -1313,8 +1313,9 @@ async fn test_a_monitor_endpoint_records_only_its_own_sessions_monitor() {
 
 /// M5: a note the audit ledger cannot record leaves its batch queued, on both
 /// claim routes — the database and the drain endpoint — because the proxy
-/// gives the claim back. The ledger is `/dev/full`, so every append fails
-/// after the claim.
+/// gives the claim back. The ledger opens, so the injector is built, but every
+/// append to it fails, after the claim: it is a FIFO whose only reader closed
+/// ([`unrecordable_ledger`], every Unix) and, on Linux, also `/dev/full`.
 ///
 /// Fails if a failed record keeps the claim (the events would be consumed but
 /// never delivered).
@@ -1341,42 +1342,85 @@ async fn test_a_note_the_ledger_cannot_record_leaves_its_batch_queued() {
     })
     .to_string();
     let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
-    for (route, endpoint) in [
-        ("database", None),
-        ("endpoint", Some(endpoint.socket_path().to_path_buf())),
-    ] {
-        let injector = Arc::new(
-            NoteInjector::new(ProxyNoteSpec {
+    let fifo = ledger.root.path().join("unrecordable").join("synthesized-turns.jsonl");
+    let mut ledgers = vec![("fifo", fifo)];
+    if cfg!(target_os = "linux") {
+        ledgers.push(("dev-full", PathBuf::from("/dev/full")));
+    }
+    for (kind, ledger_path) in ledgers {
+        for (route, endpoint) in [
+            ("database", None),
+            ("endpoint", Some(endpoint.socket_path().to_path_buf())),
+        ] {
+            let route = format!("{kind}/{route}");
+            let spec = ProxyNoteSpec {
                 agent: "goose".into(),
                 agent_version: None,
                 session_id: session.into(),
                 org_id: ORG.into(),
                 database: ledger.database.clone(),
-                ledger: Some(PathBuf::from("/dev/full")),
+                ledger: Some(ledger_path.clone()),
                 endpoint,
-            })
-            .expect("injector"),
-        );
-        let noted = note_complete_body(
-            injector,
-            NoteWire::AnthropicMessages,
-            false,
-            body.as_bytes(),
-        )
-        .await;
-        log.note(&format!("{route}: {noted:?}"));
-        assert!(
-            noted.is_none(),
-            "{route}: a note that cannot be recorded is not delivered"
-        );
-        let peek = queue.peek_for_reader(ORG, session, PROXY_INJECT_READER, 8).await.expect("peek");
-        assert_eq!(peek.cursor, 0, "{route}: the claim was given back");
-        assert_eq!(
-            peek.events.iter().map(|e| e.id).collect::<Vec<_>>(),
-            vec![event],
-            "{route}: the batch stays queued"
-        );
+            };
+            let injector = Arc::new(
+                if kind == "fifo" {
+                    unrecordable_ledger(&ledger_path, || NoteInjector::new(spec))
+                } else {
+                    NoteInjector::new(spec)
+                }
+                .expect("injector"),
+            );
+            assert!(
+                injector.ledger().append(&serde_json::json!({"kind": "probe"})).is_err(),
+                "{route}: the ledger opened but must refuse every append"
+            );
+            let noted = note_complete_body(
+                injector,
+                NoteWire::AnthropicMessages,
+                false,
+                body.as_bytes(),
+            )
+            .await;
+            log.note(&format!("{route}: {noted:?}"));
+            assert!(
+                noted.is_none(),
+                "{route}: a note that cannot be recorded is not delivered"
+            );
+            let peek =
+                queue.peek_for_reader(ORG, session, PROXY_INJECT_READER, 8).await.expect("peek");
+            assert_eq!(peek.cursor, 0, "{route}: the claim was given back");
+            assert_eq!(
+                peek.events.iter().map(|e| e.id).collect::<Vec<_>>(),
+                vec![event],
+                "{route}: the batch stays queued"
+            );
+        }
     }
+}
+
+/// Run `open` — which opens the audit ledger at `path` for appending — on a
+/// ledger that opens but refuses every append: a FIFO (created at `path` if
+/// absent) that has a reader while `open` runs, and none afterwards. Each
+/// append then fails with `EPIPE` (Rust ignores `SIGPIPE`), after the open and
+/// at the append that follows the claim, as on `/dev/full`, which macOS lacks.
+fn unrecordable_ledger<T>(path: &Path, open: impl FnOnce() -> T) -> T {
+    use nix::sys::stat::Mode;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    if !path.exists() {
+        std::fs::create_dir_all(path.parent().expect("ledger directory")).expect("ledger dir");
+        nix::unistd::mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).expect("create the FIFO ledger");
+    }
+    // Without a reader, opening a FIFO for writing blocks (or fails with
+    // `ENXIO` when non-blocking).
+    let reader = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .expect("open the FIFO ledger's reader");
+    let opened = open();
+    drop(reader);
+    opened
 }
 
 /// The `llm-api-proxy` binary built from this tree.

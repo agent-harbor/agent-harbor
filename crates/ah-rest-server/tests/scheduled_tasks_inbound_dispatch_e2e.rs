@@ -273,7 +273,7 @@ async fn rest_fire_dispatcher_delegated_inbound_e2e() {
 // the_server_runner_dispatches_a_delegated_inbound_fire_in_process
 // =====================================================================
 
-/// Regression for `issues/2026-10-14-the-scheduled-fire-dispatcher-posts-to-port-zero.org`
+/// Regression for issue `2026-10-14-the-scheduled-fire-dispatcher-posts-to-port-zero`, fixed in `da0ba3f457`
 /// (retired with its fix). The server's own scheduled-task runner fires a
 /// due `delegated_agent_inbound` schedule; the occurrence lands on the
 /// agent's session. The runner used to wrap a `RestFireDispatcher` whose base

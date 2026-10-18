@@ -15,7 +15,7 @@
 //! described whichever of those happened to serve it: on the WinFsp volume,
 //! file system `AgentHarborFS`, one serial number for every drive and a
 //! fixed 1 GiB disk
-//! (`issues/2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size.md`).
+//! (issue `2026-10-04-a-redirected-drive-reports-the-agentharborfs-volumes-information-and-size`, fixed in `838b6c5efd`).
 //! WinFsp asks its file system for volume information per volume, never per
 //! path, and one WinFsp volume serves every redirected drive of every
 //! session, so only the shim knows which drive a handle belongs to.

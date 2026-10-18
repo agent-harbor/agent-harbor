@@ -11,7 +11,7 @@
 * Observed
 
   Successor to the closed
-  =issues/2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported.org=,
+  issue =2026-10-07-a-failed-agent-turn-leaves-the-session-running-and-unreported=, fixed in =e5af5550ea=,
   whose ACP case is fixed on this branch. Measured in this session:
   =crates/ah-cli/tests/direct_session_activity.rs=
   =acp_model_error_finishes_session_and_publishes_report_and_monitor_event=

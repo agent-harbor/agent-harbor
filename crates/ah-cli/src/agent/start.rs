@@ -3033,7 +3033,7 @@ fn default_allow_kvm() -> bool {
 /// that had egress — and said it for *every* failure, including a missing
 /// `slirp4netns` and a missing agent binary, sending the reader to a
 /// `--allow-network true` that fixes neither
-/// (`issues/2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress.md`).
+/// (issue `2026-10-07-sandbox-failures-are-all-blamed-on-disabled-network-egress`, closed in `2ef5b1a7f4`).
 ///
 /// So the headline names the failure only, and the egress note is added when
 /// the sandbox really had no egress — worded as a fact about the sandbox the
@@ -7460,7 +7460,7 @@ impl AgentStartArgs {
                 // Without this line the sandboxed agent has no route to its
                 // supervisor at all, because the supervisor pair is dropped too
                 // — which is the defect
-                // `issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`
+                // issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`
                 // recorded.
                 env_vars.retain(|(key, _)| {
                     key != crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET

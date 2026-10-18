@@ -591,7 +591,7 @@ to its timeout. `--limit` caps the sweep, `--timeout` each chunk.
 ### 7.2 WebUI Unified Sidebar & Conversation History Viewer (`webui/app/src/routes/(app)/tasks/[id].tsx`)
 
 - **Unified Left Sidebar (`taskList`):**
-  - Displays a segmented filter toggle (**`All` | `Coding` | `Chat`**) and a live keyword search input (`Search sessions...`) backed by `GET /api/v1/chat-history/sessions`.
+  - Displays a segmented filter toggle (**`All` | `Coding` | `Chat`**) and a live keyword search input (`Search sessions...`) backed by `GET /api/v1/chat-history/sessions`. Planned: the toggle is replaced by the filter language and advanced-search panel in § "Filter language and advanced search in the history sidebar".
   - Renders both coding tasks/sessions and synced/interactive chat sessions in a single chronological/BM25-ranked list, badging chat entries with their provider (`ChatGPT`, `Claude`, `Gemini`, `Grok`) and account (`account_email` or `profile_name`).
 - **Task Details as Conversation History Viewer:**
   - Selecting a chat session in the sidebar navigates to `/tasks/{session_id}` and renders the **Conversation History** view inside `TaskDetailsShell`, displaying the conversation title, provider badge, authenticated account/profile, model, turn count, timestamps, and the full multi-turn Markdown transcript.
@@ -697,3 +697,171 @@ continue while history is locked.
 
 File size, page count, WAL growth and write timing remain observable. They
 reveal how much history exists and when it changes, not what it says.
+
+### ☐ Filter language and advanced search in the history sidebar
+
+The sidebar's `All | Coding | Chat` toggle filters on one dimension only.
+Browsing the history of a single account or provider needs filters on the
+fields the sidebar already shows as tags (provider, account) and a few more.
+The toggle is removed. The list shows everything by default, and filters
+are typed into the search box, or set in an advanced-search panel that writes
+the same text.
+
+#### Query syntax
+
+A query is a sequence of terms separated by whitespace. A term is either a
+**filter** `key:value` or a free-text word. Free-text words go to the
+full-text search (`q`) unchanged, as today.
+
+| Key               | Values                                                        | Matches                             |
+| ----------------- | ------------------------------------------------------------- | ----------------------------------- |
+| `kind`            | `coding`, `chat`                                              | `session_kind`                      |
+| `provider`        | `chatgpt`, `claude`, `gemini`, `grok`, or a coding agent name | `provider`                          |
+| `account`         | an account email or handle                                    | `account_email`                     |
+| `profile`         | a browser profile name                                        | `profile_name`                      |
+| `origin`          | `human`, `ask`                                                | `origin_kind` (`ask` = `agent_ask`) |
+| `model`           | a model id, prefix match                                      | the model in the decrypted summary  |
+| `after`, `before` | `YYYY-MM-DD`, or relative: `7d`, `4w`, `6m`, `1y`             | `updated_at`                        |
+| `has`             | `citations`, `attachments`                                    | turns with citations or attachments |
+
+- Keys and the enumerated values are case-insensitive. `account` and `profile`
+  match the full value case-insensitively. `model` matches a prefix.
+- A value containing spaces is quoted: `profile:"Profile 3"`.
+- Several values of one key, comma-separated, are alternatives:
+  `provider:claude,gemini`. Terms with different keys combine with AND.
+  Repeating a key is the same as listing its values together.
+- A leading `-` negates a filter: `-provider:grok`.
+- An unknown key, or an invalid value of an enumerated key, is not
+  silently treated as free text. The term is underlined as an error in the
+  search box and its error is shown in the completion popup. The request is
+  sent with the valid terms only, so a typo narrows nothing rather than
+  returning nothing.
+- `after`/`before` resolve against the viewer's local time zone. `before` is
+  exclusive and `after` inclusive, so `after:2026-10-01 before:2026-11-01` is
+  October.
+
+The parser is one shared TypeScript module in `webui/shared`, with no UI
+dependencies. It returns the filters, the free text and per-term spans and
+errors, for highlighting. The REST API receives structured parameters, not
+query text, so the server never parses user syntax:
+
+```text
+GET /api/v1/chat-history/sessions?q=<free text>&kind=chat&provider=claude,gemini
+    &not_provider=grok&account=<a>&profile=<p>&origin=human&model=<prefix>
+    &after=<RFC 3339>&before=<RFC 3339>&has=citations&limit=100
+```
+
+The existing `kind=all` value stays accepted, meaning no kind filter.
+Filters on plaintext routing columns (`kind`, `provider`, `account`,
+`profile`, `origin`, `after`, `before`) are SQL predicates applied before
+decryption. `model` and `has` are evaluated after decryption, on the rows
+that survive the other filters.
+
+#### Value completion
+
+```text
+GET /api/v1/chat-history/facets
+  -> { providers: [{value, count}], accounts: [{value, provider, count}],
+       profiles: [{value, provider, count}], models: [{value, count}] }
+```
+
+Providers, accounts and profiles come from `SELECT DISTINCT … GROUP BY` over
+the routing columns. Models come from the decrypted summaries, computed once
+and then cached in daemon memory. The cache is invalidated when a session
+is written. The response carries no titles or content.
+
+#### Search box
+
+- Typing a known key prefix at the start of a term opens a completion popup
+  listing the matching keys with a one-line description. Accepting one inserts
+  `key:`.
+- After `key:`, the popup lists that key's values: the enumerations for
+  `kind`, `origin` and `has`, and facet values for the others, ordered by count
+  and narrowed by what has been typed. Accounts and profiles show their
+  provider beside them, and the values are narrowed by any `provider:` filter
+  already in the query. After a comma it completes the next alternative.
+- `after`/`before` offer `7d`, `30d`, `1y` and today's date as starting points.
+- Keyboard: ↑/↓ moves, Enter or Tab accepts, Esc closes. Accepting never
+  submits; the list updates as the query changes, debounced as today.
+- Each recognized filter term is rendered as a token chip inside the box
+  (keyboard editing remains plain text, so the box never fights the cursor).
+  Invalid terms are underlined.
+
+#### Advanced search panel
+
+A small button at the end of the search box toggles an **Advanced search**
+panel below it, with one control per key: multi-selects for `provider`,
+`account`, `profile` and `model` (from the facets, with counts),
+include/exclude for each provider, segmented controls for `kind` and
+`origin`, two date fields, and `has` checkboxes. The panel and the search box
+edit the **same query text**. Changing a control rewrites the corresponding
+terms in the text, and editing the text updates the controls. A **Clear**
+action removes every filter term but keeps the free text.
+
+Clicking a provider or account tag on a sidebar item adds that filter to
+the query, which is the quickest way to browse one account.
+
+The query is reflected in the URL (`?q=` on the history route), so a filtered
+view survives a reload and can be bookmarked.
+
+#### Tests
+
+- Parser unit tests: every key, quoting, commas, negation, relative dates
+  across a month boundary and DST, unknown keys and invalid values with their
+  spans, and round-tripping `parse → serialize → parse`.
+- REST tests against a real store: each structured parameter, the combination
+  rules, `not_provider`, pre- versus post-decryption filters, and facets
+  carrying no content.
+- WebUI tests in a real browser: completion of keys and values with the
+  keyboard, the panel and text staying in sync both ways, tag clicks adding a
+  filter, the URL round-trip, and the removed toggle.
+
+### ☐ Moving history between devices (`ah chat-history export` / `import`)
+
+Backfill needs the user's signed-in browser sessions. With managed browser
+profiles synced through the credentials vault
+([Credentials-Management.md](Credentials-Management.md)), any enrolled device
+can run the backfill. A slow or busy workstation can then leave the work to
+another machine, but the history it produces belongs in the database of the
+device where the user browses it. Each device's history is sealed under that
+device's own history key, which never leaves its OS store. So rows cannot be
+copied between databases as they are.
+
+```text
+ah chat-history export --to-device <device> [--service …] [--browser-profile …]
+                       [--since <RFC 3339>] --output <file.ahh>
+ah chat-history import <file.ahh> [--dry-run] [--json]
+```
+
+- **Recipient.** `--to-device` names an enrolled device of the vault. The
+  exporter takes the device's X25519 public key from the vault's device
+  registry, verified as for any vault wrap. A device that is not enrolled
+  cannot be a recipient. Nothing is exported unsealed, and there is no
+  passphrase mode.
+- **Bundle (`.ahh`).** The magic `AHH1`, a header (format version, source
+  device id, recipient device id, creation time, session count), and then
+  the body: each session's routing columns, its decrypted summary, payload
+  and source capture, zstd-compressed, then sealed with a fresh data key.
+  The data key is wrapped to the recipient with the vault's sealed-box wrap
+  (`ah-vault-crypto::wrap`), and the whole bundle is signed with the source
+  device's Ed25519 key. The bundle is safe to move over any channel (scp,
+  the server's blob storage).
+- **Import.**
+  1. Verify the signature against the source device's registered key.
+  2. Unwrap the data key with this device's private key.
+  3. Write each session through the same upsert path as a backfill: re-seal
+     under this device's history key, re-index, and apply the same precedence
+     rules. An entry with a newer `updated_at` replaces an older one. A
+     page-scraped copy never replaces a captured one.
+  4. Report inserted, updated and skipped counts.
+     Import is idempotent.
+- **Failure.** A bundle for another recipient, an unknown or revoked source
+  device, a bad signature, or a truncated body is rejected before anything is
+  written.
+- **Not a sync protocol.** One-way and explicit, for running a backfill
+  elsewhere. Continuous multi-device history sync is not specified here.
+
+Tests: a round trip between two devices of one test vault preserves turns,
+citations and source captures. Import into a third device fails. A
+tampered byte fails verification and writes nothing. Re-importing changes
+nothing. A captured row survives the import of a page-scraped copy.

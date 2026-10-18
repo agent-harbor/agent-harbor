@@ -1869,7 +1869,7 @@ async fn handle_session_list(
         // (`SessionStore::list_sessions_for_team`). The organization is never
         // one the client names, and before Batch S2 the listing ignored the
         // active team and showed every team's sessions
-        // (`issues/2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected.org`).
+        // (issue `2026-10-15-acp-session-list-shows-teams-the-caller-has-not-selected`, fixed in `3c83108956`).
         let claims = authenticated_acp_claims(ctx)?;
         if let Some(client_org) = params.get("tenantId").and_then(|v| v.as_str()) {
             if claims.org_id.as_deref() != Some(client_org) {
@@ -2433,7 +2433,7 @@ const ACP_SUBSCRIPTION_REVERIFY_INTERVAL: Duration = Duration::from_secs(1);
 /// session's events after the caller's organization membership, or the team
 /// membership that let it address the session, was revoked, until the
 /// connection closed
-/// (`issues/2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked.org`).
+/// (issue `2026-10-15-acp-subscriptions-keep-streaming-after-the-callers-membership-is-revoked`, fixed in `1539a99da4`).
 ///
 /// So, in a multi-tenant deployment, before a batch of events is delivered the
 /// caller is resolved again exactly as the methods resolve it

@@ -1,0 +1,157 @@
+#+TITLE: History Backfill Robustness and Device Transfer Milestones
+
+* Document
+:PROPERTIES:
+:status: planned
+:last_updated: 2026-10-18
+:current_milestone: HBR1
+:executive_summary: Make chat-history backfill complete and honest on any enrolled device: accept every managed profile name, report signed-out and stale sessions instead of empty successes, pace provider reads to stay under rate limits and resume, never let a degraded scrape pass as a capture, and move the resulting history to the device where it is browsed with a sealed export and import.
+:next_steps: Execute HBR1 through HBR4 in order, then the end-to-end run HBR5.
+:END:
+
+* Introduction
+:PROPERTIES:
+:initiative_goals: A backfill run on a second device, using managed browser profiles synced through the credentials vault, captures every conversation of every signed-in account, reports precisely what it could not capture and why, and delivers the history to the user's workstation.
+:related_specs: specs/Encrypted-Chat-History-Database.md, specs/Credentials-Management.md, specs/Browser-Session-Migration.md, specs/CLI/credentials.md
+:END:
+
+A first full backfill across many browser profiles found these defects:
+- managed profile names derived from account emails are rejected by =import-cookies=, and =credentials push= skips them silently;
+- a signed-out Gemini profile reports success with zero conversations;
+- ChatGPT answers bursts of detail reads with 429 and then 403, after which the backfill silently falls back to scraping the 50 newest conversations from the page;
+- one profile's ChatGPT detail reads all return 404;
+- cookie copies go stale when the source browser rotates its session cookies, and nothing says so.
+
+The history-transfer design is the section "Moving history between devices"
+under Planned Changes in =specs/Encrypted-Chat-History-Database.md=.
+
+* Executor
+
+| Host           | Milestones                   |
+|----------------+------------------------------|
+| gpu-server-002 | HBR1, HBR2, HBR3, HBR4, HBR5 |
+
+HBR1 to HBR4 are platform-neutral. HBR5 runs the backfill on the executor
+host and imports the result on the operator's workstation, which is the
+operator's step.
+
+* Milestones
+
+** HBR1: Every managed profile name works end to end
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: low
+:END:
+
+*** Deliverables
+
+- [ ] =ah browser-profiles import-cookies=, backfill and every other profile-taking command accept the same name grammar as profile creation, including names derived from email addresses.
+- [ ] =reconcile_browser_profiles_into_vault= reports every profile it cannot push (name and reason) instead of skipping it, and =ah credentials push= exits non-zero when any profile was skipped.
+
+*** Verification
+
+- test_name: browser_profile_email_names_accepted_everywhere
+  description: A profile named like an email address can be created, imported into, pushed to a test vault, pulled on a second test device, and backfilled.
+  status: pending
+- test_name: credentials_push_reports_skipped_profiles
+  description: A profile that cannot be reconciled is named in the output, and the command exits non-zero.
+  status: pending
+  falsifying_mutation: Restoring the silent continue makes the command exit zero.
+
+** HBR2: Signed-out and stale sessions are reported, not empty
+:PROPERTIES:
+:status: planned
+:depends_on: HBR1
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Each provider's login check distinguishes signed-in from signed-out pages. Gemini's no longer accepts the signed-out landing page. The two failing Gemini =verifyLogin= tests pass.
+- [ ] Backfill reports a per-(provider, profile) outcome: =ok=, =not-authenticated=, =throttled=, =partial= (with counts) or =error=. =not-authenticated= is never reported as =ok= with zero conversations.
+- [ ] When authentication fails and the managed profile's cookies are older than the vault's latest push for that profile, or than the source browser's cookie store on the device that has it, the outcome says the session is stale and names the profile to refresh.
+
+*** Verification
+
+- test_name: gemini_verify_login_rejects_signed_out_page
+  description: Against a signed-out fixture of the real page structure, the login check returns not-authenticated; against a signed-in fixture it returns the account.
+  status: pending
+- test_name: backfill_outcomes_distinguish_signed_out_from_empty
+  description: A signed-out profile reports not-authenticated; a signed-in profile with no conversations reports ok with zero.
+  status: pending
+  falsifying_mutation: Treating an empty sidebar as success reports ok for the signed-out profile.
+
+** HBR3: Paced, resumable provider reads with no silent degradation
+:PROPERTIES:
+:status: planned
+:depends_on: HBR2
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Detail reads run one at a time per account with configurable spacing. =Retry-After= is honoured, 429 backs off exponentially, and a 403 after throttling stops that account's sweep as =throttled= rather than continuing to hammer it.
+- [ ] A sweep resumes from its stored cursor and skips conversations already captured unless =--force= is given, so a throttled run continues later without refetching.
+- [ ] A page-scraped fallback is reported as =partial= with its count, never as a full capture, and it never replaces a captured row (keep the existing guard).
+- [ ] Diagnose the ChatGPT profile whose detail reads all return 404: compare the account or workspace the listing used with the one the detail request sends. Fix the cause and add a regression test with an invented fixture.
+
+*** Verification
+
+- test_name: chatgpt_reads_paced_and_honour_retry_after
+  description: Against a real local HTTP server that throttles after N requests and sends Retry-After, the fetcher waits, retries, and completes without exceeding the rate.
+  status: pending
+- test_name: backfill_resumes_after_throttle
+  description: A sweep interrupted by throttling resumes from its cursor on the next run and fetches only the remaining conversations.
+  status: pending
+- test_name: chatgpt_detail_uses_listing_account
+  description: The detail request carries the same account or workspace as the listing that produced the id.
+  status: pending
+
+** HBR4: History export and import between devices
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: high
+:END:
+
+*** Deliverables
+
+- [ ] =ah chat-history export --to-device= and =ah chat-history import= as specified. =AHH1= bundles: the data key is wrapped to the recipient's vault X25519 key, the bundle is signed by the source device's Ed25519 key, and every session is written through the existing upsert and precedence rules.
+- [ ] Rejection before any write: another recipient, an unknown or revoked source, a bad signature, or a truncated body.
+- [ ] Mark the spec section ✓ with an Implementation Status note, and document both commands in the CLI specs.
+
+*** Verification
+
+- test_name: chat_history_bundle_round_trip
+  description: Two devices of one test vault: export from A to B, import on B; turns, citations and source captures match.
+  status: pending
+- test_name: chat_history_bundle_wrong_recipient_rejected
+  description: Importing on a third device fails before any write.
+  status: pending
+- test_name: chat_history_bundle_tamper_rejected
+  description: Flipping any byte fails verification and writes nothing.
+  status: pending
+  falsifying_mutation: Skipping signature verification lets a tampered bundle import.
+- test_name: chat_history_bundle_import_idempotent_and_precedence
+  description: A second import changes nothing, and a captured row survives a page-scraped copy.
+  status: pending
+
+** HBR5: End-to-end backfill on a second device
+:PROPERTIES:
+:status: planned
+:depends_on: HBR1 HBR2 HBR3 HBR4
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] On the executor host, enrolled in the vault, pull the managed browser profiles and run the backfill for every provider and profile to completion, retrying throttled accounts later.
+- [ ] Export the history to the operator's workstation device, and hand over the bundle and the import command.
+- [ ] Report a provider × profile table: listed, captured, partial, not authenticated, stale, throttled and errors, each with its reason.
+
+*** Verification
+
+- test_name: e2e_backfill_report_complete
+  description: Every provider and profile pair has an outcome in the report. Every not-ok outcome names its reason, and the captured counts match the exported bundle's session count.
+  status: pending

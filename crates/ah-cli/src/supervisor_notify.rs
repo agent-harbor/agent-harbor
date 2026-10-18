@@ -17,7 +17,7 @@
 //! on it. Since `ah claude`, `ah codex` and `ah review` sandbox by default, the
 //! pair alone left the default configuration exactly as silent as before the
 //! pair existed
-//! (`issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`).
+//! (issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`).
 //!
 //! Widening that allowlist was the smaller change and is the wrong one twice
 //! over. It hands an untrusted process a read-write handle to the supervisor's

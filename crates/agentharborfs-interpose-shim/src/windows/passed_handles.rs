@@ -47,7 +47,7 @@
 //! to it is reported by every holder of the handle without further wiring.
 //! Until 2026-10-07 the announcement carried the identity alone, and a
 //! receiver's handle on a link reported the placeholder
-//! (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`).
+//! (issue `2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process`, fixed in `2ad4c076a5`).
 //! A receiver resolves a handle it has not met before answering any reply
 //! that carries such state ([`query_information_reports_object`],
 //! [`file_information_ex_reports_object`]).
@@ -100,7 +100,7 @@
 //! holder exits without closing its handles. Until 2026-10-07 the receiver
 //! adopted a passed handle with no delete state, and the object survived
 //! when the receiver held the last handle
-//! (`issues/2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost.md`).
+//! (issue `2026-10-06-a-delete-on-close-set-before-a-handle-is-passed-to-another-process-is-lost`, fixed in `918608689a`).
 
 use std::ffi::OsString;
 use std::sync::Mutex;
@@ -688,7 +688,7 @@ mod tests {
     /// whole, and the receiver adopts it whole, so the receiver's handle
     /// reports the link too — until 2026-10-07 the announcement carried the
     /// identity alone and the receiver saw a plain directory
-    /// (`issues/2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process.org`).
+    /// (issue `2026-10-06-a-link-opened-as-itself-is-reported-as-a-plain-object-once-passed-to-another-process`, fixed in `2ad4c076a5`).
     #[test]
     fn a_link_opened_as_itself_is_passed_on_and_adopted_as_the_link() {
         const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;

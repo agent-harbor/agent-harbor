@@ -625,7 +625,7 @@ pub(crate) fn discover_local_daemon_rest_base_url() -> Result<String> {
 /// launch's own recorder autostarts one — which is how a detached empty start's
 /// session read `stopped` seconds after it was printed, while its agent was
 /// still running
-/// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+/// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
 /// Starting the daemon first puts the sweep before the row instead of after it.
 ///
 /// Strict version matching, because the caller is about to create a session.

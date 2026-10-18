@@ -254,7 +254,7 @@ impl RecordingAggregator {
     /// Without a controller such a registration is refused, which is the right
     /// answer for an aggregator with nothing to deliver from — and was the only
     /// answer before, so no CLI-launched session could be prompted
-    /// (`issues/2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on.md`).
+    /// (issue `2026-10-07-a-detached-empty-start-hands-back-an-id-no-agent-listens-on`, fixed in `842444bfe7`).
     #[must_use]
     pub fn with_prompt_subscriber_controller(
         mut self,

@@ -10,7 +10,7 @@
         },
         {
           "type": "text",
-          "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of the project and user instruction files are omitted from this recorded fixture: they are whatever the capturing machine held, not part of the wire shape under test. See issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.md.\n# currentDate\nToday's date is 2026-07-12.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+          "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# claudeMd\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\nContents of the project and user instruction files are omitted from this recorded fixture: they are whatever the capturing machine held, not part of the wire shape under test. See issues/2026-09-30-recorded-agent-request-fixtures-carry-personal-files.org.\n# currentDate\nToday's date is 2026-07-12.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
         },
         {
           "type": "text",

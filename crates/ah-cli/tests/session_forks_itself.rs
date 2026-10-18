@@ -697,7 +697,7 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
 /// `agent::start`'s arm re-adds it after the allowlist, and **that line was
 /// reached by no cell**: deleting it left `ah-cli` green, which is the same hole
 /// M6's supervisor endpoint had
-/// (`issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md`)
+/// (issue `2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist`, fixed in `2424814000`)
 /// and for the same reason — every other cell passed `--no-sandbox`. Deleting
 /// the re-add kills this cell.
 ///

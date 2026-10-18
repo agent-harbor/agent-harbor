@@ -416,7 +416,7 @@
     is on, and =ah claude=, =ah codex= and =ah review= all sandbox by default —
     so in the default configuration the pair never reached the child and nothing
     was published. Filed as
-    =issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md=
+    issue =2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist=, fixed in =2424814000=
     and closed by giving a sandboxed sub-session an **append-only endpoint**
     instead of a path; the allowlist is unchanged, and a unit cell now asserts
     that it still drops the pair.
@@ -1449,7 +1449,7 @@
 *** Goal
     Give the session taxonomy two terminal states where it has one, so a child whose
     agent has exited but whose workspace is still held can say so. Closes
-    =issues/2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live.md=.
+    issue =2026-09-30-a-session-status-cannot-say-the-work-ended-but-the-resources-live=, fixed in =d576f3b4e2=.
 
     The measurement: thirty minutes into a live run, a reviewer had written its status
     file with exit 0 and its agent process was gone, while its session row and both
@@ -1951,7 +1951,7 @@
    :END:
 
 *** Goal
-    Close =issues/2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself.md=.
+    Close issue =2026-09-30-a-run-that-is-a-session-cannot-publish-to-itself=, fixed in =d5bb1517ba=.
     A detached three-reviewer run passed its one-hour soft threshold and published no
     =session.slow= while its own session row existed and read =running= the whole
     time, because =ProgressChannel::attach= resolves its recipient from the
@@ -2005,7 +2005,7 @@
       session's own recording id — so inside a launched sub-session the two
       questions have different answers and reading the recipient out of that
       variable made a reviewer publish to itself
-      (=issues/2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor.md=).
+      (issue =2026-10-03-a-launched-sub-sessions-notifications-cannot-reach-its-supervisor=, fixed in =99ed7203c0=).
       The displaced value is now carried as =AH_SUPERVISOR_SESSION_ID= and is the
       first of three sources, with =AH_SESSION_ID= second and the registration
       still last. Where nothing has displaced anything the first source is absent
@@ -2252,7 +2252,7 @@
       1=); without it both read =<unset>= and =ah agent issue confirmed= prints
       the fix's own "no notification queue was reachable" line while the
       supervisor's =agent_session_events= stays empty. Filed as
-      =issues/2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist.md=.
+      issue =2026-10-04-the-supervisor-channel-does-not-cross-the-sandbox-env-allowlist=, fixed in =2424814000=.
       Both e2e cells there passed =--no-sandbox=, which is why they did not see
       it.
 

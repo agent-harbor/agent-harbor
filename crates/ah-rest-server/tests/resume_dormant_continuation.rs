@@ -719,6 +719,56 @@ async fn codex_resume_keeps_the_recorded_cli_version() {
     handle.stop().await.expect("stop");
 }
 
+/// `agy` resumes only from its `conversations/<id>.db` store, which no fork
+/// writes, so resuming a dormant AntiGravity session takes the prompt-replay
+/// path (`specs/Agent-Time-Travel.md`, "Restarting the agent from a
+/// SessionMoment"): the process is launched fresh with no resume flag, and the
+/// prior user turns plus the queued turn are its replayed prompt.
+#[tokio::test]
+async fn antigravity_resume_falls_back_to_prompt_replay() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let launcher = Arc::new(RecordingLauncher::default());
+    let root = tmp.path().join("fork");
+    let factory: ProviderFactory =
+        Arc::new(move |_ws: &Path| Ok(Arc::new(TempWorkspaceProvider::new(root.clone())) as _));
+    // Only the built-in writers: AntiGravity is the production writer.
+    let machine = ProductionResumeMachinery::new(factory, launcher.clone());
+
+    assert_eq!(
+        ah_rest_server::resume_machinery::agent_type_for_name("agy"),
+        AgentType::AntiGravity
+    );
+    let mut ctx = make_context("sess-agy", tmp.path().join("ws"));
+    ctx.agent_type = AgentType::AntiGravity;
+    ctx.observed_timeline.as_mut().expect("timeline").agent_type = AgentType::AntiGravity;
+
+    let handle = machine.resume(ctx).await.expect("resume an AntiGravity session");
+    let config = {
+        let launched = launcher.launched.lock().unwrap();
+        assert_eq!(launched.len(), 1, "exactly one process launched");
+        launched[0].1.clone()
+    };
+    assert!(
+        !config.resume_mode,
+        "agy is launched fresh, not in resume mode"
+    );
+    let args = config.to_cli_args();
+    assert!(
+        !args.iter().any(|arg| arg == "--resume" || arg.starts_with("--conversation")),
+        "agy must not be handed a resume flag: {args:?}"
+    );
+    assert_eq!(
+        config.replay_turns,
+        ["first user turn", "please continue the task"],
+        "the prior user turn and the queued turn are replayed in order"
+    );
+    assert_eq!(
+        config.replay_prompt().as_deref(),
+        Some("first user turn\n\nplease continue the task")
+    );
+    handle.stop().await.expect("stop");
+}
+
 /// A dormant session is resumed into a new live agent process with continuous
 /// history and serves the next turn: after resume the adopted process accepts
 /// and records the next prompt.
