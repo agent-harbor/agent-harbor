@@ -1,0 +1,25 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-test-process-tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Tears down every process an integration test started (its process groups, the trees below them and every process carrying its environment marker) on success, failure, panic and termination signals."
+# Test support only: a dev-dependency of the crates whose tests use it, never
+# linked into a shipped binary.
+publish = false
+
+# Unix only: on other targets the crate is empty (see `src/lib.rs`), so a
+# cross-platform test crate can depend on it unconditionally.
+[target.'cfg(unix)'.dependencies]
+# `walk`: the identity-checked, stop-then-kill walk of a root's descendants by
+# parent links, and `read_stat` (parent, start time, zombie state).
+ah-proc-contain = { workspace = true }
+libc = { workspace = true }
+# The termination signals a test runner sends a test that overruns its timeout
+# are handled on a thread of their own (see `src/lib.rs`).
+signal-hook = { workspace = true }

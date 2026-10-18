@@ -268,6 +268,10 @@ members = [
   "crates/ah-sudo-broker",
   # Shared resolution of built test artifacts; honors CARGO_TARGET_DIR
   "crates/ah-test-paths",
+  # Tears down every process an integration test started (groups, parent-link
+  # trees and environment-marked escapees) on success, failure, panic and
+  # termination signals
+  "crates/ah-test-process-tree",
   "crates/ah-test-scenarios",
   # RFC 6962 transparency log, shared by the native root of trust (TPWI M23)
   # and the platform's SDK release verifier (TPWI M13). It is a PARENT crate
@@ -545,6 +549,7 @@ ah-starting-point = { path = "./crates/ah-starting-point" }
 ah-static-inject = { path = "./crates/ah-static-inject" }
 ah-sudo-broker = { path = "./crates/ah-sudo-broker" }
 ah-test-paths = { path = "./crates/ah-test-paths" }
+ah-test-process-tree = { path = "./crates/ah-test-process-tree" }
 ah-test-scenarios = { path = "./crates/ah-test-scenarios" }
 ah-transparency-log = { path = "./crates/ah-transparency-log" }
 # ah-tui-test = { path = "./crates/ah-tui-test" } # Temporarily disabled - needs updates for new TUI architecture

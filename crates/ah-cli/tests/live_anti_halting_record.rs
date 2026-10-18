@@ -35,6 +35,13 @@
 //!   whose start and end (with its exit code) come from the parent's spawn and
 //!   wait hooks, after `posix_spawn` and after `fork`+`exec`.
 //!
+//! Every process a test starts — the recorder and everything below it,
+//! including what leaves the recorder's process group or outlives its parent
+//! — is torn down when the test ends, however it ends (success, a failed
+//! assertion, a deadline's panic, a termination signal from the test runner):
+//! the recorder is a root of the test's `ah_test_process_tree::ProcessTree`.
+//! `test_a_run_that_fails_mid_flight_leaves_no_process_behind` proves it.
+//!
 //! The shim library must be built (`just build-rust-test-binaries` builds it
 //! with the rest), and Node.js must be on `PATH` (the development shell).
 //!
@@ -48,7 +55,7 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
@@ -57,6 +64,7 @@ use ah_notification_routing::{
 };
 use ah_recorder::{AhrEvent, AhrReader};
 use ah_rest_api_contract::SessionEvent;
+use ah_test_process_tree::{MarkedProcess, ProcessTree, marked_processes};
 
 const ORG: &str = "org-record";
 
@@ -187,7 +195,11 @@ fn write_npm_project(dir: &Path, server: &Path) -> PathBuf {
 /// agents do — `npx --no-install mcp-test-server` (npm runs the bin through
 /// `sh -c`), idle, and `bash -c 'exec node server.js'`, which it sends
 /// `initialize` — and stops them at the end. It answers `--version` like
-/// Claude Code, for `ah agent start`'s probe.
+/// Claude Code, for `ah agent start`'s probe. With `AH_TEST_LEAVE_A_STRAY`
+/// in its environment it also leaves a stray behind, as a daemonizing tool
+/// does: a `sleep` in a session of its own (Node.js `detached` spawns call
+/// `setsid`) whose parent has exited, so neither the recorder's process
+/// group nor any parent link leads to it.
 fn write_node_agent(dir: &Path, unblock: &Path, shell: &str, mcp: Option<&Path>) -> PathBuf {
     let node = tool_from_path("node");
     let path = dir.join("agent.js");
@@ -303,6 +315,9 @@ fn node_agent_body(unblock: &Path, shell: &str, mcp: Option<&Path>) -> String {
              const MCP_SERVER = {mcp_server};\n\
              const helpers = [];\n\
              const idlers = [];\n\
+             if (process.env.AH_TEST_LEAVE_A_STRAY) {{\n\
+             \x20 spawn('/bin/sh', ['-c', 'sleep 600 & exit 0'], {{ detached: true, stdio: 'ignore', env: {{ ...process.env, AI_AGENT: 'claude-code_2-1-300_harness' }} }}).unref();\n\
+             }}\n\
              if (MCP_PROJECT) {{\n\
              \x20 helpers.push(spawn({npx}, ['--no-install', 'mcp-test-server'], {{\n\
              \x20   cwd: MCP_PROJECT, stdio: ['pipe', 'pipe', 'ignore'],\n\
@@ -430,13 +445,11 @@ fn strip_ansi(text: &str) -> String {
     plain
 }
 
-fn kill(child: &mut Child) {
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
-/// A test's directories.
+/// A test's directories, and the process tree everything it starts belongs to.
 struct Fixture {
+    /// Declared first, so it is dropped first: every process is torn down
+    /// before the directories they use are removed.
+    tree: ProcessTree,
     tmp: tempfile::TempDir,
     ah_home: PathBuf,
     home: PathBuf,
@@ -446,7 +459,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new(test: &str) -> Self {
         let tmp = tempfile::tempdir().expect("tempdir");
         let ah_home = tmp.path().join("ah-home");
         let home = tmp.path().join("home");
@@ -457,6 +470,7 @@ impl Fixture {
         }
         let unblock = tmp.path().join("unblock");
         Self {
+            tree: ProcessTree::new(test),
             tmp,
             ah_home,
             home,
@@ -484,13 +498,22 @@ struct Scenario<'a> {
     stalled_command: &'a str,
     /// What the monitor must have logged deciding what is a command.
     monitor_said: &'a [&'a str],
+    /// Fail the run on purpose as soon as the stall is concluded — the whole
+    /// process tree running — with an [`AbortedMidFlight`] panic.
+    abort_mid_flight: bool,
+}
+
+/// The panic of a run aborted mid-flight (see [`Scenario::abort_mid_flight`]):
+/// every process that carried the test's marker at that moment.
+struct AbortedMidFlight {
+    marked: Vec<MarkedProcess>,
 }
 
 /// Record `scenario` and check the whole path: exactly one `stall.concluded`
 /// on the session's queue while the command is stuck — for the stalled
 /// command, pointing at the persisted bundle — its retraction once the
 /// command ends, and the recovery in the recording.
-async fn records_a_live_monitor(fixture: &Fixture, scenario: Scenario<'_>) {
+async fn records_a_live_monitor(fixture: &mut Fixture, scenario: Scenario<'_>) {
     let test = scenario.test;
     let mut log = TestLog::new(test);
     let session_id = format!("ses_{test}");
@@ -500,6 +523,7 @@ async fn records_a_live_monitor(fixture: &Fixture, scenario: Scenario<'_>) {
     let stdout = fixture.dir().join("recorder.stdout");
     let stderr = fixture.dir().join("recorder.stderr");
     let recorder_log = fixture.dir().join("recorder.log");
+    let marker = fixture.tree.marker().to_owned();
 
     let mut command = Command::new(env!("CARGO_BIN_EXE_ah"));
     command
@@ -532,7 +556,10 @@ async fn records_a_live_monitor(fixture: &Fixture, scenario: Scenario<'_>) {
         .stdin(Stdio::null())
         .stdout(File::create(&stdout).expect("recorder stdout"))
         .stderr(File::create(&stderr).expect("recorder stderr"));
-    let mut recorder = command.spawn().expect("spawn ah agent record");
+    // A root of the test's process tree: whatever ends the test (a failed
+    // assertion below, a deadline's panic, a termination signal), the
+    // recorder and everything below it are torn down.
+    let recorder = fixture.tree.spawn(&mut command).expect("spawn ah agent record");
     let tail = |path: &Path| {
         let text = std::fs::read_to_string(path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().collect();
@@ -569,12 +596,19 @@ async fn records_a_live_monitor(fixture: &Fixture, scenario: Scenario<'_>) {
     };
     log.line(format!("concluded: {concluded:#?}"));
     let Some(concluded) = concluded else {
-        kill(&mut recorder);
         panic!(
             "the recorded session's stalled command reached its queue as stall.concluded: {}",
             diagnostics(&log)
         );
     };
+    if scenario.abort_mid_flight {
+        let marked = marked_processes(&marker);
+        log.line("aborting mid-flight; running:");
+        for process in &marked {
+            log.line(format!("  {process}"));
+        }
+        std::panic::panic_any(AbortedMidFlight { marked });
+    }
     assert!(!concluded.retracted, "{}", diagnostics(&log));
     let follow_up = concluded.follow_up.clone().unwrap_or_default();
     let argv = shell_words::split(&follow_up).expect("a runnable follow_up");
@@ -636,7 +670,6 @@ async fn records_a_live_monitor(fixture: &Fixture, scenario: Scenario<'_>) {
     };
     log.line(format!("recorder exit: {status:?}"));
     let Some(status) = status else {
-        kill(&mut recorder);
         panic!(
             "the recording ends once the agent exits: {}",
             diagnostics(&log)
@@ -692,10 +725,10 @@ async fn records_a_live_monitor(fixture: &Fixture, scenario: Scenario<'_>) {
 
 /// The bash stand-in, recorded with `flags`, its command run by `shell`.
 async fn bash_agent(test: &str, flags: &[&str], shell: &str) {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new(test);
     let agent = write_bash_agent(fixture.dir(), &fixture.unblock, shell);
     records_a_live_monitor(
-        &fixture,
+        &mut fixture,
         Scenario {
             test,
             flags,
@@ -703,6 +736,7 @@ async fn bash_agent(test: &str, flags: &[&str], shell: &str) {
             env: Vec::new(),
             stalled_command: STALLED_SCRIPT,
             monitor_said: &[],
+            abort_mid_flight: false,
         },
     )
     .await;
@@ -711,10 +745,10 @@ async fn bash_agent(test: &str, flags: &[&str], shell: &str) {
 /// The Node.js stand-in, recorded directly by the passthrough recorder, its
 /// command run by `shell`.
 async fn node_agent(test: &str, shell: &str) {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new(test);
     let agent = write_node_agent(fixture.dir(), &fixture.unblock, shell, None);
     records_a_live_monitor(
-        &fixture,
+        &mut fixture,
         Scenario {
             test,
             flags: &["--passthrough"],
@@ -722,6 +756,7 @@ async fn node_agent(test: &str, shell: &str) {
             env: Vec::new(),
             stalled_command: STALLED_SCRIPT,
             monitor_said: &[],
+            abort_mid_flight: false,
         },
     )
     .await;
@@ -775,7 +810,14 @@ async fn test_passthrough_agent_record_runs_a_live_monitor_for_the_recorded_sess
 /// recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_executor_launch_shape_monitors_the_agents_commands_only() {
-    let fixture = Fixture::new();
+    executor_launch_shape(Fixture::new("executor_launch_shape"), false).await;
+}
+
+/// The scenario of [`test_executor_launch_shape_monitors_the_agents_commands_only`],
+/// in `fixture`; with `abort_mid_flight`, the agent also leaves a stray behind
+/// (see [`write_node_agent`]) and the run is failed on purpose once the stall
+/// is concluded (see [`Scenario::abort_mid_flight`]).
+async fn executor_launch_shape(mut fixture: Fixture, abort_mid_flight: bool) {
     let node = tool_from_path("node");
     let server = write_mcp_server(fixture.dir(), &node);
     let project = write_npm_project(fixture.dir(), &server);
@@ -796,19 +838,39 @@ async fn test_executor_launch_shape_monitors_the_agents_commands_only() {
             "init",
         ][..],
     ] {
-        let status = Command::new("git")
-            .args(git)
-            .current_dir(&fixture.work)
-            .status()
-            .expect("run git");
+        let status = fixture
+            .tree
+            .spawn(Command::new("git").args(git).current_dir(&fixture.work))
+            .expect("run git")
+            .wait()
+            .expect("wait for git");
         assert!(status.success(), "git {git:?} failed");
     }
     std::fs::write(fixture.ah_home.join("config.toml"), "").expect("an empty config");
     let work = fixture.work.clone().into_os_string();
+    let mut env = vec![
+        ("AH_CLAUDE_BINARY", agent.into()),
+        (
+            "ANTHROPIC_API_KEY",
+            "sk-ant-api03-agent-harbor-m10-stand-in".into(),
+        ),
+        ("HOME", fixture.home.clone().into()),
+        ("XDG_CONFIG_HOME", fixture.home.join(".config").into()),
+        ("XDG_DATA_HOME", fixture.home.join(".local/share").into()),
+        ("XDG_CACHE_HOME", fixture.home.join(".cache").into()),
+    ];
+    if abort_mid_flight {
+        env.push(("AH_TEST_LEAVE_A_STRAY", "1".into()));
+    }
+    let test = if abort_mid_flight {
+        "aborted_executor_launch_shape"
+    } else {
+        "executor_launch_shape"
+    };
     records_a_live_monitor(
-        &fixture,
+        &mut fixture,
         Scenario {
-            test: "executor_launch_shape",
+            test,
             flags: &["--passthrough"],
             recorded: vec![
                 env!("CARGO_BIN_EXE_ah").into(),
@@ -825,17 +887,7 @@ async fn test_executor_launch_shape_monitors_the_agents_commands_only() {
                 "--prompt".into(),
                 "Fix the failing build.".into(),
             ],
-            env: vec![
-                ("AH_CLAUDE_BINARY", agent.into()),
-                (
-                    "ANTHROPIC_API_KEY",
-                    "sk-ant-api03-agent-harbor-m10-stand-in".into(),
-                ),
-                ("HOME", fixture.home.clone().into()),
-                ("XDG_CONFIG_HOME", fixture.home.join(".config").into()),
-                ("XDG_DATA_HOME", fixture.home.join(".local/share").into()),
-                ("XDG_CACHE_HOME", fixture.home.join(".cache").into()),
-            ],
+            env,
             stalled_command: "/bin/zsh -c",
             monitor_said: &[
                 // The launcher marked what it started as the agent's.
@@ -849,9 +901,104 @@ async fn test_executor_launch_shape_monitors_the_agents_commands_only() {
                 "the agent's harness started it",
                 "it captures the user's shell environment",
             ],
+            abort_mid_flight,
         },
     )
     .await;
+}
+
+/// The message of a panic payload that is not an [`AbortedMidFlight`].
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|message| (*message).to_string()))
+        .unwrap_or_else(|| "a non-string panic".to_string())
+}
+
+/// A run that fails mid-flight leaves nothing it started running. The REST
+/// executor's launch shape is failed on purpose as soon as its stall is
+/// concluded — the recorder, `ah agent start`, the stdin-prompt wrapper, the
+/// agent, its MCP servers (through `npx` and through a shell), its idling
+/// shells and its stalled command all running, and a stray the agent left in
+/// a session of its own whose parent has exited, so that neither the
+/// recorder's process group nor any parent link leads to it — and once the
+/// failure has unwound, no process carrying the test's marker remains, and
+/// every process seen at the failure has exited.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_run_that_fails_mid_flight_leaves_no_process_behind() {
+    let mut log = TestLog::new("failed_run_teardown");
+    let fixture = Fixture::new("failed_run_teardown");
+    let marker = fixture.tree.marker().to_owned();
+    log.line(format!("marker: {marker}"));
+    let outcome = tokio::spawn(executor_launch_shape(fixture, true)).await;
+
+    // Whatever the outcome, nothing the run started may be left running.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let left = loop {
+        let left = marked_processes(&marker);
+        if left.is_empty() || Instant::now() >= deadline {
+            break left;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    for process in &left {
+        log.line(format!("left: {process}"));
+    }
+    assert!(
+        left.is_empty(),
+        "no process the failed run started is left running: {left:?}: {log}"
+    );
+
+    let payload = match outcome {
+        Err(error) if error.is_panic() => error.into_panic(),
+        Err(error) => panic!("the run was cancelled, not failed: {error}: {log}"),
+        Ok(()) => panic!("the run was not aborted: {log}"),
+    };
+    let aborted = match payload.downcast::<AbortedMidFlight>() {
+        Ok(aborted) => aborted,
+        Err(other) => panic!(
+            "the run failed before it was aborted mid-flight: {}: {log}",
+            panic_message(other.as_ref())
+        ),
+    };
+    for process in &aborted.marked {
+        log.line(format!("running at the failure: {process}"));
+    }
+    let test_process = i32::try_from(std::process::id()).expect("a pid");
+    let recorder = aborted
+        .marked
+        .iter()
+        .find(|process| process.ppid == test_process)
+        .map(|process| process.pid);
+    let pids: Vec<i32> = aborted.marked.iter().map(|process| process.pid).collect();
+    let stray = aborted.marked.iter().find(|process| {
+        Some(process.pgid) != recorder
+            && !pids.contains(&process.ppid)
+            && process.ppid != test_process
+    });
+    let running =
+        |what: &str| aborted.marked.iter().filter(|process| process.command.contains(what)).count();
+    assert!(
+        recorder.is_some()
+            && running("agent.js") >= 1
+            // The one `npx` runs and the one started through `bash -c 'exec …'`.
+            && running("mcp-test-server") >= 2
+            && running("sleep 600") >= 1
+            && stray.is_some(),
+        "the run was failed with its whole tree running — the recorder, the agent, its MCP \
+         servers, its commands and a stray outside the recorder's group and parent links: {log}"
+    );
+    let still_running: Vec<String> = aborted
+        .marked
+        .iter()
+        .filter(|process| !process.has_exited())
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        still_running.is_empty(),
+        "every process running at the failure has exited: {still_running:?}: {log}"
+    );
 }
 
 /// `/bin/bash -c`, spawned the way agents spawn commands
@@ -893,10 +1040,10 @@ async fn test_a_shell_without_the_shim_is_ended_by_its_forking_parent() {
 /// published and the recovery confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_a_self_relaunching_agent_s_commands_are_monitored() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new("self_relaunching_agent");
     let agent = write_relaunching_node_agent(fixture.dir(), &fixture.unblock, "/bin/zsh");
     records_a_live_monitor(
-        &fixture,
+        &mut fixture,
         Scenario {
             test: "self_relaunching_agent",
             flags: &["--passthrough"],
@@ -904,6 +1051,7 @@ async fn test_a_self_relaunching_agent_s_commands_are_monitored() {
             env: Vec::new(),
             stalled_command: STALLED_SCRIPT,
             monitor_said: &[],
+            abort_mid_flight: false,
         },
     )
     .await;
@@ -917,11 +1065,11 @@ async fn test_a_self_relaunching_agent_s_commands_are_monitored() {
 /// which must be what an untraced start through `env` gives it (`argv[0]`
 /// `node`, the name in its `#!` line, then the script and its arguments).
 async fn npm_wrapped_native_agent(test: &str, flags: &[&str]) {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new(test);
     let agent = write_npm_wrapped_native_agent(fixture.dir(), &fixture.unblock, "/bin/bash");
     let recorded_argv = fixture.dir().join("recorded-argv.json");
     records_a_live_monitor(
-        &fixture,
+        &mut fixture,
         Scenario {
             test,
             flags,
@@ -929,18 +1077,24 @@ async fn npm_wrapped_native_agent(test: &str, flags: &[&str]) {
             env: vec![("AH_TEST_ARGV_FILE", recorded_argv.clone().into())],
             stalled_command: STALLED_SCRIPT,
             monitor_said: &[],
+            abort_mid_flight: false,
         },
     )
     .await;
     // The same script started untraced, through `env`.
     let untraced_argv = fixture.dir().join("untraced-argv.json");
-    let status = Command::new(&agent)
-        .args(["--model", "m1"])
-        .env("AH_TEST_ARGV_FILE", &untraced_argv)
-        .env("AH_TEST_ARGV_ONLY", "1")
-        .env_remove("DYLD_INSERT_LIBRARIES")
-        .status()
-        .expect("run the wrapper untraced");
+    let status = fixture
+        .tree
+        .spawn(
+            Command::new(&agent)
+                .args(["--model", "m1"])
+                .env("AH_TEST_ARGV_FILE", &untraced_argv)
+                .env("AH_TEST_ARGV_ONLY", "1")
+                .env_remove("DYLD_INSERT_LIBRARIES"),
+        )
+        .expect("run the wrapper untraced")
+        .wait()
+        .expect("wait for the untraced wrapper");
     assert!(status.success(), "{status:?}");
     let read = |path: &Path| -> Vec<String> {
         serde_json::from_slice(&std::fs::read(path).expect("read an argument vector"))
@@ -1047,7 +1201,7 @@ fn serve_task_manager(socket: &Path, recordings: &Path) -> tokio::task::JoinHand
 /// as distribution wrappers do), which the launch mark keeps from being taken
 /// for a command.
 async fn acp_session(test: &str, direct: bool) {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new(test);
     let agent = write_acp_agent(fixture.dir(), &fixture.unblock, "/bin/zsh");
     let agent_command = if direct {
         format!(
@@ -1071,8 +1225,9 @@ async fn acp_session(test: &str, direct: bool) {
     if direct {
         env.push(("AH_TASK_MANAGER_DIRECT_SOCKET", "1".into()));
     }
+    let work = fixture.work.clone().into_os_string();
     records_a_live_monitor(
-        &fixture,
+        &mut fixture,
         Scenario {
             test,
             flags: &["--passthrough", "--task-manager-socket", &socket_flag],
@@ -1086,7 +1241,7 @@ async fn acp_session(test: &str, direct: bool) {
                 "--working-copy".into(),
                 "in-place".into(),
                 "--cwd".into(),
-                fixture.work.clone().into_os_string(),
+                work,
                 "--prompt".into(),
                 "Fix the failing build.".into(),
                 "--acp-agent-cmd".into(),
@@ -1095,6 +1250,7 @@ async fn acp_session(test: &str, direct: bool) {
             env,
             stalled_command: "/bin/zsh -c",
             monitor_said: &["an Agent Harbor launcher started the agent"],
+            abort_mid_flight: false,
         },
     )
     .await;
@@ -1123,7 +1279,7 @@ async fn test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape() {
 /// its exit-0 end confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_an_agent_started_through_npx_is_monitored() {
-    let fixture = Fixture::new();
+    let mut fixture = Fixture::new("npx_launched_agent");
     let agent = write_node_agent(fixture.dir(), &fixture.unblock, "/bin/zsh", None);
     let bin = fixture.work.join("node_modules/.bin");
     std::fs::create_dir_all(&bin).expect("create the npm project");
@@ -1135,7 +1291,7 @@ async fn test_an_agent_started_through_npx_is_monitored() {
     std::os::unix::fs::symlink(&agent, bin.join("agent-cli")).expect("link the bin");
     let npm_cache = fixture.dir().join("npm-cache");
     records_a_live_monitor(
-        &fixture,
+        &mut fixture,
         Scenario {
             test: "npx_launched_agent",
             flags: &["--passthrough"],
@@ -1151,6 +1307,7 @@ async fn test_an_agent_started_through_npx_is_monitored() {
             ],
             stalled_command: "/bin/zsh -c",
             monitor_said: &["it is a package runner's script starting a package's program"],
+            abort_mid_flight: false,
         },
     )
     .await;

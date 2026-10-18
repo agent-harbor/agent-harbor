@@ -31,6 +31,7 @@ use std::path::PathBuf;
 use ah_command_trace_e2e_tests::find_shim_path;
 use ah_command_trace_proto::{Request, command_id_for_pid};
 use ah_command_trace_server::test_utils::TestServer;
+use ah_test_process_tree::ProcessTree;
 use tempfile::TempDir;
 use tokio::time::{Duration, sleep};
 
@@ -52,9 +53,14 @@ fn loadable_bash() -> PathBuf {
 }
 
 /// Run `script` in a shimmed `bash -c`, returning its output and what the
-/// shim sent.
+/// shim sent. The shell is a root of a process tree that is torn down when
+/// this returns, panics or is cancelled (a test's `timeout`), so nothing the
+/// shell started outlives the test.
 async fn traced(script: &str) -> (std::process::Output, Vec<Request>) {
     let tmp = TempDir::new().expect("tmpdir");
+    // After `tmp`, so it is dropped first: the processes are torn down before
+    // their directory is removed.
+    let mut tree = ProcessTree::new("shim_process_identity");
     let socket_path = tmp.path().join("trace.sock");
     let server = TestServer::new(&socket_path);
     let requests = server.clone();
@@ -65,16 +71,23 @@ async fn traced(script: &str) -> (std::process::Output, Vec<Request>) {
     // `AH_SANDBOX_TOOLS_DIR`, under which propagation rewrites `/usr/bin`
     // tools to Nix-built (arm64) copies — a recorded agent's environment has
     // no such directory, and the system tools are what it runs.
-    let output = tokio::process::Command::new(loadable_bash())
+    let mut command = tokio::process::Command::new(loadable_bash());
+    command
         .args(["-c", script])
         .env("DYLD_INSERT_LIBRARIES", find_shim_path())
         .env("LD_PRELOAD", find_shim_path())
         .env("AH_CMDTRACE_SOCKET", &socket_path)
         .env("AH_CMDTRACE_LOG", "0")
         .env_remove("AH_SANDBOX_TOOLS_DIR")
-        .output()
-        .await
-        .expect("run the traced shell");
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    tree.tag(command.as_std_mut());
+    let shell = command.spawn().expect("run the traced shell");
+    if let Some(pid) = shell.id() {
+        tree.adopt(pid);
+    }
+    let output = shell.wait_with_output().await.expect("run the traced shell");
     sleep(Duration::from_millis(200)).await;
     let requests = requests.get_requests().await;
     server_task.abort();
@@ -269,6 +282,7 @@ mod env_scripts {
     use std::process::Output;
 
     use ah_command_trace_e2e_tests::find_shim_path;
+    use ah_test_process_tree::ProcessTree;
     use tempfile::TempDir;
 
     /// A directory of scripts whose interpreter `ah-showargs` (in `bin/`, the
@@ -321,7 +335,8 @@ mod env_scripts {
     }
 
     /// Run `program args…` in `cwd` with `search_path`, with the shim
-    /// (`traced`) or without.
+    /// (`traced`) or without, as a root of a process tree that is torn down
+    /// when it returns.
     fn run(program: &Path, args: &[&str], cwd: &Path, search_path: &str, traced: bool) -> Output {
         let mut command = std::process::Command::new(program);
         command
@@ -341,7 +356,7 @@ mod env_scripts {
                 .env("DYLD_INSERT_LIBRARIES", find_shim_path())
                 .env("AH_CMDTRACE_SOCKET", cwd.join("no-server.sock"));
         }
-        command.output().expect("run")
+        ProcessTree::new("env_scripts").output(&mut command).expect("run")
     }
 
     fn text(output: &Output) -> String {

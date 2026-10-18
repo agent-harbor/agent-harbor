@@ -2276,8 +2276,6 @@ value naming another _ordinary_ account on the host is still a redirection, and
   existing `ah server drop-privs-exec` wrapper drops to. With the key unset the
   Unix path is unchanged.
 
-<a id="branch-ensure-privileged-session-prerequisites"></a>
-
 ### `[branch]` Section
 
 Lifecycle hooks for branch/workspace creation. Two optional commands bracket the
@@ -2289,6 +2287,10 @@ create` — see [CLI](CLI.md#ah-branch)):
 pre-create  = "..."    # runs on the HOST, in the source workspace, BEFORE the branch is allocated
 post-create = "..."    # runs INSIDE the new branch (cwd = exec_path), AFTER allocation
 ```
+
+The same section also holds the reconciled, approval-gated
+[`[[branch.ensure-privileged-session-prerequisites]]`](#branch-ensure-privileged-session-prerequisites)
+entries, described after the creation hooks.
 
 - `branch.pre-create`: a command run on the host, with the current directory set
   to the source repository/workspace, **before** the branch resource is
@@ -2345,6 +2347,89 @@ floor](#security-critical-keys-and-the-monotonic-policy-floor)):
 - `ah config --explain-security` reports the effective `branch.pre-create` /
   `branch.post-create` values, their introducing scope, and whether consent was
   granted.
+
+<a id="branch-ensure-privileged-session-prerequisites"></a>
+
+#### `[[branch.ensure-privileged-session-prerequisites]]`
+
+Privileged, idempotent bring-up steps that must be **ready** before AH launches
+or resumes any agent session for the project — for example a host service that
+the branch provider itself depends on. Unlike `pre-create` / `post-create`,
+these entries are not one-shot creation hooks: they are reconciled before every
+new or recovered session execution and after every host/VM/container generation
+change. The lifecycle, approval, privilege-drop, and crash-recovery contract is
+[Privileged Session Prerequisites](Privileged-Session-Prerequisites.md)
+(BP-1..BP-8); this section defines only the configuration shape.
+
+```toml
+[[branch.ensure-privileged-session-prerequisites]]
+id = "ah-fs-snapshots-daemon"                        # required, stable
+target = "host"                                      # "host" | "execution-environment"
+command = "just clean-restart-ah-fs-snapshots-daemon" # required; string or argv
+readiness = "just check-ah-fs-snapshots-daemon"       # required; string or argv
+approval-inputs = ["Justfile", "scripts/start-ah-fs-snapshots-daemon.sh"]
+working-directory = "workspace"
+# privilege-profile = "ah-fs-snapshots"   # name of a host-enrolled profile
+timeout = "15m"
+readiness-timeout = "60s"
+depends-on = []
+environment-keys = ["NIX_PATH"]
+```
+
+| Key                 | Type                                     | Default                   | Meaning                                                                                                                                                                                                                                                                                                                                                                           |
+| ------------------- | ---------------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`                | string, **required**                     | —                         | Stable identifier, unique within the effective configuration (`[A-Za-z0-9._-]+`). It keys approval records, durable preparation state, `depends-on`, and `--approve <id>`. Renaming an entry is a new entry that needs a new approval.                                                                                                                                            |
+| `target`            | `"host"` \| `"execution-environment"`    | `"execution-environment"` | Where the entry runs and when (BP-1). `host` runs on the machine that owns the branch provider, before the branch is attached or restored. `execution-environment` runs inside the VM/devcontainer (or on the host for plain local execution) after the branch workspace exists and before the agent starts.                                                                      |
+| `command`           | string \| array of strings, **required** | —                         | The idempotent bring-up. Same shape as `pre-create`: a string is run by the configured command interpreter, an array is run as argv with no shell. AH treats it as opaque (BP-6): it records, displays, approves, and replays these exact bytes and never rewrites or interprets them.                                                                                            |
+| `readiness`         | string \| array of strings, **required** | —                         | Probe run first and again after `command` (BP-2). Exit status 0 means ready. An entry without a readiness probe is a configuration error, never "always ready".                                                                                                                                                                                                                   |
+| `approval-inputs`   | array of paths                           | `[]`                      | Workspace-relative files whose **content digests** join the approval digest (BP-5), typically the runner definition and scripts an indirect command reaches. A convenience for invalidating consent, not a claim that AH found the command's closure; entries with mutable indirection and no inputs get a limited-integrity warning. Paths must not be absolute or contain `..`. |
+| `working-directory` | string                                   | `"workspace"`             | `"workspace"`: the checkout whose configuration declared the entry (for `host`, the source workspace on the host; for `execution-environment`, the branch's `exec_path` inside the environment). Any other value is a relative path resolved under that directory, with the same restrictions as `approval-inputs`.                                                               |
+| `privilege-profile` | string                                   | unset                     | Name of a privilege profile enrolled in **trusted host/executor policy** (bootstrap mechanism, drop-to identity, retained capabilities). The entry can only reference a profile, never define one; unset selects the host's default profile for the target, and with none enrolled preparation blocks with `privilege_required` (BP-6).                                           |
+| `timeout`           | duration string                          | `"15m"`                   | Upper bound for one `command` attempt. Expiry fails the attempt as non-terminal (BP-3) and is retried after backoff.                                                                                                                                                                                                                                                              |
+| `readiness-timeout` | duration string                          | `"60s"`                   | Upper bound for one `readiness` run; expiry counts as not ready.                                                                                                                                                                                                                                                                                                                  |
+| `depends-on`        | array of entry ids                       | `[]`                      | Entries that must be ready before this one is prepared. Unknown ids and cycles are configuration errors; an `execution-environment` entry may depend on a `host` entry, but not the reverse.                                                                                                                                                                                      |
+| `environment-keys`  | array of strings                         | `[]`                      | **Names** of variables passed from the invoking environment into the otherwise sanitized environment of `command` and `readiness`. Names must match `[A-Za-z_][A-Za-z0-9_]*`; only the names (never values) are recorded and included in the approval digest.                                                                                                                     |
+
+Merge semantics: entries from all layers are collected and keyed by `id`. A
+higher-precedence layer that defines the same `id` replaces the whole entry —
+fields are never merged across layers, because approval binds the complete
+resolved entry. The layer that supplied the winning definition is the entry's
+**introducing scope**. Entries have no flag or ENV mapping; they come only from
+configuration layers.
+
+**Security — trust-tiered, approval always required.** Like `pre-create` /
+`post-create`, entries are **security-critical** and execute arbitrary code,
+here with bootstrap privilege. They differ from the creation hooks in one way:
+**no** scope runs an entry without approval. The first use of every effective
+entry — and every change to its resolved digest (command, readiness, target,
+working directory, privilege profile, timeouts, dependencies, environment key
+names, introducing scope, or an `approval-inputs` file) — requires the
+interactive approval of BP-4/BP-5, stored outside the repository. The only
+exception is the administrator-enrolled disposable-CI policy of BP-5b.
+Repository scopes cannot select a privilege profile that host policy does not
+allow them, and under a **third-party BYOS grant** repo-provided entries are
+refused unless the grant's policy floor permits them. `ah config
+--explain-security` reports each effective entry, its introducing scope, and its
+approval status.
+
+Example — Agent Harbor's own checkout declares its per-worktree snapshot daemon
+(see [BP-6](Privileged-Session-Prerequisites.md#bp-6-bootstrap-privileged-then-drop-immediately)):
+
+```toml
+[[branch.ensure-privileged-session-prerequisites]]
+id = "ah-fs-snapshots-daemon"
+target = "host"
+command = "just clean-restart-ah-fs-snapshots-daemon"
+readiness = "just check-ah-fs-snapshots-daemon"
+approval-inputs = [
+  "Justfile",
+  "scripts/start-ah-fs-snapshots-daemon.sh",
+  "scripts/stop-ah-fs-snapshots-daemon.sh",
+  "scripts/check-ah-fs-snapshots-daemon.sh",
+  "scripts/create-test-filesystems.sh",
+  "scripts/cleanup-test-filesystems.sh",
+]
+```
 
 ### Sandbox Configuration
 

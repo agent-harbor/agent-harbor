@@ -620,6 +620,10 @@ ah-remote-session-daemon = { workspace = true }
 # WA2: locates the fault-injecting project materializer fixture built by
 # `ah-git-materializer` (another package's binary).
 ah-test-paths = { workspace = true }
+# Agent Notification Channel M10: the live `ah agent record` tests tear down
+# the whole process tree they start (recorder, launcher, agent, its MCP servers
+# and commands) on success, failure, panic and termination signals.
+ah-test-process-tree = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }

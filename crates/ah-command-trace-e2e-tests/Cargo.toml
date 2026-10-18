@@ -97,6 +97,9 @@ ah-llm-cost = { workspace = true }
 ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-test-paths = { workspace = true }
+# The traced shells `shim_process_identity` runs, and everything they start,
+# are torn down however the test ends.
+ah-test-process-tree = { workspace = true }
 chrono = "0.4"
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
