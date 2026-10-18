@@ -3558,42 +3558,34 @@ mod tests {
         assert_eq!(monitored(&live), [9_102]);
     }
 
-    /// A real `sh -c` process (in its own group), killed with what it
-    /// started on drop.
+    /// A real `sh -c` process (in its own group), torn down with what it
+    /// started when dropped or when the test process is sent a termination
+    /// signal (see `ah_test_process_tree`).
     #[cfg(unix)]
-    struct Shell(std::process::Child);
+    struct Shell {
+        _tree: ah_test_process_tree::ProcessTree,
+        pid: u32,
+    }
 
     #[cfg(unix)]
     impl Shell {
         fn spawn() -> Self {
-            use std::os::unix::process::CommandExt as _;
-            Self(
-                std::process::Command::new("/bin/sh")
-                    .args(["-c", "sleep 600; :"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .process_group(0)
-                    .spawn()
-                    .expect("spawn sh"),
-            )
+            let mut tree = ah_test_process_tree::ProcessTree::new("live_anti_halting");
+            let pid = tree
+                .spawn(
+                    std::process::Command::new("/bin/sh")
+                        .args(["-c", "sleep 600; :"])
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null()),
+                )
+                .expect("spawn sh")
+                .id();
+            Self { _tree: tree, pid }
         }
 
         fn pid(&self) -> u32 {
-            self.0.id()
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for Shell {
-        fn drop(&mut self) {
-            if let Ok(group) = libc::pid_t::try_from(self.0.id()) {
-                // SAFETY: signals the process group this test created.
-                unsafe {
-                    libc::kill(-group, libc::SIGKILL);
-                }
-            }
-            let _ = self.0.wait();
+            self.pid
         }
     }
 

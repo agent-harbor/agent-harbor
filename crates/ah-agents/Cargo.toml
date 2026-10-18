@@ -152,6 +152,9 @@ ah-analytics = { workspace = true }
 ah-local-db = { workspace = true }
 ah-repo = { workspace = true }
 ah-test-paths = { workspace = true }
+# The real shells the live-monitor tests run are torn down with everything
+# they start on drop and on the test runner's termination signals.
+ah-test-process-tree = { workspace = true }
 ci-skip-tracker = { workspace = true }
 llm-api-proxy = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = [

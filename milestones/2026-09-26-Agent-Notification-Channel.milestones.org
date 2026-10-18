@@ -1628,6 +1628,26 @@
       run no monitor. A live monitor notifies and never terminates: its `Kill`
       recommendation is not acted on, and every conclusion keeps the default
       `StallDelivery::Monitor`, which M11 sets from `[anti_halting.process_timeouts]`)
+    - [X] Tear down the whole process tree every live test starts, however the
+      test ends (review follow-up: failed runs of the live `ah agent record`
+      tests had left their stand-in agents, MCP helpers and `sleep`s running,
+      found 11–19 hours later). The test-support crate `ah-test-process-tree`
+      (`ProcessTree`, Unix) spawns each root in its own process group with a
+      per-tree environment marker; its teardown freezes (`SIGSTOP`) everything
+      its nets reach before killing anything — the roots' groups, the roots'
+      descendants proven by parent links (`ah_proc_contain::walk`, which
+      survive `setsid`), every process of the user carrying the marker
+      (macOS `KERN_PROCARGS2`, Linux `/proc/<pid>/environ`), whatever its
+      group, session or parent, and the process groups marked processes lead —
+      then kills it all and sweeps the marker until nothing carries it. It runs
+      when the tree is dropped (success, failed assertion, deadline panic) and,
+      for every live tree, on `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT` before the
+      signal's default action (cargo-nextest's `slow-timeout` signals the test's
+      process group, which the roots have left). Used by
+      `crates/ah-cli/tests/live_anti_halting_record.rs` (the recorder, `git`,
+      the untraced wrapper run), `crates/ah-command-trace-e2e-tests/tests/
+      shim_process_identity.rs` (the traced shells, the env-script runs) and the
+      real shells of the `ah-agents` bridge and live-monitor tests
 
 *** Verification
     - test_name: test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process
@@ -2229,6 +2249,36 @@
       status: passing
       falsifying_mutation: Counting a signalled end as progress (`*exit_code == Some(0) || signal.is_some()`): "CommandEnded { exit_code: None, signal: Some(9) }", left true right false
       file: crates/ah-command-trace-server/src/anti_halting/events.rs
+
+    - test_name: test_a_run_that_fails_mid_flight_leaves_no_process_behind
+      description: The REST executor's launch shape through the real `ah agent record --passthrough` is failed on purpose (an `AbortedMidFlight` panic) as soon as its stall is concluded — the recorder, the stdin-prompt wrapper, the stand-in agent, both MCP servers, the idling shells, the stalled `/bin/zsh -c`, the `sleep`s, and a stray the agent leaves in a session of its own whose parent has exited (outside the recorder's process group and parent links) all running and carrying the test's marker — and once the failure has unwound, no process carrying the marker is left and every process running at the failure has exited. Also observed: the whole `live_anti_halting_record` target run 3 times with no leftover (`pgrep` for every process shape the tests start, and every marked process), once with every scenario forced to fail right after its conclusion (13 failures, no leftover), and the executor-shape test's process group sent `SIGTERM` mid-flight as nextest's timeout does (13 marked processes, none left)
+      status: passing
+      falsifying_mutation: Reducing `ProcessTree`'s drop to the old failure path (kill and reap the recorder only): "no process the failed run started is left running: [MarkedProcess { … mcp-test-server }, MarkedProcess { … command: \"sleep 600\" } …]" — and the stand-in agent, the stdin-prompt wrapper (re-parented to `launchd`), both MCP servers, `npm exec`, the idling shells and five `sleep 600`s were found running after the run
+      file: crates/ah-cli/tests/live_anti_halting_record.rs
+
+    - test_name: test_teardown_kills_the_group_the_tree_below_and_escaped_orphans
+      description: A real root (the test binary in a fixture role) runs six `sleep`s, each reachable by only some nets — in its group; `setsid` children with and without the environment; a `setsid` orphan; an environment-less orphan in its group; and an environment-less orphan in a marked `setsid` leader's group (the orphans ignore `SIGHUP`, so the freeze of an orphaned group does not end them) — and tearing the tree down leaves none of them, the root or any marked process running, reports no survivor, and spares a `sleep` the test started outside the tree
+      status: passing
+      falsifying_mutation: Not walking parent links (`walk::Guard::new(..).filter(|_| false)`): still running ["unmarked Unmarked { pid: 45335, … }"] (the environment-less `setsid` child); not killing the groups marked processes lead (`&& process.pid < 0`): still running the environment-less orphan in the marked leader's group; no marker sweep (no freeze of marked processes, `sweep` returning at once): "the teardown reports no survivor" (the marked `setsid` orphan). Not killing the roots' groups alone stays green by design: the root carries the marker and leads its group, so the sweep reaches the group too
+      file: crates/ah-test-process-tree/tests/process_tree.rs
+
+    - test_name: test_a_panicking_test_tears_its_tree_down
+      description: A test body that panics with the escaping root's processes running tears its tree down while unwinding
+      status: passing
+      falsifying_mutation: A drop that does not tear down (`let survivors: Vec<MarkedProcess> = Vec::new();`): "nothing the test started is running: marked [MarkedProcess { pid: 50724, … sleep 600 }, …]"
+      file: crates/ah-test-process-tree/tests/process_tree.rs
+
+    - test_name: test_teardown_spares_lookalike_markers_and_other_trees
+      description: The marker sweep matches the tree's variable name exactly. Processes the test starts outside every tree whose environment or arguments only resemble the marker (a variable named the marker plus a digit or a suffix, or one character short of it, a value holding `<marker>=`, the marker as an argument) are neither killed nor stopped by the teardown, and neither is the process of another live tree with the same test name. Only the tree's own process is marked and torn down. Also observed: two processes holding trees intact (never stopped or killed, checked every 50 ms for 40 s) while six rounds of the whole `process_tree` target and pairs of concurrent same-name teardowns ran beside them
+      status: passing
+      falsifying_mutation: Matching the marker without its `=` (`format!("{marker}")`): "only the tree's own process carries its marker" (the marker-plus-digit, marker-plus-suffix and marker-as-argument bystanders marked); matching it anywhere in a string (`windows(..).any(..)` for `starts_with`): the same failure (the bystander whose value holds `<marker>=` marked)
+      file: crates/ah-test-process-tree/tests/process_tree.rs
+
+    - test_name: test_a_termination_signal_tears_every_live_tree_down
+      description: A process owning a tree around an escaping root, sent `SIGTERM` (what cargo-nextest sends a test that overruns its `slow-timeout`), tears the tree down and then dies of the signal (default action); the inner tree's processes also carry the outer tree's marker (trees nest)
+      status: passing
+      falsifying_mutation: Not starting the termination-signal thread (`let _ = tear_down_on_termination_signals as fn();`): "nothing the test started is running: marked [MarkedProcess { pid: 49722, … }, …]" (the owner died with its tree running)
+      file: crates/ah-test-process-tree/tests/process_tree.rs
 
 ** M11: Wire `[anti_halting.process_timeouts]` delivery (`monitor` exponential backoff vs `auto_background`) and `ah-background-proc` CLI
    :PROPERTIES:

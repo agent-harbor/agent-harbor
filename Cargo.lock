@@ -836,6 +836,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-static-inject",
  "ah-test-paths",
+ "ah-test-process-tree",
  "anyhow",
  "async-trait",
  "axum 0.7.9",
@@ -1257,6 +1258,7 @@ dependencies = [
  "ah-static-inject",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-process-tree",
  "ah-tui",
  "ah-tui-multiplexer",
  "ah-vault",
@@ -1485,6 +1487,7 @@ dependencies = [
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-test-paths",
+ "ah-test-process-tree",
  "anyhow",
  "chrono",
  "ci-skip-tracker",
@@ -3706,6 +3709,15 @@ name = "ah-test-paths"
 version = "0.6.12"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "ah-test-process-tree"
+version = "0.6.12"
+dependencies = [
+ "ah-proc-contain",
+ "libc",
+ "signal-hook",
 ]
 
 [[package]]

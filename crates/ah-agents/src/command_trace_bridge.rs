@@ -1004,7 +1004,6 @@ mod tests {
         };
         use ah_rest_api_contract::SessionEvent as RecordedSessionEvent;
         use std::io::{BufRead, Write as _};
-        use std::os::unix::process::CommandExt as _;
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
         use tokio::io::AsyncWriteExt as _;
@@ -1044,31 +1043,39 @@ mod tests {
             }
         }
 
-        /// A real shell running a command, in its own process group, killed
-        /// (with everything it started) on drop.
+        /// A real shell running a command, in its own process group, torn
+        /// down with everything it started when dropped — or when the test
+        /// process is sent a termination signal (a test runner's timeout),
+        /// which no longer reaches a shell outside the test's process group
+        /// (see `ah_test_process_tree`).
         pub(super) struct ShellCommand {
-            child: std::process::Child,
+            _tree: ah_test_process_tree::ProcessTree,
+            pid: u32,
             pub(super) script: String,
         }
 
         impl ShellCommand {
             pub(super) fn spawn(script: &str) -> Self {
-                let child = std::process::Command::new("/bin/sh")
-                    .args(["-c", script])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .process_group(0)
-                    .spawn()
-                    .expect("spawn a shell command");
+                let mut tree = ah_test_process_tree::ProcessTree::new("command_trace_bridge");
+                let pid = tree
+                    .spawn(
+                        std::process::Command::new("/bin/sh")
+                            .args(["-c", script])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null()),
+                    )
+                    .expect("spawn a shell command")
+                    .id();
                 Self {
-                    child,
+                    _tree: tree,
+                    pid,
                     script: script.to_string(),
                 }
             }
 
             pub(super) fn pid(&self) -> u32 {
-                self.child.id()
+                self.pid
             }
 
             /// The `CommandStart` the shim reports for this command: the
@@ -1098,18 +1105,6 @@ mod tests {
                     signal: 0,
                     end_time_ns: 0,
                 })
-            }
-        }
-
-        impl Drop for ShellCommand {
-            fn drop(&mut self) {
-                if let Ok(group) = libc::pid_t::try_from(self.child.id()) {
-                    // SAFETY: signals the process group this test created.
-                    unsafe {
-                        libc::kill(-group, libc::SIGKILL);
-                    }
-                }
-                let _ = self.child.wait();
             }
         }
 
