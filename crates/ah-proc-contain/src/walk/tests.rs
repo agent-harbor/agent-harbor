@@ -960,6 +960,21 @@ fn a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead() {
 #[test]
 fn kill_tree_catches_processes_forked_while_it_walks() {
     logged("kill_tree_catches_processes_forked_while_it_walks", |log| {
+        // `survivors` below answers `vec![-1]` when `walker.list()` is not
+        // `Listing::Complete`, so on a `hidepid` host this reports "1
+        // processes forked during the walk survived it: [-1]" -- the sentinel
+        // for an incomplete listing, not a real survivor. Naming who is left
+        // needs a complete table, which a restricted `/proc` cannot give.
+        //
+        // Linux-only: `proc_restricted` and the skip tracker are both gated
+        // to it.
+        #[cfg(target_os = "linux")]
+        if proc_restricted() {
+            ci_skip_tracker::skip!(
+                "this host mounts /proc with hidepid, so the walk is always Listing::Partial \
+                 and `survivors` can only answer its [-1] sentinel"
+            );
+        }
         // The anchor (never signalled by the walk) waits; its child forks
         // sleepers in a tight loop — bounded, so a broken walk cannot turn it
         // into a fork storm. All share the anchor's process group.
