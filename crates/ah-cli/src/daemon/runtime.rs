@@ -998,6 +998,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             platform_bot_token_source,
             named_api_keys: env_named_api_keys.clone(),
             recording_upload_tokens,
+            chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())

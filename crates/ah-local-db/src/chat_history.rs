@@ -60,6 +60,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
+use crate::chat_history_keys::{
+    ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader,
+};
+
 /// OS Keychain service identifier for the local chat history master key.
 pub const CHAT_HISTORY_KEYCHAIN_SERVICE: &str = "agent-harbor.chat-history";
 
@@ -122,8 +126,15 @@ pub enum ChatHistoryError {
     #[error("Cryptographic error: {0}")]
     Crypto(#[from] CryptoError),
 
-    #[error("Keychain error: {0}")]
-    Keychain(String),
+    /// No chat history master key could be loaded or stored. The history is
+    /// unavailable until the reason is resolved; there is no fallback key
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Key storage").
+    #[error("History unavailable: {0}")]
+    KeyUnavailable(String),
+
+    /// The database holding the history could not be opened.
+    #[error("History database unavailable: {0}")]
+    DatabaseOpen(String),
 
     #[error("Zstd compression/decompression error: {0}")]
     Compression(String),
@@ -297,160 +308,27 @@ impl ChatHistoryKeyHierarchy {
     }
 }
 
-fn default_master_key_fallback_path() -> Option<std::path::PathBuf> {
-    if let Ok(explicit) = std::env::var("AH_CHAT_HISTORY_KEY_FILE") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return Some(std::path::PathBuf::from(trimmed));
-        }
-    }
-    crate::Database::default_base_dir()
-        .ok()
-        .map(|dir| dir.join("chat-history.master.key"))
-}
-
-fn read_fallback_key_file(path: &std::path::Path) -> Option<SymmetricKey> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() == KEY_LEN {
-        let mut arr = [0u8; KEY_LEN];
-        arr.copy_from_slice(&bytes);
-        return Some(SymmetricKey::from_bytes(arr));
-    }
-    // Support 64-char hex-encoded key file as well.
-    let trimmed = std::str::from_utf8(&bytes).ok()?.trim();
-    let decoded = hex::decode(trimmed).ok()?;
-    if decoded.len() == KEY_LEN {
-        let mut arr = [0u8; KEY_LEN];
-        arr.copy_from_slice(&decoded);
-        return Some(SymmetricKey::from_bytes(arr));
-    }
-    None
-}
-
-fn write_fallback_key_file(path: &std::path::Path, key: &SymmetricKey) -> ChatHistoryResult<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| ChatHistoryError::Keychain(format!("create_dir_all failed: {e}")))?;
-    }
-    std::fs::write(path, key.as_bytes())
-        .map_err(|e| ChatHistoryError::Keychain(format!("write key file failed: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
-}
-
-/// Load the 256-bit chat history master key from the OS Keychain (or mock
-/// keystore in headless tests), provisioning and storing a fresh CSPRNG key
-/// if no entry exists yet.
+/// Load the 256-bit chat history master key for the OS-store entry
+/// (`service`, `account`), provisioning a fresh random key when none exists.
 ///
-/// For the production service/account (`agent-harbor.chat-history` / `master-key-v1`),
-/// also maintains a `0600` local key file mirror at `<default_base_dir>/chat-history.master.key`
-/// (or `$AH_CHAT_HISTORY_KEY_FILE`) so CLI backfill commands run over headless SSH
-/// (where macOS Keychain may return `errSecInteractionNotAllowed`) and the local
-/// `ah-server` daemon always share the exact same 256-bit master key.
+/// The OS store is consulted first; on macOS and Windows the key is kept there
+/// only, and a legacy key file is imported and then deleted. On Linux a `0600`
+/// key file is used when `storage` is [`ChatHistoryKeyStorage::File`] or no
+/// Secret Service exists. See [`ChatHistoryMasterKeyLoader`] for the full
+/// policy; this is its production configuration.
+///
+/// # Errors
+///
+/// [`ChatHistoryError::KeyUnavailable`] with the reason. There is no fallback
+/// key.
 pub fn load_or_provision_keychain_master_key(
     service: &str,
     account: &str,
+    storage: ChatHistoryKeyStorage,
 ) -> ChatHistoryResult<SymmetricKey> {
-    let use_file_mirror =
-        service == CHAT_HISTORY_KEYCHAIN_SERVICE && account == CHAT_HISTORY_KEYCHAIN_ACCOUNT;
-    let fallback_path = if use_file_mirror {
-        default_master_key_fallback_path()
-    } else {
-        None
-    };
-
-    if let Some(ref path) = fallback_path {
-        if let Some(existing) = read_fallback_key_file(path) {
-            return Ok(existing);
-        }
-    }
-
-    #[cfg(test)]
-    {
-        static TEST_STORE_INIT: std::sync::Once = std::sync::Once::new();
-        TEST_STORE_INIT.call_once(|| {
-            if let Ok(store) = keyring_core::mock::Store::new() {
-                keyring_core::set_default_store(store);
-            }
-        });
-    }
-    #[cfg(not(test))]
-    let _ = ah_vault::unlock::ensure_keystore_installed();
-
-    let entry_res = keyring_core::Entry::new(service, account);
-
-    if let Ok(ref entry) = entry_res {
-        match entry.get_secret() {
-            Ok(secret) if secret.len() == KEY_LEN => {
-                let mut key_bytes = [0u8; KEY_LEN];
-                key_bytes.copy_from_slice(&secret);
-                let key = SymmetricKey::from_bytes(key_bytes);
-                if let Some(ref path) = fallback_path {
-                    if !path.exists() {
-                        let _ = write_fallback_key_file(path, &key);
-                    }
-                }
-                return Ok(key);
-            }
-            Ok(secret) => {
-                return Err(ChatHistoryError::Keychain(format!(
-                    "keychain secret for {service}/{account} has length {}, expected {KEY_LEN}",
-                    secret.len()
-                )));
-            }
-            Err(keyring_core::Error::NoEntry) => {
-                if let Some(ref path) = fallback_path {
-                    if let Some(existing) = read_fallback_key_file(path) {
-                        let _ = entry.set_secret(existing.as_bytes());
-                        return Ok(existing);
-                    }
-                }
-                let fresh = SymmetricKey::generate();
-                let keychain_saved = entry.set_secret(fresh.as_bytes());
-                if let Some(ref path) = fallback_path {
-                    let _ = write_fallback_key_file(path, &fresh);
-                }
-                if let Err(e) = keychain_saved {
-                    if fallback_path.as_ref().is_none_or(|p| !p.exists()) {
-                        return Err(ChatHistoryError::Keychain(format!(
-                            "set_secret failed: {e}"
-                        )));
-                    }
-                }
-                return Ok(fresh);
-            }
-            Err(other) => {
-                if let Some(ref path) = fallback_path {
-                    if let Some(existing) = read_fallback_key_file(path) {
-                        return Ok(existing);
-                    }
-                    let fresh = SymmetricKey::generate();
-                    write_fallback_key_file(path, &fresh)?;
-                    return Ok(fresh);
-                }
-                return Err(ChatHistoryError::Keychain(format!(
-                    "get_secret failed for {service}/{account}: {other}"
-                )));
-            }
-        }
-    }
-
-    if let Some(ref path) = fallback_path {
-        if let Some(existing) = read_fallback_key_file(path) {
-            return Ok(existing);
-        }
-        let fresh = SymmetricKey::generate();
-        write_fallback_key_file(path, &fresh)?;
-        return Ok(fresh);
-    }
-
-    Err(ChatHistoryError::Keychain(format!(
-        "keyring Entry::new failed for {service}/{account}"
-    )))
+    ChatHistoryMasterKeyLoader::new(storage)
+        .with_entry(service, account)
+        .load_or_provision()
 }
 
 // ===========================================================================
@@ -542,24 +420,42 @@ fn is_stop_word(word: &str) -> bool {
     STOP_WORDS.binary_search(&word).is_ok()
 }
 
-/// Heuristic to skip indexing long high-entropy secret-like tokens (e.g. raw
-/// API keys, hex hashes, or base64 blobs) in the blind index.
+/// Word-level heuristic to skip indexing secret-like tokens (raw API keys,
+/// hex hashes, base64 blobs) in the blind index. It runs on the lowercased
+/// words that remain after [`tokenize_words`] has blanked every secret the
+/// shared detectors ([`ah_domain_types::secret_patterns`]) recognize in the
+/// text, and catches what is only recognizable as a single word.
 fn looks_like_high_entropy_secret(word: &str) -> bool {
     if word.len() > 48 {
         return true;
     }
-    // Skip long hex strings (e.g. >= 32 hex chars) or sk-... token prefixes.
+    // Long hex strings (hashes, hex-encoded keys).
     if word.len() >= 32 && word.bytes().all(|b| b.is_ascii_hexdigit()) {
         return true;
     }
-    if word.starts_with("sk_") || word.starts_with("figd_") || word.starts_with("ghp_") {
+    // Prefixed token shapes. The tokenizer keeps `-` and `_`, so both the
+    // hyphenated (`sk-…`, `xai-…`) and underscored (`sk_live_…`) families
+    // arrive here whole. The hyphenated ones need a key-length body, so a
+    // hyphenated word such as `sk-learn` stays searchable.
+    const ALWAYS: &[&str] = &["sk_", "figd_", "ghp_", "gho_", "ghs_", "github_pat_"];
+    if ALWAYS.iter().any(|prefix| word.starts_with(prefix)) {
         return true;
     }
-    false
+    const WITH_BODY: &[(&str, usize)] = &[("sk-", 20), ("xai-", 20)];
+    WITH_BODY
+        .iter()
+        .any(|(prefix, body)| word.starts_with(prefix) && word.len() >= prefix.len() + body)
 }
 
-/// Normalize text into lowercase alphanumeric/underscore word tokens of length `>= 2`.
+/// Normalize text into lowercase alphanumeric/underscore word tokens of length
+/// `>= 2`.
+///
+/// Secrets are removed first: every span the shared detectors recognize
+/// (`sk-…`, `sk-ant-…`, `xai-…`, JWTs, PEM blocks) is blanked before the text
+/// is split, so neither a secret nor any fragment of it (a JWT segment, a
+/// line of a PEM body) becomes a blind-index token.
 pub fn tokenize_words(text: &str) -> Vec<String> {
+    let text = ah_domain_types::secret_patterns::blank_secrets(text);
     let mut words = Vec::new();
     let mut current = String::new();
 
@@ -1537,25 +1433,41 @@ impl EncryptedChatHistoryStore {
         })
     }
 
-    /// Initialize the encrypted chat history store using the OS Keychain master key
-    /// (`service = "agent-harbor.chat-history"`, `account = "master-key-v1"`).
-    pub async fn open_with_os_keychain(pool: AnyPool) -> ChatHistoryResult<Self> {
-        let master_key = load_or_provision_keychain_master_key(
-            CHAT_HISTORY_KEYCHAIN_SERVICE,
-            CHAT_HISTORY_KEYCHAIN_ACCOUNT,
-        )?;
+    /// Initialize the encrypted chat history store with the master key from
+    /// `keys` (in production a [`ChatHistoryMasterKeyLoader`] for the entry
+    /// `agent-harbor.chat-history` / `master-key-v1`).
+    ///
+    /// The key is loaded on a blocking thread: an OS store may block on IPC or
+    /// on a user prompt.
+    ///
+    /// # Errors
+    ///
+    /// [`ChatHistoryError::KeyUnavailable`] when `keys` cannot supply a key;
+    /// the store is never opened under any other key.
+    pub async fn open_with_key_source(
+        pool: AnyPool,
+        keys: std::sync::Arc<dyn ChatHistoryKeySource>,
+    ) -> ChatHistoryResult<Self> {
+        let master_key = tokio::task::spawn_blocking(move || keys.load_master_key())
+            .await
+            .map_err(|e| {
+                ChatHistoryError::KeyUnavailable(format!("the key loader failed: {e}"))
+            })??;
         Self::open_with_master_key(pool, master_key).await
     }
 
     /// Open the unified daemon SQLite database (`Database::open_daemon_default()`)
-    /// and initialize the encrypted chat history store with the OS Keychain
-    /// (and `0600` local key file mirror).
-    pub async fn open_default_daemon() -> ChatHistoryResult<Self> {
-        let db =
-            std::sync::Arc::new(crate::Database::open_daemon_default().await.map_err(|e| {
-                ChatHistoryError::Keychain(format!("open_daemon_default failed: {e}"))
-            })?);
-        let mut store = Self::open_with_os_keychain(db.pool().clone()).await?;
+    /// and initialize the encrypted chat history store with the master key
+    /// from `keys`.
+    pub async fn open_default_daemon(
+        keys: std::sync::Arc<dyn ChatHistoryKeySource>,
+    ) -> ChatHistoryResult<Self> {
+        let db = std::sync::Arc::new(
+            crate::Database::open_daemon_default()
+                .await
+                .map_err(|e| ChatHistoryError::DatabaseOpen(e.to_string()))?,
+        );
+        let mut store = Self::open_with_key_source(db.pool().clone(), keys).await?;
         store._db_keeper = Some(db);
         Ok(store)
     }
@@ -3092,18 +3004,64 @@ mod tests {
         );
     }
 
+    /// SDS1: the blind-index tokenizer drops `sk-…`, `sk-ant-…`, `xai-…`
+    /// keys, JWTs and PEM blocks (including every body line and JWT segment),
+    /// while ordinary hyphenated words stay searchable.
+    #[test]
+    fn test_tokenizer_never_indexes_recognized_secrets() {
+        // Invented fixtures in the documented shapes.
+        let anthropic = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWx0123";
+        let openai = "sk-proj-Ab3dEf6hIj9kLmN0pQrStUvWxYz";
+        let xai = "xai-AbCdEfGhIjKlMnOpQrStUvWxYz0123";
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0.c2lnbmF0dXJl";
+        let pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkq\nQUJDREVGR0hJ\n-----END PRIVATE KEY-----";
+        let text = format!(
+            "use {anthropic} or {openai} or {xai}; token {jwt}; key:\n{pem}\nthen run sk-learn"
+        );
+        let words = tokenize_words(&text);
+        for fragment in [
+            "sk-ant",
+            "api03",
+            "sk-proj",
+            "xai-",
+            "eyjhbgcioijiuzi1nij9",
+            "c2lnbmf0dxjl",
+            "miievqibadanbgkq",
+            "qujdrevgr0hj",
+            "begin",
+            "private",
+        ] {
+            assert!(
+                !words.iter().any(|w| w.contains(fragment)),
+                "{fragment} leaked into the index: {words:?}"
+            );
+        }
+        for kept in ["use", "token", "key", "then", "run", "sk-learn"] {
+            assert!(words.iter().any(|w| w == kept), "{kept} missing: {words:?}");
+        }
+        // Word-level backstop for a key with no word boundary before it.
+        assert!(looks_like_high_entropy_secret(
+            "sk-abcdefghijklmnopqrstuvwx"
+        ));
+        assert!(looks_like_high_entropy_secret(
+            "xai-abcdefghijklmnopqrstuvwx"
+        ));
+        assert!(!looks_like_high_entropy_secret("sk-learn"));
+    }
+
     #[test]
     fn test_keychain_master_key_and_hkdf_subkey_domain_separation() {
-        let k1 = load_or_provision_keychain_master_key(
-            "agent-harbor.chat-history.test",
-            "test-account-1",
-        )
-        .expect("provision master key in mock keychain");
-        let k2 = load_or_provision_keychain_master_key(
-            "agent-harbor.chat-history.test",
-            "test-account-1",
-        )
-        .expect("reload master key from mock keychain");
+        // Mock justification: no OS credential store can be driven headlessly
+        // on every host; `keyring_core`'s mock implements the same `Entry`
+        // API. No key file is configured, so nothing outside it is touched.
+        let store: std::sync::Arc<keyring_core::CredentialStore> =
+            keyring_core::mock::Store::new().expect("mock store");
+        let loader = ChatHistoryMasterKeyLoader::new(ChatHistoryKeyStorage::OsStore)
+            .with_entry("agent-harbor.chat-history.test", "test-account-1")
+            .with_store(crate::chat_history_keys::KeyStoreSource::Explicit(store))
+            .with_key_file(None);
+        let k1 = loader.load_or_provision().expect("provision master key in mock keychain");
+        let k2 = loader.load_or_provision().expect("reload master key from mock keychain");
         assert_eq!(
             k1.as_bytes(),
             k2.as_bytes(),

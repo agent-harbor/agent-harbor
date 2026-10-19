@@ -12,6 +12,7 @@
 
 pub mod active_proxy;
 pub mod agent;
+pub mod agent_harbor_state;
 pub mod agent_version;
 pub mod browser_profile;
 pub mod canonical_json;
@@ -29,6 +30,7 @@ pub mod executor_features;
 pub mod experimental_features;
 pub mod extra_capability;
 pub mod fs_snapshots;
+pub mod history_key_storage;
 pub mod login_surface;
 pub mod mcp;
 pub mod model_defaults;
@@ -40,6 +42,7 @@ pub mod remote_view;
 pub mod repository;
 pub mod sandbox;
 pub mod scheduled_task;
+pub mod secret_patterns;
 pub mod session;
 pub mod session_account;
 pub mod session_event;

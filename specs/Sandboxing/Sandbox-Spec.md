@@ -156,6 +156,14 @@ The steps, in order:
    into `SandboxSpec`, or the reduction fails with every validation error,
    each naming its key and layer. A profile's revision therefore does not
    depend on the host; the spec, which records what a session ran under, does.
+6. **Hide Agent Harbor's state.** The request's `sensitive_data_paths` (by
+   default the running host's set from
+   [`ah_domain_types::agent_harbor_state`](../../crates/ah-domain-types/src/agent_harbor_state.rs):
+   the daemon and CLI databases, key files, `recordings/` and the credential
+   vault) are appended to `filesystem.hidden_paths`. This is not a profile
+   field, so no definition, layer or flag can remove it
+   ([Sensitive-Data-Sources.md § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required)).
+   A path that cannot be expressed as a `HostPath` fails the reduction.
 
 `EffectiveConfig` is the ordered list of layer documents (after pins), each
 tagged with its scope, trust tier and file or database fragment;

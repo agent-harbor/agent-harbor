@@ -110,6 +110,7 @@
 ### 5.2 Secrets & sensitive paths
 
 - Default‑deny access to known sensitive locations (e.g., `$HOME/.ssh`, `$HOME/.gnupg`, cloud credential directories, password/keyring stores). Access only via explicit approval.
+- Agent Harbor's own sensitive state is hidden in every profile and cannot be un-hidden: the daemon and CLI databases (`daemon.sqlite`, `state.db` and their `-wal`/`-shm`/`-journal` files), the key files (`chat-history.master.key`, `sandbox-capability.key`), `recordings/` and the credential `vault/` ([Sensitive-Data-Sources.md § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required); the path set is [`ah_domain_types::agent_harbor_state`](../../crates/ah-domain-types/src/agent_harbor_state.rs)). The set names entries, not Agent Harbor's directories, so the daemon socket under `$AH_HOME` stays reachable. A read-write carve-out nested strictly inside a hidden path (the session's own `recordings/<session>/artifacts`) stays reachable. On Linux sandbox-core covers each existing entry with an empty tmpfs (directories) or `/dev/null` (files) in every posture, carrying the sandbox's own mounts across, and a failure aborts the launch (`ProcessManager::hide_agent_harbor_state`). A mount can only cover an existing path, so an entry created after the sandbox started (for example a new `-wal` file) is not covered.
 
 ### 5.3 Dynamic read allow‑list (default mode)
 

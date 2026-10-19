@@ -2654,6 +2654,18 @@ impl SandboxRunArgs {
                     launcher_config = launcher_config
                         .deny_read(home_path.join(".docker").to_string_lossy().to_string());
                 }
+                // Agent Harbor's own state: daemon and CLI databases, key
+                // files, recordings, the vault (`Sensitive-Data-Sources.md`
+                // § "Session availability"). Seatbelt denies by rule, so paths
+                // created after launch (a new `-wal` file, a new recording)
+                // are covered too. The session's own read-write artifact
+                // directory inside `recordings/` is re-allowed by the profile
+                // builder (`ah_sandbox_macos::write_subpaths_reopened_after_denies`).
+                for path in ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths()
+                {
+                    launcher_config =
+                        launcher_config.deny_read(path.to_string_lossy().into_owned());
+                }
                 // System-level sensitive paths
                 launcher_config = launcher_config.deny_read("/private/var/db/dslocal");
                 launcher_config = launcher_config.deny_read("/etc/sudoers");

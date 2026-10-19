@@ -1776,6 +1776,14 @@ pub struct SandboxRequest {
     /// [`SandboxHostCapacity::detect`]; the default is an unknown host, which
     /// gets the bounded fallbacks.
     pub host: SandboxHostCapacity,
+    /// Agent Harbor's own sensitive state on the host the sandbox runs on: the
+    /// daemon and CLI databases, key files, recordings and the vault
+    /// ([`ah_domain_types::agent_harbor_state`]). Every resolved spec hides
+    /// these paths in addition to the profile's `blacklist-paths`, whatever
+    /// the profile says. The default is the running host's set
+    /// ([`ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths`]),
+    /// so a request built without thinking about it still hides them.
+    pub sensitive_data_paths: Vec<std::path::PathBuf>,
 }
 
 impl Default for SandboxRequest {
@@ -1785,6 +1793,8 @@ impl Default for SandboxRequest {
             overrides: Vec::new(),
             session: SessionPolicy::UNRESTRICTED,
             host: SandboxHostCapacity::UNKNOWN,
+            sensitive_data_paths:
+                ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths(),
         }
     }
 }
@@ -2069,7 +2079,55 @@ pub fn resolve_sandbox_spec(
 
     // 5. Resolve the host-relative resource defaults, then parse into the
     //    domain type.
-    build_spec(&profile, &settings_for_host(settings, &request.host))
+    let mut spec = build_spec(&profile, &settings_for_host(settings, &request.host))?;
+
+    // 6. Hide Agent Harbor's own state. This is not a profile field, so no
+    //    definition, layer or flag can remove it
+    //    (`Sensitive-Data-Sources.md` § "Session availability").
+    hide_sensitive_data(
+        &mut spec.filesystem.hidden_paths,
+        &request.sensitive_data_paths,
+    )
+    .map_err(|error| SandboxResolutionErrors {
+        errors: vec![SandboxResolutionError {
+            profile: Some(name.to_string()),
+            ..error
+        }],
+    })?;
+    Ok(spec)
+}
+
+/// Append the sensitive-data set to a spec's hidden paths, skipping paths
+/// already hidden.
+///
+/// # Errors
+///
+/// A path that cannot be represented as a [`HostPath`] (a control character
+/// in an environment-derived path). Resolution then fails rather than run a
+/// sandbox that leaves that path visible.
+fn hide_sensitive_data(
+    hidden: &mut Vec<HostPath>,
+    sensitive: &[std::path::PathBuf],
+) -> Result<(), SandboxResolutionError> {
+    for path in sensitive {
+        let text = path.to_string_lossy();
+        let host_path = HostPath::parse(&text).map_err(|err| SandboxResolutionError {
+            kind: ResolutionErrorKind::InvalidValue {
+                rule: Some(err.rule),
+            },
+            key: None,
+            origin: None,
+            profile: None,
+            message: format!(
+                "Agent Harbor's sensitive state path {text:?} cannot be hidden: {}",
+                err.message
+            ),
+        })?;
+        if !hidden.contains(&host_path) {
+            hidden.push(host_path);
+        }
+    }
+    Ok(())
 }
 
 /// Fill the resource keys nothing set from the host's capacity, through the

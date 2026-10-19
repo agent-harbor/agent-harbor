@@ -2445,6 +2445,7 @@ dependencies = [
  "fs2",
  "hex",
  "keyring-core",
+ "libc",
  "semver 1.0.28",
  "serde",
  "serde_json",
@@ -3369,6 +3370,7 @@ name = "ah-sandbox"
 version = "0.6.13"
 dependencies = [
  "agentharborfs-core",
+ "ah-domain-types",
  "anyhow",
  "async-trait",
  "chrono",
@@ -15841,6 +15843,7 @@ dependencies = [
 name = "sandbox-core"
 version = "0.6.13"
 dependencies = [
+ "ah-domain-types",
  "ah-egress-broker",
  "ah-proc-contain",
  "ah-sudo-broker",
