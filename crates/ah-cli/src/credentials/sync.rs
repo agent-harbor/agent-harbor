@@ -148,6 +148,10 @@ pub async fn run_sync_command(
     let passphrase = unlocked.as_ref().and_then(|how| how.passphrase().map(str::to_string));
 
     let mut bridge = vault_bridge::BridgeReport::default();
+    // Managed browser profiles this push could not seal. They are reported with
+    // the rest of the bridge report, and make the command fail once the objects
+    // that could be sealed have been uploaded.
+    let mut skipped_profiles: Vec<String> = Vec::new();
     if pushes {
         if vault.is_unlocked() {
             bridge = vault_bridge::reconcile_registry_into_vault(
@@ -158,11 +162,22 @@ pub async fn run_sync_command(
             )
             .await
             .context("seal registry credentials into the vault before pushing")?;
-            if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
-                if let Ok(bp_report) =
+            let bp_report = agent_browser_profiles::resolve_base_dir()
+                .map_err(|e| {
+                    format!("browser profiles: cannot resolve the profiles directory: {e}")
+                })
+                .and_then(|profiles_dir| {
                     vault_bridge::reconcile_browser_profiles_into_vault(&mut vault, &profiles_dir)
-                {
+                        .map_err(|e| format!("browser profiles: {e:#}"))
+                });
+            match bp_report {
+                Ok(bp_report) => {
+                    skipped_profiles.extend(bp_report.skipped.iter().cloned());
                     bridge.merge(bp_report);
+                }
+                Err(reason) => {
+                    skipped_profiles.push(reason.clone());
+                    bridge.skipped.push(reason);
                 }
             }
         } else {
@@ -187,14 +202,13 @@ pub async fn run_sync_command(
 
     if pulls && vault.is_unlocked() {
         let mut to_materialize = report.pulled.clone();
+        // An unchanged browser-profile object is materialized again only when
+        // its profile is missing on this device; an existing local profile may
+        // hold newer cookies than the vault copy.
         if let Ok(profiles_dir) = agent_browser_profiles::resolve_base_dir() {
             for id in &report.unchanged {
-                if let Some(rest) = id.strip_prefix("acct_") {
-                    if let Some(profile_name) = rest.strip_suffix("_browser-profile") {
-                        if !profiles_dir.join(profile_name).join("metadata.json").exists() {
-                            to_materialize.push(id.clone());
-                        }
-                    }
+                if vault_bridge::browser_profile_missing_locally(&mut vault, &profiles_dir, id) {
+                    to_materialize.push(id.clone());
                 }
             }
         }
@@ -215,7 +229,23 @@ pub async fn run_sync_command(
     }
     vault.lock();
 
-    print_report(&report, Some(&bridge), &server, args.json, "sync")
+    print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+    ensure_no_skipped_profiles(&skipped_profiles)
+}
+
+/// Fail a push that left managed browser profiles behind, naming each one and
+/// its reason. The report has already been printed, and the profiles that could
+/// be sealed were uploaded; the non-zero exit tells scripts that the vault does
+/// not hold every profile on this device.
+fn ensure_no_skipped_profiles(skipped_profiles: &[String]) -> Result<()> {
+    if skipped_profiles.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{} browser profile(s) were not pushed:\n  {}",
+        skipped_profiles.len(),
+        skipped_profiles.join("\n  ")
+    )
 }
 
 /// Resolve the sync target to `(base_url, api_key)`.

@@ -213,6 +213,9 @@ export const TEMPORARY_CHAT_URLS: Partial<Record<ProviderType, string>> = {
 
 const AGENT_BROWSER_PROFILES_DIR_ENV = 'AGENT_BROWSER_PROFILES_DIR';
 const PROVIDER_URL_OVERRIDES_ENV = 'AH_AUTOMATION_PROVIDER_URL_OVERRIDES';
+// Owned by `PROFILE_NAME_PATTERN` in crates/agent-browser-profiles/src/lib.rs
+// (the grammar `ah browser-profiles create` accepts, email names included); a
+// test there keeps this copy identical.
 const PROFILE_NAME_PATTERN = /^[a-z0-9][a-z0-9-_@.]{0,62}$/;
 const DEFAULT_BROWSER_VIEWPORT_WIDTH = 1280;
 const DEFAULT_BROWSER_VIEWPORT_HEIGHT = 900;

@@ -3,7 +3,8 @@
 
 //! M4 cross-device end-to-end verification for `ah credentials sync`.
 //!
-//! This stands up an in-process **mock platform vault store** (an `axum` server
+//! This stands up the shared in-process **mock platform vault store**
+//! (`common/mock_vault_relay.rs`, an `axum` server
 //! bound to an ephemeral port — the same pattern as `login_device_flow.rs`)
 //! implementing the committed Pass A object endpoints:
 //!
@@ -29,158 +30,21 @@
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
-use std::collections::BTreeMap;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
 
-use axum::{
-    Json, Router,
-    extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
-    routing::{get, put},
-};
 use serde_json::{Value, json};
 use tempfile::tempdir;
-use tokio::{net::TcpListener, task::JoinHandle};
+
+#[path = "common/mock_vault_relay.rs"]
+mod mock_vault_relay;
+use mock_vault_relay::{MockVaultRelay, write_session};
 
 /// The vault passphrase shared by both devices in the test.
 const PASSPHRASE: &str = "two-device-sync-passphrase";
 
-// =============================================================================
-// In-process mock platform vault object store
-// =============================================================================
-
-#[derive(Clone, Default)]
-struct StoredObject {
-    version: i64,
-    ciphertext: String,
-}
-
-#[derive(Clone, Default)]
-struct MockState {
-    /// object_id -> stored object. Shared across both devices (one user).
-    objects: Arc<Mutex<BTreeMap<String, StoredObject>>>,
-}
-
-struct MockServer {
-    base_url: String,
-    handle: JoinHandle<()>,
-}
-
-impl MockServer {
-    async fn stop(self) {
-        self.handle.abort();
-        let _ = self.handle.await;
-    }
-}
-
-async fn start_mock() -> MockServer {
-    let state = MockState::default();
-    let app = Router::new()
-        .route("/api/v1/vault/objects", get(list_objects))
-        .route("/api/v1/vault/objects/:id", put(put_object).get(get_object))
-        .with_state(state);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
-    let base_url = format!("http://{}", listener.local_addr().expect("addr"));
-    let handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve mock");
-    });
-    MockServer { base_url, handle }
-}
-
-/// Reject requests without a bearer token, mirroring the platform's
-/// bearer-authenticated handlers (the test always sends one). Returns
-/// `Some(401)` when the bearer is missing, `None` when present.
-fn bearer_rejection(headers: &HeaderMap) -> Option<Response> {
-    let ok = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(|v| v.starts_with("Bearer "))
-        .unwrap_or(false);
-    if ok {
-        None
-    } else {
-        Some((StatusCode::UNAUTHORIZED, "missing bearer").into_response())
-    }
-}
-
-/// `PUT /api/v1/vault/objects/{id}` with optimistic concurrency.
-async fn put_object(
-    State(state): State<MockState>,
-    Path(object_id): Path<String>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    if let Some(resp) = bearer_rejection(&headers) {
-        return resp;
-    }
-    let ciphertext = body.get("ciphertext").and_then(Value::as_str).unwrap_or_default().to_string();
-    let version = body.get("version").and_then(Value::as_i64).unwrap_or(0);
-    if ciphertext.is_empty() || version < 1 {
-        return (StatusCode::BAD_REQUEST, "bad request").into_response();
-    }
-
-    let mut objects = state.objects.lock().expect("lock");
-    let stored = objects.get(&object_id).map(|o| o.version).unwrap_or(0);
-    let expected_next = stored + 1;
-    if version != expected_next {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "detail": format!("stale version: expected {expected_next}, got {version}") })),
-        )
-            .into_response();
-    }
-    objects.insert(
-        object_id.clone(),
-        StoredObject {
-            version,
-            ciphertext,
-        },
-    );
-    (
-        StatusCode::OK,
-        Json(json!({ "objectId": object_id, "version": version })),
-    )
-        .into_response()
-}
-
-/// `GET /api/v1/vault/objects/{id}`.
-async fn get_object(
-    State(state): State<MockState>,
-    Path(object_id): Path<String>,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(resp) = bearer_rejection(&headers) {
-        return resp;
-    }
-    let objects = state.objects.lock().expect("lock");
-    match objects.get(&object_id) {
-        Some(o) => (
-            StatusCode::OK,
-            Json(json!({
-                "objectId": object_id,
-                "version": o.version,
-                "ciphertext": o.ciphertext,
-            })),
-        )
-            .into_response(),
-        None => (StatusCode::NOT_FOUND, "not found").into_response(),
-    }
-}
-
-/// `GET /api/v1/vault/objects`.
-async fn list_objects(State(state): State<MockState>, headers: HeaderMap) -> Response {
-    if let Some(resp) = bearer_rejection(&headers) {
-        return resp;
-    }
-    let objects = state.objects.lock().expect("lock");
-    let list: Vec<Value> = objects
-        .iter()
-        .map(|(id, o)| json!({ "objectId": id, "version": o.version }))
-        .collect();
-    (StatusCode::OK, Json(json!({ "objects": list }))).into_response()
+/// Start the shared in-process vault relay (see `common/mock_vault_relay.rs`).
+async fn start_mock() -> MockVaultRelay {
+    MockVaultRelay::start().await
 }
 
 // =============================================================================
@@ -192,33 +56,18 @@ fn credentials_dir(ah_home: &std::path::Path) -> std::path::PathBuf {
     ah_home.join("credentials")
 }
 
-/// Write a platform session entry so `ah credentials sync` finds a bearer token
-/// for `server` (mirrors what `ah login` would persist).
-fn write_session(ah_home: &std::path::Path, server: &str) {
-    let vault_dir = credentials_dir(ah_home).join("vault");
-    std::fs::create_dir_all(&vault_dir).expect("mkdir vault");
-    let session = json!({
-        "sessions": {
-            server: {
-                "server": server,
-                "access_token": "test-access-token",
-                "refresh_token": "test-refresh-token",
-            }
-        }
-    });
-    std::fs::write(
-        vault_dir.join("session.json"),
-        serde_json::to_vec_pretty(&session).expect("ser session"),
-    )
-    .expect("write session");
-}
-
 /// Run `ah <args>` with `AH_HOME`/`HOME` isolated to `ah_home`.
 fn run_ah(ah_home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args(args)
         .env("AH_HOME", ah_home)
         .env("HOME", ah_home)
+        // Never read the runner's own managed browser profiles: a push seals
+        // every profile it finds there.
+        .env(
+            "AGENT_BROWSER_PROFILES_DIR",
+            ah_home.join("browser-profiles"),
+        )
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
@@ -383,6 +232,12 @@ fn run_ah_with_stdin(
         .args(args)
         .env("AH_HOME", ah_home)
         .env("HOME", ah_home)
+        // Never read the runner's own managed browser profiles: a push seals
+        // every profile it finds there.
+        .env(
+            "AGENT_BROWSER_PROFILES_DIR",
+            ah_home.join("browser-profiles"),
+        )
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .env("AH_VAULT_PASSPHRASE", PASSPHRASE)

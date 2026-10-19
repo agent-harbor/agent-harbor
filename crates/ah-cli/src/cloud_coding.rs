@@ -3661,9 +3661,11 @@ impl AskExpertArgs {
             ProfileError::InvalidProfileName(name) => {
                 anyhow!(
                     "Invalid browser profile name '{}'. \
-                     Profile names must be lowercase slugs (a-z, 0-9, hyphens, underscores), \
-                     1-63 characters, starting with a letter or digit.",
-                    name
+                     Profile names follow the `ah browser-profiles create` grammar: \
+                     1-63 lowercase characters matching {} without '..' \
+                     (an email address such as alice@example.com is a valid name).",
+                    name,
+                    agent_browser_profiles::PROFILE_NAME_PATTERN
                 )
             }
             ProfileError::InvalidBaseDir(detail) => {
