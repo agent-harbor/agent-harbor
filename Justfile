@@ -2806,6 +2806,11 @@ test-umount-fuse-scope:
 test-zfs-test-delegation:
     @scripts/tests/test-zfs-test-delegation.sh
 
+# Verify that create-test-filesystems.sh's ah_zfs falls back to sudo (or
+# accepts a mount-only-by-root create) under errexit, using fake zfs and sudo.
+test-zfs-privilege-fallback:
+    @scripts/tests/test-zfs-privilege-fallback.sh
+
 # Verify that the test-suite wrapper hands Windows tests a PATH cmd.exe can
 # still search: duplicates and missing entries dropped, order and lookups
 # kept (scripts/lib/windows-search-path.sh). The identity elsewhere.
