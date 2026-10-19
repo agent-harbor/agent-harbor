@@ -735,7 +735,11 @@ impl BrowserProfileVaultPayload {
     }
 }
 
-fn open_browser_profile_payload(
+/// Open the local vault object `id` as a [`BrowserProfileVaultPayload`]:
+/// `Ok(None)` when there is no such personal object or it holds something
+/// else. The copy this device last pushed or pulled; the stale-session check
+/// of `ah chat-history backfill` falls back to it when the relay is unreachable.
+pub(crate) fn open_browser_profile_payload(
     vault: &mut Vault,
     id: &str,
 ) -> Result<Option<BrowserProfileVaultPayload>> {

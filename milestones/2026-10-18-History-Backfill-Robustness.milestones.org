@@ -119,12 +119,33 @@ Run 2026-10-19 on edc404951b with the HBR1 change set: =cargo clippy -D warnings
 *** Verification
 
 - test_name: gemini_verify_login_rejects_signed_out_page
+  file: electron-app/src/main/browser-automation/adapters/__tests__/gemini-login-check.test.ts
   description: Against a signed-out fixture of the real page structure, the login check returns not-authenticated; against a signed-in fixture it returns the account.
   status: pending
+  falsifying_mutation: Restoring the pre-HBR2 selector check (any "Google Account" label passes, sign-in detected only through ServiceLogin links or a <button>) accepts the signed-out landing fixture, whose sign-in invitation mentions the Google Account.
 - test_name: backfill_outcomes_distinguish_signed_out_from_empty
+  file: electron-app/src/main/browser-automation/adapters/__tests__/chat-history-backfill-outcomes.test.ts
   description: A signed-out profile reports not-authenticated; a signed-in profile with no conversations reports ok with zero.
   status: pending
-  falsifying_mutation: Treating an empty sidebar as success reports ok for the signed-out profile.
+  falsifying_mutation: Treating an empty sidebar as success reports ok for the signed-out profile. Apply it by removing the settleListing call from backfillThroughPage (chat-history/backfill.ts), which restores the pre-HBR2 behaviour of turning an empty or failed listing into an empty account.
+  allowed_mocks: Request routing serves the fixture pages from gemini.google.com and answers the MaZiqc listing RPC (the live endpoint needs a real Google account). Header comment of the test file.
+- test_name: backfill_reports_typed_outcome_per_sweep
+  file: crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs
+  description: The CLI reports ok (zero), not-authenticated, error, partial and throttled with their counts in --json and text mode, decides not-authenticated from the JSON-RPC code, and prints the report before a failing single-profile run exits non-zero.
+  status: pending
+  falsifying_mutation: Classifying the sweep by message text again (is_authentication_error without the AutomationRpcError code) reports the signed-out sweep as error, because its message avoids the old keywords.
+  allowed_mocks: The Electron automation host, which speaks the production stdio JSON-RPC. Header comment of the test file.
+- test_name: backfill_names_stale_session_to_refresh
+  file: crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs
+  description: A signed-out sweep is stale when the vault holds a newer push of the profile (refresh with credentials pull) or the source browser holds a newer session (refresh with the printed import-cookies command), and current when no copy is newer; running each printed refresh makes the session current.
+  status: pending
+  falsifying_mutation: Comparing all cookies instead of session cookies, or dropping the relay fetch (local vault copy only), fails the vault-newer case.
+  allowed_mocks: The vault relay and the Electron automation host, as in HBR1. Header comment of the test file.
+
+*** Implementation Details
+
+- 2026-10-20: implementation and tests written, awaiting their first build and test run (no build or test could run while /home was short of disk). Nothing here is verified yet.
+- Specified in specs/Encrypted-Chat-History-Database.md §6.5; sourceBrowserProfile in specs/Agent-Browsers/Agent-Browser-Profiles.md and specs/CLI/browser.md.
 
 ** HBR3: Paced, resumable provider reads with no silent degradation
 :PROPERTIES:

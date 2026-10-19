@@ -166,6 +166,30 @@ v2 field definitions:
 - `humanCadenceDefaults` (object): Default
   [human-cadence options](../Browser-Automation/README.md#human-like-interaction-primitives)
   for `ah.type` / `ah.click` when the script omits per-call options.
+- `sourceBrowserProfile` (object): Where the profile's cookies were last
+  imported from, written by `ah browser-profiles import-cookies` on every
+  import (see [Browser-Session-Migration.md](../Browser-Session-Migration.md)).
+  Fields: `browserId` (the installation's display name, e.g.
+  `Google Chrome`, as `--from` accepts it), `displayName` (the source
+  profile's name, e.g. `Default`), `profileDir` (the source profile's
+  directory on the importing device), `browserFamily` (`chromium` or
+  `firefox`), `device` (the importing device's host name) and `importedAt`
+  (RFC 3339). `ah chat-history backfill` reads it to tell whether a signed-out
+  session is stale because the source browser holds a newer one
+  ([Encrypted-Chat-History-Database.md §6.5](../Encrypted-Chat-History-Database.md#65-sweep-outcomes-and-stale-sessions)).
+  It travels with the profile through the vault, so another device can name
+  the device to refresh on.
+
+  ```json
+  "sourceBrowserProfile": {
+    "browserId": "Google Chrome",
+    "displayName": "Default",
+    "profileDir": "/home/alex/.config/google-chrome/Default",
+    "browserFamily": "chromium",
+    "device": "workstation-1",
+    "importedAt": "2026-10-19T08:00:00Z"
+  }
+  ```
 
 Readers must continue to honor v1 files unchanged. A v1→v2 in-place
 migration adds the new fields with conservative defaults (no platform

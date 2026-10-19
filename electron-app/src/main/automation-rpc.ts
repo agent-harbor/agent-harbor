@@ -87,13 +87,17 @@ import {
   type ChatSummaryJson,
   detectAutomationBrowserRuntime,
   isSupportedAutomationBrowserRuntime,
+  type LoginStatus,
 } from './browser-automation/adapters';
 import {
+  BackfillListingError,
+  BackfillNotAuthenticatedError,
   backfillChatGpt,
   backfillClaude,
   backfillGrok,
   backfillThroughPage,
   type BackfillContext,
+  type BackfillFailure,
   type BackfillResult,
   type BackfillThread,
   type DiscoveredThread,
@@ -1546,17 +1550,13 @@ export class AutomationRpcServer {
   }
 
   /**
-   * Poll `verifyLogin` and throw AuthenticationFailed if the profile is not
-   * authenticated within the deadline. Shared by the thread handlers so
-   * `ah threads` fails fast on a not-authenticated profile instead of ever
-   * entering an interactive login.
+   * Poll `verifyLogin` until it reports `authenticated`, reports
+   * `not_authenticated` twice in a row, or 20 seconds pass, and return the
+   * last status. The backfill re-runs it when a listing fails or comes back
+   * empty (`settleListing` in chat-history/backfill.ts).
    */
-  private async requireAuthenticated(
-    adapter: ChatServiceAdapter,
-    frame: Frame,
-    provider: string,
-  ): Promise<{ status: 'authenticated'; username?: string }> {
-    let loginStatus = await adapter
+  private async pollLoginStatus(adapter: ChatServiceAdapter, frame: Frame): Promise<LoginStatus> {
+    let loginStatus: LoginStatus = await adapter
       .verifyLogin(frame)
       .catch(() => ({ status: 'unknown' as const }));
     let notAuthCount = loginStatus.status === 'not_authenticated' ? 1 : 0;
@@ -1573,6 +1573,21 @@ export class AutomationRpcServer {
         notAuthCount = 0;
       }
     }
+    return loginStatus;
+  }
+
+  /**
+   * Poll `verifyLogin` and throw AuthenticationFailed if the profile is not
+   * authenticated within the deadline. Shared by the thread handlers so
+   * `ah threads` fails fast on a not-authenticated profile instead of ever
+   * entering an interactive login.
+   */
+  private async requireAuthenticated(
+    adapter: ChatServiceAdapter,
+    frame: Frame,
+    provider: string,
+  ): Promise<{ status: 'authenticated'; username?: string }> {
+    const loginStatus = await this.pollLoginStatus(adapter, frame);
     if (loginStatus.status !== 'authenticated') {
       throw new RpcError(
         JsonRpcErrorCode.AuthenticationFailed,
@@ -1596,6 +1611,9 @@ export class AutomationRpcServer {
     username?: string;
     discoveredThreads: DiscoveredThread[];
     threads: BackfillThread[];
+    /** Listed conversations this call could not read (see backfill.ts). */
+    failures: BackfillFailure[];
+    throttledCount: number;
   }> {
     const req = this.validateBackfillThreadsRequest(params);
     const timeoutMs = Math.max(30000, (req.timeout ?? 600) * 1000);
@@ -1619,8 +1637,11 @@ export class AutomationRpcServer {
       const frame = page.mainFrame();
 
       const authInfo = await this.requireAuthenticated(adapter, frame, req.provider);
-      let accountEmail: string | undefined =
-        authInfo.username && authInfo.username.includes('@') ? authInfo.username : undefined;
+      // The login check's username may be a bare email or a label that
+      // contains one (Gemini: "Alex Example (alex.example@example.test)").
+      let accountEmail: string | undefined = authInfo.username
+        ?.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/)?.[0]
+        ?.toLowerCase();
 
       const ctx: BackfillContext = {
         frame,
@@ -1628,22 +1649,42 @@ export class AutomationRpcServer {
         adapter,
         maxThreads,
         skip: skipSet,
+        checkLogin: () => this.pollLoginStatus(adapter, frame),
         log: line => this.stdio.writeDiagnostic(line),
       };
       let result: BackfillResult;
-      switch (req.provider) {
-        case 'chatgpt':
-          result = await backfillChatGpt(ctx);
-          break;
-        case 'claude':
-          result = await backfillClaude(ctx);
-          break;
-        case 'grok':
-          result = await backfillGrok(ctx);
-          break;
-        default:
-          result = await backfillThroughPage(ctx, req.provider);
-          break;
+      try {
+        switch (req.provider) {
+          case 'chatgpt':
+            result = await backfillChatGpt(ctx);
+            break;
+          case 'claude':
+            result = await backfillClaude(ctx);
+            break;
+          case 'grok':
+            result = await backfillGrok(ctx);
+            break;
+          default:
+            result = await backfillThroughPage(ctx, req.provider);
+            break;
+        }
+      } catch (e) {
+        // The CLI decides the sweep outcome from the JSON-RPC code
+        // (specs/Encrypted-Chat-History-Database.md §6.5).
+        if (e instanceof BackfillNotAuthenticatedError) {
+          throw new RpcError(
+            JsonRpcErrorCode.AuthenticationFailed,
+            `${e.message}. Run 'ah desktop login-session --service ${req.provider}' to sign in. (url=${frame.url()})`,
+            { provider: req.provider, loginStatus: { status: e.loginStatus }, listing: e.listing },
+          );
+        }
+        if (e instanceof BackfillListingError) {
+          throw new RpcError(JsonRpcErrorCode.InternalError, `${e.message} (url=${frame.url()})`, {
+            provider: req.provider,
+            loginStatus: { status: e.loginStatus },
+          });
+        }
+        throw e;
       }
       accountEmail = result.accountEmail ?? accountEmail;
 
@@ -1652,10 +1693,10 @@ export class AutomationRpcServer {
         accountEmail = await frame
           .evaluate(() => {
             const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+            // The account control's tag has changed across UI revisions
+            // (<button>, then <a>), so match the label on any element.
             const candidates = Array.from(
-              document.querySelectorAll(
-                'button[aria-label*="Google Account"], a[aria-label*="Google Account"], [data-email]',
-              ),
+              document.querySelectorAll('[aria-label*="Google Account"], [data-email]'),
             );
             for (const el of candidates) {
               const attr = el.getAttribute('data-email') || el.getAttribute('aria-label') || '';
@@ -1673,6 +1714,8 @@ export class AutomationRpcServer {
         username: authInfo.username,
         discoveredThreads: result.discovered,
         threads: result.threads,
+        failures: result.failures,
+        throttledCount: result.throttledCount,
       };
     } finally {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);

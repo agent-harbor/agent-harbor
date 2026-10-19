@@ -333,7 +333,55 @@ impl Default for ProfileMetadata {
     }
 }
 
+/// The `metadata.json` key of [`SourceBrowserProfile`].
+pub const SOURCE_BROWSER_PROFILE_KEY: &str = "sourceBrowserProfile";
+
+/// Where a profile's cookies were last imported from: the
+/// `sourceBrowserProfile` provenance block `ah browser-profiles import-cookies`
+/// writes (`specs/Agent-Browsers/Agent-Browser-Profiles.md`, schema v2).
+///
+/// It is kept in [`ProfileMetadata::extra`] rather than as a typed field, so
+/// metadata written before the block existed, and code that builds
+/// [`ProfileMetadata`] literals, are unaffected; read and write it through
+/// [`ProfileMetadata::source_browser_profile`] and
+/// [`ProfileMetadata::set_source_browser_profile`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceBrowserProfile {
+    /// The browser installation's display name (`Google Chrome`), as
+    /// `import-cookies --from <browser>:<profile>` accepts it.
+    pub browser_id: String,
+    /// The source profile's name within the browser (`Default`).
+    pub display_name: String,
+    /// The source profile's directory on the importing device.
+    pub profile_dir: String,
+    /// `chromium` or `firefox`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_family: Option<String>,
+    /// Host name of the device that holds `profile_dir`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// When the import ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_at: Option<DateTime<Utc>>,
+}
+
 impl ProfileMetadata {
+    /// The recorded [`SourceBrowserProfile`], if any. A block that does not
+    /// parse is treated as absent.
+    pub fn source_browser_profile(&self) -> Option<SourceBrowserProfile> {
+        self.extra
+            .get(SOURCE_BROWSER_PROFILE_KEY)
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    /// Record (replace) the [`SourceBrowserProfile`] block.
+    pub fn set_source_browser_profile(&mut self, source: &SourceBrowserProfile) {
+        if let Ok(value) = serde_json::to_value(source) {
+            self.extra.insert(SOURCE_BROWSER_PROFILE_KEY.to_string(), value);
+        }
+    }
+
     /// Validate the metadata structure against the v1/v2 schema and naming rules.
     ///
     /// Higher schema versions (>= [`CURRENT_SCHEMA_VERSION`]) are accepted for
@@ -1209,6 +1257,42 @@ mod tests {
             read_back.platform_bindings[1].account_identifier,
             "did:plc:abc123"
         );
+    }
+
+    /// A `sourceBrowserProfile` block survives a write/read round trip under
+    /// its camelCase key, and a malformed block reads as absent.
+    #[test]
+    fn test_source_browser_profile_round_trip() {
+        let _log_path = write_log("test_source_browser_profile_round_trip");
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("metadata.json");
+        let mut meta = v2_sample();
+        assert_eq!(meta.source_browser_profile(), None);
+        let source = SourceBrowserProfile {
+            browser_id: "Google Chrome".to_string(),
+            display_name: "Default".to_string(),
+            profile_dir: "/home/alex/.config/google-chrome/Default".to_string(),
+            browser_family: Some("chromium".to_string()),
+            device: Some("workstation-1".to_string()),
+            imported_at: Some(Utc::now()),
+        };
+        meta.set_source_browser_profile(&source);
+        meta.write_to(&path).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(raw["sourceBrowserProfile"]["browserId"], "Google Chrome");
+        assert_eq!(
+            raw["sourceBrowserProfile"]["profileDir"],
+            source.profile_dir
+        );
+        let read_back = ProfileMetadata::read_from(&path).unwrap();
+        assert_eq!(read_back.source_browser_profile(), Some(source));
+
+        meta.extra.insert(
+            SOURCE_BROWSER_PROFILE_KEY.to_string(),
+            serde_json::json!("garbage"),
+        );
+        assert_eq!(meta.source_browser_profile(), None);
     }
 
     /// A `fingerprint` (with viewport) survives a write/read round trip.

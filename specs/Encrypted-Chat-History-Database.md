@@ -12,6 +12,7 @@
 | Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
 | Master key in the OS Keychain                                  | ⚠     | Read from a `0600` file first; see [Known Defects](#known-defects)                                                                       |
 | `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
+| Backfill sweep outcomes and stale-session report (§6.5)        | ⚠     | Written for HBR2 and awaiting its first test run                                                                                         |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
 | Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
 | History sidebar filter language                                | ⚠     | Query parser only (`webui/shared/src/lib/history-query.ts`, HSF1); REST filters and the sidebar UI are planned (HSF2, HSF3)              |
@@ -581,6 +582,130 @@ under `skippedProfiles` (`[{ profileName, reason }]`) in `--json` output. Once
 the valid profiles have been swept and the report printed, the command exits
 non-zero, naming each skipped directory, as `ah credentials push` does for the
 profiles it cannot push.
+
+### 6.5 Sweep Outcomes and Stale Sessions
+
+Every `(provider, profile)` sweep of `ah chat-history backfill` ends with
+exactly one **outcome**. A sweep that could not read the account never ends
+as `ok` with zero conversations; an empty account and a signed-out page are
+different outcomes.
+
+| `outcome`           | Meaning                                                                                                                                                       |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ok`                | The listing answered and every listed conversation that was not skipped was read (zero is a valid count: a signed-in account with no conversations)           |
+| `not-authenticated` | The profile is not signed in to the provider. Carries `staleness` (below)                                                                                     |
+| `throttled`         | Some reads were refused by the provider's rate limiting (HTTP 429, or 403 after a 429 in the same sweep); `failedCount` counts the conversations not read     |
+| `partial`           | The listing answered, but `failedCount` listed conversations could not be read for another reason                                                             |
+| `error`             | The sweep failed for another reason (the automation host failed, the listing failed while the login check still saw a signed-in page, the store write failed) |
+| `no-cookies`        | Not attempted: in a multi-profile sweep the profile holds no cookies for the provider at all, so no browser is started                                        |
+
+**Login check after the listing.** The automation host checks the login
+before listing (`requireAuthenticated`), and checks it **again whenever the
+listing fails or comes back empty**: a provider can serve a usable but
+signed-out page (Gemini does), whose sidebar and listing are empty. When the
+re-check sees a signed-out page, the sweep is `not-authenticated`; when the
+listing failed and the page still looks signed in, it is `error`; only a
+listing that answered "no conversations" on a page the re-check confirms as
+signed in is `ok` with zero. A listing error is never turned into an empty
+list. Gemini's listing tells a `MaZiqc` request that answered with no rows
+apart from one that got no answer (no XSRF token, an HTTP error, no
+`wrb.fr` envelope for `MaZiqc`).
+
+Each provider's login check (`verifyLogin`) reports `authenticated` only on
+a signed-in page and `not_authenticated` on a signed-out one, checking
+signed-out markers (a sign-in link or button) before signed-in ones. For
+Gemini, `accounts.google.com` is signed out, any other Google host (for
+example a consent interstitial) is `unknown`, and a Gemini page is signed in
+only when it carries an account control whose `aria-label` names the account
+(`Google Account: <name>`, on any element) and no sign-in control.
+
+**Wire contract.** A sign-in failure reaches the CLI as the JSON-RPC error
+code `-32003` (`AuthenticationFailed`); the CLI decides the outcome from the
+code, not from the message text. A listing failure is `-32603` with the
+listing's error in the message. The `backfillThreads` result additionally
+carries `failures` (`[{ id, status, error? }]`), one entry per listed
+conversation the chunk could not read (`status` is the HTTP status, 0 when
+the request never completed), and `throttledCount`. Later chunks skip the
+conversations earlier chunks failed to read, so one sweep reads each
+conversation at most once; a conversation that fails in one chunk and is read
+in a later one is not counted as failed.
+
+**Report.** `--json` prints one object whose `sweeps` array has an entry per
+sweep, printed even when a single-profile sweep fails:
+
+```json
+{
+  "provider": "gemini",
+  "profileName": "dana.example@example.test",
+  "accountEmail": null,
+  "outcome": "not-authenticated",
+  "status": "not-authenticated",
+  "discoveredCount": 0,
+  "syncedCount": 0,
+  "skippedExistingCount": 0,
+  "failedCount": 0,
+  "throttledCount": 0,
+  "error": "Not authenticated with gemini …",
+  "errorCode": -32003,
+  "staleness": {
+    "state": "stale",
+    "profile": "dana.example@example.test",
+    "profileNewestSessionCookieAt": "2026-10-18T09:00:00Z",
+    "newerCopies": [
+      {
+        "copy": "source-browser",
+        "newestSessionCookieAt": "2026-10-19T08:10:00Z",
+        "refreshCommand": "ah browser-profiles import-cookies --profile dana.example@example.test --from \"Google Chrome:Default\""
+      }
+    ],
+    "notes": []
+  }
+}
+```
+
+`status` repeats `outcome` for readers of the earlier report. Text mode
+prints one line per sweep after the totals (`gemini/<profile>:
+not-authenticated — session is stale: …; refresh with: …`). A
+single-profile, single-provider run exits non-zero after printing the report
+when its outcome is `not-authenticated` or `error`; a multi-profile sweep
+reports every outcome and fails only for skipped profile directories (§6.4).
+
+**Stale sessions.** A copied session goes stale when the browser it came from
+rotates its session cookies (Google rotates `__Secure-1PSIDTS` while the
+browser is in use), or when another device refreshed the profile and pushed
+it. For a `not-authenticated` sweep the CLI compares the managed profile's
+newest **session cookie** (the provider's sign-in cookies: ChatGPT's
+`__Secure-next-auth.session-token*`, Claude's `sessionKey`, Google's
+`SID`/`HSID`/`SSID`/`APISID`/`SAPISID`/`__Secure-1PSID`/`__Secure-3PSID`/`__Secure-1PSIDTS`/`__Secure-3PSIDTS`,
+Grok's and X's `sso`/`sso-rw`/`auth_token`) creation time with two other
+copies of the same session. A rotated cookie is set anew, so a newer creation
+time means a newer session.
+
+- **The vault's latest push.** The relay keeps object versions, not times, so
+  the CLI fetches the profile's `acct_…_browser-profile` object from the vault
+  relay (`--vault-server <NAME|URL>`, default: the server `ah credentials
+push` uses), opens it with the unlocked vault (non-interactively:
+  `AH_VAULT_PASSPHRASE`, the passphrase file or the OS keystore) and reads
+  its cookies' creation times. When the relay cannot be reached, the copy this
+  device last synced is used and a note says so. Refresh:
+  `ah credentials pull`.
+- **The source browser.** `ah browser-profiles import-cookies` records where
+  the cookies came from as `sourceBrowserProfile` in the profile's
+  `metadata.json` ([Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md)).
+  On the device that recorded it, the CLI reads the source browser's cookie
+  database read-only, without decrypting any value (creation times are not
+  encrypted). Refresh: `ah browser-profiles import-cookies --profile <name>
+--from "<browser>:<profile>"`. On another device, a note names the device
+  to refresh on (then `ah credentials push` there and `ah credentials pull`
+  here).
+
+`staleness.state` is `stale` when either copy holds a newer session cookie
+than the managed profile (each is listed in `newerCopies` with its refresh
+command), `current` when at least one copy was compared and neither is newer
+(the account itself is signed out and needs a new login), and `unknown` when
+neither could be compared. The check is best effort: an unreachable or locked
+vault, a missing provenance record or an unreadable cookie database adds a
+note (`notes`) and never fails the run.
 
 ---
 
