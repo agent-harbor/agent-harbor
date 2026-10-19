@@ -20,6 +20,8 @@
 //! None. No agent is started: the refusal comes before the launch, which is
 //! what the test proves.
 
+#![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
