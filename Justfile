@@ -1477,6 +1477,28 @@ test-platform-filter filter *args:
 #   just test-in-vm            # Rust workspace suite, inside the guest
 #   just test-in-vm agentharborfs    # one crate, inside the guest
 #   just test-in-vm agentharborfs-fuse-host -- --features fuse --test cargo_like_concurrency_tests
+#   just test-in-vm ah-safety-harness --disk-gib 184 \
+#       --collect-artifact target/safety-harness-evidence -- --run-ignored all
+#
+# Harness flags go before `--` (see `ah-harness-vm-test --help`):
+#   --disk-gib <N>                   virtual disk; a focused run on a host with
+#                                    little free space can pass less than 320
+#   --guest-closure <STORE_PATH>     copy a Nix closure into the guest (e.g. a
+#                                    pinned Claude Code); tests see the paths in
+#                                    AH_TEST_IN_VM_GUEST_CLOSURES
+#   --collect-artifact <GUEST_PATH>  copy a guest file/dir back (relative to the
+#                                    guest workspace) into
+#                                    target/nextest/test-in-vm/artifacts/<vm>/
+#   --artifacts-dir <PATH>           collect artifacts elsewhere
+#   --safety-nonce <HEX>             fix the per-run safety nonce (default: random)
+#
+# SAFETY MARKER. Every run writes a fresh random nonce, root-owned and
+# read-only, to /run/ah-test-in-vm/safety-nonce in the guest and exports it
+# to the tests as AH_TEST_IN_VM_SAFETY_NONCE. Tests that may issue
+# destructive-shaped commands (tests/safety-harness, layer 1 of
+# specs/Agent-Safety-Prompts.md § Testing) refuse to run without both. The
+# guest also lifts Ubuntu's AppArmor restriction on unprivileged user
+# namespaces so the Agent Harbor sandbox works as the test user.
 #
 # OUTPUT. The harness pulls the guest's JUnit XML back to
 # `target/nextest/test-in-vm/junit.xml` — the same shape every other

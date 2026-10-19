@@ -2306,6 +2306,7 @@ dependencies = [
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",
+ "ah-safety-harness",
  "ah-source-snapshot",
  "anyhow",
  "assert_cmd",
@@ -2317,12 +2318,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-test",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "windows-sys 0.60.2",
 ]
 
