@@ -51,6 +51,7 @@ pub mod envelope;
 pub mod handlers;
 pub mod imap;
 pub mod keyring;
+pub mod login_audit;
 pub mod nonce;
 pub mod relay;
 pub mod signature;
@@ -67,6 +68,7 @@ use futures::{FutureExt, StreamExt};
 use ah_bot_manager::{InboundMailAuthenticator, MailAuthError, MailAuthVerdict};
 use ah_config_types::inbound_email::InboundEmailConfig;
 use ah_credentials::inbound_address::AddressTemplate;
+use ah_credentials::login_sender_profiles::{DeploymentProfileDefinition, LoginSenderProfiles};
 use ah_local_db::{Database, NonceClaim, NonceState};
 
 use self::envelope::{EnvelopeHeaders, EnvelopeRecipient, SIGNATURE_HEADER};
@@ -103,6 +105,13 @@ pub struct InboundEmailSettings {
     /// per adapter key ([`InboundEmailApi::rate_limit_key_id`]); requests
     /// without a usable signature header keep the per-client-IP limit.
     pub adapter_requests_per_minute: u32,
+    /// The sender profiles a pending login on a login mailbox may name: the
+    /// built-ins plus `inbound-email.login-sender-profiles`
+    /// (`/api/v1/login-mailboxes`, [`crate::handlers::login_mailboxes`]).
+    pub login_sender_profiles: LoginSenderProfiles,
+    /// How many login mailboxes one user may set up
+    /// (`inbound-email.max-login-mailboxes-per-user`).
+    pub max_login_mailboxes_per_user: u64,
 }
 
 impl InboundEmailSettings {
@@ -117,11 +126,24 @@ impl InboundEmailSettings {
         let address_template = AddressTemplate::from_config(config)
             .map_err(|e| format!("inbound-email address configuration: {e}"))?;
         let adapter_requests_per_minute = config.effective_adapter_requests_per_minute()?;
+        let login_sender_profiles = LoginSenderProfiles::with_deployment_profiles(
+            config.login_sender_profiles.iter().flatten().map(|profile| {
+                DeploymentProfileDefinition {
+                    name: profile.name.clone(),
+                    sender_domains: profile.sender_domains.clone(),
+                    subject_contains: profile.subject_contains.clone(),
+                }
+            }),
+        )
+        .map_err(|e| format!("inbound-email.login-sender-profiles: {e}"))?;
+        let max_login_mailboxes_per_user = config.effective_max_login_mailboxes_per_user()?;
         Ok(Self {
             max_message_bytes,
             signature_window_secs,
             address_template,
             adapter_requests_per_minute,
+            login_sender_profiles,
+            max_login_mailboxes_per_user,
         })
     }
 }
@@ -136,6 +158,9 @@ impl Default for InboundEmailSettings {
             address_template: None,
             adapter_requests_per_minute:
                 ah_config_types::inbound_email::DEFAULT_ADAPTER_REQUESTS_PER_MINUTE,
+            login_sender_profiles: LoginSenderProfiles::built_in(),
+            max_login_mailboxes_per_user:
+                ah_config_types::inbound_email::DEFAULT_MAX_LOGIN_MAILBOXES_PER_USER,
         }
     }
 }

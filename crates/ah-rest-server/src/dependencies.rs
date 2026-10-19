@@ -101,8 +101,11 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// are the execution contracts admission persists before dispatch. Binding
 /// budgets are set, topped up and removed by their routes (all four
 /// privileges); conversation dispatches advance through their states and are
-/// never deleted (no DELETE). Neither has a sequence.
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
+/// never deleted (no DELETE). Neither has a sequence. The login-mailbox owner
+/// rows are set up, rotated, updated with their pending login's profile and
+/// revoked by the `/api/v1/login-mailboxes` routes (all four privileges, no
+/// sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -114,6 +117,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
+    (
+        "inbound_login_mailbox_owners",
+        "DELETE,INSERT,SELECT,UPDATE",
+        "",
+    ),
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),

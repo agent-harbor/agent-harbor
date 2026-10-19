@@ -385,6 +385,25 @@ mod schema {
         pub adapter_requests_per_minute: Option<u64>,
         /// A dedicated catch-all mailbox the server polls over IMAP (self-hosted).
         pub imap: Option<InboundEmailImap>,
+        /// Deployment-defined login sender profiles, added to the built-in
+        /// `claude`, `openai`, `cursor` and `google-forwarding-confirmation`
+        /// (which cannot be redefined); default none.
+        pub login_sender_profiles: Option<Vec<InboundEmailLoginSenderProfile>>,
+        /// How many login mailboxes one user may set up (1 to 1000); default 50.
+        pub max_login_mailboxes_per_user: Option<u64>,
+    }
+
+    /// A deployment-defined login sender profile for schema generation
+    /// (mirrors `ah_config_types::inbound_email::LoginSenderProfileConfig`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct InboundEmailLoginSenderProfile {
+        /// Profile name a pending login names (lowercase, `[a-z0-9]` joined by `-`).
+        pub name: String,
+        /// Authenticated (DKIM signing) sender domains the profile accepts.
+        pub sender_domains: Vec<String>,
+        /// A substring the login mail's subject must contain.
+        pub subject_contains: Option<String>,
     }
 
     /// The header naming the original envelope recipient of a message in the

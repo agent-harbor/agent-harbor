@@ -109,6 +109,14 @@ use utoipa::OpenApi;
         crate::handlers::llm_proxy::introspect,
         crate::handlers::llm_proxy::put_registration,
         crate::handlers::llm_proxy::get_registration,
+        crate::handlers::login_mailboxes::create_login_mailbox,
+        crate::handlers::login_mailboxes::list_login_mailboxes,
+        crate::handlers::login_mailboxes::get_login_mailbox,
+        crate::handlers::login_mailboxes::rotate_login_mailbox,
+        crate::handlers::login_mailboxes::revoke_login_mailbox,
+        crate::handlers::login_mailboxes::open_pending_login,
+        crate::handlers::login_mailboxes::take_pending_login,
+        crate::handlers::login_mailboxes::close_pending_login,
     ),
     components(
         schemas(
@@ -196,6 +204,14 @@ use utoipa::OpenApi;
             ah_rest_api_contract::ConversationDispatchState,
             ah_rest_api_contract::ConversationDispatch,
             ah_rest_api_contract::ConversationDispatchList,
+            ah_rest_api_contract::CreateLoginMailboxRequest,
+            ah_rest_api_contract::LoginMailboxAddressResponse,
+            ah_rest_api_contract::LoginMailboxView,
+            ah_rest_api_contract::PendingLoginSummary,
+            ah_rest_api_contract::OpenPendingLoginRequest,
+            ah_rest_api_contract::OpenPendingLoginResponse,
+            ah_rest_api_contract::TakePendingLoginResponse,
+            ah_rest_api_contract::ProblemDetails,
             ErrorResponse,
             UnauthorizedError,
             ForbiddenError,
@@ -216,7 +232,8 @@ use utoipa::OpenApi;
         (name = "projects", description = "Project and repository management endpoints"),
         (name = "workspaces", description = "Workspace management endpoints"),
         (name = "drafts", description = "Draft management endpoints"),
-        (name = "llm-proxy", description = "Remote LLM proxy: device tokens, device revocation, the proxy service token, token introspection and the CA fingerprint report")
+        (name = "llm-proxy", description = "Remote LLM proxy: device tokens, device revocation, the proxy service token, token introspection and the CA fingerprint report"),
+        (name = "login-mailboxes", description = "Owner-scoped login mailboxes: forwarded provider login mail for the caller's credential accounts")
     )
 )]
 pub struct ApiDoc;

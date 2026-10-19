@@ -5,6 +5,7 @@
 
 pub mod acquisition_service;
 pub mod commands;
+pub mod email_forwarding;
 pub mod mint;
 pub mod refresh;
 pub mod refresh_adapter;

@@ -345,6 +345,14 @@ pub struct Account {
     /// [`crate::kind::CredentialKind::classify`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_kind: Option<crate::kind::CredentialKind>,
+
+    /// The server holding this account's login mailbox, as the base URL
+    /// `ah credentials email-forwarding setup` used (Inbound Email M3B,
+    /// `specs/Email-Login-Link-Forwarding.md` § "CLI"). Not secret: the
+    /// address itself is stored nowhere client-side. `ah credentials remove`
+    /// revokes the mailbox there before removing the account.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_mailbox_server: Option<String>,
 }
 
 impl Account {
@@ -362,6 +370,7 @@ impl Account {
             status: AccountStatus::Active,
             telemetry: HealthTelemetry::default(),
             credential_kind: None,
+            login_mailbox_server: None,
         }
     }
 

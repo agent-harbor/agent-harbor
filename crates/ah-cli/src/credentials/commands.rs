@@ -190,13 +190,20 @@ pub enum CredentialCommands {
         services: bool,
     },
     /// Remove an account and its credentials, or (with `--service`) a named
-    /// service credential from the vault.
+    /// service credential from the vault. An account whose login mailbox was
+    /// set up with `email-forwarding setup` has it revoked on its server
+    /// first; a failed revoke stops the removal unless `--force`.
+    #[command(visible_alias = "delete")]
     Remove {
         /// Account name or alias (or, with `--service`, the service credential name)
         account: String,
         /// Remove the named service credential for this service from the vault.
         #[arg(long)]
         service: Option<String>,
+        /// Remove the account even when its login mailbox cannot be revoked
+        /// (prints the `revoke` command to run later).
+        #[arg(long)]
+        force: bool,
     },
     /// Verify an account by reading its stored credentials
     Verify {
@@ -510,6 +517,11 @@ pub enum CredentialCommands {
     /// `SecretTier::TwoFactor` and synced fleet-wide. Never prints a seed/code.
     #[command(name = "2fa", subcommand)]
     Twofa(TwofaCommands),
+    /// Login mailboxes for forwarded provider login mail (Inbound Email M3B):
+    /// `setup --mode manual`, `status`, `rotate`, `revoke` and `receive`.
+    /// See `specs/Email-Login-Link-Forwarding.md`.
+    #[command(name = "email-forwarding", subcommand)]
+    EmailForwarding(crate::credentials::email_forwarding::EmailForwardingCommands),
 }
 
 /// `ah credentials 2fa …` — unattended-authentication factor enrollment (M3).
@@ -868,7 +880,11 @@ impl CredentialsArgs {
                     list_accounts(&credentials_config, self.json, self.compact).await
                 }
             }
-            CredentialCommands::Remove { account, service } => {
+            CredentialCommands::Remove {
+                account,
+                service,
+                force,
+            } => {
                 if let Some(service) = service {
                     crate::credentials::service_credentials::remove_service_credential(
                         &credentials_config,
@@ -877,8 +893,24 @@ impl CredentialsArgs {
                         self.json,
                     )
                 } else {
-                    remove_account(&credentials_config, &account, self.json).await
+                    remove_account_revoking_first(
+                        config,
+                        &credentials_config,
+                        &account,
+                        force,
+                        self.json,
+                    )
+                    .await
                 }
+            }
+            CredentialCommands::EmailForwarding(command) => {
+                crate::credentials::email_forwarding::run_email_forwarding(
+                    config,
+                    &credentials_config,
+                    command,
+                    self.json,
+                )
+                .await
             }
             CredentialCommands::Verify {
                 account,
@@ -2717,6 +2749,28 @@ async fn list_accounts(config: &CredentialsConfig, json: bool, compact: bool) ->
     }
 
     Ok(())
+}
+
+/// `ah credentials remove <ACCOUNT>`: revoke the account's login mailbox on
+/// its recorded server first — a registration left behind would never expire
+/// on the server (`specs/Email-Login-Link-Forwarding.md` § "CLI") — then
+/// remove the account. A failed revoke stops here unless `force`.
+async fn remove_account_revoking_first(
+    cli_config: &ConfigResult,
+    config: &CredentialsConfig,
+    identifier: &str,
+    force: bool,
+    json: bool,
+) -> Result<()> {
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    let target = registry
+        .find_account(identifier)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
+    crate::credentials::email_forwarding::revoke_before_remove(cli_config, config, &target, force)
+        .await?;
+    remove_account(config, identifier, json).await
 }
 
 async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool) -> Result<()> {

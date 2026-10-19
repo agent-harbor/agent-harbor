@@ -37,6 +37,7 @@ pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
 pub mod inbound_email_nonces;
+pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
 pub mod instance_leases;
 pub mod llm_proxy;
@@ -149,6 +150,14 @@ pub use enrollment::{
 /// Replay / retry state of the provider-neutral inbound message API.
 pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
 
+/// The owners of the login mailboxes (the production login-mailbox entry
+/// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids
+/// key the tenant-less login tables.
+pub use inbound_login_mailbox_owners::{
+    ClosePendingOutcome, InboundLoginMailboxOwners, LOGIN_MAILBOX_OWNERS_TABLE, LoginMailboxChange,
+    LoginMailboxCreateOutcome, LoginMailboxOwnerRow, NewLoginMailbox, NewPendingLogin,
+    RotatedAddress,
+};
 /// Shared login-mailbox state of the inbound email bridge: the login address
 /// registry, pending logins and the sealed login mail held for them.
 pub use inbound_login_mailboxes::{

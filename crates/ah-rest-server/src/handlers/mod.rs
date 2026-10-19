@@ -51,6 +51,7 @@ pub mod inbound_email;
 pub mod irc_oauth;
 pub mod linear_oauth;
 pub mod login;
+pub mod login_mailboxes;
 pub mod manager_agent;
 pub mod manager_channels;
 pub mod manager_thinking;

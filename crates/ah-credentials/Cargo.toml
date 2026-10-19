@@ -75,7 +75,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # File system operations
-tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "time"] }
 toml = { workspace = true }
 
 # Logging

@@ -46,17 +46,17 @@ are specified in [CLI/credentials.md](CLI/credentials.md).
 
 ## Implementation Status
 
-| Component                                                                       | Status | Notes                                                                                                                                                                              |
-| ------------------------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)           | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file` |
-| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                  | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                         |
-| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`          | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                |
-| Launch projection for minted Claude `setup-token` and Gemini OAuth              | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                              |
-| Portable `SessionBundle` vault sealing and cross-executor injection             | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                    |
-| Multi-profile personal browser discovery, 1:1 `SessionBundle` sync & batch mint | ☐      | Planned (M20 / CM3; see [Browser-Session-Migration.md](Browser-Session-Migration.md))                                                                                              |
-| Daemon background sync materialization and encrypted-at-rest launch read        | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                   |
-| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup   | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound webhook, Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM4–CM5)            |
-| `LoginRequest` overdue `expiresAt` sweeper and resume guard                     | ☐      | Planned (M24 / CM6)                                                                                                                                                                |
+| Component                                                                       | Status | Notes                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ah credentials mint --provider claude\|codex\|gemini` (provider CLI)           | ✓      | [`mint.rs`](../crates/ah-cli/src/credentials/mint.rs): wraps `claude setup-token`, `codex login`, and Gemini OAuth in an isolated temp HOME; supports `--from-stdin`/`--from-file`                                                    |
+| Registry ⇄ vault envelope bridge (`ah-registry-credential/v1`)                  | ✓      | [`vault_bridge.rs`](../crates/ah-cli/src/credentials/vault_bridge.rs), [`vault_payload.rs`](../crates/ah-credentials/src/vault_payload.rs)                                                                                            |
+| Open-server blind relay (`/api/v1/vault/objects*`) and `push` / `pull`          | ✓      | [`vault_objects.rs`](../crates/ah-rest-server/src/handlers/vault_objects.rs), [`sync.rs`](../crates/ah-cli/src/credentials/sync.rs)                                                                                                   |
+| Launch projection for minted Claude `setup-token` and Gemini OAuth              | ✓      | Projects `CLAUDE_CODE_OAUTH_TOKEN` (with `ANTHROPIC_API_KEY` blanked) and `$HOME/.gemini/{oauth_creds,google_accounts,settings}.json`                                                                                                 |
+| Portable `SessionBundle` vault sealing and cross-executor injection             | ⚠     | [`session.rs`](../crates/browser-credentials-migration/src/session.rs) (M7); verify-failure discard e2e pending                                                                                                                       |
+| Multi-profile personal browser discovery, 1:1 `SessionBundle` sync & batch mint | ☐      | Planned (M20 / CM3; see [Browser-Session-Migration.md](Browser-Session-Migration.md))                                                                                                                                                 |
+| Daemon background sync materialization and encrypted-at-rest launch read        | ☐      | Planned (AH-M14 in [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md))                                                                                                                                                                      |
+| Email-Channel inbound bridge + two-tier automated magic-link forwarding setup   | ☐      | Correlation engine in [`email_link.rs`](../crates/ah-credentials/src/email_link.rs) (✓); inbound bridge (✓, CM4); login-mailbox broker wiring (✓, CM5 / Inbound Email M3B); Tier-1 playbooks & Tier-2 agent setup planned (M23 / CM5) |
+| `LoginRequest` overdue `expiresAt` sweeper and resume guard                     | ☐      | Planned (M24 / CM6)                                                                                                                                                                                                                   |
 
 ## Soft-Credential Minting and Capture
 
@@ -326,11 +326,15 @@ and [`milestones/2026-10-13-Self-Hosted-Fleet.milestones.org`](../milestones/202
   the `ah-vault` XChaCha20-Poly1305 stack (M22).
 - ☐ **AH-M14**: Daemon background vault-sync materialization into the local registry, reading
   encrypted-at-rest registry accounts in `ah agent start`, and deletion tombstones.
-- ☐ **M23 (CM5 broker wiring; Inbound Email M3B)**: the production login-mailbox entry point that
-  registers, rotates and revokes an account's inbound login address, opens pending logins when a
-  re-login starts and resolves them through `EmailLinkAuthenticator` over the shared login
-  mailboxes — owner-scoped `/api/v1/login-mailboxes` routes and `ah credentials email-forwarding
-setup|status|rotate|revoke|receive`. Draft awaiting review:
+- ✓ **M23 (CM5 broker wiring; Inbound Email M3B, 2026-10-18)**: the production login-mailbox
+  entry point that registers, rotates and revokes an account's inbound login address, opens
+  pending logins when a re-login starts and resolves them through `EmailLinkAuthenticator` over the
+  shared login mailboxes — owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials
+email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credentials remove`, and
+  the `LoginMailChannel` seam (`RestLoginMailChannel` in `ah-cli`) that the email-class login driver
+  drives. Production `login-<token>` mail is consumed instead of dropped as
+  `unknown_login_address` once a mailbox is set up and a login opened. Calling the seam from the
+  live Claude web login remains part of CM5:
   [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
 - ☐ **M23 (CM4 / CM5)**: Email-Channel inbound webhook/IMAP bridge replacing the test-double
   `InboundEmailSource`, `ForwardingSetupSession` auto-confirmation, Tier-1 deterministic forwarding

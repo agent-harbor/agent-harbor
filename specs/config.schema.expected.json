@@ -546,10 +546,55 @@
             "null"
           ]
         },
+        "login-sender-profiles": {
+          "description": "Deployment-defined login sender profiles, added to the built-in `claude`, `openai`, `cursor` and `google-forwarding-confirmation` (which cannot be redefined); default none.",
+          "items": {
+            "additionalProperties": false,
+            "description": "A deployment-defined login sender profile for schema generation (mirrors `ah_config_types::inbound_email::LoginSenderProfileConfig`).",
+            "properties": {
+              "name": {
+                "description": "Profile name a pending login names (lowercase, `[a-z0-9]` joined by `-`).",
+                "type": "string"
+              },
+              "sender-domains": {
+                "description": "Authenticated (DKIM signing) sender domains the profile accepts.",
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "subject-contains": {
+                "description": "A substring the login mail's subject must contain.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "name",
+              "sender-domains"
+            ],
+            "type": "object"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "mail-domain": {
           "description": "Dedicated inbound mail domain; addresses are `{slug}.{purpose}@<mail-domain>`. Mutually exclusive with `address-template`.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "max-login-mailboxes-per-user": {
+          "description": "How many login mailboxes one user may set up (1 to 1000); default 50.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
             "null"
           ]
         },

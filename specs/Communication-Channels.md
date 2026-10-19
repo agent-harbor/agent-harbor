@@ -639,11 +639,16 @@ that fails or panics costs only its own recipient:
   any replica after its window ends. `inbound_login_addresses` has no window:
   it holds one small row (a token hash, an account id, a slug, a time; no
   content) per address currently registered, and is bounded by the addresses
-  the credential broker keeps registered. The broker therefore unregisters an
-  address when it rotates it, when the account opts out, and when the account
-  is deleted (Credential-Automation CM5); a registration it forgets is never
-  removed by the server, though it carries nothing but routing metadata and
-  accepts mail only while a pending login of that account is open.
+  the credential broker keeps registered. The production entry point
+  (`/api/v1/login-mailboxes`, Inbound Email M3B; Email-Login-Link-Forwarding.md
+  § "Production Login-Mailbox Entry Point") therefore unregisters an address
+  in the same transaction that rotates it, when the owner revokes the mailbox,
+  and before `ah credentials remove` deletes the account (removal stops if
+  that revoke fails, unless forced); and it caps the mailboxes per user
+  (`inbound-email.max-login-mailboxes-per-user`, default 50), so a forgetful
+  client cannot grow the table without bound. A registration left behind is
+  never removed by the server, though it carries nothing but routing metadata
+  and accepts mail only while a pending login of that mailbox is open.
 - **Audit.** Every recipient, delivered or dropped, writes one row to the
   server's audit log (`audit_events`, `event_type` `inbound_email_dispatch`,
   default tenant): adapter key id (or the source: `imap`, `relay:<provider>`),

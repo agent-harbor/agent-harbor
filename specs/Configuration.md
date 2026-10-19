@@ -1736,6 +1736,25 @@ host = "imap.gmail.com"
 username = "catchall@mailhost.example.com"
 ```
 
+Two keys govern the login mailboxes users set up through `/api/v1/login-mailboxes`
+([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
+The server validates them at startup and refuses to start on a malformed entry.
+
+| Key                                          | Type            | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                              | Default |
+| -------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------- |
+| `inbound-email.max-login-mailboxes-per-user` | integer         | How many login mailboxes one user may set up; bounds `inbound_login_addresses`, which has no expiry of its own. 1 to 1000.                                                                                                                                                                                                                                                                                                           | 50      |
+| `inbound-email.login-sender-profiles`        | array of tables | Deployment-defined sender profiles a pending login may name, added to the built-in `claude`, `openai`, `cursor` and `google-forwarding-confirmation` (which cannot be redefined). Each entry (`deny_unknown_fields`) has `name` (lowercase `[a-z0-9]` joined by single `-`, at most 64), `sender-domains` (1 to 16 authenticated DKIM signing domains, matched exactly) and an optional `subject-contains` (at most 200 characters). | none    |
+
+```toml
+[inbound-email]
+mail-domain = "mail.agent-harbor.com"
+max-login-mailboxes-per-user = 50
+
+[[inbound-email.login-sender-profiles]]
+name = "acceptance"
+sender-domains = ["agent-harbor.com"]
+```
+
 The adapter keys that sign requests to the API, the key that encrypts login mail
 held for a pending login, the IMAP mailbox password and the relay providers' webhook
 secrets are secrets and are **not** configuration keys: the server reads them from its

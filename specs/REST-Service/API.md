@@ -5068,10 +5068,36 @@ not a marketplace-specific RPC.
   authoritative contract — headers, canonical signing string with a test
   vector, retry deduplication, sender verification — is
   [Communication-Channels.md §"The inbound message API"](../Communication-Channels.md#inbound-email-agent-mailboxes).
-- ☐ `/api/v1/login-mailboxes` (planned, Inbound Email M3B, draft awaiting review) → owner-scoped
-  login mailboxes: mint / list / rotate / revoke an account's inbound login address, open a pending
-  login by sender profile, take its link or code once, close it. User sessions only. Contract:
-  [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
+- `/api/v1/login-mailboxes` (Inbound Email M3B) → owner-scoped login mailboxes: the forwarding
+  address of one credential account of the caller, and the pending logins a login driver opens on
+  it. User sessions only (an `ah login` JWT, a user API key, a hosted browser session); a
+  task-scoped SDK token or an executor credential is `403`, no authenticated user is `401`, and
+  another user's or organization's mailbox is `404` (an organization `owner` or `operator` role
+  grants nothing). Every response carries `Cache-Control: no-store`; refusals are Problem+JSON
+  whose `type` ends in the code below. A server without `[inbound-email]` (`mail-domain` or
+  `address-template`) answers every route `404 inbound-mailboxes-not-configured`. Store failures
+  are `503 login-mailbox-unavailable` with `Retry-After`.
+
+  | Method and path                                               | Body                     | Success                                                                            | Refusals                                                                                                                     |
+  | ------------------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+  | `POST /login-mailboxes`                                       | `{account, slug?}`       | `201 {account, slug, address, registeredAt}`                                       | `400 invalid-account`, `invalid-slug`, `slug-too-long`, `invalid-request`; `409 login-mailbox-exists`, `login-mailbox-limit` |
+  | `GET /login-mailboxes`                                        | —                        | `200 [{account, slug, registeredAt, rotatedAt, pendingLogin}]`                     |                                                                                                                              |
+  | `GET /login-mailboxes/{account}`                              | —                        | `200` (one item)                                                                   | `404 login-mailbox-not-found`                                                                                                |
+  | `POST /login-mailboxes/{account}/rotate`                      | —                        | `200 {account, slug, address, registeredAt}`                                       | `404`                                                                                                                        |
+  | `DELETE /login-mailboxes/{account}`                           | —                        | `204`                                                                              | `404`                                                                                                                        |
+  | `POST /login-mailboxes/{account}/pending-logins`              | `{profile, ttlSeconds?}` | `201 {nonce, profile, senderDomains, expiresAt}`                                   | `400 unknown-sender-profile`, `invalid-ttl` (60-900, default 300), `invalid-request`; `404`                                  |
+  | `POST /login-mailboxes/{account}/pending-logins/{nonce}/take` | —                        | `200 {nonce, senderDomain, link?, code?, consumedAt}`; `204` while nothing is held | `410 pending-login-gone`; `503 login-mail-key-mismatch`; `404`                                                               |
+  | `DELETE /login-mailboxes/{account}/pending-logins/{nonce}`    | —                        | `204`                                                                              | `410 pending-login-gone`; `404`                                                                                              |
+
+  The address appears only in the setup and rotate answers (the server keeps only its token's
+  SHA-256); the link or code only in the take answer, which consumes the login. Setup is capped
+  per user (`inbound-email.max-login-mailboxes-per-user`, default 50). A pending login names a
+  sender profile — built-in `claude`, `openai`, `cursor`, `google-forwarding-confirmation`, or a
+  deployment-defined `[[inbound-email.login-sender-profiles]]` entry — never raw sender domains;
+  opening one supersedes the mailbox's previous login. Rotate and revoke close the open login and
+  delete its held mail in the same transaction. Contract:
+  [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point);
+  the OpenAPI document lists the routes under the `login-mailboxes` tag.
 
 #### Remote LLM Proxy
 

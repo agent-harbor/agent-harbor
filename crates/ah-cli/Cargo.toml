@@ -628,8 +628,16 @@ assert_cmd = "2.0"
 async-trait = "0.1"
 axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
+# Inbound Email M3B: `credentials_email_forwarding` reuses ah-rest-server's
+# inbound-email test fixtures (DKIM-signed forwarded mail over the fixture
+# DNS), which sign with cfdkim's signer over an Ed25519 test key.
+cfdkim = { workspace = true }
 ci-skip-tracker = { workspace = true }
 dockerfile-parser = { workspace = true }
+ed25519-dalek = { version = "2.2", default-features = false, features = [
+  "std",
+  "rand_core",
+] }
 # `dunce` (used by tests to compute the expected repo path spelling, avoiding
 # the Windows \\?\ extended-length prefix) now lives in [dependencies], which
 # test targets inherit — see the comment there.
@@ -639,6 +647,7 @@ ethereum_ssz = { workspace = true }
 # `AcceptancePath`, so a run with a mocked executor or a hand-rolled enrollment
 # is refused at setup rather than passing and proving nothing.
 fleet-connect-e2e = { path = "../../tests/fleet-connect-e2e" }
+futures = { workspace = true }
 futures-core = "0.3"
 http = "1"
 http-body = "1"
@@ -647,6 +656,7 @@ hyper-util = { version = "0.1", features = ["client"] }
 jsonwebtoken = { version = "10.0", default-features = false, features = [
   "rust_crypto",
 ] }
+mailparse = "0.14"
 # M13 access-point handshake test parses the SVID PEMs returned by
 # the rest-server's `/enroll` endpoint.
 pem = "3"
@@ -654,6 +664,7 @@ prost = "0.14"
 prost-types = "0.14"
 serde_yaml = "0.9"
 serial_test = "3"
+slog = "2.7"
 spiffe = { version = "0.11", default-features = false, features = [
   "workload-api",
 ] }
