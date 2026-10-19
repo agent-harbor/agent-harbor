@@ -1444,10 +1444,11 @@ recorder then kills the command's group in its place; a relay killed on its own
 outlives the call it belongs to unless it was taken over.
 
 **Cost.** One extra `fork`, one `execve` of a small binary, a socket
-connection and a handshake per command: **≈2–4 ms** on an Apple M4 with the
-**release** binary `ah` ships (three runs of 60–80 `/bin/sh -c :` spawns each
-way, measured outside any test harness: 4.5–4.8 ms a command directly against
-7.1–9.2 ms through the relay; a debug build costs ≈4–5 ms). Only commands pay
+connection and a handshake per command: **≈3–5 ms** on an Apple M4, measured
+outside any test harness and indistinguishable between the **release** binary
+`ah` ships and a debug build (runs of 60–80 `/bin/sh -c :` spawns each way,
+direct and relayed interleaved: 4.2–4.8 ms a command directly against 7.1–9.3 ms
+through the relay). Only commands pay
 it — the agent's own runtime, its helpers, and everything a command itself
 starts are never interposed on — and **interposition is on by default** for
 every session recording one of the five verified harnesses, so this is the
