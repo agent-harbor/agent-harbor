@@ -7,8 +7,10 @@
 //! A reader of a session's queue that runs **inside** the agent's sandbox —
 //! the `native-hook` reader (`ah agent notification-hook`, milestone M4), the
 //! Active Proxy's `proxy-inject` reader when the transparent-capture proxy
-//! runs in the sandbox with the agent (milestone M5), and the session's own
-//! `ah agent monitor`, which records its presence and deliveries — cannot
+//! runs in the sandbox with the agent (milestone M5), TUI injection's `tui-inject`
+//! reader when the recorder that hosts it runs in a sandbox (milestone M6), and
+//! the session's own `ah agent monitor`, which records its presence and
+//! deliveries — cannot
 //! write its rows, because the sandbox denies it the daemon database write.
 //! So the launcher that builds the sandbox binds a Unix socket **outside** it,
 //! scoped to one session and one reader, and the reader asks it for the next
@@ -67,6 +69,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent_event::NotificationEvent;
 use crate::model::Trust;
+
+/// The session a drain endpoint handed down by an enclosing launcher is
+/// scoped to (`ah sandbox --session-id`). A launch reuses a handed-down
+/// endpoint only for a session of exactly this id; for any other the endpoint
+/// would drain the wrong queue, so it is ignored.
+pub const ENV_NOTIFICATION_DRAIN_SESSION_ID: &str = "AH_NOTIFICATION_DRAIN_SESSION_ID";
+
+/// The socket of a `tui-inject` drain endpoint an enclosing launcher bound
+/// outside the sandbox (milestone M6): a recorder running inside that sandbox,
+/// which types its session's events into its agent, claims them through it
+/// instead of advancing its cursor in a database the sandbox makes read-only.
+/// Scoped by [`ENV_NOTIFICATION_DRAIN_SESSION_ID`]; a recorder uses it only for
+/// exactly its own session.
+pub const ENV_NOTIFICATION_TUI_DRAIN_SOCKET: &str = "AH_NOTIFICATION_TUI_DRAIN_SOCKET";
 
 /// The wire version. A request that does not carry exactly this is refused
 /// rather than interpreted.

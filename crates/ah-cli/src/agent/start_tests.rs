@@ -12627,7 +12627,6 @@ fn test_attach_flag_rules_are_enforced() {
     AgentStartArgs::validate_attach_flags(false, None, false).expect("neither flag");
 }
 
-
 /// A shared-scope credential must not be displaced by a fresher host file.
 ///
 /// `CredentialKind::LongLivedIssuedToken` is a `claude setup-token` and its
@@ -12692,7 +12691,11 @@ async fn an_unclassified_account_still_imports_a_fresher_host_credential() {
 
     let imported = fixture
         .args
-        .read_external_host_credentials_if_fresher(&fixture.config, &fixture.account, &fixture.current)
+        .read_external_host_credentials_if_fresher(
+            &fixture.config,
+            &fixture.account,
+            &fixture.current,
+        )
         .await
         .expect("host credential probe must not error");
 
@@ -12790,4 +12793,252 @@ async fn host_credential_precedence_fixture(name: &str) -> HostCredentialPrecede
         _no_storage_override: no_storage_override,
         _test_home: test_home,
     }
+}
+
+/// Agent Notification Channel M6: `tui_inject_for_launch` arms TUI injection
+/// only for a session whose traffic passes no proxy and that no native tier
+/// reaches — Claude Code 2.1.272 next-turn, Codex 0.154.0 (its hook
+/// unverified) steering — and declines, with a reason, a proxied session, a
+/// verified hook (Codex 0.162.1), a non-interactive launch, an unverified or
+/// unreported version and an agent with no TUI row (which is not probed). A
+/// decline is still a decision for the session, so the recorder never takes
+/// one from the agent; only a launch without a session binding has none.
+#[tokio::test]
+async fn the_tui_injection_decision_serves_only_sessions_nothing_else_reaches() {
+    use ah_domain_types::tui_inject::InjectionBoundary;
+    let binding = notification_hook_binding(
+        Some("ses_m6"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bindable");
+    let binding = &binding;
+    async fn decide(
+        agent: AgentSoftware,
+        probe: &VersionProbeAgent,
+        binding: &ah_agents::notification_capability::HookBinding,
+        proxied: bool,
+        interactive: bool,
+    ) -> ah_domain_types::tui_inject::TuiInjectDecision {
+        tui_inject_for_launch(
+            agent,
+            probe,
+            Some(binding),
+            proxied,
+            interactive,
+            true,
+            None,
+        )
+        .await
+        .expect("a launch with a session binding always gets a decision")
+    }
+
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let decision = decide(AgentSoftware::Claude, &claude, binding, false, true).await;
+    assert_eq!(decision.boundary, Some(InjectionBoundary::NextTurn));
+    assert_eq!(decision.session_id, "ses_m6");
+    assert_eq!(decision.agent, "claude_code");
+    assert_eq!(decision.agent_version.as_deref(), Some("2.1.272"));
+    assert_eq!(decision.validate(), Ok(()));
+
+    let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.154.0"));
+    assert_eq!(
+        decide(AgentSoftware::Codex, &codex, binding, false, true).await.boundary,
+        Some(InjectionBoundary::MidTurnSteer),
+        "Codex outside its hook range steers"
+    );
+
+    for (label, agent, probe, proxied, interactive) in [
+        (
+            "proxied",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272")),
+            true,
+            true,
+        ),
+        (
+            "hooked",
+            AgentSoftware::Codex,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1")),
+            false,
+            true,
+        ),
+        (
+            "non-interactive",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272")),
+            false,
+            false,
+        ),
+        (
+            "unverified",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.139")),
+            false,
+            true,
+        ),
+        (
+            "unreported",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Fails),
+            false,
+            true,
+        ),
+    ] {
+        let decision = decide(agent, &probe, binding, proxied, interactive).await;
+        assert_eq!(decision.boundary, None, "{label}: declined");
+        assert!(
+            decision.reason.as_deref().is_some_and(|reason| !reason.is_empty()),
+            "{label}: the decline says why"
+        );
+    }
+
+    let amp = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.0.1792022479"));
+    assert_eq!(
+        decide(AgentSoftware::Amp, &amp, binding, false, true).await.boundary,
+        None
+    );
+    assert_eq!(amp.probes(), 0, "an agent with no TUI row is not probed");
+
+    // A hook-signalled agent (Goose 1.50.1) is armed only in a managed home:
+    // its turn hooks are never written into the operator's own.
+    let goose = VersionProbeAgent::new(VersionProbeBehaviour::Reports("1.50.1"));
+    assert_eq!(
+        decide(AgentSoftware::Goose, &goose, binding, false, true).await.boundary,
+        Some(InjectionBoundary::NextTurn)
+    );
+    let host_home = tui_inject_for_launch(
+        AgentSoftware::Goose,
+        &goose,
+        Some(binding),
+        false,
+        true,
+        false,
+        None,
+    )
+    .await
+    .expect("a decision");
+    assert_eq!(
+        host_home.boundary, None,
+        "no hooks on the operator's home, no injection"
+    );
+    assert!(
+        host_home
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("managed home"))
+    );
+    let claude_host_home = tui_inject_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        Some(binding),
+        false,
+        true,
+        false,
+        None,
+    )
+    .await
+    .expect("a decision");
+    assert_eq!(
+        claude_host_home.boundary,
+        Some(InjectionBoundary::NextTurn),
+        "Claude Code's hooks reach its process through --settings on any home"
+    );
+
+    let reused = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert_eq!(
+        tui_inject_for_launch(
+            AgentSoftware::Codex,
+            &reused,
+            Some(binding),
+            false,
+            true,
+            true,
+            Some(Some("0.154.0".to_string()))
+        )
+        .await
+        .expect("a decision")
+        .boundary,
+        Some(InjectionBoundary::MidTurnSteer),
+        "an already-probed version decides the tier"
+    );
+    assert_eq!(reused.probes(), 0, "and is not probed again");
+
+    assert!(
+        tui_inject_for_launch(
+            AgentSoftware::Claude,
+            &claude,
+            None,
+            false,
+            true,
+            true,
+            None
+        )
+        .await
+        .is_none(),
+        "without a session binding there is no session to decide for"
+    );
+}
+
+/// The decision reaches the recorder over its IPC socket: a real
+/// `ah_recorder::ipc::IpcServer` receives exactly the serialized decision,
+/// and `send_tui_inject_decision` reports the recorder's answer; with no
+/// recorder socket nothing is sent.
+#[tokio::test]
+async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socket() {
+    use ah_domain_types::tui_inject::{DECISION_PROTOCOL, InjectionBoundary, TuiInjectDecision};
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let socket = scratch.path().join("recorder.sock");
+    let (_server, mut commands) = ah_recorder::ipc::IpcServer::start(
+        ah_recorder::ipc::IpcServerConfig {
+            socket_path: socket.clone(),
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .await
+    .expect("start the recorder IPC server");
+    let decision = TuiInjectDecision {
+        protocol: DECISION_PROTOCOL,
+        session_id: "ses_m6".into(),
+        agent: "claude_code".into(),
+        agent_version: Some("2.1.272".into()),
+        boundary: Some(InjectionBoundary::NextTurn),
+        reason: None,
+    };
+    let recorder = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for answer in [true, false] {
+            match commands.recv().await {
+                Some(ah_recorder::ipc::IpcCommand::TuiInjection {
+                    decision,
+                    response_tx,
+                }) => {
+                    seen.push(decision);
+                    let _ = response_tx.send(if answer {
+                        ah_recorder::ipc::Response::success(0, 0, 0)
+                    } else {
+                        ah_recorder::ipc::Response::error("already decided".into())
+                    });
+                }
+                other => panic!("expected a TUI injection decision, got {other:?}"),
+            }
+        }
+        seen
+    });
+    assert!(send_tui_inject_decision(&decision, Some(socket.clone())).await);
+    assert!(
+        !send_tui_inject_decision(&decision, Some(socket.clone())).await,
+        "a refusal is reported"
+    );
+    let seen = recorder.await.expect("join");
+    assert_eq!(
+        seen.iter()
+            .map(|bytes| TuiInjectDecision::from_bytes(bytes).expect("a decision"))
+            .collect::<Vec<_>>(),
+        vec![decision.clone(), decision.clone()]
+    );
+    assert!(
+        !send_tui_inject_decision(&decision, None).await,
+        "with no recorder nothing is sent"
+    );
 }

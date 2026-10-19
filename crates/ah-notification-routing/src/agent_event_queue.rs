@@ -891,6 +891,29 @@ impl AgentEventQueue {
         reader: &str,
         max_events: usize,
     ) -> Result<Drained, QueueError> {
+        self.drain_for_reader_above(org_id, session_id, reader, &[], max_events).await
+    }
+
+    /// [`Self::drain_for_reader`], skipping as well every event a reader in
+    /// `floors` has already delivered: the batch starts after the furthest of
+    /// `reader`'s own position and theirs, read in the same write
+    /// transaction.
+    ///
+    /// The `native-hook` reader passes the readers that write events into the
+    /// same agent on the substrate's behalf (the Active Proxy note and TUI
+    /// injection, `ah_domain_types::notification_readers::HOOK_FLOORS`). The
+    /// tier record gives a session either the hook or one of them, so within
+    /// one launch this skips nothing; across two launches of one session
+    /// whose tier changed (a resumed Codex that gained its verified hook) it
+    /// keeps the hook from handing the agent what the earlier tier delivered.
+    pub async fn drain_for_reader_above(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        floors: &[&str],
+        max_events: usize,
+    ) -> Result<Drained, QueueError> {
         let mut tx = self.pool.begin().await?;
         let now = Utc::now().to_rfc3339();
 
@@ -909,7 +932,7 @@ impl AgentEventQueue {
         .execute(&mut *tx)
         .await?;
 
-        let cursor: i64 = sqlx::query_scalar(
+        let mut cursor: i64 = sqlx::query_scalar(
             "SELECT last_id FROM agent_session_reader_cursors \
              WHERE org_id = ? AND session_id = ? AND reader = ?",
         )
@@ -918,6 +941,18 @@ impl AgentEventQueue {
         .bind(reader)
         .fetch_one(&mut *tx)
         .await?;
+        for floor in floors.iter().filter(|floor| **floor != reader) {
+            let delivered: Option<i64> = sqlx::query_scalar(
+                "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(*floor)
+            .fetch_optional(&mut *tx)
+            .await?;
+            cursor = cursor.max(delivered.unwrap_or(0));
+        }
 
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_session_events \
@@ -1093,6 +1128,36 @@ impl AgentEventQueue {
         }))
     }
 
+    /// The furthest position of any reader in `readers` ([`NO_EVENT_SEEN`]
+    /// when none has one): how far the readers that deliver into one agent on
+    /// the substrate's behalf have delivered between them, read in one
+    /// snapshot.
+    pub async fn furthest_position(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        readers: &[&str],
+    ) -> Result<EventId, QueueError> {
+        let mut tx = self.pool.begin().await?;
+        let mut furthest = NO_EVENT_SEEN;
+        for reader in readers {
+            let last: Option<i64> = sqlx::query_scalar(
+                "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(*reader)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(last) = last.and_then(|last| EventId::try_from(last).ok()) {
+                furthest = furthest.max(last);
+            }
+        }
+        tx.commit().await?;
+        Ok(furthest)
+    }
+
     /// [`Self::advance_reader_cursor`] for a batch [`Self::peek_for_reader_above`]
     /// showed, refused whenever the session's own `ah agent monitor` may be
     /// delivering the same events into the same agent.
@@ -1128,6 +1193,32 @@ impl AgentEventQueue {
         session_id: &str,
         reader: &str,
         claim: BatchClaim,
+        now: DateTime<Utc>,
+    ) -> Result<ClaimOutcome, QueueError> {
+        self.claim_unless_delivered_elsewhere(org_id, session_id, reader, claim, &[], now)
+            .await
+    }
+
+    /// [`Self::claim_unless_monitor_attached`], refused as well once any
+    /// reader in `competing` has moved past where the peeked batch starts.
+    ///
+    /// The readers in `competing` are the other readers that deliver into the
+    /// **same agent** on the substrate's behalf — for TUI injection
+    /// (`tui-inject`), the Active Proxy note and the hook; for the note, TUI
+    /// injection — which the batch's peek also skipped (its `floors`). The
+    /// tier record gives a session one of them, so in a single launch the
+    /// check never fires; across two launches of one session whose tier
+    /// changed it is what keeps a batch that the other reader took meanwhile
+    /// from being delivered a second time. Checked in the same write
+    /// transaction as the monitor's rows, so it is exact against any claimant
+    /// that writes its position in a transaction of its own.
+    pub async fn claim_unless_delivered_elsewhere(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        reader: &str,
+        claim: BatchClaim,
+        competing: &[&str],
         now: DateTime<Utc>,
     ) -> Result<ClaimOutcome, QueueError> {
         let position = |value: EventId| i64::try_from(value).unwrap_or(i64::MAX);
@@ -1180,6 +1271,21 @@ impl AgentEventQueue {
         if delivered.is_some_and(|(last, _)| last > start) {
             tx.commit().await?;
             return Ok(ClaimOutcome::Lost);
+        }
+        for other in competing.iter().filter(|other| **other != reader) {
+            let position: Option<i64> = sqlx::query_scalar(
+                "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(*other)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if position.is_some_and(|last| last > start) {
+                tx.commit().await?;
+                return Ok(ClaimOutcome::Lost);
+            }
         }
         let moved = sqlx::query(
             "UPDATE agent_session_reader_cursors SET last_id = ?, updated_at = ? \

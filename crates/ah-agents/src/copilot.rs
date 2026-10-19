@@ -598,6 +598,14 @@ impl AgentExecutor for CopilotAgent {
 
         debug!("Copilot CLI command prepared successfully");
 
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Copilot,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 
@@ -839,6 +847,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
@@ -1715,6 +1724,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
@@ -1842,6 +1852,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
@@ -1898,6 +1909,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,

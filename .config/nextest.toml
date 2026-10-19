@@ -1769,6 +1769,16 @@ test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
 
 [[profile.default.overrides]]
+# Agent Notification Channel M6: `notification_inject_matrix` builds `ah` (a
+# no-op when it is current) and per cell runs the real `ah agent record`
+# around the real `ah agent start` and a fake agent TUI, waiting out the agent's
+# turns and the injector's quiet windows (a cell takes 15-40 s). Serialized
+# under acp-spawn-heavy so the recorders' PTYs do not starve each other.
+filter = 'package(acp-client-runs-scenario) & binary(notification_inject_matrix)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 5, grace-period = "20s" }
+
+[[profile.default.overrides]]
 # EG2b flagship: `egress_request_domain_e2e` drives the REAL `ah <agent>` binary
 # end-to-end through the LLM API Proxy for the dynamic domain-access (egress
 # broker) feature. It launches real agents multiple times per test (the

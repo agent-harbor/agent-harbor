@@ -75,7 +75,7 @@ sha1 = "0.10"
 [target.'cfg(unix)'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
-nix = { workspace = true, features = ["fs", "ioctl", "user"] }
+nix = { workspace = true, features = ["fs", "ioctl", "term", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 ah-sandbox-windows = { workspace = true }

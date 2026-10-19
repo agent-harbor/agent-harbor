@@ -309,6 +309,24 @@ impl PassthroughConfig {
             return None;
         };
 
+        // A path the exec would fail on is not rewritten: the original exec
+        // fails as the caller expects (ENOENT / EACCES). Callers that search
+        // `PATH` themselves — Python's `subprocess`, `posix_spawnp` emulation,
+        // shells — try each `<dir>/<name>` with `execve` and move on to the
+        // next directory on failure; rewriting the first, nonexistent
+        // candidate made the nested recorder run it and exit 127 instead.
+        // A bare name (no `/`) is left to the recorder's own `PATH` search.
+        if program.contains(&b'/') && !is_executable_path(&program) {
+            passthrough_debug_log(
+                "rewrite-skip-not-executable",
+                Some(&format!(
+                    "\"program\":\"{}\"",
+                    json_escape(&String::from_utf8_lossy(&program))
+                )),
+            );
+            return None;
+        }
+
         // Effective argv used for BOTH the telemetry `--cmd` string and the
         // executed trailing `-- argv`: the real program in slot 0, followed by
         // the original argv[1..]. This preserves the arguments the launcher
@@ -723,6 +741,16 @@ fn is_truthy(value: Option<&str>) -> bool {
         value.map(|s| s.to_ascii_lowercase()),
         Some(ref v) if v == "1" || v == "true" || v == "yes" || v == "on"
     )
+}
+
+/// Whether `path` names a file this process may execute (`access(2)` with
+/// `X_OK`, <https://man7.org/linux/man-pages/man2/access.2.html>).
+fn is_executable_path(path: &[u8]) -> bool {
+    let Ok(path) = CString::new(path) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the call's duration.
+    unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
 }
 
 fn is_already_wrapped(args: &[Vec<u8>]) -> bool {
@@ -1172,7 +1200,10 @@ mod tests {
     #[test]
     fn rewrite_uses_exec_path_not_spoofed_argv0() {
         // execve(path=<node_bin>, argv=["cursor-agent", "--use-system-ca", "<index.js>"]).
-        let exec_path = CString::new("/nix/store/abc/bin/node").unwrap();
+        // A real executable stands in for the node binary: a target the exec
+        // would fail on is not rewritten (`rewrite_leaves_an_exec_that_would_fail_alone`).
+        let node = std::env::current_exe().expect("test binary").to_string_lossy().into_owned();
+        let exec_path = CString::new(node.clone()).unwrap();
         let (_argv_store, argv_ptrs) =
             make_argv(&["cursor-agent", "--use-system-ca", "/opt/cursor/index.js"]);
         let env = CString::new("PATH=/usr/bin").unwrap();
@@ -1200,7 +1231,7 @@ mod tests {
         assert_eq!(
             trailing,
             &[
-                "/nix/store/abc/bin/node".to_string(),
+                node.clone(),
                 "--use-system-ca".to_string(),
                 "/opt/cursor/index.js".to_string(),
             ],
@@ -1211,7 +1242,7 @@ mod tests {
         let cmd_idx = rendered_str.iter().position(|a| a == "--cmd").expect("--cmd present");
         let cmd = &rendered_str[cmd_idx + 1];
         assert!(
-            cmd.starts_with("/nix/store/abc/bin/node --use-system-ca /opt/cursor/index.js"),
+            cmd.starts_with(&format!("{node} --use-system-ca /opt/cursor/index.js")),
             "--cmd must render the real exec target as program, got: {cmd}"
         );
         assert!(
@@ -1225,7 +1256,8 @@ mod tests {
     /// panic or drop the command if a caller passes null).
     #[test]
     fn rewrite_falls_back_to_argv0_when_exec_path_null() {
-        let (_argv_store, argv_ptrs) = make_argv(&["/usr/bin/python3", "main.py"]);
+        let program = std::env::current_exe().expect("test binary").to_string_lossy().into_owned();
+        let (_argv_store, argv_ptrs) = make_argv(&[program.as_str(), "main.py"]);
         let env = CString::new("PATH=/usr/bin").unwrap();
         let env_ptrs: Vec<*mut c_char> = vec![env.as_ptr() as *mut c_char, std::ptr::null_mut()];
 
@@ -1246,7 +1278,55 @@ mod tests {
         let sep = rendered_str.iter().position(|a| a == "--").expect("trailing -- present");
         assert_eq!(
             &rendered_str[sep + 1..],
-            &["/usr/bin/python3".to_string(), "main.py".to_string()]
+            &[program.clone(), "main.py".to_string()]
+        );
+    }
+
+    /// An exec whose target does not exist (or may not be executed) is not
+    /// rewritten, so it fails as the caller expects and a caller searching
+    /// `PATH` itself (Python's `subprocess` tries `<dir>/<name>` for each
+    /// directory) moves on to the next candidate. A bare name is still
+    /// rewritten: the nested recorder searches `PATH` for it.
+    ///
+    /// Fails before the fix: the first, nonexistent `PATH` candidate was
+    /// rewritten into a nested recording that ran it and exited 127.
+    #[test]
+    fn rewrite_leaves_an_exec_that_would_fail_alone() {
+        let cfg = PassthroughConfig {
+            ah_path: CString::new("ah").unwrap(),
+            session_socket: CString::new("/tmp/session.sock").unwrap(),
+            parent_socket: None,
+            headless: false,
+            allowlist_socket: None,
+        };
+        let env = CString::new("PATH=/usr/bin").unwrap();
+        let env_ptrs: Vec<*mut c_char> = vec![env.as_ptr() as *mut c_char, std::ptr::null_mut()];
+        let missing = CString::new("/nonexistent/ah-shim-test/bin/git").unwrap();
+        let (_argv_store, argv_ptrs) = make_argv(&["git", "rev-parse"]);
+        assert!(
+            unsafe { cfg.rewrite(missing.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }
+                .is_none(),
+            "a nonexistent exec target is left to fail"
+        );
+        let scratch = tempfile::tempdir().expect("tempdir");
+        let not_executable = scratch.path().join("data.txt");
+        std::fs::write(&not_executable, b"not a program").expect("write");
+        let not_executable = CString::new(not_executable.to_string_lossy().into_owned()).unwrap();
+        assert!(
+            unsafe {
+                cfg.rewrite(
+                    not_executable.as_ptr(),
+                    argv_ptrs.as_ptr(),
+                    env_ptrs.as_ptr(),
+                )
+            }
+            .is_none(),
+            "a file without execute permission is left to fail"
+        );
+        let bare = CString::new("git").unwrap();
+        assert!(
+            unsafe { cfg.rewrite(bare.as_ptr(), argv_ptrs.as_ptr(), env_ptrs.as_ptr()) }.is_some(),
+            "a bare name is rewritten; the recorder searches PATH for it"
         );
     }
 

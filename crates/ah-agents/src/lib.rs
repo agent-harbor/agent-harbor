@@ -634,6 +634,7 @@ mod tests {
             system_prompt: None,
             compaction: None,
             notification_hook: None,
+            turn_hooks: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,

@@ -3778,6 +3778,66 @@ fn build_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
     payload
 }
 
+/// Write input the operator (or anyone but Agent Harbor's TUI injector) sent
+/// to the agent's PTY, through TUI injection's composer model (Agent
+/// Notification Channel M6): every byte is observed, so the injector never
+/// types into a composition, and input that arrives while an injected notice
+/// waits for its submit key is held and written right after it.
+fn write_operator_input(
+    session: &mut RecordingSession,
+    tui_injection: &mut crate::notification_inject::TuiInjectionHost,
+    bytes: &[u8],
+) {
+    if let Some(bytes) = tui_injection.operator_input(bytes, std::time::Instant::now()) {
+        let _ = session.write_input(bytes);
+    }
+}
+
+/// What the TUI injection gate reads off the agent's terminal: bracketed-paste
+/// mode, and whether a question or approval is on its screen right now.
+fn tui_injection_screen_facts(
+    session: &RecordingSession,
+    question_pipe: Option<&crate::native_tui_question_pipe::RecorderQuestionPipe>,
+) -> crate::notification_inject::ScreenFacts {
+    crate::notification_inject::ScreenFacts {
+        bracketed_paste: session.term_features().bracketed_paste_2004,
+        question_on_screen: question_pipe.is_some_and(|pipe| pipe.question_on_screen()),
+    }
+}
+
+/// The session socket this recording binds: the one it was asked for, unless
+/// another live recorder already serves that path, in which case a private
+/// path of its own (whose owner is returned and must outlive the socket).
+///
+/// The command-trace shim's passthrough rewrite records an agent's command in
+/// a nested `ah agent record --passthrough --session-socket <S>`, where `S` is
+/// whatever `AH_CMDTRACE_SESSION_SOCKET` names — the **enclosing** recorder's
+/// own session socket, which it exports to its children. Binding `S` replaced
+/// the enclosing recorder's listener and removing it on exit took its
+/// followers away for good (`issues/2026-10-17-an-agents-first-exec-under-a-session-socket-recording-clobbers-the-recorder.org`).
+fn claim_session_socket(
+    requested: Option<String>,
+) -> Result<(
+    Option<String>,
+    Option<ah_core::task_manager_wire::ScopedSocketPath>,
+)> {
+    let Some(requested) = requested else {
+        return Ok((None, None));
+    };
+    if !ah_recorder::passthrough_recorder::session_socket_is_served(Path::new(&requested)) {
+        return Ok((Some(requested), None));
+    }
+    let scoped = allocate_scoped_recorder_socket("ses-", "session.sock")?;
+    let own = scoped.path().to_string_lossy().into_owned();
+    warn!(
+        requested = %requested,
+        own = %own,
+        "the requested session socket is served by another live recorder (this recording is \
+         nested in it); binding a session socket of its own instead"
+    );
+    Ok((Some(own), Some(scoped)))
+}
+
 fn decode_initial_input(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -4750,6 +4810,14 @@ async fn setup_session_socket(
     resize_tx: mpsc::UnboundedSender<(u16, u16)>,
     answer_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) -> Result<(SessionSocket, SessionSocketServer)> {
+    // Never take over a socket another live recorder serves (see
+    // `claim_session_socket`); a socket file nobody serves is a leftover.
+    if ah_recorder::passthrough_recorder::session_socket_is_served(path) {
+        anyhow::bail!(
+            "the session socket {} is served by another live recorder; refusing to take it over",
+            path.display()
+        );
+    }
     if path.exists() {
         let _ = std::fs::remove_file(path);
     }
@@ -5174,7 +5242,10 @@ async fn forward_passthrough_session_event(
     Ok(())
 }
 
-pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
+pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // A nested recording never takes over its enclosing recorder's socket.
+    let (session_socket, _own_session_socket) = claim_session_socket(args.session_socket.take())?;
+    args.session_socket = session_socket;
     info!(
         "Using PassthroughRecorder API for headless passthrough recording, task_manager_socket={:?}, session_id={:?}",
         args.task_manager_socket, args.session_id
@@ -5539,6 +5610,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                     }
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
+                        // The passthrough backend forwards input it does not
+                        // own a composition model for, so it hosts no TUI
+                        // injector; the session's events stay queued.
+                        crate::notification_inject::log_unhosted_decision("passthrough");
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the passthrough recorder hosts no TUI injection; queued events stay queued".into(),
+                        ));
                     }
                     Some(ah_recorder::ipc::IpcCommand::Shutdown) | None => break,
                 }
@@ -6053,10 +6133,13 @@ enum PendingState {
 }
 
 /// Execute the record command
-pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
+pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> {
     // Reject programmatically constructed invalid arguments before trace files,
     // manifests, terminal setup, sockets, or child processes are touched.
     let explicit_dimensions = explicit_recording_terminal_dimensions(args.cols, args.rows)?;
+    // A nested recording never takes over its enclosing recorder's socket.
+    let (session_socket, _own_session_socket) = claim_session_socket(args.session_socket.take())?;
+    args.session_socket = session_socket;
 
     // Debug: verify trace log env var is visible in the recorder process
     if let Ok(trace_path) = env::var("AH_SNAPSHOT_TRACE_LOG") {
@@ -7855,6 +7938,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut fusion_flush_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     fusion_flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Agent Notification Channel M6: TUI injection. Armed by the launch's
+    // decision (IPC `TuiInjection`), it types the session's queued events into
+    // the agent's input at its prompt boundary; until then, and when declined,
+    // it only passes operator input through.
+    let mut tui_injection = crate::notification_inject::TuiInjectionHost::default();
+    let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
+    tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
@@ -7876,6 +7967,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         // flush sleep follows the current block's first-record timestamp, so its
         // latency is independent of recorder startup or earlier idle periods.
         let recording_flush_deadline = session.recording_flush_deadline();
+        let tui_submit_due = tui_injection.submit_due();
         tokio::select! {
             _ = async {
                 match recording_flush_deadline {
@@ -7898,7 +7990,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
             _ = sigint.recv() => {
                 debug!("Received SIGINT; forwarding Ctrl+C to recorded PTY");
-                let _ = session.write_input(&[0x03]);
+                write_operator_input(&mut session, &mut tui_injection, &[0x03]);
             }
             _ = async {
                 if let Some((deadline, _)) = termination_deadline {
@@ -7990,7 +8082,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         EscAction::InterruptAgent => {
                                             // Agent is running — interrupt with Ctrl+C, stay in pane.
                                             info!("ESC pressed, sending Ctrl+C to agent");
-                                            let _ = session.write_input(&[0x03]);
+                                            write_operator_input(&mut session, &mut tui_injection, &[0x03]);
                                             exit_confirmation_armed = true;
                                             view_model.exit_confirmation_armed = true;
                                             view_model.status_bar.exit_confirmation_message = Some(
@@ -8057,7 +8149,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     ) {
                                         debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
                                         // write_input writes directly to PTY
-                                        let _ = session.write_input(&key_bytes);
+                                        write_operator_input(&mut session, &mut tui_injection, &key_bytes);
                                     } else {
                                         debug!(
                                             key_code = ?key.code,
@@ -8147,7 +8239,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 is_up,
                                                 "Forwarding scroll as Page Up/Down to agent PTY (no local scrollback)"
                                             );
-                                            let _ = session.write_input(key_seq);
+                                            write_operator_input(&mut session, &mut tui_injection, key_seq);
                                         }
                                     }
                                     _ => {}
@@ -8190,7 +8282,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         "Forwarding paste to agent PTY"
                                     );
                                     view_model.refocus_on_agent_input();
-                                    let _ = session.write_input(&payload);
+                                    write_operator_input(&mut session, &mut tui_injection, &payload);
                                 }
                             }
                             Event::Resize(width, height) => {
@@ -8319,7 +8411,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             app_cursor_mode,
                                         )
                                     {
-                                        let _ = session.write_input(&key_bytes);
+                                        write_operator_input(&mut session, &mut tui_injection, &key_bytes);
                                     }
                                 }
                             }
@@ -8380,7 +8472,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     let feats = session.term_features();
                                     let payload =
                                         build_paste_payload(&text, feats.bracketed_paste_2004);
-                                    let _ = session.write_input(&payload);
+                                    write_operator_input(&mut session, &mut tui_injection, &payload);
                                 }
                                 // In overlay mode, paste is ignored (read-only view)
                             }
@@ -8403,6 +8495,40 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     input_rx = None;
                 }
             }
+            // TUI injection (Agent Notification Channel M6): while the gate is
+            // open, offer the injector a chance to deliver (the queue has no
+            // wake-up, so it is polled).
+            _ = tui_offer_tick.tick(), if tui_injection.is_armed() => {
+                let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                tui_injection.maybe_offer(std::time::Instant::now(), screen);
+            }
+            // TUI injection: the injector claimed a notice. It is typed only if
+            // the gate is still open now — checked and written in this one
+            // step of the loop, so no operator keystroke lands in between —
+            // and on the same InjectInput path task-manager frames take.
+            Some(event) = tui_injection.next_event() => {
+                let screen = || tui_injection_screen_facts(&session, question_pipe.as_ref());
+                if let Some((paste, pending)) =
+                    tui_injection.handle_event(event, std::time::Instant::now(), screen)
+                {
+                    if let Some((view_model, viewer_config, _)) = &mut viewer_setup {
+                        view_model.refocus_on_agent_input();
+                        update_row_metadata_with_autofollow(view_model, viewer_config);
+                        needs_redraw = true;
+                    }
+                    let written = session.write_input(&paste).is_ok();
+                    tui_injection.paste_outcome(pending, written, tokio::time::Instant::now());
+                }
+            }
+            // TUI injection: the pasted notice's submit key is due.
+            _ = async {
+                match tui_submit_due {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => future::pending::<()>().await,
+                }
+            } => {
+                tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
+            }
             // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
             injected = tm_inject_rx.recv() => {
                 if let Some(bytes) = injected {
@@ -8412,7 +8538,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         update_row_metadata_with_autofollow(view_model, viewer_config);
                         needs_redraw = true;
                     }
-                    let _ = session.write_input(&bytes);
+                    write_operator_input(&mut session, &mut tui_injection, &bytes);
                 } else {
                     debug!("Task manager inject channel closed");
                 }
@@ -8447,7 +8573,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                     if sig == 2 {
                         // SIGINT: best-effort emulate Ctrl+C in the PTY.
-                        let _ = session.write_input(&[0x03]);
+                        write_operator_input(&mut session, &mut tui_injection, &[0x03]);
                     } else if is_non_terminating_lifecycle_signal {
                         #[cfg(unix)]
                         if let Err(e) = signal_recorded_child_process(agent_pid, sig) {
@@ -8560,6 +8686,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     if use_settle_heuristic {
                         if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {
+                            tui_injection.turn_started();
                             let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
                             agent_event_idx = agent_event_idx.saturating_add(1);
                             if let Err(error) = send_sse_event(&mut daemon_client, event).await {
@@ -8582,6 +8709,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if use_settle_heuristic {
                     if let Some(event) = turn_settle.settled(std::time::Instant::now()) {
+                        tui_injection.turn_ended(std::time::Instant::now());
                         let _ = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
                         agent_event_idx = agent_event_idx.saturating_add(1);
                         if let Err(error) = send_sse_event(&mut daemon_client, event).await {
@@ -9237,8 +9365,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
                         let now = chrono::Utc::now().timestamp_millis() as u64;
                         let event = if awaiting_input {
+                            tui_injection.turn_ended(std::time::Instant::now());
                             SessionEvent::session_awaiting_input("claude-stop-hook", now)
                         } else {
+                            tui_injection.turn_started();
                             SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)
                         };
                         let result = write_session_event_record(&session, &event, agent_event_idx, EVENT_TAG_AGENT_MESSAGE);
@@ -9249,6 +9379,33 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
                             },
                             Err(error) => ah_recorder::ipc::Response::error(error.to_string()),
+                        };
+                        let _ = response_tx.send(response);
+                    }
+                    Some(ah_recorder::ipc::IpcCommand::TuiInjection { decision, response_tx }) => {
+                        // The launch's TUI-injection decision (Agent
+                        // Notification Channel M6), sent by `ah agent start`
+                        // before the agent starts; one per recording. The
+                        // queue scope is this recording's own session and
+                        // environment, never anything the decision names.
+                        let accepted = tui_injection.accept(
+                            &decision,
+                            args.session_id.as_deref(),
+                            |session_id| {
+                                let database = ah_local_db::Database::default_daemon_path().ok()?;
+                                crate::notification_inject::InjectionScope::resolve(
+                                    session_id,
+                                    &database,
+                                    |name| env::var(name).ok(),
+                                )
+                            },
+                        );
+                        let response = match accepted {
+                            Ok(_) => ah_recorder::ipc::Response::success(0, session.current_byte_offset(), ah_recorder::now_ns()),
+                            Err(reason) => {
+                                warn!(component = "ah-tui", operation = "tui_inject", %reason, "refused a TUI injection decision");
+                                ah_recorder::ipc::Response::error(reason)
+                            }
                         };
                         let _ = response_tx.send(response);
                     }

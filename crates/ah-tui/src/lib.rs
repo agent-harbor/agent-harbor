@@ -18,6 +18,7 @@ pub mod golden;
 pub mod inline_prompt;
 pub mod msg;
 pub mod native_tui_question_pipe;
+pub mod notification_inject;
 pub mod record;
 pub mod recorder_control_link;
 pub mod replay;

@@ -50,14 +50,15 @@ use crate::agent_event_queue::QueueError;
 
 /// The reader name a session's own `ah agent monitor` records its presence
 /// under in `agent_session_reader_cursors`.
-pub const MONITOR_READER: &str = "monitor";
+pub const MONITOR_READER: &str = ah_domain_types::notification_readers::MONITOR_READER;
 
 /// The reader row that keeps the furthest event the session's own monitor
 /// has **ever** written out. Unlike the [`MONITOR_READER`] row it survives the
 /// monitor's exit ([`MonitorPresence::withdraw`]), so another reader that
 /// delivers into the same agent — the Active Proxy note — can skip what the
 /// monitor already delivered even after the monitor is gone.
-pub const MONITOR_DELIVERED_READER: &str = "monitor-delivered";
+pub const MONITOR_DELIVERED_READER: &str =
+    ah_domain_types::notification_readers::MONITOR_DELIVERED_READER;
 
 /// How often an attached monitor refreshes its presence.
 pub const MONITOR_PRESENCE_HEARTBEAT: Duration = Duration::from_secs(5);
@@ -157,6 +158,24 @@ impl MonitorPresence {
         through: EventId,
         now: DateTime<Utc>,
     ) -> Result<EventId, QueueError> {
+        self.record_delivery_above(org_id, session_id, &[reader], through, now).await
+    }
+
+    /// [`Self::record_delivery`], learning in the same write transaction the
+    /// furthest position of **any** of `readers`: every reader that writes
+    /// events into the monitor's agent on the substrate's behalf
+    /// (`ah_domain_types::tui_inject::AGENT_INJECTING_READERS` — the Active
+    /// Proxy note and TUI injection). The monitor writes only events past
+    /// that position, so neither of them and the monitor ever deliver one
+    /// event twice.
+    pub async fn record_delivery_above(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        readers: &[&str],
+        through: EventId,
+        now: DateTime<Utc>,
+    ) -> Result<EventId, QueueError> {
         let through = i64::try_from(through).unwrap_or(i64::MAX);
         let stamp = now.to_rfc3339();
         let mut tx = self.pool.begin().await?;
@@ -175,19 +194,23 @@ impl MonitorPresence {
             .execute(&mut *tx)
             .await?;
         }
-        let delivered: Option<i64> = sqlx::query_scalar(
-            "SELECT last_id FROM agent_session_reader_cursors \
-             WHERE org_id = ? AND session_id = ? AND reader = ?",
-        )
-        .bind(org_id)
-        .bind(session_id)
-        .bind(reader)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let mut furthest = crate::agent_event::NO_EVENT_SEEN;
+        for reader in readers {
+            let delivered: Option<i64> = sqlx::query_scalar(
+                "SELECT last_id FROM agent_session_reader_cursors \
+                 WHERE org_id = ? AND session_id = ? AND reader = ?",
+            )
+            .bind(org_id)
+            .bind(session_id)
+            .bind(*reader)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(last) = delivered.and_then(|last| EventId::try_from(last).ok()) {
+                furthest = furthest.max(last);
+            }
+        }
         tx.commit().await?;
-        Ok(delivered
-            .and_then(|last| EventId::try_from(last).ok())
-            .unwrap_or(crate::agent_event::NO_EVENT_SEEN))
+        Ok(furthest)
     }
 
     /// Withdraw the session's monitor presence, when that monitor exits. If a
