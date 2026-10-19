@@ -3365,6 +3365,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-safety-harness"
+version = "0.6.14"
+dependencies = [
+ "libc",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "ah-sandbox"
 version = "0.6.14"
 dependencies = [

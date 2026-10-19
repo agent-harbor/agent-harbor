@@ -73,6 +73,44 @@ command = ['cargo', 'build', '-p', 'mock-tui-dashboard']
 filter = 'binary(tui_dashboard_pty_plugin_panel)'
 setup = 'build-mock-tui-dashboard'
 
+# ── sbx-helper binary (safety-prompt test harness, layer 2) ───────────────
+# `tests/safety-harness` launches every sandboxed workload through
+# `sbx-helper --static-mode` (specs/Agent-Safety-Prompts.md § Testing, defence
+# layer 2) and deliberately BUILDS the helper rather than trusting whatever is
+# on disk, so a stale one (predating `--ro-bind`) cannot stand in for it.
+# `sbx-helper` is a separate workspace member, so `cargo nextest run -p
+# ah-safety-harness` does not build it, and doing that build inside
+# `resolve_sbx_helper` charged it to the FIRST test's time budget while the
+# other 20 blocked on Cargo's package-cache lock: all 21 timed out at the
+# default profile's 60s under `just test-in-vm` on 2026-10-18, on a cold guest
+# tree. (Host runs had missed it because `just test-rust-package*` passes
+# `--profile single` — 600s — and the host helper was already built, so the
+# nested build was a no-op.) Built here instead: once per run, in the setup
+# phase, outside the per-test timeout, and only when one of these tests is
+# selected. With the helper pre-built the package's 29 tests run in 3.5s end to
+# end, slowest test 2.2s, so no per-test timeout override is needed. nextest
+# merges `profile.default.scripts` into every profile, so `--profile single`
+# (the `just test-rust-package*` recipes) gets this setup script too — verified
+# on nextest 0.9.143.
+#
+# The script hands the exact artifact path to the tests in `AH_SBX_HELPER_BIN`
+# via `$NEXTEST_ENV`, which is what `resolve_sbx_helper` prefers; its own build
+# stays as the fallback for a plain `cargo test` with no setup script.
+#
+# `slow-timeout` is set explicitly because this build is COLD in the
+# `just test-in-vm` guest, whose Cargo target directory starts empty and which
+# must compile the sandbox crates, clap and tokio before the helper links. The
+# profile's own 30s x 2 is a per-test budget sized for tests, not for a cold
+# dependency build; 120s x 10 bounds it at 20 minutes while still printing a
+# SLOW notice every two minutes.
+[scripts.setup.build-sbx-helper]
+command = ['bash', 'scripts/build-sbx-helper-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-safety-harness)'
+setup = 'build-sbx-helper'
+
 [profile.default]
 fail-fast = false
 

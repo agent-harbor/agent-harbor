@@ -376,6 +376,7 @@ members = [
   "tests/network-enforcement",
   "tests/overlay-enforcement",
   # Integration tests
+  "tests/safety-harness",
   "tests/sandbox-integration",
   # Stuck command binaries for anti-halting E2E tests
   "tests/stuck-binaries",
@@ -529,6 +530,9 @@ ah-rest-client-mock = { path = "./crates/ah-rest-client-mock" }
 ah-rest-mock-client = { path = "./crates/ah-rest-mock-client" }
 ah-rest-server = { path = "./crates/ah-rest-server" }
 ah-running-agent = { path = "./crates/ah-running-agent" }
+# Fail-closed defence layers shared by the safety-prompt catalogue probe (S1)
+# and the layered real-agent scenario test (S4); see specs/Agent-Safety-Prompts.md.
+ah-safety-harness = { path = "./tests/safety-harness" }
 ah-sandbox = { path = "./crates/ah-sandbox" }
 ah-sandbox-interpose-shim = { path = "./crates/ah-sandbox-interpose-shim" }
 ah-sandbox-macos = { path = "./crates/ah-sandbox-macos" }
