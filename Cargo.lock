@@ -1467,7 +1467,7 @@ version = "0.6.14"
 
 [[package]]
 name = "ah-command-relay"
-version = "0.6.13"
+version = "0.6.14"
 dependencies = [
  "ah-command-trace-proto",
  "ah-proc-contain",
