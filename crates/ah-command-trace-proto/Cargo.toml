@@ -14,6 +14,9 @@ repository.workspace = true
 ethereum_ssz = "0.8"
 ethereum_ssz_derive = "0.8"
 hex = "0.4"
+# Splitting a hook command string the way the shell would
+# (`command_selection::is_agent_harbor_hook_command`).
+shell-words = "1.1"
 
 [dev-dependencies]
 # `shim_artifact::find_in_dir` is filesystem behaviour; its tests need a real

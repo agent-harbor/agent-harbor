@@ -715,6 +715,27 @@ pub struct RewriteBuffers {
 }
 
 impl RewriteBuffers {
+    /// Buffers over `argv_storage` and `env_storage` (each NULL-terminated
+    /// pointer array built here).
+    pub(crate) fn new(argv_storage: Vec<CString>, env_storage: Vec<CString>) -> Self {
+        let argv_ptrs = argv_storage
+            .iter()
+            .map(|c| c.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        let env_ptrs = env_storage
+            .iter()
+            .map(|c| c.as_ptr())
+            .chain(std::iter::once(std::ptr::null()))
+            .collect();
+        Self {
+            _argv_storage: argv_storage,
+            argv_ptrs,
+            _env_storage: env_storage,
+            env_ptrs,
+        }
+    }
+
     pub fn argv_ptr(&self) -> *const *mut c_char {
         self.argv_ptrs.as_ptr() as *const *mut c_char
     }
@@ -798,7 +819,7 @@ fn shell_escape_bytes(bytes: &[u8]) -> String {
     }
 }
 
-unsafe fn collect_args(argv: *const *mut c_char) -> Vec<Vec<u8>> {
+pub(crate) unsafe fn collect_args(argv: *const *mut c_char) -> Vec<Vec<u8>> {
     if argv.is_null() {
         return Vec::new();
     }
@@ -815,7 +836,7 @@ unsafe fn collect_args(argv: *const *mut c_char) -> Vec<Vec<u8>> {
     out
 }
 
-unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
+pub(crate) unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
     let envp = if envp.is_null() {
         environ as *const *mut c_char
     } else {

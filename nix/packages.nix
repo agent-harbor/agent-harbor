@@ -511,6 +511,13 @@
         cargoBuildFlags = [
           "--bin"
           "ah"
+          # The `auto_background` takeover transport (Agent Notification
+          # Channel M11 phase 2b). The recorder runs an agent's commands under
+          # this binary and looks for it beside its own executable, so it has
+          # to land in the same `bin/`; without it a session degrades to
+          # delivering hung-command stalls on its notification queue.
+          "--bin"
+          "ah-command-relay"
         ];
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
@@ -548,6 +555,13 @@
         cargoBuildFlags = [
           "--bin"
           "ah"
+          # The `auto_background` takeover transport (Agent Notification
+          # Channel M11 phase 2b). The recorder runs an agent's commands under
+          # this binary and looks for it beside its own executable, so it has
+          # to land in the same `bin/`; without it a session degrades to
+          # delivering hung-command stalls on its notification queue.
+          "--bin"
+          "ah-command-relay"
         ];
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery

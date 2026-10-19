@@ -165,6 +165,14 @@ CARGO_BUILD_E2E_STACKABLE_HOOKS_B := "-p e2e-stackable-hooks-b"
 CARGO_BUILD_E2E_STACKABLE_HOOKS := "-p e2e-stackable-hooks"
 CARGO_BUILD_E2E_AUTO_PROPAGATION_SHIM := "-p e2e-auto-propagation-shim"
 CARGO_BUILD_AH_COMMAND_TRACE_SHIM := "-p ah-command-trace-shim"
+# The `auto_background` takeover transport (Agent Notification Channel M11
+# phase 2b). The recorder runs an agent's commands under this binary, which it
+# looks for beside its own executable, and the live tests
+# (`ah-cli --test live_anti_halting_record`, `ah-agents`'s real-transport
+# tests, `ah-command-relay`'s own) need it on disk: `ah-cli` and `ah-agents`
+# depend on the crate as a LIBRARY, which does not produce
+# `target/debug/ah-command-relay`.
+CARGO_BUILD_AH_COMMAND_RELAY := "-p ah-command-relay"
 # The command-trace e2e tests spawn this package's own helper binaries
 # (`agent_faux`, `fork_writer`, `mixed_output`) from the build directory. A
 # `--workspace` nextest run happens to build them as a side effect; naming the
@@ -257,6 +265,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_E2E_STACKABLE_HOOKS + " " + \
   CARGO_BUILD_E2E_STACKABLE_HOOKS_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
+  CARGO_BUILD_AH_COMMAND_RELAY + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_FLEETCTL + " " + \
   CARGO_BUILD_AH_FOLLOWERD + " " + \
@@ -293,6 +302,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_A + " " + \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
+  CARGO_BUILD_AH_COMMAND_RELAY + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_E2E + " " + \
   CARGO_BUILD_AH_CLI + " " + \
   CARGO_BUILD_AH_GIT_MATERIALIZER + " " + \
