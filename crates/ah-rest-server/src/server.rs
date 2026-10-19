@@ -2052,6 +2052,10 @@ impl Server {
                 "/chat-history/sessions/:id",
                 get(handlers::chat_history::get_session_detail),
             )
+            .route(
+                "/chat-history/facets",
+                get(handlers::chat_history::get_facets),
+            )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
             // Starting points (M52: session starting point management)

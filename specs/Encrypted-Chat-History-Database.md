@@ -6,15 +6,15 @@
 
 ## Implementation Status
 
-| Component                                                      | Status | Notes                                                                                                                                    |
-| -------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                 |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
-| Master key in the OS Keychain                                  | ⚠     | Read from a `0600` file first; see [Known Defects](#known-defects)                                                                       |
-| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
-| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
-| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
-| History sidebar filter language                                | ⚠     | Query parser only (`webui/shared/src/lib/history-query.ts`, HSF1); REST filters and the sidebar UI are planned (HSF2, HSF3)              |
+| Component                                                      | Status | Notes                                                                                                                                      |
+| -------------------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                   |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                      |
+| Master key in the OS Keychain                                  | ⚠     | Read from a `0600` file first; see [Known Defects](#known-defects)                                                                         |
+| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                                |
+| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))   |
+| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                        |
+| History sidebar filter language                                | ⚠     | Query parser (`webui/shared/src/lib/history-query.ts`, HSF1) and REST filters + facets (§7.1, HSF2) done; the sidebar UI is planned (HSF3) |
 
 ## Known Defects
 
@@ -580,11 +580,33 @@ to its timeout. `--limit` caps the sweep, `--timeout` each chunk.
 
 ### 7.1 Local/Server REST API (`crates/ah-rest-server/src/handlers/chat_history.rs`)
 
-- **`GET /api/v1/chat-history/sessions?kind=all|coding|chat&q=<keywords>&provider=<p>&limit=100`:**
-  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`).
-  - When `q` is non-empty, executes `EncryptedChatHistoryStore::search_unified(q, kind_filter, origin_filter, provider, limit)` using the HMAC-SHA-256 blind index (`chat_blind_index`) + BM25 post-decryption ranker (and merges matching active coding tasks/sessions from `SessionStore` / `TaskStore` when `kind` includes `coding`).
-  - When `q` is empty, returns the most recent sessions matching `kind` (`All`, `Coding`, or `Chat`) via `EncryptedChatHistoryStore::list_sessions(kind_filter, origin_filter, provider, limit)`.
+- **`GET /api/v1/chat-history/sessions?q=&kind=&provider=&not_provider=&account=&profile=&origin=&model=&after=&before=&has=&limit=`:**
+  - Opens `EncryptedChatHistoryStore` against the daemon's SQLite pool (`state.db.pool()`), after indexing live coding sessions from `SessionStore` when the result can contain coding sessions.
+  - Parameters (implementation: `crates/ah-rest-server/src/handlers/chat_history/filters.rs` and `crates/ah-local-db/src/chat_history/structured.rs`). They are exactly what `historyQueryToRestParams` in `webui/shared/src/lib/history-query.ts` emits. A list parameter takes comma-separated alternatives (OR); different parameters combine with AND; an absent or empty parameter does not filter:
+
+    | Parameter      | Values                                                                             | Matches                                                                                            |
+    | -------------- | ---------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+    | `q`            | free text                                                                          | blind index + BM25 (§4); results are ranked instead of newest-first                                |
+    | `kind`         | `all`, `coding`, `chat` (legacy `both`, `code`, `tasks`, `chats`, `conversations`) | `session_kind`; `all`, or both kinds, does not filter                                              |
+    | `provider`     | list of provider or agent names                                                    | `provider`, full value, ASCII case-insensitive                                                     |
+    | `not_provider` | list of provider or agent names                                                    | excludes those `provider` values                                                                   |
+    | `account`      | list of account emails or handles                                                  | `account_email`, full value, ASCII case-insensitive; rows without one never match                  |
+    | `profile`      | list of browser profile names                                                      | `profile_name`, full value, ASCII case-insensitive                                                 |
+    | `origin`       | `human`, `agent_ask`, `all` (legacy `human_only`, `agent_ask_only`)                | `origin_kind`, for every kind (coding sessions are `human`)                                        |
+    | `model`        | list of model id prefixes                                                          | start of the model in the decrypted summary, ASCII case-insensitive                                |
+    | `after`        | one RFC 3339 instant (any offset)                                                  | `updated_at >=` the instant                                                                        |
+    | `before`       | one RFC 3339 instant (any offset)                                                  | `updated_at <` the instant                                                                         |
+    | `has`          | `citations`, `attachments`                                                         | a turn with `citations`; a turn with an `*Attachment: …*` line or a citation of kind `file` (§3.4) |
+    | `limit`        | integer, default 100                                                               | clamped to 1–500                                                                                   |
+
+  - `kind`, `provider`, `not_provider`, `account`, `profile`, `origin`, `after` and `before` are SQL predicates over the plaintext routing columns, applied before any row is decrypted (for `q`, to the blind-index candidates). `model` and `has` are evaluated after decryption, on the surviving rows only; without `q`, rows are fetched in pages until `limit` sessions pass.
+  - **`kind=chat` without `origin` still means human chats only**, as before the structured filters, so existing callers and §5's "agent consultations hidden from the chat view by default" keep working. An explicit `origin` (including `origin=all` or `origin=human,agent_ask`) replaces that default. With no `kind`, or `kind=all`, there is no origin default.
+  - An invalid value (an unknown enumerated value, an empty alternative such as `provider=claude,`, a value with control characters or over 256 characters, more than 64 alternatives, an `after`/`before` that is not RFC 3339, a non-numeric `limit`) returns `400` with a problem-details body whose `detail` names the parameter: ``invalid value for parameter `origin`: "ask" is not one of human, agent_ask, all``. The client sends `origin=agent_ask` for `origin:ask`.
   - Each returned item includes `session_id`, `session_kind` (`"coding"` | `"chat"`), `provider`, `profile_name`, `account_email`, `title`, `preview_snippet`, `model`, `turn_count`, `created_at`, `updated_at`, `task_id`, and `origin`.
+
+- **`GET /api/v1/chat-history/facets`:**
+  - Returns `{ providers: [{value, count}], accounts: [{value, provider, count}], profiles: [{value, provider, count}], models: [{value, count}] }`, every list ordered by descending count and then by value. It carries no titles, snippets or turn content.
+  - Providers, accounts and profiles are `GROUP BY` queries over the routing columns (accounts skip rows without `account_email`). Models are counted from the decrypted summaries only (never the payloads), kept in daemon memory (`ChatModelFacetCache`) and recomputed after any session write. The cache key is the store's identity plus a SHA-256 fingerprint, over every row in `session_id` order, of the columns the model facet is derived from: `session_id`, `content_hash` (the payload HMAC, which covers the model), and the summary's AAD inputs `provider`, `origin_kind` and `schema_version`. Inserts, updates and deletes from any process, including `ah chat-history backfill` writing within the same millisecond, therefore invalidate it; checking the key reads those narrow columns, never a blob.
 - **`GET /api/v1/chat-history/sessions/{id}`:**
   - Opens and decrypts the full `DecryptedChatSession` for `id` (`session_id`, `session_kind`, `provider`, `profile_name`, `account_email`, `provider_conversation_id`, `origin`, `summary`, `payload.turns`, `created_at`, `updated_at`, `turn_count`).
   - Each turn is `{ turnIndex, role, content, timestamp?, createdAt?, model?, citations? }`, with `content` and `citations` as specified in §3.4. The source capture is not returned.
@@ -804,6 +826,25 @@ Filters on plaintext routing columns (`kind`, `provider`, `account`,
 `profile`, `origin`, `after`, `before`) are SQL predicates applied before
 decryption. `model` and `has` are evaluated after decryption, on the rows
 that survive the other filters.
+
+The server (HSF2, §7.1) settles what the rules above leave open:
+
+- **`kind:chat` alone hides agent consultations.** The API kept its
+  existing default that `kind=chat` without `origin` lists human chats
+  only (§5), for backward compatibility. So the query `kind:chat` shows
+  human chats, and `kind:chat origin:human,ask` shows all chats. A query
+  without `kind:` is not affected.
+- **`origin` applies to coding sessions too.** It matches `origin_kind` on
+  every row; coding sessions are stored as `human`, so `origin:ask`
+  excludes them. (The pre-HSF2 code ignored `origin` for coding sessions.)
+- **Case.** Case-insensitive matching of `provider`, `account`, `profile`
+  and the `model` prefix folds ASCII letters only (SQLite's `LOWER`).
+  `model` is case-insensitive although the parser keeps its spelling.
+- **`has:attachments`** means a turn with an `*Attachment: …*` line (the
+  §3.4 convention for uploaded files) or a citation of kind `file`.
+- **Strict values.** An unknown `kind`, `origin` or `has` value, an empty
+  alternative, or a date that is not RFC 3339 is a 400 naming the
+  parameter; before HSF2 an unknown `kind` silently meant `all`.
 
 #### Value completion
 

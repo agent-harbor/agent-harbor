@@ -673,6 +673,13 @@ pub use chat_history::{
     decrypt_and_decompress_bytes, encrypt_ahr_archive, hmac_sha256,
     load_or_provision_keychain_master_key,
 };
+/// Structured history filters and value facets (`GET /api/v1/chat-history/sessions`
+/// and `/facets`, §7.1 of `specs/Encrypted-Chat-History-Database.md`).
+pub use chat_history::{
+    ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
+    ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
+    ChatStructuredSearchHit, EncryptedSessionRow,
+};
 
 #[cfg(test)]
 mod integration_tests {

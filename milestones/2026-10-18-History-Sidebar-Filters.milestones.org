@@ -69,34 +69,44 @@ the operator's step, not part of this campaign.
 
 ** HSF2: Structured REST filters and the facets endpoint
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: HSF1
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] =GET /api/v1/chat-history/sessions= accepts the structured parameters of the spec (=kind=, =provider=, =not_provider=, =account=, =profile=, =origin=, =model=, =after=, =before=, =has=) alongside =q= and =limit=. =kind=all= stays accepted.
-- [ ] Filters on plaintext routing columns are SQL predicates applied before decryption. =model= and =has= are evaluated after decryption, only on rows surviving the other filters.
-- [ ] =GET /api/v1/chat-history/facets= returns providers, accounts, profiles and models with counts. Models are cached in daemon memory and the cache is invalidated on session writes. The response carries no titles or content.
-- [ ] Invalid parameter values return 400 with the parameter named.
-- [ ] Update =specs/Encrypted-Chat-History-Database.md= §7.1 to document the parameters and the endpoint.
+- [x] =GET /api/v1/chat-history/sessions= accepts the structured parameters of the spec (=kind=, =provider=, =not_provider=, =account=, =profile=, =origin=, =model=, =after=, =before=, =has=) alongside =q= and =limit=. =kind=all= stays accepted.
+- [x] Filters on plaintext routing columns are SQL predicates applied before decryption. =model= and =has= are evaluated after decryption, only on rows surviving the other filters.
+- [x] =GET /api/v1/chat-history/facets= returns providers, accounts, profiles and models with counts. Models are cached in daemon memory and the cache is invalidated on session writes. The response carries no titles or content.
+- [x] Invalid parameter values return 400 with the parameter named.
+- [x] Update =specs/Encrypted-Chat-History-Database.md= §7.1 to document the parameters and the endpoint.
+
+Decisions, recorded in the spec (§7.1 and the server notes under "Filter language and advanced search in the history sidebar"): =kind=chat= without =origin= still lists human chats only (backward compatibility), so the query =kind:chat= hides agent consultations unless =origin:= is given; =origin= now applies to coding sessions too (they are =human=); case-insensitive matching folds ASCII only, and =model= prefixes are case-insensitive; =has:attachments= means an =*Attachment: …*= line or a =file= citation; unknown enumerated values return 400 where an unknown =kind= used to mean =all=. No OpenAPI document or generated client enumerates the chat-history endpoints, so none needed updating.
 
 *** Verification
 
 - test_name: chat_history_sessions_structured_filters
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: Against a real store with invented fixtures, each parameter alone and in combination returns exactly the expected sessions, including =not_provider= and comma alternatives.
-  status: pending
+  status: passing 2026-10-18
 - test_name: chat_history_post_decryption_filters_only_touch_survivors
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: =model= and =has= are applied after the SQL filters; a counting decryptor shows rows excluded by SQL are never decrypted.
-  status: pending
-  falsifying_mutation: Applying =model= before the SQL predicates decrypts every row and fails the count.
+  status: passing 2026-10-18
+  falsifying_mutation: Applying =model= before the SQL predicates decrypts every row and fails the count. Checked 2026-10-18: a pre-pass in =list_sessions_structured_with= that decrypts every row and applies =model= first (results unchanged) fails this test on the decrypted-set assertion (all 6 sessions instead of the 2 claude rows) and only this test.
 - test_name: chat_history_facets_have_no_content
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: Facet counts match the store, and the serialized response contains no title, snippet or turn text of any fixture.
-  status: pending
+  status: passing 2026-10-18
 - test_name: chat_history_facets_cache_invalidated_on_write
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: A new session with a new model appears in the facets after it is written.
-  status: pending
+  status: passing 2026-10-18
+- test_name: chat_history_sessions_rejects_invalid_values_naming_parameter
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
+  description: Invalid values of every parameter return 400 whose problem-details body names the parameter; empty parameters do not filter.
+  status: passing 2026-10-18
 
 ** HSF3: Search box completion, advanced-search panel, and toggle removal
 :PROPERTIES:

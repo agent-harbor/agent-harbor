@@ -60,6 +60,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
+mod structured;
+pub use structured::{
+    ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
+    ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
+    ChatStructuredSearchHit, EncryptedSessionRow,
+};
+
 /// OS Keychain service identifier for the local chat history master key.
 pub const CHAT_HISTORY_KEYCHAIN_SERVICE: &str = "agent-harbor.chat-history";
 
