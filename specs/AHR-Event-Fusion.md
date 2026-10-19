@@ -957,7 +957,11 @@ or `off` (shielding disabled, or monitoring disabled so the proxy is not in
 path). See [Outbound-Secret-Shielding](Outbound-Secret-Shielding.md).
 
 This capability model is used by UI code and tests to distinguish expected
-degradation from regressions. For example, snapshot indicators being absent
+degradation from regressions. A recording can carry more than one capability
+event: the recorder supersedes the one it wrote at start when the session's
+evidence differs, for example when request capture was requested but no capture
+proxy ever attached. The last one is authoritative
+([LLM-Request-Capture.md § Monitoring Capability Model](LLM-Request-Capture.md#monitoring-capability-model)). For example, snapshot indicators being absent
 under `--no-monitoring` is valid only if the session metadata says that
 snapshot indicators were unavailable for that mode.
 

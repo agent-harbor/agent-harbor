@@ -772,6 +772,84 @@ pub fn auth_value_allows_api_key_projection(parsed: &serde_json::Value) -> bool 
     }
 }
 
+/// Whether a Codex launch built from `config` will authenticate with a
+/// credential the caller already has: an API key configured for this launch or
+/// exported by the operator, or an `auth.json` (ChatGPT login or API key) in
+/// the Codex home this launch reads.
+///
+/// Transparent request capture asks this before it touches Codex's
+/// configuration. When it is true, capture must leave that credential alone and
+/// observe the traffic through the MITM's explicit HTTP proxy interface
+/// (`HTTPS_PROXY`) only. Pointing `CODEX_HOME` at an empty directory or
+/// exporting a placeholder key would replace the user's login, which is what
+/// made every captured Codex request fail with `401 Unauthorized`
+/// (`specs/LLM-Request-Capture.md` §"Codex keeps its own authentication").
+///
+/// Placeholders never count: a known placeholder key, and an `auth.json` that
+/// holds nothing but placeholder key material, are not credentials
+/// ([`crate::llm_credentials::KNOWN_PLACEHOLDER_API_KEYS`]).
+///
+/// The Codex homes inspected mirror [`CodexAgent::prepare_launch`]: a
+/// host-home launch reads the explicit `CODEX_HOME`, else `$HOME/.codex`; an
+/// isolated launch reads its session home, which `prepare_session_codex_home`
+/// fills from the explicit `CODEX_HOME` or the real user home when credentials
+/// are copied. A host-home launch against a custom API server reads a fresh
+/// home and therefore relies on its key alone, as `prepare_launch` does.
+pub async fn launch_has_native_credential(config: &AgentLaunchConfig) -> bool {
+    fn usable_key(value: &str) -> bool {
+        let value = value.trim();
+        !value.is_empty() && !codex_api_key_is_known_placeholder(value)
+    }
+
+    const KEY_VARS: [&str; 2] = ["OPENAI_API_KEY", "CODEX_API_KEY"];
+    if !config.api_key_is_placeholder && config.api_key.as_deref().is_some_and(usable_key) {
+        return true;
+    }
+    let configured_or_exported = KEY_VARS.iter().any(|var| {
+        config.credential_for_var("codex", var).as_deref().is_some_and(usable_key)
+            || config.env_vars.iter().any(|(key, value)| key == var && usable_key(value))
+            || std::env::var(var).is_ok_and(|value| usable_key(&value))
+    });
+    if configured_or_exported {
+        return true;
+    }
+
+    let mut codex_homes = Vec::new();
+    if config.uses_isolated_home() {
+        codex_homes.push(config.home_dir.join(".codex"));
+        if config.copy_credentials {
+            codex_homes.extend(explicit_codex_home());
+            codex_homes.extend(ah_core::resolve_real_user_home().map(|home| home.join(".codex")));
+        }
+    } else if config.api_server.is_none() && CodexAgent::inherited_api_server().is_none() {
+        codex_homes.push(explicit_codex_home().unwrap_or_else(|| config.home_dir.join(".codex")));
+    }
+    for codex_home in codex_homes {
+        if auth_json_holds_usable_credential(&codex_home.join("auth.json")).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when `auth_path` is a Codex `auth.json` carrying ChatGPT OAuth tokens
+/// or API-key material that is not a known placeholder.
+async fn auth_json_holds_usable_credential(auth_path: &Path) -> bool {
+    let Ok(contents) = fs::read_to_string(auth_path).await else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&contents) else {
+        return false;
+    };
+    if auth_value_contains_oauth_tokens(&parsed) {
+        return true;
+    }
+    let mut saw_placeholder = false;
+    let mut saw_usable = false;
+    collect_codex_auth_api_key_material(&parsed, &mut saw_placeholder, &mut saw_usable);
+    saw_usable
+}
+
 fn collect_codex_auth_api_key_material(
     value: &serde_json::Value,
     saw_placeholder: &mut bool,
@@ -2629,6 +2707,119 @@ mod tests {
         assert!(
             copied_auth.contains("test-api-key"),
             "OAuth-bearing auth.json should be preserved even when it also contains a placeholder key"
+        );
+    }
+
+    /// HL3: what counts as a Codex launch's own credential for transparent
+    /// capture. Placeholders never count, and only the Codex home the launch
+    /// actually reads is consulted.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn launch_has_native_credential_ignores_placeholders_and_unread_homes() {
+        use tempfile::TempDir;
+
+        let host_home = TempDir::new().unwrap();
+        let other_home = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _test_home = EnvVarGuard::set("_AH_TEST_HOME", host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+        let host = || AgentLaunchConfig::new(host_home.path()).copy_credentials(false);
+        let write_auth = |dir: &Path, contents: &str| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("auth.json"), contents).unwrap();
+        };
+
+        assert!(
+            !launch_has_native_credential(&host()).await,
+            "nothing at all"
+        );
+
+        // A launch-configured key counts unless it is a placeholder.
+        assert!(launch_has_native_credential(&host().api_key("fake-configured-key")).await);
+        assert!(!launch_has_native_credential(&host().api_key("ah-mock-api-key")).await);
+        // A per-launch environment key counts the same way.
+        assert!(
+            launch_has_native_credential(&host().env("CODEX_API_KEY", "fake-launch-key")).await
+        );
+        assert!(!launch_has_native_credential(&host().env("OPENAI_API_KEY", "test-api-key")).await);
+        {
+            let _exported = EnvVarGuard::set("OPENAI_API_KEY", "fake-exported-key");
+            assert!(launch_has_native_credential(&host()).await, "exported key");
+        }
+        {
+            let _exported = EnvVarGuard::set("OPENAI_API_KEY", "mock-key");
+            assert!(
+                !launch_has_native_credential(&host()).await,
+                "exported placeholder"
+            );
+        }
+
+        // `$HOME/.codex/auth.json`: a key or a login counts, placeholder-only
+        // or malformed material does not.
+        let home_codex = host_home.path().join(".codex");
+        write_auth(&home_codex, r#"{"OPENAI_API_KEY":"ah-mock-api-key"}"#);
+        assert!(
+            !launch_has_native_credential(&host()).await,
+            "placeholder-only auth.json"
+        );
+        write_auth(&home_codex, "not json");
+        assert!(
+            !launch_has_native_credential(&host()).await,
+            "malformed auth.json"
+        );
+        write_auth(
+            &home_codex,
+            r#"{"tokens":{"access_token":"fake-access","id_token":"fake-id"}}"#,
+        );
+        assert!(launch_has_native_credential(&host()).await, "ChatGPT login");
+
+        // An explicit CODEX_HOME replaces `$HOME/.codex` for a host-home
+        // launch: the login above is no longer the one Codex reads.
+        let explicit = other_home.path().join("codex-home");
+        std::fs::create_dir_all(&explicit).unwrap();
+        {
+            let _explicit = EnvVarGuard::set("CODEX_HOME", explicit.as_os_str());
+            assert!(
+                !launch_has_native_credential(&host()).await,
+                "empty explicit home"
+            );
+            write_auth(&explicit, r#"{"OPENAI_API_KEY":"fake-explicit-key"}"#);
+            assert!(
+                launch_has_native_credential(&host()).await,
+                "explicit home key"
+            );
+        }
+
+        // A host-home launch against a custom API server reads a fresh home.
+        assert!(
+            !launch_has_native_credential(&host().api_server("http://127.0.0.1:9/v1")).await,
+            "custom API server ignores the host login"
+        );
+
+        // An isolated launch reads its own session home, and the host login
+        // only when credentials are copied into it.
+        let isolated = |copy| AgentLaunchConfig::new(other_home.path()).copy_credentials(copy);
+        assert!(
+            !launch_has_native_credential(&isolated(false)).await,
+            "not copied"
+        );
+        assert!(
+            launch_has_native_credential(&isolated(true)).await,
+            "copied host login"
+        );
+        std::fs::remove_file(home_codex.join("auth.json")).unwrap();
+        write_auth(
+            &other_home.path().join(".codex"),
+            r#"{"OPENAI_API_KEY":"fake-session-key"}"#,
+        );
+        assert!(
+            launch_has_native_credential(&isolated(false)).await,
+            "session home key"
         );
     }
 

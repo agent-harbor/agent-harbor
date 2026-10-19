@@ -448,6 +448,15 @@ per-agent variable table with the session launchers. The full statement,
 including how credential aliases are grouped, lives in
 [LLM Request Capture](LLM-Request-Capture.md#credential-precedence-for-a-proxied-agent).
 
+**Transparent request capture changes no credential.** Unlike the proxy route
+above, transparent capture does not pin a base URL: it observes the agent's own
+traffic. A credential the agent already has, whether exported or in its native
+credential file, stays its credential. Capture does not move the agent to
+another config directory, export a placeholder over it, or write the credential
+file. Codex is the case where this needed a rule, because its capture route
+once replaced `CODEX_HOME` and the key: see
+[LLM Request Capture § Codex keeps its own authentication](LLM-Request-Capture.md#codex-keeps-its-own-authentication).
+
 ### Remote proxy accounts
 
 A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents

@@ -3721,6 +3721,32 @@ impl AgentStartArgs {
         explicitly_requested || self.custom_llm_api_capture_backend(agent_software).is_some()
     }
 
+    /// How a captured Codex launch built from `config` authenticates.
+    ///
+    /// A scenario key chosen with `AH_REQUEST_CAPTURE_CODEX_API_KEY` keeps the
+    /// hermetic placeholder route. Otherwise a launch with a credential of its
+    /// own ([`ah_agents::codex::launch_has_native_credential`]) keeps it, and
+    /// only a launch with nothing to keep gets the placeholder.
+    async fn codex_capture_auth(
+        config: &AgentLaunchConfig,
+    ) -> crate::agent_launchers::CodexCaptureAuth {
+        use crate::agent_launchers::CodexCaptureAuth;
+        let auth = if crate::agent_launchers::request_capture_codex_scenario_api_key().is_some() {
+            CodexCaptureAuth::Placeholder
+        } else if ah_agents::codex::launch_has_native_credential(config).await {
+            CodexCaptureAuth::Native
+        } else {
+            CodexCaptureAuth::Placeholder
+        };
+        tracing::info!(
+            ?auth,
+            "Selected Codex authentication for transparent request capture"
+        );
+        auth
+    }
+
+    /// The fresh, AH-owned `CODEX_HOME` of a placeholder-authenticated
+    /// captured Codex launch ([`crate::agent_launchers::CodexCaptureAuth::Placeholder`]).
     fn request_capture_codex_home(session_id: &str) -> anyhow::Result<PathBuf> {
         let sanitized_session_id: String = session_id
             .chars()
@@ -3815,12 +3841,22 @@ impl AgentStartArgs {
         config: AgentLaunchConfig,
     ) -> anyhow::Result<(tokio::process::Command, bool)> {
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
-        if capture_requested
+        let codex_capture = capture_requested
             && matches!(
                 agent_software,
                 AgentSoftware::Codex | AgentSoftware::CloudCodex
-            )
-        {
+            );
+        let codex_auth = if codex_capture {
+            Self::codex_capture_auth(&config).await
+        } else {
+            crate::agent_launchers::CodexCaptureAuth::Placeholder
+        };
+        // A Codex launch with a credential of its own keeps it, its
+        // `CODEX_HOME` and its provider origin; the wrapper only routes it
+        // through the MITM's `HTTPS_PROXY` interface.
+        let codex_placeholder_capture =
+            codex_capture && codex_auth == crate::agent_launchers::CodexCaptureAuth::Placeholder;
+        if codex_placeholder_capture {
             // Prepare Codex for the OpenAI-compatible provider origin before
             // building the command so transparent capture can route traffic to
             // the raw MITM. Do not disable WebSockets here: the MITM records
@@ -3828,11 +3864,7 @@ impl AgentStartArgs {
             // The key is intentionally non-secret: if redirect setup is
             // broken, the real provider rejects the request. Tests may override
             // it with a mock-scenario key such as `test-key-main_agent`.
-            let codex_api_key = std::env::var("AH_REQUEST_CAPTURE_CODEX_API_KEY")
-                .ok()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "ah-mock-api-key".to_string());
+            let codex_api_key = crate::agent_launchers::request_capture_codex_api_key();
             for (key, value) in [
                 ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                 ("OPENAI_API_BASE", "https://api.openai.com/v1"),
@@ -3867,10 +3899,7 @@ impl AgentStartArgs {
         if !capture_requested {
             return Ok((prepared, false));
         }
-        if matches!(
-            agent_software,
-            AgentSoftware::Codex | AgentSoftware::CloudCodex
-        ) {
+        if codex_placeholder_capture {
             let codex_home = Self::request_capture_codex_home(&session_id)
                 .with_context(|| "Failed to prepare Codex home for transparent request capture")?;
             prepared.as_std_mut().env("CODEX_HOME", &codex_home);
@@ -3911,30 +3940,25 @@ impl AgentStartArgs {
             Some(version) => version,
             None => probe_agent_version(agent, AGENT_VERSION_PROBE_TIMEOUT).await,
         };
-        let custom_backend = self.custom_llm_api_capture_backend(agent_software);
-        let wrapped = match custom_backend {
-            Some(backend) => {
-                crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
-                    agent_software,
-                    child_program,
-                    child_args,
-                    &session_id,
-                    agent_version.as_deref(),
-                    Some(backend),
-                )
-            }
-            None => crate::agent_launchers::wrap_command_with_transparent_request_capture(
-                agent_software,
-                child_program,
-                child_args,
-                &session_id,
-                agent_version.as_deref(),
-            ),
-        };
+        let wrapped = crate::agent_launchers::wrap_command_with_transparent_request_capture_backend(
+            agent_software,
+            child_program,
+            child_args,
+            &session_id,
+            agent_version.as_deref(),
+            self.custom_llm_api_capture_backend(agent_software),
+            codex_auth,
+        );
         let Some((proxy_program, proxy_args, notification_socket)) = wrapped else {
+            // Fail open: a trusted session still launches, without capture.
+            // The agent's `AH_MONITORING_CAPABILITIES` keeps the uncaptured
+            // profile `build_agent_config` gave it, and the recorder reports
+            // the degraded capability because no capture proxy ever binds
+            // the notification socket (`specs/LLM-Request-Capture.md`).
             tracing::warn!(
                 agent = %agent.name(),
-                "Request capture was requested but no transparent capture wrapper was available"
+                "Request capture was requested but no transparent capture wrapper was available; \
+                 the session runs without request capture"
             );
             return Ok((prepared, false));
         };
@@ -3985,6 +4009,12 @@ impl AgentStartArgs {
             wrapper.env(key, value);
         }
         wrapper.env("AH_REQUEST_CAPTURE_ACTIVE", "1");
+        // Only now is it true that the agent's traffic is captured. (Capture
+        // is never requested under `--no-monitoring`.)
+        wrapper.env(
+            "AH_MONITORING_CAPABILITIES",
+            monitoring_capabilities_json(MonitoringProfile::Captured),
+        );
 
         tracing::info!(
             agent = %agent.name(),
@@ -10167,7 +10197,14 @@ impl AgentStartArgs {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")));
         config = config.working_dir(cwd);
 
-        let monitoring_capabilities = monitoring_capabilities_json(!self.no_monitoring);
+        // No capture is claimed here: whether a capture wrapper runs is only
+        // known once `prepare_agent_command_with_optional_request_capture`
+        // has built it, and that is where the claim is upgraded.
+        let monitoring_capabilities = monitoring_capabilities_json(if self.no_monitoring {
+            MonitoringProfile::Disabled
+        } else {
+            MonitoringProfile::Uncaptured
+        });
         config = config
             .env("AH_MONITORING", if self.no_monitoring { "0" } else { "1" })
             .env("AH_MONITORING_CAPABILITIES", monitoring_capabilities);
@@ -14544,9 +14581,31 @@ impl AgentStartArgs {
     }
 }
 
-fn monitoring_capabilities_json(enabled: bool) -> String {
-    if enabled {
-        serde_json::json!({
+/// What monitoring an agent launched by `ah agent start` actually gets, as
+/// told to the agent in `AH_MONITORING_CAPABILITIES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitoringProfile {
+    /// `--no-monitoring`.
+    Disabled,
+    /// Monitoring is on but no transparent-capture wrapper runs around the
+    /// agent: capture was not requested, the agent has no capture route, or
+    /// the proxy or its redirect shim could not be found.
+    Uncaptured,
+    /// A transparent-capture wrapper runs the agent.
+    Captured,
+}
+
+/// The `AH_MONITORING_CAPABILITIES` value for `profile`.
+///
+/// It uses the shape of the AHR monitoring capability event
+/// (`specs/LLM-Request-Capture.md` §"Monitoring Capability Model") and claims
+/// request capture only for [`MonitoringProfile::Captured`], which is set on
+/// the command only once the wrapper exists. Event fusion is reported from
+/// this process's view; the recorder can also fuse native session files, and
+/// its AHR event is the authoritative record.
+fn monitoring_capabilities_json(profile: MonitoringProfile) -> String {
+    match profile {
+        MonitoringProfile::Captured => serde_json::json!({
             "enabled": true,
             "transport": "transparent-mitm-or-proxy",
             "llm_request_capture": true,
@@ -14554,10 +14613,17 @@ fn monitoring_capabilities_json(enabled: bool) -> String {
             "tool_boundary_source": "llm-proxy+session-file",
             "snapshot_indicators": true,
             "event_fusion": "full",
-        })
-        .to_string()
-    } else {
-        serde_json::json!({
+        }),
+        MonitoringProfile::Uncaptured => serde_json::json!({
+            "enabled": true,
+            "transport": "command-trace/session-hooks",
+            "llm_request_capture": false,
+            "token_usage_source": "session-file-if-available",
+            "tool_boundary_source": "session-file-or-command-trace",
+            "snapshot_indicators": true,
+            "event_fusion": "degraded",
+        }),
+        MonitoringProfile::Disabled => serde_json::json!({
             "enabled": false,
             "transport": "none",
             "llm_request_capture": false,
@@ -14565,9 +14631,9 @@ fn monitoring_capabilities_json(enabled: bool) -> String {
             "tool_boundary_source": "session-file-if-available",
             "snapshot_indicators": false,
             "event_fusion": "session-files-only",
-        })
-        .to_string()
+        }),
     }
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
