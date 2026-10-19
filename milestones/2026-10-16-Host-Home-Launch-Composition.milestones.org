@@ -518,6 +518,10 @@
       =GROK_HOME=).
     - [ ] Projected credentials take precedence over ambient host credentials,
       and they reach the provider through the capture proxy.
+    - [ ] With =--home-isolation host= and no =--account=, ah does not stop at
+      the interactive "Select account (1-N)" picker. claude, codex and grok
+      launch with the agent's own host login, as they would without Agent
+      Harbor.
 
 *** Verification
     - test_name: e2e_host_home_in_place_launch_projects_credential_and_records
@@ -533,6 +537,11 @@
       description: An ambient provider key in the caller environment does not displace the selected account.
       file: crates/ah-cli/src/agent/start_tests.rs
       status: pending
+    - test_name: host_home_launch_without_account_never_prompts_for_account
+      description: With two active stored accounts for the agent, a temporary HOME holding the agent's own (fake) login, and no `--account`, `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host` against `fake_agent_cli` runs the stand-in within the timeout for claude, codex and grok, with no keystroke written to stdin and no human terminal. Its combined output never contains "Select account", and the stand-in sees the host login, not a stored account's credential. Run once with stdin on a pseudo-terminal the test allocates and once with stdin not a terminal.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: pending
+      falsifying_mutation: Letting `resolve_credentials` run implicit stored-account resolution for a host-home launch again (today's behaviour) shows the picker on the pseudo-terminal run, which then blocks until the timeout and fails.
 
 *** Implementation Details
     Run: =just test-rust-package ah-command-trace-e2e-tests e2e_host_home_in_place_launch_projects_credential_and_records=
@@ -551,8 +560,36 @@
       =start_upstream_https=, =start_backend_http=, =session_events_from_ahr=,
       =monitoring_capabilities= and =llm_request_events=.
 
+    Account picker (found 2026-10-19). The prompt is
+    =prompt_account_selection= in =crates/ah-cli/src/agent/account_resolution.rs=,
+    reached from =resolve_account=. =AgentStartArgs::resolve_credentials= in
+    =start.rs= calls =resolve_account= for every launch without =--llm-api=,
+    before =build_agent_config= looks at the home mode. With no =--account=,
+    at least two active stored accounts for the agent, an interactive launch
+    (no =--non-interactive=), stdin on a terminal and the default selection
+    strategy, it prompts. The answer is then discarded: the host branch of
+    =build_agent_config= logs "--home-isolation host ignoring implicit stored
+    credential account" and launches with =copy_credentials(false)=. The
+    picker therefore blocks a host-home launch for a choice that has no
+    effect. Because it is gated on stdin being a terminal, the verification
+    test needs a pseudo-terminal to see it; a run with piped stdin alone
+    would pass with or without the fix.
+
+    Operator repros against the pinned ah 0.6.12-dev:
+    - (a) =ah claude --no-sandbox --working-copy in-place --fs-snapshots
+      disable --home-isolation host= without =--account= stops at the
+      "Select account (1-N)" picker instead of using the host's own claude
+      login.
+    - (b) The same launch with =--account <name>= refuses, because Agent
+      Harbor would have to materialize the stored credentials in the real
+      HOME. That is the bail the second deliverable replaces.
+
+    Verification of the dotfiles FC5 milestone (=ai --ah-lite=) waits on HL5
+    and HL6.
+
 *** Key Source Files
     - crates/ah-cli/src/agent/start.rs - =build_agent_config= host branch and =copy_registry_credentials=.
+    - crates/ah-cli/src/agent/account_resolution.rs - =resolve_account= and the =prompt_account_selection= picker.
     - crates/ah-agents/src/claude.rs - Projected credential file and OAuth environment.
     - crates/ah-agents/src/codex.rs - =CODEX_HOME= handling.
     - crates/ah-agents/src/grok.rs - Credential environment.
@@ -576,6 +613,10 @@
     - [ ] Where an agent has no environment or config-directory carrier that
       leaves the host HOME untouched, fail with a typed error that names the
       agent and the reason. Never write into the host HOME.
+    - [ ] With =--home-isolation host= and no =--account=, agy, opencode and
+      amp also skip the "Select account (1-N)" picker and launch with their
+      own host login (HL5's =host_home_launch_without_account_never_prompts_for_account=,
+      extended to these three agents).
 
 *** Verification
     - test_name: host_home_account_projection_covers_agy_opencode_amp
