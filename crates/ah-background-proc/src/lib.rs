@@ -142,15 +142,27 @@
 // Deny unsafe unwrap/expect patterns for safety
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod block;
 pub mod keys;
 pub mod manager;
 pub mod process;
 pub mod response;
 pub mod snapshot;
 
+/// Process-tree containment for taken-over commands (`ah-proc-contain`).
+#[cfg(unix)]
+pub mod containment;
+/// The terminal (PTY screen buffer + writable master) of a taken-over command.
+#[cfg(unix)]
+pub mod pty_screen;
+#[cfg(unix)]
+pub(crate) mod taken_over;
+
 // Re-export commonly used types for convenience
+pub use block::{AntiHaltBlock, SYNTHETIC_EXIT_CODE};
 pub use keys::{
-    KeySendError, RawFd, SpecialKey, key_to_bytes, send_keys, send_response, send_special_key,
+    KeySegment, KeySendError, KeySequence, RawFd, SpecialKey, key_to_bytes, send_keys,
+    send_response, send_special_key,
 };
 pub use manager::{
     BackgroundProcessManager, DEFAULT_MAX_PROCESSES, DEFAULT_TIMEOUT, ManagerConfig,
@@ -158,6 +170,13 @@ pub use manager::{
 pub use process::{BackgroundProcess, ProcessStatus};
 pub use response::{AgentResponse, DetailedAgentResponse, SnapshotInfo, available_special_keys};
 pub use snapshot::{DEFAULT_MAX_LINES, PtySnapshot, PtySnapshotData};
+
+#[cfg(unix)]
+pub use containment::{ContainmentError, TreeContainment};
+#[cfg(unix)]
+pub use manager::{InteractError, TakeoverError};
+#[cfg(unix)]
+pub use pty_screen::TerminalSession;
 
 #[cfg(test)]
 mod integration_tests {

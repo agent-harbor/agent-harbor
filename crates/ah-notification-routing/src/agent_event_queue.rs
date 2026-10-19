@@ -84,6 +84,48 @@
 //! quoted attacker text would be a `Trust::External` payload wearing a
 //! substrate label.
 //!
+//! ## Replacement: a fresh line that stands in for the last one
+//!
+//! Some conditions must reach an attached reader **again** while they hold —
+//! a stalled command's periodic reminder (`specs/Agent-Anti-Halting.md`
+//! § "Process Timeout Delivery and Periodic Backoff") exists precisely because
+//! a stream reader's cursor has moved past the first line. An in-place refresh
+//! cannot do that (it keeps the id), and appending an unrelated second entry
+//! would leave a late reader two standing lines for one condition.
+//!
+//! [`AgentEventQueue::supersede`] is the third kind of change. In one
+//! transaction it appends the new entry at the tail — carrying `supersedes`
+//! for the one it stands in for, so a reader that already acted on the old
+//! one is told that line is stale, by the same line that restates the
+//! condition — and marks the old entry **replaced**. A replaced entry is never
+//! handed to a reader that has not reached it yet: its replacement, later in
+//! the id order, says everything it said, updated. So an attached reader sees
+//! one line per replacement, and a reader attaching late sees only the latest
+//! standing entry. (A replacement's `supersedes` may then name an id that
+//! reader was never shown; unlike a retraction, a replacement carries the
+//! condition itself, so nothing is left dangling.)
+//!
+//! ## Retraction or replacement: `supersession`
+//!
+//! Both a retraction and a replacement carry `supersedes`, and they tell a
+//! reader that acted on the superseded line opposite things: that its
+//! condition is over, or that it still holds. So every event carrying
+//! `supersedes` also carries `supersession` (`retraction` or `replacement`),
+//! and every reader — the stream's JSON, the hook's and the proxy note's
+//! rendering — says which.
+//!
+//! It is derived from the row, not stored (`supersession_of`): a retraction
+//! is the one row the queue writes under [`RETRACTION_SOURCE`], which no
+//! publisher may claim ([`QueueError::ReservedSource`]), so any other row
+//! carrying `supersedes` is a replacement. Every row a binary that predates
+//! replacements wrote with `supersedes` is a retraction under that source, so
+//! existing queues read correctly without a migration.
+//!
+//! "Replaced" is the `retracted` column's third value ([`RETRACTED_REPLACED`]):
+//! a replaced entry no longer applies, so wherever a row is read by id it reads
+//! as retracted, and it releases its `correlation_id` to its replacement, which
+//! is the condition's live entry from then on.
+//!
 //! ## Tenancy
 //!
 //! Every method takes the caller's `org_id` and filters on it.  The queue
@@ -107,6 +149,7 @@
 use crate::agent_admission::AdmissionAllowlist;
 use crate::agent_event::{
     EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
+    SupersessionKind,
 };
 use crate::model::Trust;
 use chrono::{DateTime, Utc};
@@ -115,6 +158,22 @@ use sqlx::{Row, SqlitePool};
 /// Errors returned by [`AgentEventQueue`].
 #[derive(Debug, thiserror::Error)]
 pub enum QueueError {
+    /// [`AgentEventQueue::supersede`] refused to replace an entry.
+    #[error("agent session queue {session_id}: event {id} cannot be replaced: {reason}")]
+    CannotSupersede {
+        session_id: String,
+        id: EventId,
+        reason: &'static str,
+    },
+    /// A publisher named [`RETRACTION_SOURCE`], which marks the queue's own
+    /// retraction events and is what tells a reader a superseding line is a
+    /// retraction rather than a replacement.
+    #[error(
+        "an agent session event may not claim the source {:?}: it is reserved for the queue's \
+         own retractions",
+        RETRACTION_SOURCE
+    )]
+    ReservedSource,
     /// The kind is not in the default-deny allowlist.
     #[error(transparent)]
     Admission(#[from] crate::agent_admission::AdmissionError),
@@ -133,10 +192,51 @@ pub enum QueueError {
     Db(#[from] sqlx::Error),
 }
 
+/// `retracted` of an entry that still stands.
+const RETRACTED_NO: i64 = 0;
+
+/// `retracted` of an entry withdrawn by [`AgentEventQueue::retract`]: the
+/// condition no longer holds. Still handed to a reader that had not reached
+/// it, marked, so it skips acting rather than discovering the condition is
+/// gone by acting on it.
+const RETRACTED_WITHDRAWN: i64 = 1;
+
+/// `retracted` of an entry **replaced** by a newer one
+/// ([`AgentEventQueue::supersede`]): never handed to a reader that had not
+/// reached it, because its replacement restates it, updated (module docs,
+/// "Replacement"). Reads as retracted wherever a row is read by id.
+pub const RETRACTED_REPLACED: i64 = 2;
+
 /// `source` of every retraction event.  Substrate-composed, and distinct
 /// from any observation point, so a reader can tell at a glance that the
 /// line was written by Agent Harbor itself rather than observed somewhere.
+///
+/// Reserved: [`AgentEventQueue::append`] and [`AgentEventQueue::supersede`]
+/// refuse an event claiming it ([`QueueError::ReservedSource`]), because it is
+/// what makes a row carrying `supersedes` a retraction rather than a
+/// replacement (`supersession_of`).
 pub const RETRACTION_SOURCE: &str = "agent_harbor:notification_channel";
+
+/// How a row that supersedes another does it (module docs, "Retraction or
+/// replacement"): a row under [`RETRACTION_SOURCE`] is a retraction, any other
+/// row carrying `supersedes` a replacement; a row superseding nothing, neither.
+fn supersession_of(supersedes: Option<EventId>, source: &str) -> Option<SupersessionKind> {
+    supersedes.map(|_| {
+        if source == RETRACTION_SOURCE {
+            SupersessionKind::Retraction
+        } else {
+            SupersessionKind::Replacement
+        }
+    })
+}
+
+/// Refuse a publisher's event that claims [`RETRACTION_SOURCE`].
+fn refuse_reserved_source(event: &NewEvent) -> Result<(), QueueError> {
+    if event.source == RETRACTION_SOURCE {
+        return Err(QueueError::ReservedSource);
+    }
+    Ok(())
+}
 
 /// What [`AgentEventQueue::retract`] did: the entry it marked, and the
 /// retraction event it appended so a reader past that entry is told.
@@ -149,6 +249,18 @@ pub struct Retraction {
     /// `supersedes` names [`Self::superseded`]'s id.  Always
     /// [`Trust::Substrate`].
     pub retraction: NotificationEvent,
+}
+
+/// What [`AgentEventQueue::supersede`] did: the entry it replaced, and the
+/// entry that now stands in for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Supersession {
+    /// The replaced entry, at its original id, now retracted (replaced) and
+    /// without its `correlation_id`.
+    pub replaced: NotificationEvent,
+    /// The new entry at the tail of the id sequence, carrying `supersedes`
+    /// for [`Self::replaced`] and the condition's `correlation_id`.
+    pub replacement: NotificationEvent,
 }
 
 /// Append-and-read surface over one SQLite file's `agent_session_events`.
@@ -192,6 +304,7 @@ impl AgentEventQueue {
         // all, so that "what is in the queue" is never a weaker statement
         // than "what the policy allows".
         self.allowlist.admit(&event.kind)?;
+        refuse_reserved_source(&event)?;
 
         let ts = Utc::now();
         let mut tx = self.pool.begin().await?;
@@ -201,19 +314,21 @@ impl AgentEventQueue {
         // organization's use of the same session id is invisible here.  The
         // guard 0002 had — refuse a session id another organization touched
         // first — is what made a session id squattable; see the module docs.
-        let mut assigned: Option<i64> = None;
+        // The id, and what the entry supersedes: a refresh keeps both.
+        let mut assigned: Option<(i64, Option<i64>)> = None;
         if let Some(correlation_id) = event.correlation_id.as_deref() {
             // One statement does the existence check and the update, so a
             // concurrent producer cannot slip a second entry for the same
-            // correlation in between.  `id` is re-assigned to the tail so
-            // a reader past the old id still observes the update; see the
-            // module docs.
-            assigned = sqlx::query_scalar(
+            // correlation in between.  The entry keeps its id (module docs,
+            // "Monotonic ids").  `supersedes` is kept too: on an entry that
+            // replaced another (`supersede`) it is what tells a reader of the
+            // replaced line that it no longer stands.
+            assigned = sqlx::query_as(
                 "UPDATE agent_session_events \
                  SET ts = ?, severity = ?, source = ?, summary = ?, follow_up = ?, \
-                     trust = ?, retracted = 0, supersedes = NULL \
+                     trust = ?, retracted = 0 \
                  WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
-                 RETURNING id",
+                 RETURNING id, supersedes",
             )
             .bind(ts.to_rfc3339())
             .bind(event.severity.as_str())
@@ -236,8 +351,8 @@ impl AgentEventQueue {
             .next();
         }
 
-        let id = match assigned {
-            Some(id) => id,
+        let (id, supersedes) = match assigned {
+            Some((id, supersedes)) => (id, supersedes.map(|id| id as EventId)),
             None => {
                 // `COALESCE(MAX(id), 0) + 1` inside the INSERT keeps id
                 // assignment a single statement, so two appends racing on
@@ -263,7 +378,8 @@ impl AgentEventQueue {
                 .bind(org_id)
                 .bind(session_id)
                 .fetch_one(&mut *tx)
-                .await?
+                .await
+                .map(|id: i64| (id, None))?
             }
         };
 
@@ -274,13 +390,163 @@ impl AgentEventQueue {
             ts,
             kind: event.kind,
             severity: event.severity,
+            supersession: supersession_of(supersedes, &event.source),
             source: event.source,
             summary: event.summary,
             follow_up: event.follow_up,
             trust: event.trust,
             correlation_id: event.correlation_id,
             retracted: false,
-            supersedes: None,
+            supersedes,
+        })
+    }
+
+    /// Replace the standing entry `prior` with `event`: append `event` at the
+    /// tail carrying `supersedes = prior`, and mark `prior` replaced, in one
+    /// transaction (module docs, "Replacement").
+    ///
+    /// For a condition that must reach an attached reader again while it
+    /// holds. A reader that already read `prior` gets one line — this one,
+    /// which both withdraws `prior` and restates the condition; a reader that
+    /// has not reached `prior` is never handed it and reads only this one.
+    ///
+    /// Refused ([`QueueError::CannotSupersede`]), changing nothing, unless:
+    ///
+    /// * `event` is Agent Harbor's own (`trust: substrate`): a replacement
+    ///   hides the entry it replaces from every later reader, which no
+    ///   external content may do to another entry;
+    /// * `prior` still stands (not withdrawn, not already replaced) — a
+    ///   condition that was withdrawn is not restated;
+    /// * `event` carries `prior`'s `correlation_id`: a replacement restates
+    ///   **the same** condition (its kind may differ — a stalled command's
+    ///   reminder replaces its conclusion). The correlation moves to the
+    ///   replacement, which is the condition's live entry from then on.
+    ///
+    /// `event.kind` must be admitted, and its source must not be the reserved
+    /// [`RETRACTION_SOURCE`], as for [`Self::append`]. The replacement reads
+    /// as `supersession: replacement` to every reader.
+    pub async fn supersede(
+        &self,
+        org_id: &str,
+        session_id: &str,
+        prior: EventId,
+        event: NewEvent,
+    ) -> Result<Supersession, QueueError> {
+        self.allowlist.admit(&event.kind)?;
+        refuse_reserved_source(&event)?;
+        let refuse = |reason: &'static str| QueueError::CannotSupersede {
+            session_id: session_id.to_string(),
+            id: prior,
+            reason,
+        };
+        if event.trust != Trust::Substrate {
+            return Err(refuse(
+                "only Agent Harbor's own (trust: substrate) events replace an entry",
+            ));
+        }
+        let db_prior = i64::try_from(prior).unwrap_or(i64::MAX);
+        let mut tx = self.pool.begin().await?;
+        // Writer lock first, before anything is read (see `retract`).
+        sqlx::query(
+            "UPDATE agent_session_events SET retracted = retracted \
+             WHERE org_id = ? AND session_id = ? AND id = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(db_prior)
+        .execute(&mut *tx)
+        .await?;
+        let standing: Option<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT retracted, correlation_id FROM agent_session_events \
+             WHERE org_id = ? AND session_id = ? AND id = ?",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(db_prior)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((retracted, correlation_id)) = standing else {
+            return Err(QueueError::UnknownEvent {
+                session_id: session_id.to_string(),
+                id: prior,
+            });
+        };
+        if retracted != RETRACTED_NO {
+            return Err(refuse(
+                "it no longer stands (it was withdrawn or already replaced)",
+            ));
+        }
+        if correlation_id.is_none() || correlation_id != event.correlation_id {
+            return Err(refuse(
+                "a replacement restates the same condition and must carry its correlation id",
+            ));
+        }
+
+        // The replaced entry releases its correlation first: the unique
+        // `(org_id, session_id, kind, correlation_id)` index would otherwise
+        // refuse a same-kind replacement.
+        let replaced = sqlx::query(
+            "UPDATE agent_session_events SET retracted = ?, correlation_id = NULL \
+             WHERE org_id = ? AND session_id = ? AND id = ? \
+             RETURNING id, ts, kind, severity, source, summary, follow_up, trust, \
+                       correlation_id, retracted, supersedes",
+        )
+        .bind(RETRACTED_REPLACED)
+        .bind(org_id)
+        .bind(session_id)
+        .bind(db_prior)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| QueueError::UnknownEvent {
+            session_id: session_id.to_string(),
+            id: prior,
+        })
+        .and_then(|row| row_to_event(&row))?;
+
+        let ts = Utc::now();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO agent_session_events \
+             (org_id, session_id, id, ts, kind, severity, source, summary, \
+              follow_up, trust, correlation_id, retracted, supersedes) \
+             SELECT ?, ?, COALESCE(MAX(id), 0) + 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ? \
+             FROM agent_session_events WHERE org_id = ? AND session_id = ? \
+             RETURNING id",
+        )
+        .bind(org_id)
+        .bind(session_id)
+        .bind(ts.to_rfc3339())
+        .bind(event.kind.as_str())
+        .bind(event.severity.as_str())
+        .bind(&event.source)
+        .bind(&event.summary)
+        .bind(event.follow_up.as_deref())
+        .bind(event.trust.as_str())
+        .bind(event.correlation_id.as_deref())
+        .bind(db_prior)
+        .bind(org_id)
+        .bind(session_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(Supersession {
+            replaced,
+            replacement: NotificationEvent {
+                id: id as EventId,
+                ts,
+                kind: event.kind,
+                severity: event.severity,
+                source: event.source,
+                summary: event.summary,
+                follow_up: event.follow_up,
+                trust: event.trust,
+                correlation_id: event.correlation_id,
+                retracted: false,
+                supersedes: Some(prior),
+                supersession: Some(SupersessionKind::Replacement),
+            },
         })
     }
 
@@ -297,8 +563,12 @@ impl AgentEventQueue {
     /// had never been shown the id it supersedes.
     ///
     /// A retraction event appended by [`Self::retract`] is an ordinary row
-    /// and is returned like any other, with `supersedes: Some(k)` and
-    /// `retracted: false` (it is news, not a retracted instruction).
+    /// and is returned like any other, with `supersedes: Some(k)`,
+    /// `supersession: retraction` and `retracted: false` (it is news, not a
+    /// retracted instruction).
+    ///
+    /// An entry **replaced** by a newer one ([`Self::supersede`]) is not
+    /// returned: its replacement, later in the id order, restates it.
     pub async fn read_from(
         &self,
         org_id: &str,
@@ -310,12 +580,13 @@ impl AgentEventQueue {
             "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
-             WHERE org_id = ? AND session_id = ? AND id > ? \
+             WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ? \
              ORDER BY id ASC",
         )
         .bind(org_id)
         .bind(session_id)
         .bind(after)
+        .bind(RETRACTED_REPLACED)
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(row_to_event).collect()
@@ -324,7 +595,11 @@ impl AgentEventQueue {
     /// The one **live** entry for `(kind, correlation_id)` in `session_id`'s
     /// queue, or `None`.
     ///
-    /// "Live" means: not retracted, and not itself a retraction event. This is
+    /// "Live" means: not retracted (nor replaced), and not itself a retraction
+    /// event — which carries no `correlation_id`, so the correlation alone
+    /// excludes it; an entry that replaced another ([`Self::supersede`])
+    /// carries both `supersedes` and the condition's correlation, and is the
+    /// condition's live entry. This is
     /// the lookup a level-triggered producer needs to answer "is the condition
     /// I published still standing?" — the question
     /// [`AgentSessionProgress::publish_finished`] asks before it retracts a
@@ -352,7 +627,7 @@ impl AgentEventQueue {
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
              WHERE org_id = ? AND session_id = ? AND kind = ? AND correlation_id = ? \
-               AND retracted = 0 AND supersedes IS NULL \
+               AND retracted = 0 \
              ORDER BY id DESC LIMIT 1",
         )
         .bind(org_id)
@@ -398,6 +673,11 @@ impl AgentEventQueue {
     /// channel's whole policy exists to prevent.  (An entry retracted by a
     /// binary that predates the retraction event gets one appended on the
     /// next call, so those queues heal rather than staying silent.)
+    ///
+    /// An entry already **replaced** ([`Self::supersede`]) is not withdrawn
+    /// again either: it stays replaced (never handed to a new reader), and the
+    /// entry that superseded it is returned as the event that told readers —
+    /// a replacement (`supersession: replacement`), since that is what it is.
     ///
     /// Returns both rows, so a caller can log or forward either.
     pub async fn retract(
@@ -446,12 +726,15 @@ impl AgentEventQueue {
         .await?
         .map(|flag| flag != 0);
 
+        // `MAX`: a replaced entry stays replaced rather than becoming visible
+        // to new readers again as a withdrawn one.
         let row = sqlx::query(
-            "UPDATE agent_session_events SET retracted = 1 \
+            "UPDATE agent_session_events SET retracted = MAX(retracted, ?) \
              WHERE org_id = ? AND session_id = ? AND id = ? \
              RETURNING id, ts, kind, severity, source, summary, follow_up, trust, \
                        correlation_id, retracted, supersedes",
         )
+        .bind(RETRACTED_WITHDRAWN)
         .bind(org_id)
         .bind(session_id)
         .bind(db_id)
@@ -550,6 +833,7 @@ impl AgentEventQueue {
                 correlation_id: None,
                 retracted: false,
                 supersedes: Some(superseded.id),
+                supersession: Some(SupersessionKind::Retraction),
             },
             superseded,
         })
@@ -637,11 +921,12 @@ impl AgentEventQueue {
 
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_session_events \
-             WHERE org_id = ? AND session_id = ? AND id > ?",
+             WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ?",
         )
         .bind(org_id)
         .bind(session_id)
         .bind(cursor)
+        .bind(RETRACTED_REPLACED)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -650,12 +935,13 @@ impl AgentEventQueue {
             "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
-             WHERE org_id = ? AND session_id = ? AND id > ? \
+             WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ? \
              ORDER BY id ASC LIMIT ?",
         )
         .bind(org_id)
         .bind(session_id)
         .bind(cursor)
+        .bind(RETRACTED_REPLACED)
         .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
@@ -750,11 +1036,12 @@ impl AgentEventQueue {
 
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM agent_session_events \
-             WHERE org_id = ? AND session_id = ? AND id > ?",
+             WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ?",
         )
         .bind(org_id)
         .bind(session_id)
         .bind(cursor)
+        .bind(RETRACTED_REPLACED)
         .fetch_one(&mut *tx)
         .await?;
 
@@ -763,12 +1050,13 @@ impl AgentEventQueue {
             "SELECT id, ts, kind, severity, source, summary, follow_up, trust, \
                     correlation_id, retracted, supersedes \
              FROM agent_session_events \
-             WHERE org_id = ? AND session_id = ? AND id > ? \
+             WHERE org_id = ? AND session_id = ? AND id > ? AND retracted <> ? \
              ORDER BY id ASC LIMIT ?",
         )
         .bind(org_id)
         .bind(session_id)
         .bind(cursor)
+        .bind(RETRACTED_REPLACED)
         .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
@@ -1047,6 +1335,8 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, Queu
     let severity: String = row.get("severity");
     let trust: String = row.get("trust");
     let retracted: i64 = row.get("retracted");
+    let source: String = row.get("source");
+    let supersedes = row.get::<Option<i64>, _>("supersedes").map(|id| id as EventId);
     Ok(NotificationEvent {
         id: id as EventId,
         ts: parse_ts(&ts)?,
@@ -1055,7 +1345,8 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, Queu
             column: "severity",
             value: severity,
         })?,
-        source: row.get("source"),
+        supersession: supersession_of(supersedes, &source),
+        source,
         summary: row.get("summary"),
         follow_up: row.get("follow_up"),
         trust: Trust::from_str_db(&trust).ok_or(QueueError::UnknownEnum {
@@ -1064,7 +1355,7 @@ fn row_to_event(row: &sqlx::sqlite::SqliteRow) -> Result<NotificationEvent, Queu
         })?,
         correlation_id: row.get("correlation_id"),
         retracted: retracted != 0,
-        supersedes: row.get::<Option<i64>, _>("supersedes").map(|id| id as EventId),
+        supersedes,
     })
 }
 

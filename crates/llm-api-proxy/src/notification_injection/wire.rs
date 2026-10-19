@@ -725,6 +725,7 @@ mod tests {
                 trust: NoticeTrust::Substrate,
                 retracted: false,
                 supersedes: None,
+                supersession: None,
             }],
             0,
         )

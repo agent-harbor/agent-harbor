@@ -175,6 +175,7 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
     flatten_general_section(&mut json);
 
     let mut faults = retired_key_faults(&json);
+    faults.extend(reserved_extension_name_faults(&json));
     faults.extend(schema_faults(&json));
     if !faults.is_empty() {
         return Err(faults);
@@ -183,54 +184,67 @@ pub fn parse_layer(content: &str, scope: crate::Scope) -> Result<Layer, Vec<crat
     Ok(Layer { scope, json })
 }
 
-/// Keys that were renamed without a read alias, each with the key that
-/// replaced it, as JSON-pointer segments.
+/// The retired top-level table, and the one that replaced it.
 ///
 /// The Extensions rebrand moved the default set and the install-trust policy
 /// from `[extras]` to `[extensions]` with no alias
-/// (`milestones/2026-09-25-Extensions.milestones.org`, M2). The root schema
-/// leaves unknown top-level tables open, and `[extras]` stays a live table for
-/// the per-Extension `extras.<name>.*` keys, so without this list an old
-/// `[extras.trust] unsigned = "refuse"` would load cleanly and **silently stop
-/// applying** — a security-critical restriction quietly gone. A retired key is
-/// therefore a fault of the layer, reported by name with its replacement
-/// through the same path as a schema failure (`specs/Configuration.md`
-/// §"A layer that does not load"): refused under the strict policy, warned
-/// about loudly under the lenient one.
-const RETIRED_KEYS: &[(&[&str], &str)] = &[
-    (&["extras", "default"], "extensions.default"),
-    (
-        &["extras", "trust", "unsigned"],
-        "extensions.trust.unsigned",
-    ),
-    (
-        &["extras", "trust", "require-signature"],
-        "extensions.trust.require-signature",
-    ),
-];
+/// (`milestones/2026-09-25-Extensions.milestones.org`, M2), and Enabled
+/// Practices EP1 moved the per-Extension `extras.<name>.*` keys (enablement,
+/// options, disabled state, grants) under `extensions.<name>.*` too. The root
+/// schema leaves unknown top-level tables open, so without this rule an old
+/// `[extras.trust] unsigned = "refuse"` or `[extras.figma] disabled = true`
+/// would load cleanly and **silently stop applying** — a security-critical
+/// restriction quietly gone. Every key under `[extras]` is therefore a fault of
+/// the layer, reported by name with its replacement through the same path as a
+/// schema failure (`specs/Configuration.md` §"A layer that does not load"):
+/// refused under the strict policy, warned about loudly under the lenient one.
+const RETIRED_TABLE: (&str, &str) = ("extras", "extensions");
 
-/// One [`crate::LayerFault`] per [`RETIRED_KEYS`] entry present in `json`.
+/// One [`crate::LayerFault`] per leaf key under the retired `[extras]` table in
+/// `json`, each naming its `extensions.*` replacement (the same path with the
+/// table renamed). A non-table `extras` value is one fault at `extras`.
 ///
-/// `extras.default` is a fault only when it is not a table: a table there is
-/// the per-Extension key namespace of an Extension named `default`
-/// (`extras.default.enabled`), which is still read. The value itself is never
-/// quoted, for the same reason as [`schema_faults`].
+/// The value itself is never quoted, for the same reason as [`schema_faults`].
 pub fn retired_key_faults(json: &J) -> Vec<crate::LayerFault> {
-    RETIRED_KEYS
-        .iter()
-        .filter_map(|(segments, replacement)| {
-            let mut value = json;
-            for segment in *segments {
-                value = value.get(segment)?;
+    let (retired, replacement) = RETIRED_TABLE;
+    let Some(value) = json.get(retired) else {
+        return Vec::new();
+    };
+    let mut leaves = Vec::new();
+    collect_leaf_paths(value, retired.to_string(), &mut leaves);
+    leaves
+        .into_iter()
+        .map(|key| {
+            let renamed = format!("{replacement}{}", &key[retired.len()..]);
+            crate::LayerFault::Key {
+                key,
+                problem: format!("retired key; it is now {renamed}"),
             }
-            if segments.len() == 2 && value.is_object() {
-                return None;
-            }
-            Some(crate::LayerFault::Key {
-                key: segments.join("."),
-                problem: format!("retired key; it is now {replacement}"),
-            })
         })
+        .collect()
+}
+
+/// Every leaf's dotted path under `value` (rooted at `prefix`). An empty table
+/// is a leaf of its own, so `[extras.figma]` with no keys is still reported.
+fn collect_leaf_paths(value: &J, prefix: String, out: &mut Vec<String>) {
+    match value.as_object() {
+        Some(map) if !map.is_empty() => {
+            for (key, child) in map {
+                collect_leaf_paths(child, format!("{prefix}.{key}"), out);
+            }
+        }
+        _ => out.push(prefix),
+    }
+}
+
+/// Faults for per-Extension keys written under a name the `[extensions]`
+/// section reserves for itself (`ah_config_types::extensions::reserved_name_faults`):
+/// such a layer would otherwise fail later, at typed extraction, with an error
+/// that does not say why, or configure nothing at all.
+pub fn reserved_extension_name_faults(json: &J) -> Vec<crate::LayerFault> {
+    ah_config_types::extensions::reserved_name_faults(json)
+        .into_iter()
+        .map(|(key, problem)| crate::LayerFault::Key { key, problem })
         .collect()
 }
 

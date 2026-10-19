@@ -106,6 +106,25 @@ describe('verify_options_schema_drives_form_and_validation', () => {
     expect(isOptionsValid(ok)).toBe(true);
   });
 
+  it('validates a duration option in the configuration duration syntax', () => {
+    const schema: ExtraOptionSchema[] = [
+      { key: 'promotion-check-interval', type: 'duration', default: '30m' },
+    ];
+    expect(buildOptionsForm(schema)[0].control).toBe('text');
+    for (const good of ['45s', '30m', '2h', '1d', '90']) {
+      expect(
+        isOptionsValid(validateExtraOptions(schema, { 'promotion-check-interval': good })),
+      ).toBe(true);
+    }
+    for (const bad of ['soon', '30x', '1h30m', '1.5h', '-5m', '30 m']) {
+      expect(
+        validateExtraOptions(schema, { 'promotion-check-interval': bad })[
+          'promotion-check-interval'
+        ],
+      ).toMatch(/duration/);
+    }
+  });
+
   it('resolves effective options: default < stored < per-task', () => {
     const resolved = resolveEffectiveOptions(
       SCHEMA,

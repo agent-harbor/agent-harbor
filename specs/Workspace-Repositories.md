@@ -263,7 +263,7 @@ through discovery. A descriptor is registered from exactly three places:
 - **Extension activation:** a `[[project_materializers]]` part (`id`, an
   Extension-relative `executable`, `args`, `protocol_version`,
   `required_capabilities`) of an installed Extension whose enablement
-  (`extras.<name>.enabled` or `extensions.<name>.enabled`) only configured-tier
+  (`extensions.<name>.enabled`) only configured-tier
   layers set ([Extensions](Extensions.md)).
 
 The registry never reads a checkout's files. Capabilities form a closed vocabulary:

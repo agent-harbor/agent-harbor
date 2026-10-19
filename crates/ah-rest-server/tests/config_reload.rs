@@ -9,7 +9,7 @@
 //!   signed Extra into the registry dir and reloading returns it in `added`;
 //!   removing it and reloading returns it in `removed` — and, because an org had
 //!   it enabled, the removal transitions the enablement row to the pinned
-//!   `extras.<name>.disabled` state (EX16) without touching the enabling key —
+//!   `extensions.<name>.disabled` state (EX16) without touching the enabling key —
 //!   all without a server restart.
 //! - `verify_config_reload_requires_admin` proves the admin gate: an
 //!   unauthenticated / non-admin caller is refused (and the denial is
@@ -486,7 +486,7 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
         vec!["figma-wireframing".to_string(), "spec-review".to_string()]
     );
 
-    // An org has figma-wireframing enabled in its `extras` fragment (EX11).
+    // An org has figma-wireframing enabled in its `extensions` fragment (EX11).
     let org_id = TenantContext::default().org_id().as_str().to_string();
     let store = ConfigFragmentsStore::new(state.db.pool());
     let mut frag = ExtrasFragment::new();
@@ -531,7 +531,7 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
         Some("removed-from-catalog")
     );
 
-    // The fragment now pins `extras.figma-wireframing.disabled = true` while the
+    // The fragment now pins `extensions.figma-wireframing.disabled = true` while the
     // enabling key survives untouched (the pinned disabled marker shadows it).
     let fragment_row = store
         .get_fragment(&org_id, FragmentScope::Org, "", fragment::FRAGMENT_NAME)
@@ -539,11 +539,11 @@ async fn verify_config_reload_marketplace_subsystem_rescans_and_diffs() {
         .unwrap()
         .expect("extras fragment present after transition");
     assert_eq!(
-        fragment_row.document["extras"]["figma-wireframing"]["disabled"],
+        fragment_row.document["extensions"]["figma-wireframing"]["disabled"],
         serde_json::Value::Bool(true)
     );
     assert_eq!(
-        fragment_row.document["extras"]["figma-wireframing"]["enabled"],
+        fragment_row.document["extensions"]["figma-wireframing"]["enabled"],
         serde_json::Value::Bool(true),
         "enablement key is retained; the pinned disabled marker shadows it"
     );

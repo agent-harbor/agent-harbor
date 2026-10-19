@@ -632,8 +632,14 @@ impl AgentExecutor {
             agent_args.push("--from-snapshot".to_string());
             agent_args.push(snapshot_id.clone());
         } else if has_launcher {
-            // Direct launcher commands take prompt as a positional argument.
-            agent_args.push(prompt.to_string());
+            // Direct launcher commands take prompt as a positional argument,
+            // which is optional. An empty prompt is no prompt: the positional
+            // would still count as one, and it conflicts with the
+            // `--prompt-file` a caller passes for a prompt too large for argv
+            // (clap refuses `[PROMPT]` with `--prompt-file`, even empty).
+            if !prompt.is_empty() {
+                agent_args.push(prompt.to_string());
+            }
         } else {
             // `ah agent start` and `ah acp client` take --prompt as a named flag.
             agent_args.push("--prompt".to_string());
@@ -2164,6 +2170,54 @@ else:
         assert!(
             !args.iter().any(|arg| arg == "--model"),
             "empty launch model should not force ACP session/set_model, got args={args:?}"
+        );
+    }
+
+    /// A direct launcher's prompt is an optional positional: an empty one is
+    /// left out, so it neither counts as a prompt nor conflicts with a
+    /// `--prompt-file` the caller appends.
+    #[test]
+    fn an_empty_prompt_is_not_a_direct_launcher_positional() {
+        let _env_guard = ENV_LOCK.blocking_lock();
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+        let command = |prompt: &str| {
+            executor
+                .get_agent_command(
+                    "sess",
+                    "codex",
+                    "",
+                    prompt,
+                    WorkingCopyMode::InPlace,
+                    None,
+                    Some(temp.path()),
+                    None,
+                    false,
+                    false,
+                    None,
+                    None,
+                    true,
+                )
+                .expect("command args")
+        };
+
+        let with_prompt = command("the turn");
+        assert!(
+            with_prompt.iter().any(|arg| arg == "the turn"),
+            "{with_prompt:?}"
+        );
+        let without = command("");
+        assert!(!without.iter().any(String::is_empty), "{without:?}");
+        assert_eq!(
+            without.len() + 1,
+            with_prompt.len(),
+            "{without:?} vs {with_prompt:?}"
         );
     }
 

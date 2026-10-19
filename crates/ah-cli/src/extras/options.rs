@@ -5,8 +5,8 @@
 //! options editor + the launch-options override view.
 //!
 //! - **`--set KEY=VALUE [--scope org|team|workspace|repo]`** edits the stored
-//!   per-extra options, writing the `extras.<name>.options.<key>` keys into the
-//!   EX11 `extras` named fragment (CFG3 `config_fragments`) at the chosen scope,
+//!   per-extra options, writing the `extensions.<name>.options.<key>` keys into the
+//!   EX11 `extensions` named fragment (CFG3 `config_fragments`) at the chosen scope,
 //!   via the same read-modify-write projection the WebUI settings dialog uses.
 //!   Each value is validated against the Extra's `[[options]]` schema (EX10)
 //!   before it is stored.
@@ -29,7 +29,6 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
 use serde_json::{Value as J, json};
 
-use ah_extras::manage;
 use ah_extras::{ExtraManifest, OptionType, load_extra, parse_with_selector};
 use ah_local_db::config_fragments::{ConfigFragmentsStore, FragmentScope, NewConfigFragment};
 use ah_local_db::{DEFAULT_TENANT_ID, Database};
@@ -118,10 +117,13 @@ pub struct OptionsArgs {
 
 impl OptionsArgs {
     /// Execute `ah extras options`.
-    pub async fn run(self, _config: &ConfigResult, json_output: bool) -> Result<()> {
+    pub async fn run(self, config: &ConfigResult, json_output: bool) -> Result<()> {
+        use ah_extras::store::ExtensionStore as _;
         // Load the Extra manifest for the `[[options]]` schema (EX10) that drives
-        // validation and default-filling.
-        let dir = manage::store_dir_for(&self.name).ok_or_else(|| {
+        // validation and default-filling. Built-in Extensions resolve beneath
+        // the installed ones ("installed by default").
+        let store = crate::extras_resolve::resolution_store(config);
+        let dir = store.extension_dir(&self.name).ok_or_else(|| {
             anyhow::anyhow!(
                 "Extra '{}' is not installed in the local store; add it with \
                  `ah extras add {} --from <path>`",
@@ -141,7 +143,7 @@ impl OptionsArgs {
     }
 
     /// `--set KEY=VALUE …`: validate + persist the stored options at the chosen
-    /// scope via the EX11 `extras` fragment.
+    /// scope via the EX11 `extensions` fragment.
     async fn apply_sets(&self, manifest: &ExtraManifest, json_output: bool) -> Result<()> {
         // Parse + validate every `KEY=VALUE` against the schema BEFORE any write,
         // so a bad value never lands a partial edit.
@@ -156,7 +158,7 @@ impl OptionsArgs {
             writes.push((key.to_string(), value.to_string()));
         }
 
-        // Read-modify-write the `extras` fragment at the chosen scope so every
+        // Read-modify-write the `extensions` fragment at the chosen scope so every
         // other key (enablement, other options) is preserved.
         let db = Database::open_default().await.context("open local database")?;
         let store = ConfigFragmentsStore::new(db.pool());
@@ -172,7 +174,7 @@ impl OptionsArgs {
             .context("read existing extras fragment")?;
         let (mut document, enforced) = existing
             .map(|f| (f.document, f.enforced))
-            .unwrap_or_else(|| (json!({ "extras": {} }), Vec::new()));
+            .unwrap_or_else(|| (json!({ "extensions": {} }), Vec::new()));
 
         for (key, value) in &writes {
             set_option_in_document(&mut document, &self.name, key, value);
@@ -212,7 +214,7 @@ impl OptionsArgs {
                     value.clone()
                 };
                 println!(
-                    "Set extras.{}.options.{} = {} at the {} scope.",
+                    "Set extensions.{}.options.{} = {} at the {} scope.",
                     self.name,
                     key,
                     shown,
@@ -245,7 +247,7 @@ impl OptionsArgs {
             {
                 if let Some(options) = frag
                     .document
-                    .get("extras")
+                    .get("extensions")
                     .and_then(|e| e.get(&self.name))
                     .and_then(|n| n.get("options"))
                     .and_then(|o| o.as_object())
@@ -310,7 +312,7 @@ impl OptionsArgs {
             let mut entry = serde_json::Map::new();
             entry.insert(
                 "type".to_string(),
-                J::String(option_type_token(opt.option_type)),
+                J::String(opt.option_type.token().to_string()),
             );
             entry.insert("source".to_string(), J::String(source));
             if opt.option_type == OptionType::SecretRef {
@@ -383,13 +385,13 @@ impl OptionsArgs {
     }
 }
 
-/// Set `extras.<name>.options.<key> = value` inside an `extras`-rooted fragment
+/// Set `extensions.<name>.options.<key> = value` inside an `extras`-rooted fragment
 /// document, creating intermediate objects and leaving every other key
 /// untouched (the EX11 write projection, mirroring the server's
 /// `set_enabled_in_document`).
 fn set_option_in_document(document: &mut J, name: &str, key: &str, value: &str) {
     let root = document.as_object_mut().expect("extras fragment document is an object");
-    root.entry("extras".to_string())
+    root.entry("extensions".to_string())
         .or_insert_with(|| J::Object(Default::default()))
         .as_object_mut()
         .expect("extras subtree is an object")
@@ -413,18 +415,6 @@ fn json_scalar_to_string(value: &J) -> Option<String> {
         J::Number(n) => Some(n.to_string()),
         _ => None,
     }
-}
-
-/// The kebab-case token for an [`OptionType`] (matching the manifest schema).
-fn option_type_token(ty: OptionType) -> String {
-    match ty {
-        OptionType::String => "string",
-        OptionType::Bool => "bool",
-        OptionType::Int => "int",
-        OptionType::Enum => "enum",
-        OptionType::SecretRef => "secret-ref",
-    }
-    .to_string()
 }
 
 /// Open the single vault service credential whose payload `name` matches, and

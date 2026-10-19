@@ -63,7 +63,7 @@ session uses `POST /api/v1/auth/token` with `grant_type=refresh_token`.
 
 **Using the stored session.** Every REST-backed command addressed with
 `--server <NAME|URL>` (`ah agent start`, the `ah session` commands, `ah session
-attach`, `ah executors mint-token`) resolves the server exactly as `ah login`
+attach`, `ah executors mint-token`, `ah servers proxy`) resolves the server exactly as `ah login`
 does and presents the session stored for it, else the catalog entry's API key
 (Self-Hosted-Fleet.md §3.5). The session store records how each session was
 obtained (`kind`: `oss_api_key` or `platform`), and that decides how it is

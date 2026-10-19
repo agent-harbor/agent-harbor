@@ -2746,9 +2746,11 @@ check-ah-fs-snapshots-daemon:
 clean-restart-ah-fs-snapshots-daemon:
     just stop-ah-fs-snapshots-daemon
     just cleanup-test-filesystems
-    # The - prefix below means that errors from these commands are ignored
-    - sudo killall agentharborfs-daemon
-    - sudo killall ah-fs-snapshots-daemon
+    # Sweep only THIS worktree's leftovers. This used to be two `sudo killall`
+    # calls, which match by binary name and so killed every sibling worktree's
+    # daemon too -- the daemon is per worktree, not per host.
+    # The - prefix means errors from the command are ignored.
+    - ./scripts/kill-worktree-ah-fs-snapshots-daemons.sh
     just create-test-filesystems
     just start-ah-fs-snapshots-daemon
 
@@ -2970,6 +2972,15 @@ build-ah-macos-launcher:
 # so naming two binaries takes two invocations rather than one.
 build-rust-unit-test-binaries:
     {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_AH_CLI}} --bin ah
+    # The unit shard runs tests that SPAWN these fixtures -- `ah-hang-diag`'s
+    # own engine tests and `ah-command-trace-server`'s anti-halting monitor --
+    # and they are in `CARGO_BUILD_RUST_TEST_BINARIES` (the full
+    # `build-rust-test-binaries` set) but were missing here, so the shard
+    # failed with "Fixture binary 'hang_stdin_block' not found ... (run `just
+    # build-rust-test-binaries`)". Build just the fixtures rather than
+    # depending on the whole set, which drags in FUSE and the snapshot
+    # harness the unit shard does not need.
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_HANG_DIAG_FIXTURES}}
     {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.

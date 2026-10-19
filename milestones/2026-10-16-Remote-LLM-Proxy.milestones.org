@@ -3,10 +3,10 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-17
-:current_milestone: M3
-:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 done (shared provider-header mapping in ah-credentials, injection from the proxy host's registry with every agent credential dropped, rotating credentials refused, intercepted hosts without an injection rule refused, device-bound capture sessions with per-session logs, idle/max-age expiry and a per-device cap); M3 next.
-:next_steps: M2 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q2's per-host account selection and the capture-session refusal codes recorded in M2's Implementation Details), then execute M3: the server side (device tokens, service token, introspection, registration) and ServerIntrospectionVerifier, which implements remote::auth::DeviceTokenVerifier; capture sessions bind to the token digest AuthenticatedDevice carries, so a server-reissued token needs a new capture session.
+:last_updated: 2026-10-18
+:current_milestone: M4
+:executive_summary: Remote llm-api-proxy with a name-constrained, server-vouched CA and per-device tokens. M0 done (intercept hosts, constrained CA, trust env); M1 done (serve-remote: TLS-first listener, persistent CA with rotate-ca, well-known CA endpoints, device-token auth, deny-by-default CONNECT, /p/<host>/ base-URL routing); M2 done (shared provider-header mapping in ah-credentials, injection from the proxy host's registry with every agent credential dropped, rotating credentials refused, intercepted hosts without an injection rule refused, device-bound capture sessions with per-session logs, idle/max-age expiry and a per-device cap); M3 done (server: device tokens, device revocation, proxy service token, introspection and the CA fingerprint registration under /api/v1/llm-proxy, open server only, with SQLite/PostgreSQL storage holding only token digests; proxy: ServerIntrospectionVerifier with a positive-only TTL cache that fails closed, capture sessions closed on revocation and open tunnels revalidated, registration pushed at start and after rotation, service token from an owner-only file; `ah servers proxy` CLI over the shared server_access resolution); M4 next.
+:next_steps: M3 is complete. Confirm decisions Q1-Q16 with the owner of specs/Remote-LLM-Proxy.md (in particular Q2's per-host account selection, the capture-session refusal codes recorded in M2, and M3's open-server-only routes, self-reported device ids and introspection reasons), then execute M4: the [llm-proxy] configuration section and RemoteProxyClient, which obtains a device token with POST /api/v1/llm-proxy/device-tokens (or reuses the `ah servers proxy register` output), verifies the CA served at /.well-known/agent-harbor/proxy-ca.pem against GET /api/v1/llm-proxy/registration and the optional pin, and fails closed on every mismatch.
 :END:
 
 * Introduction
@@ -414,7 +414,7 @@ Inject upstream credentials from the proxy host's registry, never forwarding wha
 
 ** M3: Server: Device Tokens, Introspection, and Proxy Registration
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M2
 :complexity: large
 :END:
@@ -423,49 +423,54 @@ Add the server side: device proxy tokens, the proxy service token, introspection
 
 *** Deliverables
 
-- [ ] SQLite and PostgreSQL migrations for device tokens (SHA-256 only), device revocation state, proxy service tokens and proxy registrations.
-- [ ] Contract types in =crates/ah-rest-api-contract= and handlers: device tokens issue/list/revoke, device revoke/allow (Q13), service-token mint, =POST /api/v1/llm-proxy/tokens/introspect= (service token only), =PUT=/=GET /api/v1/llm-proxy/registration= (Q4).
-- [ ] OpenAPI (=public-repo/api/openapi.json=) and =specs/REST-Service/API.md= updated.
-- [ ] Proxy side: =ServerIntrospectionVerifier= (positive TTL cache, no negative caching, fail closed when the server is unreachable, Q1) and registration push at start and after rotation; service token read from a =0600= file (Q3).
-- [ ] =ah servers proxy ...= CLI for token issue/list/revoke, device revoke/allow and service-token minting.
+- [x] SQLite and PostgreSQL migrations for device tokens (SHA-256 only), device revocation state, proxy service tokens and proxy registrations.
+- [x] Contract types in =crates/ah-rest-api-contract= and handlers: device tokens issue/list/revoke, device revoke/allow (Q13), service-token mint, =POST /api/v1/llm-proxy/tokens/introspect= (service token only), =PUT=/=GET /api/v1/llm-proxy/registration= (Q4).
+- [x] OpenAPI (=public-repo/api/openapi.json=) and =specs/REST-Service/API.md= updated.
+- [x] Proxy side: =ServerIntrospectionVerifier= (positive TTL cache, no negative caching, fail closed when the server is unreachable, Q1) and registration push at start and after rotation; service token read from a =0600= file (Q3).
+- [x] =ah servers proxy ...= CLI for token issue/list/revoke, device revoke/allow and service-token minting.
 
 *** Verification
 
 - test_name: llm_proxy_device_token_issue_list_revoke_roundtrip
-  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) An enrolled device issues a token (returned once, ahpx_ prefix), lists it without the secret, revokes it, and introspection then reports it inactive; the database holds only the SHA-256.
-  status: pending
+  file: crates/ah-rest-server/tests/llm_proxy_tokens.rs
+  description: An enrolled device issues a token (returned once, ahpx_ prefix), lists it without the secret, revokes it, and introspection then reports it inactive; the database holds only the SHA-256.
+  status: passing (2026-10-18)
   vacuity_guard: Asserts introspection reports the token active before revocation.
   negative_control: A second device's token remains active after the first is revoked.
   falsifying_mutation: Storing the plaintext token makes the database scan find it and turns the test red.
   allowed_mocks: none (RestHarness runs the real server on loopback)
 
 - test_name: llm_proxy_introspection_requires_service_token_and_reports_revocation
-  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) Introspection without credentials, with a device session, or with a device token is refused; with the service token it reports device id and active state, flipping to inactive after revocation.
-  status: pending
+  file: crates/ah-rest-server/tests/llm_proxy_tokens.rs
+  description: Introspection without credentials, with a device session, or with a device token is refused; with the service token it reports device id and active state, flipping to inactive after revocation.
+  status: passing (2026-10-18)
   vacuity_guard: Asserts the active response carries the expected device id.
   negative_control: An unknown token introspects as inactive, not as an error that a client could treat as transient.
   falsifying_mutation: Accepting any authenticated caller on introspect lets the device session through and turns the test red.
   allowed_mocks: none
 
 - test_name: llm_proxy_revoked_device_cannot_reissue_until_allowed
-  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) After device revocation, issuing a new token for that device is refused and existing tokens are inactive; after allow, issuing succeeds.
-  status: pending
+  file: crates/ah-rest-server/tests/llm_proxy_tokens.rs
+  description: After device revocation, issuing a new token for that device is refused and existing tokens are inactive; after allow, issuing succeeds.
+  status: passing (2026-10-18)
   vacuity_guard: Asserts issue succeeded before revocation.
   negative_control: Another device can issue throughout.
   falsifying_mutation: Revoking only existing tokens without recording the device state lets re-issue succeed.
   allowed_mocks: none
 
 - test_name: llm_proxy_registration_writable_only_by_service_token_and_readable_by_devices
-  description: (Planned file: crates/ah-rest-server/tests/llm_proxy_tokens.rs.) PUT registration succeeds with the service token and is refused with a device session; GET by an enrolled device returns the pushed url, sha256, not_after, rotated_at and name_constraints; GET without a session is refused.
-  status: pending
+  file: crates/ah-rest-server/tests/llm_proxy_tokens.rs
+  description: PUT registration succeeds with the service token and is refused with a device session; GET by an enrolled device returns the pushed url, sha256, not_after, rotated_at and name_constraints; GET without a session is refused.
+  status: passing (2026-10-18)
   vacuity_guard: Asserts every field of the GET response equals the pushed value.
   negative_control: A second PUT after a rotation replaces the fingerprint seen by devices.
   falsifying_mutation: Allowing device sessions to PUT turns the refusal assertion red.
   allowed_mocks: none
 
 - test_name: server_introspection_verifier_caches_within_ttl_and_fails_closed_when_server_unreachable
-  description: (Planned file: crates/llm-api-proxy/tests/server_introspection_verifier.rs.) Against a real server on loopback, a valid token introspects once within the TTL, re-introspects after it, an invalid token is re-checked on every request, revocation is seen after the TTL, and with the server stopped every request is refused.
-  status: pending
+  file: crates/llm-api-proxy/tests/server_introspection_verifier.rs
+  description: Against a real server on loopback, a valid token introspects once within the TTL, re-introspects after it, an invalid token is re-checked on every request, revocation is seen after the TTL, and with the server stopped every request is refused.
+  status: passing (2026-10-18)
   vacuity_guard: Asserts the server's introspection request count for each phase.
   negative_control: With TTL 0 every request introspects.
   falsifying_mutation: Caching negative results, or accepting on a connection error, turns the respective assertion red.
@@ -473,15 +478,40 @@ Add the server side: device proxy tokens, the proxy service token, introspection
 
 *** Key Source Files
 
-- crates/ah-local-db/migrations - new SQLite migration (and =postgres/= counterpart)
+- crates/ah-local-db/migrations/20261018000001_llm_proxy_tokens.up.sql - new SQLite migration (and =postgres/= counterpart; checksums pinned in tests/fixtures/migration_checksums.sha384)
+- crates/ah-local-db/src/llm_proxy.rs - new =LlmProxyStore=
 - crates/ah-rest-api-contract/src/llm_proxy.rs - new contract types
 - crates/ah-rest-server/src/handlers/llm_proxy.rs - new handlers
-- crates/ah-rest-server/src/server.rs - router
-- crates/ah-rest-server/src/auth.rs - =Claims=, service-token scope
-- crates/ah-rest-server/src/enrollment/tokens.rs - token-handling precedent
-- crates/llm-api-proxy/src/remote/server_verifier.rs - new =ServerIntrospectionVerifier= and registration push
-- crates/ah-cli/src/server_catalog.rs - =ah servers= command family
-- public-repo/api/openapi.json, specs/REST-Service/API.md
+- crates/ah-rest-server/src/server.rs - router (=llm_proxy_routes=, open server only)
+- crates/ah-rest-server/src/middleware/tenant.rs - =is_llm_proxy_service_request=
+- crates/ah-rest-server/src/handlers/openapi.rs - server ApiDoc paths and schemas
+- crates/ah-migrate/src/lib.rs, crates/ah-rest-server/src/dependencies.rs - hosted posture of the new tables (=UNSERVED_TENANT_TABLES=)
+- crates/llm-api-proxy/src/remote/server_verifier.rs - new =ServerIntrospectionVerifier=, =ServerClient=, =RegistrationPusher=
+- crates/llm-api-proxy/src/remote/server.rs - CA change sink, CA watch, live-token revalidation, capture sessions closed on rejection
+- crates/llm-api-proxy/src/remote/capture.rs - =CaptureSessions::close_bound_to_token=
+- crates/llm-api-proxy/src/remote/state.rs - =read_owner_only= (shared by the CA key and the service token)
+- crates/llm-api-proxy/src/main.rs - =--token-verifier=, =--server-service-token-file= and related flags
+- crates/ah-cli/src/servers_proxy.rs - =ah servers proxy ...= (server resolution through =crate::server_access=)
+- public-repo/api/openapi.json, specs/REST-Service/API.md, specs/CLI/server.md, specs/CLI/login.md, specs/LLM-Request-Capture.md
+
+*** Implementation Details
+
+- *Storage.* Migration =20261018000001_llm_proxy_tokens= (SQLite and PostgreSQL; numbered after the newest existing migration because the migration policy is append-only) adds =llm_proxy_tokens= (both kinds in one table, so one value can never be valid as both: =kind= =device=/=service=, unique =token_sha256= checked to 64 characters, =device_id= present iff device, expiry required for device tokens, =revoked_at=/=revoked_reason=), =llm_proxy_revoked_devices= (=(org_id, device_id)= key) and =llm_proxy_registrations= (one row per organization; =not_after= / =rotated_at= kept as the RFC 3339 text the proxy sent). Times are Unix milliseconds. =LlmProxyStore= keys every statement by =org_id= except the digest lookup (digests are unique; the caller compares organizations). =insert_device_token= is one =INSERT ... SELECT ... WHERE NOT EXISTS= against the revocation table; =revoke_device= records the device and revokes its tokens in one transaction. =lookup= joins the device's revocation into every answer, so a token inserted concurrently with a device revocation still introspects inactive.
+- *Tokens.* 32 random bytes from the OS CSPRNG, base64url without padding, prefixed =ahpx_= or =ahps_=. Device tokens default to 90 days (1 hour to 365 days); service tokens have no expiry unless asked (1 hour to 10 years). The value is in the =201= response only; =IssuedLlmProxyToken= and =LlmProxyIntrospectionRequest= redact it in =Debug=; audit log lines carry ids, never values.
+- *Who is a device.* The server has no device-bound sessions, so an "enrolled device" is any authenticated user session or API key, and the =device_id= (32 lowercase hex, =ah_device_id::DeviceId=) is the one the client reports. Revoking a device stops that id only; cutting off a person also needs their session or API key revoked (documented in API.md).
+- *Authorization.* User routes run behind the tenant middleware and refuse a deployment that authenticates nobody (=403= =llm_proxy_requires_authentication=). Organization-level actions (service tokens, device revoke/allow, other users' tokens) need the owner or operator role (=can_access_org_level_resources=); a member lists and revokes the device tokens they issued, and another user's token id answers =404=. The service routes (=POST .../tokens/introspect=, =PUT .../registration=) are tenant-exempt by method and exact path (=is_llm_proxy_service_request=; =GET .../registration= stays a user route) and accept only =Bearer ahps_...= naming an active service token, whose organization scopes the call; everything else (no header, API key, user session, device token, revoked service token) is =401= =llm_proxy_service_token_required=. Introspection answers =200= ={active:false, reason: unknown|revoked|expired}= for anything that is not an active device token of the service token's organization (RFC 7662 shape plus a reason the proxy maps to =TokenRejection=).
+- *Hosted.* The routes are mounted on the open server only, like the vault relay (a remote proxy serves one user's or one team's devices; hosted multi-tenant proxying is a non-goal). =ah-migrate= converges the PostgreSQL tables to the forced tenant floor with no serving authority (=UNSERVED_TENANT_TABLES=), and the real-hosted boot posture check asserts the same (=REAL_HOSTED_UNSERVED_TENANT_TABLES=).
+- *Proxy verifier (Q1).* =ServerIntrospectionVerifier= caches positive answers by token SHA-256 for =--token-cache-ttl= (default 30 s, 0 disables, never past the token's own expiry, at most 4096 entries) on an injected =VerifierClock=. A negative answer is never cached and drops any stale positive entry. A connection error, a non-2xx answer (for example a revoked service token) or a malformed body is =VerifierError::Unavailable=, which the listener answers =503=. A positive answer cached before a server outage is honoured until its TTL ends (the bound Q1 accepts), then requests are refused. The client never follows redirects and refuses an =http://= server URL unless the host is loopback, so neither token crosses a network in clear text.
+- *Revocation reaches open tunnels.* When the verifier rejects a token at a new connection, the listener closes every capture session issued under that token digest (=CaptureSessions::close_bound_to_token=, the M2 close path; the next HTTP/2 stream in an old tunnel gets =502= =remote_proxy_capture_session_expired=). The tokens of open connections are re-verified every =--token-revalidate-interval= seconds (default 30, 0 disables), so a revoked token stops even without a new connection. Revalidation fails closed like admission (Q1): when the verifier cannot decide (the server is unreachable and no positive answer younger than =--token-cache-ttl= is held), the token's capture sessions are closed as well, so an outage never lets an open tunnel outlive the bound a new connection is held to; the device opens a new capture session once the server answers again. (The implementation draft kept open tunnels running through an outage; review changed it to the conservative option, since that let a tunnel carry requests indefinitely with a token no one could verify.)
+- *Registration (Q4).* =RemoteProxyServer::set_ca_change_sink= hands the CA served now, and every CA a rotation reload switches to, to =RegistrationPusher=, which pushes ={url, sha256, not_after, rotated_at, name_constraints}= (never the key; the server's request type refuses unknown fields) and retries with backoff (1 s doubling to 60 s), a newer CA replacing a pending push. The proxy checks the state directory every =--ca-watch-interval= seconds (default 5) as well as on each connection, so a rotation is pushed without waiting for traffic. =--advertised-url= defaults to =https://<first public name>:<bound port>=.
+- *Service token file (Q3).* =--server-service-token-file= is read with the CA key's reader, now shared as =state::read_owner_only= (=O_NOFOLLOW=, regular file, owned by the effective user, no group/other bit); anything else stops the start with a message naming the mode. No flag takes the token value. =--device-tokens FILE= keeps working and equals =--token-verifier file:FILE=.
+- *CLI.* =ah servers proxy= (=register=, =status=, =tokens list|revoke=, =devices revoke|allow=, =service-token mint=) resolves the server through the existing =crate::server_access= (the =ah login= session, renewed when expired, else the catalog API key; an explicit credential in the REST environment variables wins), the same resolution as every other REST-backed command; without =--server=, the server =ah login= resolves. A server with no credential is refused before any call. =register= defaults to this host's =DeviceId= under the enrollment state directory; =--output= writes a new =0600= file and refuses an existing one. An earlier draft added a separate =server_auth= module and rewired =ah credentials sync= and =ah executors mint-token= through it; that duplicated =server_access= and was dropped, leaving those commands unchanged.
+- *OpenAPI.* =openapi_schema()= publishes the 14 =llm_proxy= schemas; =public-repo/api/openapi.json= equals =cargo run --example dump_openapi -p ah-rest-api-contract= (compared with =jq -S=). The server =ApiDoc= carries the nine operations under the =llm-proxy= tag.
+- *Verifier test counting.* The vacuity guard asks for the server's introspection request count, which the server does not expose. The test puts a transparent loopback TCP relay (=CountingRelay=) in front of the real server that forwards every byte unchanged and counts introspection request lines, rather than trusting the verifier's own counter.
+- *Additional tests (passing 2026-10-18).* In =llm_proxy_tokens.rs=: =llm_proxy_tenants_are_isolated_and_org_actions_need_owner_or_operator= and =llm_proxy_user_routes_refused_without_rest_authentication=. In =server_introspection_verifier.rs=: =serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca= (a running serve-remote with the server verifier refuses a group-readable service token file, registers its CA at start, refuses a revoked token with =401= before any upstream connection, closes the revoked token's open tunnel, revalidation closes another open tunnel, the server reports the new fingerprint after =rotate-ca=, and once the server is unreachable (its relay severed) revalidation closes a third open tunnel and new connections get =503=; no token or CA key in the proxy output). Also =crates/ah-local-db/tests/llm_proxy_store.rs= (SQLite and PostgreSQL), =crates/ah-cli/tests/servers_proxy_cli.rs= and =test_openapi_publishes_llm_proxy_contract=.
+- *Mutation checks run (2026-10-18).* Each mutation was applied alone by a script, the named test was run with =just test-rust-package-focused=, the file was restored byte for byte (=cmp=-checked); all five passed before the mutations and again in the package runs that followed. (1) Writing the token value into the =revoked_reason= column right after issue (a column no API returns) failed =llm_proxy_device_token_issue_list_revoke_roundtrip= at the database scan ("a token value was stored in plaintext"); writing it into =label= instead failed the same test earlier, at the listing check. (2) Letting =introspect= accept any request that carries an =Authorization= header failed =llm_proxy_introspection_requires_service_token_and_reports_revocation= (the user API key got =200=). (3) Recording no device revocation (the =llm_proxy_revoked_devices= insert made a no-op; tokens still revoked) failed =llm_proxy_revoked_device_cannot_reissue_until_allowed= (the revoke response reported =revoked: false=, the first assertion on device state). (4) The same any-caller fallback on =PUT /registration= only failed =llm_proxy_registration_writable_only_by_service_token_and_readable_by_devices= ("device session must not write": =200=). (5a) A negative cache in =ServerIntrospectionVerifier::ask= failed the verifier test ("a rejection is not cached": the server saw 3 introspections, not 4). (5b) Accepting on any verifier error failed it at "a refused service token is not a verdict". (5c) Accepting only on a connection error failed it at "an unreachable server is never an acceptance".
+- *Package runs (2026-10-18, base =cc934e36b=).* =just test-rust-package= in the dev shell: =ah-rest-api-contract= 291/291 passed; =ah-local-db= 560/560 (=llm_proxy_store_sqlite= and =llm_proxy_store_postgres= on the ephemeral PostgreSQL); =ah-migrate= 7/7; =llm-api-proxy= 850 passed, 4 failed; =ah-rest-server= 2528 passed, 6 failed; =ah-cli= 4185 passed, 81 failed. Every failure was re-run with the same recipe in a separate worktree of =origin/agents= (=fbfff54a8=, which only adds attach placement and a webui parser on top of the base): the 4 =llm-api-proxy= failures (model-name defaults in =converters= / =scenario= tests, and the M18 isolation probe binary not being built) and the 6 =ah-rest-server= failures (=session_diff_executor_routing= x4 and =session_sharing_redaction_honesty= answering =404= instead of =503=, and the live devcontainer launch) fail identically there. 69 of the 81 =ah-cli= failures fail there too (VM, ZFS, sandbox, live-agent and daemon tests). The other 12 are daemon, ACP, onboarding and recorder tests, none in code this milestone touches. Run again in isolation on this tree, 7 of them passed. Two more paired runs of the remaining 5 on both trees gave varying sets: =e2e_public_activate_installed_version_rollback_keeps_old_current_on_failed_adoption= failed every time on both, =a_foreground_launch_is_streamed_attached_typed_into_and_viewed= failed on the baseline too, and each of the other three passed on this tree at least once. So they are load-dependent flakes on this shared host, not regressions. =servers_proxy_cli_issues_lists_revokes_and_mints_service_token= passed in the =ah-cli= run. =cargo clippy --all-targets= on the six crates reports no warnings, =cargo fmt --check= is clean, and =prek run --files= on every changed file passes after =ahps= / =ahpx= were added to =.cspell.json=.
+- *Review (2026-10-18).* The review changed revalidation to fail closed on a verifier error (see "Revocation reaches open tunnels"), extended =serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_registers_ca= with the outage phase (the proxy reaches the server through a =CountingRelay= whose =stop= severs every relayed connection, so a pooled keep-alive connection cannot outlive the outage), and re-ran the checks: the five named tests and the additional tests pass; re-applied mutations (2) and (5a) turned their tests red again, and making the revalidation error branch a no-op turned the outage phase red ("an unreachable server did not close the open tunnel's capture session"). Package runs on this tree: =ah-rest-api-contract= 291/291, =ah-local-db= 560/560, =ah-migrate= 7/7, =llm-api-proxy= 850 passed / 4 failed, =ah-rest-server= 2528 passed / 6 failed, the same failures as above; all 4 =llm-api-proxy= failures and 2 sampled =ah-rest-server= failures fail identically on =origin/agents= (=fea8c3d7d=). The =ah-cli= tests touching =servers_proxy=, =server_catalog=, =server_access= and =mint_token= (23, including =servers_proxy_cli_issues_lists_revokes_and_mints_service_token=) pass.
 
 ** M4: Client: Configuration and RemoteProxyClient
 :PROPERTIES:
@@ -582,7 +612,7 @@ Wire remote mode into =ah <agent>=: the device relay, the agent environment, ses
 - [ ] =ah-cli= wiring in =agent_launchers.rs= and =agent/start.rs= that applies remote mode independently of =--no-monitoring=, scrubs operator-exported provider credentials and sets =PROXY_PLACEHOLDER_API_KEY= (Q12), fails on affected Go agents on macOS (Q11), and fails the launch on any proxy error with no fallback.
 - [ ] =AH_RECORD_LLM_PROXY= recorded as =session_metadata.llm_proxy= in the AHR recording (Q15).
 - [ ] A probe agent binary for the end-to-end tests that reports its environment, argv and files touched.
-- [ ] Documentation: =specs/Credentials-Management.md=, =specs/LLM-Request-Capture.md=, the CLI specs, and the status of =specs/Remote-LLM-Proxy.md=.
+- [ ] Documentation: =specs/Credentials-Management.md=, =specs/LLM-Request-Capture.md=, the CLI specs, and the status of [[file:../specs/Remote-LLM-Proxy.md][specs/Remote-LLM-Proxy.md]].
 
 *** Verification
 

@@ -72,6 +72,30 @@ level-triggered notifications that mirror a current condition (see
 [Task-Resource-Management.md](Task-Resource-Management.md) §6), and an agent that
 acts on a stale "clean up X" wastes a turn discovering X is gone.
 
+A condition can change three ways, and the queue (`AgentEventQueue`) keeps them apart:
+
+- a **cosmetic refresh** of a condition that still holds updates its entry in place
+  (coalescing by `correlation_id`), keeping its id — an attached reader is not told
+  again;
+- a **restatement** that must reach an attached reader again while the condition
+  holds — a stalled command's periodic reminder (§ 1) — **replaces** the entry
+  (`supersede`): a fresh entry at the tail carries `supersedes` for the one it stands
+  in for, so a reader that already read it gets one line that both withdraws it and
+  restates the condition, while the replaced entry is never handed to a reader that
+  had not reached it — a reader attaching late sees only the latest. Only
+  `trust: substrate` entries replace, and only a standing entry with the same
+  `correlation_id` (whose correlation then moves to the replacement);
+- the condition **ceasing** to hold is a retraction, also an event with `supersedes`.
+
+A replacement and a retraction both carry `supersedes`, and they tell a reader that
+acted on the superseded line opposite things — the condition still holds, or it is
+over — so each also carries `supersession` (`replacement` or `retraction`), and
+every reader says which: the stream's JSON (§ "Event shape"), and the hook's and the
+proxy note's rendering (`replaces event N: the same condition still holds, restated
+here with updated detail` / `withdraws event N: its condition no longer holds, no
+action needed`). Rendered alike, a stalled command's reminder would read as the
+stall being over.
+
 ## Delivery policy — what is admitted
 
 The channel is **default-deny**. This is deliberately the opposite of the
@@ -105,9 +129,10 @@ reading it.
 Delivered at the point the monitor concludes a stall, not while it escalates: the
 ladder's intermediate levels are diagnostic detail, not decisions.
 
-| Kind              | Detected by                                                                                                                                         | Why it beats silence                                                                                        |
-| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `stall.concluded` | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions) | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded |
+| Kind              | Detected by                                                                                                                                         | Why it beats silence                                                                                                                                              |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stall.concluded` | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions) | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                       |
+| `process.timeout` | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`) | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck |
 
 #### How a conclusion becomes one line, and nothing else does (M7)
 
@@ -141,11 +166,27 @@ command that inherits the pid is a fresh one.
 (`ah_hang_diag::StallDelivery`): `monitor` publishes as above; `in_band` publishes
 nothing, because the auto-backgrounding takeover already returned the `[AH-ANTI-HALT]`
 block in the command's tool result and a second copy on the queue would be a duplicate.
-Resolving `[anti_halting.process_timeouts] mode` against the agent's capability record,
-the in-band takeover itself and the periodic backoff reminders are M11 of
+The live monitor resolves it per command from `[anti_halting.process_timeouts]`, the
+agent's capability record and whether the command blocks a foreground tool call
+([Agent-Anti-Halting.md § Process Timeout Delivery and Periodic Backoff](Agent-Anti-Halting.md#process-timeout-delivery-and-periodic-backoff)).
+The in-band takeover itself is M11 phase 2 of
 [`milestones/2026-09-26-Agent-Notification-Channel.milestones.org`](../milestones/2026-09-26-Agent-Notification-Channel.milestones.org);
-they plug in by setting that field and by registering their own kind, and change
-nothing here.
+until it lands, a conclusion resolved to `in_band` has reached no one, so the live
+monitor publishes it on the queue instead (`in_band_takeover_fallback`) — nothing is
+dropped.
+
+**Reminders.** While a concluded command stays alive the monitor reminds about it on the
+backoff schedule below: each reminder is a fresh re-diagnosis (its own persisted,
+redacted bundle) published as one `process.timeout` — `trust: substrate`, the same
+command-instance `correlation_id`, a summary of substrate-computed fields only (the pid,
+the session, how long the command has now been running, the category, the level, the
+degradation flag, the reminder's number and the next interval, the bundle's id),
+`follow_up: ah agent evidence show <bundle>` — that **replaces** the standing entry for
+the command (the conclusion, then each previous reminder; § "The sink"), carrying
+`supersedes` and `supersession: replacement`: the stall still holds. A live reader
+gets one line per reminder; a reader attaching late, only the latest; the command's end
+retracts whichever stands. Reminders go to the queue after an `in_band` conclusion too,
+where the first one has nothing to replace.
 
 **Choosing between `ah agent monitor` and auto-backgrounding for process timeouts:**
 While `ah agent monitor` is always bootstrapped at session start as the general
@@ -167,7 +208,9 @@ agent's version-pinned capability model (see
   for that process so a late-attaching reader sees only the latest one, while a
   live stream reader receives bounded $O(\log T)$ reminders until the process
   either finishes or is killed, at which point the standing timeout entry is
-  retracted).
+  retracted). The first reminder follows the conclusion by `initial_timeout`; the
+  conclusion itself comes when the escalation ladder concludes
+  (`[anti_halting.timeouts]`), never earlier.
 - **`auto_background` delivery**: The command shim moves the hung foreground
   process into `BackgroundProcessManager`, detaches the foreground stdout/stderr
   pipe with synthetic exit code `130`, and returns the `[AH-ANTI-HALT]`
@@ -698,6 +741,38 @@ ah agent monitor [--session <id>] [--database <path>] [--since <event-id>] [--fo
 
 `follow_up` is the single most useful field: it names the command that turns the
 event into detail, so a reader does not have to know the observation surface.
+
+Four more fields carry the queue's own semantics (§ "The sink"):
+
+- `correlation_id` — present on an entry that mirrors a condition: the condition's
+  key. A cosmetic refresh of the condition updates that entry in place.
+- `retracted` — always present. `true` on an entry whose condition has since ceased
+  to hold, for a reader that had not reached it yet: skip it rather than act on it.
+- `supersedes` — present on an event that stands in for an earlier line: the earlier
+  line's id.
+- `supersession` — present exactly when `supersedes` is, and says how the line
+  stands in for it:
+  - `"retraction"`: the earlier line's condition no longer holds; there is nothing
+    to act on. Composed by the queue itself, under the reserved
+    `source: agent_harbor:notification_channel` (no producer may publish under it).
+  - `"replacement"`: the earlier line's condition **still holds**, and this line
+    restates it with updated detail — a stalled command's `process.timeout`
+    reminder. Act on this line; the earlier one is stale, the condition is not.
+
+```json
+{"id":44,"ts":"2026-10-18T11:07:22Z","kind":"process.timeout","severity":"warning","source":"executor:builder-02","summary":"…still stuck after 3m…","follow_up":"ah agent evidence show <bundle>","trust":"substrate","correlation_id":"stall:ses_01JD8Z:7","retracted":false,"supersedes":41,"supersession":"replacement"}
+{"id":45,"ts":"2026-10-18T11:09:02Z","kind":"process.timeout","severity":"info","source":"agent_harbor:notification_channel","summary":"retraction: event 44 (process.timeout) no longer applies","trust":"substrate","retracted":false,"supersedes":44,"supersession":"retraction"}
+```
+
+A line carrying `supersedes` without `supersession` (written by a binary that
+predates replacements, when a retraction was the only such line) reads as a
+retraction.
+
+The drain endpoint's notices (§ "The drain endpoint") lean on that rule: a notice
+carries `supersession` only for a replacement, and a retraction keeps the shape it
+had before the field existed. A notice refuses unknown keys, so a hook that
+predates the field (an older `ah` build put in place under a running session)
+would otherwise refuse a whole batch the endpoint has already marked delivered.
 
 ## Lifecycle
 
@@ -1355,7 +1430,10 @@ event is produced.
   every event's header names its trust; a `trust: external` event's header says
   `UNTRUSTED` and that its text is data; every line of its text is prefixed by `|` and a space
   between begin/end lines, so it cannot forge a header, an end marker or a substrate
-  event. For Codex the block is also wrapped in `<external_agent_harbor_notification>`
+  event. A superseding event's header says how it supersedes (§ "The sink"):
+  `replaces event N: the same condition still holds, restated here with updated detail`,
+  or `withdraws event N: its condition no longer holds, no action needed`.
+  For Codex the block is also wrapped in `<external_agent_harbor_notification>`
   — the `<external_…>` shape Codex itself gives untrusted context — with `&`, `<`
   and `>` escaped inside it. Gemini CLI escapes `<`/`>` in hook context itself, which
   would make such a tag indistinguishable from an escaped forgery, so there (and in
@@ -1642,7 +1720,9 @@ or error, a stream cut short, more than one choice, a non-2xx status, or a
 Harbor added it, and that neither the model, the operator nor the model provider
 wrote it. It closes with `[end of Agent Harbor system note ahnote_…]`. Between
 them is the batch, rendered by the renderer the hook uses
-(`ah_domain_types::notification_notice`). Each event's header names its `trust`.
+(`ah_domain_types::notification_notice`). Each event's header names its `trust`,
+and a superseding event's header says whether it replaces the earlier line (the
+condition still holds) or withdraws it (§ "The sink").
 An external event is marked `UNTRUSTED`, and its text is quoted with `|`
 prefixes between begin and end lines. When more events wait, the note says how
 many. Every line of event text is indented, so no event can forge either marker,
@@ -1876,10 +1956,10 @@ organization was read from the request instead of the authenticated context.
 ## Implementation gap
 
 - The TUI (`inject-next-turn`) queue reader, for sessions whose model traffic passes no proxy (M6). The hook-mediated (`native-hook`, M4) and Active Proxy (`proxy-inject`, M5) readers are shipped (§ "Hook-mediated delivery", § "Active Proxy delivery").
-- Class 1 delivery modes: the configurable/capability-gated choice between `ah agent monitor` delivery with backoff reminders and `[AH-ANTI-HALT]` auto-backgrounding (`[anti_halting.process_timeouts]`, M11). Every live conclusion is delivered on the queue today (`StallDelivery::Monitor`); the Anti-Halting Monitor runs in live command execution — the recorder's `CommandTraceBridge`, for `ah agent record`, the direct launchers and the REST executor's sessions (M10, [Agent-Anti-Halting.md § Live command execution](Agent-Anti-Halting.md#live-command-execution-the-monitor-in-the-recorder)).
+- Class 1 `auto_background` delivery: the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result (M11 phase 2). `[anti_halting.process_timeouts]` is resolved per command today — the mode, the agent's capability record, foreground or background — and recorded on each conclusion, and the `monitor` delivery's backoff reminders (`process.timeout`) are shipped; a conclusion resolved to `auto_background` is delivered on the queue until the takeover lands.
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`) and `process.timeout` (its backoff reminders, each replacing the last), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

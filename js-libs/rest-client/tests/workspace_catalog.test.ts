@@ -62,8 +62,8 @@ describe('workspace catalog deletion and configuration', () => {
       workspace,
       fragments: [
         {
-          fragmentName: 'extras',
-          document: { extras: { probe: { enabled: true } } },
+          fragmentName: 'extensions',
+          document: { extensions: { probe: { enabled: true } } },
           enforced: [],
         },
       ],
@@ -80,9 +80,9 @@ describe('workspace catalog deletion and configuration', () => {
       sessionId: 'session-1',
       teamId: 'team-1',
       workspaceId: ID,
-      document: { extras: { probe: { enabled: true } } },
-      origins: { 'extras.probe.enabled': 'db-workspace' },
-      fragments: { 'extras.probe.enabled': 'extras' },
+      document: { extensions: { probe: { enabled: true } } },
+      origins: { 'extensions.probe.enabled': 'db-workspace' },
+      fragments: { 'extensions.probe.enabled': 'extensions' },
     };
     const fetchMock = vi.fn(async () => jsonResponse(body));
     const response = await makeClient(fetchMock).getSessionConfiguration('session-1');

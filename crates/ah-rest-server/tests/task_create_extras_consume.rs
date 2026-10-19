@@ -7,7 +7,7 @@
 //! `verify_task_create_consumes_structured_extras_and_roles` drives the server
 //! consumption seam (`ah_rest_server::extras_consume::consume_task_extras`) with:
 //!
-//! - an org `extras` fragment enabling `alpha` + `zeta`, and pinning `beta`
+//! - an org `extensions` fragment enabling `alpha` + `zeta`, and pinning `beta`
 //!   DISABLED (EX16 fail-safe),
 //! - a structured `with` carrying a per-task `options` override on `delta`,
 //! - a `without` removing `zeta`, and
@@ -38,6 +38,7 @@ static ORG_SCOPE: std::sync::LazyLock<ah_local_db::SessionConfigScope> =
         org_id: ORG.to_string(),
         team_id: None,
         workspace_uid: None,
+        repo_key: None,
     });
 
 /// Write a plain skill-only Extra `name` into the store root.
@@ -112,12 +113,12 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
     write_plain_extra(&store_root, "beta"); // present but disabled by the fragment
     write_plain_extra(&store_root, "zeta"); // enabled by the fragment, removed by `without`
 
-    // Seed the org `extras` fragment: alpha + zeta enabled, beta enabled but
+    // Seed the org `extensions` fragment: alpha + zeta enabled, beta enabled but
     // pinned DISABLED (EX16 fail-safe).
     let db = Database::open_in_memory().await.expect("db");
     let store_fragments = ConfigFragmentsStore::new(db.pool());
     let document = serde_json::json!({
-        "extras": {
+        "extensions": {
             "alpha": { "enabled": true },
             "zeta": { "enabled": true },
             "beta": { "enabled": true, "disabled": true },
@@ -131,7 +132,7 @@ async fn verify_task_create_consumes_structured_extras_and_roles() {
                 scope_key: String::new(),
                 fragment_name: ah_extras::fragment::FRAGMENT_NAME.to_string(),
                 document,
-                enforced: vec!["extras.beta.disabled".to_string()],
+                enforced: vec!["extensions.beta.disabled".to_string()],
                 updated_by: None,
             },
         )

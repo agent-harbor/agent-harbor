@@ -574,6 +574,30 @@ impl AgentExecutor for GrokAgent {
         );
 
         let grok_home = Self::prepare_session_grok_home_for_launch(&config).await?;
+        // A resumed launch continues the session its fork seeded: carry it to
+        // where `grok --resume <id>` looks, in the GROK_HOME and working
+        // directory of this launch (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            // `apply_common_env` sets GROK_HOME, and only this launch's own
+            // `env_vars` (applied after it) can name another.
+            let effective_grok_home = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "GROK_HOME")
+                .map(|(_, value)| PathBuf::from(value))
+                .unwrap_or_else(|| grok_home.clone());
+            let carried = crate::resumed_session::carry_grok_session(
+                source,
+                &effective_grok_home,
+                &config.working_dir,
+            )?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Grok session into its home"
+            );
+        }
         let non_interactive = config.output_config.non_interactive || !config.interactive;
         let acp_stdio = Self::uses_acp_stdio(&config);
 
@@ -889,6 +913,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 

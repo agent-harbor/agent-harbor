@@ -97,6 +97,7 @@ pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
     "AH_DAEMON_DB_PATH",
     "AH_SOCKET_DIR",
     "AH_TASK_MANAGER_DIRECT_SOCKET",
+    crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
     "AH_TASK_MANAGER_PIPE",
     "AH_TASK_MANAGER_SOCKET",
 ];
@@ -250,6 +251,34 @@ pub fn qwen_project_dir_name(project_path: &Path) -> String {
         .to_string_lossy()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Grok Build's per-project directory name for `project_path`
+/// (`$GROK_HOME/sessions/<name>/<session-id>/`): the absolute path,
+/// percent-encoded byte by byte outside the URL-unreserved set, so `/` becomes
+/// `%2F` (docs/research/Grok-Session-File-Format.md, "CWD encoding"). A
+/// relative path is taken against the process working directory.
+pub fn grok_project_dir_name(project_path: &Path) -> String {
+    let absolute = if project_path.is_absolute() {
+        project_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(project_path)
+    };
+
+    absolute
+        .to_string_lossy()
+        .as_bytes()
+        .iter()
+        .map(|byte| match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (*byte as char).to_string()
+            }
+            b'/' => "%2F".to_string(),
+            other => format!("%{other:02X}"),
+        })
         .collect()
 }
 

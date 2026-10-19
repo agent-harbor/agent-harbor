@@ -104,7 +104,7 @@ impl Default for FragmentDocument {
     fn default() -> Self {
         Self {
             document: J::Object(Map::from_iter([(
-                "extras".to_string(),
+                "extensions".to_string(),
                 J::Object(Map::new()),
             )])),
             enforced: Vec::new(),
@@ -164,7 +164,7 @@ pub struct LoadedFragment {
     pub fragment: FragmentDocument,
 }
 
-/// Durable home of one trusted scope's `extras` fragment.
+/// Durable home of one trusted scope's `extensions` fragment.
 ///
 /// `commit` MUST replace the whole document atomically **and** MUST refuse the
 /// write when the store's current generation is not `expected`. The
@@ -247,12 +247,21 @@ impl FileFragmentStore {
     fn read_unlocked(&self) -> Result<LoadedFragment, InstallError> {
         match std::fs::read(&self.path) {
             Ok(bytes) => {
-                let stored: StoredFragment = serde_json::from_slice(&bytes).map_err(|error| {
-                    InstallError::Fragment(format!(
-                        "malformed extras fragment at {}: {error}",
-                        self.path.display()
-                    ))
-                })?;
+                let mut stored: StoredFragment =
+                    serde_json::from_slice(&bytes).map_err(|error| {
+                        InstallError::Fragment(format!(
+                            "malformed extensions fragment at {}: {error}",
+                            self.path.display()
+                        ))
+                    })?;
+                // A store written before the `extras` → `extensions` rename
+                // (Enabled-Practices EP1) is read in the current spelling; the
+                // next commit persists it so, at the same generation rules.
+                let fragment = &mut stored.fragment;
+                crate::fragment::migrate_legacy_document(
+                    &mut fragment.document,
+                    &mut fragment.enforced,
+                );
                 Ok(LoadedFragment {
                     generation: stored.generation,
                     fragment: stored.fragment,
@@ -839,7 +848,7 @@ pub fn pending_installs(store_root: &Path) -> Result<Vec<PendingEntry>, InstallE
 /// | `had_previous && !B && !L` | not reachable; the previous tree is gone | **unresolved**: retained, nothing is committed |
 /// | journal unparseable | a torn journal write, or an older build | **quarantined** and reported; the sweep continues |
 ///
-/// A roll-forward re-applies **only this transaction's own `extras.<name>`
+/// A roll-forward re-applies **only this transaction's own `extensions.<name>`
 /// subtree and pins** onto the fragment as it stands now, under a
 /// compare-and-swap. Replaying the whole captured document would clobber every
 /// unrelated change committed between the crash and the sweep.
@@ -961,7 +970,7 @@ fn staging_rename_landed(journal: &PendingInstall) -> bool {
 ///
 /// Committing the whole document the crashed install captured would erase every
 /// unrelated change made between the crash and the sweep, so only
-/// `extras.<name>` and the pins this transaction introduced are replayed. That
+/// `extensions.<name>` and the pins this transaction introduced are replayed. That
 /// is idempotent: replaying it after it already landed reproduces byte-identical
 /// content.
 fn roll_forward(journal: &PendingInstall, fragment: &dyn FragmentStore) -> Result<(), String> {
@@ -982,24 +991,24 @@ fn roll_forward(journal: &PendingInstall, fragment: &dyn FragmentStore) -> Resul
     Err(conflict.unwrap_or_else(|| "fragment generation kept moving".to_string()))
 }
 
-/// `current`, with this journal's `extras.<name>` subtree and pins applied.
+/// `current`, with this journal's `extensions.<name>` subtree and pins applied.
 fn replay_onto(current: &FragmentDocument, journal: &PendingInstall) -> FragmentDocument {
     let mut next = current.clone();
     let intended = journal
         .fragment
         .document
-        .get("extras")
+        .get("extensions")
         .and_then(|extras| extras.get(&journal.extra))
         .cloned();
     let extras = next
         .document
         .as_object_mut()
-        .map(|root| root.entry("extras".to_string()).or_insert_with(|| J::Object(Map::new())))
+        .map(|root| root.entry("extensions".to_string()).or_insert_with(|| J::Object(Map::new())))
         .and_then(|extras| extras.as_object_mut());
     if let (Some(extras), Some(intended)) = (extras, intended) {
         extras.insert(journal.extra.clone(), intended);
     }
-    let prefix = format!("extras.{}.", journal.extra);
+    let prefix = format!("extensions.{}.", journal.extra);
     for key in &journal.fragment.enforced {
         if key.starts_with(&prefix) && !next.enforced.iter().any(|existing| existing == key) {
             next.enforced.push(key.clone());
@@ -1109,8 +1118,18 @@ impl PendingInstall {
                 ));
             }
         };
-        match serde_json::from_slice(&bytes) {
-            Ok(journal) => JournalRead::Readable(Box::new(journal)),
+        match serde_json::from_slice::<PendingInstall>(&bytes) {
+            Ok(mut journal) => {
+                // A journal written before the `extras` → `extensions` rename
+                // (Enabled-Practices EP1) intends the legacy spelling; roll it
+                // forward in the current one.
+                let fragment = &mut journal.fragment;
+                crate::fragment::migrate_legacy_document(
+                    &mut fragment.document,
+                    &mut fragment.enforced,
+                );
+                JournalRead::Readable(Box::new(journal))
+            }
             Err(error) => JournalRead::Corrupt(format!(
                 "malformed install journal {}: {error}",
                 path.display()
@@ -1255,7 +1274,7 @@ pub enum InstallError {
 pub fn installed_part_states(document: &J, extra: &str) -> BTreeMap<PartKey, PartGrantState> {
     let mut states = BTreeMap::new();
     let Some(parts) = document
-        .get("extras")
+        .get("extensions")
         .and_then(|e| e.get(extra))
         .and_then(|e| e.get(crate::grants::PARTS_KEY))
         .and_then(|e| e.as_object())
@@ -1287,7 +1306,7 @@ pub fn installed_part_states(document: &J, extra: &str) -> BTreeMap<PartKey, Par
 pub fn installed_effective_atoms(document: &J, extra: &str) -> BTreeSet<String> {
     let mut atoms = BTreeSet::new();
     let Some(parts) = document
-        .get("extras")
+        .get("extensions")
         .and_then(|e| e.get(extra))
         .and_then(|e| e.get(crate::grants::PARTS_KEY))
         .and_then(|e| e.as_object())

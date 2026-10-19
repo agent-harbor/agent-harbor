@@ -165,14 +165,40 @@ def main(just: str) -> None:
         for failure in ("failure", "cancelled", "skipped")
         for j in range(len(needs))
     ]
-    for results in outcomes:
-        script = aggregate_step["run"]
-        for need, value in zip(needs, results):
-            script = script.replace(f"${{{{ needs.{need}.result }}}}", value)
-        require("${{" not in script, "aggregate reads a dependency this contract does not simulate")
-        result = run_shell(script)
-        require((result.returncode == 0) == all(v == "success" for v in results), f"aggregate masked {'/'.join(results)}")
-    print(f"parsed workflow and Just coverage checks passed; real Unix matrix and {len(outcomes)} aggregate outcomes verified")
+    # `commercial-platform-pg` carries an `if` that keeps it off pushes to
+    # `agents`, so on a push it legitimately reports `skipped` and the
+    # aggregate must accept that -- while a `failure` or `cancelled` stays red
+    # on every event, and on every other event the leg must actually have run.
+    # The aggregate reads `github.event_name` to tell those apart, so simulate
+    # it here rather than requiring the script not to mention it: asserting
+    # the shape of the script is weaker than asserting what it decides.
+    def aggregate_passes(by_need: dict[str, str], event: str) -> bool:
+        if by_need["test"] != "success":
+            return False
+        if by_need["sandbox-isolation"] != "success":
+            return False
+        platform = by_need["commercial-platform-pg"]
+        if event == "push":
+            return platform in ("success", "skipped")
+        return platform == "success"
+
+    events = ("push", "pull_request")
+    checked = 0
+    for event in events:
+        for results in outcomes:
+            script = aggregate_step["run"]
+            for need, value in zip(needs, results):
+                script = script.replace(f"${{{{ needs.{need}.result }}}}", value)
+            script = script.replace("${{ github.event_name }}", event)
+            require("${{" not in script, "aggregate reads a dependency this contract does not simulate")
+            result = run_shell(script)
+            expected = aggregate_passes(dict(zip(needs, results)), event)
+            require(
+                (result.returncode == 0) == expected,
+                f"aggregate on {event} got {'/'.join(results)} wrong",
+            )
+            checked += 1
+    print(f"parsed workflow and Just coverage checks passed; real Unix matrix and {checked} aggregate outcomes verified")
 
 
 if __name__ == "__main__":

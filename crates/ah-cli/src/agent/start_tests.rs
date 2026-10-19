@@ -6682,6 +6682,7 @@ async fn test_mcp_config_tilde_expansion() {
         home_isolation: HomeIsolationMode::Isolated,
         cwd: None,
         collect_output_files: Vec::new(),
+        resume_session_file: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -6811,6 +6812,7 @@ async fn test_mcp_config_absolute_path() {
         home_isolation: HomeIsolationMode::Isolated,
         cwd: None,
         collect_output_files: Vec::new(),
+        resume_session_file: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,
@@ -7498,6 +7500,241 @@ fn acp_socket_forwarding_requires_direct_socket_opt_in() {
     assert!(
         !should_use_acp_socket_forwarding(AgentSoftware::Acp, false, false),
         "ACP launches without a task-manager socket can use the normal exec path"
+    );
+}
+
+/// A recorded ACP launch gets the direct task-manager route only for the
+/// daemon's own socket — including one that does not exist yet (a cold daemon
+/// the recorder is still spawning) or that is spelled through another path —
+/// and never for another owner's socket such as the ephemeral one a local
+/// `ah task create` removes when it exits.
+///
+/// Before the fix every recorded ACP launch got the route, so the local
+/// `ah task create` case below asserted `false` and failed.
+///
+/// @tag acp
+/// @tag recorder
+#[cfg(unix)]
+#[test]
+fn recorded_acp_direct_route_targets_only_the_daemon_task_manager_socket() {
+    let log = create_test_log("recorded-acp-direct-route");
+    let sockets = tempfile::tempdir().expect("socket dir");
+    let daemon = sockets.path().join("task-manager.sock");
+    let advertised = sockets.path().join("custom-daemon.sock");
+    let local_task_create = sockets.path().join(format!("tm-{}-0.sock", std::process::id()));
+    let alias = tempfile::tempdir().expect("alias dir");
+    let aliased_dir = alias.path().join("sockets-link");
+    std::os::unix::fs::symlink(sockets.path(), &aliased_dir).expect("symlink the socket dir");
+    let candidates = vec![daemon.clone(), advertised.clone()];
+    let decide = |agent, from_recorder, socket: Option<&Path>| {
+        let decision =
+            recorded_acp_requests_direct_route(agent, from_recorder, socket, &candidates);
+        std::fs::write(
+            &log,
+            format!(
+                "{}{agent:?} from_recorder={from_recorder} socket={socket:?} -> {decision}\n",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            ),
+        )
+        .expect("write the test log");
+        decision
+    };
+
+    assert!(
+        !daemon.exists(),
+        "the daemon socket is not bound yet, as on a cold start"
+    );
+    assert!(
+        decide(AgentSoftware::Acp, true, Some(&daemon)),
+        "the daemon's default socket gets the route even before it exists; log: {}",
+        log.display()
+    );
+    assert!(
+        decide(AgentSoftware::Acp, true, Some(&advertised)),
+        "a socket the daemon's PID file advertises gets the route; log: {}",
+        log.display()
+    );
+    assert!(
+        decide(
+            AgentSoftware::Acp,
+            true,
+            Some(&aliased_dir.join("task-manager.sock"))
+        ),
+        "another spelling of the daemon's socket is the same socket; log: {}",
+        log.display()
+    );
+    assert!(
+        !decide(AgentSoftware::Acp, true, Some(&local_task_create)),
+        "a local `ah task create` socket is not the daemon's and must keep the daemon-client \
+         route; log: {}",
+        log.display()
+    );
+    assert!(
+        !decide(AgentSoftware::Acp, false, Some(&daemon)),
+        "a socket the launch was given itself, not by a recorder, is not a recorded route"
+    );
+    assert!(
+        !decide(AgentSoftware::Claude, true, Some(&daemon)),
+        "only the Harbor ACP wrapper consumes the route"
+    );
+    assert!(!decide(AgentSoftware::Acp, true, None));
+}
+
+/// The event route a recorded ACP launch reports — and applies — is the one
+/// it gets: a caller's explicit direct route stays direct (the REST executor
+/// owns that socket, so no daemon is named), only a launch adding the route
+/// names the daemon owning it, and only a socket that is not the daemon's
+/// keeps the daemon-client route.
+///
+/// Before this distinction the launch logged "keeps the daemon-client event
+/// route" for a REST-executor launch whose route stayed direct.
+///
+/// @tag acp
+/// @tag recorder
+#[test]
+fn recorded_acp_event_route_reports_an_explicit_direct_route_as_direct() {
+    let log = create_test_log("recorded-acp-event-route");
+    let pid_file = PathBuf::from("/run/ah/server.pid");
+    let routes = [(true, false), (true, true), (false, true), (false, false)].map(
+        |(caller_requested, adds_route)| {
+            let route = recorded_acp_event_route(caller_requested, adds_route, pid_file.clone());
+            format!("caller_requested={caller_requested} adds_route={adds_route} -> {route:?}")
+        },
+    );
+    std::fs::write(&log, routes.join("\n")).expect("write the test log");
+
+    for caller_requested_and_daemon_socket in [false, true] {
+        assert_eq!(
+            recorded_acp_event_route(true, caller_requested_and_daemon_socket, pid_file.clone()),
+            RecordedAcpEventRoute::DirectAsRequested,
+            "a caller's direct route is neither replaced nor reported as daemon-client; log: {}",
+            log.display()
+        );
+    }
+    assert_eq!(
+        recorded_acp_event_route(false, true, pid_file.clone()),
+        RecordedAcpEventRoute::DirectToDaemon {
+            daemon_pid_file: pid_file.clone()
+        },
+        "log: {}",
+        log.display()
+    );
+    assert_eq!(
+        recorded_acp_event_route(false, false, pid_file),
+        RecordedAcpEventRoute::DaemonClient,
+        "log: {}",
+        log.display()
+    );
+}
+
+/// The daemon sockets a recorded ACP launch weighs come from the daemon that
+/// will serve it: a running daemon that published its PID file owns only the
+/// socket it advertises, while with no daemon, a stale PID file or a daemon
+/// that has not published yet the recorder's cold-start socket is the one.
+///
+/// A recorder handed the default socket while a running daemon publishes a
+/// custom one therefore keeps the daemon-client route, as before the direct
+/// route existed. Before this distinction the default socket was always a
+/// candidate, so that launch got a direct route to a socket nobody binds and
+/// failed at once; the first assertion failed on that code.
+///
+/// @tag acp
+/// @tag recorder
+#[cfg(unix)]
+#[tokio::test]
+async fn recorded_acp_daemon_sockets_follow_the_daemon_that_serves_the_launch() {
+    let log = create_test_log("recorded-acp-daemon-sockets");
+    let dir = tempfile::tempdir().expect("daemon directory");
+    let pid_file = dir.path().join("server.pid");
+    let cold_start = dir.path().join("task-manager.sock");
+    let custom = dir.path().join("custom-daemon.sock");
+    let published = |pid: u32| ah_server::pidfile::DaemonPidFile {
+        pid,
+        version: "test".into(),
+        started_at: "now".into(),
+        control_sock: dir.path().join("control.sock"),
+        rest: None,
+        fleet: None,
+        acp_sock: None,
+        task_manager_sock: Some(custom.clone()),
+    };
+    let observe = |label: &str| {
+        let candidates = daemon_task_manager_socket_candidates(&pid_file, cold_start.clone());
+        let direct_for_cold_start = recorded_acp_requests_direct_route(
+            AgentSoftware::Acp,
+            true,
+            Some(&cold_start),
+            &candidates,
+        );
+        let direct_for_custom = recorded_acp_requests_direct_route(
+            AgentSoftware::Acp,
+            true,
+            Some(&custom),
+            &candidates,
+        );
+        std::fs::write(
+            &log,
+            format!(
+                "{}{label}: candidates={candidates:?} direct(cold_start)={direct_for_cold_start} \
+                 direct(custom)={direct_for_custom}\n",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            ),
+        )
+        .expect("write the test log");
+        (direct_for_cold_start, direct_for_custom)
+    };
+
+    // A running daemon (it holds its instance lock) published a custom socket.
+    let daemon = ah_server::pidfile::acquire_instance_lock(
+        &pid_file,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("take the daemon instance lock")
+    .expect("no other daemon holds it");
+    ah_server::pidfile::write_pid_file_atomic(&pid_file, &published(std::process::id()))
+        .expect("publish the PID file");
+    assert_eq!(
+        observe("running daemon on a custom socket"),
+        (false, true),
+        "the running daemon owns only the socket it publishes: a recorder handed the default \
+         socket keeps the daemon-client route; log: {}",
+        log.display()
+    );
+
+    // The same PID file once its daemon is gone: the recorder spawns a fresh
+    // daemon, which binds the cold-start socket.
+    drop(daemon);
+    assert_eq!(
+        observe("stale PID file"),
+        (true, false),
+        "a stale PID file's socket belongs to no daemon; log: {}",
+        log.display()
+    );
+
+    // No daemon and no PID file: a cold start.
+    std::fs::remove_file(&pid_file).expect("remove the PID file");
+    assert_eq!(
+        observe("cold start"),
+        (true, false),
+        "log: {}",
+        log.display()
+    );
+
+    // A daemon that is starting and has not published yet is taken to bind
+    // the cold-start socket the recorder spawned it with.
+    let _starting = ah_server::pidfile::acquire_instance_lock(
+        &pid_file,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    )
+    .await
+    .expect("take the daemon instance lock")
+    .expect("no other daemon holds it");
+    assert_eq!(
+        observe("starting daemon"),
+        (true, false),
+        "log: {}",
+        log.display()
     );
 }
 
@@ -9653,6 +9890,7 @@ fn vm_orch_test_args(
         home_isolation: HomeIsolationMode::Isolated,
         cwd: None,
         collect_output_files: Vec::new(),
+        resume_session_file: None,
         acp_agent_cmd: None,
         from_snapshot: None,
         starting_point: None,

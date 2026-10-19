@@ -624,10 +624,24 @@ struct SeededBranchSession {
     /// For a replay fallback, the prompt that replays the parent's user turns
     /// and then the injected message into the fresh child agent.
     replay_prompt: Option<String>,
+    /// For a resume, the native session the child resumes, with the injected
+    /// message as the turn it takes (`crate::branch_resume`).
+    resume: Option<crate::branch_resume::BranchResume>,
 }
 
+/// Fork the parent's history into the child's workspace for the child's
+/// agent (`specs/Agent-Time-Travel.md`, "Restarting the agent from a
+/// SessionMoment").
+///
+/// An agent that resumes gets the history written as its native session and
+/// is launched in resume mode over it, with the injected message as its
+/// launch prompt (not a turn in the file, which it would not act on). An agent
+/// that cannot resume, or one launched through an ACP adapter (whose launch
+/// has no native resume arguments), is launched fresh with the parent's user
+/// turns and then the injected message replayed as its prompt.
 async fn seed_native_session_for_branch(
     parent: &InternalSession,
+    child_agent: &AgentChoice,
     snapshot: &SnapshotMetadata,
     workspace_path: &FsPath,
     injected_message: &str,
@@ -635,7 +649,7 @@ async fn seed_native_session_for_branch(
     let Some(timeline) = parent.observed_timeline.as_ref() else {
         return Ok(None);
     };
-    let Some(agent_type) = native_fork_agent_type(&parent.session.agent) else {
+    let Some(agent_type) = native_fork_agent_type(child_agent) else {
         return Ok(None);
     };
 
@@ -668,8 +682,33 @@ async fn seed_native_session_for_branch(
             ))
         })?;
 
+    if forked.restore_method == ah_core::RestoreMethod::Resume
+        && child_agent.acp_stdio_launch_command.is_some()
+    {
+        let warning = format!(
+            "{} is launched through an ACP adapter, which cannot resume a restored native \
+             session; falling back to prompt replay, which reconstructs the conversation context \
+             only approximately",
+            forked.launch_config.agent_type.display_name()
+        );
+        tracing::warn!("{warning}");
+        let turns = ah_core::replay_turns(
+            timeline,
+            forked.fork_event_index,
+            &[injected_message.to_string()],
+        );
+        return Ok(Some(SeededBranchSession {
+            replay_prompt: Some(turns.join("\n\n")),
+            session_file_path: forked.session_file_path,
+            restore_method: ah_core::RestoreMethod::Replay,
+            restore_warning: Some(warning),
+            resume: None,
+        }));
+    }
+
     Ok(Some(SeededBranchSession {
         replay_prompt: forked.launch_config.replay_prompt(),
+        resume: crate::branch_resume::BranchResume::from_launch_config(&forked.launch_config),
         session_file_path: forked.session_file_path,
         restore_method: forked.restore_method,
         restore_warning: forked.restore_warning,
@@ -4405,8 +4444,27 @@ async fn create_session_branch_from_request(
         .clone()
         .unwrap_or_else(|| parent.session.task.prompt.clone());
 
+    // The ENVELOPE decides these two, and only for a branch admitted as work.
+    // A human timeline fork continues the timeline it forked — its parent's
+    // labels and its parent's agent — which is what forking a timeline means.
+    //
+    // Neither inherits the parent's `ah.workspace.*`: the child works in its
+    // own materialised copy, and the parent's record — path, provisioning
+    // state, cleanup token — would make the child advertise (and release) the
+    // parent's tree. See `crate::sub_session_workspace::inherited_by_branch`.
+    let mut child_labels =
+        envelope.as_ref().map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
+            crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
+        });
+    let child_agent = envelope
+        .as_ref()
+        .map(|envelope| envelope.agent.clone())
+        .unwrap_or_else(|| parent.session.agent.clone());
+
+    // The parent's history is seeded for the agent the child runs.
     let seeded_native_session =
-        seed_native_session_for_branch(&parent, &snapshot, &workspace_path, &prompt).await?;
+        seed_native_session_for_branch(&parent, &child_agent, &snapshot, &workspace_path, &prompt)
+            .await?;
     if let Some(seeded) = seeded_native_session.as_ref() {
         tracing::info!(
             parent_session_id = %parent_session_id,
@@ -4420,6 +4478,16 @@ async fn create_session_branch_from_request(
     // the parent's user turns, then the injected message, replayed as its
     // prompt; the branch records that (`contextReconstruction: "replay"`) and
     // the warning (`specs/Agent-Time-Travel.md`).
+    // A child that resumes runs in place in the workspace its native session
+    // was written to (re-provisioning a copy would leave the session behind,
+    // and the branch's AgentHarborFS branch is bound to this workspace), and
+    // records the session it resumes for the executor.
+    let mut child_snapshot_provider = parent.session.workspace.snapshot_provider.clone();
+    if let Some(resume) = seeded_native_session.as_ref().and_then(|seeded| seeded.resume.as_ref()) {
+        let (key, value) = resume.to_label();
+        child_labels.insert(key, value);
+        child_snapshot_provider = "in_place".to_string();
+    }
     let (context_reconstruction, context_reconstruction_warning, context_reconstruction_events) =
         match seeded_native_session {
             Some(SeededBranchSession {
@@ -4441,23 +4509,6 @@ async fn create_session_branch_from_request(
             _ => (None, None, Vec::new()),
         };
 
-    // The ENVELOPE decides these two, and only for a branch admitted as work.
-    // A human timeline fork continues the timeline it forked — its parent's
-    // labels and its parent's agent — which is what forking a timeline means.
-    //
-    // Neither inherits the parent's `ah.workspace.*`: the child works in its
-    // own materialised copy, and the parent's record — path, provisioning
-    // state, cleanup token — would make the child advertise (and release) the
-    // parent's tree. See `crate::sub_session_workspace::inherited_by_branch`.
-    let child_labels =
-        envelope.as_ref().map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
-            crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
-        });
-    let child_agent = envelope
-        .as_ref()
-        .map(|envelope| envelope.agent.clone())
-        .unwrap_or_else(|| parent.session.agent.clone());
-
     let child_session = Session {
         id: child_session_id.clone(),
         org_id: parent.session.org_id.clone(),
@@ -4470,7 +4521,7 @@ async fn create_session_branch_from_request(
         agent: child_agent,
         runtime: parent.session.runtime.clone(),
         workspace: WorkspaceInfo {
-            snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
+            snapshot_provider: child_snapshot_provider,
             snapshot_preference: parent.session.workspace.snapshot_preference.clone(),
             mount_path: workspace_mount.clone(),
             host: parent.session.workspace.host.clone(),
@@ -12331,6 +12382,7 @@ mod tests {
 
         let seeded_path = seed_native_session_for_branch(
             &parent,
+            &parent.session.agent,
             &snapshot,
             &workspace_path,
             "Continue from here.",

@@ -926,17 +926,17 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         writeln!(log, "fragment={}", serde_json::to_string_pretty(&document)?)?;
         assert_eq!(installed_part_states(&document, MIXED), honest);
         assert_eq!(
-            document["extras"][MIXED]["installed"]["revision"],
+            document["extensions"][MIXED]["installed"]["revision"],
             json!(v1.revision())
         );
         assert_eq!(
-            document["extras"][MIXED]["installed"]["publisher"],
+            document["extensions"][MIXED]["installed"]["publisher"],
             json!("figma-labs")
         );
         for pin in [
-            format!("extras.{MIXED}.grants"),
-            format!("extras.{MIXED}.parts"),
-            format!("extras.{MIXED}.installed"),
+            format!("extensions.{MIXED}.grants"),
+            format!("extensions.{MIXED}.parts"),
+            format!("extensions.{MIXED}.installed"),
         ] {
             assert!(persisted.enforced.contains(&pin), "missing pin {pin}");
         }
@@ -997,12 +997,12 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
             "installed",
             "parts",
         ] {
-            let value = document["extras"][MIXED][key].clone();
+            let value = document["extensions"][MIXED][key].clone();
             assert!(
                 !value.is_null(),
                 "fixture must exercise a real '{key}' value"
             );
-            let attempt = json!({ "extras": { MIXED: { key: value } } });
+            let attempt = json!({ "extensions": { MIXED: { key: value } } });
             assert_eq!(
                 RepositoryNarrowing::from_document(&attempt, MIXED).unwrap_err(),
                 GrantError::RepositoryCannotApprove { key: key.into() },
@@ -1024,7 +1024,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
         );
         // Positive control: a narrowing-only repository document is accepted.
         let repo_document = json!({
-            "extras": {
+            "extensions": {
                 MIXED: {
                     "enabled": true,
                     "deny-capabilities": [secret_use],
@@ -1189,7 +1189,7 @@ fn install_approval_is_per_part_and_repo_cannot_grant() {
             "the installed tree must be exactly one artifact's bytes"
         );
         assert_eq!(
-            fragment.load()?.fragment.document["extras"][MIXED]["installed"]["revision"],
+            fragment.load()?.fragment.document["extensions"][MIXED]["installed"]["revision"],
             json!(v2.revision())
         );
 
@@ -1296,10 +1296,10 @@ fn journal_named(
 }
 
 /// The fragment a crashed transaction *intended* to commit: a complete
-/// `extras.<name>` record — installed revision, grants and per-part states.
+/// `extensions.<name>` record — installed revision, grants and per-part states.
 ///
 /// Roll-back fixtures must carry one of these rather than
-/// [`FragmentDocument::default`]. A default document has no `extras.<name>`
+/// [`FragmentDocument::default`]. A default document has no `extensions.<name>`
 /// subtree at all, so a recovery that wrongly committed on the roll-back path
 /// would apply nothing and stay invisible in the stored content; `seed` makes
 /// the intended revision differ from anything the suite has committed, so a
@@ -1307,7 +1307,7 @@ fn journal_named(
 fn uncommitted_intent(name: &str, seed: &str) -> FragmentDocument {
     FragmentDocument {
         document: json!({
-            "extras": {
+            "extensions": {
                 name: {
                     "installed": { "revision": seed.repeat(64) },
                     "grants": { "mcp_server": { "srv": { "approved": [] } } },
@@ -1315,7 +1315,7 @@ fn uncommitted_intent(name: &str, seed: &str) -> FragmentDocument {
                 }
             }
         }),
-        enforced: vec![format!("extras.{name}.installed")],
+        enforced: vec![format!("extensions.{name}.installed")],
     }
 }
 
@@ -1339,9 +1339,9 @@ fn interrupted_install_transactions_are_recovered_deterministically() {
         fs::write(backup.join("marker"), "previous")?;
         let intended = FragmentDocument {
             document: json!({
-                "extras": { MIXED: { "installed": { "revision": "a".repeat(64) } } }
+                "extensions": { MIXED: { "installed": { "revision": "a".repeat(64) } } }
             }),
-            enforced: vec![format!("extras.{MIXED}.installed")],
+            enforced: vec![format!("extensions.{MIXED}.installed")],
         };
         let forward = journal_for(
             &live,
@@ -1609,7 +1609,7 @@ fn a_rolled_back_transaction_commits_nothing_for_a_tree_that_never_became_live()
         // A committed document holding only an UNRELATED Extra, so "unchanged"
         // is a real observation and `extras.victim` is unambiguously new.
         let committed = FragmentDocument {
-            document: json!({ "extras": { "unrelated": { "enabled": true } } }),
+            document: json!({ "extensions": { "unrelated": { "enabled": true } } }),
             enforced: Vec::new(),
         };
         fragment.commit(fragment.load()?.generation, &committed)?;
@@ -1651,7 +1651,7 @@ fn a_rolled_back_transaction_commits_nothing_for_a_tree_that_never_became_live()
             serde_json::to_string(&after.fragment.document)?
         )?;
         assert!(
-            after.fragment.document["extras"].get(VICTIM).is_none(),
+            after.fragment.document["extensions"].get(VICTIM).is_none(),
             "GRANT WITHOUT INSTALL: recovery committed a subtree for a tree that never became \
              live: {}",
             after.fragment.document
@@ -1776,7 +1776,7 @@ fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
             "the journal must name the exact tree this transaction installs"
         );
         assert_eq!(
-            journal.fragment.document["extras"][MIXED]["installed"]["revision"],
+            journal.fragment.document["extensions"][MIXED]["installed"]["revision"],
             json!(v1.revision()),
             "the journal must carry the fragment the transaction intended to commit"
         );
@@ -1823,7 +1823,7 @@ fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
             serde_json::to_string_pretty(&recovered.fragment)?
         )?;
         assert_eq!(
-            recovered.fragment.document["extras"][MIXED]["installed"]["revision"],
+            recovered.fragment.document["extensions"][MIXED]["installed"]["revision"],
             json!(v1.revision()),
             "the installed record the crash lost must be present after recovery"
         );
@@ -1833,9 +1833,9 @@ fn a_first_install_crash_before_the_fragment_commit_rolls_forward() {
             "every part's resolved state must be recorded, not just the revision"
         );
         for pin in [
-            format!("extras.{MIXED}.grants"),
-            format!("extras.{MIXED}.parts"),
-            format!("extras.{MIXED}.installed"),
+            format!("extensions.{MIXED}.grants"),
+            format!("extensions.{MIXED}.parts"),
+            format!("extensions.{MIXED}.installed"),
         ] {
             assert!(
                 recovered.fragment.enforced.contains(&pin),
@@ -2330,7 +2330,7 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
         let start = fragment.load()?;
         assert_eq!(start.generation, FragmentGeneration::INITIAL);
         let first = FragmentDocument {
-            document: json!({ "extras": { "a": { "enabled": true } } }),
+            document: json!({ "extensions": { "a": { "enabled": true } } }),
             enforced: Vec::new(),
         };
         fragment.commit(start.generation, &first)?;
@@ -2339,7 +2339,7 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
             FragmentGeneration::INITIAL.next()
         );
         let second = FragmentDocument {
-            document: json!({ "extras": { "b": { "enabled": true } } }),
+            document: json!({ "extensions": { "b": { "enabled": true } } }),
             enforced: Vec::new(),
         };
         let conflict = fragment.commit(start.generation, &second).unwrap_err();
@@ -2377,7 +2377,7 @@ fn a_concurrent_fragment_commit_is_refused_instead_of_erasing_another_install() 
         })?;
         let committed = fragment.load()?;
         assert_eq!(
-            committed.fragment.document["extras"][MIXED]["installed"]["revision"],
+            committed.fragment.document["extensions"][MIXED]["installed"]["revision"],
             json!(v1.revision())
         );
 
@@ -2541,7 +2541,7 @@ fn an_administrator_ceiling_can_outlive_a_revision_while_an_owner_approval_canno
 
         // ---- And the same refusal applies at the parse boundary, while an
         //      administrator layer reads the wildcard back faithfully.
-        let mut document = json!({ "extras": {} });
+        let mut document = json!({ "extensions": {} });
         let mut enforced = Vec::new();
         ceiling.write_into(&mut document, &mut enforced, "corrections");
         let serialized = serde_json::to_string(&document)?;

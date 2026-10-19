@@ -128,11 +128,13 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 14] = [
 /// `crates/ah-migrate/src/lib.rs`): the request role holds no table, column or
 /// sequence privilege, neither worker principal holds any, and maintenance
 /// keeps only its gated SELECT. The workspace event feed's checkpoints (EP17)
-/// are here too: no hosted subscriber runs yet. The feed log itself has hosted
+/// are here too: no hosted subscriber runs yet. So are the remote LLM proxy's
+/// tokens, device revocations and registrations: their routes are mounted on
+/// the open server only (`handlers::llm_proxy`). The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 8] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 11] = [
     "agents",
     "runtimes",
     "operations",
@@ -141,6 +143,9 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 8] = [
     "org_cell_route_cache",
     "org_cell_route_history",
     "workspace_feed_checkpoints",
+    "llm_proxy_tokens",
+    "llm_proxy_revoked_devices",
+    "llm_proxy_registrations",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

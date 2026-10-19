@@ -15,12 +15,16 @@
 //! - [`injection`]: upstream credential injection from the proxy host's own
 //!   credential registry ([`injection::UpstreamCredentialSource`]).
 //! - [`server`]: the TLS-first `serve-remote` listener.
+//! - [`server_verifier`]: the Agent Harbor server link — token introspection
+//!   ([`server_verifier::ServerIntrospectionVerifier`]) and the CA fingerprint
+//!   registration push.
 
 pub mod auth;
 pub mod ca;
 pub mod capture;
 pub mod injection;
 pub mod server;
+pub mod server_verifier;
 pub mod state;
 
 pub use auth::{
@@ -36,4 +40,8 @@ pub use injection::{
     RegistryCredentialSource, UpstreamCredential, UpstreamCredentialSource,
 };
 pub use server::{RemoteProxyConfig, RemoteProxyError, RemoteProxyServer, RouteOverride};
+pub use server_verifier::{
+    CaChangeSink, DEFAULT_TOKEN_CACHE_TTL, ManualClock, RegistrationPusher, ServerClient,
+    ServerIntrospectionVerifier, ServiceToken, SystemClock, VerifierClock,
+};
 pub use state::{CaMetadata, CaStateDir, ProxyCa};

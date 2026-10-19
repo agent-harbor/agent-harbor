@@ -1312,3 +1312,375 @@ async fn test_an_agent_started_through_npx_is_monitored() {
     )
     .await;
 }
+
+// ---------------------------------------------------------------------------
+// Agent Notification Channel M11: `[anti_halting.process_timeouts]` — a stalled
+// command's backoff reminders on a real `ah agent monitor` stream.
+// ---------------------------------------------------------------------------
+
+/// The read side of a real `ah agent monitor` process, a root of the test's
+/// process tree: every line it prints, as it prints it.
+struct MonitorStream {
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MonitorStream {
+    fn spawn(tree: &mut ProcessTree, ah_home: &Path, session_id: &str) -> Self {
+        let child = tree
+            .spawn(
+                Command::new(env!("CARGO_BIN_EXE_ah"))
+                    .args(["agent", "monitor", "--session", session_id, "--database"])
+                    .arg(ah_home.join("daemon.sqlite"))
+                    .env("AH_HOME", ah_home)
+                    .env("AH_TENANT_ID", ORG)
+                    .env_remove("AH_SESSION_ID")
+                    .env_remove("AH_DAEMON_DB_PATH")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null()),
+            )
+            .expect("spawn ah agent monitor");
+        let stdout = child.stdout.take().expect("the monitor's stdout");
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&lines);
+        let reader = std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(line);
+            }
+        });
+        Self {
+            lines,
+            reader: Some(reader),
+        }
+    }
+
+    fn events(&self) -> Vec<serde_json::Value> {
+        self.lines
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    /// The events once at least `count` have been printed, or what was
+    /// printed by `within`.
+    async fn wait_for(&self, count: usize, within: Duration) -> Vec<serde_json::Value> {
+        let deadline = Instant::now() + within;
+        loop {
+            let events = self.events();
+            if events.len() >= count || Instant::now() >= deadline {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Everything printed, once the stream has ended (its process exited on
+    /// its own, or the tree's teardown ended it).
+    fn finish(mut self) -> Vec<serde_json::Value> {
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        self.events()
+    }
+}
+
+/// When an event was appended, from its `ts`.
+fn appended_at(event: &serde_json::Value) -> chrono::DateTime<chrono::Utc> {
+    event["ts"]
+        .as_str()
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|ts| ts.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|| panic!("an event with a timestamp: {event}"))
+}
+
+/// A real `ah agent record` session, configured with
+/// `[anti_halting.process_timeouts] mode = "monitor"`, `initial_timeout =
+/// "1s"`, `backoff_multiplier = 2.0`, `max_notification_interval = "4s"`:
+/// the stand-in agent's command stalls, and a real `ah agent monitor`
+/// streaming the session prints the conclusion and then, while the command
+/// stays stuck, reminders due 1 s, 3 s and 7 s after it (intervals of 1 s,
+/// 2 s, then 4 s — capped) — each a fresh `process.timeout` line superseding
+/// the previous one and stating the next interval. A second `ah agent
+/// monitor` attaching then prints only the latest standing reminder. When the
+/// agent kills the command (`SIGKILL`), the live stream gets the retraction
+/// of that reminder and no reminder follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_stalled_commands_reminders_back_off_on_a_live_monitor_until_it_is_killed() {
+    let test = "process_timeout_backoff_reminders";
+    let mut fixture = Fixture::new(test);
+    let mut log = TestLog::new(test);
+    let session_id = format!("ses_{test}");
+    let store = prepare_session_database(&fixture.ah_home, &session_id).await;
+
+    // A command whose stall is concluded at about 1 s, re-diagnosed quickly
+    // (to L1) for each reminder.
+    let config = fixture.dir().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[anti_halting.timeouts]\n\
+             base_timeout = \"1s\"\n\
+             max_extended_timeout = \"1s\"\n\
+             extension_increment = \"1s\"\n\
+             sample_interval = \"100ms\"\n\
+             min_runtime_before_stuck_check = \"0s\"\n\
+             \n\
+             [anti_halting.diagnostics]\n\
+             level = \"L1\"\n\
+             budget = \"2s\"\n\
+             artifacts_dir = \"{}\"\n\
+             \n\
+             [anti_halting.process_timeouts]\n\
+             mode = \"monitor\"\n\
+             initial_timeout = \"1s\"\n\
+             backoff_multiplier = 2.0\n\
+             max_notification_interval = \"4s\"\n",
+            fixture.evidence.display()
+        ),
+    )
+    .expect("write the configuration");
+    // The stand-in agent: one stalled command; once unblocked it kills it
+    // (SIGKILL — no exit code reaches anyone) and then its orphaned `sleep`.
+    let agent = fixture.dir().join("agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            "set -u\n\
+             \"$BASH\" -c '{STALLED_SCRIPT}' &\n\
+             stuck=$!\n\
+             for _ in $(seq 1 1800); do [ -e '{unblock}' ] && break; sleep 0.1; done\n\
+             child=$(pgrep -P \"$stuck\")\n\
+             kill -KILL \"$stuck\"\n\
+             wait \"$stuck\"\n\
+             [ -n \"$child\" ] && kill $child\n\
+             echo agent-done\n",
+            unblock = fixture.unblock.display()
+        ),
+    )
+    .expect("write the stand-in agent");
+
+    let live = MonitorStream::spawn(&mut fixture.tree, &fixture.ah_home, &session_id);
+    let stderr = fixture.dir().join("recorder.stderr");
+    let recorder_log = fixture.dir().join("recorder.log");
+    let recorder = fixture
+        .tree
+        .spawn(
+            Command::new(env!("CARGO_BIN_EXE_ah"))
+                .arg("--config")
+                .arg(&config)
+                .args([
+                    "agent",
+                    "record",
+                    "--headless",
+                    "--passthrough",
+                    "--session-id",
+                    &session_id,
+                ])
+                .arg("--repo")
+                .arg(&fixture.work)
+                .arg("--out-file")
+                .arg(fixture.dir().join("recording.ahr"))
+                .arg("--")
+                .arg(tool_from_path("bash"))
+                .arg(&agent)
+                .current_dir(&fixture.work)
+                .env("AH_HOME", &fixture.ah_home)
+                .env("AH_TENANT_ID", ORG)
+                .env("AH_LOG_FILE", &recorder_log)
+                .env(
+                    "RUST_LOG",
+                    "ah_agents=debug,ah_cli=debug,ah_command_trace_server=info,info",
+                )
+                .env_remove("AH_DAEMON_DB_PATH")
+                .env_remove("AH_SESSION_ID")
+                .env_remove("AH_TASK_MANAGER_SOCKET")
+                .env_remove("AH_CMDTRACE_SOCKET")
+                .env_remove("AH_RECORDINGS_DIR")
+                .env_remove("AH_NOTIFICATION_QUEUE_UNAVAILABLE")
+                .env_remove("AH_SANDBOX_TOOLS_DIR")
+                .env_remove("AH_ANTI_HALTING_PROCESS_TIMEOUTS_MODE")
+                .env_remove("AH_ANTI_HALTING_PROCESS_TIMEOUTS_INITIAL_TIMEOUT")
+                .env_remove("AH_ANTI_HALTING_PROCESS_TIMEOUTS_BACKOFF_MULTIPLIER")
+                .env_remove("AH_ANTI_HALTING_PROCESS_TIMEOUTS_MAX_NOTIFICATION_INTERVAL")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(File::create(&stderr).expect("recorder stderr")),
+        )
+        .expect("spawn ah agent record");
+    let diagnostics = |log: &TestLog| {
+        let tail = |path: &Path| {
+            let text = strip_ansi(&std::fs::read_to_string(path).unwrap_or_default());
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(60)..].join("\n")
+        };
+        format!(
+            "{log}\n--- recorder stderr ---\n{}\n--- recorder log ({}) ---\n{}",
+            tail(&stderr),
+            recorder_log.display(),
+            tail(&recorder_log)
+        )
+    };
+
+    // The conclusion, then three reminders, on the live stream.
+    let streamed = live.wait_for(4, Duration::from_secs(90)).await;
+    log.line(format!("live stream before the kill: {streamed:#?}"));
+    assert!(
+        streamed.len() >= 4 && recorder.try_wait().ok().flatten().is_none(),
+        "the conclusion and three reminders are streamed while the command is stuck: {}",
+        diagnostics(&log)
+    );
+    assert_eq!(
+        streamed[0]["kind"],
+        STALL_CONCLUDED,
+        "{}",
+        diagnostics(&log)
+    );
+    assert!(
+        streamed[0].get("supersedes").is_none(),
+        "{}",
+        diagnostics(&log)
+    );
+    // Reminder k is due `Δt_0 + … + Δt_(k-1)` after the conclusion (1 s,
+    // 3 s, 7 s): the schedule is anchored at the conclusion, so a reminder
+    // whose re-diagnosis took a while does not push the next one back.
+    let concluded_at = appended_at(&streamed[0]);
+    for (number, (due, next)) in [(1, "2s"), (3, "4s"), (7, "4s")].into_iter().enumerate() {
+        let reminder = &streamed[number + 1];
+        let previous = &streamed[number];
+        assert_eq!(reminder["kind"], "process.timeout", "{}", diagnostics(&log));
+        assert_eq!(
+            reminder["supersedes"],
+            previous["id"],
+            "reminder {} replaces the line before it: {}",
+            number + 1,
+            diagnostics(&log)
+        );
+        assert_eq!(reminder["retracted"], false, "{}", diagnostics(&log));
+        let summary = reminder["summary"].as_str().unwrap_or_default();
+        assert!(
+            summary.contains(&format!("reminder {},", number + 1))
+                && summary.contains(&format!("the next in {next} ")),
+            "{summary}: {}",
+            diagnostics(&log)
+        );
+        assert!(
+            reminder["follow_up"]
+                .as_str()
+                .is_some_and(|follow_up| follow_up.starts_with("ah agent evidence show ")),
+            "{}",
+            diagnostics(&log)
+        );
+        let after = appended_at(reminder) - concluded_at;
+        log.line(format!(
+            "reminder {}: {after:?} after the conclusion, {:?} after the line before",
+            number + 1,
+            appended_at(reminder) - appended_at(previous)
+        ));
+        assert!(
+            after >= chrono::Duration::milliseconds(due * 1000 - 250),
+            "reminder {} is not sent before it is due, {due}s after the conclusion ({after:?}): {}",
+            number + 1,
+            diagnostics(&log)
+        );
+    }
+    let latest = streamed[3].clone();
+
+    // A reader attaching now is handed only the latest standing entry. (Its
+    // own tree: the recorder's root is borrowed from the fixture's.)
+    let mut late_tree = ProcessTree::new("process_timeout_late_reader");
+    let late = MonitorStream::spawn(&mut late_tree, &fixture.ah_home, &session_id);
+    let late_events = late.wait_for(1, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let late_events = if late.events().len() > late_events.len() {
+        late.events()
+    } else {
+        late_events
+    };
+    log.line(format!("late reader: {late_events:#?}"));
+    assert!(
+        !late_events.is_empty()
+            && late_events.iter().all(|event| event["kind"] == "process.timeout")
+            && late_events[0]["id"].as_u64() >= latest["id"].as_u64(),
+        "a late reader sees only the latest reminder, never the conclusion or the replaced \
+         reminders: {}",
+        diagnostics(&log)
+    );
+
+    // The agent kills the command: its standing reminder is retracted, and
+    // no reminder follows.
+    std::fs::write(&fixture.unblock, b"").expect("unblock the agent");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = recorder.try_wait().expect("poll the recorder") {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    log.line(format!("recorder exit: {status:?}"));
+    assert!(
+        status.is_some_and(|status| status.success()),
+        "the recording ends once the agent exits: {}",
+        diagnostics(&log)
+    );
+    // Longer than the next reminder's interval: none arrives.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    sqlx::query("UPDATE sessions SET status = 'completed' WHERE id = ?")
+        .bind(&session_id)
+        .execute(store.pool())
+        .await
+        .expect("end the session");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    drop(late_tree);
+    drop(late.finish());
+    drop(fixture.tree.teardown());
+    let streamed = live.finish();
+    log.line(format!("whole live stream: {streamed:#?}"));
+    let standing = streamed
+        .iter()
+        .rev()
+        .find(|event| {
+            event["kind"] == "process.timeout"
+                && event.get("supersedes").is_some()
+                && event["source"] != ah_notification_routing::RETRACTION_SOURCE
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("a reminder stood: {}", diagnostics(&log)));
+    let last = streamed.last().cloned().unwrap_or_default();
+    assert_eq!(
+        last["supersedes"],
+        standing["id"],
+        "the kill retracts the standing reminder, and is the stream's last line: {}",
+        diagnostics(&log)
+    );
+    assert_eq!(
+        last["source"],
+        ah_notification_routing::RETRACTION_SOURCE,
+        "{}",
+        diagnostics(&log)
+    );
+    let queue = queue_events(&store, &session_id).await;
+    log.line(format!("queue at the end: {queue:#?}"));
+    assert_eq!(
+        queue.len(),
+        2,
+        "a late reader now gets the withdrawn reminder and its retraction only: {}",
+        diagnostics(&log)
+    );
+    assert!(queue[0].retracted && queue[0].kind.as_str() == "process.timeout");
+    let monitor_log = strip_ansi(&std::fs::read_to_string(&recorder_log).unwrap_or_default());
+    assert!(
+        monitor_log
+            .lines()
+            .any(|line| line.contains("a monitored command ended")
+                && line.contains("signal=Some(9)")),
+        "the kill reached the monitor as a signalled end: {}",
+        diagnostics(&log)
+    );
+}

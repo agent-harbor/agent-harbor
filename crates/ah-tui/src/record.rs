@@ -1191,6 +1191,7 @@ mod session_metadata_tests {
             session_id: None,
             agent_software: None,
             agent_model: None,
+            process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
             remote_starting_point: None,
@@ -3097,6 +3098,18 @@ pub struct RecordArgs {
     /// Agent model metadata for daemon-recorded foreground sessions.
     #[arg(long = "agent-model", value_name = "MODEL", hide = true)]
     pub agent_model: Option<String>,
+
+    /// How a stalled command is delivered to the agent: `auto` (the agent's
+    /// capability record decides), `monitor` (on the session's notification
+    /// queue, with backoff reminders) or `auto_background`. Overrides
+    /// `[anti_halting.process_timeouts] mode` and
+    /// `AH_ANTI_HALTING_PROCESS_TIMEOUTS_MODE`.
+    #[arg(
+        long = "process-timeouts-mode",
+        value_name = "MODE",
+        value_parser = ["auto", "monitor", "auto_background"]
+    )]
+    pub process_timeouts_mode: Option<String>,
 
     /// Terminal rows (default: current terminal height)
     #[arg(long, value_parser = parse_nonzero_terminal_dimension)]
@@ -5551,6 +5564,10 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 let anti_halting_input = anti_halting_input.clone();
                 watcher_forward_handle = Some(tokio::spawn(async move {
                     let mut agent_file_writes = ah_agents::AgentFileWrites::default();
+                    // M11: the watched agent's own wording for a command it
+                    // left running in the background, read in its results only.
+                    let mut background_launches =
+                        ah_agents::AgentBackgroundLaunches::for_agent(&structured_agent_type);
                     let mut fusion_tool_names: HashMap<String, String> = HashMap::new();
                     let mut api_projector = ah_agents::NativeSessionApiProjector::default();
                     let mut seen_codex_user_messages = HashSet::new();
@@ -5577,6 +5594,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                             agent_file_writes.observe(&ev.entry_type),
                         ) {
                             input.record_file_write(path, 0);
+                        }
+                        // M11: a command the agent left running in the
+                        // background is not a foreground tool call's, so its
+                        // stall is delivered on the queue.
+                        if let (Some(input), Some(launch)) = (
+                            anti_halting_input.as_ref(),
+                            background_launches.observe(&ev.entry_type),
+                        ) {
+                            input.record_background_launch(launch);
                         }
                         if let Some(event) =
                             settle.as_mut().and_then(|s| s.observe(&ev, std::time::Instant::now()))
@@ -7459,6 +7485,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut direct_api_projector = ah_agents::NativeSessionApiProjector::default();
     let use_settle_heuristic = args.agent_software.as_deref() == Some("codex");
     let mut turn_settle = NativeTurnSettle::default();
+    // M11: the watched agent's own wording for a command it left running in
+    // the background, read in its results only (none without a watcher).
+    let mut background_launches = recorder_watcher_agent_type
+        .as_ref()
+        .map(ah_agents::AgentBackgroundLaunches::for_agent)
+        .unwrap_or_default();
     if session_watcher_active {
         if let (Some(agent_type), Some(session_watcher_plan)) =
             (recorder_watcher_agent_type, session_watcher_plan)
@@ -8516,6 +8548,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         (anti_halting_input.as_ref(), agent_file_writes.observe(&ev.entry_type))
                     {
                         input.record_file_write(path, 0);
+                    }
+                    // M11: a command the agent left running in the background
+                    // is not a foreground tool call's, so its stall is
+                    // delivered on the queue.
+                    if let (Some(input), Some(launch)) = (
+                        anti_halting_input.as_ref(),
+                        background_launches.observe(&ev.entry_type),
+                    ) {
+                        input.record_background_launch(launch);
                     }
                     if use_settle_heuristic {
                         if let Some(event) = turn_settle.observe(&ev, std::time::Instant::now()) {

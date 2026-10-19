@@ -148,6 +148,11 @@ Precedence order for **ordinary preferences** (highest to lowest):
     [Non-overridable pins](#non-overridable-pins-generalized)). Because pins mask
     foundation-upward, an org pin binds the higher DB team scope.
 12. **System scope** — `/etc/agent-harbor/config.toml` (or equivalent platform location)
+13. **Built-in defaults** — defaults Agent Harbor's own built-in assets declare:
+    today the default enablement of each built-in Extension
+    (`extensions.<name>.enabled`, [Extensions → Built-in Extensions](Extensions.md#built-in-extensions)).
+    Never a file; every configured layer overrides it and may pin over it, and
+    `ah config <key> --explain` reports it as the `built-in` layer.
 
 The database layers are absent in a purely local/OSS run with no server; there,
 the order collapses to the original file/env/CLI chain. When a `remote-server`
@@ -157,7 +162,10 @@ workspace layer of an enrolled workspace — from this machine's database withou
 a server, from a server the invoking user named otherwise, and never from a
 server only the checkout names ([Workspaces → Where enrollment state
 lives](Workspaces.md#where-enrollment-state-lives)); the org, team and repo
-layers are merged by the server's session resolution. See
+layers are merged by the server's session resolution, the repo layer being the
+one of the catalog repository the session's task runs in (the `repos` row whose
+root is the task's `workspace_path`, else whose remote is its repository URL),
+recorded on the session. See
 [Database Configuration Source](#database-configuration-source) for how the
 layers are keyed, stored, and injected.
 
@@ -265,12 +273,14 @@ resolved values reveals.
 
 A **retired key** — one renamed without a read alias — also makes its layer
 invalid, with a fault that names the key and its replacement. Without that, the
-old spelling would load cleanly and configure nothing. The retired keys are
+old spelling would load cleanly and configure nothing. The retired keys are every
+key under `[extras]`, each now the same path under `[extensions]`: the section's
 `extras.default`, `extras.trust.unsigned` and `extras.trust.require-signature`,
-now `extensions.default`, `extensions.trust.unsigned` and
-`extensions.trust.require-signature` ([Extensions](Extensions.md)). A table at
-`extras.default` is still read as the per-Extension keys of an Extension named
-`default`.
+and the per-Extension `extras.<name>.*` keys (enablement, options, the disabled
+state) ([Extensions](Extensions.md)). So is a layer that writes per-Extension keys
+under a name the `[extensions]` section reserves — a table at
+`extensions.default`, or a key under `extensions.trust` that is not one of the
+trust policy's ([Extensions → Reserved names](Extensions.md#reserved-names)).
 
 Two policies, by **who chose the file**:
 
@@ -967,6 +977,13 @@ enabled = true
 project = "storefront"
 window  = "90d"
 ```
+
+The per-Extension tables share `[extensions]` with the section's own keys
+(`default`, `trust`), which are therefore
+[reserved names](Extensions.md#reserved-names) no Extension may take. The
+per-Extension keys were `extras.<name>.*` until Enabled-Practices EP1; that
+spelling is retired (see [A layer that does not load](#a-layer-that-does-not-load)),
+and stored database fragments are migrated.
 
 - `extensions.<name>.enabled` (`true` | `false`): enablement of one Extension. An Extension
   bundles skill files, MCP servers, plugins, the credentials those pieces require,
@@ -2879,10 +2896,13 @@ repository-class = "product"
 publish-landing-branch-on-start = true
 ```
 
-☐ Add exclusive-slot, `depends_on` and `conflicts` checks to Extension enablement
-resolution, reported as configuration errors before launch and explained with
-the origins of every enablement key involved. Built-in Extensions contribute
-their default enablement as the lowest-precedence value of their `enabled` key.
+✓ Exclusive-slot, slot-contract, `depends_on` and `conflicts` checks are the final
+step of Extension enablement resolution, reported as configuration errors before
+launch and explained with the origins of every enablement key involved. Built-in
+Extensions contribute their default enablement as the lowest-precedence value of
+their `enabled` key, the [built-in defaults](#configuration-layers-and-precedence)
+layer. A session's resolution selects its repository's DB repo layer
+(Enabled-Practices EP1).
 
 ☐ Add the mandatory **base-prompt** layer as two keys of their own,
 `prompts.base-lite-prompt` (default `ah-lib://AH-lite-system-prompt.md`) and

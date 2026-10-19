@@ -110,7 +110,8 @@ struct Expectation {
 
 /// The fork capability matrix this checkout expects, per agent version.
 ///
-/// Measured 2026-10-11 against the dev shell's agents, and recorded in
+/// Measured 2026-10-11 against the dev shell's agents (the opencode row
+/// re-measured on 1.17.9 2026-10-18, with the 1.14.31 result), and recorded in
 /// `specs/3rd-Party-Agents/Prompt-Caching.md` (Measured Fork Matrix). Every row
 /// is asserted as recorded: where `prefix_match` is `true` the fork must
 /// reproduce the parent's prefix and then its last answer, where it is
@@ -186,7 +187,7 @@ const EXPECTED: &[Expectation] = &[
     },
     Expectation {
         agent: "opencode",
-        version: "1.14.31",
+        version: "1.17.9",
         mechanism: "acp_session_fork",
         prefix_match: true,
         cache_key: CacheKey::NoneSent,

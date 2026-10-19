@@ -623,7 +623,7 @@ impl GrantState for LayeredGrantState<'_> {
     fn admin_fragment(&self) -> Result<J, RuntimeGrantError> {
         match self.admin {
             Some(store) => Ok(store.load()?.fragment.document),
-            None => Ok(serde_json::json!({ "extras": {} })),
+            None => Ok(serde_json::json!({ "extensions": {} })),
         }
     }
 
@@ -932,7 +932,7 @@ fn label(access: &CapabilityAccess) -> String {
     }
 }
 
-/// Strict on-disk shape of one row under `extras.<name>.parts`.
+/// Strict on-disk shape of one row under `extensions.<name>.parts`.
 ///
 /// Deliberately a second, independent strict reader rather than a shared one
 /// with [`crate::update`]: that module reads the row for *artifact identity*
@@ -965,7 +965,7 @@ struct PartStateRow {
     missing_required: Vec<CapabilityAccess>,
 }
 
-/// Read every `extras.<extra>.parts` row, strictly.
+/// Read every `extensions.<extra>.parts` row, strictly.
 ///
 /// An Extra with an install record but no `parts` object has no capability-
 /// bearing parts; that is honest, and yields an empty projection rather than an
@@ -980,7 +980,7 @@ fn read_part_rows(
         detail,
     };
     let Some(raw) = document
-        .get("extras")
+        .get("extensions")
         .and_then(|extras| extras.get(extra))
         .and_then(J::as_object)
         .and_then(|entry| entry.get(PARTS_KEY))

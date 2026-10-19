@@ -1232,6 +1232,7 @@ struct ResolvedHook {
 /// the `format_scope` strings the config commands print).
 fn scope_db_tag(scope: Scope) -> &'static str {
     match scope {
+        Scope::BuiltIn => "built-in",
         Scope::System => "system",
         Scope::DbOrg => "db-org",
         Scope::DbTeam => "db-team",

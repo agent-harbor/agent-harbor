@@ -80,9 +80,9 @@ use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info};
 
 pub use live_anti_halting::{
-    AgentFileWrites, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup,
-    agent_shim_incompatibility, env_script_launch, recorded_image_blocker,
-    recorded_image_blocker_in,
+    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, EnvScriptLaunch, LiveAntiHalting,
+    LiveAntiHaltingInput, LiveAntiHaltingSetup, ReportedAgent, agent_shim_incompatibility,
+    env_script_launch, recorded_image_blocker, recorded_image_blocker_in,
 };
 
 /// Configuration for the command trace bridge.

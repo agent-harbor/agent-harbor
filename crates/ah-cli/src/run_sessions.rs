@@ -1430,6 +1430,12 @@ mod tests {
             .lines()
             .filter(|line| line.contains("parent_session_ids"))
             .filter(|line| !line.contains("SpawnParentage"))
+            // Prose that NAMES the column is not a second encoding of it, and
+            // this check is about code: a doc comment reading
+            // "(`parent_session_ids`), empty when it records none or cannot
+            // be read." tripped it. Comments are where the column SHOULD be
+            // named, so skip `//`, `///` and `//!` alike.
+            .filter(|line| !line.trim_start().starts_with("//"))
             .collect();
         assert!(
             offenders.is_empty(),

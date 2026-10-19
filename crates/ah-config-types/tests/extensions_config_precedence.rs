@@ -229,7 +229,7 @@ fn verify_legacy_extras_section_is_not_read_as_extensions() {
     );
     assert!(
         reported.iter().any(|(scope, faults)| *scope == Scope::Repo
-            && faults.iter().any(|f| f.contains("extensions.default"))),
+            && faults.iter().any(|f| f.contains("extras.default"))),
         "{reported:?}"
     );
 }

@@ -617,6 +617,29 @@ impl CaptureSessions {
         }
     }
 
+    /// Close every open session issued under the token whose SHA-256 is
+    /// `token_sha256`: the device token was revoked, expired or became
+    /// unknown (the verifier rejected it), so nothing more may be carried
+    /// under it, including requests inside tunnels opened before. Sessions
+    /// of the same device under another token are untouched. Returns how many
+    /// were closed. Sessions only on disk (issued before a restart) are not
+    /// reloaded and stay unusable: binding one needs the token to
+    /// authenticate first.
+    pub fn close_bound_to_token(&self, token_sha256: &str, reason: &'static str) -> usize {
+        let mut sessions = self.lock();
+        let mut closed = 0;
+        sessions.retain(|_, session| {
+            if session.record.token_sha256 == token_sha256 {
+                session.close(reason);
+                closed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        closed
+    }
+
     /// Close and drop every session expired at `now` (any device).
     fn sweep_expired(
         &self,
@@ -822,6 +845,41 @@ mod tests {
             assert_eq!(mode(&sessions.root().join(&id)), 0o700);
             assert_eq!(mode(&sessions.root().join(&id).join("session.json")), 0o600);
         }
+    }
+
+    #[test]
+    fn closing_by_token_closes_only_that_tokens_sessions() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let sessions =
+            CaptureSessions::open(state.path(), CaptureSessionLimits::default()).expect("open");
+        let revoked = device("device-a", "aa");
+        let same_device_other_token = device("device-a", "a2");
+        let other_device = device("device-b", "bb");
+        let first = sessions.issue(&revoked, &request(None)).expect("issue");
+        let second = sessions.issue(&revoked, &request(None)).expect("issue");
+        let kept = sessions.issue(&same_device_other_token, &request(None)).expect("issue");
+        let other = sessions.issue(&other_device, &request(None)).expect("issue");
+
+        assert_eq!(
+            sessions.close_bound_to_token("aa", "device token revoked"),
+            2
+        );
+        for session in [&first, &second] {
+            assert!(session.is_closed(), "an in-flight tunnel sees the close");
+            assert!(matches!(session.touch(), Err(CaptureSessionError::Expired)));
+            assert!(matches!(
+                sessions.bind(session.id(), &revoked),
+                Err(CaptureSessionError::Expired)
+            ));
+            assert!(sessions.root().join(session.id()).join(CLOSED_SESSION_FILE).exists());
+        }
+        assert!(sessions.bind(kept.id(), &same_device_other_token).is_ok());
+        assert!(sessions.bind(other.id(), &other_device).is_ok());
+        assert_eq!(
+            sessions.close_bound_to_token("aa", "again"),
+            0,
+            "idempotent"
+        );
     }
 
     fn limits(idle_secs: u64, max_age_secs: u64, max_per_device: usize) -> CaptureSessionLimits {

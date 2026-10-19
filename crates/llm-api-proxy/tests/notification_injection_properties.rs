@@ -64,6 +64,7 @@ fn hostile_note() -> String {
                 trust: NoticeTrust::Substrate,
                 retracted: false,
                 supersedes: None,
+                supersession: None,
             },
             AgentNotice {
                 id: 8,
@@ -75,6 +76,7 @@ fn hostile_note() -> String {
                 trust: NoticeTrust::External,
                 retracted: false,
                 supersedes: None,
+                supersession: None,
             },
         ],
         3,

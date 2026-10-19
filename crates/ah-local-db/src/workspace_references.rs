@@ -248,13 +248,18 @@ pub struct CatalogEntryRef {
     pub enrollment: crate::EnrollmentState,
 }
 
-/// The configuration scopes a session resolves: its organization, team and
-/// workspace identity (`specs/Configuration.md` §"Database layers").
+/// The configuration scopes a session resolves: its organization, team,
+/// workspace identity and repository (`specs/Configuration.md` §"Database
+/// layers").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionConfigScope {
     pub org_id: String,
     pub team_id: Option<String>,
     pub workspace_uid: Option<String>,
+    /// The session's catalog repository (`sessions.repo_id`) as the DB repo
+    /// layer's scope key: the decimal id, the key the repository scope's
+    /// fragments are stored under (Enabled-Practices EP1).
+    pub repo_key: Option<String>,
 }
 
 /// The tables whose `workspace_uid` a mapping may fill.
@@ -460,7 +465,8 @@ impl WorkspaceReferences {
         let sql = portable_conn(
             conn,
             "SELECT CAST(s.org_id AS TEXT) AS org_id, s.team_id AS team_id, \
-                    COALESCE(s.workspace_uid, t.workspace_uid) AS workspace_uid \
+                    COALESCE(s.workspace_uid, t.workspace_uid) AS workspace_uid, \
+                    CAST(s.repo_id AS TEXT) AS repo_key \
              FROM sessions s LEFT JOIN tasks t ON t.id = s.task_id \
              WHERE s.id = ?",
         );
@@ -470,6 +476,7 @@ impl WorkspaceReferences {
                 org_id: row.try_get("org_id")?,
                 team_id: row.try_get("team_id")?,
                 workspace_uid: row.try_get("workspace_uid")?,
+                repo_key: row.try_get("repo_key")?,
             })
         })
         .transpose()

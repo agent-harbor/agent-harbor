@@ -15,7 +15,7 @@ use config_core::{Scope, load_all_with_injected};
 use tempfile::TempDir;
 
 /// A [`Paths`] pointing only at non-existent files, so the merge draws from the
-/// injected database `extras` fragment layers alone (no on-disk config layers).
+/// injected database `extensions` fragment layers alone (no on-disk config layers).
 fn empty_paths(dir: &TempDir) -> Paths {
     Paths {
         system: dir.path().join("system.toml"),
@@ -26,7 +26,7 @@ fn empty_paths(dir: &TempDir) -> Paths {
     }
 }
 
-/// The `extras.<name>.enabled` keys at the org/team/workspace/repo scopes merge
+/// The `extensions.<name>.enabled` keys at the org/team/workspace/repo scopes merge
 /// through the general engine: because the per-extra keys are namespace-disjoint,
 /// different scopes enabling different Extras accumulate as a UNION by
 /// construction (no bespoke union pass), and a same-Extra conflict resolves by
@@ -67,16 +67,16 @@ fn verify_extras_fragment_enablement_keys_merge_across_scopes() {
     );
 
     // The same-Extra conflict resolved by layer precedence (DbRepo > DbOrg).
-    assert_eq!(resolved.json["extras"]["echo"]["enabled"], true);
+    assert_eq!(resolved.json["extensions"]["echo"]["enabled"], true);
     assert_eq!(
-        resolved.provenance.winner["extras.echo.enabled"],
+        resolved.provenance.winner["extensions.echo.enabled"],
         Scope::DbRepo
     );
 }
 
-/// An org `extras` fragment pin on `extras.<name>.enabled` binds higher layers:
+/// An org `extensions` fragment pin on `extensions.<name>.enabled` binds higher layers:
 /// a mandatory-true pin cannot be dropped and a forbidden-false pin cannot be
-/// re-enabled, and provenance names the owning `extras` fragment + pin state.
+/// re-enabled, and provenance names the owning `extensions` fragment + pin state.
 #[test]
 fn verify_extras_enablement_pin_enforced() {
     let dir = TempDir::new().unwrap();
@@ -100,15 +100,15 @@ fn verify_extras_enablement_pin_enforced() {
 
     // Pins win during the merge: mandatory-true stays enabled, forbidden-false
     // stays disabled — the repo layer's overrides are masked out.
-    assert_eq!(resolved.json["extras"]["alpha"]["enabled"], true);
-    assert_eq!(resolved.json["extras"]["bravo"]["enabled"], false);
+    assert_eq!(resolved.json["extensions"]["alpha"]["enabled"], true);
+    assert_eq!(resolved.json["extensions"]["bravo"]["enabled"], false);
     let enabled = enabled_flags(&resolved.json);
     assert!(enabled.contains("alpha"));
     assert!(!enabled.contains("bravo"));
 
     // Provenance: both keys are pinned by the org tier and owned by the `extras`
     // fragment, so `--explain` can name the owning subsystem and pin state.
-    for key in ["extras.alpha.enabled", "extras.bravo.enabled"] {
+    for key in ["extensions.alpha.enabled", "extensions.bravo.enabled"] {
         assert!(resolved.provenance.enforced.contains(key), "{key} enforced");
         assert_eq!(
             resolved.provenance.pinned_by[key],
@@ -116,15 +116,15 @@ fn verify_extras_enablement_pin_enforced() {
             "{key} pinned by org"
         );
         assert_eq!(
-            resolved.provenance.fragment[key], "extras",
+            resolved.provenance.fragment[key], "extensions",
             "{key} owned by extras fragment"
         );
     }
     // The would-be repo override of the mandatory-true pin is recorded as dropped.
-    assert!(resolved.provenance.dropped.contains_key("extras.alpha.enabled"));
+    assert!(resolved.provenance.dropped.contains_key("extensions.alpha.enabled"));
 }
 
-/// `extras.<name>.disabled = true` pinned in the org fragment (with reason /
+/// `extensions.<name>.disabled = true` pinned in the org fragment (with reason /
 /// remediation / markdown) excludes the Extra from the resolved set even when a
 /// higher layer sets `enabled = true` and tries to clear `disabled`; provenance
 /// names the owning fragment + pin state, and the remediation markdown is carried.
@@ -155,17 +155,17 @@ fn verify_disabled_marker_is_pinned_config_and_excludes() {
     let resolved = load_all_with_injected(&paths, None, &injected).unwrap();
 
     // Fail-safe: the pinned disabled marker cannot be cleared by the repo layer.
-    assert_eq!(resolved.json["extras"]["gamma"]["disabled"], true);
+    assert_eq!(resolved.json["extensions"]["gamma"]["disabled"], true);
     // The `enabled=true` the repo set is present, yet gamma is EXCLUDED from the
     // resolved set because it is disabled.
     assert!(enabled_flags(&resolved.json).contains("gamma"));
     assert!(!effective_enabled_set(&resolved.json).contains("gamma"));
 
-    // Provenance names the owning `extras` fragment and the org pin.
-    let disabled_key = "extras.gamma.disabled";
+    // Provenance names the owning `extensions` fragment and the org pin.
+    let disabled_key = "extensions.gamma.disabled";
     assert!(resolved.provenance.enforced.contains(disabled_key));
     assert_eq!(resolved.provenance.pinned_by[disabled_key], Scope::DbOrg);
-    assert_eq!(resolved.provenance.fragment[disabled_key], "extras");
+    assert_eq!(resolved.provenance.fragment[disabled_key], "extensions");
 
     // The remediation markdown (and the rest of the disabled state) is carried.
     let disabled = disabled_extras(&resolved.json);

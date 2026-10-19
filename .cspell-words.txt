@@ -41,3 +41,5 @@ whsec
 winfsp
 winsdksetup
 WWDR
+ahps
+ahpx

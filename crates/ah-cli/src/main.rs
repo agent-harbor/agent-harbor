@@ -273,6 +273,14 @@ async fn run() -> Result<()> {
     let matches = command.clone().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    // The built-in Extensions resolve through the ah-lib chain the global
+    // `--ah-lib` / `--ah-lib-overlay` flags name, in every configuration
+    // resolution this process makes (Enabled-Practices EP1).
+    ah_cli::extras_resolve::set_command_line_ah_lib(
+        cli.ah_lib.as_ref().map(std::path::PathBuf::from),
+        cli.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
+    );
+
     // Remote Mode: the canonical `--api-base-url` flag is global on `ah`, but
     // the per-subcommand `RestTargetArgs` that every REST client builds from
     // does not see the top-level parser's fields. Re-export the resolved value
@@ -670,9 +678,13 @@ async fn run() -> Result<()> {
                     args.session_id.as_deref(),
                     args.no_monitoring,
                     args.repo.as_deref().map(std::path::Path::new),
-                    &ah_cli::live_anti_halting::settings_from_resolved(
-                        &config_result.resolved_json,
+                    &ah_cli::live_anti_halting::with_process_timeouts_mode_flag(
+                        ah_cli::live_anti_halting::settings_from_resolved(
+                            &config_result.resolved_json,
+                        ),
+                        args.process_timeouts_mode.as_deref(),
                     ),
+                    args.agent_software.as_deref(),
                 )
                 .await
                 .map(Box::new);

@@ -62,7 +62,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ah_domain_types::notification_notice::{AgentNotice, NoticeTrust};
+use ah_domain_types::notification_notice::{AgentNotice, NoticeTrust, SupersessionKind};
 use serde::{Deserialize, Serialize};
 
 use crate::agent_event::NotificationEvent;
@@ -400,5 +400,107 @@ pub fn notice_of(event: &NotificationEvent) -> AgentNotice {
         },
         retracted: event.retracted,
         supersedes: event.supersedes,
+        // Only a replacement says so on this wire. A retraction goes without
+        // `supersession` — the shape it has had since retraction events
+        // existed, which a client reads as a retraction
+        // (`SupersessionKind::of_recorded`) — because `AgentNotice` refuses
+        // unknown keys: an `ah agent notification-hook` that predates the
+        // field would refuse the whole batch, which the hook's single-shot
+        // drain has already marked delivered. A replacement has no older shape
+        // to keep.
+        supersession: event.supersession.filter(|kind| *kind == SupersessionKind::Replacement),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_event::{EventKind, EventSeverity};
+    use crate::agent_event_queue::RETRACTION_SOURCE;
+    use chrono::Utc;
+
+    /// [`AgentNotice`] as a client that predates `supersession` decodes it:
+    /// the same keys without that one, and an unknown key refused.
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)] // Only whether it decodes matters.
+    struct PreSupersessionNotice {
+        id: u64,
+        kind: String,
+        severity: String,
+        source: String,
+        summary: String,
+        follow_up: Option<String>,
+        trust: NoticeTrust,
+        retracted: bool,
+        supersedes: Option<u64>,
+    }
+
+    fn event(
+        id: u64,
+        source: &str,
+        supersedes: Option<u64>,
+        supersession: Option<SupersessionKind>,
+    ) -> NotificationEvent {
+        NotificationEvent {
+            id,
+            ts: Utc::now(),
+            kind: EventKind::new("process.timeout").expect("kind"),
+            severity: EventSeverity::Warning,
+            source: source.to_string(),
+            summary: format!("event {id}"),
+            follow_up: None,
+            trust: Trust::Substrate,
+            correlation_id: None,
+            retracted: false,
+            supersedes,
+            supersession,
+        }
+    }
+
+    /// A drain endpoint and the hook that reads it are the same `ah` only
+    /// until the binary is replaced under a running session. An ordinary
+    /// notice and a retraction keep the wire shape a hook that predates
+    /// `supersession` decodes — it refuses unknown keys, and the batch it
+    /// would refuse is already marked delivered — while a newer client still
+    /// reads the retraction as one; a replacement says it is one.
+    #[test]
+    fn test_a_drained_retraction_keeps_the_wire_an_older_hook_reads() {
+        let ordinary = notice_of(&event(1, "executor:builder-02", None, None));
+        let retraction = notice_of(&event(
+            3,
+            RETRACTION_SOURCE,
+            Some(2),
+            Some(SupersessionKind::Retraction),
+        ));
+        let replacement = notice_of(&event(
+            4,
+            "executor:builder-02",
+            Some(1),
+            Some(SupersessionKind::Replacement),
+        ));
+
+        for (what, notice) in [
+            ("an ordinary notice", &ordinary),
+            ("a retraction", &retraction),
+        ] {
+            let json = serde_json::to_value(notice).expect("serialize");
+            assert!(
+                json.get("supersession").is_none(),
+                "{what} keeps the older wire shape: {json}"
+            );
+            if let Err(error) = serde_json::from_value::<PreSupersessionNotice>(json.clone()) {
+                panic!("an older hook decodes {what}: {error}: {json}");
+            }
+        }
+        assert_eq!(
+            retraction.superseded(),
+            Some((2, SupersessionKind::Retraction))
+        );
+
+        let json = serde_json::to_value(&replacement).expect("serialize");
+        assert_eq!(json["supersession"], serde_json::json!("replacement"));
+        let read: AgentNotice = serde_json::from_value(json).expect("a newer client reads it");
+        assert_eq!(read.superseded(), Some((1, SupersessionKind::Replacement)));
     }
 }

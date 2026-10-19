@@ -108,14 +108,62 @@
 //!
 //! ## What a live monitor does at a conclusion
 //!
-//! It **notifies**: the conclusion is published as one class-1
-//! `stall.concluded` on the session's queue, and the command's end retracts
-//! it. The monitor's [`HangAction::Kill`] recommendation is not acted on —
-//! `specs/Agent-Anti-Halting.md` § "Mitigation Actions" terminates a stuck tree
-//! only "when termination is configured", and the configurable delivery
-//! (`[anti_halting.process_timeouts]`: backoff reminders, auto-backgrounding)
-//! plugs in through each conclusion's `StallDelivery`, which a live monitor
-//! leaves at `Monitor`.
+//! It **notifies**; it does not terminate. The monitor's [`HangAction::Kill`]
+//! recommendation is not acted on — `specs/Agent-Anti-Halting.md` § "Mitigation
+//! Actions" terminates a stuck tree only "when termination is configured".
+//! How the conclusion reaches the agent is `[anti_halting.process_timeouts]`'s
+//! (Agent Notification Channel M11):
+//!
+//! * **The delivery is resolved per command**, before every check, so the
+//!   conclusion records the one in force when it is reached
+//!   ([`ProcessTimeouts::resolve`]): `monitor` (one class-1 `stall.concluded`
+//!   on the session's queue) or `auto_background` (`StallDelivery::InBand`:
+//!   the hung foreground command taken over, `[AH-ANTI-HALT]` in its tool
+//!   result). `mode = "auto"` asks the agent's version-pinned capability
+//!   record whether the agent can read `ah agent monitor` output while a
+//!   foreground command runs, and the command's [`CommandLaunch`] whether it
+//!   is one. The record is looked up for the agent **and version the command
+//!   itself reports** — Claude Code tags every Bash-tool shell
+//!   `AI_AGENT=claude-code_<version>_agent`, the exact version of the binary
+//!   running it ([`ReportedAgent`]) — and otherwise for the agent the session
+//!   was recorded for ([`LiveAntiHaltingSetup::with_agent_capability`]), whose
+//!   version nothing reported: an unverified version, assumed blocked.
+//! * **Foreground or background** is what the agent itself reports, in its
+//!   native session file, when a tool call returns while the command it
+//!   started keeps running ([`AgentBackgroundLaunches`]). Every surveyed agent
+//!   backgrounds a command by changing its own state, not the process: Claude
+//!   Code's `run_in_background`, its timeout auto-backgrounding and Ctrl+B run
+//!   the same shell the same way (stdio to a task output file, detached), and
+//!   so do Gemini CLI's `is_background` and Codex's unified exec, which returns
+//!   after its yield time with the process still running. Nothing in the
+//!   process tree tells them apart, so a command is **foreground** until the
+//!   agent says otherwise — the safe default: a foreground command taken for a
+//!   background one would leave a blocked agent waiting for a queue line it
+//!   cannot read until its tool call returns. (A shell that backgrounds its own
+//!   job — `cmd &`, `nohup`, `setsid` — exits at once and stops being
+//!   monitored; it is never concluded.) Each agent's wording is read only in
+//!   its own results, and Claude Code's only for a command reporting a version
+//!   it was verified for ([`AgentBackgroundLaunches`]).
+//! * **The in-band takeover ([`LiveCommands::deliver_in_band`]).** A conclusion
+//!   resolved to `InBand` is handed to the installed [`CommandTakeover`]
+//!   transport, which detaches the hung command from the agent (its tool call
+//!   returns exit 130 with the `[AH-ANTI-HALT]` block) and hands back the
+//!   surviving tree; the monitor adopts it into its
+//!   [`ah_background_proc::BackgroundProcessManager`] and publishes nothing for
+//!   the conclusion. When no transport is installed, or it cannot complete the
+//!   takeover cleanly, the conclusion is published on the queue as a `monitor`
+//!   delivery instead — the safe degradation, so nothing is dropped and the
+//!   agent's call never hangs. No transport is installed until Agent
+//!   Notification Channel M11 phase 2b builds one (nothing interposes between
+//!   the agent and its command yet), so today the queue degradation is the
+//!   path every in-band conclusion takes; see [`CommandTakeover`]. The
+//!   monitor's tick is also the auto-termination watchdog of the trees it has
+//!   taken over (`[anti_halting.interactive_background] timeout`), and session
+//!   end terminates the rest.
+//! * **While the concluded command stays alive** its monitor reminds about it
+//!   on the backoff schedule — each reminder a fresh `process.timeout` line
+//!   replacing the standing one — and the command's end retracts whichever
+//!   stands.
 //!
 //! ## Recovery: `StallIncident` → `AntiHaltingResumeConfirmed`
 //!
@@ -130,18 +178,20 @@
 //! agent's own helpers) never count.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use ah_command_trace_proto::{Request, UNATTRIBUTED_COMMAND_ID};
 use ah_command_trace_server::anti_halting::{
-    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BroadcastEventEmitter, EventEmitter,
-    HangAction, LadderEventForwarder, RecoveryAction, StallIncident,
+    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BroadcastEventEmitter, CommandLaunch,
+    EventEmitter, ForegroundDeliveryCapability, HangAction, LadderEventForwarder, MonitorClock,
+    ProcessTimeouts, RecoveryAction, ResolvedDelivery, StallIncident,
 };
-use ah_hang_diag::{HangDiagnosticEngine, StallConclusion};
+use ah_hang_diag::{HangDiagnosticEngine, StallConclusion, StallDelivery};
 use ah_notification_routing::AntiHaltingChannel;
-use ah_proc_inspect::{InspectError, ProcessState};
+use ah_proc_inspect::{InspectError, ProcessInspector, ProcessState};
 use ah_rest_api_contract::SessionEvent as RecordedSessionEvent;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -196,6 +246,13 @@ const MAX_PROTOCOL_PROBE_BYTES: usize = 64 * 1024;
 /// `CommandChunk::stream_type` of standard output.
 const STDOUT_STREAM: u8 = 0;
 
+/// The most background-launch reports kept while no monitored command matches
+/// them yet (the agent's report raced the command's start).
+const MAX_PENDING_LAUNCHES: usize = 64;
+
+/// How long a background-launch report waits for its command's start.
+const PENDING_LAUNCH_TTL: Duration = Duration::from_secs(120);
+
 /// The argument the recorder's command supervisor is re-executed with
 /// (`ah_proc_contain::command_supervisor::ARGUMENT`): the supervisor stands
 /// between the recorder and the recorded command on Unix.
@@ -220,6 +277,85 @@ const SHELLS: &[&str] = &[
     "cmd",
 ];
 
+/// The seam the live monitor drives to perform an `auto_background` takeover.
+///
+/// A conclusion resolved to [`StallDelivery::InBand`] means the hung foreground
+/// command must be **detached from the agent** — its tool call completed with
+/// the synthetic exit code 130 and the `[AH-ANTI-HALT]` block as its output —
+/// while the process tree keeps running on a recorder-owned terminal
+/// (`specs/Agent-Anti-Halting.md` § "Interactive Process Background
+/// Management"). The detachment is performed by whoever owns the agent's I/O
+/// for the command (the passthrough recorder / the command-trace shim); the
+/// monitor drives it through this trait and then adopts the surviving tree
+/// into its [`BackgroundProcessManager`], so snapshot / send-keys / kill work.
+///
+/// **No transport is installed yet** — it is Agent Notification Channel M11
+/// phase 2b. Today the agent's foreground command runs on the agent's own
+/// pipes (or output file) and no Agent Harbor process interposes between the
+/// agent and the command, so nothing can yet hand the monitor a detached,
+/// PTY-backed tree; [`LiveCommands::deliver_in_band`] therefore degrades every
+/// in-band conclusion to `monitor` delivery on the queue — the agent's call is
+/// never left hanging and the process is never left half-detached. Phase 2b
+/// implements this trait (see `specs/Agent-Anti-Halting.md` § "Interactive
+/// Process Background Management" → "Implementation" for what each surveyed
+/// harness waits for) and installs it with
+/// [`LiveAntiHaltingSetup::with_takeover`]; the delivery logic does not change.
+///
+/// # Contract
+///
+/// * The monitor calls [`Self::take_over`] only after the session's
+///   [`BackgroundProcessManager`] has confirmed it will accept the tree
+///   (`[anti_halting.interactive_background]` enabled, below
+///   `max_concurrent`), so a successful detach is never followed by a refusal
+///   that would leave the tree unowned.
+/// * `Ok` means the agent's tool call **has completed** with
+///   [`ah_background_proc::SYNTHETIC_EXIT_CODE`] and the rendered block, and
+///   the returned tree is running detached from the agent; the monitor then
+///   owns it (snapshot / send-keys / kill, auto-termination, session-end
+///   teardown).
+/// * `Err` means nothing reached the agent and the command is still the
+///   agent's foreground command, untouched; the monitor degrades to queue
+///   delivery. A transport must never return `Err` after it has started
+///   detaching.
+pub trait CommandTakeover: Send + Sync {
+    /// Detach the command named by `request` from the agent, returning the
+    /// surviving tree to adopt, or an error when the takeover cannot be
+    /// completed cleanly (the caller then degrades to queue delivery, never
+    /// leaving the agent's call hanging). See the trait's contract.
+    fn take_over(
+        &self,
+        request: TakeoverRequest<'_>,
+    ) -> Result<TakeoverOutcome, TakeoverUnavailable>;
+}
+
+/// What the monitor asks a [`CommandTakeover`] to detach.
+#[derive(Debug)]
+pub struct TakeoverRequest<'a> {
+    /// The command-trace id (the root process's id) of the command.
+    pub command_id: &'a str,
+    /// The command's root pid.
+    pub pid: u32,
+    /// The rendered `[AH-ANTI-HALT]` block the transport returns to the agent
+    /// as the command's tool output.
+    pub block: &'a ah_background_proc::AntiHaltBlock,
+}
+
+/// The surviving tree a [`CommandTakeover`] hands back for the monitor to adopt.
+pub struct TakeoverOutcome {
+    /// The pid the surviving tree is now rooted at (the command's root; it keeps
+    /// running, reparented, detached from the agent).
+    pub root_pid: u32,
+    /// The recorder-owned terminal the tree now runs on, for snapshot /
+    /// send-keys; `None` when the takeover kept no interactive terminal.
+    #[cfg(unix)]
+    pub terminal: Option<ah_background_proc::TerminalSession>,
+}
+
+/// The takeover could not be completed; the monitor degrades to queue delivery.
+#[derive(Debug, thiserror::Error)]
+#[error("the auto_background takeover could not be completed: {0}")]
+pub struct TakeoverUnavailable(pub String);
+
 /// Everything a bridge needs to monitor a session's live commands.
 ///
 /// The configuration is resolved by whoever owns the session — the recorder
@@ -235,6 +371,9 @@ pub struct LiveAntiHaltingSetup {
     agent_host_pid: Option<u32>,
     engine: Option<Arc<HangDiagnosticEngine>>,
     max_commands: usize,
+    agent_capability: ForegroundDeliveryCapability,
+    clock: Option<Arc<dyn MonitorClock>>,
+    takeover: Option<Arc<dyn CommandTakeover>>,
 }
 
 impl std::fmt::Debug for LiveAntiHaltingSetup {
@@ -250,6 +389,9 @@ impl std::fmt::Debug for LiveAntiHaltingSetup {
                 &self.engine.as_ref().map(|engine| engine.platform()),
             )
             .field("max_commands", &self.max_commands)
+            .field("agent_capability", &self.agent_capability)
+            .field("clock", &self.clock)
+            .field("takeover", &self.takeover.is_some())
             .finish()
     }
 }
@@ -266,7 +408,49 @@ impl LiveAntiHaltingSetup {
             agent_host_pid: None,
             engine: None,
             max_commands: DEFAULT_MAX_LIVE_COMMANDS,
+            agent_capability: ForegroundDeliveryCapability::unknown_agent(
+                "the recorded agent was not named to the monitor, so no capability record \
+                 applies",
+            ),
+            clock: None,
+            takeover: None,
         }
+    }
+
+    /// Install the [`CommandTakeover`] transport the monitor drives for an
+    /// `auto_background` conclusion. Without one, in-band conclusions degrade
+    /// to `monitor` delivery on the queue.
+    #[must_use]
+    pub fn with_takeover(mut self, takeover: Arc<dyn CommandTakeover>) -> Self {
+        self.takeover = Some(takeover);
+        self
+    }
+
+    /// Resolve `[anti_halting.process_timeouts] mode = "auto"` for a command
+    /// that does not report its agent itself against `capability`: what the
+    /// version-pinned capability record of the agent the session is recorded
+    /// for says about a foreground command
+    /// (`NotificationCapability::foreground_delivery`). Without one, the agent
+    /// is unknown: like an agent with no verified stream tool, it is assumed
+    /// to be blocked by a foreground command.
+    #[must_use]
+    pub fn with_agent_capability(mut self, capability: ForegroundDeliveryCapability) -> Self {
+        self.agent_capability = capability;
+        self
+    }
+
+    /// The capability `mode = "auto"` resolves a command that reports no
+    /// agent of its own against.
+    #[must_use]
+    pub fn agent_capability(&self) -> &ForegroundDeliveryCapability {
+        &self.agent_capability
+    }
+
+    /// Run the monitors' reminder schedules on `clock` instead of real time.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn MonitorClock>) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     /// Publish conclusions through `channel` (M7's class-1 producer, built for
@@ -359,6 +543,9 @@ enum LiveInput {
         path: String,
         bytes_written: u64,
     },
+    /// The agent reported that a command it started keeps running after the
+    /// tool call that started it returned.
+    BackgroundLaunch(BackgroundLaunch),
     Shutdown(Option<oneshot::Sender<()>>),
 }
 
@@ -444,6 +631,14 @@ impl LiveAntiHaltingInput {
             bytes_written,
         });
     }
+
+    /// Report that the agent left a command running in the background (the
+    /// recorder's native session watcher sees it in the agent's tool results,
+    /// [`AgentBackgroundLaunches`]): no foreground tool call waits on it any
+    /// more, so its stall is delivered on the queue.
+    pub fn record_background_launch(&self, launch: BackgroundLaunch) {
+        let _ = self.sender.send(LiveInput::BackgroundLaunch(launch));
+    }
 }
 
 /// The running monitor task for one session's live commands.
@@ -492,6 +687,11 @@ impl LiveAntiHalting {
     /// See [`LiveAntiHaltingInput::record_file_write`].
     pub fn record_file_write(&self, path: impl Into<String>, bytes_written: u64) {
         self.input.record_file_write(path, bytes_written);
+    }
+
+    /// See [`LiveAntiHaltingInput::record_background_launch`].
+    pub fn record_background_launch(&self, launch: BackgroundLaunch) {
+        self.input.record_background_launch(launch);
     }
 
     /// Stop every monitor — retracting each standing conclusion — and wait
@@ -550,6 +750,17 @@ struct LiveCommand {
     /// The process's exit, observed where the shim reports no end
     /// (Windows); `None` elsewhere.
     exit_watch: Option<exit_watch::ExitWatch>,
+    /// The command's latest argument vector (a later report re-describes an
+    /// `exec`), for matching what the agent reports about it.
+    args: Vec<String>,
+    /// Whether a foreground tool call waits on it, as far as the agent said.
+    launch: CommandLaunch,
+    /// The agent and version the command itself reported, when it did.
+    reported_agent: Option<ReportedAgent>,
+    /// What the capability record says for them.
+    capability: Option<ForegroundDeliveryCapability>,
+    /// The delivery resolved for it at the last check.
+    delivery: Option<ResolvedDelivery>,
 }
 
 /// A process known to be the agent: the agent's own runtime, the plumbing
@@ -583,7 +794,7 @@ impl AgentSide {
 /// What a process's start says about it beyond its image: read from its
 /// environment (and, for the agent's internal shells, its argument vector)
 /// when the start is reported.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StartMarks {
     /// An Agent Harbor launcher marked this process as the agent or its
     /// launch wrapper (`ah_command_trace_proto::is_launched_agent`).
@@ -593,6 +804,8 @@ pub(crate) struct StartMarks {
     internal: Option<&'static str>,
     /// A package runner's script ([`is_package_script`]): launch plumbing.
     package_script: bool,
+    /// The agent (and its version) the process's environment says ran it.
+    reported_agent: Option<ReportedAgent>,
 }
 
 impl StartMarks {
@@ -601,9 +814,90 @@ impl StartMarks {
             launched_agent: ah_command_trace_proto::is_launched_agent(env, ppid),
             internal: agent_internal_shell(args, env),
             package_script: is_package_script(args, env),
+            reported_agent: ReportedAgent::from_env(env),
         }
     }
 }
+
+/// The agent — and its version — a command's own environment says started it:
+/// what `[anti_halting.process_timeouts] mode = "auto"` looks the capability
+/// record up for (`specs/Agent-Anti-Halting.md` § "Process Timeout Delivery
+/// and Periodic Backoff": the agent "and reported version").
+///
+/// Claude Code tags every shell of its Bash tool
+/// `AI_AGENT=claude-code_<version>_agent`, its version with dashes for dots
+/// (`claude-code_2-1-272_agent`; the `Dqn` tag builder in the 2.1.272
+/// bundle) — the exact version of the binary that runs the command, which no
+/// probe of the agent on `PATH` can promise.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportedAgent {
+    /// The capability record's agent key (`claude_code`).
+    pub agent: &'static str,
+    /// The version, dotted (`2.1.272`).
+    pub version: String,
+}
+
+impl ReportedAgent {
+    /// What `env` reports, if anything.
+    fn from_env(env: &[Vec<u8>]) -> Option<Self> {
+        let tag = std::str::from_utf8(env_value(env, "AI_AGENT")?).ok()?;
+        let dashed = tag.strip_prefix("claude-code_")?.rsplit_once('_')?.0;
+        let mut parts = dashed.split('-');
+        let release: Vec<&str> = parts.by_ref().take(3).collect();
+        if release.len() != 3
+            || release
+                .iter()
+                .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return None;
+        }
+        let mut version = release.join(".");
+        let pre_release: Vec<&str> = parts.collect();
+        if !pre_release.is_empty() {
+            version.push('-');
+            version.push_str(&pre_release.join("."));
+        }
+        Some(Self {
+            agent: "claude_code",
+            version,
+        })
+    }
+
+    /// What the agent's capability record says about a foreground command at
+    /// this version.
+    fn foreground_delivery(&self) -> ForegroundDeliveryCapability {
+        crate::notification_capability::notification_capability_for_key(
+            self.agent,
+            Some(&self.version),
+        )
+        .foreground_delivery()
+    }
+
+    /// Whether the agent's report that it left this command running in the
+    /// background ([`BackgroundLaunch::OutputFile`]) is trusted: Claude Code at
+    /// a version its wording was verified for
+    /// ([`CLAUDE_CODE_BACKGROUND_REPORTS`]). Like a capability record, an
+    /// unverified version is not read — its command stays foreground.
+    fn background_reports_verified(&self) -> bool {
+        let (first, last) = CLAUDE_CODE_BACKGROUND_REPORTS;
+        self.agent == "claude_code"
+            && ah_domain_types::agent_version::parse_agent_version(&self.version).is_some_and(
+                |version| {
+                    ah_domain_types::agent_version::check_version_in_range(&version, first, last)
+                        .is_ok()
+                },
+            )
+    }
+}
+
+/// The Claude Code versions whose Bash tool was read to report a command it
+/// left running in the background as "… Output is being written to: <path>"
+/// — every way one gets there (`run_in_background`, the timeout's
+/// auto-backgrounding, Ctrl+B, a message arriving mid-command) — with the
+/// shell's standard output pointed at that file: the 2.1.272 bundle the dev
+/// shell pins, and the wording present in the 2.1.140 and 2.1.300 builds. A
+/// command reporting another version is not matched against such a report.
+const CLAUDE_CODE_BACKGROUND_REPORTS: (&str, &str) = ("2.1.140", "2.1.300");
 
 /// Where [`LiveCommands::place_ancestry`] found a process.
 enum Placed {
@@ -650,6 +944,28 @@ struct LiveCommands {
     capacity_warned: bool,
     agent_side_full_warned: bool,
     identity_mismatch_warned: bool,
+    /// `[anti_halting.process_timeouts]`, validated.
+    process_timeouts: ProcessTimeouts,
+    /// What the recorded agent's capability record says, for commands that
+    /// report no agent of their own.
+    agent_capability: ForegroundDeliveryCapability,
+    /// The monitors' reminder clock, when not real time.
+    clock: Option<Arc<dyn MonitorClock>>,
+    /// The class-1 producer's input, for conclusions this task publishes
+    /// itself ([`Self::deliver_in_band`]'s queue-delivery degradation); `None`
+    /// without a channel and after session end.
+    ladder: Option<LadderEventForwarder>,
+    /// Background-launch reports no monitored command matched yet.
+    pending_launches: VecDeque<(Instant, BackgroundLaunch)>,
+    /// The taken-over commands of an `auto_background` delivery: Agent Harbor
+    /// owns their trees, so [`Self::finish`] terminates and reaps them at
+    /// session end ([`BackgroundProcessManager::terminate_all`]). Configured
+    /// by `[anti_halting.interactive_background]`.
+    background: ah_background_proc::BackgroundProcessManager,
+    /// The seam that detaches a hung foreground command from the agent; `None`
+    /// until M11 phase 2b installs a transport (the in-band conclusion then
+    /// degrades to queue delivery). See [`CommandTakeover`].
+    takeover: Option<Arc<dyn CommandTakeover>>,
 }
 
 impl LiveCommands {
@@ -662,6 +978,9 @@ impl LiveCommands {
             agent_host_pid,
             engine,
             max_commands,
+            agent_capability,
+            clock,
+            takeover,
         } = setup;
         let engine = engine.unwrap_or_else(|| {
             Arc::new(HangDiagnosticEngine::for_current_platform(
@@ -671,11 +990,13 @@ impl LiveCommands {
         let (tap, conclusions) = mpsc::unbounded_channel();
         let mut emitters: Vec<Arc<dyn EventEmitter>> = vec![Arc::new(ConclusionTap(tap))];
         // M7's class-1 producer, attached to every monitor of the session.
+        let mut ladder = None;
         let consumer = match channel {
             Some(channel) => {
-                let (forwarder, ladder) = LadderEventForwarder::channel();
-                emitters.push(Arc::new(forwarder));
-                Some(tokio::spawn(channel.run(ladder)))
+                let (forwarder, receiver) = LadderEventForwarder::channel();
+                emitters.push(Arc::new(forwarder.clone()));
+                ladder = Some(forwarder);
+                Some(tokio::spawn(channel.run(receiver)))
             }
             None => {
                 info!(
@@ -695,8 +1016,17 @@ impl LiveCommands {
             initial_timeout_ms = config.initial_timeout.as_millis() as u64,
             max_extensions = config.max_timeout_extensions,
             evidence_dir = %config.evidence_dir.display(),
+            process_timeouts_mode = %config.process_timeouts.mode,
+            reminder_initial_ms = config.process_timeouts.backoff.initial().as_millis() as u64,
+            reminder_multiplier = config.process_timeouts.backoff.multiplier(),
+            reminder_cap_ms = config.process_timeouts.backoff.cap().as_millis() as u64,
+            agent_capability = %agent_capability.basis,
             "monitoring the session's live commands"
         );
+        let background = ah_background_proc::BackgroundProcessManager::new(
+            config.interactive_background.to_manager_config(),
+        );
+        let process_timeouts = config.process_timeouts;
         Self {
             config,
             session_id,
@@ -719,6 +1049,13 @@ impl LiveCommands {
             capacity_warned: false,
             agent_side_full_warned: false,
             identity_mismatch_warned: false,
+            process_timeouts,
+            agent_capability,
+            clock,
+            ladder,
+            pending_launches: VecDeque::new(),
+            background,
+            takeover,
         }
     }
 
@@ -774,6 +1111,7 @@ impl LiveCommands {
                 path,
                 bytes_written,
             } => self.file_written(command_id, &path, bytes_written),
+            LiveInput::BackgroundLaunch(launch) => self.background_launched(launch),
             LiveInput::Shutdown(_) => {}
         }
         self.take_conclusions();
@@ -851,6 +1189,9 @@ impl LiveCommands {
             if command.monitor.active_command() != Some(description.as_str()) {
                 let _ = command.monitor.update_command(description);
             }
+            command.args = args.to_vec();
+            // What it executes now may be what the agent said it left running.
+            self.match_pending_launches(key);
             return;
         }
         // An agent-side process that exec'ed is still agent-side — unless it
@@ -957,12 +1298,27 @@ impl LiveCommands {
             );
             return;
         }
-        self.start_monitoring(key, pid, ppid, description);
+        self.start_monitoring(
+            key,
+            pid,
+            ppid,
+            description,
+            args,
+            marks.reported_agent.as_ref(),
+        );
     }
 
     /// Start a monitor for the command `key`, process `pid`, started by the
     /// agent's `ppid`.
-    fn start_monitoring(&mut self, key: u64, pid: u32, ppid: u32, description: String) {
+    fn start_monitoring(
+        &mut self,
+        key: u64,
+        pid: u32,
+        ppid: u32,
+        description: String,
+        args: &[String],
+        reported_agent: Option<&ReportedAgent>,
+    ) {
         if self.commands.len() >= self.max_commands {
             if !self.capacity_warned {
                 self.capacity_warned = true;
@@ -1010,6 +1366,9 @@ impl LiveCommands {
         if let Some(emitter) = &self.emitter {
             monitor.set_event_emitter(Arc::clone(emitter));
         }
+        if let Some(clock) = &self.clock {
+            monitor.set_clock(Arc::clone(clock));
+        }
         if let Err(error) = monitor.start_command(pid, description) {
             warn!(
                 component = "ah-agents",
@@ -1038,9 +1397,15 @@ impl LiveCommands {
                 gone_since: None,
                 stdout_probe: Some(Vec::new()),
                 exit_watch: exit_watch::ExitWatch::open(pid),
+                args: args.to_vec(),
+                launch: CommandLaunch::Foreground,
+                capability: reported_agent.map(ReportedAgent::foreground_delivery),
+                reported_agent: reported_agent.cloned(),
+                delivery: None,
             },
         );
         self.adopt_children_of(key, pid);
+        self.match_pending_launches(key);
     }
 
     /// `pid` was started inside the tree of the monitored command `root`.
@@ -1497,6 +1862,7 @@ impl LiveCommands {
                 continue;
             };
             let incident = StallIncident::open_for(self.session_id.clone(), &conclusion);
+            let resolved = self.commands.get(&stalled).and_then(|command| command.delivery.clone());
             info!(
                 component = "ah-agents",
                 operation = "live_anti_halting",
@@ -1505,9 +1871,15 @@ impl LiveCommands {
                 diagnosis_id = %conclusion.diagnosis_id,
                 intervention_id = %incident.intervention_id,
                 category = conclusion.category.code(),
+                delivery = ?conclusion.delivery,
+                process_timeouts_mode = %resolved.as_ref().map_or("monitor", |r| r.mode.as_str()),
+                reason = %resolved.as_ref().map_or("", |r| r.reason.as_str()),
                 "concluded a live command's stall; the agent is notified (termination is not \
                  configured)"
             );
+            if conclusion.delivery == StallDelivery::InBand {
+                self.deliver_in_band(&conclusion, stalled);
+            }
             if self.incidents.len() >= MAX_OPEN_INCIDENTS {
                 self.incidents.pop_front();
             }
@@ -1539,6 +1911,11 @@ impl LiveCommands {
                 }
                 continue;
             }
+            // The delivery in force if this check concludes the stall.
+            let capability = command.capability.as_ref().unwrap_or(&self.agent_capability);
+            let resolved = self.process_timeouts.resolve(&command.launch, capability);
+            command.monitor.set_stall_delivery(resolved.delivery);
+            command.delivery = Some(resolved);
             match command.monitor.check_hang_conditions() {
                 Ok(Some(result)) => match result.action {
                     HangAction::TriggerDiagnosis => debug!(
@@ -1556,8 +1933,20 @@ impl LiveCommands {
                     ),
                     // The conclusion is delivered as a notification; a
                     // standing one is re-reported by every check until the
-                    // command ends, and nothing more is done about it.
-                    HangAction::Kill => {}
+                    // command ends, and nothing more is done about it — but
+                    // for its reminders, which the monitor publishes itself.
+                    HangAction::Kill => {
+                        if let Some(reminder) = &result.reminder {
+                            debug!(
+                                component = "ah-agents",
+                                operation = "live_anti_halting",
+                                pid = command.pid,
+                                reminder = reminder.reminder,
+                                next_in_secs = reminder.next_in.as_secs(),
+                                "a concluded command is still running; reminded"
+                            );
+                        }
+                    }
                 },
                 Ok(None) => {}
                 Err(error) => debug!(
@@ -1569,6 +1958,23 @@ impl LiveCommands {
             }
         }
         self.take_conclusions();
+        // The auto-termination watchdog of the taken-over (`auto_background`)
+        // trees: every tick, a tree left without interaction for
+        // `[anti_halting.interactive_background] timeout` is terminated through
+        // its containment handle (`specs/Agent-Anti-Halting.md` § "Cleanup
+        // Safety Guarantees" item 4). Nothing to do while none is taken over.
+        if !self.background.is_empty() {
+            for expired in self.background.cleanup_expired() {
+                info!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid = expired.pid,
+                    "auto-terminated a taken-over command left without interaction for its \
+                     interactive_background timeout"
+                );
+            }
+        }
         for (key, code) in exited {
             debug!(
                 component = "ah-agents",
@@ -1590,6 +1996,279 @@ impl LiveCommands {
         }
     }
 
+    /// Deliver an `auto_background` (`StallDelivery::InBand`) conclusion.
+    ///
+    /// The hung foreground command is taken over through the installed
+    /// [`CommandTakeover`] transport: its tool call completes with the
+    /// synthetic exit code 130 and the `[AH-ANTI-HALT]` block as its output,
+    /// and the surviving process tree is adopted into the
+    /// [`BackgroundProcessManager`] (snapshot / send-keys / kill, and
+    /// terminated at session end). The class-1 producer then publishes nothing
+    /// for the conclusion — it reached the agent in-band — while its reminders
+    /// still follow on the queue (phase 1).
+    ///
+    /// When no transport is installed, or the takeover cannot be completed
+    /// cleanly, the conclusion is instead published on the session's queue as a
+    /// `monitor` delivery — the safe degradation the deliverable requires, so
+    /// the agent's call is never left hanging and the process is never left
+    /// half-detached. Until Agent Notification Channel M11 phase 2b installs a
+    /// transport (the agent's command runs on its own pipes, with nothing yet
+    /// positioned to detach it), this is the path every in-band conclusion
+    /// takes; see [`CommandTakeover`] and `specs/Agent-Anti-Halting.md`.
+    fn deliver_in_band(&mut self, conclusion: &StallConclusion, stalled: u64) {
+        if self.try_take_over(conclusion, stalled) {
+            info!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                pid = conclusion.subject.pid,
+                diagnosis_id = %conclusion.diagnosis_id,
+                "took the hung foreground command over (auto_background); the agent's tool call \
+                 returned exit 130 with the [AH-ANTI-HALT] block, and Agent Harbor now owns its \
+                 tree"
+            );
+            return;
+        }
+        info!(
+            component = "ah-agents",
+            operation = "live_anti_halting",
+            session_id = %self.session_id,
+            pid = conclusion.subject.pid,
+            diagnosis_id = %conclusion.diagnosis_id,
+            "the stall resolved to auto_background but no takeover transport could complete it; \
+             delivering it on the session's queue instead (safe degradation)"
+        );
+        let Some(ladder) = &self.ladder else {
+            return;
+        };
+        ladder.emit(AntiHaltingEvent::StallConcluded {
+            conclusion: StallConclusion {
+                delivery: StallDelivery::Monitor,
+                ..conclusion.clone()
+            },
+            timestamp_secs: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+        });
+    }
+
+    /// Attempt the `auto_background` takeover of the command `stalled`.
+    ///
+    /// Returns `true` when the command was detached from the agent and its tree
+    /// adopted into the background manager (in-band delivery complete), `false`
+    /// when the caller must degrade to queue delivery.
+    fn try_take_over(&mut self, conclusion: &StallConclusion, stalled: u64) -> bool {
+        let Some(takeover) = self.takeover.clone() else {
+            return false;
+        };
+        let Some(command) = self.commands.get(&stalled) else {
+            return false;
+        };
+        // Ask the manager before detaching anything: once the agent has been
+        // told the command ended, a refusal would leave a tree nobody owns.
+        if !self.background_accepts_a_takeover(conclusion.subject.pid) {
+            return false;
+        }
+        let block = self.anti_halt_block(conclusion, command);
+        let request = TakeoverRequest {
+            command_id: conclusion.subject.command_id.as_str(),
+            pid: conclusion.subject.pid,
+            block: &block,
+        };
+        let outcome = match takeover.take_over(request) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid = conclusion.subject.pid,
+                    "the takeover transport could not detach the command: {error}"
+                );
+                return false;
+            }
+        };
+        self.adopt_taken_over(outcome, block.command)
+    }
+
+    /// Whether the session's background manager will accept a taken-over tree
+    /// now (`[anti_halting.interactive_background]` enabled and below
+    /// `max_concurrent`); logs why not.
+    #[cfg(unix)]
+    fn background_accepts_a_takeover(&self, pid: u32) -> bool {
+        match self.background.ensure_can_take_over() {
+            Ok(()) => true,
+            Err(error) => {
+                info!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid,
+                    "not taking the hung command over: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// No platform but Unix can contain a taken-over tree yet, so nothing is
+    /// ever detached there.
+    #[cfg(not(unix))]
+    fn background_accepts_a_takeover(&self, _pid: u32) -> bool {
+        false
+    }
+
+    /// Adopt a detached tree into the background manager. Returns `false` (so
+    /// the caller degrades) if the manager refuses it, which after the
+    /// pre-flight only happens when the tree can no longer be contained (it
+    /// already exited).
+    #[cfg(unix)]
+    fn adopt_taken_over(&mut self, outcome: TakeoverOutcome, name: String) -> bool {
+        match self.background.take_over(outcome.root_pid, name, outcome.terminal) {
+            Ok(_) => true,
+            Err(error) => {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    pid = outcome.root_pid,
+                    "the background process manager refused the taken-over tree: {error}"
+                );
+                false
+            }
+        }
+    }
+
+    /// Unreachable in practice: [`Self::background_accepts_a_takeover`] stops
+    /// a takeover before the transport runs on these platforms.
+    #[cfg(not(unix))]
+    fn adopt_taken_over(&mut self, _outcome: TakeoverOutcome, _name: String) -> bool {
+        false
+    }
+
+    /// Build the agent-visible `[AH-ANTI-HALT]` block for `command`'s
+    /// conclusion: its classification, the command line, the interaction
+    /// commands, and the recommended non-interactive alternatives from
+    /// `ah_hang_diag::remediation` when the configuration shows them.
+    fn anti_halt_block(
+        &self,
+        conclusion: &StallConclusion,
+        command: &LiveCommand,
+    ) -> ah_background_proc::AntiHaltBlock {
+        let settings = &self.config.interactive_background;
+        let alternatives = if settings.show_alternatives {
+            ah_hang_diag::remediation::get_remediation_actions(conclusion.category)
+                .into_iter()
+                .map(|action| match action.example {
+                    Some(example) => format!("{}: {example}", action.description),
+                    None => action.description,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ah_background_proc::AntiHaltBlock {
+            command: describe(
+                command.args.first().map(String::as_str).unwrap_or_default(),
+                &command.args,
+            ),
+            command_id: conclusion.subject.command_id.clone(),
+            pid: conclusion.subject.pid,
+            // The lowercase taxonomy name the incident and the spec's block
+            // use (`interactive`, `network`, …), not the four-letter code.
+            classification: ah_command_trace_server::anti_halting::stall_type_for(
+                conclusion.category,
+            )
+            .to_string(),
+            // The classification confidence stays behind the evidence-bundle
+            // reference with the rest of the diagnosis prose; the block names
+            // the category and points at `ah agent evidence show <bundle>`.
+            confidence: None,
+            last_output: Vec::new(),
+            auto_terminate_in: settings.timeout,
+            alternatives,
+            show_alternatives: settings.show_alternatives,
+        }
+    }
+
+    /// The agent left a command running in the background: mark the command
+    /// it names, or keep the report until that command starts.
+    fn background_launched(&mut self, launch: BackgroundLaunch) {
+        match self.command_launched_as(&launch) {
+            Some(key) => self.mark_background(key, &launch),
+            None => {
+                debug!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    launch = ?launch,
+                    "the agent reported a command left running that no monitored command \
+                     matches yet; keeping the report"
+                );
+                if self.pending_launches.len() >= MAX_PENDING_LAUNCHES {
+                    self.pending_launches.pop_front();
+                }
+                self.pending_launches.push_back((Instant::now(), launch));
+            }
+        }
+    }
+
+    /// The monitored command `launch` names, if one does.
+    fn command_launched_as(&self, launch: &BackgroundLaunch) -> Option<u64> {
+        self.commands
+            .iter()
+            .find(|(_, command)| launch.names(command, self.engine.inspector()))
+            .map(|(key, _)| *key)
+            .or_else(|| match launch {
+                // A tree member's pid names its command.
+                BackgroundLaunch::Pid(pid) => self.members.get(pid).copied(),
+                _ => None,
+            })
+    }
+
+    /// Match the reports kept for `key`'s command (it just started, or was
+    /// re-described), dropping those that waited too long.
+    fn match_pending_launches(&mut self, key: u64) {
+        self.pending_launches.retain(|(at, _)| at.elapsed() < PENDING_LAUNCH_TTL);
+        let Some(command) = self.commands.get(&key) else {
+            return;
+        };
+        let inspector = self.engine.inspector();
+        let Some(position) = self
+            .pending_launches
+            .iter()
+            .position(|(_, launch)| launch.names(command, inspector))
+        else {
+            return;
+        };
+        if let Some((_, launch)) = self.pending_launches.remove(position) {
+            self.mark_background(key, &launch);
+        }
+    }
+
+    /// `key`'s command runs in the background: no foreground tool call waits
+    /// on it.
+    fn mark_background(&mut self, key: u64, launch: &BackgroundLaunch) {
+        let Some(command) = self.commands.get_mut(&key) else {
+            return;
+        };
+        if matches!(command.launch, CommandLaunch::Background { .. }) {
+            return;
+        }
+        info!(
+            component = "ah-agents",
+            operation = "live_anti_halting",
+            session_id = %self.session_id,
+            pid = command.pid,
+            launch = ?launch,
+            "the agent left a command running in the background; a stall in it is delivered on \
+             the session's queue"
+        );
+        command.launch = CommandLaunch::Background {
+            evidence: launch.describe(),
+        };
+    }
+
     /// Session end: stop every monitor (retracting standing conclusions),
     /// detach the class-1 producer and wait for it to drain.
     async fn finish(&mut self) {
@@ -1601,6 +2280,21 @@ impl LiveCommands {
         }
         self.root_pids.clear();
         self.members.clear();
+        // Session end: Agent Harbor owns every taken-over (`auto_background`)
+        // process tree, because the agent harness was told the command exited
+        // 130, so terminate and reap them all before the session reaches a
+        // terminal state (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
+        // Guarantees" item 2). A session with no takeover leaves nothing to do.
+        let survivors = self.background.terminate_all();
+        if !survivors.is_empty() {
+            warn!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                ?survivors,
+                "some taken-over background process trees survived session-end teardown"
+            );
+        }
         if !self.incidents.is_empty() {
             debug!(
                 component = "ah-agents",
@@ -1611,9 +2305,10 @@ impl LiveCommands {
             );
             self.incidents.clear();
         }
-        // The monitors are gone; with this last reference the forwarder's
+        // The monitors are gone; with these last references the forwarder's
         // sender closes and the producer ends after acting on what it has.
         self.emitter = None;
+        self.ladder = None;
         if let Some(consumer) = self.consumer.take() {
             if tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT, consumer).await.is_err() {
                 warn!(
@@ -1662,6 +2357,224 @@ fn describe(executable: &str, args: &[String]) -> String {
         description.push('…');
     }
     description
+}
+
+/// What an agent reported when a tool call returned while the command it
+/// started keeps running: the identity, in the agent's own words, of the
+/// command it left in the background.
+///
+/// Read from the agent's native session file by [`AgentBackgroundLaunches`];
+/// each form is the one the agent's tool result carries (the strings were
+/// read from the agents' sources and bundles, versions as noted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackgroundLaunch {
+    /// The command's process id — Gemini CLI (0.64): "Command is running in
+    /// background. PID: <pid>." and "Command moved to background (PID: <pid>)."
+    /// (the pid of the shell it spawned, the monitored command).
+    Pid(u32),
+    /// The file the command's standard output is written to — Claude Code
+    /// (2.1.140–2.1.300): "… Output is being written to: <path>" on every way
+    /// a Bash command reaches the background (`run_in_background`, its timeout
+    /// auto-backgrounding, Ctrl+B, an interrupted turn). Claude Code points the
+    /// shell's standard output at that file itself, so the monitored command
+    /// is the one whose descriptor 1 is it.
+    OutputFile(PathBuf),
+    /// The command string of the tool call — Codex unified exec: a result
+    /// saying "Process running with session ID <n>" returned after its yield
+    /// time while the `exec_command`'s `cmd` keeps running; the shell runs
+    /// that string as its command-string argument.
+    CommandString(String),
+}
+
+impl BackgroundLaunch {
+    /// Whether this report names the monitored `command` (`inspector` reads
+    /// its standard output). Claude Code's output file names only a command
+    /// that reports a Claude Code version the wording was verified for
+    /// ([`ReportedAgent::background_reports_verified`]).
+    fn names(&self, command: &LiveCommand, inspector: &dyn ProcessInspector) -> bool {
+        match self {
+            Self::Pid(reported) => *reported == command.pid,
+            Self::OutputFile(path) => {
+                command
+                    .reported_agent
+                    .as_ref()
+                    .is_some_and(ReportedAgent::background_reports_verified)
+                    && standard_output_is(inspector, command.pid, path)
+            }
+            Self::CommandString(text) => command.args.iter().skip(1).any(|arg| arg == text),
+        }
+    }
+
+    /// For the log and the resolution's reason; never the command string
+    /// (it can carry credentials).
+    fn describe(&self) -> String {
+        match self {
+            Self::Pid(pid) => format!("the agent reported pid {pid} left running"),
+            Self::OutputFile(path) => format!(
+                "the agent reported the command's output file {} left running",
+                path.display()
+            ),
+            Self::CommandString(_) => {
+                "the agent reported the tool call's command left running".to_string()
+            }
+        }
+    }
+}
+
+/// Whether descriptor 1 of `pid` is the file `path`.
+fn standard_output_is(inspector: &dyn ProcessInspector, pid: u32, path: &Path) -> bool {
+    let Ok(descriptors) = inspector.enumerate_fds(pid) else {
+        return false;
+    };
+    let Some(stdout) = descriptors
+        .iter()
+        .find(|descriptor| descriptor.fd == 1)
+        .and_then(|descriptor| descriptor.path.as_deref())
+    else {
+        return false;
+    };
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(Path::new(stdout)) == canonical(path)
+}
+
+/// The most shell tool calls remembered while they await their result.
+const MAX_PENDING_SHELL_CALLS: usize = 256;
+
+/// Recognises, in an agent's native session events (the recorder's session
+/// watcher), a **command the agent left running in the background**: a tool
+/// result returned while the command its tool call started keeps running.
+///
+/// The live monitor's foreground/background signal ([`CommandLaunch`]):
+/// background launches leave no trace in the process tree (module docs), so
+/// the agent's own report is the only one. A result that does not identify the
+/// command it left running — or an agent whose results this does not know —
+/// reports nothing, and the command stays foreground, the safe default.
+///
+/// Each agent's wording is read **only in that agent's results**
+/// ([`Self::for_agent`]: the agent the recorder's session watcher watches), so
+/// one agent's phrase quoted in another's tool output names nothing. Claude
+/// Code's is pinned to the versions it was verified for, by the version each
+/// command reports ([`CLAUDE_CODE_BACKGROUND_REPORTS`]). Gemini CLI's and
+/// Codex's commands report no version and none is probed, so theirs are pinned
+/// to the agent alone: a changed wording matches nothing, and the command
+/// stays foreground.
+#[derive(Debug, Default)]
+pub struct AgentBackgroundLaunches {
+    /// Whose wording this reads; `None` (the default) reads nothing.
+    reporter: Option<BackgroundReporter>,
+    /// Codex `exec_command` calls awaiting their result: tool id → `cmd`.
+    shell_calls: HashMap<String, String>,
+}
+
+/// An agent whose report of a command left running in the background was read
+/// from its sources ([`BackgroundLaunch`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackgroundReporter {
+    /// "Output is being written to: <path>".
+    ClaudeCode,
+    /// "Command is running in background. PID: <pid>." / "Command moved to
+    /// background (PID: <pid>)."
+    GeminiCli,
+    /// "Process running with session ID <n>", with the call's `cmd`.
+    Codex,
+}
+
+impl AgentBackgroundLaunches {
+    /// The reader of `agent`'s tool results. An agent whose wording was not
+    /// read from its sources (every other agent, including Gemini CLI forks)
+    /// reports nothing: its commands stay foreground.
+    #[must_use]
+    pub fn for_agent(agent: &ah_core::AgentType) -> Self {
+        use ah_core::AgentType;
+        let reporter = match agent {
+            AgentType::ClaudeCode => Some(BackgroundReporter::ClaudeCode),
+            AgentType::Gemini => Some(BackgroundReporter::GeminiCli),
+            AgentType::Codex => Some(BackgroundReporter::Codex),
+            _ => None,
+        };
+        Self {
+            reporter,
+            shell_calls: HashMap::new(),
+        }
+    }
+
+    /// Observe one session entry; returns the command left running when
+    /// `entry` is a tool result that reports one.
+    pub fn observe(
+        &mut self,
+        entry: &crate::session_watchers::SessionEntryType,
+    ) -> Option<BackgroundLaunch> {
+        use crate::session_watchers::SessionEntryType;
+        let reporter = self.reporter?;
+        match entry {
+            SessionEntryType::ToolUse {
+                tool_id: Some(tool_id),
+                args,
+                ..
+            } if reporter == BackgroundReporter::Codex => {
+                if let Some(command) = args.get("cmd").and_then(serde_json::Value::as_str) {
+                    if self.shell_calls.len() >= MAX_PENDING_SHELL_CALLS {
+                        self.shell_calls.clear();
+                    }
+                    self.shell_calls.insert(tool_id.clone(), command.to_string());
+                }
+                None
+            }
+            SessionEntryType::ToolResult {
+                tool_id, content, ..
+            } => {
+                let command = self.shell_calls.remove(tool_id);
+                background_launch_in(reporter, content, command)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The command a tool result of `reporter` reports left running, if it
+/// reports one; `command` is the result's tool call's command string, when it
+/// had one.
+fn background_launch_in(
+    reporter: BackgroundReporter,
+    result: &str,
+    command: Option<String>,
+) -> Option<BackgroundLaunch> {
+    match reporter {
+        // "Output is being written to: <path>" (with or without the colon in
+        // some versions' other task kinds), the path ending the sentence.
+        BackgroundReporter::ClaudeCode => {
+            let at = result.find("Output is being written to")?;
+            let rest = result[at + "Output is being written to".len()..].trim_start_matches(':');
+            let path = rest.split_whitespace().next()?.trim_end_matches(['.', ';', ',']);
+            (path.starts_with('/') || path.starts_with('\\') || path.get(1..2) == Some(":"))
+                .then(|| BackgroundLaunch::OutputFile(PathBuf::from(path)))
+        }
+        // "Command is running in background. PID: <pid>." and "Command moved
+        // to background (PID: <pid>)."
+        BackgroundReporter::GeminiCli => {
+            if !(result.contains("Command is running in background")
+                || result.contains("moved to background"))
+            {
+                return None;
+            }
+            let at = result.find("PID: ")?;
+            let digits: String =
+                result[at + "PID: ".len()..].chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u32>().ok().map(BackgroundLaunch::Pid)
+        }
+        // Unified exec: the result header says the process is still running
+        // — the header, not the command's output after "Output:", which the
+        // command itself writes; its call's `cmd` is the command string.
+        BackgroundReporter::Codex => {
+            let header = result.split("\nOutput:").next().unwrap_or(result);
+            header
+                .contains("Process running with session ID")
+                .then_some(command)
+                .flatten()
+                .map(BackgroundLaunch::CommandString)
+        }
+    }
 }
 
 /// The most file-writing tool calls awaiting their result at once.
@@ -2372,6 +3285,7 @@ mod exit_watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_command_trace_server::anti_halting::InteractiveBackgroundSettings;
     use std::path::Path;
 
     fn args(words: &[&str]) -> Vec<String> {
@@ -3725,5 +4639,959 @@ mod tests {
         let description = describe("/bin/sh", &args(&["sh", "-c", &long]));
         assert!(description.len() <= MAX_COMMAND_DESCRIPTION + '…'.len_utf8());
         assert_eq!(describe("/usr/bin/true", &[]), "/usr/bin/true");
+    }
+
+    /// The agents' own reports of a command they left running in the
+    /// background, read from their native session entries: Claude Code's
+    /// output file (each way a Bash command reaches the background), Gemini
+    /// CLI's pid, Codex's unified-exec session still running for its call's
+    /// `cmd`. A result that does not say so — a finished command, a Codex
+    /// result with an exit code (also one whose own output quotes the
+    /// header), another tool — reports nothing; and each agent's wording is
+    /// read only in that agent's results, so it names nothing quoted in
+    /// another agent's, or in an agent whose wording was not read at all.
+    #[test]
+    fn test_agent_background_launches_are_read_from_tool_results() {
+        use crate::session_watchers::SessionEntryType;
+        use ah_core::AgentType;
+        let result = |id: &str, content: &str| SessionEntryType::ToolResult {
+            tool_id: id.to_string(),
+            content: content.to_string(),
+            is_error: false,
+        };
+        let exec = |id: &str, command: &str| SessionEntryType::ToolUse {
+            tool_name: "exec_command".into(),
+            tool_id: Some(id.into()),
+            args: serde_json::json!({"cmd": command, "yield_time_ms": 10000}),
+        };
+        let output = "/private/tmp/claude-501/-work/3f2a/tasks/b8iywycgd.output";
+        let mut claude = AgentBackgroundLaunches::for_agent(&AgentType::ClaudeCode);
+        for (index, text) in [
+            format!(
+                "Command running in background with ID: b8iywycgd. Output is being written to: \
+                 {output}. You will be notified when it completes."
+            ),
+            format!(
+                "Command did not complete within its 120s timeout and was moved to the background \
+                 (ID: b8iywycgd). Output is being written to: {output}. To check interim output, \
+                 use Read on that file path."
+            ),
+            format!(
+                "Command was manually backgrounded by user with ID: b8iywycgd. Output is being \
+                 written to: {output}"
+            ),
+            format!(
+                "Command was moved to the background (ID: b8iywycgd) so that a message that \
+                 arrived while it was running can reach you; it was not interrupted. Output is \
+                 being written to: {output}."
+            ),
+            format!(
+                "Output is being written to {output}; use Read on that path for interim output."
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(
+                claude.observe(&result(&format!("c{index}"), text)),
+                Some(BackgroundLaunch::OutputFile(PathBuf::from(output))),
+                "{text}"
+            );
+        }
+        let mut gemini = AgentBackgroundLaunches::for_agent(&AgentType::Gemini);
+        assert_eq!(
+            gemini.observe(&result(
+                "g1",
+                "Command is running in background. PID: 48213. Initial output:\nlistening"
+            )),
+            Some(BackgroundLaunch::Pid(48_213))
+        );
+        assert_eq!(
+            gemini.observe(&result(
+                "g2",
+                "Command moved to background (PID: 48214). Output hidden. Press Ctrl+B to view."
+            )),
+            Some(BackgroundLaunch::Pid(48_214))
+        );
+        let mut codex = AgentBackgroundLaunches::for_agent(&AgentType::Codex);
+        codex.observe(&exec("x1", "cargo build --release"));
+        assert_eq!(
+            codex.observe(&result(
+                "x1",
+                "Chunk ID: 1\nWall time: 10.0021 seconds\nProcess running with session ID 7\nOutput:\n   Compiling"
+            )),
+            Some(BackgroundLaunch::CommandString("cargo build --release".into()))
+        );
+
+        // Nothing left running: nothing reported.
+        codex.observe(&exec("x2", "true"));
+        assert_eq!(
+            codex.observe(&result(
+                "x2",
+                "Wall time: 0.0100 seconds\nProcess exited with code 0\nOutput:\n"
+            )),
+            None
+        );
+        // A finished command whose own output quotes the header: only the
+        // header is read.
+        codex.observe(&exec("x3", "cat notes.txt"));
+        assert_eq!(
+            codex.observe(&result(
+                "x3",
+                "Wall time: 0.0100 seconds\nProcess exited with code 0\nOutput:\nProcess running \
+                 with session ID 7\n"
+            )),
+            None
+        );
+        assert_eq!(
+            codex.observe(&result("unknown", "Process running with session ID 9")),
+            None,
+            "a result without its call's command"
+        );
+        assert_eq!(
+            claude.observe(&result(
+                "c9",
+                "total 0\ndrwxr-xr-x  2 user staff 64 Oct 18 09:00 ."
+            )),
+            None
+        );
+
+        // Each agent's wording, only in its own results.
+        let claude_says = format!(
+            "Command running in background with ID: b1. Output is being written to: {output}."
+        );
+        let gemini_says = "Command is running in background. PID: 48213.";
+        assert_eq!(gemini.observe(&result("g9", &claude_says)), None);
+        codex.observe(&exec("x9", "npm run dev"));
+        assert_eq!(codex.observe(&result("x9", &claude_says)), None);
+        assert_eq!(claude.observe(&result("c8", gemini_says)), None);
+        for agent in [
+            AgentType::Qwen,
+            AgentType::Goose,
+            AgentType::Unknown("frobnicator".into()),
+        ] {
+            let mut other = AgentBackgroundLaunches::for_agent(&agent);
+            for text in [claude_says.as_str(), gemini_says] {
+                assert_eq!(
+                    other.observe(&result("o1", text)),
+                    None,
+                    "{agent:?}: {text}"
+                );
+            }
+        }
+        let mut unnamed = AgentBackgroundLaunches::default();
+        assert_eq!(unnamed.observe(&result("u1", &claude_says)), None);
+
+        // The command string never reaches the log.
+        assert!(
+            !BackgroundLaunch::CommandString("deploy --token=s3cret".into())
+                .describe()
+                .contains("s3cret")
+        );
+    }
+
+    /// Claude Code's Bash-tool shells report the agent and the exact version
+    /// running them (`AI_AGENT=claude-code_<version with dashes>_agent`);
+    /// anything else reports nothing.
+    #[test]
+    fn test_a_command_reports_its_agent_and_version() {
+        let env = |entries: &[&str]| -> Vec<Vec<u8>> {
+            entries.iter().map(|entry| entry.as_bytes().to_vec()).collect()
+        };
+        assert_eq!(
+            ReportedAgent::from_env(&env(&["PATH=/bin", "AI_AGENT=claude-code_2-1-272_agent"])),
+            Some(ReportedAgent {
+                agent: "claude_code",
+                version: "2.1.272".into(),
+            })
+        );
+        assert_eq!(
+            ReportedAgent::from_env(&env(&["AI_AGENT=claude-code_2-2-0-beta-1_agent"]))
+                .map(|reported| reported.version),
+            Some("2.2.0-beta.1".into())
+        );
+        for unreported in [
+            &[][..],
+            &["AI_AGENT=claude-code_latest_agent"][..],
+            &["AI_AGENT=claude-code_2-1_agent"][..],
+            &["AI_AGENT=gemini-cli_0-64-0"][..],
+            &["NOT_AI_AGENT=claude-code_2-1-272_agent"][..],
+        ] {
+            assert_eq!(
+                ReportedAgent::from_env(&env(unreported)),
+                None,
+                "{unreported:?}"
+            );
+        }
+        // Its report of a command left running in the background is read only
+        // at a version that wording was verified for.
+        let reports_at = |version: &str| {
+            ReportedAgent {
+                agent: "claude_code",
+                version: version.into(),
+            }
+            .background_reports_verified()
+        };
+        assert!(reports_at("2.1.140") && reports_at("2.1.272") && reports_at("2.1.300"));
+        assert!(!reports_at("2.1.139") && !reports_at("2.1.301") && !reports_at("2.x"));
+        let verified = ReportedAgent {
+            agent: "claude_code",
+            version: "2.1.272".into(),
+        }
+        .foreground_delivery();
+        assert!(!verified.acts_during_foreground_command);
+        assert!(
+            verified.basis.contains("claude_code 2.1.272"),
+            "{}",
+            verified.basis
+        );
+    }
+
+    /// M11 at the live layer: each command's stall is delivered as
+    /// `[anti_halting.process_timeouts]` resolves for **it** — `mode =
+    /// "auto"` against the capability record of the agent and version the
+    /// command itself reports (Claude Code 2.1.272: `auto_background`), or the
+    /// recorded agent's (unknown here: `auto_background`); and against whether
+    /// the agent reported it left running in the background, by pid, by
+    /// output file, by command string — also when the report arrives before
+    /// the command's start — which makes it `monitor`. The conclusion records
+    /// the delivery. An in-band conclusion, whose takeover is phase 2, is still
+    /// published on the queue through the phase-1 fallback, exactly once;
+    /// every command then gets its backoff reminder, replacing its line, and
+    /// session end retracts them.
+    #[tokio::test]
+    async fn test_live_monitor_resolves_each_commands_delivery_and_reminds() {
+        use ah_command_trace_server::anti_halting::{
+            ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
+        };
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            NO_EVENT_SEEN, NotificationStore, PROCESS_TIMEOUT, STALL_CONCLUDED,
+            register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-m11";
+        const SESSION: &str = "ses_m11_live";
+        const CLAUDE: u32 = 6_001;
+        const BY_PID: u32 = 6_002;
+        const BY_COMMAND: u32 = 6_003;
+        const BY_OUTPUT: u32 = 6_004;
+        const REPORTED_FIRST: u32 = 6_005;
+        const UNVERIFIED_OUTPUT: u32 = 6_006;
+        const OUTPUT: &str = "/private/tmp/claude-501/-work/3f2a/tasks/bq1.output";
+        const OUTPUT_UNVERIFIED: &str = "/private/tmp/claude-501/-work/3f2a/tasks/bq2.output";
+        let pids = [
+            CLAUDE,
+            BY_PID,
+            BY_COMMAND,
+            BY_OUTPUT,
+            REPORTED_FIRST,
+            UNVERIFIED_OUTPUT,
+        ];
+        let parent = std::process::id();
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            directory.path().join("queue.sqlite").display()
+        ))
+        .await
+        .expect("open the session queue");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:m11"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let backend = pids.iter().fold(
+            ah_hang_diag::engine::mock::MockBackend::new(),
+            |backend, pid| {
+                backend.with_process(*pid, parent, "zsh").with_level(
+                    *pid,
+                    DiagnosticLevel::L1,
+                    LevelFindings::classified(Classification::new(
+                        BlockedCategory::Interactive,
+                        0.95,
+                    )),
+                    Duration::ZERO,
+                )
+            },
+        );
+        let stdout_to = |path: &str| {
+            vec![ah_proc_inspect::FdInfo {
+                fd: 1,
+                fd_type: ah_proc_inspect::FdType::File,
+                path: Some(path.into()),
+                socket_info: None,
+            }]
+        };
+        let backend = backend
+            .with_fds(BY_OUTPUT, stdout_to(OUTPUT))
+            .with_fds(UNVERIFIED_OUTPUT, stdout_to(OUTPUT_UNVERIFIED));
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let clock = ManualClock::new();
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence.path())
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::Auto,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            );
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine)
+            .with_clock(Arc::new(clock.clone()));
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+
+        let bytes = |words: &[&str]| -> Vec<Vec<u8>> {
+            words.iter().map(|word| word.as_bytes().to_vec()).collect()
+        };
+        let start = |live: &mut LiveCommands, pid: u32, argv: &[&str], env: &[&str]| {
+            let marks = StartMarks::read(&bytes(argv), &bytes(env), parent);
+            live.started(u64::from(pid), pid, parent, argv[0], &args(argv), marks);
+        };
+        // Reported before its command started.
+        live.background_launched(BackgroundLaunch::Pid(REPORTED_FIRST));
+        start(
+            &mut live,
+            CLAUDE,
+            &["/bin/zsh", "-c", "npm init"],
+            &["AI_AGENT=claude-code_2-1-272_agent"],
+        );
+        start(&mut live, BY_PID, &["bash", "-c", "npm run dev"], &[]);
+        start(&mut live, BY_COMMAND, &["zsh", "-lc", "cargo build"], &[]);
+        start(
+            &mut live,
+            BY_OUTPUT,
+            &["zsh", "-c", "pytest -x"],
+            &["AI_AGENT=claude-code_2-1-272_agent"],
+        );
+        // Its output file is reported too, but at a version that wording was
+        // not verified for: it stays foreground.
+        start(
+            &mut live,
+            UNVERIFIED_OUTPUT,
+            &["zsh", "-c", "pytest -k slow"],
+            &["AI_AGENT=claude-code_2-1-139_agent"],
+        );
+        start(
+            &mut live,
+            REPORTED_FIRST,
+            &["bash", "-c", "tail -f log"],
+            &[],
+        );
+        assert_eq!(monitored(&live), pids.to_vec());
+        live.background_launched(BackgroundLaunch::Pid(BY_PID));
+        live.background_launched(BackgroundLaunch::CommandString("cargo build".into()));
+        live.background_launched(BackgroundLaunch::OutputFile(PathBuf::from(OUTPUT)));
+        live.background_launched(BackgroundLaunch::OutputFile(PathBuf::from(
+            OUTPUT_UNVERIFIED,
+        )));
+
+        std::thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while live.commands.values().any(|command| command.monitor.concluded().is_none()) {
+            assert!(Instant::now() < deadline, "every command is concluded");
+            live.check();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for pid in pids {
+            let command = &live.commands[&u64::from(pid)];
+            let concluded = command.monitor.concluded().expect("concluded");
+            let resolved = command.delivery.as_ref().expect("resolved");
+            let expected = if pid == CLAUDE || pid == UNVERIFIED_OUTPUT {
+                StallDelivery::InBand
+            } else {
+                StallDelivery::Monitor
+            };
+            assert_eq!(concluded.delivery, expected, "pid {pid}: {resolved:?}");
+            assert_eq!(resolved.delivery, expected, "pid {pid}");
+            if pid == CLAUDE {
+                assert_eq!(resolved.mode, ProcessTimeoutMode::AutoBackground);
+                assert!(
+                    resolved.reason.contains("claude_code 2.1.272"),
+                    "the command's own agent and version decide: {}",
+                    resolved.reason
+                );
+            } else if pid == UNVERIFIED_OUTPUT {
+                assert!(
+                    resolved.reason.contains("2.1.139")
+                        && !resolved.reason.contains("background ("),
+                    "an unverified version's report is not read: {}",
+                    resolved.reason
+                );
+            } else {
+                assert!(
+                    resolved.reason.contains("background"),
+                    "pid {pid}: {}",
+                    resolved.reason
+                );
+            }
+        }
+
+        // Every conclusion reaches the queue once — the in-band one through
+        // the phase-1 fallback.
+        let events =
+            eventually_events(&queue, ORG, SESSION, |events| events.len() >= pids.len()).await;
+        let concluded: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == STALL_CONCLUDED).collect();
+        assert_eq!(
+            concluded.len(),
+            pids.len(),
+            "every conclusion reaches the queue once, the in-band one through the phase-1 \
+             fallback: {events:#?}"
+        );
+        for pid in pids {
+            assert_eq!(
+                concluded
+                    .iter()
+                    .filter(|event| event.summary.contains(&format!("pid {pid} ")))
+                    .count(),
+                1,
+                "pid {pid}: {events:#?}"
+            );
+        }
+
+        // A minute on, every command is reminded about once: a fresh line
+        // replacing its conclusion.
+        clock.advance(Duration::from_secs(60));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while live
+            .commands
+            .values()
+            .any(|command| command.monitor.reminders_sent() != Some(1))
+        {
+            assert!(Instant::now() < deadline, "every command is reminded about");
+            live.check();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Replaced, the conclusions are no longer handed out: the queue holds
+        // one standing line per command, now each a reminder.
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().filter(|event| event.kind.as_str() == PROCESS_TIMEOUT).count()
+                >= pids.len()
+        })
+        .await;
+        let reminders: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == PROCESS_TIMEOUT).collect();
+        assert_eq!(reminders.len(), pids.len(), "{events:#?}");
+        for reminder in &reminders {
+            let replaced = concluded
+                .iter()
+                .find(|conclusion| Some(conclusion.id) == reminder.supersedes)
+                .unwrap_or_else(|| panic!("each reminder replaces a conclusion: {reminder:#?}"));
+            assert_eq!(replaced.correlation_id, reminder.correlation_id);
+        }
+        let late = queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+        assert_eq!(
+            late.len(),
+            pids.len(),
+            "a late reader sees only each command's latest entry: {late:#?}"
+        );
+
+        // Session end retracts every standing reminder.
+        live.finish().await;
+        let events = queue.read_from(ORG, SESSION, NO_EVENT_SEEN).await.expect("read");
+        assert_eq!(
+            events.iter().filter(|event| event.retracted).count(),
+            pids.len(),
+            "{events:#?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.supersedes.is_some()
+                    && !event.retracted
+                    && event.source == ah_notification_routing::RETRACTION_SOURCE)
+                .count(),
+            pids.len(),
+            "{events:#?}"
+        );
+    }
+
+    /// Read the session's queue until what it hands a reader satisfies
+    /// `done` (the class-1 producer runs on its own task), at most 10 s.
+    async fn eventually_events(
+        queue: &ah_notification_routing::AgentEventQueue,
+        org: &str,
+        session: &str,
+        done: impl Fn(&[ah_notification_routing::NotificationEvent]) -> bool,
+    ) -> Vec<ah_notification_routing::NotificationEvent> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let events = queue
+                .read_from(org, session, ah_notification_routing::NO_EVENT_SEEN)
+                .await
+                .expect("read the queue");
+            if done(&events) || Instant::now() >= deadline {
+                return events;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A [`CommandTakeover`] test double that reports a pre-detached real
+    /// process tree (rooted at `root_pid`), or a failure, so the live in-band
+    /// path can be driven both ways with real processes.
+    #[cfg(unix)]
+    struct StubTakeover {
+        root_pid: Option<u32>,
+        /// Every request the monitor made: the pid and the rendered block.
+        requests: std::sync::Mutex<Vec<(u32, String)>>,
+    }
+
+    #[cfg(unix)]
+    impl StubTakeover {
+        fn new(root_pid: Option<u32>) -> Arc<Self> {
+            Arc::new(Self {
+                root_pid,
+                requests: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn requests(&self) -> Vec<(u32, String)> {
+            self.requests.lock().map(|requests| requests.clone()).unwrap_or_default()
+        }
+    }
+
+    #[cfg(unix)]
+    impl CommandTakeover for StubTakeover {
+        fn take_over(
+            &self,
+            request: TakeoverRequest<'_>,
+        ) -> Result<TakeoverOutcome, TakeoverUnavailable> {
+            if let Ok(mut requests) = self.requests.lock() {
+                requests.push((request.pid, request.block.render()));
+            }
+            match self.root_pid {
+                Some(root_pid) => Ok(TakeoverOutcome {
+                    root_pid,
+                    #[cfg(unix)]
+                    terminal: None,
+                }),
+                None => Err(TakeoverUnavailable("stub: no terminal available".into())),
+            }
+        }
+    }
+
+    /// Whether `pid` has terminated (gone or a zombie).
+    #[cfg(unix)]
+    fn pid_terminated(pid: u32) -> bool {
+        let output = std::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output();
+        match output {
+            Ok(output) => {
+                let state = String::from_utf8_lossy(&output.stdout);
+                let state = state.trim();
+                state.is_empty() || state.starts_with('Z')
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Build a one-command live monitor (MockBackend, real queue, `ManualClock`)
+    /// whose single command resolves to `auto_background` (in-band), optionally
+    /// with `takeover` installed. Returns the monitor, the queue to read, and
+    /// the command's pid.
+    #[cfg(unix)]
+    async fn in_band_monitor(
+        pid: u32,
+        takeover: Option<Arc<dyn CommandTakeover>>,
+        interactive: InteractiveBackgroundSettings,
+        store: &ah_notification_routing::NotificationStore,
+    ) -> (LiveCommands, ah_notification_routing::AgentEventQueue) {
+        use ah_command_trace_server::anti_halting::{
+            ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
+        };
+        use ah_hang_diag::engine::LevelFindings;
+        use ah_hang_diag::{BlockedCategory, Classification, DiagnosticLevel, EngineConfig};
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-m11p2";
+        const SESSION: &str = "ses_m11p2_inband";
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:m11p2"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let backend = ah_hang_diag::engine::mock::MockBackend::new()
+            .with_process(pid, std::process::id(), "sh")
+            .with_level(
+                pid,
+                DiagnosticLevel::L1,
+                LevelFindings::classified(Classification::new(BlockedCategory::Interactive, 0.95)),
+                Duration::ZERO,
+            );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        let config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_millis(5))
+            .with_max_timeout_extensions(0)
+            .with_evidence_dir(evidence.path())
+            .with_process_timeouts(
+                ProcessTimeoutSettings {
+                    mode: ProcessTimeoutMode::AutoBackground,
+                    ..ProcessTimeoutSettings::default()
+                }
+                .validated()
+                .0,
+            )
+            .with_interactive_background(interactive);
+        let mut setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine)
+            .with_clock(Arc::new(ManualClock::new()));
+        if let Some(takeover) = takeover {
+            setup = setup.with_takeover(takeover);
+        }
+        // Keep the evidence dir alive for the monitor's lifetime.
+        std::mem::forget(evidence);
+        let live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+        (live, queue)
+    }
+
+    /// Drive `live` until its single command is concluded.
+    #[cfg(unix)]
+    fn conclude(live: &mut LiveCommands) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        std::thread::sleep(Duration::from_millis(20));
+        while live.commands.values().any(|command| command.monitor.concluded().is_none()) {
+            assert!(Instant::now() < deadline, "the command is concluded");
+            live.check();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Poll until `pid` has terminated, for up to five seconds.
+    #[cfg(unix)]
+    async fn eventually_terminated(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if pid_terminated(pid) || Instant::now() >= deadline {
+                return pid_terminated(pid);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Open a fresh queue database in `directory`.
+    #[cfg(unix)]
+    async fn queue_store(directory: &Path) -> ah_notification_routing::NotificationStore {
+        ah_notification_routing::NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            directory.join("queue.sqlite").display()
+        ))
+        .await
+        .expect("open the queue")
+    }
+
+    /// Deliverable 2: with a takeover transport, an `auto_background`
+    /// conclusion is delivered in-band — the transport is handed the command's
+    /// `[AH-ANTI-HALT]` block (synthetic exit code 130), the tree is adopted
+    /// into the background manager under the command's description and **not**
+    /// published on the queue — and session end terminates the taken-over tree.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it() {
+        use ah_notification_routing::STALL_CONCLUDED;
+        use ah_test_process_tree::ProcessTree;
+
+        let mut tree = ProcessTree::new("live_inband_takeover");
+        let child = tree
+            .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
+            .expect("spawn a real stand-in command");
+        let pid = child.id();
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let stub = StubTakeover::new(Some(pid));
+        let (mut live, queue) = in_band_monitor(
+            pid,
+            Some(stub.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1, "one takeover request: {requests:?}");
+        let (requested_pid, block) = &requests[0];
+        assert_eq!(*requested_pid, pid);
+        assert!(block.starts_with("[AH-ANTI-HALT]"), "{block}");
+        assert!(
+            block.contains("COMMAND: /bin/sh -c 'sleep 100000'\n"),
+            "{block}"
+        );
+        assert!(block.contains("CLASSIFICATION: interactive"), "{block}");
+        assert!(
+            block.contains("Exit code: 130 (synthetic - process backgrounded)"),
+            "{block}"
+        );
+        assert_eq!(live.background.taken_over_count(), 1, "the tree is adopted");
+        assert_eq!(
+            live.background
+                .list()
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["/bin/sh -c 'sleep 100000'"],
+            "the managed entry is named by its command"
+        );
+        let events = queue
+            .read_from(
+                "org-m11p2",
+                "ses_m11p2_inband",
+                ah_notification_routing::NO_EVENT_SEEN,
+            )
+            .await
+            .expect("read the queue");
+        assert!(
+            !events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "an in-band conclusion is not published on the queue: {events:#?}"
+        );
+
+        // Session end terminates the taken-over tree.
+        assert!(!pid_terminated(pid), "the taken-over tree keeps running");
+        live.finish().await;
+        assert!(
+            eventually_terminated(pid).await,
+            "session end must terminate the taken-over tree (pid {pid})"
+        );
+    }
+
+    /// The monitor's tick is the auto-termination watchdog: a taken-over tree
+    /// left without interaction for `[anti_halting.interactive_background]
+    /// timeout` is terminated while the session is still running.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick() {
+        use ah_test_process_tree::ProcessTree;
+
+        let mut tree = ProcessTree::new("live_inband_watchdog");
+        let child = tree
+            .spawn(std::process::Command::new("/bin/sh").args(["-c", "sleep 100000"]))
+            .expect("spawn a real stand-in command");
+        let pid = child.id();
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let interactive = InteractiveBackgroundSettings {
+            timeout: Duration::from_millis(200),
+            ..InteractiveBackgroundSettings::default()
+        };
+        let (mut live, _queue) =
+            in_band_monitor(pid, Some(StubTakeover::new(Some(pid))), interactive, &store).await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "sleep 100000"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+        assert_eq!(live.background.taken_over_count(), 1, "the tree is adopted");
+        live.check();
+        assert_eq!(
+            live.background.taken_over_count(),
+            1,
+            "a tick before the timeout leaves it running"
+        );
+        assert!(!pid_terminated(pid), "still running before its timeout");
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        live.check();
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "the expired tree is no longer managed"
+        );
+        assert!(
+            eventually_terminated(pid).await,
+            "the monitor's tick must terminate the expired taken-over tree (pid {pid})"
+        );
+        live.finish().await;
+    }
+
+    /// The transport is never asked to detach a command the background
+    /// manager would then refuse (`[anti_halting.interactive_background]
+    /// enabled = false`, or at `max_concurrent`): the agent is never told a
+    /// command ended that nobody would own. The conclusion degrades to the
+    /// queue and the command is left alone.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_takeover_is_not_attempted_when_the_manager_would_refuse() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        for (label, interactive) in [
+            (
+                "disabled",
+                InteractiveBackgroundSettings {
+                    enabled: false,
+                    ..InteractiveBackgroundSettings::default()
+                },
+            ),
+            (
+                "max_concurrent = 0",
+                InteractiveBackgroundSettings {
+                    max_concurrent: 0,
+                    ..InteractiveBackgroundSettings::default()
+                },
+            ),
+        ] {
+            let pid = std::process::id();
+            let directory = tempfile::tempdir().expect("queue dir");
+            let store = queue_store(directory.path()).await;
+            let stub = StubTakeover::new(Some(pid));
+            let (mut live, queue) =
+                in_band_monitor(pid, Some(stub.clone()), interactive, &store).await;
+            live.started(
+                u64::from(pid),
+                pid,
+                std::process::id(),
+                "/bin/sh",
+                &args(&["/bin/sh", "-c", "read x"]),
+                StartMarks::default(),
+            );
+            conclude(&mut live);
+
+            assert!(
+                stub.requests().is_empty(),
+                "{label}: the transport must not be asked to detach anything"
+            );
+            assert_eq!(live.background.taken_over_count(), 0, "{label}");
+            let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+                events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+            })
+            .await;
+            assert!(
+                events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+                "{label}: the conclusion degrades to the queue: {events:#?}"
+            );
+            live.finish().await;
+        }
+    }
+
+    /// Deliverable 2 (safe degradation): with no takeover transport — every
+    /// session until M11 phase 2b installs one — an `auto_background`
+    /// conclusion is published on the queue instead, so the agent's call never
+    /// hangs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_without_a_transport_degrades_to_the_queue() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        let pid = std::process::id(); // a live pid the monitor can inspect
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let (mut live, queue) =
+            in_band_monitor(pid, None, InteractiveBackgroundSettings::default(), &store).await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "nothing is taken over without a transport"
+        );
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED
+                && event.summary.contains(&format!("pid {pid}"))),
+            "the conclusion degrades to the queue: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// A takeover transport that cannot complete the detach degrades to the
+    /// queue just like no transport at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_in_band_takeover_failure_degrades_to_the_queue() {
+        use ah_notification_routing::STALL_CONCLUDED;
+
+        let pid = std::process::id();
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = queue_store(directory.path()).await;
+
+        let stub = StubTakeover::new(None);
+        let (mut live, queue) = in_band_monitor(
+            pid,
+            Some(stub.clone()),
+            InteractiveBackgroundSettings::default(),
+            &store,
+        )
+        .await;
+        live.started(
+            u64::from(pid),
+            pid,
+            std::process::id(),
+            "/bin/sh",
+            &args(&["/bin/sh", "-c", "read x"]),
+            StartMarks::default(),
+        );
+        conclude(&mut live);
+
+        assert_eq!(stub.requests().len(), 1, "the transport was asked once");
+        assert_eq!(
+            live.background.taken_over_count(),
+            0,
+            "a failed takeover adopts nothing"
+        );
+        let events = eventually_events(&queue, "org-m11p2", "ses_m11p2_inband", |events| {
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED)
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "a failed takeover degrades to the queue: {events:#?}"
+        );
+        live.finish().await;
     }
 }

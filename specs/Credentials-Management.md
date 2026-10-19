@@ -450,7 +450,7 @@ including how credential aliases are grouped, lives in
 
 ### Remote proxy accounts
 
-A remote LLM proxy (`specs/Remote-LLM-Proxy.md`) presents
+A remote LLM proxy ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)) presents
 credentials from **the proxy host's own registry**, not from the device. The
 precedence above therefore changes in remote mode:
 

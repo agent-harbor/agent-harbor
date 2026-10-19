@@ -38,7 +38,14 @@ fn unit_request_openai_to_anthropic_simple() {
     let anthropic_request = conversion.payload;
 
     // Verify the converted request
-    assert_eq!(anthropic_request.model, "claude-3.5-sonnet-20241022");
+    // The converter resolves the central default rather than a literal, so
+    // assert the same source of truth instead of pinning a model name that
+    // goes stale the next time it moves (this read "claude-3.5-sonnet-
+    // 20241022" against an actual of `claude-fable-5-1`).
+    assert_eq!(
+        anthropic_request.model,
+        ah_domain_types::model_defaults::ANTHROPIC
+    );
     assert_eq!(anthropic_request.max_tokens, 1024);
     assert_eq!(anthropic_request.messages.len(), 1);
     assert!(matches!(

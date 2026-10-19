@@ -662,14 +662,17 @@ current real client versions, credentials, and provider behavior.
 ### Remote proxy service (`llm-api-proxy serve-remote`)
 
 `llm-api-proxy serve-remote` runs the MITM as a long-lived service that the
-agents of several devices route through (`specs/Remote-LLM-Proxy.md`). It
+agents of several devices route through ([Remote-LLM-Proxy.md](Remote-LLM-Proxy.md)). It
 shares the request path of the local listener above; it differs in how a
 connection reaches that path.
 
 ```text
 llm-api-proxy serve-remote --state-dir DIR --public-name NAME... \
-    --device-tokens FILE [--listen ADDR] [--route HOST=URL]... \
-    [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
+    (--device-tokens FILE | --token-verifier file:FILE|server:URL) \
+    [--server-service-token-file FILE] [--server-ca-cert PEM] \
+    [--token-cache-ttl SECONDS] [--token-revalidate-interval SECONDS] \
+    [--ca-watch-interval SECONDS] [--advertised-url URL] \
+    [--listen ADDR] [--route HOST=URL]... [--upstream-ca-cert PEM] [--credentials-config FILE] [--credentials-dir DIR] \
     [--capture-session-idle-ttl SECONDS] [--capture-session-max-age SECONDS] \
     [--capture-sessions-per-device COUNT]
 llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
@@ -693,7 +696,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `serve-remote rotate-ca` replaces the key, certificate and metadata, each
   written to a temporary file at its final mode and renamed into place
   (`ca.json` last). `rotated_at` strictly increases. A running `serve-remote`
-  on that directory notices the changed `ca.json` on its next connection,
+  on that directory notices the changed `ca.json` on its next connection, or
+  within `--ca-watch-interval` seconds (default 5; 0: connections only),
   re-checks the directory, and serves the new CA from then on.
 - `GET /.well-known/agent-harbor/proxy-ca.pem` returns the CA certificate and
   `GET /.well-known/agent-harbor/proxy-ca.json` returns the `ca.json` metadata.
@@ -706,8 +710,34 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `407`, a malformed, unknown, revoked or expired token `401`, and a verifier
   that cannot decide `503`. `--device-tokens` names a file of
   `<sha256-hex-of-token> <device-id>` lines (`#` comments allowed); only token
-  digests are stored. The verifier is a trait, so other token sources can
-  replace the file.
+  digests are stored (`--token-verifier file:FILE` is the same).
+- `--token-verifier server:URL` verifies tokens with the Agent Harbor server at
+  URL (`https://`; `http://` only to a loopback host, because every request
+  carries the service token and a device token)
+  instead ([REST-Service/API.md § Remote LLM Proxy](REST-Service/API.md#remote-llm-proxy)):
+  `POST /api/v1/llm-proxy/tokens/introspect`, authenticated with the proxy's
+  service token, read from `--server-service-token-file` (a regular file owned
+  by the proxy user with no group or other permission bit, not a symlink;
+  anything else stops the start; the token is never accepted on the command
+  line). A positive answer is cached for `--token-cache-ttl` seconds (default
+  30, 0 disables the cache, never past the token's expiry); a negative answer
+  is never cached. When the server is unreachable or answers anything but an
+  introspection result, the request is refused (`503`): there is no fallback.
+  A rejected token closes every capture session issued under it, so a tunnel
+  opened earlier carries nothing more, and the tokens of open connections are
+  verified again every `--token-revalidate-interval` seconds (default 30; 0
+  disables), so a revoked token stops even without a new connection.
+  Revalidation fails closed as admission does: when the server cannot be
+  reached and no positive answer younger than the cache TTL is held, the
+  token's capture sessions are closed too, and the device opens a new one once
+  the server answers again. With the
+  server verifier the proxy also pushes its CA fingerprint report
+  (`PUT /api/v1/llm-proxy/registration`: `--advertised-url`, default
+  `https://<first --public-name>:<port>`, and the `ca.json` fields; never the
+  key) at start and after every rotation it serves, retrying until the server
+  accepts it. Devices read that report over their own session
+  (`ah servers proxy status`). `--server-ca-cert` adds a root certificate
+  trusted for the server only.
 - `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
   never forwarded) opens a **capture session**. Its JSON body is
   `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with

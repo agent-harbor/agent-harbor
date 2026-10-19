@@ -976,6 +976,20 @@ impl AgentExecutor for GeminiAgent {
             None
         };
 
+        // A resumed launch continues the session its fork seeded: register it
+        // for this launch's working directory in the Gemini home the agent runs
+        // with, where `gemini --resume <id>` finds it (`crate::resumed_session`).
+        if let Some(source) = crate::resumed_session::seeded_session_file(&config)? {
+            let source = source.as_path();
+            let home = crate::resumed_session::child_home(&config, using_custom_home);
+            let carried =
+                crate::resumed_session::carry_gemini_session(source, &home, &config.working_dir)?;
+            info!(
+                session = %carried.display(),
+                "Carried the resumed Gemini CLI session into its home"
+            );
+        }
+
         // Read authentication type from whichever HOME this launch will use.
         // In host-home mode config.home_dir is the caller's real HOME.
         let auth_type = self.get_auth_type(&config.home_dir).await?;

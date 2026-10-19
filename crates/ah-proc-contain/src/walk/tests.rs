@@ -487,6 +487,28 @@ fn a_listing_that_marks_everything_reaches_only_the_tree() {
     logged(
         "a_listing_that_marks_everything_reaches_only_the_tree",
         |log| {
+            // Every assertion below rests on a COMPLETE listing, and a
+            // `hidepid` `/proc` can never give one: `proc_restricted()`
+            // holds, `list()` answers `Partial`, and "a partial walk proves
+            // nothing" by design. The CI runners mount `/proc`
+            // `hidepid=invisible`, where this reads as "process table
+            // unreadable" / "the dead tree was not proven dead" / "a walk did
+            // not grow past its initial capacity" -- the host's posture, not
+            // a defect. Unlike the kill-acknowledgement tests, which have a
+            // documented degraded answer to assert, there is nothing to check
+            // here without the premise, so record a tracked skip the way this
+            // crate already does for absent user namespaces.
+            // Linux-only: `proc_restricted` and the skip tracker are both
+            // gated to it (the tracker is a `cfg(target_os = "linux")`
+            // dev-dependency), and no other platform has a `hidepid` to be
+            // restricted by.
+            #[cfg(target_os = "linux")]
+            if proc_restricted() {
+                ci_skip_tracker::skip!(
+                    "this host mounts /proc with hidepid, so a walk is always Listing::Partial \
+                     and the complete listing this test needs is unreachable"
+                );
+            }
             let tree = Tree::spawn("sleep 600 & sleep 600 & wait")?;
             let members = tree.descendants(2)?;
             let outsider_tree = Tree::spawn("exec sleep 600")?;
@@ -836,6 +858,28 @@ fn a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead() {
     logged(
         "a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead",
         |log| {
+            // Every assertion below rests on a COMPLETE listing, and a
+            // `hidepid` `/proc` can never give one: `proc_restricted()`
+            // holds, `list()` answers `Partial`, and "a partial walk proves
+            // nothing" by design. The CI runners mount `/proc`
+            // `hidepid=invisible`, where this reads as "process table
+            // unreadable" / "the dead tree was not proven dead" / "a walk did
+            // not grow past its initial capacity" -- the host's posture, not
+            // a defect. Unlike the kill-acknowledgement tests, which have a
+            // documented degraded answer to assert, there is nothing to check
+            // here without the premise, so record a tracked skip the way this
+            // crate already does for absent user namespaces.
+            // Linux-only: `proc_restricted` and the skip tracker are both
+            // gated to it (the tracker is a `cfg(target_os = "linux")`
+            // dev-dependency), and no other platform has a `hidepid` to be
+            // restricted by.
+            #[cfg(target_os = "linux")]
+            if proc_restricted() {
+                ci_skip_tracker::skip!(
+                    "this host mounts /proc with hidepid, so a walk is always Listing::Partial \
+                     and the complete listing this test needs is unreachable"
+                );
+            }
             let tree = Tree::spawn("sleep 600 & sleep 600 & sleep 600 & wait")?;
             let members = tree.descendants(3)?;
             // Room for two at first: it grows.
@@ -916,6 +960,21 @@ fn a_walk_grows_and_a_walk_that_cannot_never_proves_a_tree_dead() {
 #[test]
 fn kill_tree_catches_processes_forked_while_it_walks() {
     logged("kill_tree_catches_processes_forked_while_it_walks", |log| {
+        // `survivors` below answers `vec![-1]` when `walker.list()` is not
+        // `Listing::Complete`, so on a `hidepid` host this reports "1
+        // processes forked during the walk survived it: [-1]" -- the sentinel
+        // for an incomplete listing, not a real survivor. Naming who is left
+        // needs a complete table, which a restricted `/proc` cannot give.
+        //
+        // Linux-only: `proc_restricted` and the skip tracker are both gated
+        // to it.
+        #[cfg(target_os = "linux")]
+        if proc_restricted() {
+            ci_skip_tracker::skip!(
+                "this host mounts /proc with hidepid, so the walk is always Listing::Partial \
+                 and `survivors` can only answer its [-1] sentinel"
+            );
+        }
         // The anchor (never signalled by the walk) waits; its child forks
         // sleepers in a tight loop — bounded, so a broken walk cannot turn it
         // into a fork storm. All share the anchor's process group.
@@ -1028,6 +1087,28 @@ fn a_tree_is_not_proven_dead_while_a_remembered_orphan_lives() {
     logged(
         "a_tree_is_not_proven_dead_while_a_remembered_orphan_lives",
         |log| {
+            // Every assertion below rests on a COMPLETE listing, and a
+            // `hidepid` `/proc` can never give one: `proc_restricted()`
+            // holds, `list()` answers `Partial`, and "a partial walk proves
+            // nothing" by design. The CI runners mount `/proc`
+            // `hidepid=invisible`, where this reads as "process table
+            // unreadable" / "the dead tree was not proven dead" / "a walk did
+            // not grow past its initial capacity" -- the host's posture, not
+            // a defect. Unlike the kill-acknowledgement tests, which have a
+            // documented degraded answer to assert, there is nothing to check
+            // here without the premise, so record a tracked skip the way this
+            // crate already does for absent user namespaces.
+            // Linux-only: `proc_restricted` and the skip tracker are both
+            // gated to it (the tracker is a `cfg(target_os = "linux")`
+            // dev-dependency), and no other platform has a `hidepid` to be
+            // restricted by.
+            #[cfg(target_os = "linux")]
+            if proc_restricted() {
+                ci_skip_tracker::skip!(
+                    "this host mounts /proc with hidepid, so a walk is always Listing::Partial \
+                     and the complete listing this test needs is unreachable"
+                );
+            }
             let tree = Tree::spawn("sh -c 'sleep 600 & wait' & wait")?;
             let members = tree.descendants(2)?;
             let mut guard = armed(&tree)?;
@@ -1151,10 +1232,39 @@ fn only_a_hidepid_or_unreadable_proc_mount_is_restricted() {
                     "{line:?} (truncated {truncated}): got {got}, want {expected}"
                 );
             }
-            // This test's own /proc (a test namespace without hidepid) is not.
+            // This test's own /proc is whatever the host mounted, and that is
+            // not ours to assume: the CI runners mount it
+            // `hidepid=invisible` (measured on gpu-server-001 and -002), so
+            // asserting `!own` asserted the environment rather than the code
+            // and failed there with "this test namespace's /proc reads as
+            // restricted".
+            //
+            // Assert instead that the reader AGREES with this host's own
+            // mount line. That still exercises what matters -- `proc_
+            // restricted` has to find the line in real `mountinfo` and
+            // classify it the same way `mount_restricts` does above, so a
+            // reader that cannot parse the real format answers `false` while
+            // the extracted line says otherwise -- and it holds on a
+            // hardened host and a plain one alike.
             let own = proc_restricted();
-            log.line(format!("own /proc restricted: {own}"));
-            ensure!(log, !own, "this test namespace's /proc reads as restricted");
+            let line = std::fs::read_to_string("/proc/self/mountinfo").ok().and_then(|text| {
+                text.lines().find(|line| line.contains(" /proc ")).map(str::to_owned)
+            });
+            log.line(format!("own /proc restricted: {own}; mount line: {line:?}"));
+            match line {
+                Some(line) => {
+                    let expected = mount_restricts(line.as_bytes(), false);
+                    ensure!(
+                        log,
+                        own == expected,
+                        "proc_restricted() says {own} but this host's /proc line says \
+                         {expected}: {line:?}"
+                    );
+                }
+                // No `/proc` line to compare against: nothing to check here
+                // rather than a guess about what the reader should answer.
+                None => log.line("no /proc line in mountinfo; skipped the cross-check"),
+            }
             Ok(())
         },
     );

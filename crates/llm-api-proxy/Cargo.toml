@@ -125,6 +125,9 @@ x509-parser = "0.16"
 # skip end to end. ah-agents depends on this crate only as a dev-dependency,
 # so its normal build carries no second copy of llm-api-proxy.
 ah-agents = { workspace = true }
+# M3 (remote LLM proxy): the server-introspection tests run the real Agent
+# Harbor server in-process (`test_harness::rest_harness::RestHarness`).
+ah-rest-server = { workspace = true }
 base64 = "0.22"
 # TPWI M20: a missing multi-UID user namespace is a recorded SKIP, not a silent
 # pass — it has to show up in the skip report rather than vanishing.

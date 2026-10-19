@@ -539,10 +539,10 @@ pub struct ExtrasTabState {
     /// Extras the user turned OFF for the selected scope (overlay over the loaded
     /// enablement, so the EX16 disabled state is preserved).
     pub disabled_by_user: std::collections::BTreeSet<String>,
-    /// The `extras.<name>.enabled` / `extras.<name>.options.<key>` fragment writes
+    /// The `extensions.<name>.enabled` / `extensions.<name>.options.<key>` fragment writes
     /// the keybindings produced for an ADD (mirrors `fragment_edits_for_add`).
     pub pending_edits: Vec<(String, String)>,
-    /// The `extras.<name>.enabled` keys a REMOVE cleared (mirrors
+    /// The `extensions.<name>.enabled` keys a REMOVE cleared (mirrors
     /// `fragment_key_for_remove`).
     pub pending_removes: Vec<String>,
     /// The gating notice when the Extras defaults surface is unavailable (no live
@@ -660,7 +660,7 @@ impl ExtrasTabState {
     }
 
     /// Toggle the selected Extra's enablement for the scope, recording the
-    /// `extras.<name>.enabled` (+ `extras.<name>.options.<key>` on enable)
+    /// `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>` on enable)
     /// fragment-key projection the edit writes. EX16 disabled rows (removed from
     /// the catalog) are not user-toggleable and are left untouched.
     ///
@@ -694,7 +694,7 @@ impl ExtrasTabState {
     }
 
     /// Record a per-task/​per-scope option override for the selected Extra,
-    /// writing the `extras.<name>.options.<key>` fragment-key projection.
+    /// writing the `extensions.<name>.options.<key>` fragment-key projection.
     /// Returns true when applied.
     pub fn set_selected_option(&mut self, key: &str, value: &str) -> bool {
         let Some(entry) = self.editor.entries.get_mut(self.selected_row) else {
@@ -702,8 +702,10 @@ impl ExtrasTabState {
         };
         entry.options.insert(key.to_string(), value.to_string());
         let name = entry.name.clone();
-        self.pending_edits
-            .push((format!("extras.{name}.options.{key}"), value.to_string()));
+        self.pending_edits.push((
+            format!("extensions.{name}.options.{key}"),
+            value.to_string(),
+        ));
         true
     }
 }
@@ -2139,7 +2141,7 @@ impl SettingsDialogState {
     ///   repo, wrapping), mirroring the `extras_defaults` view-model.
     /// - `Up`/`k`, `Down`/`j`: move the enabled-set row cursor.
     /// - `Space`: toggle the selected Extra's enablement for the scope, recording
-    ///   the `extras.<name>.enabled` (+ `extras.<name>.options.<key>`) fragment-key
+    ///   the `extensions.<name>.enabled` (+ `extensions.<name>.options.<key>`) fragment-key
     ///   projection.
     fn handle_extras_tab_key(&mut self, key: &KeyEvent) -> bool {
         use ratatui::crossterm::event::KeyCode;

@@ -1192,8 +1192,66 @@ struct ServeRemoteArgs {
     public_names: Vec<llm_api_proxy::remote::ca::PublicName>,
 
     /// Device token file: one `<sha256-hex-of-token> <device-id>` per line.
-    #[arg(long = "device-tokens", required = true)]
+    /// Same as `--token-verifier file:<FILE>`.
+    #[arg(
+        long = "device-tokens",
+        required_unless_present = "token_verifier",
+        conflicts_with = "token_verifier"
+    )]
     device_tokens: Option<PathBuf>,
+
+    /// Where device tokens are verified: `file:<FILE>` (a static token file,
+    /// as `--device-tokens`) or `server:<URL>` (introspection by the Agent
+    /// Harbor server at URL, `https://`, or `http://` to a loopback host
+    /// only, authenticated with the service token in
+    /// `--server-service-token-file`; the CA fingerprint report is pushed to
+    /// the same server at start and after every rotation).
+    #[arg(long = "token-verifier", value_name = "file:FILE|server:URL")]
+    token_verifier: Option<TokenVerifierSpec>,
+
+    /// File holding the proxy's service token (`ahps_...`, minted with
+    /// `ah servers proxy service-token mint`). Must be owned by this user
+    /// with mode 0600 or narrower. Never pass the token itself on the
+    /// command line.
+    #[arg(long = "server-service-token-file", value_name = "FILE")]
+    server_service_token_file: Option<PathBuf>,
+
+    /// Extra PEM root certificate trusted for the Agent Harbor server only
+    /// (a server with a self-signed certificate).
+    #[arg(long = "server-ca-cert", value_name = "FILE")]
+    server_ca_cert: Option<PathBuf>,
+
+    /// Seconds a positive introspection answer is cached (0: ask the server
+    /// for every connection). Negative answers are never cached.
+    #[arg(
+        long = "token-cache-ttl",
+        value_name = "SECONDS",
+        default_value_t = llm_api_proxy::remote::DEFAULT_TOKEN_CACHE_TTL.as_secs()
+    )]
+    token_cache_ttl: u64,
+
+    /// Seconds between re-verifications of the tokens of open connections,
+    /// so a revoked token stops inside tunnels opened before (0: never).
+    #[arg(
+        long = "token-revalidate-interval",
+        value_name = "SECONDS",
+        default_value_t = 30
+    )]
+    token_revalidate_interval: u64,
+
+    /// Seconds between checks of the state directory for a rotated CA
+    /// (0: only when a connection arrives).
+    #[arg(
+        long = "ca-watch-interval",
+        value_name = "SECONDS",
+        default_value_t = 5
+    )]
+    ca_watch_interval: u64,
+
+    /// The URL devices reach this listener at, as reported to the server.
+    /// Defaults to `https://<first --public-name>:<listen port>`.
+    #[arg(long = "advertised-url", value_name = "URL")]
+    advertised_url: Option<String>,
 
     /// Override the upstream of an intercepted provider host, in HOST=URL
     /// form (for simulated providers). Cannot add a host. Repeatable.
@@ -1263,18 +1321,96 @@ enum ServeRemoteAction {
     },
 }
 
+/// `serve-remote --token-verifier`: where device tokens are verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TokenVerifierSpec {
+    /// A static token file.
+    File(PathBuf),
+    /// Introspection by the Agent Harbor server at this URL.
+    Server(String),
+}
+
+impl std::str::FromStr for TokenVerifierSpec {
+    type Err = String;
+
+    fn from_str(input: &str) -> Result<Self, Self::Err> {
+        if let Some(path) = input.strip_prefix("file:").filter(|path| !path.is_empty()) {
+            return Ok(Self::File(PathBuf::from(path)));
+        }
+        if let Some(url) = input.strip_prefix("server:").filter(|url| !url.is_empty()) {
+            return Ok(Self::Server(url.to_string()));
+        }
+        Err("expected file:<FILE> or server:<URL>".to_string())
+    }
+}
+
+/// A duration flag where 0 means "off".
+fn optional_interval(seconds: u64) -> Option<Duration> {
+    (seconds > 0).then(|| Duration::from_secs(seconds))
+}
+
 /// Run `serve-remote` until the process is stopped.
 async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::error::Error>> {
     use llm_api_proxy::remote::{
-        RegistryCredentialSource, RemoteProxyConfig, RemoteProxyServer, StaticTokenVerifier,
+        DeviceTokenVerifier, RegistrationPusher, RegistryCredentialSource, RemoteProxyConfig,
+        RemoteProxyServer, ServerClient, ServerIntrospectionVerifier, ServiceToken,
+        StaticTokenVerifier,
     };
 
     let state_dir = args.state_dir.ok_or("serve-remote requires --state-dir")?;
-    let token_file = args.device_tokens.ok_or("serve-remote requires --device-tokens")?;
-    let verifier = StaticTokenVerifier::from_file(&token_file)?;
-    if verifier.is_empty() {
-        tracing::warn!("device token file lists no tokens; every proxied request will be refused");
-    }
+    let spec = match (args.token_verifier, args.device_tokens) {
+        (Some(spec), None) => spec,
+        (None, Some(file)) => TokenVerifierSpec::File(file),
+        _ => {
+            return Err(
+                "serve-remote requires exactly one of --device-tokens and --token-verifier".into(),
+            );
+        }
+    };
+    // The server link, when tokens are verified by the server: the same
+    // client introspects and pushes the CA fingerprint report.
+    let mut server_client = None;
+    let verifier: Arc<dyn DeviceTokenVerifier> = match spec {
+        TokenVerifierSpec::File(token_file) => {
+            if args.server_service_token_file.is_some() {
+                return Err(
+                    "--server-service-token-file needs --token-verifier server:<URL>".into(),
+                );
+            }
+            let verifier = StaticTokenVerifier::from_file(&token_file)?;
+            if verifier.is_empty() {
+                tracing::warn!(
+                    "device token file lists no tokens; every proxied request will be refused"
+                );
+            }
+            Arc::new(verifier)
+        }
+        TokenVerifierSpec::Server(url) => {
+            let token_file = args.server_service_token_file.as_deref().ok_or(
+                "--token-verifier server:<URL> requires --server-service-token-file (the token \
+                 is never accepted on the command line)",
+            )?;
+            // Display, not Debug: the error names the file and the required mode.
+            let service_token =
+                ServiceToken::read_file(token_file).map_err(|error| error.to_string())?;
+            let client = Arc::new(ServerClient::new(
+                &url,
+                service_token,
+                args.server_ca_cert.as_deref(),
+                llm_api_proxy::remote::server_verifier::DEFAULT_SERVER_TIMEOUT,
+            )?);
+            tracing::info!(
+                server = %url,
+                token_cache_ttl_secs = args.token_cache_ttl,
+                "serve-remote verifies device tokens by server introspection"
+            );
+            server_client = Some(client.clone());
+            Arc::new(ServerIntrospectionVerifier::new(
+                client,
+                Duration::from_secs(args.token_cache_ttl),
+            ))
+        }
+    };
     // Upstream credentials come from this host's own registry (never from
     // the requests). A configuration that does not load is a start failure,
     // not a proxy that later refuses everything.
@@ -1288,22 +1424,36 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         default_accounts = credentials_config.default_accounts.len(),
         "serve-remote injects credentials from this host's registry"
     );
+    let first_public_name = args.public_names.first().cloned();
     let server = RemoteProxyServer::bind(RemoteProxyConfig {
         listen_addr: args.listen,
         state_dir,
         public_names: args.public_names,
         route_overrides: args.routes,
         upstream_ca_cert_path: args.upstream_ca_cert,
-        verifier: Arc::new(verifier),
+        verifier,
         credentials: Arc::new(credentials),
         capture_session_limits: llm_api_proxy::remote::CaptureSessionLimits {
             idle_ttl: Duration::from_secs(args.capture_session_idle_ttl),
             max_age: Duration::from_secs(args.capture_session_max_age),
             max_per_device: usize::try_from(args.capture_sessions_per_device).unwrap_or(usize::MAX),
         },
+        ca_watch_interval: optional_interval(args.ca_watch_interval),
+        token_revalidate_interval: optional_interval(args.token_revalidate_interval),
     })
     .await?;
     let addr = server.local_addr()?;
+    if let Some(client) = server_client {
+        let advertised = match (args.advertised_url, first_public_name) {
+            (Some(url), _) => url,
+            (None, Some(name)) => {
+                llm_api_proxy::remote::server_verifier::advertised_url(&name, addr.port())
+            }
+            (None, None) => return Err("serve-remote needs a --public-name".into()),
+        };
+        tracing::info!(%advertised, "pushing the CA fingerprint report to the Agent Harbor server");
+        server.set_ca_change_sink(RegistrationPusher::start(client, advertised));
+    }
     let metadata = server.ca_metadata();
     tracing::info!(
         %addr,
@@ -9763,6 +9913,72 @@ timeline:
                 "{directive}"
             );
         }
+    }
+
+    #[test]
+    fn serve_remote_cli_parses_the_token_verifier_choice() {
+        let base = [
+            "llm-api-proxy",
+            "serve-remote",
+            "--state-dir",
+            "/tmp/state",
+            "--public-name",
+            "localhost",
+        ];
+        let parse = |extra: &[&str]| {
+            let mut argv: Vec<&str> = base.to_vec();
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        let cli = parse(&[
+            "--token-verifier",
+            "server:http://127.0.0.1:3001",
+            "--server-service-token-file",
+            "/tmp/service-token",
+            "--token-cache-ttl",
+            "0",
+        ])
+        .expect("server verifier parses");
+        match cli.command {
+            Commands::ServeRemote { action: None, args } => {
+                assert_eq!(
+                    args.token_verifier,
+                    Some(TokenVerifierSpec::Server(
+                        "http://127.0.0.1:3001".to_string()
+                    ))
+                );
+                assert_eq!(args.token_cache_ttl, 0);
+                assert_eq!(args.token_revalidate_interval, 30);
+            }
+            _ => panic!("expected serve-remote"),
+        }
+        assert!(
+            parse(&["--token-verifier", "file:/tmp/tokens"]).is_ok(),
+            "a file verifier parses"
+        );
+        assert!(parse(&[]).is_err(), "a verifier is required");
+        assert!(
+            parse(&[
+                "--device-tokens",
+                "/tmp/t",
+                "--token-verifier",
+                "file:/tmp/t"
+            ])
+            .is_err(),
+            "--device-tokens and --token-verifier conflict"
+        );
+        assert!(parse(&["--token-verifier", "ldap:x"]).is_err());
+        assert!(parse(&["--token-verifier", "server:"]).is_err());
+        // There is no flag that takes the service token itself.
+        assert!(
+            parse(&[
+                "--token-verifier",
+                "server:http://x",
+                "--service-token",
+                "ahps_x"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -140,16 +140,24 @@ impl AhLib {
     /// shipped with the active runtime when available, then embedded assets.
     pub fn new(base_path: Option<PathBuf>, overlay_path: Option<PathBuf>) -> Self {
         let explicit_base = base_path.is_some();
-        let base_path = base_path.or_else(packaged_ah_lib_from_environment);
-        if let Some(ref p) = base_path {
+        let lib = Self::new_quiet(base_path, overlay_path);
+        if let Some(ref p) = lib.base_path {
             let source = if explicit_base { "custom" } else { "packaged" };
             tracing::info!(path = %p.display(), source, "Using ah-lib base path");
         }
-        if let Some(ref p) = overlay_path {
+        if let Some(ref p) = lib.overlay_path {
             tracing::info!(path = %p.display(), "Using ah-lib overlay path");
         }
+        lib
+    }
+
+    /// [`Self::new`] without announcing the chosen paths: for the lookups
+    /// every command makes in passing (the built-in Extensions each
+    /// configuration resolution reads), which must not repeat the
+    /// announcement on every invocation.
+    pub fn new_quiet(base_path: Option<PathBuf>, overlay_path: Option<PathBuf>) -> Self {
         Self {
-            base_path,
+            base_path: base_path.or_else(packaged_ah_lib_from_environment),
             overlay_path,
         }
     }
@@ -388,6 +396,131 @@ impl AhLib {
     }
 }
 
+/// Which tier of the overlay chain a directory of assets resolved from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetTier {
+    /// The overlay directory (`--ah-lib-overlay`, `ah-lib.overlay-path`).
+    Overlay,
+    /// The base directory (`--ah-lib`, `ah-lib.path`, or a packaged ah-lib).
+    Base,
+    /// The assets compiled into the binary.
+    Embedded,
+}
+
+impl AssetTier {
+    /// A short label for diagnostics (`overlay`, `base`, `embedded`).
+    pub fn label(self) -> &'static str {
+        match self {
+            AssetTier::Overlay => "overlay",
+            AssetTier::Base => "base",
+            AssetTier::Embedded => "embedded",
+        }
+    }
+}
+
+/// A directory of ah-lib assets as the overlay chain resolved it.
+#[derive(Debug, Clone)]
+pub enum AssetDir {
+    /// A directory on disk (the overlay's or the base's).
+    Filesystem {
+        /// The tier it came from.
+        tier: AssetTier,
+        /// The directory.
+        path: PathBuf,
+    },
+    /// Files compiled into the binary: each file's path relative to the
+    /// directory (POSIX `/` separators) and its bytes, sorted by path.
+    Embedded(Vec<(String, Vec<u8>)>),
+}
+
+impl AssetDir {
+    /// The tier this directory resolved from.
+    pub fn tier(&self) -> AssetTier {
+        match self {
+            AssetDir::Filesystem { tier, .. } => *tier,
+            AssetDir::Embedded(_) => AssetTier::Embedded,
+        }
+    }
+}
+
+impl AhLib {
+    /// The immediate subdirectory names of `category` across the chain: the
+    /// overlay's added to the base's, or to the embedded assets' when no base
+    /// is configured (a base replaces the embedded assets, as for files).
+    ///
+    /// Used for asset kinds that are directories rather than files — the
+    /// built-in Extensions under `extensions/<name>/`.
+    pub fn list_subdirs(&self, category: &str) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        let read_dirs = |root: &Path, names: &mut std::collections::BTreeSet<String>| {
+            if let Ok(entries) = std::fs::read_dir(root.join(category)) {
+                for entry in entries.flatten() {
+                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                    if let (true, Some(name)) = (is_dir, entry.file_name().to_str()) {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        };
+        match &self.base_path {
+            Some(base) => read_dirs(base, &mut names),
+            None => {
+                let prefix = format!("{category}/");
+                for path in EmbeddedAhLib::iter() {
+                    if let Some((name, _)) =
+                        path.strip_prefix(&prefix).and_then(|rest| rest.split_once('/'))
+                    {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(overlay) = &self.overlay_path {
+            read_dirs(overlay, &mut names);
+        }
+        names.into_iter().collect()
+    }
+
+    /// Resolve the directory `relative_dir` (for example
+    /// `extensions/figma-wireframing`) through the chain **as a whole**: the
+    /// overlay's directory when it exists, else the base's, else — only when
+    /// no base is configured — the embedded files under it. Unlike single
+    /// files, a directory is never assembled from several tiers: an asset that
+    /// is a directory (an Extension's manifest and payload) is replaced whole,
+    /// so one tier's manifest never describes another tier's payload.
+    ///
+    /// `None` when no tier has it.
+    pub fn resolve_dir(&self, relative_dir: &str) -> Option<AssetDir> {
+        let relative_dir = relative_dir.trim_end_matches('/');
+        if let Some(overlay) = &self.overlay_path {
+            let path = overlay.join(relative_dir);
+            if path.is_dir() {
+                return Some(AssetDir::Filesystem {
+                    tier: AssetTier::Overlay,
+                    path,
+                });
+            }
+        }
+        if let Some(base) = &self.base_path {
+            let path = base.join(relative_dir);
+            return path.is_dir().then_some(AssetDir::Filesystem {
+                tier: AssetTier::Base,
+                path,
+            });
+        }
+        let prefix = format!("{relative_dir}/");
+        let mut files: Vec<(String, Vec<u8>)> = EmbeddedAhLib::iter()
+            .filter_map(|path| {
+                let rest = path.strip_prefix(&prefix)?.to_string();
+                let file = EmbeddedAhLib::get(&path)?;
+                Some((rest, file.data.to_vec()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        (!files.is_empty()).then_some(AssetDir::Embedded(files))
+    }
+}
+
 impl Default for AhLib {
     fn default() -> Self {
         Self::embedded()
@@ -453,6 +586,49 @@ mod tests {
         let ah_lib = AhLib::embedded();
         let result = ah_lib.skill("Nonexistent-Skill");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_directory_assets_resolve_whole_from_one_tier() {
+        // Embedded: the shipped figma-wireframing built-in is a directory.
+        let embedded = AhLib::embedded();
+        assert!(
+            embedded.list_subdirs("extensions").contains(&"figma-wireframing".to_string()),
+            "{:?}",
+            embedded.list_subdirs("extensions")
+        );
+        match embedded.resolve_dir("extensions/figma-wireframing") {
+            Some(AssetDir::Embedded(files)) => assert!(
+                files.iter().any(|(path, _)| path == "extra.toml" || path == "extension.toml"),
+                "{:?}",
+                files.iter().map(|f| &f.0).collect::<Vec<_>>()
+            ),
+            other => panic!("expected embedded files, got {other:?}"),
+        }
+
+        // An overlay directory replaces the whole directory and adds names.
+        let overlay = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(overlay.path().join("extensions/figma-wireframing")).unwrap();
+        std::fs::create_dir_all(overlay.path().join("extensions/added")).unwrap();
+        let lib = AhLib::new(None, Some(overlay.path().to_path_buf()));
+        let names = lib.list_subdirs("extensions");
+        assert!(
+            names.contains(&"added".to_string())
+                && names.contains(&"figma-wireframing".to_string())
+        );
+        assert!(matches!(
+            lib.resolve_dir("extensions/figma-wireframing"),
+            Some(AssetDir::Filesystem {
+                tier: AssetTier::Overlay,
+                ..
+            })
+        ));
+
+        // A base replaces the embedded assets: a name only embedded is gone.
+        let base = tempfile::tempdir().unwrap();
+        let lib = AhLib::new(Some(base.path().to_path_buf()), None);
+        assert!(lib.resolve_dir("extensions/figma-wireframing").is_none());
+        assert!(lib.list_subdirs("extensions").is_empty());
     }
 
     #[test]

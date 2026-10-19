@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! **EX12 — Enablement Resolution.** The single, shared resolver that turns the
-//! merged `extras` fragment (the general engine's output, with pins already
+//! merged `extensions` fragment (the general engine's output, with pins already
 //! applied DURING the merge) plus the per-task/per-role `--with`/`--without`
 //! overrides into the effective Extra set for a task — clamped by the paid-SKU
 //! entitlement gate (EX9) and the admin disabled-state, and routed by the
@@ -12,11 +12,11 @@
 //! one definition. The pipeline is (matching `specs/Extras.md`
 //! §"Enablement Resolution"):
 //!
-//! 1. **Base set** = the merged `extras.<name>.enabled = true` keys
+//! 1. **Base set** = the merged `extensions.<name>.enabled = true` keys
 //!    ([`fragment::enabled_flags`](crate::fragment::enabled_flags)). Because the
 //!    per-extra keys are namespace-disjoint, this is the UNION of every scope's
 //!    enabled Extras **by construction** — there is no bespoke union-of-three
-//!    pass. Pins on `extras.<name>.enabled` are honored here because they were
+//!    pass. Pins on `extensions.<name>.enabled` are honored here because they were
 //!    applied while the general engine merged the layers (EX11): a pinned `false`
 //!    is not in the base, a pinned `true` cannot be removed.
 //! 2. **Overrides.** `--with` / `--without` (and their REST/per-role
@@ -28,10 +28,10 @@
 //!    overrides do not touch it.
 //! 3. **Clamps.** The base-plus-overrides set is clamped by (a) the paid-SKU
 //!    entitlement gate ([`enforce_entitlement`](crate::entitlement::enforce_entitlement))
-//!    and (b) the disabled-state: an Extra whose merged `extras.<name>.disabled`
+//!    and (b) the disabled-state: an Extra whose merged `extensions.<name>.disabled`
 //!    key is `true` is excluded and surfaced with its remediation
-//!    (`extras.<name>.remediation-file` markdown when set, else the inline
-//!    `extras.<name>.remediation` string). Grant enforcement is NOT a post-merge
+//!    (`extensions.<name>.remediation-file` markdown when set, else the inline
+//!    `extensions.<name>.remediation` string). Grant enforcement is NOT a post-merge
 //!    clamp — it is the pins applied during the merge in step 1.
 //! 4. **Routing.** `affects_sessions = true` Extras resolve **per-task and
 //!    per-role** ([`ResolvedEnablement::session_extras`]); `[[ui_plugins]]`-only
@@ -43,6 +43,8 @@
 //! fragment sitting above the in-tree repo scope resolves by ordinary layer
 //! precedence in the general merge, and the reform's db-repo-vs-in-tree
 //! disagreement rides the standard [`config_core::ConflictRecord`] warning (CFG3).
+
+use std::collections::BTreeMap;
 
 use serde_json::Value as J;
 
@@ -76,15 +78,15 @@ impl ExtraFacts {
 }
 
 /// An Extra excluded from the effective set because its merged
-/// `extras.<name>.disabled` key is `true` (the pinned admin fail-safe), carrying
+/// `extensions.<name>.disabled` key is `true` (the pinned admin fail-safe), carrying
 /// the remediation to surface to the operator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DisabledExclusion {
     /// The excluded Extra name.
     pub name: String,
-    /// The remediation to surface: the `extras.<name>.remediation-file` rendered
+    /// The remediation to surface: the `extensions.<name>.remediation-file` rendered
     /// markdown when a remediation file is set, else the inline
-    /// `extras.<name>.remediation` string.
+    /// `extensions.<name>.remediation` string.
     pub remediation: Option<String>,
     /// The full merged disabled/remediation state for the Extra.
     pub state: DisabledExtra,
@@ -124,7 +126,7 @@ pub struct ResolvedEnablement {
 /// The remediation to surface for a disabled Extra: the rendered
 /// `remediation-file` markdown when a remediation file is set (falling back to
 /// the inline string if the markdown is absent), else the inline
-/// `extras.<name>.remediation` string (Enablement Resolution step 3b).
+/// `extensions.<name>.remediation` string (Enablement Resolution step 3b).
 fn resolve_remediation(state: &DisabledExtra) -> Option<String> {
     if state.remediation_file.is_some() {
         state.markdown.clone().or_else(|| state.remediation.clone())
@@ -137,7 +139,7 @@ fn resolve_remediation(state: &DisabledExtra) -> Option<String> {
 /// the per-task/per-role overrides.
 ///
 /// - `merged` is the merged configuration document from
-///   [`config_core::load_all_with_injected`] (the `extras` fragment across scopes
+///   [`config_core::load_all_with_injected`] (the `extensions` fragment across scopes
 ///   merged with the file layers, pins already applied).
 /// - `with` / `without` are the per-task/per-role `--with` / `--without`
 ///   overrides. They apply to the **session-affecting** partition only;
@@ -161,7 +163,7 @@ pub fn resolve_enablement<C>(
 where
     C: FnMut(&str) -> Option<ExtraFacts>,
 {
-    // Step 1: base = the merged `extras.<name>.enabled = true` keys (the UNION by
+    // Step 1: base = the merged `extensions.<name>.enabled = true` keys (the UNION by
     // construction; pins were applied during the merge). `enabled_flags` yields a
     // deterministic (name-sorted) set — there is no cross-scope declared order for
     // namespace-disjoint per-extra keys.
@@ -273,3 +275,413 @@ fn clamp_candidate(
 
 /// Extension facts type alias for `ExtraFacts`.
 pub type ExtensionFacts = ExtraFacts;
+
+// =============================================================================
+// The final enablement-resolution step (Enabled-Practices EP1)
+// =============================================================================
+//
+// `specs/Extensions.md` §"Slots": after the entitlement and disabled-state
+// clamps, the effective set is checked as a whole — at most one effective
+// provider of each exclusive slot, every provider declaring its slot's
+// contract options, every `depends_on` Extension effective too and no
+// `conflicts` Extension effective. Each failure is a configuration error
+// reported before any session launches, explained with the origin of every
+// enablement key involved.
+
+/// One failure of the final enablement-resolution step. Each carries the
+/// origin of every enablement key involved (rendered by the caller's origin
+/// function, see [`describe_enablement_origin`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FinalStepFailure {
+    /// Two or more effective providers of an exclusive slot.
+    ExclusiveSlot {
+        /// The slot (`branching-model`).
+        slot: String,
+        /// Every effective provider with its enablement origin, by name.
+        providers: Vec<(String, String)>,
+    },
+    /// A provider that does not declare one of its slot's contract options, or
+    /// declares it with another type.
+    ContractOption {
+        /// The slot whose contract is not met.
+        slot: String,
+        /// The provider.
+        provider: String,
+        /// The contract option key.
+        option: String,
+        /// The type the contract requires.
+        expected: crate::schema::OptionType,
+        /// The type the provider declares, when it declares the key at all.
+        found: Option<crate::schema::OptionType>,
+        /// The provider's enablement origin.
+        origin: String,
+    },
+    /// An effective Extension whose `depends_on` Extension is not effective.
+    MissingDependency {
+        /// The dependent Extension.
+        extension: String,
+        /// Its enablement origin.
+        origin: String,
+        /// The Extension it depends on.
+        dependency: String,
+        /// The dependency's enablement origin (typically "not set at any
+        /// scope", an explicit `false`, or a disabled state).
+        dependency_origin: String,
+    },
+    /// Two effective Extensions, one of which lists the other in `conflicts`.
+    Conflict {
+        /// The Extension declaring the conflict.
+        extension: String,
+        /// Its enablement origin.
+        origin: String,
+        /// The conflicting Extension.
+        conflicting: String,
+        /// The conflicting Extension's enablement origin.
+        conflicting_origin: String,
+    },
+}
+
+impl FinalStepFailure {
+    /// What the failure is about, without any origin: two failures with the
+    /// same subject are the same configuration problem, wherever its keys were
+    /// set. Lets a writer tell a failure it would introduce from one that was
+    /// already there.
+    pub fn subject(&self) -> String {
+        match self {
+            FinalStepFailure::ExclusiveSlot { slot, providers } => format!(
+                "exclusive:{slot}:{}",
+                providers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(",")
+            ),
+            FinalStepFailure::ContractOption {
+                slot,
+                provider,
+                option,
+                ..
+            } => format!("contract:{slot}:{provider}:{option}"),
+            FinalStepFailure::MissingDependency {
+                extension,
+                dependency,
+                ..
+            } => format!("depends:{extension}:{dependency}"),
+            FinalStepFailure::Conflict {
+                extension,
+                conflicting,
+                ..
+            } => format!("conflict:{extension}:{conflicting}"),
+        }
+    }
+}
+
+impl std::fmt::Display for FinalStepFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FinalStepFailure::ExclusiveSlot { slot, providers } => {
+                let listed = providers
+                    .iter()
+                    .map(|(name, origin)| format!("'{name}' ({origin})"))
+                    .collect::<Vec<_>>()
+                    .join(" and ");
+                write!(
+                    f,
+                    "exclusive slot '{slot}' has {} effective providers: {listed}; enable at \
+                     most one in this scope (disable the other with `ah extensions disable`)",
+                    providers.len()
+                )
+            }
+            FinalStepFailure::ContractOption {
+                slot,
+                provider,
+                option,
+                expected,
+                found,
+                origin,
+            } => match found {
+                None => write!(
+                    f,
+                    "'{provider}' provides slot '{slot}' but does not declare its contract \
+                     option '{option}' ({}) ({origin})",
+                    expected.token()
+                ),
+                Some(found) => write!(
+                    f,
+                    "'{provider}' provides slot '{slot}' but declares its contract option \
+                     '{option}' as {} instead of {} ({origin})",
+                    found.token(),
+                    expected.token()
+                ),
+            },
+            FinalStepFailure::MissingDependency {
+                extension,
+                origin,
+                dependency,
+                dependency_origin,
+            } => write!(
+                f,
+                "'{extension}' depends on '{dependency}', which is not effective here \
+                 ('{extension}': {origin}; '{dependency}': {dependency_origin})"
+            ),
+            FinalStepFailure::Conflict {
+                extension,
+                origin,
+                conflicting,
+                conflicting_origin,
+            } => write!(
+                f,
+                "'{extension}' conflicts with '{conflicting}', and both are effective \
+                 ('{extension}': {origin}; '{conflicting}': {conflicting_origin})"
+            ),
+        }
+    }
+}
+
+/// Every failure of one final-step check, in a stable order (slots in
+/// registry order, then contracts, dependencies and conflicts by name).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FinalStepFailures(pub Vec<FinalStepFailure>);
+
+impl FinalStepFailures {
+    /// Whether the check passed.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Display for FinalStepFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lines: Vec<String> = self.0.iter().map(ToString::to_string).collect();
+        f.write_str(&lines.join("; "))
+    }
+}
+
+impl std::error::Error for FinalStepFailures {}
+
+/// Run the final enablement-resolution step over `effective` — the names of
+/// every Extension the earlier steps left effective (both the session and the
+/// workspace partition, after the clamps).
+///
+/// - `manifest` returns an Extension's parsed manifest by name. An Extension
+///   whose manifest is unavailable contributes no slot, dependency or conflict
+///   (the launch paths already refuse a missing Extension, fail-closed).
+/// - `origin` renders the origin of an Extension's enablement key by name,
+///   for effective and non-effective names alike (see
+///   [`describe_enablement_origin`]).
+pub fn check_final_step<M, O>(
+    effective: &[String],
+    mut manifest: M,
+    mut origin: O,
+) -> Result<(), FinalStepFailures>
+where
+    M: FnMut(&str) -> Option<ExtraManifest>,
+    O: FnMut(&str) -> String,
+{
+    use std::collections::BTreeMap;
+
+    // Name-sorted and de-duplicated, so the report does not depend on the
+    // order the earlier steps produced.
+    let names: std::collections::BTreeSet<String> =
+        effective.iter().map(|reference| ref_identity(reference)).collect();
+    let manifests: BTreeMap<String, ExtraManifest> = names
+        .iter()
+        .filter_map(|name| manifest(name).map(|m| (name.clone(), m)))
+        .collect();
+    let mut failures = Vec::new();
+
+    for slot in crate::slots::REGISTERED_SLOTS {
+        let providers: Vec<&String> = manifests
+            .iter()
+            .filter(|(_, m)| m.provides.iter().any(|p| p == slot.name))
+            .map(|(name, _)| name)
+            .collect();
+        if slot.cardinality == crate::slots::Cardinality::Exclusive && providers.len() > 1 {
+            failures.push(FinalStepFailure::ExclusiveSlot {
+                slot: slot.name.to_string(),
+                providers: providers.iter().map(|name| ((*name).clone(), origin(name))).collect(),
+            });
+        }
+        for provider in providers {
+            let declared = &manifests[provider];
+            for contract in slot.contract {
+                let found = declared.option(contract.key).map(|o| o.option_type);
+                if found != Some(contract.option_type) {
+                    failures.push(FinalStepFailure::ContractOption {
+                        slot: slot.name.to_string(),
+                        provider: provider.clone(),
+                        option: contract.key.to_string(),
+                        expected: contract.option_type,
+                        found,
+                        origin: origin(provider),
+                    });
+                }
+            }
+        }
+    }
+
+    for (name, declared) in &manifests {
+        for dependency in &declared.depends_on {
+            if !names.contains(dependency) {
+                failures.push(FinalStepFailure::MissingDependency {
+                    extension: name.clone(),
+                    origin: origin(name),
+                    dependency: dependency.clone(),
+                    dependency_origin: origin(dependency),
+                });
+            }
+        }
+    }
+
+    // A conflict both sides declare is one conflict, reported once.
+    let mut reported: std::collections::BTreeSet<(String, String)> = Default::default();
+    for (name, declared) in &manifests {
+        for conflicting in &declared.conflicts {
+            if !names.contains(conflicting) {
+                continue;
+            }
+            let pair = if name < conflicting {
+                (name.clone(), conflicting.clone())
+            } else {
+                (conflicting.clone(), name.clone())
+            };
+            if reported.insert(pair) {
+                failures.push(FinalStepFailure::Conflict {
+                    extension: name.clone(),
+                    origin: origin(name),
+                    conflicting: conflicting.clone(),
+                    conflicting_origin: origin(conflicting),
+                });
+            }
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(FinalStepFailures(failures))
+    }
+}
+
+/// Render where `name`'s enablement comes from in a resolution, for the final
+/// step's diagnostics and `ah extensions enable|disable`:
+///
+/// - named by a per-task `--with` → `--with <name> (launch override)`;
+/// - removed by `--without` → `--without <name> (launch override)`;
+/// - otherwise the winning value of `extensions.<name>.enabled` and its scope
+///   (`describe_scope` names the layer, typically with its file), plus the
+///   pinning scope when the key is pinned;
+/// - and, for a key no layer set, that it is not set at any scope.
+pub fn describe_enablement_origin(
+    name: &str,
+    provenance: &config_core::provenance::Provenance,
+    with: &[String],
+    without: &[String],
+    describe_scope: &dyn Fn(config_core::Scope) -> String,
+) -> String {
+    if without.iter().any(|reference| ref_identity(reference) == name) {
+        return format!("--without {name} (launch override)");
+    }
+    if with.iter().any(|reference| ref_identity(reference) == name) {
+        return format!("--with {name} (launch override)");
+    }
+    let key = crate::fragment::enabled_key(name);
+    let Some(scope) = provenance.winner.get(&key).copied() else {
+        return format!("{key} is not set at any scope");
+    };
+    let value = provenance
+        .changes
+        .get(&key)
+        .and_then(|history| history.iter().rev().find(|(s, _)| *s == scope))
+        .map(|(_, value)| value.to_string())
+        .unwrap_or_else(|| "?".to_string());
+    let mut out = if scope == config_core::Scope::BuiltIn {
+        format!(
+            "{key} = {value} as the built-in default of {}",
+            crate::builtin::builtin_reference(name)
+        )
+    } else {
+        format!("{key} = {value} at {}", describe_scope(scope))
+    };
+    if provenance.enforced.contains(&key) {
+        if let Some(pin) = provenance.pinned_by.get(&key) {
+            out.push_str(&format!(", pinned by {}", describe_scope(*pin)));
+        }
+    }
+    let disabled = crate::fragment::disabled_key(name);
+    if let Some(scope) = provenance.winner.get(&disabled) {
+        out.push_str(&format!("; {disabled} set at {}", describe_scope(*scope)));
+    }
+    out
+}
+
+/// The active provider of a slot, and the values of its contract options.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActiveProvider {
+    /// The provider Extension's name.
+    pub name: String,
+    /// Each contract option's value in interpolation form: the stored
+    /// `extensions.<name>.options.<key>` value, else the provider's declared
+    /// default, else the contract's core default. A key with none of the
+    /// three is absent.
+    pub options: BTreeMap<String, String>,
+}
+
+/// "The active provider of slot `slot`" for core code
+/// (`specs/Enabled-Practices.md` §"Slot-driven core behaviour"): the one
+/// effective Extension whose manifest provides it, with its contract options
+/// resolved from `merged` (the merged configuration document).
+///
+/// `Ok(None)` when no effective Extension provides the slot — a valid state
+/// meaning "no practice of this kind". An unregistered slot, or more than one
+/// provider of an exclusive slot (which the final step refuses before any
+/// launch), is an error, so core code never silently picks one.
+pub fn active_provider<M>(
+    slot: &str,
+    effective: &[String],
+    merged: &J,
+    mut manifest: M,
+) -> Result<Option<ActiveProvider>, String>
+where
+    M: FnMut(&str) -> Option<ExtraManifest>,
+{
+    let definition =
+        crate::slots::slot(slot).ok_or_else(|| format!("'{slot}' is not a registered slot"))?;
+    let mut providers: Vec<(String, ExtraManifest)> = effective
+        .iter()
+        .map(|reference| ref_identity(reference))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| manifest(&name).map(|m| (name, m)))
+        .filter(|(_, m)| m.provides.iter().any(|p| p == slot))
+        .collect();
+    if providers.len() > 1 && definition.cardinality == crate::slots::Cardinality::Exclusive {
+        return Err(format!(
+            "exclusive slot '{slot}' has {} effective providers ({}); the final enablement \
+             step refuses this",
+            providers.len(),
+            providers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    let Some((name, declared)) = providers.pop() else {
+        return Ok(None);
+    };
+    let mut options = BTreeMap::new();
+    for contract in definition.contract {
+        let stored =
+            crate::fragment::option_value(merged, &name, contract.key).and_then(|v| match v {
+                J::String(s) => Some(s.clone()),
+                J::Bool(b) => Some(b.to_string()),
+                J::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
+        let value = stored
+            .or_else(|| {
+                declared
+                    .option(contract.key)
+                    .and_then(|o| o.default.as_ref())
+                    .map(|d| d.as_interpolation_string())
+            })
+            .or_else(|| contract.core_default.map(str::to_string));
+        if let Some(value) = value {
+            options.insert(contract.key.to_string(), value);
+        }
+    }
+    Ok(Some(ActiveProvider { name, options }))
+}

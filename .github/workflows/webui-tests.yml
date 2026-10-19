@@ -260,7 +260,10 @@ jobs:
     # A cold Rust mock build plus the complete browser/admin suite routinely
     # needs more than 15 minutes on a clean self-hosted runner. Keep a bounded
     # ceiling without cancelling a healthy Playwright run during teardown.
-    timeout-minutes: 30
+    # Sized against this job's step budgets (3 + 20 + 20) plus checkout and
+    # Nix setup; 30 no longer covered them once the Rust build was given the
+    # cold-build budget its own job comment already assumed.
+    timeout-minutes: 45
     # Allow failure until Nix chromium compatibility is fixed (see PR #310)
     continue-on-error: true
 
@@ -314,7 +317,17 @@ jobs:
           CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" \
             cargo build --manifest-path platform/Cargo.toml \
               -p ah-admin-api --bin ah-admin-api
-        timeout-minutes: 5
+        # Budgeted for a COLD build, not a warm one. This step compiles two
+        # binaries out of two workspaces, and how much of that is already in
+        # the runner's target dir depends entirely on which self-hosted runner
+        # the job lands on. Observed durations for this exact step: 1 s fully
+        # cached, 56 s, 3 m 53 s and 4 m 25 s warm -- and three runs killed at
+        # the wall while still compiling first-order dependencies (regex,
+        # rustls, tracing). At 5 minutes the best real runs had ~35 s of
+        # margin, so a runner that was merely colder than usual failed a step
+        # that had nothing wrong with it. The ceiling is here to catch a hang,
+        # and 20 minutes still does that.
+        timeout-minutes: 20
 
       - name: Diagnose Chromium browser
         if: always()
@@ -374,7 +387,11 @@ jobs:
     # `bare-metal`: timing-sensitive; measured without container overhead.
     # `x86-64-v3`: with bare-metal, pins the GPU hosts so numbers stay comparable over time.
     runs-on: [self-hosted, linux, x64, x86-64-v3, bare-metal]
-    timeout-minutes: 10
+    # Must exceed the sum of this job's own step budgets (3 + 20 + 5) plus
+    # checkout and Nix setup. At 10 minutes it was below that sum even before
+    # the Rust build was rebudgeted, so a run in which every step succeeded
+    # within its own budget could still be killed by the job ceiling.
+    timeout-minutes: 35
     # Allow failure until Nix chromium compatibility is fixed (see PR #310)
     continue-on-error: true
 
@@ -426,7 +443,17 @@ jobs:
           CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}" \
             cargo build --manifest-path platform/Cargo.toml \
               -p ah-admin-api --bin ah-admin-api
-        timeout-minutes: 5
+        # Budgeted for a COLD build, not a warm one. This step compiles two
+        # binaries out of two workspaces, and how much of that is already in
+        # the runner's target dir depends entirely on which self-hosted runner
+        # the job lands on. Observed durations for this exact step: 1 s fully
+        # cached, 56 s, 3 m 53 s and 4 m 25 s warm -- and three runs killed at
+        # the wall while still compiling first-order dependencies (regex,
+        # rustls, tracing). At 5 minutes the best real runs had ~35 s of
+        # margin, so a runner that was merely colder than usual failed a step
+        # that had nothing wrong with it. The ceiling is here to catch a hang,
+        # and 20 minutes still does that.
+        timeout-minutes: 20
 
       - name: Run performance tests
         run: ./scripts/xvfb-run-test.sh bash -c "cd webui/e2e-tests && ./start-servers.sh --project=performance-tests"

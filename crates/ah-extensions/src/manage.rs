@@ -72,8 +72,17 @@ impl ExtrasScope {
         }
     }
 
+    /// The configuration layer a write at this scope lands in.
+    pub fn config_scope(self) -> config_core::Scope {
+        match self {
+            ExtrasScope::User => config_core::Scope::User,
+            ExtrasScope::Repo => config_core::Scope::Repo,
+            ExtrasScope::RepoUser => config_core::Scope::RepoUser,
+        }
+    }
+
     /// The config file a write at this scope lands in.
-    fn config_path(self, paths: &Paths) -> Result<PathBuf> {
+    pub fn config_path(self, paths: &Paths) -> Result<PathBuf> {
         match self {
             ExtrasScope::User => Ok(paths.user.clone()),
             ExtrasScope::Repo => paths
@@ -421,6 +430,17 @@ fn add_from_file(name: &str, from: &Path) -> Result<Extra> {
         );
     }
     validate_host_compatibility(&extra)?;
+    // `default_enabled` is a built-in's declaration (`specs/Extensions.md`
+    // §"Built-in Extensions"): an installed Extension is enabled by
+    // configuration alone, so a manifest asking to enable itself by default is
+    // refused rather than having the declaration silently ignored.
+    if extra.manifest.default_enabled.is_some() {
+        bail!(
+            "Extension '{name}' declares `default_enabled`, which only a built-in Extension \
+             (ah-lib://extensions/{name}) may declare; remove it and enable the Extension with \
+             `ah extensions enable {name}`"
+        );
+    }
     let dst = extras_store_root().join(name);
     materialize_into_store(from, &dst)?;
     Ok(extra)

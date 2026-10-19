@@ -486,7 +486,7 @@ pub(crate) async fn probe_agent_version(
 }
 
 /// The capability-record agent type of `agent`, for the agents that have one.
-fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
+pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
     use ah_core::AgentType;
     Some(match agent {
         AgentSoftware::Claude => AgentType::ClaudeCode,
@@ -1166,20 +1166,142 @@ fn remote_session_prompt<'a>(
     config.prompt.as_deref().or(args.prompt.as_deref())
 }
 
+/// Whether this process's caller requested the direct task-manager route
+/// (`AH_TASK_MANAGER_DIRECT_SOCKET=1`, as the REST executor and
+/// `LocalTaskHarness` do).
+fn direct_task_manager_route_requested() -> bool {
+    std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
+        .ok()
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+}
+
 fn should_use_acp_socket_forwarding(
     agent_software: AgentSoftware,
     has_task_manager_socket: bool,
     sandbox_enabled: bool,
 ) -> bool {
-    let prefer_direct_socket = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
-        .ok()
-        .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-
     agent_software == AgentSoftware::Acp
         && has_task_manager_socket
         && !sandbox_enabled
-        && prefer_direct_socket
+        && direct_task_manager_route_requested()
+}
+
+/// Whether a recorded ACP launch should hand the Harbor ACP wrapper
+/// (`ah tui acp-client`) the direct route to the recorder's task-manager
+/// socket (`AH_TASK_MANAGER_DIRECT_SOCKET=1`).
+///
+/// The direct route sends the wrapper's structured events — notably the
+/// `model_selected` orchestration event the daemon persists as the session's
+/// model — as unsequenced frames on that socket, because the outer recorder
+/// already owns the daemon's per-session sequence counter and a second
+/// sequenced producer would have its events dropped as replays. That is only
+/// correct for a socket owned by the long-lived daemon, which is also where the
+/// recorder streams its own events:
+///
+/// * the daemon's socket may not exist **yet** (a cold
+///   `ah agent record --task-manager-socket <daemon socket>` spawns the daemon
+///   concurrently); the wrapper therefore waits for it to appear
+///   (`ah_tui::acp_client`'s direct forwarder) instead of failing;
+/// * any other socket — e.g. the ephemeral `tm-<pid>-<n>.sock` a local
+///   `ah task create` owns and removes when it exits right after opening the
+///   task window — is not the daemon's, may already be **gone**, and will
+///   never come back. Waiting for it would only delay a doomed connect, so such
+///   launches keep the daemon-client route they used before the direct route
+///   existed.
+///
+/// An explicit `AH_TASK_MANAGER_DIRECT_SOCKET` set by the caller (the REST
+/// executor or a harness that owns its socket) is not affected: this only
+/// decides whether to *add* the route.
+fn recorded_acp_requests_direct_route(
+    agent_software: AgentSoftware,
+    socket_from_recorder_env: bool,
+    recorder_socket: Option<&Path>,
+    daemon_sockets: &[PathBuf],
+) -> bool {
+    agent_software == AgentSoftware::Acp
+        && socket_from_recorder_env
+        && recorder_socket.is_some_and(|socket| {
+            daemon_sockets
+                .iter()
+                .any(|daemon| ah_core::task_manager_wire::same_socket_path(daemon, socket))
+        })
+}
+
+/// The PID file of the daemon this launch's recorder reports to — the one the
+/// recorder discovers or spawns (`ah_tui::record`'s
+/// `daemon_pid_file_path_for_recording`). Read from this process's
+/// environment, so callers must run it before the daemon coordinates are
+/// scrubbed.
+fn recording_daemon_pid_file() -> PathBuf {
+    std::env::var_os("AH_DAEMON_PID_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(ah_server::paths::default_pid_file_path)
+}
+
+/// The task-manager sockets the daemon recorded in `pid_file` owns or is
+/// about to own, given `cold_start_socket`, the one the recorder spawns a cold
+/// daemon with (`ah_tui::record::daemon_spawn_args_for_recording`; production
+/// passes [`ah_core::task_manager_wire::task_manager_socket_path`], which reads
+/// this process's environment, so callers must compute it before the daemon
+/// coordinates are scrubbed).
+///
+/// * A daemon that is running and has published its PID file owns exactly the
+///   socket that file advertises — possibly a custom `--task-manager-sock` —
+///   or none. The recorder talks to that daemon instead of spawning one, so
+///   the cold-start socket is not the daemon's: a recorder handed it gets the
+///   daemon-client route, as every recorded ACP launch did before the direct
+///   route existed, rather than a direct route to a socket nobody will bind.
+/// * Otherwise — no daemon, a stale PID file, or a daemon still starting that
+///   has not published yet — the daemon that will serve the session is the
+///   one the recorder spawns, which binds `cold_start_socket`. A stale PID
+///   file's socket is not a candidate: its daemon is gone and the replacement
+///   binds the cold-start socket.
+///
+/// One race remains: a daemon started by someone else with a custom socket
+/// that holds its instance lock but has not published its PID file yet is
+/// taken to bind the cold-start socket. The wrapper's wait then reports that
+/// the daemon "serves task-manager socket … instead" as soon as the PID file
+/// appears, so the launch fails promptly and says why rather than hanging.
+fn daemon_task_manager_socket_candidates(
+    pid_file: &Path,
+    cold_start_socket: PathBuf,
+) -> Vec<PathBuf> {
+    match ah_server::client::observe_daemon_start(pid_file) {
+        ah_server::client::DaemonStartState::Running {
+            published: Some(published),
+        } => published.task_manager_sock.into_iter().collect(),
+        _ => vec![cold_start_socket],
+    }
+}
+
+/// The event route a recorded ACP launch hands the Harbor ACP wrapper, as
+/// [`AgentStartArgs::run`] applies and logs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedAcpEventRoute {
+    /// The caller already requested the direct route to a socket it owns
+    /// (`AH_TASK_MANAGER_DIRECT_SOCKET` set by the REST executor or a
+    /// harness); left exactly as requested.
+    DirectAsRequested,
+    /// This launch adds the direct route to the daemon's own socket, and
+    /// names the daemon (its PID file) so the wrapper can wait for a socket
+    /// the daemon is still binding and stop waiting once the daemon is gone.
+    DirectToDaemon { daemon_pid_file: PathBuf },
+    /// The socket is not the daemon's: keep the daemon-client route.
+    DaemonClient,
+}
+
+fn recorded_acp_event_route(
+    caller_requested_direct: bool,
+    adds_direct_route: bool,
+    daemon_pid_file: PathBuf,
+) -> RecordedAcpEventRoute {
+    if caller_requested_direct {
+        RecordedAcpEventRoute::DirectAsRequested
+    } else if adds_direct_route {
+        RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file }
+    } else {
+        RecordedAcpEventRoute::DaemonClient
+    }
 }
 
 async fn resolve_devcontainer_starting_point_image_with<T, S, SFut, E, EFut, V, VFut, M, MFut>(
@@ -2378,6 +2500,15 @@ pub struct AgentStartArgs {
     /// the agent exits. Internal coordinator surface used by `ah review`.
     #[arg(long = "collect-output-file", value_name = "REL_PATH", hide = true)]
     pub collect_output_files: Vec<PathBuf>,
+
+    /// The seeded native session a resumed launch continues: the session file
+    /// the session forker wrote into the fork's workspace. The launcher
+    /// carries it into the home and working directory it runs the agent with
+    /// before the agent starts, where the agent's resume arguments (after
+    /// `--`) find it. Internal surface of the REST server's resumed launches
+    /// (a dormant session's relaunch, a session branch's child).
+    #[arg(long = "resume-session-file", value_name = "PATH", hide = true)]
+    pub resume_session_file: Option<PathBuf>,
 
     /// Command to launch an external ACP-compliant agent (used when --agent acp)
     /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
@@ -6174,6 +6305,13 @@ impl AgentStartArgs {
             return Ok(());
         }
 
+        // Enabled-Practices EP1: an Extension enablement that fails the final
+        // resolution step (two providers of an exclusive slot, a missing
+        // contract option, `depends_on`, `conflicts`) is a configuration error
+        // reported before any session side effect. See
+        // `enforce_extension_enablement_gate`.
+        self.enforce_extension_enablement_gate()?;
+
         // Validate before acquiring an external execution boundary, but enter
         // the delegated scope before credentials, workspace preparation, or
         // recorder-environment scrubbing can create state that a re-exec would
@@ -6909,10 +7047,62 @@ impl AgentStartArgs {
 
         // The outer recorder already owns the daemon's sequence counter.
         // Give the Harbor ACP wrapper its supplied direct route so metadata
-        // joins that recording without a second sequenced producer. The wrapper
-        // strips this capability before spawning the vendor process.
+        // (e.g. `model_selected`) joins that recording without a second
+        // sequenced producer — but only when the recorder's socket is the
+        // daemon's own task-manager socket, and naming that daemon so the
+        // wrapper waits for its socket only while it is running or starting.
+        // See `recorded_acp_requests_direct_route` for why any other socket
+        // must keep the daemon-client path. Decided here, before
+        // `scrub_internal_env_vars` removes the daemon coordinates the
+        // decision reads; only a recorded ACP launch reads the daemon's PID
+        // file for it. The wrapper strips both variables before spawning the
+        // vendor process. The route's daemon is this launch's own: one
+        // inherited from an enclosing launch must never reach the wrapper.
+        std::env::remove_var(
+            ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+        );
         if agent_software == AgentSoftware::Acp && socket_from_recorder_env {
-            std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+            let daemon_pid_file = recording_daemon_pid_file();
+            let candidates = daemon_task_manager_socket_candidates(
+                &daemon_pid_file,
+                ah_core::task_manager_wire::task_manager_socket_path(),
+            );
+            let route = recorded_acp_event_route(
+                direct_task_manager_route_requested(),
+                recorded_acp_requests_direct_route(
+                    agent_software,
+                    socket_from_recorder_env,
+                    self.task_manager_socket.as_deref(),
+                    &candidates,
+                ),
+                daemon_pid_file,
+            );
+            match &route {
+                RecordedAcpEventRoute::DirectAsRequested => tracing::info!(
+                    socket = ?self.task_manager_socket,
+                    "Recorded ACP launch keeps the direct task-manager event route its caller \
+                     requested"
+                ),
+                RecordedAcpEventRoute::DirectToDaemon { daemon_pid_file } => {
+                    std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
+                    std::env::set_var(
+                        ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
+                        daemon_pid_file,
+                    );
+                    tracing::info!(
+                        socket = ?self.task_manager_socket,
+                        daemon_pid_file = %daemon_pid_file.display(),
+                        "Recorded ACP launch uses the direct event route to the daemon's \
+                         task-manager socket"
+                    );
+                }
+                RecordedAcpEventRoute::DaemonClient => tracing::info!(
+                    socket = ?self.task_manager_socket,
+                    daemon_sockets = ?candidates,
+                    "Recorded ACP launch keeps the daemon-client event route: its task-manager \
+                     socket is not the daemon's"
+                ),
+            }
         }
 
         scrub_internal_env_vars();
@@ -8920,12 +9110,12 @@ impl AgentStartArgs {
         )>,
     > {
         use crate::agent::extras_entitlement;
-        use crate::agent::extras_launch::{self, DirExtraStore};
+        use crate::agent::extras_launch;
         use ah_extras::RevocationList;
         use ah_extras::fragment::enabled_flags;
 
         // Load the merged configuration. Its `extras` subtree is the EX11 key
-        // model (`extras.<name>.enabled` / `.disabled` / `.options`) the EX12
+        // model (`extensions.<name>.enabled` / `.disabled` / `.options`) the EX12
         // resolver reads; the per-scope `[extensions] default` array history feeds the
         // file→key-model bridge under the monotonic floor. A config-load hiccup
         // must not break a launch that uses no Extras.
@@ -8948,9 +9138,9 @@ impl AgentStartArgs {
             crate::extras_resolve::layered_default_contributions(&config_result.provenance);
 
         // Strict no-op only when there is genuinely nothing to resolve: no
-        // `[extensions] default` array at any scope, no merged `extras.<name>.enabled`
+        // `[extensions] default` array at any scope, no merged `extensions.<name>.enabled`
         // key, and no `--with`. (A merged `enabled` key alone — e.g. from a
-        // database `extras` fragment — is now a live launch, off the floor array.)
+        // database `extensions` fragment — is now a live launch, off the floor array.)
         let has_enabled_keys = !enabled_flags(&config_result.resolved_json).is_empty();
         if per_scope.is_empty() && self.with_extras.is_empty() && !has_enabled_keys {
             return Ok(None);
@@ -8965,7 +9155,10 @@ impl AgentStartArgs {
             .transpose()
             .context("loading Extra revocation list")?
             .unwrap_or_default();
-        let store = DirExtraStore::new(store_roots);
+        // Installed Extensions, with the built-ins of the trusted ah-lib chain
+        // beneath them ("installed by default", Enabled-Practices EP1).
+        let store = crate::extras_resolve::resolution_store_over(&config_result, store_roots);
+        let describe_scope = crate::extras_resolve::scope_describer(&config_result);
 
         // EX9: the paid-Extra entitlement source. Production selects the platform
         // entitlement endpoint client (`GET /api/v1/orgs/:org/entitlements/:sku`,
@@ -8983,7 +9176,7 @@ impl AgentStartArgs {
         let org = extras_entitlement::platform_org_from_env();
 
         // LIVE launch resolution off the EX3 floor array: the EX12 enablement
-        // resolver over the merged `extras` fragment (union base +
+        // resolver over the merged `extensions` fragment (union base +
         // `--with`/`--without` + disabled/entitlement clamps + `affects_sessions`
         // routing), with the file `[extensions] default` array bridged into the key
         // model under the monotonic floor.
@@ -8997,7 +9190,9 @@ impl AgentStartArgs {
             &revocations,
             &entitlement_source,
             org.as_deref(),
+            &describe_scope,
         )?;
+        drop(describe_scope);
 
         for exclusion in &launch.enablement.disabled {
             tracing::info!(
@@ -9020,6 +9215,30 @@ impl AgentStartArgs {
             launch.resolved,
             launch.merged,
         )))
+    }
+
+    /// Refuse a launch whose Extension enablement fails the **final
+    /// enablement-resolution step** (`specs/Extensions.md` §"Slots"), before
+    /// argument validation and every side effect of the launch.
+    ///
+    /// The whole launch resolution ([`Self::resolve_effective_extras`]) runs
+    /// here and again where the Extensions are materialized; only a
+    /// [`crate::agent::extras_launch::FinalStepRefusal`] is acted on here, so
+    /// every other resolution failure (a withheld privileged grant, a missing
+    /// or revoked Extension, a refused paid SKU) keeps the place in the launch
+    /// it always had. A Direct API launch never reaches this: the remote server
+    /// resolves its own configuration.
+    fn enforce_extension_enablement_gate(&self) -> anyhow::Result<()> {
+        match self.resolve_effective_extras() {
+            Err(error)
+                if error
+                    .downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>()
+                    .is_some() =>
+            {
+                Err(error)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Build the base64 delivery bundle for a REMOTE-executor launch's effective
@@ -9050,7 +9269,7 @@ impl AgentStartArgs {
 
         // EX12/EX13: the per-Extra option override map threaded into the remote
         // translator — the SAME map the local seam builds (stored per-scope
-        // `extras.<name>.options.<key>` values from the merged fragment with the
+        // `extensions.<name>.options.<key>` values from the merged fragment with the
         // per-task `--with name:key=value` overrides layered on top) — so the
         // remote executor materializes exactly the interpolated `${options.<key>}`
         // artifacts the local executor would, not just the manifest defaults.
@@ -9118,7 +9337,7 @@ impl AgentStartArgs {
         }
 
         // Resolve the effective Extra set (fail-closed) through the EX12 enablement
-        // resolver over the merged `extras` fragment + `--with`/`--without`. `None`
+        // resolver over the merged `extensions` fragment + `--with`/`--without`. `None`
         // ⇒ strict no-op (no Extras configured/requested). `merged` is the resolved
         // fragment (with the file-array bridge overlaid) — the source of the stored
         // per-extra `options` values threaded into materialization.
@@ -9148,7 +9367,7 @@ impl AgentStartArgs {
         let root = config.working_dir.clone();
 
         // EX12/EX13: the per-Extra option override map threaded into the
-        // translator — the stored per-scope `extras.<name>.options.<key>` values
+        // translator — the stored per-scope `extensions.<name>.options.<key>` values
         // from the merged fragment with the per-task `--with name:key=value`
         // overrides layered on top — so an operator-selected option value reaches
         // the materialized skill / MCP artifact via `${options.<key>}`.
@@ -9248,13 +9467,18 @@ impl AgentStartArgs {
 
         // Load the merged config to read the role config sources. A load hiccup with
         // no CLI role flags is a strict no-op.
+        let mut loaded_config = None;
         let (session_loop_roles, review_agents) = {
             let repo_path = self.cwd.as_ref().map(|p| p.to_string_lossy().to_string());
             match crate::config::load_config(repo_path.as_deref(), None, None) {
-                Ok(result) => (
-                    crate::role_extras::session_loop_roles_from_json(&result.resolved_json),
-                    crate::role_extras::review_agents_from_json(&result.resolved_json),
-                ),
+                Ok(result) => {
+                    let roles = (
+                        crate::role_extras::session_loop_roles_from_json(&result.resolved_json),
+                        crate::role_extras::review_agents_from_json(&result.resolved_json),
+                    );
+                    loaded_config = Some(result);
+                    roles
+                }
                 Err(error) => {
                     if self.role_with_extras.is_empty() && self.role_without_extras.is_empty() {
                         return;
@@ -9291,7 +9515,15 @@ impl AgentStartArgs {
 
         // Classify an Extra by loading its manifest from the store (an unresolvable
         // name is treated conservatively as session-affecting, matching the resolver).
-        let store = DirExtraStore::new(self.extras_store_roots());
+        // The built-in Extensions resolve beneath the installed ones, through the
+        // ah-lib chain the loaded configuration's trusted layers select.
+        let store: Box<dyn ah_extras::store::ExtensionStore> = match &loaded_config {
+            Some(config) => Box::new(crate::extras_resolve::resolution_store_over(
+                config,
+                self.extras_store_roots(),
+            )),
+            None => Box::new(DirExtraStore::new(self.extras_store_roots())),
+        };
         let facts = |name: &str| -> Option<ExtraFacts> {
             let dir = store.extra_dir(name)?;
             let extra = load_extra(&dir).ok()?;
@@ -9328,7 +9560,7 @@ impl AgentStartArgs {
             match extras_launch::materialize_role_extras(
                 role,
                 &out.effective,
-                &store,
+                store.as_ref(),
                 agent_software,
                 version,
                 option_overrides,
@@ -9620,6 +9852,21 @@ impl AgentStartArgs {
         // convention belongs to `--agent-flags` alone, and a launcher token such
         // as `--flag=value` used to be exported as a variable named `--flag`.
         config = config.passthrough_args(self.passthrough_args.clone());
+        // A resumed launch's seeded session, which the adapter carries into
+        // the home chosen above (`ah_agents::resumed_session`). The flag is
+        // hidden but reachable: only a file inside the directory the launch
+        // runs in (the fork's workspace, where the forker wrote it) is taken,
+        // never an arbitrary file to copy into an agent home or import into
+        // its session store.
+        let resume_session_file = self
+            .resume_session_file
+            .as_deref()
+            .map(|path| {
+                ah_agents::resumed_session::check_seeded_session_file(path, &config.working_dir)
+            })
+            .transpose()
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        config = config.resumed_session_file(resume_session_file);
 
         // Add additional environment variables from agent_flags if they look like KEY=VALUE
         if let Some(flags) = &self.agent_flags {

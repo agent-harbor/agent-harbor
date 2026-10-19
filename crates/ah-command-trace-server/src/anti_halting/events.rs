@@ -20,6 +20,9 @@
 //! - **ProcessTerminated**: A monitored process was terminated
 //! - **LoopDetected**: A command loop pattern was detected
 //! - **StallDetected**: An agent stall pattern was detected
+//! - **StallConcluded**: The monitor concluded a command is stalled
+//! - **StallReminded**: A concluded command is still running and its periodic
+//!   reminder (`[anti_halting.process_timeouts]`) was due
 //!
 //! # Usage
 //!
@@ -40,7 +43,8 @@
 //! ```
 
 use ah_hang_diag::{
-    BlockedCategory, DiagnosticLevel, EscalationStep, LadderEvent, StallConclusion, StallSubject,
+    BlockedCategory, DiagnosticLevel, EscalationStep, LadderEvent, StallConclusion, StallReminder,
+    StallSubject,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -235,6 +239,24 @@ pub enum AntiHaltingEvent {
         timestamp_secs: u64,
     },
 
+    /// A **concluded** command is still running, and the next reminder of the
+    /// `[anti_halting.process_timeouts]` backoff schedule was due: the monitor
+    /// re-diagnosed it and persisted a fresh bundle
+    /// (`specs/Agent-Anti-Halting.md` § "Process Timeout Delivery and Periodic
+    /// Backoff").
+    ///
+    /// Not a second conclusion: it restates the standing one with the updated
+    /// elapsed time and diagnostics, so a stream reader whose cursor moved past
+    /// the conclusion is not left silent while the command stays stuck.
+    StallReminded {
+        /// The reminder, the fresh diagnosis it rests on and the reference to
+        /// its bundle.
+        reminder: StallReminder,
+        /// Unix timestamp of the event.
+        #[serde(default = "current_timestamp")]
+        timestamp_secs: u64,
+    },
+
     /// An anti-halting intervention **resumed forward progress** after a
     /// detected stall — a recovery, not a detection.
     ///
@@ -406,6 +428,7 @@ impl AntiHaltingEvent {
             Self::ProgressMonitoringStarted { .. } => "progress_monitoring_started",
             Self::ProgressMonitoringStopped { .. } => "progress_monitoring_stopped",
             Self::StallConcluded { .. } => "stall_concluded",
+            Self::StallReminded { .. } => "stall_reminded",
             Self::ResumeConfirmed { .. } => "resume_confirmed",
         }
     }
@@ -422,6 +445,7 @@ impl AntiHaltingEvent {
             | Self::ProgressMonitoringStarted { pid, .. }
             | Self::ProgressMonitoringStopped { pid, .. } => Some(*pid),
             Self::StallConcluded { conclusion, .. } => Some(conclusion.subject.pid),
+            Self::StallReminded { reminder, .. } => Some(reminder.subject().pid),
             Self::FeedbackGenerated { .. }
             | Self::LoopDetected { .. }
             | Self::StallDetected { .. }
@@ -444,6 +468,7 @@ impl AntiHaltingEvent {
             | Self::ProgressMonitoringStarted { timestamp_secs, .. }
             | Self::ProgressMonitoringStopped { timestamp_secs, .. }
             | Self::StallConcluded { timestamp_secs, .. }
+            | Self::StallReminded { timestamp_secs, .. }
             | Self::ResumeConfirmed { timestamp_secs, .. } => *timestamp_secs,
         }
     }
@@ -455,8 +480,8 @@ impl AntiHaltingEvent {
     /// an agent as a class-1 notification, and it is an **exhaustive** match on
     /// purpose: a new variant does not compile until somebody decides whether
     /// it is an escalation step (published as nothing), a conclusion (the only
-    /// thing published), a resolution (retracts a standing conclusion), or not
-    /// a ladder event. Defaulting the new variant into any of those silently is
+    /// new condition published), a reminder (restates a standing conclusion), a
+    /// resolution (retracts a standing conclusion), or not a ladder event. Defaulting the new variant into any of those silently is
     /// how a default-deny channel would start leaking diagnostic detail.
     ///
     /// Not ladder events, deliberately:
@@ -497,6 +522,7 @@ impl AntiHaltingEvent {
             Self::StallConcluded { conclusion, .. } => {
                 Some(LadderEvent::Concluded(conclusion.clone()))
             }
+            Self::StallReminded { reminder, .. } => Some(LadderEvent::Reminded(reminder.clone())),
             // A stop without a command identity (an event serialized before
             // the field existed) cannot name the conclusion it would resolve,
             // so it resolves nothing rather than a guessed one.

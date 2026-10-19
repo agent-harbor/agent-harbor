@@ -56,12 +56,33 @@
 //! change the upstream of a host already in that table (tests point it at a
 //! loopback simulator); it can never add a host.
 //!
+//! # Revocation
+//!
+//! The verifier is asked on every new connection (the server verifier
+//! caches a positive answer for at most its TTL and never a negative one).
+//! When it rejects a token, every capture session issued under that token is
+//! closed, so a request inside a tunnel opened earlier is refused before
+//! anything goes upstream. The tokens of open connections are also verified
+//! again every [`RemoteProxyConfig::token_revalidate_interval`], so a revoked
+//! token stops even when its device opens no new connection. Revalidation
+//! fails closed like admission: when the verifier cannot decide (the server
+//! is unreachable and no positive answer younger than the cache TTL is held),
+//! the token's capture sessions are closed too, so an outage never lets a
+//! tunnel outlive the bound a new connection is held to. A device revocation
+//! on the server revokes all of the device's tokens, so it closes every
+//! session the device holds.
+//!
 //! # CA rotation
 //!
 //! The CA lives in a [`CaStateDir`]. Each new connection compares the
 //! on-disk `ca.json` with the CA in use; after `serve-remote rotate-ca` it
 //! reloads the directory (fully re-checked) and new connections use the new
 //! CA at once. A state that does not load keeps the current CA and logs why.
+//! With [`RemoteProxyConfig::ca_watch_interval`] the directory is also
+//! checked periodically, and every CA the listener starts serving (at start
+//! and after each reload) is handed to the
+//! [`RemoteProxyServer::set_ca_change_sink`], which pushes the fingerprint report
+//! to the Agent Harbor server (`super::server_verifier`).
 //!
 //! # Request path
 //!
@@ -86,7 +107,10 @@ use tokio_rustls::rustls::ServerConfig;
 use tokio_rustls::rustls::crypto::aws_lc_rs;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
-use super::auth::{AuthFailure, AuthenticatedDevice, DeviceTokenVerifier, authenticate};
+use super::auth::{
+    AuthFailure, AuthenticatedDevice, DeviceToken, DeviceTokenVerifier, TokenRejection,
+    TokenVerdict, authenticate, proxy_credentials,
+};
 use super::ca::PublicName;
 use super::capture::{
     CaptureSessionError, CaptureSessionIssued, CaptureSessionLimits, CaptureSessions,
@@ -95,6 +119,7 @@ use super::capture::{
 use super::injection::{
     ConnectionInjection, InjectionError, UpstreamCredentialSource, has_injection_rule,
 };
+use super::server_verifier::CaChangeSink;
 use super::state::{CaMetadata, CaStateDir, CaStateError, ProxyCa, dns_name_permitted};
 use crate::mitm::{
     ConnectDecision, ConnectPolicy, MitmInterceptor, MitmRoute, RawHttpRequest, TlsMitmConfig,
@@ -170,6 +195,13 @@ pub struct RemoteProxyConfig {
     /// Bounds of the capture-session table (idle TTL, maximum age,
     /// per-device cap; `super::capture` § Bounds).
     pub capture_session_limits: CaptureSessionLimits,
+    /// How often the state directory is checked for a rotated CA even when
+    /// no connection arrives (`None`: only on new connections).
+    pub ca_watch_interval: Option<Duration>,
+    /// How often the tokens of open connections are verified again, so a
+    /// revoked token stops carrying requests inside tunnels opened before
+    /// the revocation (`None`: never).
+    pub token_revalidate_interval: Option<Duration>,
 }
 
 /// Errors starting a remote proxy.
@@ -334,6 +366,61 @@ struct Shared {
     credentials: Arc<dyn UpstreamCredentialSource>,
     capture_sessions: CaptureSessions,
     current: RwLock<Arc<Generation>>,
+    /// Told the CA the listener serves (see
+    /// [`RemoteProxyServer::set_ca_change_sink`]).
+    ca_change_sink: std::sync::OnceLock<Arc<dyn CaChangeSink>>,
+    /// The device tokens of the connections open now (see
+    /// [`LiveTokens`]).
+    live_tokens: Arc<LiveTokens>,
+}
+
+/// The device tokens of open connections, by SHA-256, with how many
+/// connections hold each. Kept in memory only, so the revalidation task can
+/// ask the verifier about them again; a token leaves when its last
+/// connection ends.
+#[derive(Default)]
+struct LiveTokens {
+    tokens: std::sync::Mutex<HashMap<String, (DeviceToken, usize)>>,
+}
+
+impl LiveTokens {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (DeviceToken, usize)>> {
+        self.tokens.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn register(self: &Arc<Self>, token: DeviceToken) -> LiveTokenGuard {
+        let digest = token.sha256_hex();
+        self.lock().entry(digest.clone()).or_insert((token, 0)).1 += 1;
+        LiveTokenGuard {
+            live: self.clone(),
+            digest,
+        }
+    }
+
+    fn snapshot(&self) -> Vec<(String, DeviceToken)> {
+        self.lock()
+            .iter()
+            .map(|(digest, (token, _))| (digest.clone(), token.clone()))
+            .collect()
+    }
+}
+
+/// Removes a connection's token from [`LiveTokens`] when the connection ends.
+struct LiveTokenGuard {
+    live: Arc<LiveTokens>,
+    digest: String,
+}
+
+impl Drop for LiveTokenGuard {
+    fn drop(&mut self) {
+        let mut tokens = self.live.lock();
+        if let Some(entry) = tokens.get_mut(&self.digest) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                tokens.remove(&self.digest);
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -371,6 +458,9 @@ impl Shared {
                 let generation = Arc::new(generation);
                 *self.current.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     generation.clone();
+                if let Some(sink) = self.ca_change_sink.get() {
+                    sink.ca_changed(generation.ca.metadata());
+                }
                 generation
             }
             Err(error) => {
@@ -389,6 +479,8 @@ pub struct RemoteProxyServer {
     listener: TcpListener,
     shared: Arc<Shared>,
     generated_ca: bool,
+    ca_watch_interval: Option<Duration>,
+    token_revalidate_interval: Option<Duration>,
 }
 
 impl RemoteProxyServer {
@@ -425,8 +517,12 @@ impl RemoteProxyServer {
                 credentials: config.credentials,
                 capture_sessions,
                 current: RwLock::new(Arc::new(generation)),
+                ca_change_sink: std::sync::OnceLock::new(),
+                live_tokens: Arc::default(),
             }),
             generated_ca,
+            ca_watch_interval: config.ca_watch_interval,
+            token_revalidate_interval: config.token_revalidate_interval,
         })
     }
 
@@ -440,6 +536,17 @@ impl RemoteProxyServer {
         self.shared.current().ca.metadata().clone()
     }
 
+    /// Hand every CA the listener serves to `sink`: the current one now, and
+    /// each one a rotation reload switches to. Set once; a second call is
+    /// ignored and returns `false`.
+    pub fn set_ca_change_sink(&self, sink: Arc<dyn CaChangeSink>) -> bool {
+        if self.shared.ca_change_sink.set(sink.clone()).is_err() {
+            return false;
+        }
+        sink.ca_changed(self.shared.current().ca.metadata());
+        true
+    }
+
     /// Whether [`RemoteProxyServer::bind`] generated the CA (first start).
     pub fn generated_ca(&self) -> bool {
         self.generated_ca
@@ -447,6 +554,31 @@ impl RemoteProxyServer {
 
     /// Accept and serve connections until the task is cancelled.
     pub async fn run(self) -> anyhow::Result<()> {
+        // Background tasks end with the listener (the handles abort on drop).
+        let _ca_watch = self.ca_watch_interval.map(|interval| {
+            let shared = self.shared.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                let mut ticks = tokio::time::interval(interval);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    // Reloads (and notifies the CA change sink) when
+                    // `ca.json` changed.
+                    shared.generation();
+                }
+            }))
+        });
+        let _revalidate = self.token_revalidate_interval.map(|interval| {
+            let shared = self.shared.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                let mut ticks = tokio::time::interval(interval);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    ticks.tick().await;
+                    revalidate_live_tokens(&shared).await;
+                }
+            }))
+        });
         loop {
             let (stream, peer) = match self.listener.accept().await {
                 Ok(accepted) => accepted,
@@ -519,9 +651,25 @@ async fn handle_connection(
         Ok(device) => device,
         Err(failure) => {
             tracing::info!(%peer, reason = failure.describe(), "refused unauthenticated request");
+            if let AuthFailure::Rejected(rejection) = &failure {
+                // The token is revoked, expired or unknown now: whatever was
+                // issued under it stops (module documentation, "Revocation").
+                if let Ok(credentials) = proxy_credentials(&head.headers) {
+                    close_sessions_of_token(
+                        &shared,
+                        &credentials.token.sha256_hex(),
+                        rejection_reason(*rejection),
+                    );
+                }
+            }
             return respond_auth_failure(&mut tls, &failure).await;
         }
     };
+    // Held for the connection's lifetime, so the revalidation task can ask
+    // about this token again while its tunnel is open.
+    let _live = proxy_credentials(&head.headers)
+        .ok()
+        .map(|credentials| shared.live_tokens.register(credentials.token));
     tracing::debug!(%peer, device_id = %device.identity.device_id, method = %head.method, "authenticated request");
 
     let read = tokio::time::timeout_at(read_deadline, read_http11_body(&mut tls, head)).await;
@@ -532,6 +680,70 @@ async fn handle_connection(
         serve_connect(&shared, &generation, tls, &request, &device).await
     } else {
         serve_base_url(&shared, &generation, tls, request, &device).await
+    }
+}
+
+/// Why a token's capture sessions are closed.
+fn rejection_reason(rejection: TokenRejection) -> &'static str {
+    match rejection {
+        TokenRejection::Revoked => "device token revoked",
+        TokenRejection::Expired => "device token expired",
+        TokenRejection::Unknown => "device token unknown",
+    }
+}
+
+/// Close the capture sessions issued under a token that may no longer carry
+/// requests (`reason` is recorded in each session's close marker).
+fn close_sessions_of_token(shared: &Shared, token_sha256: &str, reason: &'static str) {
+    let closed = shared.capture_sessions.close_bound_to_token(token_sha256, reason);
+    if closed > 0 {
+        tracing::info!(
+            closed,
+            reason,
+            "closed the capture sessions of a device token that is no longer accepted"
+        );
+    }
+}
+
+/// Ask the verifier about every token an open connection holds. Anything but
+/// an acceptance closes the token's capture sessions, which refuses the next
+/// request in any tunnel opened under it. That includes a verifier that
+/// cannot decide (decision Q1: an unreachable server fails closed): the
+/// verifier already answers from its positive cache while an answer younger
+/// than the TTL is held, so an error here means no fresh acceptance exists,
+/// exactly when a new connection with the same token would be refused. An
+/// open tunnel is never held to a weaker standard than a new connection; the
+/// device opens a new capture session once the server answers again.
+async fn revalidate_live_tokens(shared: &Shared) {
+    let live = shared.live_tokens.snapshot();
+    tracing::trace!(
+        tokens = live.len(),
+        "revalidating the device tokens of open connections"
+    );
+    for (digest, token) in live {
+        match shared.verifier.verify(&token).await {
+            Ok(TokenVerdict::Accepted(_)) => {}
+            Ok(TokenVerdict::Rejected(rejection)) => {
+                close_sessions_of_token(shared, &digest, rejection_reason(rejection));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "cannot revalidate an open connection's device token; closing its capture \
+                     sessions (fail closed)"
+                );
+                close_sessions_of_token(shared, &digest, "device token could not be verified");
+            }
+        }
+    }
+}
+
+/// Aborts a background task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 

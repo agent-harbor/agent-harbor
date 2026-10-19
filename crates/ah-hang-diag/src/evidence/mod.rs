@@ -53,7 +53,9 @@ pub use bundle::{
     DiagnosticLevel, HangEvidenceBundle, LevelRecord, OutputSample, ProgressEvidence,
     StackEvidence, ThreadStackSummary,
 };
-pub use ladder::{EscalationStep, LadderEvent, StallConclusion, StallDelivery, StallSubject};
+pub use ladder::{
+    EscalationStep, LadderEvent, StallConclusion, StallDelivery, StallReminder, StallSubject,
+};
 pub use redaction::{
     CustomRedactionPattern, PRIVATE_IP_REDACTED, RedactionPolicy, SENSITIVE_PATH_REDACTED,
     is_private_ip, looks_like_secret_path, looks_like_secret_path_with, redact_args,

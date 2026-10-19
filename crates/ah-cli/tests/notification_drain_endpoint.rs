@@ -49,14 +49,15 @@ use std::process::{Command, Stdio};
 mod failure_log;
 use failure_log::FailureLog;
 
-use ah_agents::notification_capability::MAX_EVENTS_PER_DELIVERY;
+use ah_agents::notification_capability::hook::render_context;
+use ah_agents::notification_capability::{HookFormat, MAX_EVENTS_PER_DELIVERY};
 use ah_cli::notification_drain::{
     DrainReader, DrainResponse, NotificationDrainEndpoint, NotificationDrainScope, QueueDrain,
     drain_session_queue, request_drain,
 };
 use ah_notification_routing::{
     AdmissionAllowlist, AdmissionClass, AgentEventQueue, EventKind, EventSeverity, NewEvent,
-    NotificationStore,
+    NotificationStore, SupersessionKind,
 };
 
 /// The default tenant, which is what an unauthenticated single-user deployment
@@ -118,23 +119,19 @@ impl Ledger {
             .expect("record a session");
     }
 
-    async fn append(&self, org_id: &str, session_id: &str, summary: &str) -> u64 {
+    /// The session queues in this database, admitting [`KIND`].
+    fn queue(&self) -> AgentEventQueue {
         let mut allowlist = AdmissionAllowlist::new();
         allowlist.register(
             EventKind::new(KIND).expect("kind"),
             AdmissionClass::SpawnedSessionProgress,
         );
         AgentEventQueue::new(self.store.pool().clone(), allowlist)
-            .append(
-                org_id,
-                session_id,
-                NewEvent::substrate(
-                    EventKind::new(KIND).expect("kind"),
-                    EventSeverity::Info,
-                    "executor:builder-02",
-                    summary,
-                ),
-            )
+    }
+
+    async fn append(&self, org_id: &str, session_id: &str, summary: &str) -> u64 {
+        self.queue()
+            .append(org_id, session_id, event(summary))
             .await
             .expect("append")
             .id
@@ -166,6 +163,16 @@ impl Ledger {
         std::fs::create_dir_all(&path).expect("create a scratch directory");
         path
     }
+}
+
+/// A substrate [`KIND`] event, as [`Ledger::append`] publishes it.
+fn event(summary: &str) -> NewEvent {
+    NewEvent::substrate(
+        EventKind::new(KIND).expect("kind"),
+        EventSeverity::Info,
+        "executor:builder-02",
+        summary,
+    )
 }
 
 /// Point the socket allocator at a short directory the static sandbox can
@@ -674,6 +681,111 @@ async fn test_drain_endpoint_cannot_reach_another_sessions_queue() {
         ),
         other => panic!("ses-elsewhere must resolve in its own organization: {other:?}"),
     }
+}
+
+/// A hook draining through its endpoint is told a **replacement** — a stalled
+/// command's reminder, which restates a condition that still holds — as one,
+/// and a **retraction** as one: the notices carry which (`supersession`)
+/// across the socket, and the context the hook renders from them says "replaces
+/// event N: the same condition still holds" for the first and "withdraws event
+/// N: its condition no longer holds" for the second. Before, both rendered as
+/// "withdraws", so an agent read a still-stuck command's reminder as the stall
+/// being over.
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag integration
+#[tokio::test]
+async fn test_a_drained_replacement_is_rendered_as_a_replacement() {
+    let mut log = FailureLog::new("notification_drain_endpoint", "supersession");
+    let ledger = Ledger::new().await;
+    let session = "ses-reminders";
+    ledger.record_session(session, ORG).await;
+    let queue = ledger.queue();
+    // One command is still stuck: its conclusion is replaced by a reminder.
+    let concluded = queue
+        .append(
+            ORG,
+            session,
+            event("command 4100 is stuck").with_correlation_id("cmd-1"),
+        )
+        .await
+        .expect("conclude");
+    let reminder = queue
+        .supersede(
+            ORG,
+            session,
+            concluded.id,
+            event("command 4100 is still stuck after 3m").with_correlation_id("cmd-1"),
+        )
+        .await
+        .expect("remind")
+        .replacement;
+    // Another one ended: its conclusion is retracted.
+    let ended = queue
+        .append(
+            ORG,
+            session,
+            event("command 4200 is stuck").with_correlation_id("cmd-2"),
+        )
+        .await
+        .expect("conclude");
+    let retraction = queue.retract(ORG, session, ended.id).await.expect("retract").retraction;
+
+    let endpoint = ledger.bind(session, ORG);
+    let response = request_drain(endpoint.socket_path()).await.expect("reach the endpoint");
+    log.note(&format!("drained -> {response:?}"));
+    let DrainResponse::Drained {
+        notices, remaining, ..
+    } = response
+    else {
+        panic!("the bound session's queue must be drained: {response:?}");
+    };
+    assert_eq!(
+        notices
+            .iter()
+            .map(|notice| (notice.id, notice.superseded()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                reminder.id,
+                Some((concluded.id, SupersessionKind::Replacement))
+            ),
+            (ended.id, None),
+            (
+                retraction.id,
+                Some((ended.id, SupersessionKind::Retraction))
+            ),
+        ],
+        "the endpoint carries which change each superseding notice is"
+    );
+
+    let context = render_context(HookFormat::Codex, &notices, remaining).expect("context");
+    log.note(&format!("rendered:\n{context}"));
+    let header = |id: u64| {
+        context
+            .lines()
+            .find(|line| line.starts_with(&format!("[event {id}]")))
+            .unwrap_or_else(|| panic!("no header for event {id} in\n{context}"))
+    };
+    assert!(
+        header(reminder.id).contains(&format!(
+            "replaces event {}: the same condition still holds",
+            concluded.id
+        )),
+        "the reminder is a replacement: {context}"
+    );
+    assert!(
+        !header(reminder.id).contains("withdraws"),
+        "a still-stuck command's reminder must not read as withdrawing the stall: {context}"
+    );
+    assert!(
+        header(retraction.id).contains(&format!(
+            "withdraws event {}: its condition no longer holds, no action needed",
+            ended.id
+        )),
+        "{context}"
+    );
 }
 
 /// Parallel hook runs split the queue between them: every event is handed to

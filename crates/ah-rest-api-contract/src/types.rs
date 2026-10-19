@@ -7792,10 +7792,10 @@ pub struct MarketplaceBrowseResponse {
 // =============================================================================
 // The per-scope enabled-set surface: read a scope's enabled Extras (each entry
 // carrying its `state` + option overrides) plus the computed effective UNION,
-// and edit the set (add/remove) — writing the `extras.<name>.enabled`
-// (+ `extras.<name>.options.<key>`) keys of the EX11 `extras` config fragment at
+// and edit the set (add/remove) — writing the `extensions.<name>.enabled`
+// (+ `extensions.<name>.options.<key>`) keys of the EX11 `extensions` config fragment at
 // that scope. Mirrors the TS `js-libs/rest-client` types + API.md §Extras. The
-// `extras.<name>.disabled` fail-safe state (EX16) rides along on each entry so a
+// `extensions.<name>.disabled` fail-safe state (EX16) rides along on each entry so a
 // disabled Extra surfaces its remediation card rather than being silently
 // omitted.
 
@@ -7846,9 +7846,9 @@ impl ExtraOptionsScope {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ExtraEnablementState {
-    /// `extras.<name>.enabled = true` and not admin-disabled.
+    /// `extensions.<name>.enabled = true` and not admin-disabled.
     Enabled,
-    /// `extras.<name>.disabled = true` (the pinned admin fail-safe).
+    /// `extensions.<name>.disabled = true` (the pinned admin fail-safe).
     Disabled,
 }
 
@@ -7860,7 +7860,7 @@ pub enum ExtraEnablementState {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ExtraEnablementEntry {
-    /// The Extra name (the `extras.<name>` key segment).
+    /// The Extra name (the `extensions.<name>` key segment).
     pub name: String,
     /// Human-readable title, when known (sourced from the catalog manifest, not
     /// the config fragment).
@@ -7872,21 +7872,21 @@ pub struct ExtraEnablementEntry {
     pub affects_sessions: Option<bool>,
     /// `enabled` or `disabled`.
     pub state: ExtraEnablementState,
-    /// Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled.
+    /// Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disabled_reason: Option<String>,
-    /// The inline remediation message string (`extras.<name>.remediation`).
+    /// The inline remediation message string (`extensions.<name>.remediation`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
-    /// The remediation file reference (`extras.<name>.remediation-file`).
+    /// The remediation file reference (`extensions.<name>.remediation-file`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_file: Option<String>,
-    /// The pre-rendered remediation markdown (`extras.<name>.disabled-md`), when
+    /// The pre-rendered remediation markdown (`extensions.<name>.disabled-md`), when
     /// the server resolved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_markdown: Option<String>,
     /// The Extra's stored option overrides at the scope this entry belongs to
-    /// (`extras.<name>.options.<key>`).
+    /// (`extensions.<name>.options.<key>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<std::collections::BTreeMap<String, String>>,
 }
@@ -7917,7 +7917,7 @@ pub struct ExtraDefaultsResponse {
 /// Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
 /// scope's enabled set (removals win). Each `add` entry is the structured
 /// [`ExtrasWithEntry`] (`{ name, version?, options? }`), so an add can carry the
-/// per-scope `extras.<name>.options.<key>` overrides in one write. Mirrors the
+/// per-scope `extensions.<name>.options.<key>` overrides in one write. Mirrors the
 /// TS `SetExtraDefaultsRequest`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -8004,22 +8004,22 @@ pub struct ConfigReloadDiff {
 
 /// A `removed` in-use Extra transitioned to the disabled state by the reload
 /// (EX15 provides the transition; EX16 completes remediation rendering). The
-/// enabling `extras.<name>.enabled` key is retained; the pinned
-/// `extras.<name>.disabled` marker shadows it as the fail-safe.
+/// enabling `extensions.<name>.enabled` key is retained; the pinned
+/// `extensions.<name>.disabled` marker shadows it as the fail-safe.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigReloadDisabledEntry {
     /// The Extra name whose enablement rows were transitioned to disabled.
     pub name: String,
-    /// The disabled reason (`extras.<name>.disabled-reason`), when set.
+    /// The disabled reason (`extensions.<name>.disabled-reason`), when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The inline admin remediation message (`extras.<name>.remediation`), when
+    /// The inline admin remediation message (`extensions.<name>.remediation`), when
     /// set (EX16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation: Option<String>,
-    /// The admin remediation file reference (`extras.<name>.remediation-file`),
+    /// The admin remediation file reference (`extensions.<name>.remediation-file`),
     /// when set (EX16).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remediation_file: Option<String>,

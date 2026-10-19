@@ -44,7 +44,10 @@ use ah_agents::extras_translate::{
 use ah_agents::traits::AgentLaunchConfig;
 use ah_config_types::sandbox::SandboxConfig;
 use ah_domain_types::AgentSoftware;
-use ah_extras::enablement::{ExtraFacts, ResolvedEnablement, resolve_enablement};
+use ah_extras::enablement::{
+    ExtraFacts, FinalStepFailures, ResolvedEnablement, check_final_step,
+    describe_enablement_origin, resolve_enablement,
+};
 use ah_extras::{EntitlementSource, Extra, InjectTarget, RevocationList, fragment, load_extra};
 use ah_vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
@@ -60,6 +63,7 @@ use crate::extras_resolve::{
 // The on-disk Extra store (the `ExtraStore` trait + `DirExtraStore`) and the
 // `name[@version]` identity helper now live in `ah_extras::store` so the launch
 // path, the `ah extras` CLI, and the REST server share one store contract.
+use ah_extras::floor::clamp_untrusted_enablement_keys;
 use ah_extras::store::ref_name;
 pub use ah_extras::store::{DirExtraStore, ExtraStore};
 
@@ -183,6 +187,26 @@ pub fn resolve_launch_extras(
     Ok(resolved)
 }
 
+/// A launch refused by the final enablement-resolution step (Enabled-Practices
+/// EP1). A distinct error type so the launch can run the check before any side
+/// effect ([`crate::agent::start::AgentStartArgs::run`]) while every other
+/// resolution failure keeps its usual place in the launch.
+#[derive(Debug)]
+pub struct FinalStepRefusal(pub FinalStepFailures);
+
+impl std::fmt::Display for FinalStepRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "refusing to launch: Extension enablement does not resolve (nothing materialized, \
+             no credentials injected): {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for FinalStepRefusal {}
+
 /// The effective Extra set resolved for a launch through the **EX12 enablement
 /// resolver** ([`resolve_enablement`]) — the LIVE launch path off the EX3 floor
 /// array model.
@@ -194,7 +218,7 @@ pub struct LaunchEnablement {
     /// The full resolver output: the session/workspace partition plus the
     /// disabled-state exclusions and paid-SKU refusals (for audit / diagnostics).
     pub enablement: ResolvedEnablement,
-    /// The merged `extras` fragment the resolver read (the file-array bridge
+    /// The merged `extensions` fragment the resolver read (the file-array bridge
     /// overlaid on the merged config keys), so the caller can read stored
     /// per-extra `options` for the materialization option map.
     pub merged: Json,
@@ -204,21 +228,24 @@ pub struct LaunchEnablement {
 /// **EX12 enablement resolver** — the LIVE launch path that replaces the EX3
 /// `compose_layered_default_with_floor` array-model resolution.
 ///
-/// The resolver's key model is `extras.<name>.enabled` (EX11), not the floor's
+/// The resolver's key model is `extensions.<name>.enabled` (EX11), not the floor's
 /// `[extensions] default` array. At the LOCAL launch there is usually no database
-/// `extras` fragment, so the file-based `[extensions] default` array is **bridged**
+/// `extensions` fragment, so the file-based `[extensions] default` array is **bridged**
 /// into that key model: the per-scope array contributions are first composed
 /// under the EX3 monotonic policy floor (`compose_layered_default_with_floor`,
 /// still the live self-grant protection because configuration arrays merge
 /// wholesale — a repo may not self-grant a privileged Extra its `[extensions]
 /// default` array lists), and each surviving entry is written as
-/// `extras.<name>.enabled = true` over the merged config document. The resolver
+/// `extensions.<name>.enabled = true` over the merged config document. The resolver
 /// then produces the effective set: union base + `--with`/`--without` +
 /// disabled/entitlement clamps + `affects_sessions` routing.
 ///
 /// Fails closed (before any vault access) on:
 ///
-/// - a privileged grant the monotonic floor withholds (the bridge step),
+/// - a privileged grant the monotonic floor withholds — through the
+///   `[extensions] default` list (the bridge step) or through an
+///   `extensions.<name>.enabled` key a lower-trust scope wrote
+///   ([`clamp_untrusted_enablement_keys`]),
 /// - a paid Extra the entitlement gate refuses ([`ResolvedEnablement::entitlement_refused`]),
 /// - a requested Extra that is missing / unresolvable from the store, or
 /// - a REVOKED Extra version (EX7).
@@ -226,6 +253,13 @@ pub struct LaunchEnablement {
 /// A disabled `affects_sessions = true` Extra is simply excluded from
 /// `session_extras` by the resolver's disabled clamp — nothing is materialized
 /// for it (the EX16 fail-safe, preserved on the live path).
+///
+/// The **final enablement-resolution step** (Enabled-Practices EP1) runs over
+/// the clamped effective set: two effective providers of an exclusive slot, a
+/// provider missing a contract option, a missing `depends_on` Extension or an
+/// effective `conflicts` Extension refuses the launch with a
+/// [`FinalStepRefusal`] naming every involved enablement key's origin
+/// (`describe_scope` names a configuration layer, with its file).
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_launch_enablement(
     merged_config: &Json,
@@ -237,6 +271,7 @@ pub fn resolve_launch_enablement(
     revocations: &RevocationList,
     entitlement: &dyn EntitlementSource,
     org: Option<&str>,
+    describe_scope: &dyn Fn(Scope) -> String,
 ) -> Result<LaunchEnablement> {
     // 1. Bridge the file-based `[extensions] default` array into the `enabled` key
     //    model UNDER the monotonic policy floor. The floor is NOT dead: because
@@ -244,15 +279,25 @@ pub fn resolve_launch_enablement(
     //    could otherwise self-grant a privileged Extra just by listing it in its
     //    `[extensions] default` array. `compose_layered_default_with_floor` clamps
     //    that; we fail closed on any clamp before touching the vault.
-    let composed = compose_layered_default_with_floor_in(per_scope, resolution, |reference| {
+    let is_privileged = |reference: &str| {
         store
             .extra_dir(&ref_name(reference))
             .and_then(|dir| load_extra(&dir).ok())
             .map(|extra| extra.is_privileged())
-    });
-    if !composed.clamped.is_empty() {
-        let details = composed
-            .clamped
+    };
+    let composed = compose_layered_default_with_floor_in(per_scope, resolution, is_privileged);
+    // The same floor over the per-Extension `extensions.<name>.enabled` keys:
+    // a repository may not grant itself a privileged Extension by writing its
+    // enablement key either.
+    let mut clamped = composed.clamped.clone();
+    clamped.extend(clamp_untrusted_enablement_keys(
+        merged_config,
+        per_scope,
+        resolution,
+        is_privileged,
+    ));
+    if !clamped.is_empty() {
+        let details = clamped
             .iter()
             .map(|diagnostic| diagnostic.reason.clone())
             .collect::<Vec<_>>()
@@ -260,11 +305,11 @@ pub fn resolve_launch_enablement(
         bail!(
             "refusing to launch: {} Extra grant(s) withheld by the monotonic policy floor \
              (fail-closed, no credentials injected): {details}",
-            composed.clamped.len()
+            clamped.len()
         );
     }
 
-    // 2. Overlay the floored file-array entries as `extras.<name>.enabled = true`
+    // 2. Overlay the floored file-array entries as `extensions.<name>.enabled = true`
     //    onto the merged config document, unifying the file model and the EX11
     //    key model into the single document the resolver reads.
     let mut merged = merged_config.clone();
@@ -324,6 +369,24 @@ pub fn resolve_launch_enablement(
         );
     }
 
+    // 6b. The final enablement-resolution step over the whole clamped effective
+    //     set (both partitions): slots, contracts, `depends_on`, `conflicts`.
+    let effective: Vec<String> = enablement
+        .session_extras
+        .iter()
+        .chain(enablement.workspace_extras.iter())
+        .cloned()
+        .collect();
+    let manifest_of = |name: &str| -> Option<ah_extras::ExtraManifest> {
+        let dir = store.extra_dir(name)?;
+        load_extra(&dir).ok().map(|extra| extra.manifest)
+    };
+    if let Err(failures) = check_final_step(&effective, manifest_of, |name| {
+        describe_enablement_origin(name, resolution, &with_refs, without, describe_scope)
+    }) {
+        return Err(anyhow::Error::new(FinalStepRefusal(failures)));
+    }
+
     // 7. Load every surviving session-affecting reference; missing / unresolvable
     //    ⇒ fail closed. Refuse a REVOKED version before any vault access.
     let mut resolved = Vec::with_capacity(enablement.session_extras.len());
@@ -362,7 +425,7 @@ pub fn resolve_launch_enablement(
 
 /// Build the per-Extra **option override map** the translator threads into
 /// `${options.<key>}` interpolation (EX12/EX13) for a launch: for each resolved
-/// Extra, the stored per-scope `extras.<name>.options.<key>` values from the
+/// Extra, the stored per-scope `extensions.<name>.options.<key>` values from the
 /// merged fragment, with the per-task `--with name:key=value` overrides layered
 /// on top (per-task wins). Extras with no stored or per-task options are omitted
 /// (the translator fills declared defaults for them).
@@ -387,7 +450,7 @@ pub fn build_launch_option_overrides(
         let mut overrides: BTreeMap<String, String> = BTreeMap::new();
         // Stored per-scope options for this Extra from the merged fragment.
         if let Some(options) = merged
-            .get("extras")
+            .get("extensions")
             .and_then(|e| e.get(name))
             .and_then(|n| n.get("options"))
             .and_then(|o| o.as_object())

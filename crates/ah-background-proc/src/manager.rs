@@ -62,6 +62,15 @@ use uuid::Uuid;
 use crate::process::{BackgroundProcess, ProcessStatus};
 use crate::snapshot::PtySnapshot;
 
+#[cfg(unix)]
+use crate::containment::TreeContainment;
+#[cfg(unix)]
+use crate::keys::KeySequence;
+#[cfg(unix)]
+use crate::pty_screen::TerminalSession;
+#[cfg(unix)]
+use crate::taken_over::TakenOver;
+
 /// Default timeout for background processes: 5 minutes.
 ///
 /// Processes that exceed this timeout without activity are considered
@@ -96,6 +105,25 @@ pub struct ManagerConfig {
     /// If true, processes with `Terminated` status will be removed
     /// along with expired processes.
     pub auto_remove_terminated: bool,
+
+    /// Whether interactive background management is enabled
+    /// (`[anti_halting.interactive_background] enabled`). When false,
+    /// [`BackgroundProcessManager::take_over`] refuses to take a command over.
+    /// Defaults to `true` when absent from a serialized configuration that
+    /// predates it.
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+
+    /// Whether the agent-visible `[AH-ANTI-HALT]` block shows recommended
+    /// non-interactive alternatives
+    /// (`[anti_halting.interactive_background] show_alternatives`).
+    #[serde(default = "enabled_by_default")]
+    pub show_alternatives: bool,
+}
+
+/// The serde default of [`ManagerConfig`]'s boolean switches.
+fn enabled_by_default() -> bool {
+    true
 }
 
 impl Default for ManagerConfig {
@@ -104,6 +132,8 @@ impl Default for ManagerConfig {
             default_timeout: DEFAULT_TIMEOUT,
             max_processes: DEFAULT_MAX_PROCESSES,
             auto_remove_terminated: true,
+            enabled: true,
+            show_alternatives: true,
         }
     }
 }
@@ -127,6 +157,20 @@ impl ManagerConfig {
     #[must_use]
     pub fn with_auto_remove_terminated(mut self, auto_remove: bool) -> Self {
         self.auto_remove_terminated = auto_remove;
+        self
+    }
+
+    /// Set whether interactive background management is enabled.
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Set whether the `[AH-ANTI-HALT]` block shows recommended alternatives.
+    #[must_use]
+    pub fn with_show_alternatives(mut self, show: bool) -> Self {
+        self.show_alternatives = show;
         self
     }
 }
@@ -165,6 +209,13 @@ pub struct BackgroundProcessManager {
     /// Registered processes, keyed by their unique ID.
     processes: HashMap<Uuid, BackgroundProcess>,
 
+    /// The containment and terminal of each **taken-over** process
+    /// (`auto_background`), keyed by the same id as `processes`. A registry
+    /// entry may exist without a taken-over entry (a plain registration); a
+    /// taken-over entry always has a matching registry entry.
+    #[cfg(unix)]
+    taken_over: HashMap<Uuid, TakenOver>,
+
     /// Manager configuration.
     config: ManagerConfig,
 }
@@ -173,6 +224,40 @@ impl Default for BackgroundProcessManager {
     fn default() -> Self {
         Self::new(ManagerConfig::default())
     }
+}
+
+/// Why [`BackgroundProcessManager::take_over`] refused to take a command over.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub enum TakeoverError {
+    /// `[anti_halting.interactive_background] enabled = false`.
+    #[error("interactive background management is disabled")]
+    Disabled,
+    /// At the configured `max_concurrent` taken-over processes.
+    #[error("already managing the maximum of {max} background processes")]
+    AtCapacity {
+        /// The configured limit.
+        max: usize,
+    },
+    /// The process tree could not be contained (gone, or not a legal root).
+    #[error(transparent)]
+    Containment(#[from] crate::containment::ContainmentError),
+}
+
+/// Why an interaction with a taken-over process failed.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub enum InteractError {
+    /// No taken-over process has this id.
+    #[error("no taken-over background process with id {0}")]
+    NotFound(Uuid),
+    /// The process was taken over without an interactive terminal, so it has
+    /// no PTY to snapshot or send keys to.
+    #[error("background process {0} has no interactive terminal")]
+    NoTerminal(Uuid),
+    /// Writing to the terminal failed.
+    #[error("terminal I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 impl BackgroundProcessManager {
@@ -198,6 +283,8 @@ impl BackgroundProcessManager {
     pub fn new(config: ManagerConfig) -> Self {
         Self {
             processes: HashMap::new(),
+            #[cfg(unix)]
+            taken_over: HashMap::new(),
             config,
         }
     }
@@ -316,6 +403,13 @@ impl BackgroundProcessManager {
 
     /// Remove a process from the registry by ID.
     ///
+    /// A **taken-over** process is never merely forgotten: Agent Harbor is the
+    /// sole owner of its tree (the agent was told the command ended), so
+    /// removing it terminates the tree through its containment handle first,
+    /// exactly as [`Self::kill_taken_over`] does. Removing it from the map alone
+    /// would leave a tree that neither [`Self::cleanup_expired`] (which walks
+    /// the registry) nor the agent would ever end.
+    ///
     /// # Arguments
     ///
     /// * `id` - The UUID of the process to remove
@@ -324,6 +418,20 @@ impl BackgroundProcessManager {
     ///
     /// The removed process if found, or `None` if not registered.
     pub fn remove(&mut self, id: Uuid) -> Option<BackgroundProcess> {
+        #[cfg(unix)]
+        if let Some(taken) = self.taken_over.remove(&id) {
+            let root = taken.containment.root_pid();
+            let survivors = taken.terminate();
+            if !survivors.is_empty() {
+                tracing::warn!(
+                    component = "ah-background-proc",
+                    operation = "remove",
+                    pid = root,
+                    ?survivors,
+                    "a removed taken-over tree had survivors after the termination sequence"
+                );
+            }
+        }
         self.processes.remove(&id)
     }
 
@@ -351,6 +459,33 @@ impl BackgroundProcessManager {
 
         let mut removed = Vec::new();
         for id in expired_ids {
+            // A taken-over process is Agent Harbor's sole responsibility: its
+            // whole tree is terminated through the containment handle (the
+            // SIGSTOP → SIGTERM → SIGKILL sequence, reaching setsid()
+            // grandchildren), not merely dropped from the map
+            // (`specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees"
+            // item 4).
+            #[cfg(unix)]
+            if let Some(taken) = self.taken_over.remove(&id) {
+                let root = taken.containment.root_pid();
+                let survivors = taken.terminate();
+                if survivors.is_empty() {
+                    tracing::info!(
+                        component = "ah-background-proc",
+                        operation = "cleanup_expired",
+                        pid = root,
+                        "auto-terminated an expired taken-over background process tree"
+                    );
+                } else {
+                    tracing::warn!(
+                        component = "ah-background-proc",
+                        operation = "cleanup_expired",
+                        pid = root,
+                        ?survivors,
+                        "expired taken-over tree had survivors after the termination sequence"
+                    );
+                }
+            }
             if let Some(process) = self.processes.remove(&id) {
                 removed.push(process);
             }
@@ -461,6 +596,190 @@ impl BackgroundProcessManager {
         } else {
             false
         }
+    }
+
+    /// The number of processes this manager has taken over (`auto_background`).
+    #[cfg(unix)]
+    #[must_use]
+    pub fn taken_over_count(&self) -> usize {
+        self.taken_over.len()
+    }
+
+    /// Take over a hung foreground command's process tree, rooted at
+    /// `root_pid`.
+    ///
+    /// The command has already been detached from the agent and returned a
+    /// synthetic exit code to it; this makes the manager the sole owner of the
+    /// tree. A containment handle is attached over the whole tree (never a
+    /// bare pid), and `terminal` — the PTY the recorder allocated for the
+    /// command — enables `pty-snapshot` / `send-keys`. A tree may be taken
+    /// over without a terminal (containment-only).
+    ///
+    /// # Errors
+    ///
+    /// - [`TakeoverError::Disabled`] when interactive background management is
+    ///   off;
+    /// - [`TakeoverError::AtCapacity`] at `max_concurrent`;
+    /// - [`TakeoverError::Containment`] when the tree cannot be contained.
+    #[cfg(unix)]
+    pub fn take_over(
+        &mut self,
+        root_pid: u32,
+        name: String,
+        terminal: Option<TerminalSession>,
+    ) -> Result<Uuid, TakeoverError> {
+        self.ensure_can_take_over()?;
+        let containment = TreeContainment::attach(root_pid)?;
+        let id = self.register(root_pid, name);
+        self.taken_over.insert(
+            id,
+            TakenOver {
+                containment,
+                terminal,
+            },
+        );
+        tracing::info!(
+            component = "ah-background-proc",
+            operation = "take_over",
+            pid = root_pid,
+            background_id = %id,
+            "took a hung foreground command over; Agent Harbor now owns its tree"
+        );
+        Ok(id)
+    }
+
+    /// Whether [`Self::take_over`] would accept another tree right now, as far
+    /// as the configuration goes (enabled, below `max_concurrent`).
+    ///
+    /// A caller that must **detach** a command from the agent before it can
+    /// hand the tree over (the live monitor's `auto_background` delivery) asks
+    /// this first: once the agent has been told the command ended, a refusal
+    /// would leave a tree nobody owns. Only the containment attach itself can
+    /// still fail afterwards, and that happens when the tree is already gone.
+    ///
+    /// # Errors
+    ///
+    /// [`TakeoverError::Disabled`] or [`TakeoverError::AtCapacity`].
+    #[cfg(unix)]
+    pub fn ensure_can_take_over(&self) -> Result<(), TakeoverError> {
+        if !self.config.enabled {
+            return Err(TakeoverError::Disabled);
+        }
+        if self.taken_over.len() >= self.config.max_processes {
+            return Err(TakeoverError::AtCapacity {
+                max: self.config.max_processes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Terminate and reap **every** taken-over process tree.
+    ///
+    /// Called at session end (and from [`Drop`]) so a normal session end
+    /// leaves no taken-over process running
+    /// (`specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 2).
+    /// Returns any pids still alive after the termination sequence across all
+    /// trees (empty on success). Registry entries for the taken-over processes
+    /// are removed too.
+    pub fn terminate_all(&mut self) -> Vec<u32> {
+        #[cfg(unix)]
+        {
+            let mut survivors = Vec::new();
+            let taken: Vec<(Uuid, TakenOver)> = self.taken_over.drain().collect();
+            for (id, entry) in taken {
+                let root = entry.containment.root_pid();
+                let left = entry.terminate();
+                if !left.is_empty() {
+                    tracing::warn!(
+                        component = "ah-background-proc",
+                        operation = "terminate_all",
+                        pid = root,
+                        ?left,
+                        "a taken-over tree had survivors at session end"
+                    );
+                }
+                survivors.extend(left);
+                self.processes.remove(&id);
+            }
+            survivors
+        }
+        #[cfg(not(unix))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Send keystrokes to a taken-over process's terminal, resetting its
+    /// auto-termination timer.
+    ///
+    /// # Errors
+    ///
+    /// [`InteractError::NotFound`] / [`InteractError::NoTerminal`] /
+    /// [`InteractError::Io`].
+    #[cfg(unix)]
+    pub fn send_keys(&mut self, id: Uuid, keys: &KeySequence) -> Result<(), InteractError> {
+        let terminal = self
+            .taken_over
+            .get(&id)
+            .ok_or(InteractError::NotFound(id))?
+            .terminal
+            .as_ref()
+            .ok_or(InteractError::NoTerminal(id))?;
+        terminal.send(&keys.to_bytes())?;
+        if let Some(process) = self.processes.get_mut(&id) {
+            // Interaction resets the auto-termination timer.
+            process.refresh_timeout();
+        }
+        Ok(())
+    }
+
+    /// A snapshot of a taken-over process's current terminal screen.
+    ///
+    /// # Errors
+    ///
+    /// [`InteractError::NotFound`] / [`InteractError::NoTerminal`].
+    #[cfg(unix)]
+    pub fn pty_snapshot(&self, id: Uuid) -> Result<PtySnapshot, InteractError> {
+        let terminal = self
+            .taken_over
+            .get(&id)
+            .ok_or(InteractError::NotFound(id))?
+            .terminal
+            .as_ref()
+            .ok_or(InteractError::NoTerminal(id))?;
+        Ok(terminal.snapshot(crate::snapshot::DEFAULT_MAX_LINES))
+    }
+
+    /// Terminate one taken-over process tree immediately (`ah agent kill`).
+    ///
+    /// Returns the pids still alive after the termination sequence (empty on
+    /// success).
+    ///
+    /// # Errors
+    ///
+    /// [`InteractError::NotFound`] if no taken-over process has this id.
+    #[cfg(unix)]
+    pub fn kill_taken_over(&mut self, id: Uuid) -> Result<Vec<u32>, InteractError> {
+        let entry = self.taken_over.remove(&id).ok_or(InteractError::NotFound(id))?;
+        let survivors = entry.terminate();
+        self.processes.remove(&id);
+        Ok(survivors)
+    }
+
+    /// Whether `id` names a taken-over process.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn is_taken_over(&self, id: Uuid) -> bool {
+        self.taken_over.contains_key(&id)
+    }
+}
+
+impl Drop for BackgroundProcessManager {
+    fn drop(&mut self) {
+        // A dropped manager must leave no taken-over process behind. This is a
+        // best-effort backstop; an owner that needs to observe survivors calls
+        // `terminate_all()` explicitly.
+        let _ = self.terminate_all();
     }
 }
 
@@ -731,5 +1050,505 @@ mod tests {
             assert_eq!(r.max_processes, 50);
             assert!(!r.auto_remove_terminated);
         }
+    }
+}
+
+/// Real-process coverage for the `auto_background` takeover's containment and
+/// session-end teardown (Agent Notification Channel M11 phase 2, deliverable
+/// "attach an `ah-proc-contain` containment handle to each `BackgroundProcess`
+/// … so `cleanup_expired()` and session teardown terminate the entire OS
+/// process tree of every taken-over command").
+///
+/// Every process is a root of an [`ah_test_process_tree::ProcessTree`], so a
+/// failed assertion (or any panic) still tears the real trees down.
+#[cfg(all(test, unix))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod taken_over_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use ah_test_process_tree::ProcessTree;
+
+    /// A `perl` on `PATH` (macOS ships `/usr/bin/perl`; the dev shell's is on
+    /// `PATH` first).
+    fn perl() -> PathBuf {
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+            let candidate = dir.join("perl");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("/usr/bin/perl")
+    }
+
+    /// A three-level tree whose leaf is a `setsid()` session leader that
+    /// ignores `SIGTERM`: `perl`(root) → `perl`(P2) → `perl`(G, setsid,
+    /// `SIGTERM` ignored). The leaf escapes the process group (so `killpg`
+    /// would miss it) and survives `SIGTERM` (so only the `SIGKILL` stage can
+    /// end it) — exactly what the containment termination sequence must reach.
+    const TREE_SCRIPT: &str = r#"
+use POSIX qw(setsid);
+$|=1;
+my $p2 = fork();
+die unless defined $p2;
+if ($p2 == 0) {
+    my $g = fork();
+    die unless defined $g;
+    if ($g == 0) {
+        POSIX::setsid();
+        $SIG{TERM} = 'IGNORE';
+        sleep 100000;
+        exit 0;
+    }
+    sleep 100000;
+    exit 0;
+}
+sleep 100000;
+exit 0;
+"#;
+
+    struct TestLog {
+        path: PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join("ah-background-proc-test-logs");
+            let _ = std::fs::create_dir_all(&dir);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = dir.join(format!("{name}-{}-{nanos}.log", std::process::id()));
+            let file = std::fs::File::create(&path).expect("create test log");
+            Self { path, file }
+        }
+        fn line(&mut self, message: impl AsRef<str>) {
+            let _ = writeln!(self.file, "{}", message.as_ref());
+        }
+    }
+
+    impl std::fmt::Display for TestLog {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            write!(f, "log={} ({size} bytes)", self.path.display())
+        }
+    }
+
+    /// `ps`-reported process-group id of `pid`, or `None` if gone.
+    ///
+    /// macOS `ps` has no `sid` keyword, but `setsid()` also makes the process a
+    /// process-group leader (`pgid == pid`), so a leaf whose `pgid` is its own
+    /// pid and differs from the root's is exactly the `setsid()` escapee that
+    /// `killpg` would miss and the PPID walk must still reach.
+    fn process_group(pid: u32) -> Option<u32> {
+        ps_field(pid, "pgid=")
+    }
+
+    fn ps_field(pid: u32, field: &str) -> Option<u32> {
+        let output = Command::new("/bin/ps")
+            .args(["-o", field, "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.split_whitespace().next()?.parse().ok()
+    }
+
+    /// `ps`'s state letters for `pid` (`S`, `T`, `Z`, …), empty when gone.
+    fn ps_stat(pid: u32) -> Option<String> {
+        let output = Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    /// Whether `pid` has terminated: gone from the table, or a zombie not yet
+    /// reaped by its parent.
+    fn terminated(pid: u32) -> bool {
+        match ps_stat(pid) {
+            Some(state) => state.is_empty() || state.starts_with('Z'),
+            None => true,
+        }
+    }
+
+    fn poll_until(deadline: Instant, mut done: impl FnMut() -> bool) -> bool {
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        done()
+    }
+
+    /// Spawn [`TREE_SCRIPT`] under `tree` and return the root pid once its full
+    /// three-process tree (including the `setsid` leaf) is up.
+    fn spawn_tree(tree: &mut ProcessTree, log: &mut TestLog) -> u32 {
+        let mut command = Command::new(perl());
+        command.args(["-e", TREE_SCRIPT]);
+        let child = tree.spawn(&mut command).expect("spawn the perl tree");
+        let root = child.id();
+        log.line(format!("spawned root pid {root}"));
+        // Wait for the containment to discover all three members.
+        let containment = TreeContainment::attach(root).expect("attach the root tree");
+        let members_up = poll_until(Instant::now() + Duration::from_secs(10), || {
+            containment.members().len() >= 3
+        });
+        let members = containment.members();
+        log.line(format!("members: {members:?}"));
+        assert!(
+            members_up,
+            "the perl tree did not reach three processes: {members:?} {log}"
+        );
+        // Prove the leaf really escaped the process group via setsid: one
+        // member leads its own process group and is not in the root's group,
+        // which is exactly the escapee `killpg` would miss.
+        let root_pgid = process_group(root);
+        let escaped = members.iter().any(|&pid| {
+            pid != root && process_group(pid) == Some(pid) && process_group(pid) != root_pgid
+        });
+        assert!(
+            escaped,
+            "no member is a setsid process-group leader escaped from the root's group \
+             (root_pgid={root_pgid:?}, members={members:?}): {log}"
+        );
+        root
+    }
+
+    fn assert_tree_dead(root: u32, members: &[u32], log: &mut TestLog) {
+        let dead = poll_until(Instant::now() + Duration::from_secs(5), || {
+            members.iter().all(|&pid| terminated(pid))
+        });
+        for &pid in members {
+            log.line(format!(
+                "post-terminate pid {pid}: stat={:?} terminated={}",
+                ps_stat(pid),
+                terminated(pid)
+            ));
+        }
+        assert!(
+            dead,
+            "the taken-over tree rooted at {root} was not terminated (members {members:?}): {log}"
+        );
+    }
+
+    /// The Verification test named in the milestone: a tree taken over by
+    /// `auto_background` is terminated via `ah-proc-contain` — including its
+    /// `setsid()` grandchild — when `cleanup_expired()` fires, when
+    /// `terminate_all()` is called at session end, and on `Drop`.
+    #[test]
+    fn test_session_end_terminates_all_taken_over_background_processes() {
+        let mut log = TestLog::new("session_end_terminates_all_taken_over");
+        let mut tree = ProcessTree::new("bgproc_terminate_all");
+
+        // --- Phase 1: cleanup_expired() terminates an expired taken-over tree.
+        {
+            let root = spawn_tree(&mut tree, &mut log);
+            let members = TreeContainment::attach(root).expect("attach").members();
+            let mut manager = BackgroundProcessManager::new(
+                ManagerConfig::default().with_timeout(Duration::from_millis(1)),
+            );
+            let id = manager
+                .take_over(root, "perl -e <tree>".to_string(), None)
+                .expect("take over the tree");
+            assert!(manager.is_taken_over(id), "{log}");
+            assert_eq!(manager.taken_over_count(), 1, "{log}");
+            // The 1 ms timeout has elapsed; cleanup terminates the whole tree.
+            std::thread::sleep(Duration::from_millis(5));
+            let removed = manager.cleanup_expired();
+            assert_eq!(removed.len(), 1, "the expired entry is removed: {log}");
+            assert_eq!(manager.taken_over_count(), 0, "{log}");
+            log.line("phase 1: cleanup_expired");
+            assert_tree_dead(root, &members, &mut log);
+        }
+
+        // --- Phase 2: terminate_all() at session end.
+        {
+            let root = spawn_tree(&mut tree, &mut log);
+            let members = TreeContainment::attach(root).expect("attach").members();
+            let mut manager = BackgroundProcessManager::default();
+            let id = manager
+                .take_over(root, "perl -e <tree>".to_string(), None)
+                .expect("take over the tree");
+            assert!(manager.is_taken_over(id), "{log}");
+            let survivors = manager.terminate_all();
+            assert!(
+                survivors.is_empty(),
+                "terminate_all left survivors {survivors:?}: {log}"
+            );
+            assert_eq!(manager.taken_over_count(), 0, "{log}");
+            log.line("phase 2: terminate_all");
+            assert_tree_dead(root, &members, &mut log);
+        }
+
+        // --- Phase 3: Drop terminates every remaining taken-over tree.
+        let (root, members) = {
+            let root = spawn_tree(&mut tree, &mut log);
+            let members = TreeContainment::attach(root).expect("attach").members();
+            let mut manager = BackgroundProcessManager::default();
+            manager
+                .take_over(root, "perl -e <tree>".to_string(), None)
+                .expect("take over the tree");
+            // Manager dropped here.
+            (root, members)
+        };
+        log.line("phase 3: Drop");
+        assert_tree_dead(root, &members, &mut log);
+    }
+
+    /// A disabled manager refuses to take a command over, and the real tree it
+    /// was pointed at is untouched (the caller falls back to queue delivery).
+    #[test]
+    fn test_disabled_manager_refuses_takeover() {
+        let mut log = TestLog::new("disabled_manager_refuses_takeover");
+        let mut tree = ProcessTree::new("bgproc_disabled");
+        let root = spawn_tree(&mut tree, &mut log);
+        let mut manager =
+            BackgroundProcessManager::new(ManagerConfig::default().with_enabled(false));
+        let result = manager.take_over(root, "perl -e <tree>".to_string(), None);
+        assert!(
+            matches!(result, Err(TakeoverError::Disabled)),
+            "a disabled manager must refuse: {result:?} {log}"
+        );
+        assert_eq!(manager.taken_over_count(), 0, "{log}");
+        assert!(!terminated(root), "the tree must be left running: {log}");
+        // ProcessTree tears the real tree down at end of scope.
+    }
+
+    /// A taken-over process that keeps running on a recorder-owned PTY can be
+    /// snapshotted, fed input through the manager, and killed — the
+    /// interactive half of the `auto_background` takeover (`PtyScreenBuffer` /
+    /// `KeySequence`).
+    #[test]
+    fn test_takeover_terminal_snapshot_send_keys_and_kill() {
+        use std::os::fd::{AsRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+
+        let mut log = TestLog::new("takeover_terminal_snapshot_send_keys_and_kill");
+        let mut tree = ProcessTree::new("bgproc_terminal");
+
+        // A recorder-owned PTY the taken-over process runs on.
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let master: OwnedFd = pty.master;
+        let slave: OwnedFd = pty.slave;
+        // Keep the master out of the child so its EOF is observable once we
+        // close ours.
+        set_cloexec(master.as_raw_fd());
+
+        // An echoing reader: each input line comes back as `GOT:<line>`.
+        let slave_fd = slave.as_raw_fd();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "while IFS= read -r line; do echo \"GOT:$line\"; done"]);
+        // SAFETY: pre_exec runs in the forked child before exec; it only makes
+        // async-signal-safe syscalls (setsid, dup2) on the inherited slave fd.
+        unsafe {
+            command.pre_exec(move || {
+                libc::setsid();
+                for target in 0..=2 {
+                    if libc::dup2(slave_fd, target) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = tree.spawn(&mut command).expect("spawn the PTY reader");
+        let pid = child.id();
+        drop(slave); // only the child needs the slave
+
+        let terminal = TerminalSession::new(master, 80, 24).expect("terminal session");
+        let mut manager = BackgroundProcessManager::default();
+        let id = manager
+            .take_over(pid, "sh -c <echo reader>".to_string(), Some(terminal))
+            .expect("take over the PTY-backed process");
+
+        // Send input through the manager; the process echoes it back onto the
+        // PTY, which the snapshot renders.
+        manager
+            .send_keys(id, &KeySequence::from_text("hello").enter())
+            .expect("send keys");
+        let saw = poll_until(Instant::now() + Duration::from_secs(5), || {
+            manager
+                .pty_snapshot(id)
+                .map(|snap| snap.recent_output.iter().any(|line| line.contains("GOT:hello")))
+                .unwrap_or(false)
+        });
+        let snapshot = manager.pty_snapshot(id).expect("snapshot");
+        log.line(format!("snapshot: {:?}", snapshot.recent_output));
+        assert!(
+            saw,
+            "the snapshot must show the echoed input: {:?}: {log}",
+            snapshot.recent_output
+        );
+        assert!(snapshot.total_bytes > 0, "{log}");
+
+        // Kill terminates the whole tree.
+        let survivors = manager.kill_taken_over(id).expect("kill");
+        assert!(
+            survivors.is_empty(),
+            "kill left survivors {survivors:?}: {log}"
+        );
+        assert!(!manager.is_taken_over(id), "{log}");
+        let gone = poll_until(Instant::now() + Duration::from_secs(5), || terminated(pid));
+        assert!(gone, "the taken-over process must be killed: {log}");
+    }
+
+    /// Ctrl-C sent through the manager reaches a taken-over process the way a
+    /// user's keystroke would: the PTY's line discipline turns `0x03` into
+    /// `SIGINT` for the terminal's foreground process group, which ends a
+    /// process blocked reading its terminal.
+    ///
+    /// The line discipline signals only a session whose controlling terminal
+    /// the PTY is, and the tree's root cannot `setsid()` (an
+    /// [`ProcessTree`] root already leads its own process group), so the root
+    /// forks the reader into a new session that takes the PTY as its
+    /// controlling terminal (`TIOCSCTTY`, passed in for the platform).
+    #[test]
+    fn test_takeover_terminal_ctrl_c_interrupts_the_process() {
+        use std::os::fd::{AsRawFd as _, OwnedFd};
+        use std::os::unix::process::CommandExt as _;
+
+        const SESSION_SCRIPT: &str = r#"
+use POSIX ();
+my $tiocsctty = shift @ARGV;
+my $pid = fork();
+die "fork: $!" unless defined $pid;
+if ($pid == 0) {
+    POSIX::setsid() or die "setsid: $!";
+    ioctl(STDIN, $tiocsctty, 0) or die "TIOCSCTTY: $!";
+    exec("/bin/sh", "-c", "echo READY; read line; echo NOT-INTERRUPTED") or die "exec: $!";
+}
+waitpid($pid, 0);
+exit 0;
+"#;
+
+        let mut log = TestLog::new("takeover_terminal_ctrl_c_interrupts_the_process");
+        let mut tree = ProcessTree::new("bgproc_ctrl_c");
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let master: OwnedFd = pty.master;
+        let slave: OwnedFd = pty.slave;
+        set_cloexec(master.as_raw_fd());
+
+        let slave_fd = slave.as_raw_fd();
+        let mut command = Command::new(perl());
+        command.args(["-e", SESSION_SCRIPT, &(libc::TIOCSCTTY as u64).to_string()]);
+        // SAFETY: pre_exec runs in the forked child before exec; it only calls
+        // the async-signal-safe dup2 on the inherited slave fd.
+        unsafe {
+            command.pre_exec(move || {
+                for target in 0..=2 {
+                    if libc::dup2(slave_fd, target) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = tree.spawn(&mut command).expect("spawn the session root");
+        let root = child.id();
+        drop(slave);
+
+        let terminal = TerminalSession::new(master, 80, 24).expect("terminal session");
+        let mut manager = BackgroundProcessManager::default();
+        let id = manager
+            .take_over(root, "sh -c <read>".to_string(), Some(terminal))
+            .expect("take over the PTY-backed tree");
+        let ready = poll_until(Instant::now() + Duration::from_secs(5), || {
+            manager
+                .pty_snapshot(id)
+                .map(|snap| snap.recent_output.iter().any(|line| line.contains("READY")))
+                .unwrap_or(false)
+        });
+        let snapshot = manager.pty_snapshot(id).expect("snapshot");
+        log.line(format!("before Ctrl-C: {:?}", snapshot.recent_output));
+        assert!(ready, "the reader reached its read: {log}");
+        let members = TreeContainment::attach(root).expect("attach").members();
+        log.line(format!("members: {members:?}"));
+        assert_eq!(members.len(), 2, "the root and its reader: {log}");
+        assert!(
+            !terminated(root),
+            "blocked on its terminal, not ended: {log}"
+        );
+
+        manager
+            .send_keys(id, &KeySequence::new().key(crate::keys::SpecialKey::CtrlC))
+            .expect("send Ctrl-C");
+        let interrupted = poll_until(Instant::now() + Duration::from_secs(5), || {
+            members.iter().all(|&pid| terminated(pid))
+        });
+        let snapshot = manager.pty_snapshot(id).expect("snapshot");
+        log.line(format!("after Ctrl-C: {:?}", snapshot.recent_output));
+        assert!(
+            interrupted,
+            "Ctrl-C must end the blocked reader (and so its root): {log}"
+        );
+        assert!(
+            !snapshot.recent_output.iter().any(|line| line.contains("NOT-INTERRUPTED")),
+            "the read was interrupted, not satisfied: {log}"
+        );
+        let survivors = manager.terminate_all();
+        assert!(survivors.is_empty(), "{survivors:?} {log}");
+    }
+
+    fn set_cloexec(fd: i32) {
+        // SAFETY: fcntl on a live fd.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+
+    /// `max_concurrent` is honoured.
+    #[test]
+    fn test_takeover_respects_max_concurrent() {
+        let mut log = TestLog::new("takeover_respects_max_concurrent");
+        let mut tree = ProcessTree::new("bgproc_capacity");
+        let root_a = spawn_tree(&mut tree, &mut log);
+        let root_b = spawn_tree(&mut tree, &mut log);
+        let mut manager =
+            BackgroundProcessManager::new(ManagerConfig::default().with_max_processes(1));
+        assert!(manager.ensure_can_take_over().is_ok(), "{log}");
+        manager.take_over(root_a, "a".to_string(), None).expect("first takeover fits");
+        // The pre-flight a detaching caller asks before it detaches anything.
+        assert!(
+            matches!(
+                manager.ensure_can_take_over(),
+                Err(TakeoverError::AtCapacity { max: 1 })
+            ),
+            "{log}"
+        );
+        let second = manager.take_over(root_b, "b".to_string(), None);
+        assert!(
+            matches!(second, Err(TakeoverError::AtCapacity { max: 1 })),
+            "the second takeover must be refused at capacity: {second:?} {log}"
+        );
+        assert!(!terminated(root_b), "a refused tree is left alone: {log}");
+        let _ = manager.terminate_all();
+    }
+
+    /// Removing a taken-over process from the registry terminates its tree —
+    /// it is never merely forgotten, which would leave a tree no one owns.
+    #[test]
+    fn test_removing_a_taken_over_process_terminates_its_tree() {
+        let mut log = TestLog::new("removing_a_taken_over_process_terminates_its_tree");
+        let mut tree = ProcessTree::new("bgproc_remove");
+        let root = spawn_tree(&mut tree, &mut log);
+        let members = TreeContainment::attach(root).expect("attach").members();
+        let mut manager = BackgroundProcessManager::default();
+        let id = manager
+            .take_over(root, "perl -e <tree>".to_string(), None)
+            .expect("take over the tree");
+        let removed = manager.remove(id);
+        assert!(removed.is_some(), "the registry entry is returned: {log}");
+        assert!(!manager.is_taken_over(id), "{log}");
+        assert_eq!(manager.taken_over_count(), 0, "{log}");
+        assert_tree_dead(root, &members, &mut log);
     }
 }

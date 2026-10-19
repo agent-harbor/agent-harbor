@@ -171,6 +171,7 @@ pub mod pending_request;
 pub mod process_pool;
 pub mod prompt_stdin;
 pub mod pty_running_agent;
+pub mod resumed_session;
 pub mod session;
 pub mod session_entry;
 pub mod shared_process;
@@ -343,10 +344,11 @@ pub use terminal_interceptor::{
 
 // Re-export command trace bridge types
 pub use command_trace_bridge::{
-    AgentFileWrites, CommandTraceBridge, CommandTraceBridgeConfig, EnvScriptLaunch,
-    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, agent_shim_incompatibility,
-    convert_command_end, convert_request_to_session_event, env_script_launch,
-    recorded_image_blocker, recorded_image_blocker_in, shim_environment_vars,
+    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, CommandTraceBridge,
+    CommandTraceBridgeConfig, EnvScriptLaunch, LiveAntiHalting, LiveAntiHaltingInput,
+    LiveAntiHaltingSetup, agent_shim_incompatibility, convert_command_end,
+    convert_request_to_session_event, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in, shim_environment_vars,
 };
 
 // Re-export message detector types
@@ -634,6 +636,7 @@ mod tests {
             notification_hook: None,
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 

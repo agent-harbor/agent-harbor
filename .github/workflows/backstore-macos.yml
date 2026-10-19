@@ -4,17 +4,22 @@
 name: macOS Backstore CI
 
 on:
+  # `agentharborfs-mac` used to be listed on both triggers. That branch no
+  # longer exists on the remote, and listing a feature branch as a
+  # `pull_request` base also contradicts the CI Workflow Standards rule applied
+  # in 936b334a4 (PR-gated bases are named explicitly: dev, stable).
+  workflow_dispatch:
   push:
-    branches: [dev, agentharborfs-mac]
+    branches: [dev]
   pull_request:
-    branches: [dev, agentharborfs-mac]
+    branches: [dev]
 
 jobs:
   test-backstore-macos:
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The dev shell provides the toolchain, as it does for every other Nix
       # job in this repository. It replaces a `dtolnay/rust-toolchain@stable`
@@ -34,16 +39,14 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v3
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+      # No `actions/cache` step. It used to cache `~/.cargo/registry`,
+      # `~/.cargo/git` and `target`, and the devshell relocates all three:
+      # CARGO_HOME to ${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home and
+      # CARGO_TARGET_DIR to .../ah/cargo-target/<workspace-id>
+      # (nix/devshell.nix). So every path it listed was empty, and it was
+      # caching nothing on `actions/cache@v3`, which is deprecated. Build
+      # artifacts come from the Attic substituter configured above, as in every
+      # other Nix job here.
 
       - name: Check code formatting
         run: just fmt-rust-check
@@ -54,7 +57,13 @@ jobs:
       - name: Check compilation
         run: just check
 
-      # `cargo nextest` needs a subcommand: `run`. Without it nextest exits
-      # with "unrecognized subcommand", so this step could never have passed.
+      # Must not be a bare `cargo nextest run`. `.config/nextest.toml` attaches
+      # the `resource-guard` setup script to `filter = all()` on the default
+      # profile, and scripts/check-test-resource-guard.sh exits 1 unless the run
+      # came through scripts/run-test-suite.sh (or AH_TEST_RESOURCE_GUARD=1):
+      #   "ERROR: Tests must be run through scripts/run-test-suite.sh"
+      # So the previous step could not pass regardless of the subcommand. The
+      # recipe is the same one ci.yml uses for package-scoped Rust tests; it
+      # routes through run-test-suite.sh and pins `--profile single`.
       - name: Run backstore-macos tests
-        run: cargo nextest run -p agentharborfs-backstore-macos
+        run: just test-rust-package-focused agentharborfs-backstore-macos

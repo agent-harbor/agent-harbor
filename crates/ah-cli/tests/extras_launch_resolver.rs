@@ -13,7 +13,7 @@
 //! return value):
 //!
 //! (a) the launch effective set = the resolver's `session_extras` over a merged
-//!     `extras` fragment (not the floor array);
+//!     `extensions` fragment (not the floor array);
 //! (b) a per-task `--with name:key=value` option reaches the materialized skill
 //!     artifact (the `${options.<key>}` substitution is present);
 //! (c) a per-role `--role-with` set materializes for that role under its own
@@ -122,12 +122,12 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
     write_plain_skill(&store_root, ROLE_ADD);
     write_plain_skill(&store_root, DISABLED);
 
-    // A merged `extras` fragment (EX11 key model): all three enabled, plus the
+    // A merged `extensions` fragment (EX11 key model): all three enabled, plus the
     // admin removal → disabled fail-safe on `figma-bridge` (retains `enabled`,
     // adds `disabled = true` + remediation). This is the fragment the LIVE
     // resolver reads — NOT an EX3 `[extensions] default` array.
     let merged = serde_json::json!({
-        "extras": {
+        "extensions": {
             LIVE: { "enabled": true, "options": { "window": "90d" } },
             ROLE_ADD: { "enabled": true },
             DISABLED: {
@@ -157,6 +157,7 @@ fn verify_live_launch_uses_enablement_resolver_with_options_and_roles() {
         &revocations,
         &entitlement,
         Some("acme"),
+        &|scope| scope.policy_tag().to_string(),
     )
     .expect("live enablement resolution succeeds");
 
@@ -305,9 +306,9 @@ fn verify_remote_bundle_threads_options() {
     const LIVE: &str = "repo-stats";
     write_optionful_skill(&store_root, LIVE);
 
-    // The merged `extras` fragment: enabled, with a stored scope option `90d`.
+    // The merged `extensions` fragment: enabled, with a stored scope option `90d`.
     let merged = serde_json::json!({
-        "extras": {
+        "extensions": {
             LIVE: { "enabled": true, "options": { "window": "90d" } },
         }
     });
@@ -330,6 +331,7 @@ fn verify_remote_bundle_threads_options() {
         &revocations,
         &entitlement,
         Some("acme"),
+        &|scope| scope.policy_tag().to_string(),
     )
     .expect("live enablement resolution succeeds");
     assert_eq!(launch.enablement.session_extras, v(&[LIVE]));

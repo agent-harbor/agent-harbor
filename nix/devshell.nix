@@ -308,6 +308,14 @@
           pkgs.openssh # ssh, scp, ssh-keygen
           # System monitoring tools for performance tests
           pkgs.procps # ps, top, etc. for memory monitoring
+          # `ip`, for the loopback interface inside a sandbox's network
+          # namespace. `ah-delegated-agent-session`'s native sandbox refuses
+          # to run a command when it cannot honour the requested network
+          # setup -- "ip (iproute2), needed to bring up the sandbox's
+          # loopback interface not found on PATH" -- which is the right
+          # behaviour and failed all seven `sandbox::linux_native_tests` on
+          # the CI runners, where nothing else put `ip` on PATH.
+          pkgs.iproute2
           # TODO: it should be possible to enable mitmproxy on macOS, but there
           #       is a wrong definition in the upstream derivations at the moment
           #      (this was broken in a flake update in December 2025; Recheck on the next update)
@@ -410,6 +418,15 @@
         # identities due to missing GUI session context.
         # Reference: https://gregoryszorc.com/docs/apple-codesign/stable/
         pkgs.rcodesign
+        # The tart guest drivers log into the VM over ssh with a password,
+        # because a freshly built guest has no key installed yet. Both
+        # `nix/vm-recipes/macos-executor/ci-macos-executor-suites.sh` and
+        # `build-macos-executor-image.sh` refuse to start without it, and
+        # that recipe's README names it as something the dev shell supplies.
+        # It never was: `Live guest suites` failed with "sshpass is not
+        # installed (it is in the dev shell)" after `just` and `tart` had
+        # both resolved, so the shell was active and only this was missing.
+        pkgs.sshpass
       ];
 
       # Override videoTools to use cached mpv on Darwin
@@ -699,6 +716,20 @@
         export RUSTC_WORKSPACE_WRAPPER="$_ah_repo_root/scripts/rustc-workspace-wrapper.sh"
 
         export PATH="$_ah_repo_root/dev-bin:$PATH:$CARGO_TARGET_DIR/debug"
+
+        # Put NixOS's setuid wrappers ahead of everything. On NixOS `sudo`,
+        # `mount`, `umount` and `fusermount3` exist twice — the plain store
+        # binary and the setuid wrapper in /run/wrappers/bin — and only the
+        # wrapper can escalate. A host whose login PATH lacks that directory
+        # (our self-hosted CI runners) inherits the ordering into this shell and
+        # into every `just` recipe, and the failures are opaque:
+        #   fusermount3: mount failed: Permission denied
+        #   sudo: /run/current-system/sw/bin/sudo must be owned by uid 0 ...
+        # That is what made the `fuse-harness` CI job fail while the same
+        # harness passed in a developer shell. Nineteen fuse/pjdfstest scripts
+        # shell out to `sudo`, so fix it once here rather than in each.
+        # Idempotent, and a no-op off NixOS where the directory is absent.
+        source "$_ah_repo_root/scripts/lib/suid-wrappers-path.sh"
 
         # libclang for bindgen (used by whisper-rs-sys in ah-voice)
         export LIBCLANG_PATH="${pkgs.llvmPackages.libclang.lib}/lib"

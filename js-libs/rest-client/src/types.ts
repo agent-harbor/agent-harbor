@@ -2125,17 +2125,19 @@ export interface ExtrasMutationResponse {
 
 /**
  * The declared type of an Extra `[[options]]` field (EX10), mirroring the Rust
- * `OptionType`: `string | bool | int | enum | secret-ref`. A `secret-ref`
- * option names a vault credential and is NEVER carried as a plaintext secret.
+ * `OptionType`: `string | bool | int | enum | secret-ref | duration`. A
+ * `secret-ref` option names a vault credential and is NEVER carried as a
+ * plaintext secret. A `duration` value is a string in the configuration
+ * duration syntax (`45s`, `30m`, `2h`, `1d`; a bare number is seconds).
  */
-export type ExtraOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref';
+export type ExtraOptionType = 'string' | 'bool' | 'int' | 'enum' | 'secret-ref' | 'duration';
 
 /**
  * One `[[options]]` field of an Extra's typed options schema — the shape `info`
  * returns and the schema-driven form renders one control per entry.
  */
 export interface ExtraOptionSchema {
-  /** The option key (`extras.<name>.options.<key>`). */
+  /** The option key (`extensions.<name>.options.<key>`). */
   key: string;
   /** The declared type. */
   type: ExtraOptionType;
@@ -2156,7 +2158,7 @@ export type ExtraOptionsScope = 'org' | 'team' | 'workspace' | 'repo';
 
 /**
  * Request body for `PUT /api/v1/extras/{name}/options` — persist the option map
- * at the chosen scope (writes `extras.<name>.options.<key>` into the `extras`
+ * at the chosen scope (writes `extensions.<name>.options.<key>` into the `extensions`
  * fragment). For a `secret-ref` option the value is the vault credential
  * reference (never a plaintext secret).
  */
@@ -2187,7 +2189,7 @@ export interface ExtraOptionsResponse {
 // =============================================================================
 // The `GET /api/v1/extras` enablement entry carries `state` plus, when disabled,
 // the remediation the WebUI/TUI render as a disabled card. Mirrors the merged
-// `extras.<name>.disabled` / `disabled-reason` / `remediation` /
+// `extensions.<name>.disabled` / `disabled-reason` / `remediation` /
 // `remediation-file` fragment keys (camelCase serde).
 
 /** An Extra's enablement state on the enablement list surface. */
@@ -2209,17 +2211,17 @@ export interface ExtraEnablementEntry {
   affectsSessions?: boolean;
   /** `enabled` or `disabled`. */
   state: ExtraEnablementState;
-  /** Why the Extra was disabled (`extras.<name>.disabled-reason`), when disabled. */
+  /** Why the Extra was disabled (`extensions.<name>.disabled-reason`), when disabled. */
   disabledReason?: string;
-  /** The inline remediation message string (`extras.<name>.remediation`). */
+  /** The inline remediation message string (`extensions.<name>.remediation`). */
   remediation?: string;
-  /** The remediation file reference (`extras.<name>.remediation-file`). */
+  /** The remediation file reference (`extensions.<name>.remediation-file`). */
   remediationFile?: string;
   /** The pre-rendered remediation markdown, when the server resolved the
    *  `remediationFile` through the `ah-file-ref` resolver (CFG7). */
   remediationMarkdown?: string;
   /** The Extra's stored option overrides at the scope this entry belongs to
-   *  (`extras.<name>.options.<key>`), surfaced by the default editors. */
+   *  (`extensions.<name>.options.<key>`), surfaced by the default editors. */
   options?: Record<string, string>;
 }
 
@@ -2316,8 +2318,8 @@ export interface MarketplaceBrowseResponse {
 // =============================================================================
 // The per-scope enabled-set surface: read a scope's enabled Extras (with their
 // state + option overrides) and the computed effective UNION, and edit the set
-// (add/remove) writing the `extras.<name>.enabled` (+ `extras.<name>.options.*`)
-// keys of the `extras` config fragment at that scope. Mirrors API.md §Extras.
+// (add/remove) writing the `extensions.<name>.enabled` (+ `extensions.<name>.options.*`)
+// keys of the `extensions` config fragment at that scope. Mirrors API.md §Extras.
 
 /**
  * Response for `GET /api/v1/extras/defaults?scope=…` — a scope's enabled set
@@ -2342,7 +2344,7 @@ export interface ExtraDefaultsResponse {
  * Request body for `PUT /api/v1/extras/defaults` — add/remove Extras from a
  * scope's enabled set (removals win). Each `add` entry is the structured
  * {@link ExtrasWithEntry} (`{ name, version?, options? }`), so an add can carry
- * the per-scope `extras.<name>.options.<key>` overrides in one write.
+ * the per-scope `extensions.<name>.options.<key>` overrides in one write.
  */
 export interface SetExtraDefaultsRequest {
   /** The scope the edit lands in. */
@@ -2871,7 +2873,7 @@ export interface EnrollWorkspaceRequest {
  * (`ConfigurationFragment` in the REST contract).
  */
 export interface ConfigurationFragment {
-  /** The owning subsystem's fragment name (e.g. `extras`) */
+  /** The owning subsystem's fragment name (e.g. `extensions`) */
   fragmentName: string;
   /** The fragment's configuration document */
   document: Record<string, unknown>;

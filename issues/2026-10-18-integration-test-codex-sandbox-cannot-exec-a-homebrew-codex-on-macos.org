@@ -1,0 +1,62 @@
+#+TITLE: =integration_test_codex_sandbox= fails on macOS: the local sandbox refuses to exec a Homebrew-installed =codex=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-18
+  :observed_in: agent-harbor @ fe33e3f640 (agents), macOS aarch64, codex 0.162.1 from the Homebrew cask
+  :area: crates/ah-cli/src/task.rs (task::tests::integration_test_codex_sandbox), macOS local sandbox (=--sandbox --sandbox-type local=)
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli --lib -E 'test(integration_test_codex_sandbox)'=
+  fails on a clean checkout of =fe33e3f640=, and the same way with unrelated uncommitted
+  work on top of it:
+
+  #+begin_example
+  Error: ah agent start exited with exit status: 126; full output: .../full-output.log
+  #+end_example
+
+  The launch it runs is =ah agent start --agent codex --non-interactive ... --sandbox
+  --sandbox-type local --allow-network true=, and its whole output is one line from the
+  prompt-on-stdin wrapper:
+
+  #+begin_example
+  ah-codex-stdin-prompt: line 1: /opt/homebrew/bin/codex: Operation not permitted
+  #+end_example
+
+  =/opt/homebrew/bin/codex= is a symlink into =/opt/homebrew/Caskroom/codex/<version>/bin/codex=.
+  Exit status 126 with =Operation not permitted= is the kernel refusing the =execve=, not
+  codex failing: the sandbox the launch runs in does not allow executing the binary at that
+  path (or at its link target).
+
+* Expected
+
+  Either the macOS local sandbox lets the agent binary the launcher resolved be executed
+  (wherever it is installed: Homebrew prefix and its Caskroom link target, Nix store, ...),
+  or the launch refuses up front with an error naming the binary path the sandbox does not
+  allow. The test should then pass on a developer Mac with a Homebrew codex, or skip with a
+  stated reason when the codex it finds cannot run under the sandbox.
+
+* Evidence
+
+  - The test's full output log (=target/test-logs/ah-cli-task/integration_test_codex_sandbox-*/full-output.log=):
+    the =ah agent start= command line above and the single =Operation not permitted= line.
+  - Reproduced on a clean =fe33e3f640= (=git stash -u=), so it is independent of the work in
+    progress at the time.
+  - =ls -la /opt/homebrew/bin/codex=: a symlink into =/opt/homebrew/Caskroom/codex/0.162.1/bin/codex=.
+
+* Related
+
+  - =issues/2026-10-16-the-darwin-workspace-shard-fails-23-tests-across-eight-crates.org=
+    (other macOS =ah-cli --lib= failures; this test is not among them).
+  - =issues/2026-10-12-a-sandboxed-codex-signed-in-with-chatgpt-is-allowlisted-for-the-wrong-host.org=
+    (another sandboxed-codex defect, network rather than exec).
+
+* Not determined
+
+  - Whether the sandbox profile allows =/opt/homebrew/bin= but not the =Caskroom= link
+    target, or neither.
+  - Whether CI's macOS runners (codex from Nix) pass, i.e. whether this is specific to a
+    Homebrew install.

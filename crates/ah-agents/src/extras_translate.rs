@@ -265,7 +265,7 @@ pub fn translate(
 /// declared defaults only, exactly like [`translate`].
 ///
 /// The overrides are the resolved per-task option map — the stored per-scope
-/// `extras.<name>.options.<key>` values with the per-task `--with
+/// `extensions.<name>.options.<key>` values with the per-task `--with
 /// name:key=value` overrides layered on top — so an operator-selected option
 /// value reaches the materialized skill / MCP-server artifact rather than only
 /// the manifest default.

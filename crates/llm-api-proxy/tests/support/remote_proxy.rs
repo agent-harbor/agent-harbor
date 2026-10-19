@@ -375,6 +375,10 @@ pub struct ProxySetup {
     pub default_accounts: Vec<(String, String)>,
     /// Further `serve-remote` options (e.g. capture-session bounds).
     pub extra_args: Vec<String>,
+    /// Verifier options replacing `--device-tokens <tokens_file>` (for
+    /// example `--token-verifier server:<URL> --server-service-token-file
+    /// <FILE>`).
+    pub token_verifier_args: Option<Vec<String>>,
 }
 
 impl ProxySetup {
@@ -401,6 +405,7 @@ impl ProxySetup {
             credentials_config: work.join("proxy-host-config.toml"),
             default_accounts: Vec::new(),
             extra_args: Vec::new(),
+            token_verifier_args: None,
         };
         setup
             .add_account(
@@ -499,9 +504,16 @@ impl ProxySetup {
             .args(["--listen", "127.0.0.1:0"])
             .arg("--state-dir")
             .arg(&self.state_dir)
-            .args(["--public-name", PUBLIC_NAME])
-            .arg("--device-tokens")
-            .arg(&self.tokens_file)
+            .args(["--public-name", PUBLIC_NAME]);
+        match &self.token_verifier_args {
+            Some(args) => {
+                command.args(args);
+            }
+            None => {
+                command.arg("--device-tokens").arg(&self.tokens_file);
+            }
+        }
+        command
             .arg("--credentials-config")
             .arg(&self.credentials_config)
             .arg("--credentials-dir")
@@ -1017,4 +1029,67 @@ pub fn fetch_json(response: &HttpResponse) -> serde_json::Value {
 pub fn mode_of(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::metadata(path).expect("stat").permissions().mode() & 0o777
+}
+
+/// An HTTP/2 connection inside an authenticated tunnel to `host`: long-lived
+/// tunnels carry HTTP/2 (an HTTP/1.1 tunnel serves one request).
+pub async fn h2_tunnel(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    host: &str,
+    auth: &str,
+) -> h2::client::SendRequest<bytes::Bytes> {
+    let (status, head, tunnel) =
+        connect_tunnel(proxy.addr(), ca_pem, &format!("{host}:443"), Some(auth)).await;
+    assert_eq!(status, 200, "CONNECT {host}: {head:?}");
+    let tls = TlsConnector::from(client_config_with_alpn(ca_pem, b"h2"))
+        .connect(
+            ServerName::try_from(host.to_string()).expect("server name"),
+            tunnel.expect("tunnel"),
+        )
+        .await
+        .expect("h2 TLS inside the tunnel");
+    let (client, connection) = h2::client::handshake(tls).await.expect("h2 handshake");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+}
+
+/// One POST stream on an open HTTP/2 connection with `x-api-key: api_key`;
+/// status and body.
+pub async fn h2_post(
+    client: &mut h2::client::SendRequest<bytes::Bytes>,
+    host: &str,
+    api_key: &str,
+    request_body: &'static str,
+) -> (u16, String) {
+    let request = http::Request::builder()
+        .method("POST")
+        .uri(format!("https://{host}/v1/messages"))
+        .header("content-type", "application/json")
+        .header("x-api-key", api_key)
+        .body(())
+        .expect("h2 request");
+    let ready = timeout(STEP_TIMEOUT, client.clone().ready())
+        .await
+        .expect("h2 ready timed out")
+        .expect("h2 ready");
+    *client = ready;
+    let (response, mut send) = client.send_request(request, false).expect("send h2 request");
+    send.send_data(bytes::Bytes::from_static(request_body.as_bytes()), true)
+        .expect("send h2 body");
+    let response = timeout(STEP_TIMEOUT, response)
+        .await
+        .expect("h2 response timed out")
+        .expect("h2 response");
+    let status = response.status().as_u16();
+    let mut body = response.into_body();
+    let mut text = Vec::new();
+    while let Some(chunk) = timeout(STEP_TIMEOUT, body.data()).await.expect("h2 body timed out") {
+        let chunk = chunk.expect("h2 body chunk");
+        let _ = body.flow_control().release_capacity(chunk.len());
+        text.extend_from_slice(&chunk);
+    }
+    (status, String::from_utf8_lossy(&text).into_owned())
 }

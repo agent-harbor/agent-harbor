@@ -740,7 +740,7 @@ mod tests {
             scope_key: scope_key.to_string(),
         };
         let keys = [
-            key("extras", "4"),
+            key("extensions", "4"),
             key("other", "4"),
             key("other", "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6"),
             key("stray", "9"),
@@ -754,7 +754,7 @@ mod tests {
         assert!(matches!(outcomes[3], KeyOutcome::Unresolved { .. }));
         assert!(matches!(outcomes[4], KeyOutcome::Unresolved { .. }));
         assert_eq!(writes.keys.len(), 1);
-        assert_eq!(writes.keys[0].0.name, "extras");
+        assert_eq!(writes.keys[0].0.name, "extensions");
     }
 
     /// A path maps only to an identity this machine's catalog holds with its

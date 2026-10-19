@@ -213,7 +213,8 @@ below).
 
 ## Measured Fork Matrix
 
-Measured 2026-10-11 (the codex-acp and opencode rows 2026-10-12) by
+Measured 2026-10-11 (the codex-acp row 2026-10-12, the opencode row re-measured on
+1.17.9 2026-10-18, unchanged from 1.14.31) by
 `e2e_agent_fork_reproduces_parent_prefix`
 (`tests/e2e-tests/acp-client-runs-scenario/tests/agent_fork.rs`), real agent
 binaries against the scenario LLM mock. Each row compares the fork's first request
@@ -235,7 +236,7 @@ matches its row.
 | goose           | 1.50.1  | ACP `session/fork` (in process; served, not advertised)  | match    | —                | none sent          |
 | claude-code-acp | 0.52.0  | ACP `session/fork` (in process; advertised)              | match    | —                | none sent          |
 | codex-acp       | 0.13.0  | `codex exec fork --ephemeral` of its thread (process)    | diverges | `tools`          | fork's own         |
-| opencode        | 1.14.31 | ACP `session/fork` (in process; advertised)              | match    | —                | none sent          |
+| opencode        | 1.17.9  | ACP `session/fork` (in process; advertised)              | match    | —                | none sent          |
 
 What the rows show:
 

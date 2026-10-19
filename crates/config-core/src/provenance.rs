@@ -14,8 +14,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// as pre-built JSON at the positions defined in Configuration.md
 /// (§"Configuration Layers and Precedence"):
 ///
-/// `System < DbOrg < DbTeam < WorkspaceFile < User < DbWorkspace < Repo < DbRepo
-/// < RepoUser < Env < CliConfig < Flags`.
+/// `BuiltIn < System < DbOrg < DbTeam < WorkspaceFile < User < DbWorkspace < Repo
+/// < DbRepo < RepoUser < Env < CliConfig < Flags`.
+///
+/// [`Scope::BuiltIn`] is the lowest position of all: the defaults Agent
+/// Harbor's own built-in assets declare, such as the default enablement of a
+/// built-in Extension (`specs/Extensions.md` §"Built-in Extensions"). It is
+/// never a file and never a database row; callers inject it as a pre-built
+/// layer, so every configured layer above it overrides it and any of them may
+/// pin over it.
 ///
 /// The organization tier ([`Scope::DbOrg`]) sits just above `System` — the
 /// broadest, most-foundational database tier — and the team tier
@@ -31,7 +38,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// DB workspace values must be able to override it without pins.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum Scope {
-    /// `/etc/agent-harbor/config.toml` (machine defaults, lowest precedence).
+    /// Defaults declared by Agent Harbor's built-in assets (lowest precedence):
+    /// today the default enablement of each built-in Extension resolved from
+    /// `ah-lib://extensions/<name>`. Injected by the caller, never loaded from a
+    /// file.
+    BuiltIn,
+    /// `/etc/agent-harbor/config.toml` (machine defaults; the lowest file layer).
     System,
     /// Database **organization** layer — the broadest database tier, just above
     /// System and below the team tier. Higher pin-trust: an org pin binds the
@@ -71,6 +83,7 @@ impl Scope {
     /// [`Scope::policy_tag`]'s and [`Scope::trust_tier`]'s wildcard-free `match`es
     /// no less, but it fails the sweeps that use this list by name.
     pub const ALL: &'static [Scope] = &[
+        Scope::BuiltIn,
         Scope::System,
         Scope::DbOrg,
         Scope::DbTeam,
@@ -138,8 +151,12 @@ impl Scope {
         use ah_config_types::policy_floor::ConfigScopeTier as Tier;
         match self {
             // Administratively authored: the machine file, the four database
-            // layers, and the user's own config file.
-            Scope::System
+            // layers, and the user's own config file. The built-in defaults
+            // ship with Agent Harbor itself, and their caller resolves the
+            // asset overlay chain from trusted layers only (`ah-extensions`
+            // `builtin`), so a cloned repository cannot author them.
+            Scope::BuiltIn
+            | Scope::System
             | Scope::DbOrg
             | Scope::DbTeam
             | Scope::User
@@ -160,6 +177,7 @@ impl Scope {
     /// the floor names the same scope the explain report does.
     pub const fn policy_tag(self) -> &'static str {
         match self {
+            Scope::BuiltIn => "built-in",
             Scope::System => "system",
             Scope::DbOrg => "db-org",
             Scope::DbTeam => "db-team",
@@ -209,6 +227,8 @@ mod scope_tier_tests {
     #[test]
     fn t_every_scope_variant_maps_to_the_expected_trust_tier() {
         let expected: &[(Scope, Tier)] = &[
+            // Shipped with Agent Harbor: the built-in defaults layer.
+            (Scope::BuiltIn, Tier::Configured),
             // Administratively authored: the machine file, the four database
             // layers assembled from the `ah-local-db` fragments store, and the
             // user's own config file.
@@ -232,9 +252,10 @@ mod scope_tier_tests {
             (Scope::CliConfig, Tier::InvokingUser),
             (Scope::Flags, Tier::InvokingUser),
         ];
-        // `Configuration.md` lists twelve layers. A thirteenth variant fails this
-        // count, and fails `trust_tier`'s wildcard-free `match` at compile time.
-        assert_eq!(expected.len(), 12);
+        // `Configuration.md` lists thirteen layers. A fourteenth variant fails
+        // this count, and fails `trust_tier`'s wildcard-free `match` at compile
+        // time.
+        assert_eq!(expected.len(), 13);
         // `Scope::ALL` lists exactly these variants, in precedence order.
         let mut listed: Vec<Scope> = expected.iter().map(|(scope, _)| *scope).collect();
         listed.sort();
@@ -251,7 +272,7 @@ mod scope_tier_tests {
             );
         }
         // Enumerated rather than counted, so a variant moving between tiers fails
-        // by name: six configured, three untrusted, three invoking-user.
+        // by name: seven configured, three untrusted, three invoking-user.
         let by_tier = |want: Tier| {
             expected
                 .iter()
@@ -275,7 +296,7 @@ mod scope_tier_tests {
                 "Flags".to_string()
             ]
         );
-        assert_eq!(by_tier(Tier::Configured).len(), 6);
+        assert_eq!(by_tier(Tier::Configured).len(), 7);
 
         // And the tags the floor prints are unique, so two scopes cannot be
         // confused in a refusal diagnostic.

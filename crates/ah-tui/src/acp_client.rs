@@ -1970,10 +1970,23 @@ async fn spawn_task_event_forwarder(
             !socket_path.is_empty(),
             "direct task-manager socket path is empty"
         );
-        return spawn_direct_socket_forwarder(socket_path, session_id).await.map(Some);
+        let owner = DirectSocketOwner::from_env();
+        tracing::info!(
+            socket = %socket_path,
+            %session_id,
+            ?owner,
+            "ACP client task events take the direct task-manager route"
+        );
+        let wait = DirectSocketWait::new(owner, tokio::time::Instant::now());
+        return spawn_direct_socket_forwarder(socket_path, session_id, wait).await.map(Some);
     }
 
     let pid_file_path = ah_server::paths::pid_file_path_from_env_or_default();
+    tracing::info!(
+        %session_id,
+        pid_file = %pid_file_path.display(),
+        "ACP client task events take the daemon-client route"
+    );
     let control_sock_path = ah_server::paths::control_socket_path_from_env_or_default();
     let spawn_args: Vec<std::ffi::OsString> = vec![
         std::env::var_os("AH_BIN")
@@ -1994,22 +2007,408 @@ async fn spawn_task_event_forwarder(
     )))
 }
 
+/// Who owns the direct route's task-manager socket. That decides how long a
+/// socket that is not accepting connections yet is worth waiting for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectSocketOwner {
+    /// The caller that requested the route bound the socket before spawning
+    /// this client (the REST executor, `LocalTaskHarness`), so a missing
+    /// socket means that caller is gone.
+    Caller,
+    /// The daemon recorded in `pid_file`: a recorded ACP launch reporting to
+    /// the daemon's own socket (`ah agent start` names the daemon in
+    /// [`TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV`]). On a cold start
+    /// the recorder that is this process's parent is still spawning that
+    /// daemon, so the socket appears only after this client started.
+    ///
+    /// `recorder_spawns` is whether the recorder starts that daemon itself
+    /// when none runs. It does not under
+    /// [`ah_server::client::NO_AUTOSPAWN_ENV_VAR`] (the hot-upgrade adoption
+    /// and test switch, inherited from the recorder): the recorder then only
+    /// waits — for the whole discovery budget — for a daemon somebody else
+    /// starts, and holds no spawn lock meanwhile, so "no daemon running or
+    /// starting" is the expected state of that wait, not a sign that nothing
+    /// will bind the socket.
+    ///
+    /// [`TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV`]: ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV
+    Daemon {
+        pid_file: PathBuf,
+        recorder_spawns: bool,
+    },
+}
+
+impl DirectSocketOwner {
+    fn from_env() -> Self {
+        Self::from_vars(|name| std::env::var_os(name))
+    }
+
+    /// [`Self::from_env`] over any variable lookup, so the decision can be
+    /// pinned without mutating the process environment.
+    fn from_vars(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        match var(ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV) {
+            Some(pid_file) if !pid_file.is_empty() => Self::Daemon {
+                pid_file: PathBuf::from(pid_file),
+                // Read exactly as the recorder's own discovery reads it
+                // (`ah_server::client::ensure_daemon_running`): set at all
+                // means set.
+                recorder_spawns: var(ah_server::client::NO_AUTOSPAWN_ENV_VAR).is_none(),
+            },
+            _ => Self::Caller,
+        }
+    }
+}
+
+/// How long a caller-owned direct socket may refuse connections.
+///
+/// Such a caller binds its socket before it spawns this client, and nothing
+/// starts it on the client's behalf: a missing or refusing socket means the
+/// caller exited (or is restarting its listener). Before the direct route
+/// learned to wait at all, this was a failure on the first attempt; a few
+/// seconds rides out a listener being re-bound and a host too loaded to
+/// schedule it, without making a client whose server died sit silent for the
+/// two minutes a cold daemon is granted.
+const CALLER_SOCKET_CONNECT_BUDGET: Duration = Duration::from_secs(5);
+
+/// Longest a daemon-owned direct socket is waited for while the daemon is
+/// running or being started: the budget the recorder itself grants the same
+/// daemon to come up ([`ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT`]),
+/// since a cold start under load runs the full migration set before it binds.
+const DAEMON_SOCKET_CONNECT_BUDGET: Duration = ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT;
+
+/// How long no daemon may be running *or* being started before the wait for
+/// its socket gives up.
+///
+/// A daemon holds its instance lock from the first moments of its start, and
+/// the recorder holds the spawn lock while it spawns — and respawns, with at
+/// most 2 s of backoff — a daemon that died during initialisation
+/// (`ah_server::client::ensure_daemon_running`). Seeing neither is short-lived
+/// only in the gaps between those: before the recorder first tries, or after a
+/// recorder's bounded send gave up on a slow discovery and before its next
+/// event retries it. The grace covers those gaps with room for a loaded host;
+/// past it, nothing is going to bind the socket.
+const DAEMON_ABSENCE_GRACE: Duration = Duration::from_secs(10);
+
+/// How many attempts to start the daemon may end without a running daemon
+/// before the wait for its socket gives up.
+///
+/// One attempt is one discovery by the recorder: it already respawns a daemon
+/// that exits during initialisation up to five times while holding the spawn
+/// lock, so an attempt that ends with no daemon running is five failed starts.
+/// A recorder whose daemon cannot start (an unopenable database, a broken
+/// binary) keeps retrying on every event it sends, a few seconds apart, so
+/// the absence grace alone would never expire. A single ended attempt can be
+/// benign — a send gave up on a discovery whose daemon had not yet taken its
+/// instance lock — so it takes a second.
+const DAEMON_ENDED_START_ATTEMPTS_LIMIT: u32 = 2;
+
+/// Longest pause between two connect attempts while waiting for the socket.
+const DIRECT_SOCKET_RETRY_CEILING: Duration = Duration::from_millis(500);
+
+/// Whether a failed connect can still succeed later: the socket file does not
+/// exist yet (`ENOENT`), or exists but nobody accepts on it yet
+/// (`ECONNREFUSED`: a stale file a starting daemon has yet to replace, or a
+/// listener mid-restart). Anything else — permissions, a path that is not a
+/// socket — will not fix itself and fails at once.
+fn direct_socket_may_still_appear(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+/// What one look at the socket's owner decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectSocketWaitStep {
+    /// Try to connect again after a pause.
+    Retry,
+    /// Stop waiting; the reason says why nothing is going to accept.
+    GiveUp(String),
+}
+
+/// The decisions of a wait for the direct route's socket, separated from the
+/// clock and the filesystem so each give-up rule can be pinned on its own.
+#[derive(Debug)]
+struct DirectSocketWait {
+    owner: DirectSocketOwner,
+    started: tokio::time::Instant,
+    budget: Duration,
+    absence_grace: Duration,
+    /// Last time the daemon was seen running or being started (or could not
+    /// be observed at all); the absence grace runs from here.
+    last_daemon_activity: tokio::time::Instant,
+    /// Whether the previous observation saw a daemon running or starting.
+    daemon_active: bool,
+    /// How many times a running or starting daemon was followed by none:
+    /// attempts to start the daemon that ended without one running.
+    ended_start_attempts: u32,
+    /// The pid of a daemon seen running during this wait, if any (`None`
+    /// inside when it had not published its PID file yet).
+    daemon_seen: Option<Option<u32>>,
+    last_state: Option<ah_server::client::DaemonStartState>,
+}
+
+impl DirectSocketWait {
+    fn new(owner: DirectSocketOwner, started: tokio::time::Instant) -> Self {
+        let budget = match owner {
+            DirectSocketOwner::Caller => CALLER_SOCKET_CONNECT_BUDGET,
+            DirectSocketOwner::Daemon { .. } => DAEMON_SOCKET_CONNECT_BUDGET,
+        };
+        Self {
+            owner,
+            started,
+            budget,
+            absence_grace: DAEMON_ABSENCE_GRACE,
+            last_daemon_activity: started,
+            daemon_active: false,
+            ended_start_attempts: 0,
+            daemon_seen: None,
+            last_state: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(mut self, budget: Duration, absence_grace: Duration) -> Self {
+        self.budget = budget;
+        self.absence_grace = absence_grace;
+        self
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        self.started + self.budget
+    }
+
+    /// Decide, after a connect to `socket` failed with a retryable error at
+    /// `now`, whether to keep waiting. `daemon` is what the owner's PID file
+    /// and locks said at that moment (`None` for a caller-owned socket).
+    fn assess(
+        &mut self,
+        now: tokio::time::Instant,
+        socket: &Path,
+        daemon: Option<ah_server::client::DaemonStartState>,
+    ) -> DirectSocketWaitStep {
+        use ah_server::client::DaemonStartState;
+
+        let elapsed = now.saturating_duration_since(self.started);
+        let pid_file = match &self.owner {
+            DirectSocketOwner::Caller => {
+                return if elapsed >= self.budget {
+                    DirectSocketWaitStep::GiveUp(format!(
+                        "waited {elapsed:.1?} for it; its owner binds it before starting this \
+                         client, so it is gone"
+                    ))
+                } else {
+                    DirectSocketWaitStep::Retry
+                };
+            }
+            DirectSocketOwner::Daemon { pid_file, .. } => pid_file.clone(),
+        };
+        let recorder_spawns = matches!(
+            self.owner,
+            DirectSocketOwner::Daemon {
+                recorder_spawns: true,
+                ..
+            }
+        );
+        let Some(daemon) = daemon else {
+            return DirectSocketWaitStep::Retry;
+        };
+        if self.last_state.as_ref() != Some(&daemon) {
+            tracing::info!(
+                socket = %socket.display(),
+                pid_file = %pid_file.display(),
+                state = ?daemon,
+                ?elapsed,
+                "waiting for the daemon's task-manager socket"
+            );
+        }
+        self.last_state = Some(daemon.clone());
+        let waited_for = |reason: String| {
+            DirectSocketWaitStep::GiveUp(format!(
+                "waited {elapsed:.1?} for the daemon (PID file {}) to bind it; {reason}",
+                pid_file.display()
+            ))
+        };
+        let seen_pid =
+            |seen: Option<u32>| seen.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
+        match &daemon {
+            DaemonStartState::Running {
+                published: Some(published),
+            } if !published.task_manager_sock.as_deref().is_some_and(|served| {
+                ah_core::task_manager_wire::same_socket_path(served, socket)
+            }) =>
+            {
+                return waited_for(match &published.task_manager_sock {
+                    Some(served) => format!(
+                        "the running daemon (pid {}) serves task-manager socket {} instead",
+                        published.pid,
+                        served.display()
+                    ),
+                    None => format!(
+                        "the running daemon (pid {}) serves no task-manager socket",
+                        published.pid
+                    ),
+                });
+            }
+            DaemonStartState::Running { published } => {
+                self.daemon_seen = Some(published.as_ref().map(|published| published.pid));
+                self.daemon_active = true;
+                self.last_daemon_activity = now;
+            }
+            DaemonStartState::Starting => {
+                self.daemon_active = true;
+                self.last_daemon_activity = now;
+            }
+            DaemonStartState::Unobservable => {
+                self.last_daemon_activity = now;
+            }
+            // With auto-spawn disabled the recorder waits its whole discovery
+            // budget for a daemon somebody else starts (a hot-upgrade
+            // successor rebinding, a test harness), without holding the spawn
+            // lock: absence is what that wait looks like, and the daemon that
+            // ends it may well follow one that exited. Wait as long as the
+            // recorder does — this budget is the recorder's discovery budget —
+            // instead of giving up on a launch the recorder would still
+            // complete.
+            DaemonStartState::Absent if !recorder_spawns => {}
+            DaemonStartState::Absent => {
+                if std::mem::take(&mut self.daemon_active) {
+                    self.ended_start_attempts += 1;
+                }
+                let attempts = self.ended_start_attempts;
+                let absent_for = now.saturating_duration_since(self.last_daemon_activity);
+                if attempts >= DAEMON_ENDED_START_ATTEMPTS_LIMIT {
+                    return waited_for(match self.daemon_seen {
+                        Some(pid) => format!(
+                            "the daemon{} exited without binding it, and {attempts} attempts to \
+                             start one have ended without a daemon running",
+                            seen_pid(pid)
+                        ),
+                        None => format!(
+                            "every daemon started for it exited before binding it: {attempts} \
+                             attempts to start one ended without a daemon running (the daemon's \
+                             log says why)"
+                        ),
+                    });
+                }
+                if absent_for >= self.absence_grace {
+                    return waited_for(match self.daemon_seen {
+                        Some(pid) => format!(
+                            "the daemon{} exited without binding it, and no daemon has been \
+                             running or starting for {absent_for:.1?}",
+                            seen_pid(pid)
+                        ),
+                        None => format!(
+                            "no daemon has been running or starting for {absent_for:.1?}; the \
+                             daemon never started"
+                        ),
+                    });
+                }
+            }
+        }
+        if elapsed >= self.budget {
+            return waited_for(format!(
+                "timed out while the daemon was still {}",
+                match daemon {
+                    DaemonStartState::Running { .. } => "running without binding it",
+                    DaemonStartState::Starting => "being started",
+                    DaemonStartState::Unobservable =>
+                        "unobservable from here (no daemon lock files are visible)",
+                    DaemonStartState::Absent if !recorder_spawns =>
+                        "absent, and daemon auto-spawn is disabled (AH_DAEMON_CLIENT_NO_AUTOSPAWN)",
+                    DaemonStartState::Absent => "absent",
+                }
+            ));
+        }
+        DirectSocketWaitStep::Retry
+    }
+}
+
+/// Connect to the direct task-manager socket, waiting while `wait` says a
+/// socket that is not accepting connections yet can still appear. `observe`
+/// reports on the owning daemon (production:
+/// [`ah_server::client::observe_daemon_start`]).
+///
+/// Nothing is sent before this returns — the forwarder is set up before the
+/// ACP child starts — so waiting can neither lose nor reorder events.
+async fn connect_direct_task_manager_socket(
+    socket_path: &Path,
+    mut wait: DirectSocketWait,
+    observe: impl Fn(&Path) -> ah_server::client::DaemonStartState,
+) -> anyhow::Result<ah_core::task_manager_ipc::BoxedIpcStream> {
+    let mut pause = Duration::from_millis(20);
+    let mut waited = false;
+    loop {
+        let error = match ah_core::task_manager_ipc::connect(socket_path).await {
+            Ok(stream) => {
+                if waited {
+                    tracing::info!(
+                        socket = %socket_path.display(),
+                        waited = ?wait.started.elapsed(),
+                        "direct task-manager socket became available"
+                    );
+                }
+                return Ok(stream);
+            }
+            Err(error) if direct_socket_may_still_appear(&error) => error,
+            Err(error) => return Err(error.into()),
+        };
+        let daemon = match &wait.owner {
+            DirectSocketOwner::Caller => None,
+            DirectSocketOwner::Daemon { pid_file, .. } => Some(observe(pid_file)),
+        };
+        let now = tokio::time::Instant::now();
+        if let DirectSocketWaitStep::GiveUp(reason) = wait.assess(now, socket_path, daemon) {
+            anyhow::bail!("{reason} (last connect error: {error})");
+        }
+        if !waited {
+            tracing::info!(
+                socket = %socket_path.display(),
+                owner = ?wait.owner,
+                %error,
+                budget = ?wait.budget,
+                "waiting for the direct task-manager socket to appear"
+            );
+            waited = true;
+        }
+        // Never sleep past the deadline; the attempt after the last sleep is
+        // the final one.
+        let remaining = wait.deadline().saturating_duration_since(now);
+        tokio::time::sleep(pause.min(remaining).max(Duration::from_millis(1))).await;
+        pause = (pause * 2).min(DIRECT_SOCKET_RETRY_CEILING);
+    }
+}
+
 /// Stream `CoreSessionEvent`s straight to the task-manager socket (no
 /// daemon hop). Used by `LocalTaskHarness` and other in-process callers
 /// that already own a `GenericLocalTaskManager` and don't want the
-/// daemon's reconnect-with-resume loop in the middle.
+/// daemon's reconnect-with-resume loop in the middle, and by recorded ACP
+/// launches whose recorder reports to the daemon owning this socket.
+///
+/// Waits for the socket to accept connections as long as `wait` says it can
+/// still appear (see [`DirectSocketWait`]), then fails, saying why: a
+/// requested direct route never silently degrades into dropping events.
 async fn spawn_direct_socket_forwarder(
     socket_path: String,
     session_id: String,
+    wait: DirectSocketWait,
 ) -> anyhow::Result<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>> {
-    use ah_core::task_manager_ipc::connect as ipc_connect;
     use ah_core::task_manager_wire::{
         RUNNER_PROTOCOL_VERSION_CURRENT, RegisterRunnerPayload, TaskManagerMessage,
     };
 
     let socket_pathbuf = std::path::PathBuf::from(&socket_path);
-    let stream = ipc_connect(&socket_pathbuf).await.with_context(|| {
-        format!("connect direct task-manager socket {socket_path} for session {session_id}")
+    let stream = connect_direct_task_manager_socket(
+        &socket_pathbuf,
+        wait,
+        ah_server::client::observe_daemon_start,
+    )
+    .await
+    .map_err(|error| {
+        // One line that carries the reason: the recorder relays only the
+        // outermost message of a failed client.
+        anyhow::anyhow!(
+            "connect direct task-manager socket {socket_path} for session {session_id}: {error:#}"
+        )
     })?;
     let (_reader, mut writer) = tokio::io::split(stream);
     TaskManagerMessage::RegisterRunner(RegisterRunnerPayload {
@@ -3928,6 +4327,479 @@ mod tests {
         }
     }
 
+    /// The direct route waits for a task-manager socket that appears after the
+    /// client started — the daemon a cold `ah agent record` is still spawning —
+    /// and then delivers the `model_selected` metadata it exists to carry,
+    /// exactly once, after the runner registration. A daemon that is running
+    /// (it holds its instance lock) is waited for past the absence grace.
+    ///
+    /// Before the fix the first connect's `ENOENT` was final, so a recorded
+    /// ACP launch failed whenever its daemon was not up yet.
+    ///
+    /// @tag acp
+    /// @tag recorder
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_socket_forwarder_waits_for_a_late_socket_and_delivers_model_metadata_once() {
+        let mut log = FailureLog::new("direct-socket-waits-for-late-socket");
+        let socket_dir = tempfile::tempdir().expect("socket directory");
+        let socket_path = socket_dir.path().join("task-manager.sock");
+        let pid_file = socket_dir.path().join("server.pid");
+        // The daemon is starting: it holds its instance lock and has bound
+        // nothing yet.
+        let daemon = ah_server::pidfile::acquire_instance_lock(
+            &pid_file,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("take the daemon instance lock")
+        .expect("no other daemon holds it");
+
+        // Bind only after the forwarder has started connecting.
+        let late_path = socket_path.clone();
+        let server = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let mut listener = ah_core::task_manager_ipc::IpcListener::bind(&late_path)
+                .expect("bind the late task-manager listener");
+            let mut stream = listener.accept().await.expect("accept the direct runner");
+            let mut frames = Vec::new();
+            // The runner closes its write half when its sender is dropped.
+            while let Ok(frame) = TaskManagerMessage::read_from(&mut stream).await {
+                frames.push(frame);
+            }
+            frames
+        });
+
+        let started = std::time::Instant::now();
+        let sender = super::spawn_direct_socket_forwarder(
+            socket_path.to_string_lossy().into_owned(),
+            "late-socket-session".to_string(),
+            super::DirectSocketWait::new(
+                super::DirectSocketOwner::Daemon {
+                    pid_file: pid_file.clone(),
+                    recorder_spawns: true,
+                },
+                tokio::time::Instant::now(),
+            )
+            .with_limits(Duration::from_secs(20), Duration::from_millis(150)),
+        )
+        .await;
+        drop(daemon);
+        log.record(format!(
+            "forwarder={:?} after {:?}",
+            sender.as_ref().map(|_| "connected"),
+            started.elapsed()
+        ));
+        let sender = sender.expect("the direct route waits for a socket that is about to appear");
+        sender
+            .send(CoreSessionEvent::Orchestration {
+                kind: ah_domain_types::OrchestrationKind::ModelSelected,
+                target_session_id: Some("late-socket-session".into()),
+                description: Some("Agent acknowledged its selected model".into()),
+                payload: Some(serde_json::json!({"model": "late-socket-model"})),
+                ts: Utc::now(),
+            })
+            .expect("queue model metadata");
+        drop(sender);
+        let frames = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the forwarder closes its connection when its sender is dropped")
+            .expect("listener task");
+        log.record(format!("frames={frames:?}"));
+
+        assert!(
+            matches!(frames.first(), Some(TaskManagerMessage::RegisterRunner(_))),
+            "the runner registers before it forwards: {frames:?}"
+        );
+        let models: Vec<serde_json::Value> = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                TaskManagerMessage::SessionEvent(SessionEvent::Orchestration(event))
+                    if event.kind == b"model_selected" =>
+                {
+                    event.payload.as_deref().and_then(|raw| serde_json::from_slice(raw).ok())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            models,
+            vec![serde_json::json!({"model": "late-socket-model"})],
+            "model metadata arrives exactly once over the late socket: {frames:?}"
+        );
+        assert_eq!(frames.len(), 2, "nothing else is sent: {frames:?}");
+
+        // A caller-owned socket that never appears still fails the requested
+        // route once the budget is spent, rather than silently discarding
+        // events.
+        let never = socket_dir.path().join("never.sock");
+        let started = std::time::Instant::now();
+        let missing = super::spawn_direct_socket_forwarder(
+            never.to_string_lossy().into_owned(),
+            "never-socket-session".to_string(),
+            super::DirectSocketWait::new(
+                super::DirectSocketOwner::Caller,
+                tokio::time::Instant::now(),
+            )
+            .with_limits(Duration::from_millis(300), Duration::ZERO),
+        )
+        .await;
+        log.record(format!(
+            "missing={:?} after {:?}",
+            missing.as_ref().map(|_| "connected"),
+            started.elapsed()
+        ));
+        assert!(missing.is_err(), "an absent socket fails after the budget");
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "the absent socket was waited for, not refused at once"
+        );
+    }
+
+    /// The direct route to a daemon's socket stops waiting promptly once that
+    /// daemon is gone, and says so: the daemon took its instance lock (it was
+    /// starting), then exited without binding the socket — the shape of a
+    /// daemon that cannot open its database. Nothing else is starting one, so
+    /// the wait ends one absence grace later instead of at the two-minute
+    /// budget, with an error naming the daemon's PID file and its exit.
+    ///
+    /// Before the fix the wait polled the socket alone and failed only when
+    /// the whole budget was spent, with a bare `ENOENT`.
+    ///
+    /// @tag acp
+    /// @tag recorder
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_socket_forwarder_stops_waiting_once_its_daemon_exits() {
+        let mut log = FailureLog::new("direct-socket-daemon-exits");
+        let dir = tempfile::tempdir().expect("daemon directory");
+        let socket_path = dir.path().join("task-manager.sock");
+        let pid_file = dir.path().join("server.pid");
+        let daemon = ah_server::pidfile::acquire_instance_lock(
+            &pid_file,
+            std::time::Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .expect("take the daemon instance lock")
+        .expect("no other daemon holds it");
+        // The daemon dies during initialisation, never binding its socket.
+        let exits = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(daemon);
+        });
+
+        let started = std::time::Instant::now();
+        let result = super::spawn_direct_socket_forwarder(
+            socket_path.to_string_lossy().into_owned(),
+            "dead-daemon-session".to_string(),
+            super::DirectSocketWait::new(
+                super::DirectSocketOwner::Daemon {
+                    pid_file: pid_file.clone(),
+                    recorder_spawns: true,
+                },
+                tokio::time::Instant::now(),
+            )
+            .with_limits(super::DAEMON_SOCKET_CONNECT_BUDGET, Duration::from_secs(1)),
+        )
+        .await;
+        let took = started.elapsed();
+        exits.await.expect("daemon task");
+        let error = result.as_ref().err().map(|error| format!("{error:#}"));
+        log.record(format!(
+            "result_ok={} error={error:?} after {took:?}",
+            result.is_ok()
+        ));
+
+        let error = error.expect("the route fails once its daemon is gone");
+        assert!(
+            took < Duration::from_secs(20),
+            "gave up promptly, not after the {:?} budget: took {took:?}; log: {}",
+            super::DAEMON_SOCKET_CONNECT_BUDGET,
+            log.path.display()
+        );
+        assert!(
+            error.contains(&format!("for the daemon (PID file {})", pid_file.display()))
+                && error.contains("exited without binding it"),
+            "the error names the daemon and why the wait gave up: {error}"
+        );
+    }
+
+    /// Every rule of the wait for a direct socket, one observation at a time:
+    /// a running or starting daemon is waited for up to the budget, a daemon
+    /// that is gone only for the absence grace, a daemon serving another
+    /// socket not at all, and a caller-owned socket only for its short bound.
+    ///
+    /// @tag acp
+    /// @tag recorder
+    #[test]
+    fn direct_socket_wait_keeps_waiting_only_while_a_daemon_can_still_bind_the_socket() {
+        use super::{DirectSocketOwner, DirectSocketWait, DirectSocketWaitStep};
+        use ah_server::client::DaemonStartState::{Absent, Running, Starting, Unobservable};
+        let mut log = FailureLog::new("direct-socket-wait-rules");
+        let socket = PathBuf::from("/run/ah/task-manager.sock");
+        let daemon = DirectSocketOwner::Daemon {
+            pid_file: PathBuf::from("/run/ah/server.pid"),
+            recorder_spawns: true,
+        };
+        let budget = Duration::from_secs(120);
+        let grace = Duration::from_secs(10);
+        let t0 = tokio::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let published = |served: Option<&str>| ah_server::pidfile::DaemonPidFile {
+            pid: 4242,
+            version: "test".into(),
+            started_at: "now".into(),
+            control_sock: PathBuf::from("/run/ah/control.sock"),
+            rest: None,
+            fleet: None,
+            acp_sock: None,
+            task_manager_sock: served.map(PathBuf::from),
+        };
+        let mut run =
+            |owner: &DirectSocketOwner,
+             steps: &[(u64, Option<ah_server::client::DaemonStartState>)]| {
+                let mut wait = DirectSocketWait::new(owner.clone(), t0).with_limits(budget, grace);
+                let verdicts: Vec<DirectSocketWaitStep> = steps
+                    .iter()
+                    .map(|(secs, state)| wait.assess(at(*secs), &socket, state.clone()))
+                    .collect();
+                log.record(format!("{owner:?} {steps:?} -> {verdicts:?}"));
+                verdicts
+            };
+        let retries = |verdicts: &[DirectSocketWaitStep]| {
+            verdicts.iter().all(|verdict| *verdict == DirectSocketWaitStep::Retry)
+        };
+        let gives_up_with = |verdict: &DirectSocketWaitStep, needle: &str| matches!(verdict, DirectSocketWaitStep::GiveUp(reason) if reason.contains(needle));
+
+        // A daemon that started, ran and exited, with nobody starting another:
+        // waited for one grace after it was last seen, then reported as exited.
+        let verdicts = run(
+            &daemon,
+            &[
+                (0, Some(Starting)),
+                (2, Some(Running { published: None })),
+                (5, Some(Absent)),
+                (11, Some(Absent)),
+                (12, Some(Absent)),
+            ],
+        );
+        assert!(retries(&verdicts[..4]), "{verdicts:?}");
+        assert!(
+            gives_up_with(&verdicts[4], "the daemon exited without binding it"),
+            "{verdicts:?}"
+        );
+
+        // A recorder whose daemon dies during initialisation retries on every
+        // event it sends, so absence never lasts a grace: the second attempt
+        // that ends without a running daemon ends the wait.
+        let verdicts = run(
+            &daemon,
+            &[
+                (0, Some(Starting)),
+                (2, Some(Absent)),
+                (4, Some(Starting)),
+                (6, Some(Absent)),
+            ],
+        );
+        assert!(retries(&verdicts[..3]), "{verdicts:?}");
+        assert!(
+            gives_up_with(
+                &verdicts[3],
+                "every daemon started for it exited before binding it"
+            ),
+            "{verdicts:?}"
+        );
+
+        // One attempt that ended early (a send gave up on a slow discovery)
+        // followed by a daemon that runs and keeps migrating is waited for.
+        let verdicts = run(
+            &daemon,
+            &[
+                (0, Some(Starting)),
+                (2, Some(Absent)),
+                (3, Some(Running { published: None })),
+                (100, Some(Running { published: None })),
+            ],
+        );
+        assert!(retries(&verdicts), "{verdicts:?}");
+
+        // No daemon ever ran or started.
+        let verdicts = run(
+            &daemon,
+            &[(0, Some(Absent)), (9, Some(Absent)), (10, Some(Absent))],
+        );
+        assert!(retries(&verdicts[..2]), "{verdicts:?}");
+        assert!(gives_up_with(&verdicts[2], "never started"), "{verdicts:?}");
+
+        // A daemon that runs (migrating, say) or is being respawned is waited
+        // for until the budget, however long past the grace.
+        for state in [Running { published: None }, Starting, Unobservable] {
+            let verdicts = run(
+                &daemon,
+                &[(0, Some(state.clone())), (119, Some(state.clone()))],
+            );
+            assert!(retries(&verdicts), "{state:?}: {verdicts:?}");
+            let verdicts = run(&daemon, &[(120, Some(state.clone()))]);
+            assert!(
+                gives_up_with(&verdicts[0], "timed out"),
+                "{state:?}: {verdicts:?}"
+            );
+        }
+
+        // A running daemon that published another socket, or none, will never
+        // bind this one.
+        let verdicts = run(
+            &daemon,
+            &[(
+                1,
+                Some(Running {
+                    published: Some(published(Some("/run/ah/other.sock"))),
+                }),
+            )],
+        );
+        assert!(
+            gives_up_with(&verdicts[0], "/run/ah/other.sock instead"),
+            "{verdicts:?}"
+        );
+        let verdicts = run(
+            &daemon,
+            &[(
+                1,
+                Some(Running {
+                    published: Some(published(None)),
+                }),
+            )],
+        );
+        assert!(
+            gives_up_with(&verdicts[0], "serves no task-manager socket"),
+            "{verdicts:?}"
+        );
+        // ... while one serving this socket is about to accept on it.
+        let verdicts = run(
+            &daemon,
+            &[(
+                1,
+                Some(Running {
+                    published: Some(published(Some("/run/ah/task-manager.sock"))),
+                }),
+            )],
+        );
+        assert!(retries(&verdicts), "{verdicts:?}");
+
+        // A caller-owned socket gets its short bound and no daemon reasoning.
+        let caller = DirectSocketOwner::Caller;
+        let mut wait = DirectSocketWait::new(caller.clone(), t0);
+        let early = wait.assess(t0 + Duration::from_secs(4), &socket, None);
+        let late = wait.assess(t0 + super::CALLER_SOCKET_CONNECT_BUDGET, &socket, None);
+        log.record(format!("caller: {early:?} {late:?}"));
+        assert_eq!(early, DirectSocketWaitStep::Retry);
+        assert!(
+            gives_up_with(&late, "its owner binds it before starting"),
+            "{late:?}"
+        );
+    }
+
+    /// With daemon auto-spawn disabled (`AH_DAEMON_CLIENT_NO_AUTOSPAWN`,
+    /// inherited from the recorder), the wait for the daemon's socket lasts as
+    /// long as the recorder's own discovery — the full budget — however long
+    /// no daemon runs or starts, and through a daemon that exits before the
+    /// one that will serve the session arrives. The recorder holds no spawn
+    /// lock in that mode, so absence is the normal state of its wait.
+    ///
+    /// Before this the wrapper applied its absence grace and gave up after
+    /// 10 s while the recorder kept waiting for 120 s; the first assertion
+    /// failed on that code.
+    ///
+    /// @tag acp
+    /// @tag recorder
+    #[test]
+    fn direct_socket_wait_without_autospawn_waits_as_long_as_the_recorder() {
+        use super::{DirectSocketOwner, DirectSocketWait, DirectSocketWaitStep};
+        use ah_server::client::DaemonStartState::{Absent, Running, Starting};
+        let mut log = FailureLog::new("direct-socket-wait-no-autospawn");
+        let socket = PathBuf::from("/run/ah/task-manager.sock");
+        let pid_file = PathBuf::from("/run/ah/server.pid");
+        let t0 = tokio::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+
+        let owner = |no_autospawn: Option<&str>| {
+            DirectSocketOwner::from_vars(|name| match name {
+                ah_core::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV => {
+                    Some(pid_file.clone().into_os_string())
+                }
+                ah_server::client::NO_AUTOSPAWN_ENV_VAR => no_autospawn.map(Into::into),
+                _ => None,
+            })
+        };
+        let waiting_for_others = owner(Some("1"));
+        let recorder_spawns = owner(None);
+        log.record(format!(
+            "no_autospawn -> {waiting_for_others:?}; default -> {recorder_spawns:?}"
+        ));
+        assert_eq!(
+            waiting_for_others,
+            DirectSocketOwner::Daemon {
+                pid_file: pid_file.clone(),
+                recorder_spawns: false,
+            },
+            "the switch is read the way the recorder reads it: set at all means set"
+        );
+        assert_eq!(
+            recorder_spawns,
+            DirectSocketOwner::Daemon {
+                pid_file: pid_file.clone(),
+                recorder_spawns: true,
+            }
+        );
+
+        let steps = [
+            (0, Absent),
+            (10, Absent),
+            (11, Absent),
+            (30, Starting),
+            (31, Running { published: None }),
+            (32, Absent),
+            (40, Starting),
+            (41, Absent),
+            (119, Absent),
+            (120, Absent),
+        ];
+        let mut wait = DirectSocketWait::new(waiting_for_others, t0);
+        let verdicts: Vec<DirectSocketWaitStep> = steps
+            .iter()
+            .map(|(secs, state)| wait.assess(at(*secs), &socket, Some(state.clone())))
+            .collect();
+        log.record(format!("no_autospawn: {steps:?} -> {verdicts:?}"));
+        assert!(
+            verdicts[..steps.len() - 1]
+                .iter()
+                .all(|verdict| *verdict == DirectSocketWaitStep::Retry),
+            "an absent daemon is waited for up to the recorder's budget: {verdicts:?}; log: {}",
+            log.path.display()
+        );
+        assert!(
+            matches!(
+                verdicts.last(),
+                Some(DirectSocketWaitStep::GiveUp(reason))
+                    if reason.contains("timed out") && reason.contains("auto-spawn is disabled")
+            ),
+            "the budget still ends the wait, saying why the daemon was never started: \
+             {verdicts:?}"
+        );
+
+        // The same absence with the recorder spawning the daemon ends at the
+        // grace: nobody is starting one.
+        let mut wait = DirectSocketWait::new(recorder_spawns, t0);
+        let verdict = [0, 10]
+            .map(|secs| wait.assess(at(secs), &socket, Some(Absent)))
+            .last()
+            .cloned()
+            .expect("two verdicts");
+        log.record(format!("recorder_spawns: {verdict:?}"));
+        assert!(
+            matches!(&verdict, DirectSocketWaitStep::GiveUp(reason) if reason.contains("never started")),
+            "{verdict:?}"
+        );
+    }
+
     #[tokio::test]
     async fn command_trace_direct_mode_reuses_task_event_forwarder_and_terminates() {
         let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -3968,6 +4840,11 @@ mod tests {
         let missing_socket = super::spawn_direct_socket_forwarder(
             missing_socket_path,
             "missing-socket-session".to_string(),
+            super::DirectSocketWait::new(
+                super::DirectSocketOwner::Caller,
+                tokio::time::Instant::now(),
+            )
+            .with_limits(Duration::from_millis(200), Duration::ZERO),
         )
         .await;
 

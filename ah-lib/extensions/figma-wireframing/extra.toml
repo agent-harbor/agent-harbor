@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# extra.toml — the first-class `figma-wireframing` Extra.
+# extra.toml — the first-class `figma-wireframing` Extension. (`extra.toml`
+# is the legacy manifest filename, which loaders still read when it is the
+# only manifest; `extension.toml` is the current one.)
 #
-# This is the motivating worked example of the Extras initiative
-# (specs/Extras.md): the Figma wireframing setup that a user once
+# This is the motivating worked example of the Extensions initiative
+# (specs/Extensions.md): the Figma wireframing setup that a user once
 # wired by hand — the official Figma MCP server, a Figma personal-access
-# token, and the `figma-wireframing` skill — collapses into ONE Extra
-# declaration. `ah` ships this Extra in its standard library (ah-lib), so
-# it is embedded in the binary and installable via `ah extras add
+# token, and the `figma-wireframing` skill — collapses into ONE Extension
+# declaration. `ah` ships this Extension in its standard library (ah-lib),
+# so it is embedded in the binary and installable via `ah extensions add
 # figma-wireframing --from <this dir>` (or, once published, from the
 # Marketplace).
 #
@@ -34,6 +36,6 @@ kind = "bearer_token"                 # reuses Credentials-Management auth class
 scopes = ["file_content:read"]
 inject_as = { env = "FIGMA_API_KEY" }
 
-[requires] # capability facets the Extra needs
+[requires] # capability facets the Extension needs
 mcp = true
 skills = true

@@ -1,0 +1,103 @@
+#+TITLE: `ah session show` keeps the placeholder model of a standalone recorded ACP session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ fix-acp-direct-socket (working tree on origin/agents 01d0758ea2), debug `ah` built from that tree, isolated AH_HOME
+  :area: daemon handling of the =model_selected= orchestration event (session agent metadata persistence), crates/ah-tui/src/record.rs (standalone recorder session registration)
+  :END:
+
+* Observed
+
+  For a standalone =ah agent record --session-id <id> --headless --task-manager-socket
+  <daemon socket> -- ah agent start --agent acp --acp-agent-cmd "mock-agent --scenario …"=,
+  where the scenario advertises =nd-model=, the two views disagree for as long as they
+  are polled (20 s after the session completed):
+
+  #+begin_example
+  t=10 list=nd-model completed show=fable completed
+  #+end_example
+
+  =ah session list= projects the model from the session's event history and shows the
+  selection. =ah session show= reads the persisted agent metadata and keeps the launch
+  placeholder (the policy default, here =fable=). The =model_selected= event reaches the
+  daemon over the direct route (verified: a mutation that withdraws that route makes the
+  list row read =fable= too). The probable cause is that it arrives before the
+  standalone session has a database row, so there is no row to persist it into. That
+  cause is inferred from the code, not traced.
+
+* Expected
+
+  =specs/Configuration.md=, section "Quality-first model defaults": "The daemon persists
+  that model in session agent metadata; REST also recovers it from event history." The
+  persisted metadata should carry the selected model, and the two views should agree.
+
+* Evidence
+
+  Build =ah= and =mock-agent= from the tree under test (=cargo build -p ah-cli -p
+  mock-agent= inside =nix develop=) and set =T= to the directory holding them
+  (=$CARGO_TARGET_DIR/debug=). Save the following as =probe.sh= and run it with
+  =T=<that directory> bash probe.sh= in a shell with =jq= and =uuidgen=. When it
+  exits, also on failure or interrupt, it stops the tmux server and daemon it started
+  and removes the =/tmp/ah-model-*= directory it created. It starts from a cold daemon with =AH_HOME=, the socket
+  directory, the database and the tmux server isolated. It records one
+  standalone ACP session whose scenario advertises =nd-model=, then polls both
+  views for 20 s:
+
+  #+begin_src sh
+  # T = directory holding the debug `ah` and `mock-agent` built from the tree under test
+  set -u
+  R=$(mktemp -d /tmp/ah-model-XXXXXX)            # short: socket paths must fit sun_path
+  trap 'tmux -L ah-model-probe kill-server 2>/dev/null
+        P=$(jq -r .pid "$R/ah-home/server.pid" 2>/dev/null) && kill "$P" 2>/dev/null &&
+          for _ in $(seq 100); do kill -0 "$P" 2>/dev/null || break; sleep 0.1; done
+        rm -rf "$R"' EXIT                       # also on failure or Ctrl-C
+  mkdir -p "$R/repo" "$R/ah-home" "$R/s" "$R/home"
+  cat > "$R/s.yaml" <<'Y'
+  name: probe
+  acp:
+    models:
+      - modelId: nd-model
+  timeline:
+    - userInputs:
+        - relativeTime: 0
+          input: 'p'
+    - llmResponse:
+        - assistant:
+            - content: ND-ANSWER
+              relativeTime: 10
+  Y
+  cd "$R/repo" && git init -q -b main && git config user.email a@b && git config user.name n
+  git config commit.gpgsign false && git commit -q --allow-empty -m base
+  E=(env -u TMUX -u TMUX_PANE -u AH_TASK_MANAGER_SOCKET -u AH_TASK_MANAGER_DIRECT_SOCKET -u AH_SESSION_ID
+     HOME=$R/home XDG_CONFIG_HOME=$R/home/.config AH_HOME=$R/ah-home AH_SOCKET_DIR=$R/s
+     AH_DAEMON_DB_PATH=$R/ah-home/daemon.sqlite AH_DAEMON_PID_FILE=$R/ah-home/server.pid
+     AH_DAEMON_CONTROL_SOCK=$R/ah-home/control.sock AH_DETACHED_RUNS_DIR=$R/detached
+     TMUX_TEST_SOCKET=ah-model-probe)
+  SID=$(uuidgen | tr A-Z a-z)
+  "${E[@]}" "$T/ah" agent record --session-id "$SID" --headless --task-manager-socket "$R/s/task-manager.sock" -- \
+    "$T/ah" agent start --agent acp --acp-agent-cmd "$T/mock-agent --scenario $R/s.yaml" \
+    --non-interactive --working-copy in-place --prompt p </dev/null >/dev/null
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    echo "t=$i list=$("${E[@]}" "$T/ah" --json session list | jq -r --arg id "$SID" '.items[] | select(.id == $id) | "\(.agent.model) \(.status)"')" \
+         "show=$("${E[@]}" "$T/ah" --json session show "$SID" | jq -r '"\(.agent.model) \(.status)"')"
+    sleep 2
+  done
+  #+end_src
+
+  Every poll on the =fix-acp-direct-socket= tree prints the line quoted under
+  Observed. The same split shows with an already-running daemon.
+  =launcher_acp_recorded_route::wait_for_session_model= reads the list row for
+  this reason and documents the gap.
+
+* Suggested direction
+
+  When the daemon cannot apply =model_selected= because the session row does not exist
+  yet, keep the event and apply it when the row is created. Another option is to have
+  the row's creation read the latest =model_selected= from the session's event history.
+  Either way, the regression cell should assert =ah session show=, not only the list row.
+
+* Related
+
+  - =issues/2026-10-17-a-local-task-create-never-records-the-model-its-acp-agent-selected.org=

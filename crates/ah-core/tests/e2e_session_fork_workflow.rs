@@ -551,7 +551,7 @@ fn create_test_forker(
 /// 1. Create timeline with multiple events
 /// 2. Fork at event 4 (after Edit, before second Write)
 /// 3. Verify trimmed session contains events 0-3 only
-/// 4. Verify injected message is appended
+/// 4. Verify the injected message is the launch prompt, not a turn in the file
 /// 5. Verify launch config is correct
 #[tokio::test]
 async fn e2e_session_fork_workflow_middle_boundary() {
@@ -586,19 +586,22 @@ async fn e2e_session_fork_workflow_middle_boundary() {
     assert_eq!(generate_calls.len(), 1, "Should call generate once");
     assert_eq!(generate_calls[0], 4, "Should generate with 4 events");
 
-    // Verify inject was called with correct message
+    // The resumed agent is launched with the injected message as its prompt,
+    // so the message is not also a turn in the session file.
     let inject_calls = writer.get_inject_calls();
-    assert_eq!(inject_calls.len(), 1, "Should call inject once");
-    assert_eq!(
-        inject_calls[0], injected_message,
-        "Should inject the message"
+    assert!(
+        inject_calls.is_empty(),
+        "the pending turn is not injected: {inject_calls:?}"
     );
-
-    // Verify message appears in content
     let content_str = forked.session_content.as_str().expect("Content should be valid UTF-8");
     assert!(
-        content_str.contains(injected_message),
-        "Content should contain injected message"
+        !content_str.contains(injected_message),
+        "the session file must not carry the pending turn"
+    );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(injected_message),
+        "the injected message is the launch prompt"
     );
 
     // Verify launch config
@@ -629,8 +632,8 @@ async fn e2e_session_fork_workflow_middle_boundary() {
 
 /// Test 2: Fork at first event boundary (index 0).
 ///
-/// Verifies forking at the very beginning produces a minimal session with
-/// only the injected message.
+/// Verifies forking at the very beginning produces an empty session, resumed
+/// with the injected message as its launch prompt.
 #[tokio::test]
 async fn e2e_session_fork_workflow_first_boundary() {
     let (_temp_dir, workspace_path) = create_test_workspace();
@@ -658,11 +661,22 @@ async fn e2e_session_fork_workflow_first_boundary() {
     let generate_calls = writer.get_generate_calls();
     assert_eq!(generate_calls[0], 0, "Should generate with 0 events");
 
-    // Content should still have the injected message
+    // The injected message is the launch prompt, not a turn in the file.
     let content_str = forked.session_content.as_str().unwrap();
     assert!(
-        content_str.contains("Start fresh."),
-        "Should contain injected message"
+        !content_str.contains("Start fresh."),
+        "the session file must not carry the pending turn"
+    );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some("Start fresh.")
+    );
+    // An empty session cannot be resumed (`claude --resume` of an empty
+    // transcript finds no conversation), so the agent is launched fresh with
+    // the turn as its prompt.
+    assert!(
+        !forked.launch_config.resume_mode,
+        "a fork with no history is launched fresh"
     );
 }
 
@@ -1029,7 +1043,9 @@ async fn e2e_session_fork_workflow_error_snapshot_provider() {
 
 /// Test 11: Message injection with special characters.
 ///
-/// Verifies message injection handles special characters correctly.
+/// Verifies message injection handles special characters correctly. The
+/// message is an earlier queued turn, which is injected into the session file
+/// (the last queued turn is the launch prompt), and both survive verbatim.
 #[tokio::test]
 async fn e2e_session_fork_workflow_special_characters_in_message() {
     let (_temp_dir, workspace_path) = create_test_workspace();
@@ -1044,11 +1060,11 @@ async fn e2e_session_fork_workflow_special_characters_in_message() {
     let special_message = "Please fix the \"bug\" in file.rs:\n\t- Line 42: 'foo' != \"bar\"\n\t- Use `cargo test` to verify";
 
     let forked = forker
-        .fork_session(
+        .fork_session_with_messages(
             &snapshot,
             &timeline,
             2,
-            special_message,
+            &[special_message.to_string(), special_message.to_string()],
             AgentType::MockAgent,
         )
         .await
@@ -1060,11 +1076,16 @@ async fn e2e_session_fork_workflow_special_characters_in_message() {
         content_str.contains("bug") && content_str.contains("cargo test"),
         "Content should contain the message (possibly escaped)"
     );
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(special_message),
+        "the launch prompt carries the message verbatim"
+    );
 }
 
 /// Test 12: Message injection with empty string.
 ///
-/// Verifies message injection handles empty messages.
+/// Verifies an empty message is neither injected nor used as a launch prompt.
 #[tokio::test]
 async fn e2e_session_fork_workflow_empty_message() {
     let (_temp_dir, workspace_path) = create_test_workspace();
@@ -1080,9 +1101,11 @@ async fn e2e_session_fork_workflow_empty_message() {
         .await
         .expect("Fork with empty message should succeed");
 
-    // Verify inject was called with empty string
+    // The message is the pending turn, so nothing is injected, and an empty
+    // turn launches the resumed agent without a prompt.
     let inject_calls = writer.get_inject_calls();
-    assert_eq!(inject_calls[0], "", "Should inject empty message");
+    assert!(inject_calls.is_empty(), "{inject_calls:?}");
+    assert_eq!(forked.launch_config.launch_prompt(), None);
 
     // Session content should still be valid
     assert!(forked.session_content.verify_checksum());
@@ -1605,12 +1628,14 @@ async fn e2e_session_fork_workflow_unicode_message() {
     let unicode_message =
         "Please fix the bug in \u{1F4C1} main.rs: \u{2714} Check \u{00E9}ncoding \u{4E2D}\u{6587}";
 
+    // The message is an earlier queued turn (injected into the file) and the
+    // last one (the launch prompt).
     let forked = forker
-        .fork_session(
+        .fork_session_with_messages(
             &snapshot,
             &timeline,
             2,
-            unicode_message,
+            &[unicode_message.to_string(), unicode_message.to_string()],
             AgentType::MockAgent,
         )
         .await
@@ -1618,7 +1643,12 @@ async fn e2e_session_fork_workflow_unicode_message() {
 
     // Verify inject was called with the message
     let inject_calls = writer.get_inject_calls();
-    assert_eq!(inject_calls[0], unicode_message, "Should preserve Unicode");
+    assert_eq!(inject_calls, [unicode_message], "Should preserve Unicode");
+    assert_eq!(
+        forked.launch_config.launch_prompt().as_deref(),
+        Some(unicode_message),
+        "Should preserve Unicode in the launch prompt"
+    );
 
     // Content should be valid UTF-8
     let content_str = forked.session_content.as_str();

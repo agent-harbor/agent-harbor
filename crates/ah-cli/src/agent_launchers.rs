@@ -2343,6 +2343,7 @@ impl AgentLaunch {
             session_id: Some(session_id),
             agent_software: Some(agent.cli_arg().to_string()),
             agent_model,
+            process_timeouts_mode: None,
             rows: None,
             headless,
             overlay_key: 2,
@@ -2389,6 +2390,7 @@ impl AgentLaunch {
             &crate::live_anti_halting::settings_for(
                 record_args.repo.as_deref().map(std::path::Path::new),
             ),
+            record_args.agent_software.as_deref(),
         )
         .await
         .map(Box::new);

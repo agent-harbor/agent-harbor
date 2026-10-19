@@ -1047,6 +1047,10 @@ fn envelope_launch(
 #[derive(Debug)]
 struct ResumedLaunchInputs {
     agent_type: String,
+    /// The launch prompt: the turn a resumed agent takes, or the replayed
+    /// turns of a replay restore (`AgentLaunchConfig::launch_prompt`); empty
+    /// when there is nothing to deliver.
+    prompt: String,
     env_vars: Vec<(String, String)>,
     env_remove: Vec<String>,
     extra_cli_args: Vec<String>,
@@ -1266,19 +1270,59 @@ fn resumed_agent_cli_name(agent_type: &AgentType) -> anyhow::Result<&str> {
     }
 }
 
+/// The environment of a resumed launch: the agent's own resume environment
+/// (`AgentLaunchConfig::env_vars`) applied over `env_vars`.
+///
+/// `HOME` is left as it is. The launcher runs the agent in its own home (the
+/// AH-managed agent home, or the caller's with `--home-isolation host`), where
+/// its configuration and credentials are, and carries the seeded session
+/// there (`--resume-session-file`, [`resumed_agent_cli_args`]); a `HOME`
+/// pointed at the workspace would cost the agent its authentication.
+fn apply_resume_launch_env(
+    env_vars: &mut Vec<(String, String)>,
+    config: &ah_core::AgentLaunchConfig,
+) {
+    env_vars.retain(|(key, _)| !config.env_vars.iter().any(|(k, _)| k == key));
+    env_vars.extend(config.env_vars.iter().cloned());
+}
+
+/// Turn a session branch child's first launch into a resumed one
+/// (`crate::branch_resume`): the resume environment, the seeded session the
+/// launcher carries, and the agent-native resume arguments after a `--` that
+/// must end the launcher's options, so it is appended last.
+fn append_branch_resume_launch(
+    env_vars: &mut Vec<(String, String)>,
+    extra_cli_args: &mut Vec<String>,
+    resume: &ah_core::AgentLaunchConfig,
+) {
+    apply_resume_launch_env(env_vars, resume);
+    extra_cli_args.extend(resumed_agent_cli_args(resume));
+}
+
+/// The launcher arguments that resume `config`'s session: the seeded session
+/// file (`--resume-session-file`), which the launcher carries into the home and
+/// working directory it runs the agent with before the agent starts, then a
+/// `--` and the agent-native resume arguments (without `--cwd`: the launch's
+/// own working directory is the fork's).
 fn resumed_agent_cli_args(config: &ah_core::AgentLaunchConfig) -> Vec<String> {
     let args = config.to_cli_args();
-    let mut native = Vec::with_capacity(args.len() + 1);
-    native.push("--".to_string());
+    let mut launcher = Vec::with_capacity(args.len() + 3);
+    if config.resume_mode {
+        if let Some(session_file) = &config.session_file_path {
+            launcher.push("--resume-session-file".to_string());
+            launcher.push(session_file.to_string_lossy().into_owned());
+        }
+    }
+    launcher.push("--".to_string());
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         if arg == "--cwd" {
             let _ = args.next();
             continue;
         }
-        native.push(arg);
+        launcher.push(arg);
     }
-    native
+    launcher
 }
 
 fn grok_max_turns_setting(session: &Session) -> Option<u64> {
@@ -3400,19 +3444,36 @@ impl TaskExecutor {
             })?;
 
         let mut env_vars = self.agent_env_overrides.clone();
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.extend(launch_config.env_vars.clone());
-        env_vars.retain(|(key, _)| key != "HOME");
-        env_vars.push((
-            "HOME".to_string(),
-            launch_config.workspace_path.to_string_lossy().into_owned(),
-        ));
+        apply_resume_launch_env(&mut env_vars, launch_config);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
         let mut extra_cli_args = envelope.args;
+        // The relaunch runs in the session's own output mode: a session first
+        // launched `--non-interactive` takes the pending turn and exits, as its
+        // first launch did. A relaunch with no turn to deliver has nothing to
+        // run non-interactively (`codex exec resume`, `claude -p --resume` and
+        // `opencode run --session` refuse to start without a prompt), so it
+        // opens the session interactively and waits for input, which later
+        // deliveries reach over its terminal.
+        let mut prompt = launch_config.launch_prompt();
+        if session.non_interactive() && prompt.is_some() {
+            extra_cli_args.push("--non-interactive".to_string());
+        }
+        // A prompt too large to be one argv element travels as a file, as on a
+        // first launch (`start_task_inner`).
+        if let Some(prompt_file) = large_prompt_file(
+            session.session.agent.agent.software.has_direct_launcher(),
+            &rest_child_socket_dir(session_id),
+            prompt.as_deref().unwrap_or_default(),
+        )? {
+            extra_cli_args.push("--prompt-file".to_string());
+            extra_cli_args.push(prompt_file.to_string_lossy().into_owned());
+            prompt = None;
+        }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
+            prompt: prompt.unwrap_or_default(),
             agent_type,
             env_vars,
             env_remove: envelope.env_remove,
@@ -3435,6 +3496,7 @@ impl TaskExecutor {
         // nothing.
         let ResumedLaunchInputs {
             agent_type,
+            prompt,
             env_vars,
             env_remove,
             extra_cli_args,
@@ -3453,18 +3515,18 @@ impl TaskExecutor {
             .await
             .insert(session_id.to_string(), session_socket_path.clone());
 
-        // A resumed agent continues its restored session and gets no initial
-        // prompt. An agent that cannot resume is restored by prompt replay
-        // (`ah_core::agent_restore_support`): it starts fresh with the replayed
-        // turns as its initial prompt.
-        let replay_prompt = launch_config.replay_prompt().unwrap_or_default();
+        // A resumed agent continues its restored session and takes the pending
+        // queued turn as its initial prompt (the earlier queued turns are in
+        // the restored session). An agent that cannot resume is restored by
+        // prompt replay (`ah_core::agent_restore_support`): it starts fresh
+        // with the replayed turns as its initial prompt.
         let handle = match self
             .agent_executor
             .spawn_agent_process_with_env_scrubbed(
                 session_id,
                 &agent_type,
                 "",
-                &replay_prompt,
+                &prompt,
                 WorkingCopyMode::InPlace,
                 Some(&launch_config.workspace_path),
                 None,
@@ -3883,15 +3945,20 @@ impl TaskExecutor {
 
     /// EX13/EX14: consume a session's structured `ExtrasRequest` into the
     /// provisioned workspace, reusing the shared server consumption seam
-    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a failure
-    /// is logged and never fails the task (no credentials are injected here).
+    /// ([`crate::extras_consume::consume_task_extras`]). Best-effort — a
+    /// materialization failure is logged and never fails the task (no
+    /// credentials are injected here) — with one exception: an Extension set
+    /// that fails the **final enablement-resolution step** is a configuration
+    /// error that refuses the session's launch (`specs/Extensions.md`
+    /// §"Slots"; Enabled-Practices EP1), returned as `Err` with the explained
+    /// failure.
     async fn consume_task_extras(
         &self,
         session_id: &str,
         internal_session: &crate::models::InternalSession,
         provisioned_workspace: Option<&std::path::Path>,
         request: &ah_rest_api_contract::ExtrasRequest,
-    ) {
+    ) -> Result<()> {
         let workspace_root: PathBuf = provisioned_workspace
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from(&internal_session.session.workspace.mount_path));
@@ -3910,6 +3977,7 @@ impl TaskExecutor {
                 org_id: org_id.clone(),
                 team_id: None,
                 workspace_uid: None,
+                repo_key: None,
             },
             Err(error) => {
                 warn!(
@@ -3922,12 +3990,19 @@ impl TaskExecutor {
                     org_id: org_id.clone(),
                     team_id: None,
                     workspace_uid: None,
+                    repo_key: None,
                 }
             }
         };
         let agent = internal_session.session.agent.agent.software;
         let version = agent.extra_translation_capability().verified_version.to_string();
-        let store = ah_extras::store::DirExtraStore::new(ah_extras::store::extras_store_roots());
+        // The installed Extensions with the built-ins of the server's ah-lib
+        // (packaged or embedded) beneath them: built-ins are installed by
+        // default and contribute their default enablement (Enabled-Practices
+        // EP1).
+        let store = ah_extras::builtin::InstalledWithBuiltins::with_default_ah_lib(
+            ah_extras::store::extras_store_roots(),
+        );
         // EX9: consult the INJECTED entitlement source. Production wires the real
         // platform HTTP client (`with_entitlement_source`); a paid Extra is
         // materialized only when the org positively holds the SKU and refused
@@ -3938,7 +4013,7 @@ impl TaskExecutor {
         // reference is left in place (never a plaintext secret) and resolution is
         // deferred to launch-time credential injection on the executor host,
         // where the daemon-synced team vault lives. See `SecretRefResolver`.
-        match crate::extras_consume::consume_task_extras(
+        match crate::extras_consume::consume_task_extras_with_builtins(
             &self.db,
             &scope,
             request,
@@ -3968,14 +4043,18 @@ impl TaskExecutor {
                 );
             }
             Ok(None) => {}
+            Err(err) if crate::extras_consume::is_enablement_refusal(&err) => {
+                return Err(err.context(format!("refusing to launch session {session_id}")));
+            }
             Err(err) => {
                 warn!(
                     session_id = %session_id,
-                    error = %err,
+                    error = %format!("{err:#}"),
                     "Failed to consume structured ExtrasRequest for task; continuing without Extras"
                 );
             }
         }
+        Ok(())
     }
 
     /// Read what `session`'s task contributes to its launch: the plan its
@@ -4651,21 +4730,48 @@ impl TaskExecutor {
 
         // EX13/EX14: CONSUME the structured `ExtrasRequest` the task-creation seam
         // stashed for this session — resolve the effective session-affecting set
-        // via the SHARED EX12 resolver over the org's merged `extras` fragment +
+        // via the SHARED EX12 resolver over the org's merged `extensions` fragment +
         // the request's `with`/`without`, thread the per-task `options` into
         // materialization, and materialize the per-role sets — into the provisioned
         // workspace. Best-effort: a resolution/materialization hiccup is logged, not
         // fatal (no credentials are injected on this path, so a failure only omits
-        // skill/MCP artifacts). A disabled `affects_sessions = true` Extra is
+        // skill/MCP artifacts), except a set the final enablement step refuses,
+        // which refuses the launch. A disabled `affects_sessions = true` Extra is
         // excluded by the resolver (EX16 fail-safe).
         if let Some(extras_request) = crate::extras_consume::take_task_extras(session_id) {
-            self.consume_task_extras(
-                session_id,
-                &internal_session,
-                provisioned_workspace.as_deref(),
-                &extras_request,
-            )
-            .await;
+            if let Err(error) = self
+                .consume_task_extras(
+                    session_id,
+                    &internal_session,
+                    provisioned_workspace.as_deref(),
+                    &extras_request,
+                )
+                .await
+            {
+                // The final enablement step refused the task's Extensions: the
+                // agent does not start, and the session's own record says why.
+                // `start_task` releases the workspace provisioned above.
+                error!(session_id = %session_id, error = %format!("{error:#}"), "refusing to launch");
+                let _ = self
+                    .session_store
+                    .add_session_event(
+                        session_id,
+                        SessionEvent::error(
+                            format!("{error:#}"),
+                            chrono::Utc::now().timestamp_millis() as u64,
+                        ),
+                    )
+                    .await;
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
         }
 
         // Emit workspace ready event after successful provisioning.
@@ -4721,6 +4827,27 @@ impl TaskExecutor {
             .await?;
             return Err(error);
         }
+
+        // A session branch's child resumes the native session its branch
+        // seeded in its workspace (`crate::branch_resume`). A record that
+        // cannot be honoured fails the launch: launching the child fresh would
+        // silently drop the history it was branched to continue.
+        let branch_resume = match crate::branch_resume::resume_launch_for(&internal_session.session)
+        {
+            Ok(resume) => resume,
+            Err(reason) => {
+                let error = anyhow::anyhow!("refusing to launch session {session_id}: {reason}");
+                self.fail_task_start_after_workspace_error(
+                    session_id,
+                    &mut internal_session,
+                    &working_copy_mode_str,
+                    false,
+                    &error,
+                )
+                .await?;
+                return Err(error);
+            }
+        };
 
         // Stopped or cancelled while it was provisioning: the workspace is
         // released (its cleanup is registered above) and nothing starts.
@@ -5164,6 +5291,21 @@ impl TaskExecutor {
                 }
                 None => task_prompt.clone(),
             };
+
+        // The resumed branch child runs exactly as a resumed dormant session
+        // does (`resumed_launch_inputs`): in its own agent home, into which
+        // the launcher carries the session the forker wrote in its workspace
+        // (`--resume-session-file`), with the agent-native resume arguments
+        // after the `--` that ends the launcher's options. Its task prompt — the injected message
+        // — is the turn it takes after resuming.
+        if let Some(resume) = branch_resume.as_ref() {
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, resume);
+            info!(
+                session_id = %session_id,
+                session_file = %resume.session_file_path.as_deref().unwrap_or(Path::new("")).display(),
+                "Launching session branch child in resume mode over its seeded native session"
+            );
+        }
 
         // A session launched under its task's launch envelope gets its OWN
         // agent's credentials and no others (`envelope_launch`).
@@ -10658,11 +10800,20 @@ mod tests {
         let args = resumed_agent_cli_args(&config);
         std::fs::write(&log, format!("agent=codex args={args:?}\n")).expect("write test log");
         assert_eq!(resumed_agent_cli_name(&config.agent_type).unwrap(), "codex");
-        // `codex resume <uuid>`, after the `--` that hands the rest of the
-        // command line to the native agent: the exact regenerated thread.
+        // The seeded rollout, for the launcher to carry into the CODEX_HOME
+        // Codex runs with, then `codex resume <uuid>` after the `--` that
+        // hands the rest of the command line to the native agent: the exact
+        // regenerated thread.
         assert_eq!(
-            args[..3],
+            args[..5],
             [
+                "--resume-session-file".to_string(),
+                config
+                    .session_file_path
+                    .as_ref()
+                    .expect("session file")
+                    .to_string_lossy()
+                    .into_owned(),
                 "--".to_string(),
                 "resume".to_string(),
                 thread_id.to_string()
@@ -14626,6 +14777,263 @@ mod tests {
         assert_eq!(inputs.extra_cli_args, resumed_agent_cli_args(&config));
         assert!(inputs.env_remove.is_empty());
         Ok(())
+    }
+
+    /// What [`parse_codex_launch`] reads back from a launch command line.
+    struct ParsedCodexLaunch {
+        prompt: Option<String>,
+        prompt_file: Option<PathBuf>,
+        non_interactive: bool,
+        resume_session_file: Option<PathBuf>,
+        native: Vec<String>,
+    }
+
+    /// The direct-launcher command line the executor runs a relaunch with
+    /// (`AgentExecutor::get_agent_command` for an in-place launch: the
+    /// launcher, its baseline flags, the positional prompt, the workspace),
+    /// followed by `extra_cli_args`, parsed by the real `ah` CLI. Returns the
+    /// launcher's prompt, its `--prompt-file`, whether it is non-interactive,
+    /// and the arguments it hands the native agent.
+    fn parse_codex_launch(
+        prompt: &str,
+        extra_cli_args: &[String],
+    ) -> anyhow::Result<ParsedCodexLaunch> {
+        let mut argv = vec![
+            "ah".to_string(),
+            "codex".to_string(),
+            "--no-record".to_string(),
+            "--no-sandbox".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+        ];
+        // An empty prompt is left out (`AgentExecutor::get_agent_command`).
+        if !prompt.is_empty() {
+            argv.push(prompt.to_string());
+        }
+        argv.extend(["--cwd".to_string(), "/workspace/resumed".to_string()]);
+        argv.extend(extra_cli_args.iter().cloned());
+        let parsed = ah_cli::Cli::try_parse_from(&argv)
+            .map_err(|error| anyhow::anyhow!("{argv:?} is refused: {error}"))?;
+        let Some(ah_cli::Commands::Codex(args)) = parsed.command else {
+            anyhow::bail!("{argv:?} is not a codex launch");
+        };
+        Ok(ParsedCodexLaunch {
+            prompt: args.prompt,
+            prompt_file: args.prompt_file,
+            non_interactive: args.common.non_interactive,
+            resume_session_file: args.common.resume_session_file,
+            native: args.extra_args,
+        })
+    }
+
+    /// A relaunch delivers the pending queued turn as its prompt, in the
+    /// session's own output mode: a non-interactive session takes the turn
+    /// and exits as its first launch did (`codex exec resume <uuid> -` with
+    /// the prompt on stdin), an interactive one opens the session with the
+    /// turn submitted. A relaunch with no turn opens the session
+    /// interactively (a non-interactive resume without a prompt refuses to
+    /// start). A turn too large for one argv element travels as a file.
+    #[tokio::test]
+    async fn a_relaunch_delivers_the_pending_turn_in_the_sessions_output_mode() -> anyhow::Result<()>
+    {
+        let mut log = crate::sub_session_workspace::tests::TestLog::new("relaunch-pending-turn");
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let mut sessions = Vec::new();
+        for non_interactive in [true, false] {
+            let id = store.create_session(&make_request()).await?.pop().expect("session");
+            let mut internal = store.get_session(&id).await?.expect("session");
+            internal.output = Some(ah_rest_api_contract::OutputConfig {
+                non_interactive,
+                ..ah_rest_api_contract::OutputConfig::default()
+            });
+            store.update_session(&id, &internal).await?;
+            assert_eq!(
+                store.get_session(&id).await?.expect("session").non_interactive(),
+                non_interactive
+            );
+            sessions.push((id, non_interactive));
+        }
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+        let resumed = |pending_turn: Option<&str>| {
+            let mut config = ah_core::AgentLaunchConfig::for_resumed_fork(
+                AgentType::Codex,
+                "/workspace/resumed".into(),
+                "/workspace/resumed/.codex/sessions/rollout-thread.jsonl".into(),
+                Some("0199f1c2-0000-7000-8000-000000000001".to_string()),
+            );
+            config.pending_turn = pending_turn.map(str::to_string);
+            config
+        };
+        let native = vec![
+            "resume".to_string(),
+            "0199f1c2-0000-7000-8000-000000000001".to_string(),
+        ];
+        let seeded = PathBuf::from("/workspace/resumed/.codex/sessions/rollout-thread.jsonl");
+
+        for (session_id, non_interactive) in &sessions {
+            let config = resumed(Some("the queued turn"));
+            let inputs = executor.resumed_launch_inputs(session_id, &config).await?;
+            log.record(format!("non_interactive={non_interactive}: {inputs:?}"));
+            assert_eq!(inputs.prompt, "the queued turn");
+            let parsed = parse_codex_launch(&inputs.prompt, &inputs.extra_cli_args)?;
+            assert_eq!(parsed.prompt.as_deref(), Some("the queued turn"));
+            assert_eq!(parsed.prompt_file, None);
+            assert_eq!(parsed.non_interactive, *non_interactive);
+            assert_eq!(parsed.resume_session_file, Some(seeded.clone()));
+            assert_eq!(parsed.native, native);
+
+            let inputs = executor.resumed_launch_inputs(session_id, &resumed(None)).await?;
+            log.record(format!(
+                "no turn, non_interactive={non_interactive}: {inputs:?}"
+            ));
+            assert_eq!(inputs.prompt, "");
+            assert!(
+                !inputs.extra_cli_args.iter().any(|arg| arg == "--non-interactive"),
+                "a relaunch with nothing to deliver opens the session: {inputs:?}"
+            );
+            assert_eq!(
+                inputs.extra_cli_args,
+                resumed_agent_cli_args(&resumed(None))
+            );
+        }
+
+        let (session_id, _) = &sessions[0];
+        let large = "x".repeat(PROMPT_ARGV_LIMIT_BYTES + 1);
+        let inputs = executor.resumed_launch_inputs(session_id, &resumed(Some(&large))).await?;
+        assert_eq!(inputs.prompt, "");
+        let parsed = parse_codex_launch(&inputs.prompt, &inputs.extra_cli_args)?;
+        assert_eq!(parsed.prompt, None);
+        let prompt_file = parsed.prompt_file.expect("a large turn travels as a file");
+        assert_eq!(std::fs::read_to_string(&prompt_file)?, large);
+        assert!(parsed.non_interactive);
+        assert_eq!(parsed.native, native);
+        let _ = std::fs::remove_file(&prompt_file);
+        Ok(())
+    }
+
+    /// A session branch's child is launched in resume mode over the session
+    /// its branch seeded: its first launch names the seeded session for the
+    /// launcher to carry (`--resume-session-file`) and gains the native resume
+    /// arguments after the `--` that ends the launcher's options, appended
+    /// after every launcher flag the launch built, and its task prompt (the
+    /// injected message) stays the launch prompt. Its environment is the
+    /// launch's own: `HOME` and the agent's home variables are not pointed at
+    /// the workspace, so the launcher runs the agent where its credentials
+    /// are.
+    #[test]
+    fn a_branch_child_launch_resumes_its_seeded_session() -> anyhow::Result<()> {
+        let rollout = "/workspace/branch/.codex/sessions/rollout-thread.jsonl";
+        let resume = ah_core::AgentLaunchConfig::for_resumed_fork(
+            AgentType::Codex,
+            "/workspace/branch".into(),
+            rollout.into(),
+            Some("0199f1c2-0000-7000-8000-000000000002".to_string()),
+        );
+        let operator_env = vec![
+            ("HOME".to_string(), "/home/operator".to_string()),
+            (
+                "CODEX_HOME".to_string(),
+                "/home/operator/.codex".to_string(),
+            ),
+            ("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()),
+        ];
+        let mut env_vars = operator_env.clone();
+        let mut extra_cli_args = vec![
+            "--non-interactive".to_string(),
+            "--fs-snapshots".to_string(),
+            "disable".to_string(),
+        ];
+
+        append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+
+        assert_eq!(
+            env_vars, operator_env,
+            "the launch environment is unchanged"
+        );
+        let parsed = parse_codex_launch("continue from the branch", &extra_cli_args)?;
+        assert_eq!(parsed.prompt.as_deref(), Some("continue from the branch"));
+        assert!(parsed.non_interactive);
+        assert_eq!(parsed.resume_session_file, Some(PathBuf::from(rollout)));
+        assert_eq!(
+            parsed.native,
+            ["resume", "0199f1c2-0000-7000-8000-000000000002"].map(str::to_string)
+        );
+        Ok(())
+    }
+
+    /// Every resumable agent's resumed launch keeps `HOME` and names its
+    /// seeded session for the launcher; none of them points an agent home
+    /// variable (`HOME`, `USERPROFILE`, `CODEX_HOME`, `GROK_HOME`,
+    /// `CLAUDE_CONFIG_DIR`, the XDG directories) at the workspace.
+    #[test]
+    fn resumed_launches_keep_home_and_name_the_seeded_session() {
+        for (agent, session_file, id) in [
+            (
+                AgentType::ClaudeCode,
+                "/ws/.claude/projects/-ws/0b5c3f2e-6a1d-4c2b-9f8e-3d7a1e5b9c40.jsonl",
+                Some("0b5c3f2e-6a1d-4c2b-9f8e-3d7a1e5b9c40"),
+            ),
+            (
+                AgentType::Codex,
+                "/ws/.codex/sessions/2026/10/18/rollout-x-0199f1c2-0000-7000-8000-000000000002.jsonl",
+                Some("0199f1c2-0000-7000-8000-000000000002"),
+            ),
+            (
+                AgentType::Gemini,
+                "/ws/.gemini/tmp/ws/chats/session-2026-10-18T10-00-abcdef12.jsonl",
+                Some("abcdef12-0000-4000-8000-000000000000"),
+            ),
+            (
+                AgentType::Qwen,
+                "/ws/.qwen/projects/-ws/chats/abc.jsonl",
+                Some("abc"),
+            ),
+            (
+                AgentType::Grok,
+                "/ws/.grok/sessions/%2Fws/0199f1c2/chat_history.jsonl",
+                Some("0199f1c2"),
+            ),
+            (
+                AgentType::OpenCode,
+                "/ws/.local/share/opencode/opencode.db",
+                Some("ses_abc"),
+            ),
+            (
+                AgentType::Goose,
+                "/ws/.local/share/goose/sessions/sessions.db",
+                Some("20261018_1000000001"),
+            ),
+        ] {
+            let resume = ah_core::AgentLaunchConfig::for_resumed_fork(
+                agent.clone(),
+                "/ws".into(),
+                session_file.into(),
+                id.map(str::to_string),
+            );
+            let mut env_vars = vec![("HOME".to_string(), "/home/operator".to_string())];
+            let mut extra_cli_args = Vec::new();
+            append_branch_resume_launch(&mut env_vars, &mut extra_cli_args, &resume);
+            assert_eq!(
+                env_vars,
+                [("HOME".to_string(), "/home/operator".to_string())],
+                "{agent:?}"
+            );
+            let separator = extra_cli_args.iter().position(|arg| arg == "--").expect("--");
+            assert_eq!(
+                extra_cli_args[..separator],
+                [
+                    "--resume-session-file".to_string(),
+                    session_file.to_string()
+                ],
+                "{agent:?}"
+            );
+            assert_eq!(
+                extra_cli_args[separator + 1..],
+                resume.to_cli_args()[..extra_cli_args.len() - separator - 1],
+                "{agent:?}: the native resume arguments follow"
+            );
+        }
     }
 
     fn make_request() -> CreateTaskRequest {

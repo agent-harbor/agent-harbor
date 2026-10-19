@@ -1,0 +1,289 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The remote LLM proxy store (`llm_proxy_tokens`, `llm_proxy_revoked_devices`,
+//! `llm_proxy_registrations`; `specs/Remote-LLM-Proxy.md`, milestone M3).
+//!
+//! # Mocks
+//!
+//! None. Every check runs against the real migrated schema, on a SQLite file
+//! and on PostgreSQL. PostgreSQL is mandatory (`DATABASE_URL`, provided by the
+//! ephemeral cluster of `scripts/with-ephemeral-postgres.sh`): its absence
+//! fails the test rather than skipping half of it. Each run uses fresh
+//! organization and device ids, so tests sharing the cluster's database never
+//! see each other's rows.
+
+#[path = "support/test_log.rs"]
+mod test_log;
+
+use ah_local_db::{
+    Database, DeviceTokenRefusal, LlmProxyStore, NewProxyToken, PoolConfig, PostgresConfig,
+    ProxyRegistrationRow, ProxyTokenFilter, ProxyTokenKind, SslMode,
+};
+use test_log::TestLog;
+
+fn fresh(prefix: &str) -> String {
+    format!("{prefix}-{}", uuid::Uuid::new_v4().simple())
+}
+
+fn digest(seed: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(seed.as_bytes()))
+}
+
+async fn open_postgres() -> Database {
+    let url = std::env::var("DATABASE_URL").expect(
+        "DATABASE_URL must name the ephemeral PostgreSQL the test recipes provide; \
+         refusing a vacuous pass",
+    );
+    assert!(
+        url.starts_with("postgres"),
+        "DATABASE_URL must be PostgreSQL, got {url}"
+    );
+    let config = PostgresConfig {
+        pool: PoolConfig {
+            min_connections: 1,
+            max_connections: 4,
+            connect_timeout: 10,
+            ..Default::default()
+        },
+        ssl_mode: SslMode::Prefer,
+        require_ssl: false,
+        ..Default::default()
+    };
+    Database::open_postgres(&url, &config)
+        .await
+        .expect("postgres opens and migrates")
+}
+
+fn device_token<'a>(
+    id: &'a str,
+    org: &'a str,
+    sha: &'a str,
+    device: &'a str,
+    now: i64,
+) -> NewProxyToken<'a> {
+    NewProxyToken {
+        token_id: id,
+        org_id: org,
+        kind: ProxyTokenKind::Device,
+        token_sha256: sha,
+        device_id: Some(device),
+        label: Some("laptop"),
+        user_id: Some("user-1"),
+        created_at: now,
+        expires_at: Some(now + 60_000),
+    }
+}
+
+/// Tokens, device revocation and the registration, with tenant scoping.
+async fn exercise(log: &mut TestLog, db: &Database) {
+    let store = LlmProxyStore::new(db.pool());
+    let (org, other_org) = (fresh("org"), fresh("org"));
+    let (device_a, device_b) = (fresh("dev"), fresh("dev"));
+    let now = 1_000_000;
+
+    let (id_a, sha_a) = (fresh("tok"), digest(&fresh("a")));
+    store
+        .insert_device_token(&device_token(&id_a, &org, &sha_a, &device_a, now))
+        .await
+        .expect("insert")
+        .expect("device A is not revoked");
+    let (id_b, sha_b) = (fresh("tok"), digest(&fresh("b")));
+    store
+        .insert_device_token(&device_token(&id_b, &org, &sha_b, &device_b, now))
+        .await
+        .expect("insert")
+        .expect("device B is not revoked");
+    let (id_s, sha_s) = (fresh("tok"), digest(&fresh("s")));
+    store
+        .insert_service_token(&NewProxyToken {
+            token_id: &id_s,
+            org_id: &org,
+            kind: ProxyTokenKind::Service,
+            token_sha256: &sha_s,
+            device_id: None,
+            label: Some("proxy"),
+            user_id: None,
+            created_at: now,
+            expires_at: None,
+        })
+        .await
+        .expect("insert service token");
+
+    // Lookup by digest, with the activity rule.
+    let a = store.lookup(&sha_a).await.expect("lookup").expect("found");
+    assert_eq!(a.token_id, id_a);
+    assert_eq!(a.device_id.as_deref(), Some(device_a.as_str()));
+    assert!(a.is_active_at(now + 1));
+    assert!(!a.is_active_at(now + 60_000), "expired at its expiry");
+    assert!(store.lookup(&digest("nobody")).await.expect("lookup").is_none());
+
+    // Tenant scoping: another organization sees nothing.
+    assert!(store.get_token(&other_org, &id_a).await.expect("get").is_none());
+    assert!(
+        store
+            .list_tokens(&other_org, ProxyTokenFilter::default())
+            .await
+            .expect("list")
+            .is_empty()
+    );
+    assert!(!store.revoke_token(&other_org, &id_a, now, "x").await.expect("revoke"));
+    assert_eq!(
+        store
+            .revoke_device(&other_org, &device_a, now, None, None)
+            .await
+            .expect("revoke"),
+        0
+    );
+    assert!(store.lookup(&sha_a).await.unwrap().unwrap().is_active_at(now + 1));
+    assert!(store.allow_device(&other_org, &device_a).await.expect("allow"));
+
+    // Filters.
+    let devices = store
+        .list_tokens(
+            &org,
+            ProxyTokenFilter {
+                kind: Some(ProxyTokenKind::Device),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list");
+    assert_eq!(devices.len(), 2);
+    let only_a = store
+        .list_tokens(
+            &org,
+            ProxyTokenFilter {
+                device_id: Some(&device_a),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list");
+    assert_eq!(only_a.len(), 1);
+    assert_eq!(only_a[0].token_id, id_a);
+    log.record(format!("listed {} device tokens", devices.len()));
+
+    // Token revocation keeps the first revocation.
+    assert!(store.revoke_token(&org, &id_b, now + 5, "lost").await.expect("revoke"));
+    assert!(!store.revoke_token(&org, &id_b, now + 9, "again").await.expect("revoke"));
+    let b = store.get_token(&org, &id_b).await.expect("get").expect("found");
+    assert_eq!(b.revoked_at, Some(now + 5));
+    assert_eq!(b.revoked_reason.as_deref(), Some("lost"));
+    assert!(!b.is_active_at(now + 6));
+
+    // Device revocation revokes its tokens and refuses new ones until allowed.
+    assert_eq!(
+        store
+            .revoke_device(&org, &device_a, now + 10, Some("admin"), Some("stolen"))
+            .await
+            .expect("revoke device"),
+        1
+    );
+    let a = store.lookup(&sha_a).await.unwrap().unwrap();
+    assert!(a.device_revoked && a.revoked_at.is_some());
+    let record = store.revoked_device(&org, &device_a).await.expect("read").expect("record");
+    assert_eq!(record.revoked_at, now + 10);
+    assert_eq!(record.reason.as_deref(), Some("stolen"));
+    let (id_a2, sha_a2) = (fresh("tok"), digest(&fresh("a2")));
+    assert_eq!(
+        store
+            .insert_device_token(&device_token(&id_a2, &org, &sha_a2, &device_a, now + 20))
+            .await
+            .expect("insert"),
+        Err(DeviceTokenRefusal::DeviceRevoked)
+    );
+    assert!(
+        store.lookup(&sha_a2).await.expect("lookup").is_none(),
+        "nothing stored"
+    );
+    // The same device id in another organization is unaffected.
+    store
+        .insert_device_token(&device_token(
+            &id_a2,
+            &other_org,
+            &sha_a2,
+            &device_a,
+            now + 20,
+        ))
+        .await
+        .expect("insert")
+        .expect("another organization's device is not revoked");
+
+    assert!(store.allow_device(&org, &device_a).await.expect("allow"));
+    assert!(!store.allow_device(&org, &device_a).await.expect("allow again"));
+    let (id_a3, sha_a3) = (fresh("tok"), digest(&fresh("a3")));
+    store
+        .insert_device_token(&device_token(&id_a3, &org, &sha_a3, &device_a, now + 30))
+        .await
+        .expect("insert")
+        .expect("allowed again");
+    assert!(
+        !store.lookup(&sha_a).await.unwrap().unwrap().is_active_at(now + 31),
+        "allowing a device does not revive its revoked tokens"
+    );
+
+    // Constraints: one digest is one token, whatever its kind.
+    assert!(
+        store
+            .insert_service_token(&NewProxyToken {
+                token_id: &fresh("tok"),
+                org_id: &org,
+                kind: ProxyTokenKind::Service,
+                token_sha256: &sha_a3,
+                device_id: None,
+                label: None,
+                user_id: None,
+                created_at: now,
+                expires_at: None,
+            })
+            .await
+            .is_err(),
+        "a digest already stored is refused"
+    );
+
+    // Registration: per organization, replaced by a later push.
+    assert!(store.registration(&org).await.expect("read").is_none());
+    let mut registration = ProxyRegistrationRow {
+        org_id: org.clone(),
+        url: "https://proxy.example.com:18443".into(),
+        ca_sha256: digest("ca-1"),
+        not_after: "2036-10-17T00:00:00Z".into(),
+        rotated_at: "2026-10-17T10:00:00.123456789Z".into(),
+        name_constraints: r#"{"permitted_dns":["api.anthropic.com"]}"#.into(),
+        service_token_id: id_s.clone(),
+        updated_at: now,
+    };
+    store.upsert_registration(&registration).await.expect("push");
+    assert_eq!(
+        store.registration(&org).await.expect("read").as_ref(),
+        Some(&registration)
+    );
+    registration.ca_sha256 = digest("ca-2");
+    registration.rotated_at = "2026-10-17T11:00:00Z".into();
+    registration.updated_at = now + 1;
+    store.upsert_registration(&registration).await.expect("push again");
+    assert_eq!(
+        store.registration(&org).await.expect("read").as_ref(),
+        Some(&registration)
+    );
+    assert!(store.registration(&other_org).await.expect("read").is_none());
+}
+
+#[tokio::test]
+async fn llm_proxy_store_sqlite() {
+    let mut log = TestLog::new("llm_proxy_store_sqlite");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Database::open_sqlite_path(&dir.path().join("proxy.db"), &PoolConfig::default())
+        .await
+        .expect("open SQLite");
+    exercise(&mut log, &db).await;
+}
+
+#[tokio::test]
+async fn llm_proxy_store_postgres() {
+    let mut log = TestLog::new("llm_proxy_store_postgres");
+    let db = open_postgres().await;
+    exercise(&mut log, &db).await;
+}

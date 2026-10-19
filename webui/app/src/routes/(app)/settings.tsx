@@ -1276,8 +1276,8 @@ function parseOptionsInput(raw: string): Record<string, string> {
  *
  * A scope picker (`org` / `team` / `workspace` / `repo`) selects the target; the
  * editor reads that scope's enabled set (`GET /api/v1/extras/defaults`) and edits
- * it (`PUT /api/v1/extras/defaults`), writing the `extras.<name>.enabled` (and any
- * `extras.<name>.options.<key>`) keys of the `extras` fragment at that scope. A
+ * it (`PUT /api/v1/extras/defaults`), writing the `extensions.<name>.enabled` (and any
+ * `extensions.<name>.options.<key>`) keys of the `extensions` fragment at that scope. A
  * disabled Extra in the set renders its EX16 remediation card in place of the row.
  * See `specs/Extras-Marketplace-WebUI.md` §"Per-Workspace / Per-Repository
  * Default Editors".
@@ -1340,8 +1340,8 @@ export function ExtrasDefaultEditors() {
         <h2 class="text-lg font-bold text-heading">Default editors</h2>
         <p class="mt-1 text-sm text-secondary">
           Toggle Extras into a scope's enabled set with per-scope option overrides. Edits write the{' '}
-          <code>extras.&lt;name&gt;.enabled</code> keys of the <code>extras</code> fragment at the
-          chosen scope.
+          <code>extensions.&lt;name&gt;.enabled</code> keys of the <code>extensions</code> fragment
+          at the chosen scope.
         </p>
       </div>
 

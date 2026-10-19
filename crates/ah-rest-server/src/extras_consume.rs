@@ -10,7 +10,7 @@
 //!
 //! 1. **resolves** the effective session-affecting Extra set through the SHARED
 //!    EX12 enablement resolver ([`ah_extras::resolve_enablement`]) over the
-//!    merged `extras` fragment (the org's database `extras` fragment) plus the
+//!    merged `extensions` fragment (the org's database `extensions` fragment) plus the
 //!    request's `with`/`without` — so a disabled `affects_sessions = true` Extra
 //!    is excluded (the EX16 fail-safe, preserved), and paid Extras clear the
 //!    entitlement gate;
@@ -26,7 +26,7 @@
 //! It reuses the SAME `ah_extras` / `ah_agents` functions as the `ah-cli`
 //! local-launch path (`crates/ah-cli/src/agent/extras_launch.rs`); the server
 //! path differs only in WHERE the merged fragment + options + roles come from
-//! (the REST request + the org's database `extras` fragment) and WHERE
+//! (the REST request + the org's database `extensions` fragment) and WHERE
 //! materialization lands (the provisioned task workspace). The resolver and the
 //! translate seam are shared crates — no resolution / translation logic is
 //! reimplemented here.
@@ -68,6 +68,17 @@ pub fn register_task_extras(session_id: &str, request: ExtrasRequest) {
         .lock()
         .expect("pending task extras")
         .insert(session_id.to_string(), request);
+}
+
+/// Whether `error`, returned by [`consume_task_extras`] or
+/// [`consume_task_extras_with_builtins`], is the **final
+/// enablement-resolution step** refusing the task's Extension set (two
+/// providers of an exclusive slot, a missing contract option, an unmet
+/// `depends_on`, an effective `conflicts`): a configuration error that refuses
+/// the session's launch (`specs/Extensions.md` §"Slots"), as opposed to a
+/// materialization failure the executor tolerates.
+pub fn is_enablement_refusal(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<ah_extras::enablement::FinalStepFailures>().is_some()
 }
 
 /// Take (remove) a session's registered [`ExtrasRequest`], if any. Called once by
@@ -142,7 +153,7 @@ pub struct ConsumedExtras {
 }
 
 /// Load the merged configuration document a session resolves — its `extras`
-/// subtree is the EX11 key model (`extras.<name>.enabled` / `.disabled` /
+/// subtree is the EX11 key model (`extensions.<name>.enabled` / `.disabled` /
 /// `.options`) the EX12 resolver reads. Only the database layers feed it: the
 /// organization's, and the session's team and workspace layers when it has
 /// them ([`crate::config::DbLayerSelectors::for_session`]), so an Extra a DB
@@ -150,14 +161,19 @@ pub struct ConsumedExtras {
 async fn merged_config_for_session(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
-) -> Result<Json> {
+    builtin_defaults: Option<config_core::InjectedLayer>,
+) -> Result<config_core::Resolved> {
     let selectors = crate::config::DbLayerSelectors::for_session(scope);
-    let resolved = crate::config::resolve_database_configuration(db, &selectors).await?;
-    Ok(resolved.json)
+    crate::config::resolve_database_configuration_with(
+        db,
+        &selectors,
+        builtin_defaults.into_iter().collect(),
+    )
+    .await
 }
 
 /// Build the per-Extra **option override map** threaded into the translator: the
-/// stored per-scope `extras.<name>.options.<key>` values from the merged
+/// stored per-scope `extensions.<name>.options.<key>` values from the merged
 /// fragment, with the request's structured per-task `with` options layered on top
 /// (per-task wins). Extras with no stored or per-task options are omitted.
 ///
@@ -188,7 +204,7 @@ fn build_option_overrides(
         let name = item.extra.name();
         let mut overrides: BTreeMap<String, String> = BTreeMap::new();
         if let Some(options) = merged
-            .get("extras")
+            .get("extensions")
             .and_then(|e| e.get(name))
             .and_then(|n| n.get("options"))
             .and_then(|o| o.as_object())
@@ -392,12 +408,12 @@ where
 
 /// Consume a task's structured [`ExtrasRequest`] at the REST task-creation seam:
 /// resolve the effective session-affecting set via the SHARED EX12 resolver over
-/// the org's merged `extras` fragment + the request's `with`/`without`, thread
+/// the org's merged `extensions` fragment + the request's `with`/`without`, thread
 /// the per-task `options` into materialization, and materialize the per-role
 /// sets under the provisioned `workspace_root`.
 ///
 /// Returns `Ok(None)` when there is nothing to consume (no `with`, no `roles`,
-/// and no enabled `extras.<name>.enabled` key in the org fragment) — a strict
+/// and no enabled `extensions.<name>.enabled` key in the org fragment) — a strict
 /// no-op that touches no workspace. **Fails closed** on a missing / unresolvable
 /// Extra. A disabled `affects_sessions = true` Extra is excluded by the resolver
 /// (EX16 fail-safe) and nothing is materialized for it.
@@ -406,9 +422,69 @@ pub async fn consume_task_extras(
     db: &Database,
     scope: &ah_local_db::SessionConfigScope,
     request: &ExtrasRequest,
+    store: &(dyn ExtraStore + Sync),
+    agent: AgentSoftware,
+    version: &str,
+    workspace_root: &Path,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+    secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+) -> Result<Option<ConsumedExtras>> {
+    consume_task_extras_in(
+        db,
+        scope,
+        request,
+        store,
+        None,
+        agent,
+        version,
+        workspace_root,
+        entitlement,
+        secret_ref_resolver,
+    )
+    .await
+}
+
+/// [`consume_task_extras`] over the installed store **with the built-in
+/// Extensions** beneath it (Enabled-Practices EP1): built-ins resolve by name
+/// ("installed by default"), and their declared default enablement merges as
+/// the lowest-precedence layer of the session's configuration.
+#[allow(clippy::too_many_arguments)]
+pub async fn consume_task_extras_with_builtins(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+    request: &ExtrasRequest,
+    store: &ah_extras::builtin::InstalledWithBuiltins,
+    agent: AgentSoftware,
+    version: &str,
+    workspace_root: &Path,
+    entitlement: &Arc<dyn EntitlementSource + Send + Sync>,
+    secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
+) -> Result<Option<ConsumedExtras>> {
+    consume_task_extras_in(
+        db,
+        scope,
+        request,
+        store,
+        store.default_enablement_layer(),
+        agent,
+        version,
+        workspace_root,
+        entitlement,
+        secret_ref_resolver,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn consume_task_extras_in(
+    db: &Database,
+    scope: &ah_local_db::SessionConfigScope,
+    request: &ExtrasRequest,
     // `Sync` so the store may be held across the merged-config await when this runs
     // inside the executor's spawned (Send) task future.
     store: &(dyn ExtraStore + Sync),
+    // The built-in Extensions' default-enablement layer, merged lowest.
+    builtin_defaults: Option<config_core::InjectedLayer>,
     agent: AgentSoftware,
     version: &str,
     workspace_root: &Path,
@@ -424,7 +500,9 @@ pub async fn consume_task_extras(
     // launch-time injection on the executor.
     secret_ref_resolver: Option<&(dyn SecretRefResolver + Sync)>,
 ) -> Result<Option<ConsumedExtras>> {
-    let merged = merged_config_for_session(db, scope).await?;
+    let resolved = merged_config_for_session(db, scope, builtin_defaults).await?;
+    let merged = resolved.json;
+    let provenance = resolved.provenance;
     let org_id = scope.org_id.as_str();
 
     // Strict no-op only when there is genuinely nothing to resolve.
@@ -485,6 +563,39 @@ pub async fn consume_task_extras(
              (fail-closed): {details}",
             enablement.entitlement_refused.len()
         ));
+    }
+
+    // The final enablement-resolution step (Enabled-Practices EP1): slots,
+    // contracts, `depends_on` and `conflicts` over the whole clamped set,
+    // explained with every involved key's origin. Nothing is materialized for
+    // a set that does not resolve.
+    let effective: Vec<String> = enablement
+        .session_extras
+        .iter()
+        .chain(enablement.workspace_extras.iter())
+        .cloned()
+        .collect();
+    let manifest_of = |name: &str| -> Option<ah_extras::ExtraManifest> {
+        let dir = store.extra_dir(name)?;
+        load_extra(&dir).ok().map(|extra| extra.manifest)
+    };
+    let without = request.without.clone();
+    if let Err(failures) =
+        ah_extras::enablement::check_final_step(&effective, manifest_of, |name| {
+            ah_extras::enablement::describe_enablement_origin(
+                name,
+                &provenance,
+                &with_refs,
+                &without,
+                &|scope| format!("{} scope", scope.policy_tag()),
+            )
+        })
+    {
+        // Typed, so the executor can tell this configuration error — which
+        // refuses the session's launch — from a best-effort materialization
+        // hiccup (see `is_enablement_refusal`).
+        return Err(anyhow::Error::new(failures)
+            .context("refusing to materialize: Extension enablement does not resolve"));
     }
 
     let session_extras = enablement.session_extras.clone();

@@ -66,7 +66,7 @@ fn classifier() -> impl Fn(&str) -> Option<ExtraFacts> {
 #[test]
 fn verify_session_loop_role_extras_resolve_at_launch() {
     // The merged configuration: a general session-loop role config (`[roles.*]`,
-    // OUTSIDE `[extras]`) plus a `[[review_agents]]` entry carrying its own Extras.
+    // OUTSIDE `[extensions]`) plus a `[[review_agents]]` entry carrying its own Extras.
     let config_toml = r#"
 [roles.planning]
 extras = ["repo-stats"]

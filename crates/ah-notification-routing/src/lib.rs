@@ -55,18 +55,20 @@ pub mod store;
 pub use agent_admission::{AdmissionAllowlist, AdmissionClass, AdmissionError};
 pub use agent_event::{
     EventId, EventKind, EventKindError, EventSeverity, NO_EVENT_SEEN, NewEvent, NotificationEvent,
+    SupersessionKind,
 };
 pub use agent_event_pointer::{
     MAX_POINTER_ID_CHARS, PointerId, PointerIdError, Responder, shell_quoted_path,
 };
 pub use agent_event_queue::{
-    AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTION_SOURCE, ReaderPeek,
-    Retraction,
+    AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTED_REPLACED,
+    RETRACTION_SOURCE, ReaderPeek, Retraction, Supersession,
 };
 pub use agent_session_anti_halting::{
-    AntiHaltingChannel, EVIDENCE_SHOW_COMMAND, LadderOutcome, STALL_CONCLUDED, evidence_follow_up,
-    register_anti_halting_producer, stall_concluded_event, stall_concluded_kind,
-    stall_concluded_summary, stall_correlation_id,
+    AntiHaltingChannel, EVIDENCE_SHOW_COMMAND, LadderOutcome, PROCESS_TIMEOUT, ReminderPublished,
+    STALL_CONCLUDED, evidence_follow_up, process_timeout_event, process_timeout_kind,
+    process_timeout_summary, register_anti_halting_producer, stall_concluded_event,
+    stall_concluded_kind, stall_concluded_summary, stall_correlation_id,
 };
 pub use agent_session_inbound::{
     AnsweredFeedback, AnsweredNotification, FEEDBACK_RESPONDED, INBOUND_MESSAGE_SOURCE,

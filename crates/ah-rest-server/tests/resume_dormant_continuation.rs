@@ -592,10 +592,13 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
     assert_eq!(handle.session_id(), id);
     // Take what the assertions need and release the guard before the
     // `stop().await` below; a std mutex must not be held across an await.
-    let path = {
+    let (path, launch_prompt) = {
         let launched = launcher.launched.lock().unwrap();
         assert_eq!(launched.len(), 1);
-        launched[0].1.session_file_path.clone().expect("actual regenerated file")
+        (
+            launched[0].1.session_file_path.clone().expect("actual regenerated file"),
+            launched[0].1.launch_prompt(),
+        )
     };
     let contents = std::fs::read_to_string(path).unwrap();
     let records: Vec<serde_json::Value> =
@@ -612,10 +615,12 @@ async fn typed_durable_initial_and_followups_regenerate_native_continuation() {
             "identical typed follow-up",
             "identical typed follow-up",
             "archived human turn",
-            "actual queued continuation"
         ],
         "typed and archived inputs retain exact roles/order/cardinality"
     );
+    // The queued continuation is the turn the resumed process takes: its
+    // launch prompt, not a turn in the regenerated file.
+    assert_eq!(launch_prompt.as_deref(), Some("actual queued continuation"));
     assert!(
         records.iter().any(|record| record["type"] == "agent_message"
             && record["content"] == "retained rich reasoning"
@@ -662,17 +667,25 @@ async fn test_resume_adopts_handle_same_session_id() {
         config.session_file_path.as_ref().expect("regenerated native session file path");
 
     // (3) Continuity: the regenerated native session file holds the pre-dormant
-    //     history AND the injected continuation message, in order — proving no
-    //     history discontinuity above the Session boundary.
+    //     history, in order, and the queued continuation is the prompt the
+    //     resumed process is launched with — the turn it takes next — proving
+    //     no history discontinuity above the Session boundary. The turn is not
+    //     also in the file: a resumed agent does not act on a trailing user
+    //     turn in its session, and would otherwise take it twice.
     let contents = std::fs::read_to_string(session_file).expect("read regenerated session file");
     let first = contents.find("first user turn").expect("pre-dormant user turn present");
     let reply = contents.find("first agent reply").expect("pre-dormant agent turn present");
-    let injected = contents
-        .find("please continue the task")
-        .expect("injected continuation message present");
     assert!(
-        first < reply && reply < injected,
-        "history must be continuous and ordered (prior turns then continuation), got:\n{contents}"
+        first < reply,
+        "history must be continuous and ordered, got:\n{contents}"
+    );
+    assert!(
+        !contents.contains("please continue the task"),
+        "the queued turn is the launch prompt, not a turn in the file:\n{contents}"
+    );
+    assert_eq!(
+        config.launch_prompt().as_deref(),
+        Some("please continue the task")
     );
 }
 
@@ -698,12 +711,13 @@ async fn codex_resume_keeps_the_recorded_cli_version() {
     timeline.session = timeline.session.clone().with_agent_version("0.128.0");
 
     let handle = machine.resume(ctx).await.expect("resume a codex session");
-    let (path, args) = {
+    let (path, args, launch_prompt) = {
         let launched = launcher.launched.lock().unwrap();
         assert_eq!(launched.len(), 1, "exactly one process launched");
         (
             launched[0].1.session_file_path.clone().expect("regenerated rollout"),
             launched[0].1.to_cli_args(),
+            launched[0].1.launch_prompt(),
         )
     };
     let contents = std::fs::read_to_string(&path).expect("read regenerated rollout");
@@ -723,10 +737,15 @@ async fn codex_resume_keeps_the_recorded_cli_version() {
     );
     assert_eq!(args[..2], ["resume".to_string(), thread_id.to_string()]);
     assert!(!contents.contains("\"0.1.0\""), "{contents}");
+    // `codex exec resume <uuid>` refuses to start without a prompt, and the
+    // interactive `codex resume <uuid>` waits for input: the queued turn is
+    // the launch prompt, which the Codex launcher passes as `resume`'s
+    // `[PROMPT]`, and not also a turn of the rollout.
     assert!(
-        contents.contains("please continue the task"),
-        "the queued turn is injected: {contents}"
+        !contents.contains("please continue the task"),
+        "the queued turn is not a turn of the rollout: {contents}"
     );
+    assert_eq!(launch_prompt.as_deref(), Some("please continue the task"));
     handle.stop().await.expect("stop");
 }
 

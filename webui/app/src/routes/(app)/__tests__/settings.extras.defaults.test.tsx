@@ -6,7 +6,7 @@
  *
  * The per-task / per-workspace / per-repo default editors read a scope's enabled
  * set (`GET /api/v1/extras/defaults`) and edit it (`PUT /api/v1/extras/defaults`),
- * writing the org/team/workspace/repo `extras.<name>.enabled` keys with option
+ * writing the org/team/workspace/repo `extensions.<name>.enabled` keys with option
  * overrides and the chosen scope. A disabled Extra in the set renders its EX16
  * remediation card in the editor.
  */
@@ -111,7 +111,7 @@ describe('verify_per_scope_default_editors_write_db_rows', () => {
     expect(screen.getByTestId('effective-union').textContent).toContain('org-wide-guardrails');
   });
 
-  it('writes the extras.*.enabled keys with options + scope via the REST client', async () => {
+  it('writes the extensions.*.enabled keys with options + scope via the REST client', async () => {
     renderSettings();
     await waitFor(() => expect(screen.getByLabelText('Default editor scope')).toBeTruthy());
 
