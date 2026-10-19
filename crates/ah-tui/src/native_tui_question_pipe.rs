@@ -262,6 +262,19 @@ impl RecorderQuestionPipe {
         !matches!(self.state, PipeState::Idle)
     }
 
+    /// Whether the agent's **current** screen shows a question the recognizer
+    /// knows — read now, from the rolling window, without parking it or
+    /// changing any state.
+    ///
+    /// TUI injection (Agent Notification Channel M6) asks this immediately
+    /// before it types: keystrokes typed while a question or an approval is on
+    /// screen would answer it. Parking runs only on a debounced settle, so a
+    /// question that has just been painted may not be parked yet; this closes
+    /// that window.
+    pub fn question_on_screen(&self) -> bool {
+        self.is_parked() || recognize_from_bytes(self.agent, &self.buffer, self.size).is_some()
+    }
+
     /// Feed a chunk of the agent's terminal output into the rolling window.
     ///
     /// Called from the recorder loop on every `PtyEvent::Data`.

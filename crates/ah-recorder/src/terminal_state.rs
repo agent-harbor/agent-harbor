@@ -377,13 +377,19 @@ impl TerminalState {
 
     /// Get current terminal features.
     ///
-    /// `app_cursor_1` (DECCKM) is read from the vt100 parser's built-in state because
-    /// the parser handles `CSI ? 1 h/l` natively (it never calls `unhandled_csi` for
-    /// mode 1). The other feature flags (mouse modes, bracketed paste, etc.) are still
-    /// tracked via the `unhandled_csi` callback since the parser does not handle them.
+    /// `app_cursor_1` (DECCKM) and `bracketed_paste_2004` are read from the vt100
+    /// parser's built-in state because the parser handles `CSI ? 1 h/l` and
+    /// `CSI ? 2004 h/l` natively: it never calls `unhandled_csi` for them, so a
+    /// callback-tracked flag would stay `false` forever. (Bracketed paste was
+    /// tracked by the callback until Agent Notification Channel M6 found it never
+    /// set: the paste the recorder forwards, and the notice TUI injection types,
+    /// both depend on it.) The remaining flags are tracked via the `unhandled_csi`
+    /// callback.
     pub fn term_features(&self) -> TermFeatures {
         let mut feats = self.term_features.lock().unwrap().clone();
-        feats.app_cursor_1 = self.parser.screen().application_cursor();
+        let screen = self.parser.screen();
+        feats.app_cursor_1 = screen.application_cursor();
+        feats.bracketed_paste_2004 = screen.bracketed_paste();
         feats
     }
 
@@ -2480,6 +2486,29 @@ fn strip_alternate_screen_sequences(data: &[u8]) -> Vec<u8> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// Bracketed-paste mode, which the vt100 parser handles itself, is reported
+    /// as the agent last set it: the recorder wraps a forwarded paste, and TUI
+    /// injection (Agent Notification Channel M6) types a notice, only while the
+    /// agent has it on. Fails if the flag is read from the `unhandled_csi`
+    /// callback, which never sees `CSI ? 2004 h`.
+    #[test]
+    fn bracketed_paste_mode_is_reported_as_the_agent_set_it() {
+        let mut log = TestLog::new("bracketed_paste_mode_is_reported");
+        let mut state = TerminalState::new(24, 80);
+        assert!(!state.term_features().bracketed_paste_2004);
+        state.process_data(b"\x1b[?2004h> ");
+        log.record("enabled bracketed paste");
+        assert!(
+            state.term_features().bracketed_paste_2004,
+            "the agent enabled it"
+        );
+        state.process_data(b"\x1b[?2004l");
+        assert!(
+            !state.term_features().bracketed_paste_2004,
+            "the agent disabled it"
+        );
+    }
     use std::{
         fs::{File, metadata},
         io::Write,

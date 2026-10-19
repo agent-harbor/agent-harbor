@@ -630,3 +630,12 @@ harness = true
 name = "notification_hook_matrix"
 path = "notification_hook_matrix.rs"
 harness = true
+
+# Agent Notification Channel M6: the real recorder wraps the real
+# `ah agent start` with a fake agent TUI (Claude Code next-turn, Codex steer),
+# and the recorder types queued events into it at its prompt boundary. The
+# path is the one the milestone names.
+[[test]]
+name = "notification_inject_matrix"
+path = "notification_inject_matrix.rs"
+harness = true

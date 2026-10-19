@@ -110,7 +110,10 @@ ZFS_FILE="$CACHE_DIR/zfs_backing.img"
 ZFS_POOL="AH_test_zfs"
 # Auto-detect native ZFS: check if /home is on a ZFS pool.
 if [ -z "${AH_ZFS_NATIVE_PARENT:-}" ]; then
-  _host_zfs_dataset=$(df --output=source /home 2>/dev/null | tail -1)
+  # `|| true`: this file is sourced by `set -euo pipefail` scripts, so a df
+  # failure (no /home, or a BSD df without --output) would otherwise abort the
+  # caller instead of falling through to the file-backed pool.
+  _host_zfs_dataset=$(df --output=source /home 2>/dev/null | tail -1) || true
   if command -v zfs >/dev/null 2>&1 && zfs list "$_host_zfs_dataset" >/dev/null 2>&1; then
     # Extract the pool name (first path component of the dataset).
     AH_ZFS_NATIVE_PARENT="${_host_zfs_dataset%%/*}"

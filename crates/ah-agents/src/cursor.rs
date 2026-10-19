@@ -971,6 +971,14 @@ impl AgentExecutor for CursorAgent {
         }
 
         debug!("Cursor CLI command prepared successfully");
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::Cursor,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 

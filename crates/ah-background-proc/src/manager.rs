@@ -1436,7 +1436,10 @@ exit 0;
 
         let slave_fd = slave.as_raw_fd();
         let mut command = Command::new(perl());
-        command.args(["-e", SESSION_SCRIPT, &(libc::TIOCSCTTY as u64).to_string()]);
+        // Rendered from whatever integer type the platform gives `TIOCSCTTY`
+        // (`c_ulong` here): no cast, which would be redundant where that is
+        // already `u64` and lossy to pin anywhere else.
+        command.args(["-e", SESSION_SCRIPT, &libc::TIOCSCTTY.to_string()]);
         // SAFETY: pre_exec runs in the forked child before exec; it only calls
         // the async-signal-safe dup2 on the inherited slave fd.
         unsafe {

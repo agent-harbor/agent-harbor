@@ -1890,8 +1890,19 @@
           nativeBuildInputs = with staticPkgs; [
             pkg-config
           ];
+          buildInputs = with staticPkgs; [
+            libseccomp.dev
+            libseccomp.lib
+          ];
 
           PKG_CONFIG_ALL_STATIC = "1";
+          # ah-core reaches sandbox-core's default `seccomp` feature (through
+          # ah-execution-profiles -> ah-project-materializer), so libseccomp-sys
+          # emits `-lseccomp` and a static link needs libseccomp.a. The crate
+          # reads only these two variables (libseccomp-sys 0.2 build.rs); the
+          # buildInputs entry puts the same library on the cc-wrapper's path.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${staticPkgs.libseccomp.lib}/lib";
 
           meta = with pkgs.lib; {
             description = "Agent Harbor remote-session daemon (musl static build)";
@@ -1930,11 +1941,20 @@
           buildInputs = with staticPkgs; [
             openssl.dev
             openssl.out
+            libseccomp.dev
+            libseccomp.lib
           ];
 
           PKG_CONFIG_ALL_STATIC = "1";
           OPENSSL_STATIC = "1";
           OPENSSL_NO_VENDOR = "1";
+          # ah-core reaches sandbox-core's default `seccomp` feature (through
+          # ah-execution-profiles -> ah-project-materializer), so libseccomp-sys
+          # emits `-lseccomp` and a static link needs libseccomp.a. The crate
+          # reads only these two variables (libseccomp-sys 0.2 build.rs); the
+          # buildInputs entry puts the same library on the cc-wrapper's path.
+          LIBSECCOMP_LINK_TYPE = "static";
+          LIBSECCOMP_LIB_PATH = "${staticPkgs.libseccomp.lib}/lib";
 
           meta = with pkgs.lib; {
             description = "LLM API proxy (musl static build)";

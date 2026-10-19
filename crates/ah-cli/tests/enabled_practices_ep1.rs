@@ -34,6 +34,8 @@
 //! `target/test-logs/enabled-practices-ep1/` and prints the path only on
 //! failure.
 
+#![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
+
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};

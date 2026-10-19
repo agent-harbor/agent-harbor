@@ -258,7 +258,9 @@ pub fn resolve_in_search_path(name: &[u8], search_path: &[u8]) -> Option<CString
 }
 
 /// The interpreter of a `#!/usr/bin/env NAME` script, to run the script
-/// with directly ([`env_script_interpreter`]).
+/// with directly ([`env_script_interpreter`]). Unix-only, like the function
+/// that produces it and the `CString` import it holds.
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvScriptInterpreter {
     /// `NAME`, resolved through the search path as `env` resolves it.

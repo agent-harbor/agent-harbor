@@ -295,8 +295,9 @@ fn enclosing_session_from(variable: impl Fn(&str) -> Option<String>) -> Option<S
 }
 
 /// Where the session's own monitor starts when no `--since` is given: after
-/// the events the session's Active Proxy note (`proxy-inject`) has already
-/// delivered into this agent.
+/// the events the session's Active Proxy note (`proxy-inject`) or TUI
+/// injection (`tui-inject`) has already delivered into this agent — the
+/// furthest of the two (`ah_domain_types::tui_inject::AGENT_INJECTING_READERS`).
 ///
 /// The presence heartbeat is recorded and the note's position read in one
 /// write transaction ([`OwnReaderPresence::record_delivery`]). The note claims
@@ -316,10 +317,10 @@ pub(crate) async fn own_monitor_start(
         Some(position) => Ok(position),
         None => {
             queue
-                .reader_position(
+                .furthest_position(
                     &target.org_id,
                     &target.session_id,
-                    ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                    &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
                 )
                 .await
         }
@@ -332,7 +333,8 @@ pub(crate) async fn own_monitor_start(
                     operation = "agent_monitor",
                     session_id = %target.session_id,
                     after = position,
-                    "starting after the events the session's proxy note already delivered"
+                    "starting after the events the session's proxy note or TUI injection \
+                     already delivered"
                 );
             }
             position
@@ -474,10 +476,10 @@ impl OwnReaderPresence {
         }
         match self
             .presence
-            .record_delivery(
+            .record_delivery_above(
                 &self.org_id,
                 &self.session_id,
-                ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
                 through,
                 chrono::Utc::now(),
             )
@@ -828,10 +830,10 @@ pub async fn stream_events_with_presence<W: Write>(
                 // or a database write denied with no endpoint): the note's
                 // position is still readable, if not atomically.
                 None => queue
-                    .reader_position(
+                    .furthest_position(
                         &target.org_id,
                         &target.session_id,
-                        ah_domain_types::proxy_note::PROXY_INJECT_READER,
+                        &ah_domain_types::tui_inject::AGENT_INJECTING_READERS,
                     )
                     .await
                     .unwrap_or(NO_EVENT_SEEN),

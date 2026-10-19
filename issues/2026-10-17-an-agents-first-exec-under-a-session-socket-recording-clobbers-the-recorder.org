@@ -1,0 +1,97 @@
+#+TITLE: An agent's first exec under a recording with a session socket is re-recorded, and the nested recorder takes over the parent's session socket
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ 44b50af67 plus the uncommitted Agent Notification Channel M6 work (=notification_inject_matrix.rs=, before its stand-in agent cleared the marker)
+  :area: crates/ah-command-trace-shim/src/passthrough.rs (the exec rewrite), crates/ah-tui/src/record.rs (=AH_CMDTRACE_SESSION_SOCKET= export, =--passthrough= without =--headless=), crates/ah-agents/src/pty_running_agent.rs (=command_redirect_agent_env=)
+  :END:
+
+* Observed
+
+  =ah agent start= sets =AH_CMDTRACE_PASSTHROUGH=1= and the command-trace shim on every
+  native agent it execs (=command_redirect_agent_env=). A recorder started with
+  =--session-socket= exports that socket to its children as =AH_CMDTRACE_SESSION_SOCKET=
+  (=record.rs=, "Propagate to child processes so downstream exec rewrites can find it").
+  With both present, the shim rewrites the agent's **first** exec — a one-shot marker — into
+  =ah agent record --passthrough … -- <program> <args>=. In
+  =ah agent record --headless --session-socket S -- ah agent start --agent claude=, with a
+  stand-in agent whose first exec was =git rev-parse --is-inside-work-tree=:
+
+  - the rewritten recorder ran the program as =<first PATH entry>/git=, which does not
+    exist, and the command exited 127 (=Process exited code=Some(127)=);
+  - it was not headless (the shim adds =--headless= only for remote routing), so it ran the
+    full recorder with a live viewer, the session-viewer dependencies and a daemon start;
+  - it bound its follower socket at the **parent's** session-socket path
+    (=Starting session socket for followers path=…/ah-record-669df52….sock=, the same path
+    the outer recorder had bound three seconds earlier) and removed it on exit. Every later
+    =TaskManagerMessage::InjectInput= to the session socket failed with
+    =No such file or directory=, and the outer recorder lost its followers.
+
+  When the first exec was a hook command (=sh -c 'ah agent fs snapshot … --activity …'=),
+  the hook failed with exit 127 and keystrokes typed into the agent meanwhile were lost.
+
+* Expected
+
+  A rewrite that cannot resolve the program runs nothing it was not asked to run; a nested
+  passthrough recorder never binds, or removes, a socket path another recorder owns; and a
+  local (non-remote) rewrite does not start a full recorder with a viewer inside the
+  agent's terminal.
+
+* Evidence
+
+  Reproduced by =notification_inject_matrix.rs= before its stand-in agent cleared
+  =AH_CMDTRACE_PASSTHROUGH= for its own children. The interactive launchers (=ah claude=,
+  =ah codex=) record without a session socket, so the rewrite stays fail-open there (no
+  =AH_CMDTRACE_SESSION_SOCKET=); recordings started with =--session-socket= (test
+  harnesses, and any launcher that passes one) take the path above.
+
+* Suggested direction
+
+  Resolve the rewritten program with a real =PATH= search (=execvp= semantics) and fail
+  open when it is not found; give the nested recorder a socket path of its own, with the
+  parent's socket only as =--parent-recorder-socket=; and emit =--headless= for every
+  rewrite, since the rewritten command runs inside another recorder's terminal.
+
+* Resolution
+
+  Two fixes, each with a regression test that fails without it:
+
+  - *No recorder takes over a served session socket.* =ah agent record=
+    checks whether the session socket it is asked for is served by a live
+    recorder (=ah_recorder::passthrough_recorder::session_socket_is_served=, a
+    connect probe). If it is, the recording binds a private socket of its own
+    (=claim_session_socket= in =crates/ah-tui/src/record.rs=, used by both the
+    full recorder and the passthrough API) and logs a =warn= naming both. The
+    low-level binds (=setup_session_socket=, the passthrough recorder's
+    =SessionSocket::start=) also refuse to replace a served socket. They
+    remove only a leftover file nobody serves. A nested recording therefore
+    never removes its enclosing recorder's socket either. Regression test:
+    =a_nested_recording_never_takes_over_a_live_session_socket=
+    (=crates/ah-cli/tests/passthrough_recorder_multi_follower.rs=). It runs
+    both backends against a socket the test serves, with the full recorder
+    under a PTY as inside an agent's terminal, and checks that the socket
+    is still served after they exit. Before the fix it fails with "the
+    enclosing recorder's session socket must still be served".
+  - *The shim never rewrites an exec that would fail.* =PassthroughConfig::rewrite=
+    leaves alone a target with a =/= that is missing or not executable
+    (=access(2)=, =X_OK=), so the original exec fails as its caller expects and
+    a caller searching =PATH= itself moves on to the next directory. A bare
+    name is still rewritten; the nested recorder searches =PATH= for it.
+    Regression test: =rewrite_leaves_an_exec_that_would_fail_alone=
+    (=crates/ah-command-trace-shim/src/passthrough.rs=).
+
+  =notification_inject_matrix.rs= no longer clears =AH_CMDTRACE_PASSTHROUGH=
+  in its stand-in agent. Its hook commands are rewritten into nested
+  recordings, as a real agent's are, and the matrix passes.
+
+  A local rewrite still runs the full recorder rather than the headless
+  passthrough one. The shim keeps =--headless= for remote routing only, and a
+  unit test pins that (=rewrite_emits_headless_only_under_remote_routing=).
+  With its own socket, the nested full recorder no longer disturbs the
+  enclosing one. This issue does not change that, by design.
+
+* Related
+
+  - [[file:../milestones/2026-09-26-Agent-Notification-Channel.milestones.org][Agent-Notification-Channel.milestones.org]] M6, whose end-to-end test found it.
