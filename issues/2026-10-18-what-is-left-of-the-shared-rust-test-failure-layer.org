@@ -21,6 +21,9 @@
   | assertions that contradicted their own specs                      |  3 | catalog, codex model, store root     |
   | macOS 26.5.1 turning pointer auth on for all ten Apple tools      |  1 | =exec-image-compat=                  |
   | harness bugs (=Path::join=; a socket closed with unread data)     |  2 | daemon fixture, =serve_once=         |
+  | libtest's progress prefix glued to the child's first output line  | 10 | =sandbox_repository_boundary=         |
+  | a =:current_milestone:= the milestone linter cannot parse         |  1 | RAR milestones file                  |
+  | two =.nix= files =nixfmt= rejects (the =lint= gate's other half)  |  2 | enrollment daemon module + its test   |
 
   Three CI changes outlive the layer: the cargo-target disk sweep (confirmed on the runner,
   "103GiB free >= 40GiB floor"), collecting =ah-w6f=/=ah-report=/=sandbox-core-tests= so
@@ -29,17 +32,70 @@
 
   *What is NOT closed, and is not a test-layer problem:*
 
-  1. =Sandbox isolation= failed with 11 =ah-cli= sandbox-boundary failures in run
-     39398329158, inside a 65-commit range that is almost entirely another session's. Ruled
-     out from here *by construction*, not by assertion: the only non-test production change
-     is =link_target_host_spelling=, whose new arm is reachable only after a successful
-     =strip_prefix= of =\??\= or =\\?\=, which a POSIX sandbox path has not. Needs its
-     owner plus the =ah-w6f= artifact, which no run has produced since (the job has failed
-     earlier each time).
-  2. The gate is *capacity-bound*. In run 39416216194 all three required jobs that reported
-     failed environmentally: a flaky =ah-extensions= race, a 45-minute timeout overrun by
-     33 seconds, and =ld returned 139= on an ephemeral guest. None is fixed by editing tests.
-  3. Open items with owners, each recorded with why it was left: the =ah-extensions= race
+  1. *Closed 2026-10-20, and my earlier attribution of it was wrong.* The =ah-w6f= artifact
+     the collection fix added finally arrived (run 39433389667, 586KB), and it settles the
+     =Sandbox isolation= failures: *all ten are one test-harness defect*, not a product
+     regression and not another session's to own.
+
+     =run_sandboxed= re-invokes the test binary with =--nocapture=. libtest prints
+     ~test sandbox_command_child ... ~ with *no trailing newline*, so the test script's
+     FIRST =echo= shares that line, and an assertion comparing a whole line against that
+     first echo can never match. The ten failures are exactly the five assertion sites that
+     sit first in their script (=refused=, =written <path>=, =assert_probed=, two
+     =committed=s); the identical comparison kept passing for every later line. The child
+     itself reported =test result: ok= in every one of them -- the sandbox did the right
+     thing and the test could not see it.
+
+     One site already knew this and worked around it with =ends_with=. =child_lines= strips
+     the one known prefix instead, which keeps all ten exact whole-line matches:
+     =ends_with("written /p")= also accepts =unwritten /p=, the opposite verdict for a test
+     about what a sandbox may write. Verified against the stdout the run actually captured
+     -- the committed comparison answers false on it, the fixed one true, later lines still
+     match, and the near-miss is refused.
+
+     The assertions arrived 2026-10-14/15 (=b7cc568aef=, =f2c4c564eb=, =b8ab4ce4f4=), all
+     new in this promotion, so this job has been failing since they landed rather than
+     regressing. Ruling my own production change out *by construction* was right; concluding
+     from that it needed another owner was not -- the artifact was the cheap answer and I
+     should have waited for it instead of messaging three times.
+  2. "The gate is capacity-bound" was *half right, and I leaned on it too early*. It was a
+     fair reading of run 39416216194, where all three reporting required jobs failed
+     environmentally (a flaky =ah-extensions= race, a 45-minute timeout overrun by 33
+     seconds, =ld returned 139= on an ephemeral guest). It did not survive the next run that
+     reported: in 39433389667, two of the three were *real and deterministic* -- =lint= for
+     two one-line reasons, =Sandbox isolation= for the harness defect above -- and only
+     =Commercial platform Postgres tests= repeated environmentally (45m46s, cancelled).
+
+     The lesson is narrow and worth keeping: *an environmental explanation for a red check
+     is cheap to believe and must be re-earned on each run.* Every earlier =lint= job in
+     this session was cancelled by my own pushes, so the first lint result I ever read was
+     this one -- the queue depth had hidden two trivially fixable failures behind a story
+     about fleet capacity.
+  3. =Commercial platform Postgres tests= is *out of clock, not broken*, and the job's own
+     comment already predicted why. Measured from run 39433389667 (killed at the 45-minute
+     mark, 45m46s wall):
+
+     | 16:32:22 -> 16:37:04 |  4m42s | devshell + yarn + dep alignment                   |
+     | 16:37:04 -> 16:50:22 | 13m18s | =check-cross-tree-generated-artifacts= (dev build) |
+     | 16:50:22 -> 16:57:13 |  6m39s | =test-platform= (test-profile build)              |
+     | 16:57:14 -> 17:17:36 | 20m22s | nextest, 1508 tests / 95 binaries -- killed       |
+
+     *19m52s of the 45-minute budget is two cold cargo builds of the same workspace in two
+     different profiles*, and nextest emitted no =FAIL= before the kill -- it was still
+     making progress. The run that passed took 35m14s. So the variable is how warm that
+     runner slot's =CARGO_TARGET_DIR= is, exactly as =timeout-minutes: 45= was written to
+     signal. Raising the timeout stays declined: it would convert a cold-cache signal into
+     a longer occupancy of the host that caused it.
+
+     *A red herring to not repeat:* the Postgres log looks like catastrophic I/O
+     starvation -- a checkpoint writing 2665 buffers (21 MiB) with =write=269.393 s=, i.e.
+     79 KiB/s. It is not. That is a =checkpoint starting: time= checkpoint, which Postgres
+     throttles on purpose, and 269.393s is =checkpoint_completion_target= 0.9 x
+     =checkpoint_timeout= 300s = 270s almost to the decimal. The =immediate force wait=
+     checkpoints in the same log run at 100-290 MiB/s on the same disk. I read this as
+     contention first; the budget table above is the honest measurement.
+
+  4. Open items with owners, each recorded with why it was left: the =ah-extensions= race
      (its own issue), the =Commercial platform= timeout, =mandatory()='s guarantee that it
      does not give, =ah-native-root='s 40 integration tests that run in no CI job, and
      =test-agents-branch-ci-contract= being unrunnable on macOS.

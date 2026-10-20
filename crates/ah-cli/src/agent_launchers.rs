@@ -2450,6 +2450,14 @@ impl AgentLaunch {
             process_timeouts_mode: None,
             rows: None,
             headless,
+            // M12: `--non-interactive` means the agent takes one turn and
+            // exits with nobody at its terminal, which is exactly when the
+            // proactive non-interactive defaults apply
+            // (`specs/Agent-Anti-Halting.md` § "Proactive Non-Interactive
+            // Defaults"). `headless` is a different question — whether the
+            // live viewer draws — and a headless launch a person is watching
+            // in a tmux pane is still interactive.
+            non_interactive: self.common.non_interactive,
             overlay_key: 2,
             gutter: ah_tui::record::CliGutterPosition::Left,
             line_numbers: false,

@@ -59,6 +59,64 @@ pub struct RemoteLlmProxyLaunch {
     config: std::sync::Arc<crate::config::ConfigResult>,
 }
 
+/// How a remote-mode launch reaches its proxy from inside the Linux
+/// namespace sandbox, where the relay runs with the agent (as the local
+/// capture wrapper does): the sandbox's egress allowlist admits the proxy and
+/// nothing else of the agent's LLM traffic, and a proxy on this host's
+/// loopback is reached the way the sandbox reaches any host-loopback LLM
+/// endpoint, at the slirp gateway for that one port.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxSandboxRoute {
+    /// The hosts (or IP literals) the deny-by-default egress allowlist must
+    /// admit for the agent's LLM traffic: the proxy only.
+    pub egress_hosts: Vec<String>,
+    /// The host-loopback ports the sandbox may reach at
+    /// [`sandbox_core::SLIRP_HOST_ADDR`]: the proxy's, when it listens on
+    /// this host's loopback.
+    pub host_loopback_ports: Vec<u16>,
+    /// Where the relay dials the proxy instead of the URL's `host:port`
+    /// (`--remote-proxy-dial`); the TLS handshake still verifies the URL's
+    /// host.
+    pub dial: Option<std::net::SocketAddr>,
+}
+
+impl RemoteLlmProxyLaunch {
+    /// The route to the proxy from inside the Linux namespace sandbox
+    /// ([`LinuxSandboxRoute`]).
+    #[cfg(target_os = "linux")]
+    pub fn linux_sandbox_route(&self) -> LinuxSandboxRoute {
+        linux_sandbox_route_for(&self.proxy.url)
+    }
+}
+
+/// [`RemoteLlmProxyLaunch::linux_sandbox_route`] for the proxy at `url`.
+///
+/// A URL naming this host's loopback (`localhost` or a loopback address,
+/// which the sandbox's network namespace has its own copy of) is reached at
+/// the slirp gateway for its one port; any other host through the egress
+/// allowlist, by its own name.
+#[cfg(target_os = "linux")]
+fn linux_sandbox_route_for(url: &ah_config_types::llm_proxy::LlmProxyUrl) -> LinuxSandboxRoute {
+    let host = url.bare_host();
+    let on_host_loopback = host.eq_ignore_ascii_case("localhost")
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if on_host_loopback {
+        let gateway = sandbox_core::SLIRP_HOST_ADDR;
+        LinuxSandboxRoute {
+            egress_hosts: vec![gateway.to_string()],
+            host_loopback_ports: vec![url.port()],
+            dial: Some(std::net::SocketAddr::new(gateway.into(), url.port())),
+        }
+    } else {
+        LinuxSandboxRoute {
+            egress_hosts: vec![host.to_string()],
+            host_loopback_ports: Vec::new(),
+            dial: None,
+        }
+    }
+}
+
 impl std::fmt::Debug for RemoteLlmProxyLaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteLlmProxyLaunch")
@@ -169,6 +227,32 @@ pub fn resolve_for_launch(
         proxy,
         config: std::sync::Arc::new(config),
     }))
+}
+
+/// Refuse a remote-mode launch whose repository LLM policy (or the session's
+/// persisted allow-lists) restricts providers or accounts.
+///
+/// In remote mode `--account` names an account of the **proxy host's**
+/// registry (decision Q2), which the device neither holds nor resolves; the
+/// device's policy is evaluated against its own configured accounts, so it
+/// cannot say whether the proxy's account is permitted. Rather than send a
+/// governed repository's content through an account the policy never saw,
+/// the launch is refused.
+pub fn refuse_policy_restricted(
+    policy_restricts: bool,
+    proxy: &RemoteLlmProxy,
+) -> anyhow::Result<()> {
+    if policy_restricts {
+        anyhow::bail!(
+            "remote LLM proxy mode ([llm-proxy] url {}) selects the account on the proxy host, \
+             but this session's repository LLM policy restricts providers or accounts, which \
+             this device cannot check against the proxy host's accounts. The launch is refused \
+             rather than sent through an account the policy has not approved; remove [llm-proxy] \
+             url to launch with a permitted local account.",
+            proxy.url
+        );
+    }
+    Ok(())
 }
 
 /// [`resolve_for_launch`] over an already-loaded section, for tests.
@@ -393,6 +477,10 @@ pub async fn prepare_recorded_launch(
 /// `--out-dir` is the launch's artifact directory, which the sandbox
 /// launchers make visible to the relay; the credential FIFO lives there until
 /// the relay drains and unlinks it.
+///
+/// `in_linux_namespace_sandbox` says the relay will run inside the Linux
+/// namespace sandbox with the agent; a proxy on this host's loopback is then
+/// dialled at the sandbox's gateway ([`LinuxSandboxRoute::dial`]).
 pub async fn prepare_agent_command(
     launch: &RemoteLlmProxyLaunch,
     agent: &dyn AgentExecutor,
@@ -400,6 +488,7 @@ pub async fn prepare_agent_command(
     config: AgentLaunchConfig,
     session_id: Option<&str>,
     account: Option<&str>,
+    in_linux_namespace_sandbox: bool,
 ) -> anyhow::Result<tokio::process::Command> {
     let session_id = session_id
         .map(str::to_string)
@@ -419,7 +508,21 @@ pub async fn prepare_agent_command(
     let mut prepared = agent.prepare_launch(config).await?;
     ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
-    wrap_in_relay(&prepared, agent_software, &relay, &proxy_bin, &out_dir)
+    #[cfg(target_os = "linux")]
+    let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
+    #[cfg(not(target_os = "linux"))]
+    let dial = {
+        let _ = in_linux_namespace_sandbox;
+        None
+    };
+    wrap_in_relay(
+        &prepared,
+        agent_software,
+        &relay,
+        &proxy_bin,
+        &out_dir,
+        dial,
+    )
 }
 
 /// Build the relay command around the prepared agent command.
@@ -429,6 +532,7 @@ fn wrap_in_relay(
     relay: &PreparedRelay,
     proxy_bin: &str,
     out_dir: &Path,
+    dial: Option<std::net::SocketAddr>,
 ) -> anyhow::Result<tokio::process::Command> {
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
@@ -469,6 +573,10 @@ fn wrap_in_relay(
         "--remote-proxy-credential-fifo".into(),
         fifo.into(),
     ];
+    if let Some(dial) = dial {
+        args.push("--remote-proxy-dial".into());
+        args.push(dial.to_string().into());
+    }
     // The same per-agent trust variables as the local launch.
     let trust = llm_api_proxy::trust_env::TrustEnvFlags::for_agent(agent);
     for (enabled, flag) in [
@@ -641,5 +749,54 @@ mod tests {
             let last = codex.iter().rev().find(|(n, _)| *n == name).expect(name);
             assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandbox_route_admits_only_the_proxy() {
+        use ah_config_types::llm_proxy::LlmProxyUrl;
+        let remote = LlmProxyUrl::parse("https://proxy.example.com:18443").expect("url");
+        assert_eq!(
+            linux_sandbox_route_for(&remote),
+            LinuxSandboxRoute {
+                egress_hosts: vec!["proxy.example.com".to_string()],
+                host_loopback_ports: Vec::new(),
+                dial: None,
+            }
+        );
+        for local in [
+            "https://localhost:18443",
+            "https://127.0.0.1:18443",
+            "https://[::1]:18443",
+        ] {
+            let url = LlmProxyUrl::parse(local).expect("url");
+            assert_eq!(
+                linux_sandbox_route_for(&url),
+                LinuxSandboxRoute {
+                    egress_hosts: vec!["10.0.2.2".to_string()],
+                    host_loopback_ports: vec![18443],
+                    dial: Some("10.0.2.2:18443".parse().expect("addr")),
+                },
+                "{local}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restricting_repository_policy_refuses_remote_mode() {
+        let proxy = resolve_with(
+            Some(&section("https://proxy.example.com:18443")),
+            None,
+            AgentSoftware::Claude,
+            false,
+        )
+        .expect("resolves")
+        .expect("remote mode");
+        assert!(refuse_policy_restricted(false, &proxy).is_ok());
+        let error = refuse_policy_restricted(true, &proxy).expect_err("refused");
+        assert!(
+            error.to_string().contains("repository LLM policy"),
+            "{error}"
+        );
     }
 }

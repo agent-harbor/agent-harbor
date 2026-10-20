@@ -508,6 +508,12 @@ On the device, a remote-mode launch holds only a placeholder
   credential and copies none, so the session home is seeded neither from the
   developer's own agent login nor from a stored account of the device's
   registry.
+- `--account NAME` is the capture session's account name (item 2 above). It
+  is not resolved against the device's registry, so an account that exists
+  only on the proxy host can be selected, and one the proxy host does not
+  have fails the launch before the agent starts. Because a repository LLM
+  policy is evaluated against the device's own accounts, a session whose
+  policy restricts providers or accounts is refused in remote mode.
 - Every provider credential variable the operator exported is removed from
   the agent's environment, for every agent, and the agent's own credential
   variables are set to the placeholder. This deliberately departs from step 2

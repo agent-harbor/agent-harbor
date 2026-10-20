@@ -83,7 +83,10 @@
 //! [`HangEvidenceBundle`]: ah_hang_diag::HangEvidenceBundle
 //! [`BlockedCategory`]: ah_hang_diag::BlockedCategory
 
-use ah_hang_diag::{LadderEvent, StallConclusion, StallDelivery, StallReminder, StallSubject};
+use ah_hang_diag::{
+    BehaviourConclusion, BehaviourEvent, LadderEvent, StallConclusion, StallDelivery,
+    StallReminder, StallSubject,
+};
 use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{debug, warn};
 
@@ -100,6 +103,15 @@ pub const STALL_CONCLUDED: &str = "stall.concluded";
 /// `process.timeout` — a concluded command is still running: the periodic
 /// reminder that replaces the standing entry for it.
 pub const PROCESS_TIMEOUT: &str = "process.timeout";
+
+/// `loop.detected` — the agent loop detector concluded that the agent keeps
+/// repeating itself (`specs/Agent-Anti-Halting.md` § "Agent Loop Detector").
+pub const LOOP_DETECTED: &str = "loop.detected";
+
+/// `thinking.stall` — the thinking-stall detector concluded that the agent
+/// has made no meaningful progress for the configured timeout
+/// (`specs/Agent-Anti-Halting.md` § "Agent Thinking Stall Detector").
+pub const THINKING_STALL: &str = "thinking.stall";
 
 /// Set (by the REST executor) on a session's recorder when the session's
 /// server keeps no agent notification queue the recorder could publish to:
@@ -150,15 +162,114 @@ pub fn process_timeout_kind() -> EventKind {
     EventKind::new(PROCESS_TIMEOUT).expect("`process.timeout` is a valid event kind")
 }
 
+/// The validated [`EventKind`] for [`LOOP_DETECTED`].
+///
+/// # Panics
+///
+/// Never in practice: the literal is checked by
+/// `the_class_one_kinds_are_valid_event_kinds`.
+#[must_use]
+pub fn loop_detected_kind() -> EventKind {
+    EventKind::new(LOOP_DETECTED).expect("`loop.detected` is a valid event kind")
+}
+
+/// The validated [`EventKind`] for [`THINKING_STALL`].
+///
+/// # Panics
+///
+/// Never in practice: the literal is checked by
+/// `the_class_one_kinds_are_valid_event_kinds`.
+#[must_use]
+pub fn thinking_stall_kind() -> EventKind {
+    EventKind::new(THINKING_STALL).expect("`thinking.stall` is a valid event kind")
+}
+
 /// Register **exactly** the kinds the class-1 producer ships, in class 1: the
-/// conclusion and its periodic reminder.
+/// hang ladder's conclusion and its periodic reminder, and the two
+/// behavioural detectors' conclusions.
 ///
 /// A separate registrar, like every other producer's, because admission
 /// follows a detector: a process that does not run the Anti-Halting Monitor
-/// has nothing that could conclude a stall and must not be admitting the kinds.
+/// has nothing that could conclude a stall and must not be admitting the
+/// kinds. All four belong to that one detector — the monitor owns the hang
+/// ladder, the loop detector and the thinking-stall detector — so they share
+/// its registrar rather than pretending to come from three.
 pub fn register_anti_halting_producer(allowlist: &mut AdmissionAllowlist) {
     allowlist.register(stall_concluded_kind(), AdmissionClass::HaltingAndStalls);
     allowlist.register(process_timeout_kind(), AdmissionClass::HaltingAndStalls);
+    allowlist.register(loop_detected_kind(), AdmissionClass::HaltingAndStalls);
+    allowlist.register(thinking_stall_kind(), AdmissionClass::HaltingAndStalls);
+}
+
+/// The coalescing key of a behavioural detector's conclusion: the detector
+/// and the session, never the pattern.
+///
+/// One line per detector per session: a loop that turns from a
+/// `command_loop` into an `oscillation` is the same standing condition said
+/// better, not a second one, and the monitor retracts the old pattern before
+/// it concludes the new one either way.
+#[must_use]
+pub fn behaviour_correlation_id(subject_session: &str, is_loop: bool) -> String {
+    let detector = if is_loop { "loop" } else { "thinking_stall" };
+    format!("behaviour:{detector}:{subject_session}")
+}
+
+/// Compose the `summary` of a `loop.detected` or `thinking.stall` event.
+///
+/// **Reads only substrate-computed fields** of the conclusion: the closed
+/// vocabulary pattern, the repetition count or the elapsed time, and the
+/// session. Never the repeated command, the path read or the test name —
+/// text the agent assembled, often out of a file it read, which must not
+/// reach a `trust: substrate` summary (`ah_hang_diag::BehaviourConclusion`).
+#[must_use]
+pub fn behaviour_summary(subject_session: &str, conclusion: &BehaviourConclusion) -> String {
+    if conclusion.pattern.is_loop() {
+        format!(
+            "the agent in session {subject_session} is looping: {} ({}), {} times so far — it \
+             is not making progress by repeating this",
+            conclusion.pattern.description(),
+            conclusion.pattern.code(),
+            conclusion.repetitions,
+        )
+    } else {
+        format!(
+            "the agent in session {subject_session} has made no meaningful progress for {}: {} \
+             ({}) — no file written, no output produced and no new command run in that time",
+            human_duration(conclusion.lasted),
+            conclusion.pattern.description(),
+            conclusion.pattern.code(),
+        )
+    }
+}
+
+/// The event a behavioural conclusion publishes: [`Trust::Substrate`],
+/// correlated per detector and session ([`behaviour_correlation_id`]).
+///
+/// No `follow_up`: there is no bundle to read and no process to drive. What
+/// the reader needs is the fact, which the summary states in full.
+///
+/// [`Trust::Substrate`]: crate::model::Trust::Substrate
+#[must_use]
+pub fn behaviour_event(
+    source: &str,
+    subject_session: &str,
+    conclusion: &BehaviourConclusion,
+) -> NewEvent {
+    let kind = if conclusion.pattern.is_loop() {
+        loop_detected_kind()
+    } else {
+        thinking_stall_kind()
+    };
+    NewEvent::substrate(
+        kind,
+        EventSeverity::Warning,
+        source,
+        behaviour_summary(subject_session, conclusion),
+    )
+    .with_correlation_id(behaviour_correlation_id(
+        subject_session,
+        conclusion.pattern.is_loop(),
+    ))
 }
 
 /// The coalescing key of a stall: the monitored command **instance** inside
@@ -480,6 +591,79 @@ impl AgentSessionProgress {
     }
 }
 
+impl AgentSessionProgress {
+    /// Publish **one** `loop.detected` / `thinking.stall` for `conclusion`
+    /// into `recipient_session`'s queue, about the agent running in
+    /// `subject_session`.
+    ///
+    /// `Ok(None)` when the conclusion was delivered in-band
+    /// ([`StallDelivery::InBand`]), for the same reason a `stall.concluded`
+    /// is not published then. No behavioural conclusion resolves to in-band
+    /// today (there is no command to detach), and the arm is here so that
+    /// the decision is honoured rather than assumed.
+    pub async fn publish_behaviour_conclusion(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_session: &str,
+        conclusion: &BehaviourConclusion,
+    ) -> Result<Option<NotificationEvent>, QueueError> {
+        match conclusion.delivery {
+            StallDelivery::InBand => Ok(None),
+            StallDelivery::Monitor => {
+                let event = behaviour_event(self.source(), subject_session, conclusion);
+                self.queue().append(org_id, recipient_session, event).await.map(Some)
+            }
+        }
+    }
+
+    /// Retract the standing `loop.detected` (`is_loop`) or `thinking.stall`
+    /// entry for `subject_session`, because the pattern stopped.
+    ///
+    /// `Ok(None)` when nothing stood — the detector never concluded, or the
+    /// entry was already retracted.
+    pub async fn withdraw_behaviour_conclusion(
+        &self,
+        org_id: &str,
+        recipient_session: &str,
+        subject_session: &str,
+        is_loop: bool,
+    ) -> Result<Option<Retraction>, QueueError> {
+        let kind = if is_loop {
+            loop_detected_kind()
+        } else {
+            thinking_stall_kind()
+        };
+        let correlation = behaviour_correlation_id(subject_session, is_loop);
+        let Some(standing) = self
+            .queue()
+            .find_live_correlated(org_id, recipient_session, &kind, &correlation)
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.queue().retract(org_id, recipient_session, standing.id).await.map(Some)
+    }
+}
+
+/// What [`AntiHaltingChannel::observe_behaviour`] did with one behavioural
+/// event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BehaviourOutcome {
+    /// The conclusion was published.
+    Published(NotificationEvent),
+    /// The conclusion had already reached the agent in-band; nothing was
+    /// published.
+    DeliveredInBand,
+    /// A standing conclusion was retracted because the pattern stopped.
+    Retracted(Retraction),
+    /// The pattern stopped with nothing standing for it.
+    NothingStanding,
+    /// The subject session is in a planned rate/usage-limit wait-out
+    /// (`RAR5`): the watchdog is paused and nothing was published.
+    SuppressedDuringRateLimitWait,
+}
+
 /// What [`AntiHaltingChannel::observe`] did with one ladder event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LadderOutcome {
@@ -596,6 +780,94 @@ impl AntiHaltingChannel {
         }
     }
 
+    /// Act on one **behavioural** event: the agent loop detector's or the
+    /// thinking-stall detector's conclusion, or its clearing.
+    ///
+    /// The ladder's contract, applied to the detectors that watch the agent
+    /// rather than one command: a conclusion publishes one line, its
+    /// clearing retracts it, and nothing else is published. The monitor
+    /// emits a conclusion once per standing pattern
+    /// (`AntiHaltingMonitor::check_loop_detection`), so this does not have to
+    /// de-duplicate; what it does have to do is honour the same
+    /// rate-limit-wait suppression, because an agent waiting out a provider
+    /// limit on purpose is neither looping nor stalling.
+    pub async fn observe_behaviour(
+        &self,
+        event: &BehaviourEvent,
+    ) -> Result<BehaviourOutcome, QueueError> {
+        match event {
+            BehaviourEvent::LoopConcluded(_) | BehaviourEvent::StallConcluded(_)
+                if self
+                    .progress
+                    .rate_limit_wait(&self.org_id, &self.subject_session)
+                    .await
+                    .is_some() =>
+            {
+                Ok(BehaviourOutcome::SuppressedDuringRateLimitWait)
+            }
+            BehaviourEvent::LoopConcluded(conclusion)
+            | BehaviourEvent::StallConcluded(conclusion) => Ok(
+                match self
+                    .progress
+                    .publish_behaviour_conclusion(
+                        &self.org_id,
+                        &self.recipient_session,
+                        &self.subject_session,
+                        conclusion,
+                    )
+                    .await?
+                {
+                    Some(event) => BehaviourOutcome::Published(event),
+                    None => BehaviourOutcome::DeliveredInBand,
+                },
+            ),
+            BehaviourEvent::LoopResolved | BehaviourEvent::StallResolved => {
+                let is_loop = matches!(event, BehaviourEvent::LoopResolved);
+                Ok(
+                    match self
+                        .progress
+                        .withdraw_behaviour_conclusion(
+                            &self.org_id,
+                            &self.recipient_session,
+                            &self.subject_session,
+                            is_loop,
+                        )
+                        .await?
+                    {
+                        Some(retraction) => BehaviourOutcome::Retracted(retraction),
+                        None => BehaviourOutcome::NothingStanding,
+                    },
+                )
+            }
+        }
+    }
+
+    /// Consume `events` — the behavioural detectors' — until every sender is
+    /// gone, acting on each. The behavioural half of [`Self::run`], and it
+    /// swallows failures for the same reason.
+    pub async fn run_behaviour(self, mut events: UnboundedReceiver<BehaviourEvent>) {
+        while let Some(event) = events.recv().await {
+            match self.observe_behaviour(&event).await {
+                Ok(outcome) => debug!(
+                    component = "ah-notification-routing",
+                    operation = "anti_halting_behaviour",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    outcome = ?outcome,
+                    "observed a behavioural detector event"
+                ),
+                Err(error) => warn!(
+                    component = "ah-notification-routing",
+                    operation = "anti_halting_behaviour",
+                    recipient_session = %self.recipient_session,
+                    subject_session = %self.subject_session,
+                    "could not publish a behavioural detector event to the notification \
+                     channel: {error}"
+                ),
+            }
+        }
+    }
+
     /// Consume `events` until every sender is gone, acting on each.
     ///
     /// Never fails the monitor it serves: a conclusion that could not be
@@ -650,14 +922,21 @@ mod tests {
     fn the_class_one_kinds_are_valid_event_kinds() {
         assert_eq!(stall_concluded_kind().as_str(), STALL_CONCLUDED);
         assert_eq!(process_timeout_kind().as_str(), PROCESS_TIMEOUT);
+        assert_eq!(loop_detected_kind().as_str(), LOOP_DETECTED);
+        assert_eq!(thinking_stall_kind().as_str(), THINKING_STALL);
     }
 
     #[test]
     fn the_registrar_admits_the_conclusion_and_its_reminder_in_class_one() {
         let mut allowlist = AdmissionAllowlist::new();
         register_anti_halting_producer(&mut allowlist);
-        assert_eq!(allowlist.len(), 2);
-        for kind in [stall_concluded_kind(), process_timeout_kind()] {
+        assert_eq!(allowlist.len(), 4);
+        for kind in [
+            stall_concluded_kind(),
+            process_timeout_kind(),
+            loop_detected_kind(),
+            thinking_stall_kind(),
+        ] {
             assert_eq!(allowlist.admit(&kind), Ok(AdmissionClass::HaltingAndStalls));
         }
     }

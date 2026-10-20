@@ -242,6 +242,8 @@ impl ResearchRefineArgs {
             // Research refine reviewers use the Electron default browser; a real
             // Chromium can be added to `ah research refine` later if needed.
             browser: None,
+            browser_profile: None,
+            timeout: None,
             guidance: self.guidance,
             reviewers: self.facets,
             with_agents: self.with_agents,
@@ -255,6 +257,7 @@ impl ResearchRefineArgs {
             apply_findings: None,
             auto_answer: self.auto_answer,
             domain: RefinementDomain::Research,
+            repo_flag: None,
         }
     }
 

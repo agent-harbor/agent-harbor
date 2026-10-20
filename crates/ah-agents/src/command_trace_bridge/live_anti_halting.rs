@@ -192,9 +192,10 @@ use ah_command_trace_proto::command_selection::{
     agent_internal_shell, env_value, is_package_script, is_shell_image,
 };
 use ah_command_trace_server::anti_halting::{
-    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BroadcastEventEmitter, CommandLaunch,
-    EventEmitter, ForegroundDeliveryCapability, HangAction, LadderEventForwarder, MonitorClock,
-    ProcessTimeouts, RecoveryAction, ResolvedDelivery, StallIncident,
+    AntiHaltingConfig, AntiHaltingEvent, AntiHaltingMonitor, BehaviourEventForwarder,
+    BroadcastEventEmitter, CommandLaunch, EventEmitter, ForegroundDeliveryCapability, HangAction,
+    LadderEventForwarder, MonitorClock, ProcessTimeouts, RecoveryAction, ResolvedDelivery,
+    StallIncident, TestResult,
 };
 use ah_hang_diag::{HangDiagnosticEngine, StallConclusion, StallDelivery};
 use ah_notification_routing::AntiHaltingChannel;
@@ -612,6 +613,10 @@ enum LiveInput {
     /// The agent reported that a command it started keeps running after the
     /// tool call that started it returned.
     BackgroundLaunch(BackgroundLaunch),
+    /// Something the agent itself did, read from its native session file by
+    /// the recorder's session watcher: the session's behavioural detectors'
+    /// input ([`AgentActivity`]).
+    Activity(AgentActivity),
     /// An `ah agent pty-snapshot|send-keys|kill|list-background` in another
     /// process asked the session's background manager to do something. The
     /// answer goes back on the reply channel, which the endpoint's
@@ -622,6 +627,39 @@ enum LiveInput {
         std::sync::mpsc::Sender<ah_background_proc::ControlAnswer>,
     ),
     Shutdown(Option<oneshot::Sender<()>>),
+}
+
+/// Something the **agent** did, as its own native session file reports it.
+///
+/// The behavioural detectors watch the agent rather than a process, and the
+/// process tree shows almost nothing of what the agent does: a tool call that
+/// reads a file, a model turn that produces only thinking, a human typing a
+/// new instruction — none of them start a process. The one place they are
+/// visible is the agent's native session file, which the recorder already
+/// watches for its own event fusion
+/// ([`crate::session_watchers`]); [`AgentActivityReader`] turns its entries
+/// into these.
+///
+/// Covered for the nine agents that have a recorder session watcher
+/// (`ah_agents::session_watchers::agent_has_recorder_session_watcher`): Claude
+/// Code, Codex, Goose, opencode, Grok, Gemini CLI, Qwen Code, Copilot CLI and
+/// AntiGravity — ACP sessions among them, because the watcher reads the
+/// agent's file whatever transport drives the agent. For any other agent the
+/// detectors still see the **commands** the shim reports (so a command loop is
+/// detected) and nothing else, which is stated in
+/// `specs/Agent-Anti-Halting.md` § "Agent Loop Detector".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentActivity {
+    /// The agent made a tool call. One model round trip, which is what the
+    /// thinking-stall detector counts for `analysis_paralysis` ("API calls
+    /// but no file changes").
+    ToolCall,
+    /// The agent read a file (a successful read-tool call), with the path it
+    /// read.
+    FileRead(String),
+    /// A human sent the agent a new instruction: a fresh start for both
+    /// detectors.
+    UserTurn,
 }
 
 /// The non-blocking side of a [`LiveAntiHalting`] task: what the bridge's
@@ -715,6 +753,13 @@ impl LiveAntiHaltingInput {
     pub fn record_background_launch(&self, launch: BackgroundLaunch) {
         let _ = self.sender.send(LiveInput::BackgroundLaunch(launch));
     }
+
+    /// Report something the agent itself did, read from its native session
+    /// file by the recorder's session watcher ([`AgentActivityReader`]): the
+    /// session's loop and thinking-stall detectors' input.
+    pub fn record_agent_activity(&self, activity: AgentActivity) {
+        let _ = self.sender.send(LiveInput::Activity(activity));
+    }
 }
 
 /// The running monitor task for one session's live commands.
@@ -781,6 +826,11 @@ impl LiveAntiHalting {
     /// See [`LiveAntiHaltingInput::record_background_launch`].
     pub fn record_background_launch(&self, launch: BackgroundLaunch) {
         self.input.record_background_launch(launch);
+    }
+
+    /// See [`LiveAntiHaltingInput::record_agent_activity`].
+    pub fn record_agent_activity(&self, activity: AgentActivity) {
+        self.input.record_agent_activity(activity);
     }
 
     /// Stop every monitor — retracting each standing conclusion — and wait
@@ -1130,6 +1180,41 @@ struct LiveCommands {
     /// when the recorder installed no transport (the in-band conclusion then
     /// degrades to queue delivery). See [`CommandTakeover`].
     takeover: Option<Arc<dyn CommandTakeover>>,
+    /// The **session's** behavioural detectors (M12): one further
+    /// [`AntiHaltingMonitor`], used for nothing but its [`LoopDetector`] and
+    /// [`StallDetector`].
+    ///
+    /// A loop and a thinking stall are properties of the **agent across
+    /// commands**, and the monitors above watch one command each: a monitor
+    /// that sees one command can never see a repeat of it, and one that is
+    /// created when a command starts and dropped when it ends cannot measure
+    /// time spent not running commands at all. So the session keeps one
+    /// monitor of its own, which never starts a process
+    /// ([`AntiHaltingMonitor::record_command_action`] rather than
+    /// `start_command`) and whose conclusions reach the queue through
+    /// [`BehaviourEventForwarder`].
+    ///
+    /// [`LoopDetector`]: ah_loop_detector::LoopDetector
+    /// [`StallDetector`]: ah_stall_detector::StallDetector
+    behaviour: AntiHaltingMonitor,
+    /// The behavioural detectors' class-1 consumer, when the session has a
+    /// notification channel.
+    behaviour_consumer: Option<tokio::task::JoinHandle<()>>,
+    /// Files the session has written so far (the shim's `FileWrite`s and the
+    /// agent's own successful file-edit tool calls): the thinking-stall
+    /// detector's progress counter.
+    session_writes: usize,
+    /// Bytes of command output the session has produced so far: the other
+    /// progress counter, so a command that prints while it works keeps the
+    /// baseline moving.
+    session_output_bytes: u64,
+    /// The last command the agent ran, as its monitor was told it. A new one
+    /// is meaningful progress; running the same one again is not.
+    last_command: Option<String>,
+    /// Monitored commands recognised as **test runs**, by key: the test
+    /// command, remembered until its exit code says whether it passed
+    /// ([`AntiHaltingMonitor::record_test_run`]).
+    test_commands: HashMap<u64, String>,
 }
 
 impl LiveCommands {
@@ -1156,11 +1241,20 @@ impl LiveCommands {
         let mut emitters: Vec<Arc<dyn EventEmitter>> = vec![Arc::new(ConclusionTap(tap))];
         // M7's class-1 producer, attached to every monitor of the session.
         let mut ladder = None;
+        // M12's: the behavioural detectors' conclusions and their
+        // retractions, on a channel of their own because they are not ladder
+        // events about a command.
+        let mut behaviour_consumer = None;
         let consumer = match channel {
             Some(channel) => {
                 let (forwarder, receiver) = LadderEventForwarder::channel();
                 emitters.push(Arc::new(forwarder.clone()));
                 ladder = Some(forwarder);
+                let (behaviour, behaviour_receiver) = BehaviourEventForwarder::channel();
+                emitters.push(Arc::new(behaviour));
+                behaviour_consumer = Some(tokio::spawn(
+                    channel.clone().run_behaviour(behaviour_receiver),
+                ));
                 Some(tokio::spawn(channel.run(receiver)))
             }
             None => {
@@ -1211,11 +1305,20 @@ impl LiveCommands {
             }
         };
         let process_timeouts = config.process_timeouts;
+        // The session's behavioural detectors share the engine (it is never
+        // asked for a diagnosis here) and every emitter, so their conclusions
+        // travel the same way the ladder's do.
+        let mut behaviour = AntiHaltingMonitor::with_engine(config.clone(), Arc::clone(&engine));
+        let shared: Arc<dyn EventEmitter> = Arc::new(BroadcastEventEmitter::new(emitters));
+        behaviour.set_event_emitter(Arc::clone(&shared));
+        if let Some(clock) = &clock {
+            behaviour.set_clock(Arc::clone(clock));
+        }
         Self {
             config,
             session_id,
             engine,
-            emitter: Some(Arc::new(BroadcastEventEmitter::new(emitters))),
+            emitter: Some(shared),
             consumer,
             conclusions,
             session_events,
@@ -1240,6 +1343,12 @@ impl LiveCommands {
             pending_launches: VecDeque::new(),
             background,
             takeover,
+            behaviour,
+            behaviour_consumer,
+            session_writes: 0,
+            session_output_bytes: 0,
+            last_command: None,
+            test_commands: HashMap::new(),
         }
     }
 
@@ -1296,6 +1405,7 @@ impl LiveCommands {
                 bytes_written,
             } => self.file_written(command_id, &path, bytes_written),
             LiveInput::BackgroundLaunch(launch) => self.background_launched(launch),
+            LiveInput::Activity(activity) => self.agent_activity(activity),
             #[cfg(unix)]
             LiveInput::Control(op, reply) => {
                 let session_id = self.session_id.clone();
@@ -1566,7 +1676,7 @@ impl LiveCommands {
         if let Some(clock) = &self.clock {
             monitor.set_clock(Arc::clone(clock));
         }
-        if let Err(error) = monitor.start_command(pid, description) {
+        if let Err(error) = monitor.start_command(pid, description.clone()) {
             warn!(
                 component = "ah-agents",
                 operation = "live_anti_halting",
@@ -1584,6 +1694,15 @@ impl LiveCommands {
             "monitoring a command"
         );
         self.root_pids.insert(pid, key);
+        // The session's behavioural detectors see every command the agent
+        // ran, which is what makes a `command_loop` (or an `oscillation`)
+        // visible at all, and a new command is meaningful progress for the
+        // thinking-stall detector's baseline.
+        self.behaviour.record_command_action(&description);
+        if is_test_command(&description) {
+            self.test_commands.insert(key, description.clone());
+        }
+        self.last_command = Some(description.clone());
         self.commands.insert(
             key,
             LiveCommand {
@@ -1905,6 +2024,9 @@ impl LiveCommands {
             );
             return;
         }
+        // Output is progress: a command that prints while it works keeps the
+        // session's thinking-stall baseline moving.
+        self.session_output_bytes = self.session_output_bytes.saturating_add(data.len() as u64);
         if let Some(command) = self.commands.get_mut(&key) {
             match command.monitor.process_output(data) {
                 Ok(Some(feedback)) => debug!(
@@ -1951,6 +2073,11 @@ impl LiveCommands {
         {
             command.monitor.record_file_write(path);
         }
+        // A file written is the clearest sign the session moved on, for the
+        // thinking-stall detector's baseline as much as for an incident's
+        // recovery.
+        self.session_writes = self.session_writes.saturating_add(1);
+        self.behaviour.record_file_write(path);
         self.confirm(
             &RecoveryAction::FileWritten {
                 path,
@@ -1972,6 +2099,24 @@ impl LiveCommands {
             self.members.remove(member);
         }
         let monitor_code = exit_code.filter(|_| signal.is_none());
+        // A test command's outcome is its exit code: the loop detector's
+        // `test_loop` is "the same test run again with the same result", and
+        // what the substrate observes is the command and how it ended.
+        if let Some(test) = self.test_commands.remove(&key) {
+            let result = match monitor_code {
+                Some(0) => TestResult::Passed,
+                Some(code) => TestResult::Failed {
+                    message: format!("exit code {code}"),
+                },
+                None => TestResult::Failed {
+                    message: match signal {
+                        Some(signal) => format!("killed by signal {signal}"),
+                        None => "ended without an exit code".to_string(),
+                    },
+                },
+            };
+            self.behaviour.record_test_run(test, result);
+        }
         if let Err(error) = command.monitor.stop_command(monitor_code) {
             debug!(
                 component = "ah-agents",
@@ -2155,6 +2300,33 @@ impl LiveCommands {
             }
         }
         self.take_conclusions();
+        // The session's behavioural detectors (M12). Their input is the
+        // cumulative progress of the session; `check_*` publishes a
+        // conclusion the first time a pattern stands and retracts it when it
+        // stops ([`AntiHaltingMonitor::check_loop_detection`]).
+        self.behaviour.update_workspace_progress(
+            self.session_writes,
+            self.session_output_bytes,
+            self.last_command.as_deref(),
+        );
+        if let Some(feedback) = self.behaviour.check_loop_detection() {
+            debug!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                kind = ?feedback.kind,
+                "the agent loop detector reports a repeated pattern"
+            );
+        }
+        if let Some(feedback) = self.behaviour.check_stall_detection() {
+            debug!(
+                component = "ah-agents",
+                operation = "live_anti_halting",
+                session_id = %self.session_id,
+                kind = ?feedback.kind,
+                "the thinking-stall detector reports no meaningful progress"
+            );
+        }
         // The auto-termination watchdog of the taken-over (`auto_background`)
         // trees: every tick, a tree left without interaction for
         // `[anti_halting.interactive_background] timeout` is terminated through
@@ -2453,6 +2625,29 @@ impl LiveCommands {
         }
     }
 
+    /// Something the agent itself did, from its native session file.
+    fn agent_activity(&mut self, activity: AgentActivity) {
+        match activity {
+            // A tool call is one model round trip: what the thinking-stall
+            // detector counts for `analysis_paralysis`. It is deliberately
+            // not counted as progress — asking for a tool is not making a
+            // change.
+            AgentActivity::ToolCall => self.behaviour.record_api_call(),
+            // A file read feeds both detectors: the loop detector's
+            // `read_loop` and the thinking-stall detector's `research_loop`.
+            AgentActivity::FileRead(path) => self.behaviour.record_file_read(path),
+            // A new human instruction is a fresh start: whatever the agent
+            // was repeating, it was just told something else, and the clock
+            // for "no meaningful progress" starts again. Both standing
+            // conclusions are retracted by the clearing this emits.
+            AgentActivity::UserTurn => {
+                self.behaviour.clear_loop_history();
+                self.behaviour.reset_stall_baseline();
+                self.last_command = None;
+            }
+        }
+    }
+
     /// The agent left a command running in the background: mark the command
     /// it names, or keep the report until that command starts.
     fn background_launched(&mut self, launch: BackgroundLaunch) {
@@ -2542,6 +2737,12 @@ impl LiveCommands {
         }
         self.root_pids.clear();
         self.members.clear();
+        // A session that ends with a loop or a thinking stall standing must
+        // not leave the line on the queue: the agent is gone, so the
+        // condition no longer holds.
+        self.behaviour.clear_loop_history();
+        self.behaviour.reset_stall_baseline();
+        self.test_commands.clear();
         // Session end: Agent Harbor owns every taken-over (`auto_background`)
         // process tree, because the agent harness was told the command exited
         // 130, so terminate and reap them all before the session reaches a
@@ -2571,6 +2772,20 @@ impl LiveCommands {
         // sender closes and the producer ends after acting on what it has.
         self.emitter = None;
         self.ladder = None;
+        self.behaviour =
+            AntiHaltingMonitor::with_engine(self.config.clone(), Arc::clone(&self.engine));
+        if let Some(consumer) = self.behaviour_consumer.take() {
+            if tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT, consumer).await.is_err() {
+                warn!(
+                    component = "ah-agents",
+                    operation = "live_anti_halting",
+                    session_id = %self.session_id,
+                    "the behavioural notification channel did not drain within {} s; a standing \
+                     loop or thinking-stall notification may not have been retracted",
+                    CHANNEL_DRAIN_TIMEOUT.as_secs()
+                );
+            }
+        }
         if let Some(consumer) = self.consumer.take() {
             if tokio::time::timeout(CHANNEL_DRAIN_TIMEOUT, consumer).await.is_err() {
                 warn!(
@@ -2837,6 +3052,269 @@ fn background_launch_in(
                 .map(BackgroundLaunch::CommandString)
         }
     }
+}
+
+/// Whether `command` — a command string the agent ran, as the monitor was
+/// told it — **runs tests**.
+///
+/// The loop detector's `test_loop` is "the same test run again with the same
+/// result" (`specs/Agent-Anti-Halting.md` § "Agent Loop Detector"), which
+/// needs the substrate to know which commands are test runs. It is decided
+/// from the command's own words, against the runners this repository and the
+/// surveyed agents actually invoke; an unrecognised test runner simply
+/// records a `command_loop` instead, which is the same conclusion reached by
+/// the other threshold.
+///
+/// Two things make the match the command's rather than a substring's:
+///
+///  * a **program position** is the first word, a word after a shell's
+///    command-string flag (`sh -c …`, `bash -lc …`) or a word after a
+///    separator (`&&`, `||`, `;`, `|`), so `echo cargo test` is not a test
+///    run and `bash -c 'cargo test'` is;
+///  * a **subcommand** is matched among the words that follow its program,
+///    which is what makes `cargo --quiet test` and `just -f justfile test`
+///    test runs (an option's value cannot be told from a subcommand without
+///    knowing each tool's option arity) while `cargo build --features
+///    testing` is not one — `testing` is not the word `test`.
+#[must_use]
+fn is_test_command(command: &str) -> bool {
+    /// Programs whose whole purpose is running tests.
+    const TEST_PROGRAMS: &[&str] = &[
+        "pytest",
+        "jest",
+        "vitest",
+        "mocha",
+        "rspec",
+        "nextest",
+        "ctest",
+        "tox",
+        "phpunit",
+        "bats",
+        "ava",
+        "karma",
+        "gotestsum",
+    ];
+    /// `<program> <subcommand>` forms: a program and the subcommand that
+    /// makes it a test run.
+    const TEST_SUBCOMMANDS: &[(&str, &str)] = &[
+        ("cargo", "test"),
+        ("cargo", "nextest"),
+        ("go", "test"),
+        ("npm", "test"),
+        ("yarn", "test"),
+        ("pnpm", "test"),
+        ("bun", "test"),
+        ("dotnet", "test"),
+        ("swift", "test"),
+        ("mvn", "test"),
+        ("gradle", "test"),
+        ("just", "test"),
+        ("make", "test"),
+        ("make", "check"),
+        ("zig", "test"),
+        ("deno", "test"),
+    ];
+    /// What puts the **next** word in a program position.
+    const OPENS_A_COMMAND: &[&str] = &["&&", "||", ";", "|", "("];
+
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let base = |word: &str| {
+        word.trim_matches(['\'', '"', '(', ';'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .trim_end_matches(".exe")
+            .to_string()
+    };
+    for (index, word) in words.iter().enumerate() {
+        let in_program_position = index == 0
+            || words.get(index - 1).is_some_and(|previous| {
+                OPENS_A_COMMAND.contains(previous)
+                    // A shell's command-string flag: `-c`, `-lc`, `-ic`, …
+                    || (previous.starts_with('-') && previous.ends_with('c'))
+            });
+        if !in_program_position {
+            continue;
+        }
+        let name = base(word);
+        if TEST_PROGRAMS.contains(&name.as_str()) {
+            return true;
+        }
+        // The subcommand is matched among this program's own words, up to
+        // the next thing that opens a command.
+        let rest = words[index + 1..]
+            .iter()
+            .take_while(|candidate| !OPENS_A_COMMAND.contains(*candidate))
+            .map(|candidate| base(candidate));
+        let subcommands: Vec<&str> = TEST_SUBCOMMANDS
+            .iter()
+            .filter(|(program, _)| *program == name)
+            .map(|(_, subcommand)| *subcommand)
+            .collect();
+        if !subcommands.is_empty()
+            && rest.into_iter().any(|word| subcommands.contains(&word.as_str()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The most file-reading tool calls awaiting their result at once.
+const MAX_PENDING_FILE_READS: usize = 256;
+
+/// Recognises, in an agent's native session events (the recorder's session
+/// watcher), what the **agent itself** did: its tool calls, the files it
+/// read, and a new instruction from a human ([`AgentActivity`]).
+///
+/// The counterpart of [`AgentFileWrites`] for the signals the behavioural
+/// detectors need and the command-trace shim cannot see. A tool call never
+/// starts a process unless it runs a command, a file read is a library call
+/// inside the agent, and a human typing is not a process event at all.
+///
+/// A read is reported only when its tool call **succeeded** and named a path,
+/// for the same reason a write is: a failed call read nothing.
+#[derive(Debug, Default)]
+pub struct AgentActivityReader {
+    /// Read-tool calls awaiting their result: tool id → path.
+    pending: HashMap<String, String>,
+}
+
+impl AgentActivityReader {
+    /// Observe one session entry, returning everything it says the agent did
+    /// (a read-tool call is both a tool call and, once it succeeds, a read).
+    pub fn observe(
+        &mut self,
+        entry: &crate::session_watchers::SessionEntryType,
+    ) -> Vec<AgentActivity> {
+        use crate::session_watchers::SessionEntryType;
+        match entry {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                if let (Some(tool_id), Some(path)) =
+                    (tool_id.as_ref(), read_target(tool_name, args))
+                {
+                    if self.pending.len() >= MAX_PENDING_FILE_READS {
+                        self.pending.clear();
+                    }
+                    self.pending.insert(tool_id.clone(), path);
+                }
+                vec![AgentActivity::ToolCall]
+            }
+            SessionEntryType::ToolResult {
+                tool_id, is_error, ..
+            } => self
+                .pending
+                .remove(tool_id)
+                .filter(|_| !is_error)
+                .map(|path| vec![AgentActivity::FileRead(path)])
+                .unwrap_or_default(),
+            SessionEntryType::UserMessage { .. } => vec![AgentActivity::UserTurn],
+            SessionEntryType::AgentMessage { .. }
+            | SessionEntryType::SessionHeader { .. }
+            | SessionEntryType::Unknown { .. } => Vec::new(),
+        }
+    }
+}
+
+/// A tool name with its separators and case removed, so one entry covers
+/// `read_file`, `readFile` and `ReadFile`.
+fn normalized_tool_name(tool_name: &str) -> String {
+    tool_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether `tool_name` names a tool whose **whole job** is reading a file.
+///
+/// The spellings are the ones the nine watched agents actually put in their
+/// session files, each pinned by
+/// `the_read_tool_spellings_are_the_ones_the_watchers_emit`:
+///
+/// | Spelling | Agent | Where it is seen |
+/// | --- | --- | --- |
+/// | `Read` | Claude Code, Codex | `session_watchers/claude_code.rs`, `session_watchers/codex.rs` (Codex maps its own `read` onto it) |
+/// | `read` | opencode | `session_watchers/opencode.rs` |
+/// | `read_file`, `read_many_files` | Gemini CLI, Qwen Code | `session_watchers/gemini.rs`, `session_watchers/qwen.rs` (Qwen shares Gemini's format) |
+/// | `file_read` | the expected-events notifier's normalized vocabulary | `libah-expected-events-notifier` |
+/// | `view`, `view_file`, `cat` | the bare forms older Goose releases and several MCP servers register | `llm-api-proxy/src/scenario/tool_profiles.rs` |
+/// | `read_text_file` | ACP's own file-reading method, which an agent may expose as a tool of that name | `fs/read_text_file`, e.g. `crates/ah-cli/tests/acp_full_relay.rs` |
+/// | `NotebookRead`, `open_notebook`, `read_notebook` | the notebook readers beside Claude Code's `NotebookEdit` | `writes_files` carries the editing half |
+///
+/// An **overloaded** editor tool — one name whose `command` argument says
+/// whether this call reads or writes — is not here; see
+/// [`is_overloaded_editor`].
+fn reads_files(tool_name: &str) -> bool {
+    matches!(
+        normalized_tool_name(tool_name).as_str(),
+        "read"
+            | "readfile"
+            | "fileread"
+            | "readmanyfiles"
+            | "readtextfile"
+            | "view"
+            | "viewfile"
+            | "cat"
+            | "opennotebook"
+            | "readnotebook"
+            | "notebookread"
+    )
+}
+
+/// Whether `tool_name` names an editor tool **overloaded** on a `command`
+/// argument, of whose commands only `view` reads.
+///
+/// Goose 1.23.x registers its developer extension's editor as
+/// `developer__text_editor` and takes `command: view|write|str_replace|insert`
+/// (`llm-api-proxy/src/scenario/tool_profiles.rs`, which documents the
+/// prefixed names Goose actually executes); Anthropic's own text-editor tool
+/// is `str_replace_editor` with the same shape
+/// (`libah-expected-events-notifier`). Treating either as a read whatever
+/// its `command` would count every edit as a read and turn the
+/// read-before-edit shape into a `read_loop`; treating it as never a read
+/// would lose Goose's reads entirely.
+fn is_overloaded_editor(tool_name: &str) -> bool {
+    matches!(
+        normalized_tool_name(tool_name).as_str(),
+        "developertexteditor" | "strreplaceeditor" | "texteditor" | "strreplacebasededittool"
+    )
+}
+
+/// The file this tool call **reads**, if it reads one.
+fn read_target(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    if reads_files(tool_name) {
+        return read_path(args);
+    }
+    if is_overloaded_editor(tool_name)
+        && args.get("command").and_then(serde_json::Value::as_str) == Some("view")
+    {
+        return read_path(args);
+    }
+    None
+}
+
+/// The file a read-tool call targets: its path argument.
+fn read_path(args: &serde_json::Value) -> Option<String> {
+    for key in [
+        "file_path",
+        "path",
+        "filename",
+        "absolute_path",
+        "notebook_path",
+        "target_file",
+    ] {
+        if let Some(path) = args.get(key).and_then(serde_json::Value::as_str) {
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The most file-writing tool calls awaiting their result at once.
@@ -4486,6 +4964,272 @@ mod tests {
     /// The agent's own successful file edits are file writes; failed ones,
     /// reads and commands are not, and an edit is reported once, at its
     /// result.
+    /// What [`AgentActivityReader`] makes of an agent's own session events.
+    ///
+    /// The counterpart of
+    /// `agent_file_writes_are_successful_file_writing_tool_calls` for the
+    /// reader M12 added: every tool call is one model round trip, a read is
+    /// reported only once its call **succeeded** and named a path, and a
+    /// human's message is a fresh start for both detectors.
+    #[test]
+    fn agent_activity_is_tool_calls_successful_reads_and_the_humans_turns() {
+        use crate::session_watchers::SessionEntryType;
+        let use_of =
+            |tool: &str, id: Option<&str>, args: serde_json::Value| SessionEntryType::ToolUse {
+                tool_name: tool.to_string(),
+                tool_id: id.map(ToString::to_string),
+                args,
+            };
+        let result_of = |id: &str, is_error: bool| SessionEntryType::ToolResult {
+            tool_id: id.to_string(),
+            content: String::new(),
+            is_error,
+        };
+        let mut reader = AgentActivityReader::default();
+
+        // A read-tool call is a tool call now and a read when it succeeds.
+        assert_eq!(
+            reader.observe(&use_of(
+                "Read",
+                Some("t1"),
+                serde_json::json!({"file_path": "/r/a.rs"})
+            )),
+            vec![AgentActivity::ToolCall],
+            "a tool use is one model round trip, and not yet a read"
+        );
+        assert_eq!(
+            reader.observe(&result_of("t1", false)),
+            vec![AgentActivity::FileRead("/r/a.rs".to_string())]
+        );
+        assert!(
+            reader.observe(&result_of("t1", false)).is_empty(),
+            "reported once"
+        );
+
+        // A failed read read nothing.
+        reader.observe(&use_of(
+            "read_file",
+            Some("t2"),
+            serde_json::json!({"absolute_path": "/r/b.rs"}),
+        ));
+        assert!(
+            reader.observe(&result_of("t2", true)).is_empty(),
+            "a failed read read nothing"
+        );
+
+        // A call with no tool id cannot be matched to its result, so it is
+        // a tool call and never a read — never a read of the *wrong* file.
+        assert_eq!(
+            reader.observe(&use_of(
+                "Read",
+                None,
+                serde_json::json!({"file_path": "/r/c.rs"})
+            )),
+            vec![AgentActivity::ToolCall]
+        );
+        assert!(
+            reader.observe(&result_of("t-missing", false)).is_empty(),
+            "nothing was remembered for a call with no id"
+        );
+
+        // A write, a shell command and a path-less call are tool calls and
+        // nothing more.
+        for (tool, args) in [
+            ("Edit", serde_json::json!({"file_path": "/r/a.rs"})),
+            ("Bash", serde_json::json!({"command": "ls"})),
+            ("Read", serde_json::json!({})),
+        ] {
+            reader.observe(&use_of(tool, Some("tx"), args));
+            assert!(
+                reader.observe(&result_of("tx", false)).is_empty(),
+                "{tool} is not a read"
+            );
+        }
+
+        // A human's message is a fresh start; the agent's own messages and
+        // the session header are not activity at all.
+        assert_eq!(
+            reader.observe(&SessionEntryType::UserMessage {
+                content: "try something else".to_string()
+            }),
+            vec![AgentActivity::UserTurn]
+        );
+        for quiet in [
+            SessionEntryType::AgentMessage {
+                content: "thinking".to_string(),
+                is_thinking: true,
+            },
+            SessionEntryType::SessionHeader {
+                session_id: "s".to_string(),
+                cwd: "/w".to_string(),
+                metadata: serde_json::Value::Null,
+            },
+            SessionEntryType::Unknown {
+                description: "?".to_string(),
+            },
+        ] {
+            assert!(
+                reader.observe(&quiet).is_empty(),
+                "{quiet:?} is not activity"
+            );
+        }
+    }
+
+    /// The read-tool spellings are the ones the watched agents emit, and an
+    /// **overloaded** editor tool is a read only when its `command` says so.
+    ///
+    /// Each spelling is pinned to where it is seen in this repository (the
+    /// table on [`reads_files`]). Goose's `developer__text_editor` is the
+    /// case the M12 review named: one tool name for view, write,
+    /// str_replace and insert, so taking the name alone for a read would
+    /// count every Goose edit as a read — and turn the read-before-edit
+    /// shape into a `read_loop`, the very false positive B1 fixes.
+    #[test]
+    fn the_read_tool_spellings_are_the_ones_the_watchers_emit() {
+        // Claude Code and Codex (`session_watchers/{claude_code,codex}.rs`).
+        assert!(reads_files("Read"));
+        // opencode (`session_watchers/opencode.rs`).
+        assert!(reads_files("read"));
+        // Gemini CLI and Qwen Code (`session_watchers/gemini.rs`, whose
+        // format Qwen shares).
+        assert!(reads_files("read_file"));
+        assert!(reads_files("read_many_files"));
+        // The normalized vocabulary `libah-expected-events-notifier` uses.
+        assert!(reads_files("file_read"));
+        // The bare forms older Goose releases and several MCP servers
+        // register (`llm-api-proxy/src/scenario/tool_profiles.rs`).
+        assert!(reads_files("view"));
+        assert!(reads_files("view_file"));
+        // ACP's own file-reading method (`fs/read_text_file`), which an
+        // agent may expose under that name.
+        assert!(reads_files("read_text_file"));
+        // Notebooks, beside Claude Code's `NotebookEdit`.
+        assert!(reads_files("NotebookRead"));
+        // Case and separators do not matter.
+        assert!(reads_files("ReadFile") && reads_files("readfile") && reads_files("READ_FILE"));
+
+        // Not readers.
+        for writer in [
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "apply_patch",
+            "Bash",
+            "run_shell_command",
+        ] {
+            assert!(!reads_files(writer), "{writer} is not a read tool");
+        }
+        // And no entry matches nothing: the dead `filered` spelling the
+        // review found is gone, and `fileread` is the one that is real.
+        assert!(reads_files("fileread") && !reads_files("filered"));
+
+        // The overloaded editors, by `command`.
+        for editor in [
+            "developer__text_editor",
+            "str_replace_editor",
+            "text_editor",
+        ] {
+            assert!(!reads_files(editor), "{editor} is not a plain reader");
+            assert!(is_overloaded_editor(editor), "{editor} is overloaded");
+            assert_eq!(
+                read_target(
+                    editor,
+                    &serde_json::json!({"command": "view", "path": "/r/a.rs"})
+                )
+                .as_deref(),
+                Some("/r/a.rs"),
+                "{editor} with command=view is a read"
+            );
+            for command in ["write", "str_replace", "insert", "undo_edit"] {
+                assert_eq!(
+                    read_target(
+                        editor,
+                        &serde_json::json!({"command": command, "path": "/r/a.rs"})
+                    ),
+                    None,
+                    "{editor} with command={command} is not a read"
+                );
+            }
+            assert_eq!(
+                read_target(editor, &serde_json::json!({"path": "/r/a.rs"})),
+                None,
+                "{editor} with no command says nothing"
+            );
+        }
+    }
+
+    /// Where a read-tool call keeps its path, in the spellings the agents
+    /// use, and what it means when there is none.
+    #[test]
+    fn a_reads_path_is_taken_from_the_argument_the_agent_used() {
+        for key in [
+            "file_path",
+            "path",
+            "filename",
+            "absolute_path",
+            "notebook_path",
+            "target_file",
+        ] {
+            assert_eq!(
+                read_path(&serde_json::json!({ key: "/r/a.rs" })).as_deref(),
+                Some("/r/a.rs"),
+                "{key} names the file"
+            );
+        }
+        assert_eq!(read_path(&serde_json::json!({})), None);
+        assert_eq!(
+            read_path(&serde_json::json!({"file_path": ""})),
+            None,
+            "an empty path names nothing"
+        );
+        assert_eq!(
+            read_path(&serde_json::json!({"pattern": "*.rs"})),
+            None,
+            "a glob is not a path"
+        );
+    }
+
+    /// Which commands the loop detector counts as **test runs**.
+    ///
+    /// The claims the milestone makes, tested: matched on the command's
+    /// words rather than as a substring, so a build with a `testing`
+    /// feature is not a test run; the subcommand is matched among the
+    /// program's own words, so `cargo --quiet test` and `just -f X test`
+    /// are test runs however the options are spelled; and the program has
+    /// to be in a program position, so `echo cargo test` is not one while
+    /// `bash -c 'cargo test'` is.
+    #[test]
+    fn a_test_run_is_recognised_by_the_commands_own_words() {
+        for command in [
+            "cargo test -p auth",
+            "cargo --quiet test",
+            "cargo nextest run -p auth",
+            "just test",
+            "just -f /w/justfile test",
+            "pytest tests/",
+            "/usr/bin/pytest -x",
+            "npm test",
+            "go test ./...",
+            "jest --watch=false",
+            "dotnet test",
+            "make check",
+            "bash -c 'cargo test'",
+        ] {
+            assert!(is_test_command(command), "{command} runs tests");
+        }
+        for command in [
+            "cargo build --features testing",
+            "cargo build",
+            "grep -r test .",
+            "echo cargo test",
+            "ls tests",
+            "cargo run --bin tester",
+            "",
+        ] {
+            assert!(!is_test_command(command), "{command} does not run tests");
+        }
+    }
+
     #[test]
     fn agent_file_writes_are_successful_file_writing_tool_calls() {
         use crate::session_watchers::SessionEntryType;
@@ -5056,6 +5800,263 @@ mod tests {
         );
     }
 
+    /// Agent Notification Channel M12: the session's **behavioural**
+    /// detectors — the agent loop detector and the thinking-stall detector —
+    /// fed by a live session and publishing onto its notification queue.
+    ///
+    /// The layer is the real `LiveCommands` task with a real
+    /// `AntiHaltingChannel` over a real `NotificationStore`, driven by the
+    /// two real sources: the command-trace shim's reports (a command started
+    /// and ended) and the agent's own native session events
+    /// (`AgentActivityReader`'s tool calls, file reads and user turns). What
+    /// it proves, for each detector:
+    ///
+    ///  * the conclusion reaches the session's queue **once**, however many
+    ///    checks see the pattern still standing;
+    ///  * it is **retracted** when the pattern stops — the agent is told
+    ///    something else, or it writes a file;
+    ///  * its summary names the closed-vocabulary pattern and the count, and
+    ///    carries none of the text the agent assembled.
+    #[tokio::test]
+    async fn test_loop_and_stall_detectors_publish_interventions_in_live_session() {
+        use ah_hang_diag::EngineConfig;
+        use ah_notification_routing::{
+            AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel,
+            LOOP_DETECTED, NotificationStore, STALL_CONCLUDED, THINKING_STALL,
+            register_anti_halting_producer,
+        };
+
+        const ORG: &str = "org-m12";
+        const SESSION: &str = "ses_m12_behaviour";
+        /// The one command the agent keeps running.
+        const REPEATED: &str = "git status";
+        const PIDS: [u32; 3] = [7_001, 7_002, 7_003];
+        let parent = std::process::id();
+
+        let directory = tempfile::tempdir().expect("queue dir");
+        let store = NotificationStore::open_at_url(&format!(
+            "sqlite:{}",
+            directory.path().join("queue.sqlite").display()
+        ))
+        .await
+        .expect("open the session queue");
+        let mut allowlist = AdmissionAllowlist::new();
+        register_anti_halting_producer(&mut allowlist);
+        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
+        let channel = AntiHaltingChannel::new(
+            AgentSessionProgress::new(queue.clone(), "recorder:m12"),
+            ORG,
+            SESSION,
+            SESSION,
+        );
+        let backend = PIDS.iter().fold(
+            ah_hang_diag::engine::mock::MockBackend::new(),
+            |backend, pid| backend.with_process(*pid, parent, "bash"),
+        );
+        let engine = Arc::new(HangDiagnosticEngine::new(
+            Arc::new(backend),
+            EngineConfig::default(),
+        ));
+        let evidence = tempfile::tempdir().expect("evidence dir");
+        // The hang ladder must stay out of this: a deadline no command in
+        // this test reaches, so the only thing that can publish is a
+        // behavioural detector.
+        let mut config = AntiHaltingConfig::default()
+            .with_initial_timeout(Duration::from_secs(3_600))
+            .with_evidence_dir(evidence.path())
+            .with_loop_threshold(3)
+            .with_stall_timeout(Duration::from_millis(50));
+        // `warning_timeout` is also the window a stall needs **recent
+        // activity** inside (`AntiHaltingMonitor::check_stall_detection`), so
+        // it has to be longer than the wait below — otherwise the reads
+        // would age out and the session would read as idle rather than
+        // stuck, which is the rule working, not the detector failing.
+        config.behaviour.stall_warning_timeout = Duration::from_secs(5);
+        let setup = LiveAntiHaltingSetup::new(config, SESSION)
+            .with_channel(channel)
+            .with_engine(engine);
+        let mut live = LiveCommands::new(setup, Arc::new(AtomicUsize::new(0)));
+
+        // What the agent itself does reaches the detectors the way it does
+        // in a real session: as the agent's **native session events**, read
+        // by the same `AgentActivityReader` the recorder drives
+        // (`ah-tui/src/record.rs`). The test never hands `LiveCommands` an
+        // `AgentActivity` it made up; every one below is what the reader
+        // made of an entry a session watcher emitted.
+        let mut reader = AgentActivityReader::default();
+        fn feed(
+            live: &mut LiveCommands,
+            reader: &mut AgentActivityReader,
+            entry: &crate::session_watchers::SessionEntryType,
+        ) {
+            for activity in reader.observe(entry) {
+                live.agent_activity(activity);
+            }
+        }
+        let read_call = |id: &str, path: &str| crate::session_watchers::SessionEntryType::ToolUse {
+            tool_name: "Read".to_string(),
+            tool_id: Some(id.to_string()),
+            args: serde_json::json!({ "file_path": path }),
+        };
+        let succeeded = |id: &str| crate::session_watchers::SessionEntryType::ToolResult {
+            tool_id: id.to_string(),
+            content: String::new(),
+            is_error: false,
+        };
+
+        let bytes = |words: &[&str]| -> Vec<Vec<u8>> {
+            words.iter().map(|word| word.as_bytes().to_vec()).collect()
+        };
+        // The agent runs the same command three times: three shim reports of
+        // a command-string shell, each ending with the same failure.
+        for pid in PIDS {
+            let argv = ["bash", "-c", REPEATED];
+            let marks = StartMarks::read(&bytes(&argv), &[], parent);
+            live.started(u64::from(pid), pid, parent, argv[0], &args(&argv), marks);
+            live.ended(u64::from(pid), Some(1), None);
+        }
+
+        // One check concludes the loop and publishes it.
+        live.check();
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == LOOP_DETECTED)
+        })
+        .await;
+        let detected: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == LOOP_DETECTED).collect();
+        assert_eq!(detected.len(), 1, "the loop is published once: {events:#?}");
+        let line = detected[0];
+        assert!(
+            line.summary.contains("command_loop") && line.summary.contains("3 times"),
+            "the summary names the pattern and the count: {line:#?}"
+        );
+        assert!(
+            !line.summary.contains(REPEATED),
+            "and never the command the agent assembled: {line:#?}"
+        );
+        assert_eq!(
+            line.trust,
+            ah_notification_routing::Trust::Substrate,
+            "{line:#?}"
+        );
+
+        // Every further check sees the same pattern still standing and
+        // publishes nothing more: the conclusion is one line, not one per
+        // sampling interval.
+        for _ in 0..5 {
+            live.check();
+        }
+        let events = settled_events(&queue, ORG, SESSION).await;
+        assert_eq!(
+            events.iter().filter(|event| event.kind.as_str() == LOOP_DETECTED).count(),
+            1,
+            "a standing loop is never published twice: {events:#?}"
+        );
+
+        // A new instruction from the human ends the loop: the standing line
+        // is retracted rather than left for the agent to read.
+        feed(
+            &mut live,
+            &mut reader,
+            &crate::session_watchers::SessionEntryType::UserMessage {
+                content: "try something else".to_string(),
+            },
+        );
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.retracted)
+        })
+        .await;
+        let retracted = events
+            .iter()
+            .find(|event| event.retracted)
+            .unwrap_or_else(|| panic!("the loop line is retracted: {events:#?}"));
+        assert_eq!(retracted.id, line.id, "{events:#?}");
+        assert!(
+            events.iter().any(|event| event.supersedes == Some(line.id)),
+            "a reader that already drained it is told: {events:#?}"
+        );
+
+        // The thinking-stall detector. The agent reads five files and makes
+        // a few tool calls and changes nothing: a research loop.
+        for index in 0..5 {
+            // One read-tool call and its successful result: the reader makes
+            // that a tool call now and a file read when it succeeds, which
+            // is the pair the thinking-stall detector counts.
+            let id = format!("tool-{index}");
+            feed(
+                &mut live,
+                &mut reader,
+                &read_call(&id, &format!("/work/src/file{index}.rs")),
+            );
+            feed(&mut live, &mut reader, &succeeded(&id));
+        }
+        // Past the stall timeout with no write, no output and no new command.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        live.check();
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.kind.as_str() == THINKING_STALL)
+        })
+        .await;
+        let stalls: Vec<_> =
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).collect();
+        assert_eq!(stalls.len(), 1, "the stall is published once: {events:#?}");
+        let stall = stalls[0];
+        assert!(
+            stall.summary.contains("research_loop"),
+            "the summary names the classification: {stall:#?}"
+        );
+        assert!(
+            !stall.summary.contains("/work/src/"),
+            "and never the paths the agent read: {stall:#?}"
+        );
+        for _ in 0..5 {
+            live.check();
+        }
+        let events = settled_events(&queue, ORG, SESSION).await;
+        assert_eq!(
+            events.iter().filter(|event| event.kind.as_str() == THINKING_STALL).count(),
+            1,
+            "a standing thinking stall is never published twice: {events:#?}"
+        );
+
+        // The agent writes a file: meaningful progress, so the stall no
+        // longer holds and its line is retracted.
+        live.file_written(UNATTRIBUTED_COMMAND_ID, "/work/src/lib.rs", 42);
+        live.check();
+        let events = eventually_events(&queue, ORG, SESSION, |events| {
+            events.iter().any(|event| event.supersedes == Some(stall.id))
+        })
+        .await;
+        assert!(
+            events.iter().any(|event| event.id == stall.id && event.retracted),
+            "the thinking-stall line is retracted once the agent moves on: {events:#?}"
+        );
+
+        // Nothing the hang ladder owns was published: these two detectors
+        // watch the agent, not a command.
+        assert!(
+            !events.iter().any(|event| event.kind.as_str() == STALL_CONCLUDED),
+            "no command stalled in this session: {events:#?}"
+        );
+        live.finish().await;
+    }
+
+    /// Read the session's queue once the class-1 producer has had time to
+    /// act on everything it was handed: for asserting that **nothing more**
+    /// was published, where waiting for a condition would wait for the whole
+    /// timeout every time.
+    async fn settled_events(
+        queue: &ah_notification_routing::AgentEventQueue,
+        org: &str,
+        session: &str,
+    ) -> Vec<ah_notification_routing::NotificationEvent> {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        queue
+            .read_from(org, session, ah_notification_routing::NO_EVENT_SEEN)
+            .await
+            .expect("read the queue")
+    }
+
     /// Read the session's queue until what it hands a reader satisfies
     /// `done` (the class-1 producer runs on its own task), at most 10 s.
     async fn eventually_events(
@@ -5132,18 +6133,56 @@ mod tests {
     }
 
     /// Whether `pid` has terminated (gone or a zombie).
+    ///
+    /// Gone is `kill(pid, 0)` failing with `ESRCH`; a zombie (exited, only
+    /// its exit status left for a parent to reap) is read from the process
+    /// table: `/proc/<pid>/stat` on Linux (NixOS has no `/bin/ps`), `ps`
+    /// elsewhere.
     #[cfg(unix)]
     fn pid_terminated(pid: u32) -> bool {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output();
-        match output {
-            Ok(output) => {
-                let state = String::from_utf8_lossy(&output.stdout);
-                let state = state.trim();
-                state.is_empty() || state.starts_with('Z')
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: signal 0 only checks whether the process exists.
+        if unsafe { libc::kill(raw, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // The state is the field after the parenthesized command name,
+            // which may itself contain spaces and parentheses.
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .is_none_or(|state| state == "Z" || state == "X"),
+                Err(_) => true,
             }
-            Err(_) => true,
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // `/bin/ps` where the system has one (macOS, the BSDs), else
+            // whichever `ps` is on `PATH`. The process exists (`kill`
+            // succeeded), so a `ps` that cannot run says nothing about a
+            // zombie and the process counts as running.
+            let ps = if std::path::Path::new("/bin/ps").is_file() {
+                "/bin/ps"
+            } else {
+                "ps"
+            };
+            match std::process::Command::new(ps)
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            {
+                Ok(output) => {
+                    let state = String::from_utf8_lossy(&output.stdout);
+                    let state = state.trim();
+                    state.is_empty() || state.starts_with('Z')
+                }
+                Err(_) => false,
+            }
         }
     }
 
@@ -5393,9 +6432,10 @@ mod tests {
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                // `&mut`: macOS declares the size `*mut`, Linux `*const`, and a
-                // `&mut` coerces to either.
-                &mut size,
+                // A raw `*mut`: macOS declares the size `*mut`, Linux `*const`,
+                // and a `*mut` coerces to either. A `&mut` reference compiled on
+                // both but trips Linux clippy's `unnecessary_mut_passed`.
+                &raw mut size,
             )
         };
         assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());

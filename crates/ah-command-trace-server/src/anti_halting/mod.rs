@@ -66,14 +66,20 @@ mod feedback;
 mod monitor;
 mod process_timeouts;
 
+/// The loop detector's test outcome, re-exported so a caller that feeds
+/// [`AntiHaltingMonitor::record_test_run`] does not have to depend on
+/// `ah-loop-detector` directly.
+pub use ah_loop_detector::TestResult;
 pub use config::{
-    AntiHaltingConfig, AntiHaltingSettings, DEFAULT_EVIDENCE_DIR, DiagnosticDepth,
-    DiagnosticsConfig, EngineTuning, InteractiveBackgroundSettings, NoticeLevel,
-    OutputGuardSettings, SettingsNotice, TimeoutSettings, settings_notices,
+    AntiHaltingConfig, AntiHaltingSettings, BehaviourTuning, DEFAULT_EVIDENCE_DIR, DiagnosticDepth,
+    DiagnosticsConfig, EngineTuning, InteractiveBackgroundSettings, LoopDetectorSettings,
+    NoticeLevel, OutputGuardSettings, SettingsNotice, ThinkingStallSettings, TimeoutSettings,
+    settings_notices,
 };
 pub use events::{
-    AntiHaltingEvent, BroadcastEventEmitter, ChannelEventEmitter, EventEmitter,
-    LadderEventForwarder, LoggingEventEmitter, RecoveryAction, StallIncident, stall_type_for,
+    AntiHaltingEvent, BehaviourEventForwarder, BroadcastEventEmitter, ChannelEventEmitter,
+    EventEmitter, LadderEventForwarder, LoggingEventEmitter, RecoveryAction, StallIncident,
+    stall_type_for,
 };
 pub use feedback::{
     AgentFeedback, FeedbackKind, feedback_from_classification, feedback_from_loop_pattern,

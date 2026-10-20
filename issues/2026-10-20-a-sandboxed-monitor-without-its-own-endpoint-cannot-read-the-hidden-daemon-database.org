@@ -1,0 +1,54 @@
+#+TITLE: A sandboxed `ah agent monitor` with no monitor endpoint of its own cannot read the daemon database every sandbox now hides
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 45fd161986 (Linux verification on the linux-builder VM)
+  :area: `crates/ah-cli/src/agent/monitor.rs`; `crates/ah-cli/src/agent/start.rs` (macOS Seatbelt arm); `crates/sandbox-core/src/process/mod.rs` (`hide_agent_harbor_state`)
+  :END:
+
+* Observed
+
+  SDS1 hides the daemon database in every sandbox profile
+  (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other path"). On
+  Linux sandbox-core binds `/dev/null` over `daemon.sqlite`, so an `ah agent monitor`
+  inside a sandbox that opens it fails:
+
+  #+begin_src text
+  disk I/O error (2570)
+  #+end_src
+
+  The session's **own** monitor now reads its queue through the monitor endpoint its
+  launch binds outside the sandbox (`DrainOp::Read`; `ah sandbox --session-id` and
+  `ah agent start`'s Linux local-sandbox arm both bind one). Two cases still have no
+  route (read from the code):
+
+  - A monitor inside a sandbox that follows **another** session (`ah agent monitor
+    --session <child>` from a sandboxed supervisor). The monitor endpoint is scoped to
+    the launch's own session, so it does not serve another one, and the database is
+    hidden.
+  - The session's own monitor under `ah agent start`'s **macOS** Seatbelt arm, which
+    binds no monitor endpoint, while the Seatbelt deny rules hide `daemon.sqlite` there
+    too (read from the code; not measured on macOS).
+
+* Expected
+
+  Every reader the notification channel defines inside a sandbox has a route to its
+  queue that does not need the hidden database: either an endpoint scoped to what it
+  may read (bound by the launcher for the sessions that launch supervises), or a
+  documented refusal that names the reason instead of an SQLite I/O error.
+
+* Evidence
+
+  On the linux-builder VM at b0b0bbf115, =notification_drain_endpoint.rs=
+  =test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_event_twice= failed
+  at its first assertion with the sandboxed monitor's =disk I/O error (2570)=; it passed at
+  4963ccdfff, before SDS1's hiding. It passes again with the monitor reading through its
+  endpoint. The two cases above are read from the code; neither has a test.
+
+* Related
+
+  - =specs/Agent-Notification-Channel.md= § "The drain endpoint" (the monitor's =read=)
+  - =specs/Sensitive-Data-Sources.md= § "Session availability: three conditions, all required"
+  - =milestones/2026-10-16-Sensitive-Data-Sources.milestones.org= (SDS1)

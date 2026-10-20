@@ -404,6 +404,14 @@ pub struct RelayTarget {
     pub ca_pem: String,
     /// The device credential.
     pub credential: RelayCredential,
+    /// Where to open the TCP connection to the remote proxy, when that is not
+    /// the URL's own `host:port`. The TLS handshake still verifies the URL's
+    /// host against the verified CA, so this changes the route, never what
+    /// is trusted (like `curl --connect-to`). The launcher sets it for a
+    /// Linux namespace sandbox whose proxy listens on the host's loopback,
+    /// which the sandbox reaches only at its gateway address
+    /// (`sandbox_core::SLIRP_HOST_ADDR`).
+    pub dial: Option<SocketAddr>,
 }
 
 /// What the relay shares between connections.
@@ -476,7 +484,10 @@ impl DeviceRelay {
             inner: Arc::new(RelayInner {
                 connector: TlsConnector::from(Arc::new(config)),
                 server_name,
-                remote_authority: format!("{}:{}", target.url.host(), target.url.port()),
+                remote_authority: match target.dial {
+                    Some(dial) => dial.to_string(),
+                    None => format!("{}:{}", target.url.host(), target.url.port()),
+                },
                 authorization: target.credential.proxy_authorization(),
                 intercept_hosts: intercept_hosts
                     .into_iter()
@@ -800,6 +811,9 @@ pub struct RelayLaunch {
     pub ca_sha256: String,
     /// The device credential, read from the credential pipe.
     pub credential: RelayCredential,
+    /// Where to dial the remote proxy instead of its URL's `host:port`
+    /// ([`RelayTarget::dial`]).
+    pub dial: Option<SocketAddr>,
     /// The launch's output directory (`launcher.json`, the CA copy, the
     /// augmented bundle, child logs).
     pub out_dir: PathBuf,
@@ -829,6 +843,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         ca_path,
         ca_sha256,
         credential,
+        dial,
         out_dir,
         listen,
         trust,
@@ -851,6 +866,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
             url: remote.clone(),
             ca_pem,
             credential,
+            dial,
         },
     )
     .await?;
@@ -861,6 +877,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         "mode": "remote-relay",
         "relay_listener": relay_addr.to_string(),
         "remote_proxy": remote.origin(),
+        "remote_proxy_dial": dial.map(|dial| dial.to_string()),
         "ca_cert": trusted_ca,
         "ca_sha256": ca_sha256.trim().to_ascii_lowercase(),
         "inherit_child_stdio": inherit_child_stdio,

@@ -257,7 +257,11 @@ let
     then
       true
     else
-      throw "E1 assertion failed: workspaceRoots must default to none (the daemon then serves only the session account's home) and, when set, reach the daemon as AH_EXECUTOR_WORKSPACE_ROOTS with each root writable and bound in below /home; got default env ${builtins.toJSON (unit.environment.AH_EXECUTOR_WORKSPACE_ROOTS or null)}, roots env ${builtins.toJSON (rootsUnit.environment.AH_EXECUTOR_WORKSPACE_ROOTS or null)}, ReadWritePaths ${builtins.toJSON rw}, BindPaths ${builtins.toJSON binds}";
+      throw "E1 assertion failed: workspaceRoots must default to none (the daemon then serves only the session account's home) and, when set, reach the daemon as AH_EXECUTOR_WORKSPACE_ROOTS with each root writable and bound in below /home; got default env ${
+        builtins.toJSON (unit.environment.AH_EXECUTOR_WORKSPACE_ROOTS or null)
+      }, roots env ${
+        builtins.toJSON (rootsUnit.environment.AH_EXECUTOR_WORKSPACE_ROOTS or null)
+      }, ReadWritePaths ${builtins.toJSON rw}, BindPaths ${builtins.toJSON binds}";
 
   assertGroupsDeclared =
     let

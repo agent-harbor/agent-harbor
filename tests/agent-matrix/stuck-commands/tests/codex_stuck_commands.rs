@@ -912,3 +912,130 @@ RECOMMENDED ACTIONS:
         "Should have recommendations section"
     );
 }
+
+// ============================================================================
+// Agent Notification Channel M12: the live half of the M35 requirements
+// ============================================================================
+
+/// Each of these runs the scenario's program **as a Codex unified-exec tool
+/// call** — the real recorder, the real command-trace shim rewriting the
+/// command into `ah-command-relay`, the session's live `AntiHaltingMonitor`,
+/// the real `auto_background` takeover — and asserts what the model would
+/// actually have been shown.
+///
+/// The stand-in replicates `openai/codex` 6b991972c5's unified exec from its
+/// sources (`anti_halting_recorded_harness::HarnessShape::CodexUnifiedExec`):
+/// `<shell> -lc <cmd>` in a new session, stdin `/dev/null`, two pipes,
+/// completion on exit plus a 50 ms output-closure wait, and a `SIGKILL` of
+/// the process group when the call's handle drops. No Codex binary is
+/// involved and none is needed — what is under test is Agent Harbor's side
+/// of that contract.
+mod live {
+    use anti_halting_recorded_harness::HarnessShape;
+    use anti_halting_recorded_harness::stuck_commands::{
+        self, StuckCommandRun, StuckTakeoverOutcome,
+    };
+
+    fn assert_block(outcome: &StuckTakeoverOutcome, classification: Option<&str>) {
+        assert_eq!(
+            outcome.call.signal,
+            None,
+            "the agent's direct child exits normally, never by a signal: {}",
+            outcome.diagnostics()
+        );
+        assert_eq!(
+            outcome.call.code,
+            Some(130),
+            "the tool call reports the synthetic exit code: {}",
+            outcome.diagnostics()
+        );
+        assert!(
+            outcome.call.text.contains("[AH-ANTI-HALT] Process moved to background")
+                && outcome.call.text.contains("CLASSIFICATION: ")
+                && outcome.call.text.contains("ah agent pty-snapshot "),
+            "the model is shown the block and what it may now do: {}",
+            outcome.diagnostics()
+        );
+        if let Some(classification) = classification {
+            assert!(
+                outcome.call.text.contains(&format!("CLASSIFICATION: {classification}")),
+                "the block names the classification the scenario expects: {}",
+                outcome.diagnostics()
+            );
+        }
+        assert!(
+            !outcome
+                .events
+                .iter()
+                .any(|event| event.kind.as_str() == ah_notification_routing::STALL_CONCLUDED),
+            "an in-band conclusion is never also published on the queue: {}",
+            outcome.diagnostics()
+        );
+    }
+
+    /// M35: a hung command's feedback really reaches the agent.
+    ///
+    /// The scenario is `network_timeout`, not `interactive_stdin`, and the
+    /// reason is a fact about Codex's own contract rather than a gap here:
+    /// unified exec gives its command `/dev/null` on standard input
+    /// (`posix_child.rs`), so a command that waits for input reads
+    /// end-of-file and exits 0 at once — there is nothing to take over, and
+    /// a test that ran it would assert the absence of a hang.
+    /// `record_takeover` refuses that pairing outright rather than letting
+    /// it look like coverage. The interactive hang is covered where it is
+    /// real: by `stuck_scenario_interactive_stdin` in
+    /// `tests/e2e-tests/acp-client-runs-scenario`, whose agent hands its
+    /// command a terminal, and by Claude Code's `stdinFromAgent` variant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_m35_network_timeout_diagnostic_live() {
+        let outcome = stuck_commands::record_takeover(
+            "m35_codex_network_timeout",
+            stuck_commands::scenario("network_timeout.yaml"),
+            HarnessShape::CodexUnifiedExec,
+        )
+        .await;
+        assert_block(&outcome, Some("network"));
+        assert!(
+            outcome.recorder_log.contains("took the hung foreground command over"),
+            "the monitor logged the takeover: {}",
+            outcome.diagnostics()
+        );
+    }
+
+    /// M35: `busyloop` — a runaway command is detached with the feedback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_m35_busyloop_termination_live() {
+        let outcome = stuck_commands::record_takeover(
+            "m35_codex_busyloop",
+            stuck_commands::scenario("busyloop.yaml"),
+            HarnessShape::CodexUnifiedExec,
+        )
+        .await;
+        assert_block(&outcome, Some("busy_loop"));
+    }
+
+    /// M35: no infinite retry loops — the agent that keeps re-running the
+    /// same failing command is told so, once (Agent Notification Channel
+    /// M12's loop detector).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_m35_no_infinite_retry_loops_live() {
+        let outcome = stuck_commands::record(StuckCommandRun::new(
+            "m35_codex_agent_loop",
+            stuck_commands::scenario("agent_loop.yaml"),
+        ))
+        .await;
+        let loops = outcome.loops();
+        assert_eq!(
+            loops.len(),
+            1,
+            "the repeated failure is reported once: {}",
+            outcome.diagnostics()
+        );
+        assert!(
+            loops[0].summary.contains("command_loop"),
+            "{}: {}",
+            loops[0].summary,
+            outcome.diagnostics()
+        );
+    }
+}

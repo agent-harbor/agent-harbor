@@ -933,14 +933,20 @@ provider traffic goes.
 2. The agent adapter is given the placeholder credential
    (`ah-proxy-managed`) and copies no credential: neither the developer's own
    agent login nor a stored account of the device's credential registry is
-   projected into the session home (`--account` names the proxy host's
-   account, which the capture session carries).
+   projected into the session home. `--account` names an account of the
+   **proxy host's** registry: remote mode is decided before any account is
+   resolved, the name travels in the capture-session request, and the proxy
+   resolves it, so an account that exists only on the proxy host works and
+   one the proxy does not have fails the launch before the agent starts
+   (`remote_proxy_account_not_found`). The device's own registry is not
+   consulted.
 3. `ah` runs the relay in place of the agent:
 
    ```text
    llm-api-proxy raw-tls-mitm-launch --out-dir DIR --inherit-child-stdio \
        --remote-proxy https://HOST:PORT --remote-proxy-ca PEM \
        --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
+       [--remote-proxy-dial IP:PORT] \
        [--inject-node-extra-ca] [--inject-curl-ca] [--inject-codex-ca] \
        [--strip-cmdtrace-skip-guard] -- AGENT ARGS...
    ```
@@ -992,13 +998,33 @@ inputs prevents it from being disclosed through the agent's logs,
 transcripts and tool output, not from a hostile agent with the user's full
 privileges.
 
+**Under the Linux namespace sandbox** (the default for `ah claude` and the
+other direct launchers), the relay runs inside the sandbox with the agent,
+exactly where the local capture wrapper runs, so the agent's network
+namespace, egress firewall and PID namespace apply to it too. Only the
+destination of the agent's LLM traffic changes: the sandbox's
+deny-by-default egress allowlist admits the remote proxy's host as the
+agent's LLM endpoint, in place of the provider host a local launch admits,
+and the relay's uplink is the sandbox's slirp uplink. When the proxy URL
+names this host's loopback (`localhost` or a loopback address, which the
+namespace has its own copy of), the sandbox may reach that one port of the
+host's `127.0.0.1` at its gateway `10.0.2.2`, the mechanism every
+host-loopback LLM endpoint uses, and `ah` passes the relay
+`--remote-proxy-dial 10.0.2.2:PORT`: the relay dials there while its TLS
+handshake still verifies the URL's own host against the verified CA, so
+only the route changes. The FIFO and the CA copy live in the launch's output
+directory, which the sandbox mounts for the wrapper as it does for local
+capture.
+
 **Refused launches.** Remote mode refuses, with a diagnostic and no fallback
 to direct access: `agy` on macOS (its Go frontend ignores `SSL_CERT_FILE` there
 and would need the CA in the login keychain, which a launch never modifies);
 the ACP client and the browser-automation agents (no local agent process the
 relay could attribute); devcontainer and VM executors (the guest starts the
-agent outside this device's relay); non-Unix hosts (no credential pipe); and
-a launch whose configuration cannot say whether `[llm-proxy]` is set because
+agent outside this device's relay); non-Unix hosts (no credential pipe); a
+session whose repository LLM policy (or persisted allow-lists) restricts
+providers or accounts (the device evaluates the policy against its own
+accounts, so it cannot approve an account of the proxy host); and a launch whose configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,
 remote mode is ruled out and the launch proceeds as before.

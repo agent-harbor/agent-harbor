@@ -22,6 +22,18 @@
 //!   and a temporary credential registry holding the one fake proxy-host key.
 //! - **Device:** the real `ah` binary (`ah agent start --agent claude`), which
 //!   finds the real `llm-api-proxy` for its relay.
+//! - **Sandboxed device** (`e2e_remote_proxy_works_under_default_linux_sandbox`):
+//!   the real `ah claude` with its default Linux namespace sandbox. The relay
+//!   runs inside the sandbox's network namespace, whose `127.0.0.1` is its
+//!   own, so it reaches the proxy on the host's loopback the way the sandbox
+//!   reaches any host-loopback LLM endpoint (and the repository's local
+//!   capture tests reach their mock upstream): through slirp4netns at the
+//!   gateway `10.0.2.2`, for that one port only
+//!   (`sandbox_core::SLIRP_HOST_ADDR`, `with_host_loopback_ports`). A proxy on
+//!   another host would be reached through the sandbox's egress allowlist
+//!   instead; this topology exercises the same allowlist with the gateway's
+//!   address. Gated like the repository's other sandboxed-launch tests
+//!   (`ah sandbox -- true` probe, `ci_skip_tracker::skip!`).
 //!
 //! # Mocks
 //!
@@ -80,6 +92,13 @@ const PLACEHOLDER: &str = "ah-proxy-managed";
 /// credential, which exists only on the proxy host.
 const HOST_CLAUDE_KEY: &str = "sk-ant-api03-fake-remote-e2e-proxy-host-key";
 const HOST_CLAUDE_ACCOUNT: &str = "host-claude";
+/// A second Claude account that exists only in the proxy host's registry,
+/// selected with `--account` (decision Q2); the device has no such account.
+const HOST_TEAM_ACCOUNT: &str = "host-claude-team";
+const HOST_TEAM_KEY: &str = "sk-ant-api03-fake-remote-e2e-proxy-host-team-key";
+/// A key the device's own registry holds under the same account name as
+/// [`HOST_TEAM_ACCOUNT`]; remote mode never resolves or projects it.
+const DEVICE_TEAM_KEY: &str = "sk-ant-api03-fake-remote-e2e-device-registry-key";
 /// A key the operator exported on the device; remote mode removes it (Q12).
 const OPERATOR_KEY: &str = "sk-ant-api03-fake-operator-exported-device-key";
 const PROVIDER_BODY: &str = r#"{"ok":true,"source":"simulated-provider"}"#;
@@ -385,21 +404,26 @@ impl Proxy {
         };
         let registry = ah_credentials::AccountRegistry::new(config.clone());
         registry.load().await.expect("load registry");
-        let account = ah_credentials::Account::new(
-            HOST_CLAUDE_ACCOUNT.to_string(),
-            ah_credentials::AgentSoftware::Claude,
-        );
-        registry.add_account(account.clone()).await.expect("add account");
-        registry.save().await.expect("save registry");
-        ah_credentials::storage::write_account_credentials(
-            &config,
-            &account,
-            &json!({ "ANTHROPIC_API_KEY": HOST_CLAUDE_KEY }),
-            None,
-            None,
-        )
-        .await
-        .expect("write account credentials");
+        for (name, key) in [
+            (HOST_CLAUDE_ACCOUNT, HOST_CLAUDE_KEY),
+            (HOST_TEAM_ACCOUNT, HOST_TEAM_KEY),
+        ] {
+            let account = ah_credentials::Account::new(
+                name.to_string(),
+                ah_credentials::AgentSoftware::Claude,
+            );
+            registry.add_account(account.clone()).await.expect("add account");
+            registry.save().await.expect("save registry");
+            ah_credentials::storage::write_account_credentials(
+                &config,
+                &account,
+                &json!({ "ANTHROPIC_API_KEY": key }),
+                None,
+                None,
+            )
+            .await
+            .expect("write account credentials");
+        }
         let service_file = work.join("service-token");
         std::fs::write(&service_file, format!("{}\n", server.service_token)).expect("token file");
         {
@@ -802,6 +826,13 @@ struct LaunchOptions {
     /// `--no-monitoring`) writing the AHR recording here, instead of
     /// `ah agent start --no-record`.
     recording: Option<PathBuf>,
+    /// Launch through the default sandboxed direct launcher (`ah claude`
+    /// without `--no-sandbox`: the Linux namespace sandbox), instead of
+    /// `ah agent start --no-record`. The stand-in agent and its report live
+    /// in the working copy, which the sandbox mounts writable.
+    sandboxed: bool,
+    /// `--account`: in remote mode, an account of the proxy host's registry.
+    account: Option<&'static str>,
 }
 
 /// Run `ah agent start --agent claude` on `device` with the probe agent.
@@ -813,7 +844,15 @@ async fn launch(
 ) -> Launch {
     device.launches += 1;
     let run = device.launches;
-    let report_path = device.dir.path().join(format!("probe-report-{run}.json"));
+    // A sandboxed agent sees a private /tmp and writes only to its working
+    // copy, so there the stand-in and its report live in the working copy.
+    let probe_dir = if options.sandboxed {
+        device.work.join(".probe")
+    } else {
+        device.dir.path().to_path_buf()
+    };
+    std::fs::create_dir_all(&probe_dir).expect("probe dir");
+    let report_path = probe_dir.join(format!("probe-report-{run}.json"));
     let probe = ah_test_paths::require_executable("remote-proxy-probe-agent");
     let mut hold_args = String::new();
     if let Some((ready, release)) = &options.hold {
@@ -824,7 +863,7 @@ async fn launch(
         );
     }
     // The stand-in for `claude`, pinned through `AH_CLAUDE_BINARY`.
-    let claude = device.dir.path().join(format!("claude-{run}"));
+    let claude = probe_dir.join(format!("claude-{run}"));
     std::fs::write(
         &claude,
         format!(
@@ -856,7 +895,25 @@ async fn launch(
             command.env_remove(name);
         }
     }
+    // Before any positional prompt.
+    let account_args: Vec<&str> =
+        options.account.map(|account| vec!["--account", account]).unwrap_or_default();
     match &options.recording {
+        None if options.sandboxed => {
+            // The default launch: `ah claude` sandboxes by default on Linux.
+            command
+                .args([
+                    "claude",
+                    "--no-record",
+                    "--non-interactive",
+                    "--working-copy",
+                    "in-place",
+                    "--cwd",
+                ])
+                .arg(&device.work)
+                .args(&account_args)
+                .arg("Say hello.");
+        }
         None => {
             command
                 .args([
@@ -871,6 +928,7 @@ async fn launch(
                     "--cwd",
                 ])
                 .arg(&device.work)
+                .args(&account_args)
                 .args([
                     "--session-id",
                     &format!("ses-remote-e2e-{run}"),
@@ -893,6 +951,7 @@ async fn launch(
                     "--cwd",
                 ])
                 .arg(&device.work)
+                .args(&account_args)
                 .arg("Say hello.")
                 .env("AH_RECORD_OUT_FILE", recording)
                 .env("IN_AGENT_SHELL", "review");
@@ -1525,4 +1584,450 @@ async fn e2e_remote_proxy_invalid_config_layer_naming_llm_proxy_fails_closed() {
         !ordinary.stderr.contains("may set [llm-proxy]"),
         "the ordinary launch is not refused",
     );
+}
+
+/// Whether the Linux namespace sandbox can run here (it needs unprivileged
+/// user namespaces and a delegated cgroup), probed with the real tool as the
+/// repository's other sandboxed-launch tests do
+/// (`agent_launch_developer_caches.rs`).
+fn sandbox_available() -> Result<(), String> {
+    let out = Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["sandbox", "--", "true"])
+        .output()
+        .map_err(|error| format!("`ah sandbox` cannot be run: {error}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .last()
+            .unwrap_or_default()
+            .to_string())
+    }
+}
+
+/// The default launch (`ah claude`, sandboxed by default on Linux) routes the
+/// agent through the remote proxy. The relay runs inside the namespace
+/// sandbox with the agent, as the local capture wrapper does; the sandbox's
+/// egress allowlist admits the proxy, and a proxy on the host's loopback (this
+/// test's topology) is reached at the sandbox's slirp gateway for its one
+/// port, the mechanism every host-loopback LLM endpoint uses
+/// (`llm_endpoint_host_loopback_ports`). The relay still verifies the proxy's
+/// certificate for the URL's own host.
+///
+/// @tag sandbox
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_works_under_default_linux_sandbox() -> anyhow::Result<()> {
+    if let Err(reason) = sandbox_available() {
+        let reason = format!(
+            "the local sandbox cannot start on this host ({reason}). Runs on a Linux host \
+             with unprivileged user namespaces and a delegated cgroup."
+        );
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new("e2e_remote_proxy_works_under_default_linux_sandbox");
+    let (_work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+
+    let run = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            sandboxed: true,
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.status.success(),
+        format!("the sandboxed launch succeeds: {}", run.describe()),
+    );
+    let report = run.report().clone();
+    log.check(
+        report["env"].as_object().is_some_and(|env| !env.is_empty()),
+        "the probe agent's report is present and non-empty",
+    );
+    log.check(
+        report["request"]["status"] == 200
+            && report["request"]["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(PROVIDER_BODY)),
+        format!(
+            "the sandboxed agent's request reached the provider: {}",
+            report["request"]
+        ),
+    );
+    log.check(
+        report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("proxy http://127.0.0.1:")),
+        "the agent went through the loopback relay",
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_CLAUDE_KEY.to_string()]],
+        format!("the provider received exactly one request, carrying the proxy-host key: {seen:?}"),
+    );
+
+    // ---- the relay ran in the sandbox, behind the sandbox's own route ----
+    let launcher: Value = files_under(&[&device.relay_out])
+        .into_iter()
+        .find(|path| path.file_name().is_some_and(|name| name == "launcher.json"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    log.line(format!("relay launcher.json: {launcher}"));
+    log.check(
+        launcher["mode"] == "remote-relay"
+            && launcher["remote_proxy"] == proxy.url()
+            && launcher["remote_proxy_dial"] == format!("10.0.2.2:{}", proxy.port),
+        format!("the relay dialled the proxy at the sandbox's gateway for its port: {launcher}"),
+    );
+    let ancestors = report["ancestors"].as_array().cloned().unwrap_or_default();
+    log.line(format!(
+        "ancestors: {:?}",
+        ancestors
+            .iter()
+            .map(|a| (a["pid"].clone(), a["cmdline"].clone()))
+            .collect::<Vec<_>>()
+    ));
+    log.check(
+        ancestors.iter().any(|ancestor| {
+            let cmdline = ancestor["cmdline"].to_string();
+            cmdline.contains("raw-tls-mitm-launch") && cmdline.contains("--remote-proxy")
+        }),
+        "the agent runs under the device relay",
+    );
+    // The relay unlinked the credential FIFO (and its directory) from inside
+    // the sandbox, before it started the agent (`read_credential_fifo`); the
+    // host sees it gone, so the unlink reached the real directory and not a
+    // sandbox-private copy of it.
+    let leftover: Vec<String> = std::fs::read_dir(&device.relay_out)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    name.starts_with(llm_api_proxy::remote::relay::CREDENTIAL_FIFO_DIR_PREFIX)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    log.check(
+        device.relay_out.is_dir() && leftover.is_empty(),
+        format!("the credential FIFO directory is gone from the relay directory: {leftover:?}"),
+    );
+
+    // ---- the agent holds only the placeholder ----
+    let token = device.cached_token().expect("ah cached a device token");
+    let env = report["env"].as_object().cloned().unwrap_or_default();
+    log.check(
+        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER),
+        "ANTHROPIC_API_KEY is the placeholder",
+    );
+    for name in ah_agents::llm_credentials::AGENT_CREDENTIAL_ENV_VARS {
+        if let Some(value) = env.get(*name) {
+            log.check(
+                value == PLACEHOLDER,
+                format!("credential variable {name} holds only the placeholder"),
+            );
+        }
+    }
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+        ("the operator's exported key", OPERATOR_KEY),
+    ] {
+        for (name, value) in &env {
+            log.check(
+                !value.as_str().unwrap_or_default().contains(secret),
+                format!("environment variable {name} does not carry {label}"),
+            );
+        }
+        log.check(
+            !report["argv"].to_string().contains(secret),
+            format!("the agent's argv does not carry {label}"),
+        );
+        // In the sandbox's PID namespace the agent's ancestors are the relay
+        // and the sandbox's own processes; none of them may carry it either.
+        if secret != OPERATOR_KEY {
+            for ancestor in &ancestors {
+                let text = format!("{}{}", ancestor["cmdline"], ancestor["environ"]);
+                log.check(
+                    !text.contains(secret),
+                    format!(
+                        "ancestor {} does not carry {label} in its /proc cmdline or environ",
+                        ancestor["pid"]
+                    ),
+                );
+            }
+        }
+        for file in files_under(&[&device.home, &device.work, &device.relay_out]) {
+            if secret == OPERATOR_KEY && file == run.report_path {
+                continue;
+            }
+            let text =
+                String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default()).into_owned();
+            log.check(
+                !text.contains(secret),
+                format!("{} does not carry {label}", file.display()),
+            );
+        }
+        log.check(
+            !run.stdout.contains(secret) && !run.stderr.contains(secret),
+            format!("ah's output does not carry {label}"),
+        );
+    }
+    Ok(())
+}
+
+/// `--account` in remote mode names an account of the proxy host's registry
+/// (decision Q2): it travels in the capture-session request and is resolved
+/// there, never against the device's registry.
+///
+/// First the device's registry holds no account at all, so resolving the name
+/// on the device would fail the launch; a name the proxy host does not hold
+/// fails it before the agent starts. Then the device's registry gets an
+/// account of the same name with a key of its own: neither a launch naming it
+/// nor a continuation of a session bound to an account the device lacks may
+/// resolve, re-bind to or copy anything of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
+    let mut log = TestLog::new("e2e_remote_proxy_account_resolved_on_proxy_host");
+    let (_work, _server, mut provider, proxy, mut device) = topology(&mut log).await;
+    let last_key = |provider: &mut Provider| -> Vec<String> {
+        provider
+            .seen()
+            .last()
+            .map(|seen| seen.header_values("x-api-key"))
+            .unwrap_or_default()
+    };
+
+    let run = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            account: Some(HOST_TEAM_ACCOUNT),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.status.success() && run.report()["request"]["status"] == 200,
+        format!(
+            "the launch naming a proxy-host-only account succeeds: {}",
+            run.describe()
+        ),
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_TEAM_KEY.to_string()]],
+        format!("the provider received that account's key, not the host default's: {seen:?}"),
+    );
+    let env = run.report()["env"].as_object().cloned().unwrap_or_default();
+    log.check(
+        env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+            && env.values().all(|value| {
+                let value = value.as_str().unwrap_or_default();
+                !value.contains(HOST_TEAM_KEY) && !value.contains(HOST_CLAUDE_KEY)
+            }),
+        "the agent holds only the placeholder",
+    );
+    let sessions: Vec<Value> = files_under(&[&proxy.state_dir.join("capture-sessions")])
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .filter(|record: &Value| record.get("capture_session_id").is_some())
+        .collect();
+    log.check(
+        sessions.len() == 1 && sessions[0]["account"] == HOST_TEAM_ACCOUNT,
+        format!("the proxy recorded the capture session under that account: {sessions:?}"),
+    );
+
+    // ---- negative control: an account the proxy does not have ----
+    let before = provider.accepted();
+    let refused = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            account: Some("nobody-on-the-proxy"),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        !refused.status.success(),
+        format!(
+            "a launch naming an account unknown to the proxy fails: {}",
+            refused.describe()
+        ),
+    );
+    log.check(
+        refused.stderr.contains(&proxy.url()),
+        "the diagnostic names the proxy that refused the account",
+    );
+    log.check(
+        refused.report.is_none() && !refused.report_path.exists(),
+        "the agent never started",
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == before,
+        "the refused launch caused no provider request",
+    );
+
+    // ---- the device's registry holds an account of the same name ----
+    let device_credentials = device.ah_home.join("credentials");
+    {
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(device_credentials.clone()),
+            ..Default::default()
+        };
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("load device registry");
+        let account = ah_credentials::Account::new(
+            HOST_TEAM_ACCOUNT.to_string(),
+            ah_credentials::AgentSoftware::Claude,
+        );
+        registry.add_account(account.clone()).await.expect("add device account");
+        registry.save().await.expect("save device registry");
+        ah_credentials::storage::write_account_credentials(
+            &config,
+            &account,
+            &json!({ "ANTHROPIC_API_KEY": DEVICE_TEAM_KEY }),
+            None,
+            None,
+        )
+        .await
+        .expect("write device account credentials");
+    }
+    let named = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            account: Some(HOST_TEAM_ACCOUNT),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    log.check(
+        named.status.success() && named.report()["request"]["status"] == 200,
+        format!(
+            "the launch naming an account both registries hold succeeds: {}",
+            named.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_TEAM_KEY.to_string()],
+        format!(
+            "the provider received the proxy host's key for it, not the device's: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+
+    // ---- a continuation is not re-bound against the device's registry ----
+    // A daemon session row bound to an account the device does not hold. A
+    // local launch would re-bind the continuation from the device's registry
+    // (switching it to the device's `HOST_TEAM_ACCOUNT`); a remote-mode launch
+    // leaves the persisted binding alone.
+    const PERSISTED_ACCOUNT: &str = "proxy-bound-account";
+    let session_id = format!("ses-remote-e2e-{}", device.launches + 1);
+    let db_path = device.ah_home.join("daemon.sqlite");
+    let tenant = ah_local_db::TenantContext::default();
+    {
+        let db =
+            ah_local_db::Database::open_sqlite_path(&db_path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("open the device's daemon database");
+        ah_local_db::test_insert_minimal_session_row(
+            db.pool(),
+            &session_id,
+            tenant.org_id().as_str(),
+        )
+        .await
+        .expect("session row");
+        let mut affinity = ah_domain_types::SessionAccountAffinity::default();
+        affinity.bind(
+            PERSISTED_ACCOUNT,
+            None,
+            ah_domain_types::AccountLineageReason::Initial,
+            1,
+        );
+        let written = ah_local_db::SessionStore::new(db.pool(), &tenant)
+            .record_account_affinity(&session_id, &affinity)
+            .await
+            .expect("record affinity");
+        assert!(written, "the session row holds the persisted binding");
+    }
+    let continued = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        continued.status.success() && continued.report()["request"]["status"] == 200,
+        format!(
+            "the continuation of a session bound to an account the device lacks succeeds: {}",
+            continued.describe()
+        ),
+    );
+    log.check(
+        last_key(&mut provider) == vec![HOST_CLAUDE_KEY.to_string()],
+        format!(
+            "the continuation used the proxy host's default account: {:?}",
+            last_key(&mut provider)
+        ),
+    );
+    let affinity = {
+        let db =
+            ah_local_db::Database::open_sqlite_path(&db_path, &ah_local_db::PoolConfig::default())
+                .await
+                .expect("reopen the device's daemon database");
+        ah_local_db::SessionStore::new(db.pool(), &tenant)
+            .account_affinity(&session_id)
+            .await
+            .expect("read affinity")
+            .expect("the session row")
+    };
+    log.check(
+        affinity.associated_account.as_deref() == Some(PERSISTED_ACCOUNT)
+            && affinity.account_lineage.len() == 1,
+        format!("the persisted binding was not re-bound from the device's registry: {affinity:?}"),
+    );
+
+    // ---- nothing of the device's account reached the agent or the relay ----
+    for launched in [&named, &continued] {
+        let env = launched.report()["env"].as_object().cloned().unwrap_or_default();
+        log.check(
+            env.get("ANTHROPIC_API_KEY").and_then(Value::as_str) == Some(PLACEHOLDER)
+                && env
+                    .values()
+                    .all(|value| !value.as_str().unwrap_or_default().contains(DEVICE_TEAM_KEY)),
+            "the agent holds only the placeholder, never the device registry's key",
+        );
+        log.check(
+            !launched.stdout.contains(DEVICE_TEAM_KEY)
+                && !launched.stderr.contains(DEVICE_TEAM_KEY),
+            "ah's output does not carry the device registry's key",
+        );
+    }
+    for file in files_under(&[
+        &device.home,
+        &device.work,
+        &device.relay_out,
+        &device.ah_home,
+    ]) {
+        if file.starts_with(&device_credentials) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap_or_default()).into_owned();
+        log.check(
+            !text.contains(DEVICE_TEAM_KEY),
+            format!(
+                "{} does not carry the device registry's key",
+                file.display()
+            ),
+        );
+    }
 }

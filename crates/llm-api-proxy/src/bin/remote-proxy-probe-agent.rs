@@ -401,17 +401,19 @@ fn ancestor_processes() -> serde_json::Value {
             let rest = &stat[stat.rfind(')')? + 1..];
             rest.split_whitespace().nth(1)?.parse().ok()
         };
+        // PID 1 is included: in a PID namespace (the Linux sandbox) it is the
+        // sandbox's own first process, which may be the agent's launcher.
         let mut ancestors = Vec::new();
         let mut pid = std::os::unix::process::parent_id();
-        while pid > 1 && ancestors.len() < 12 {
+        while pid >= 1 && ancestors.len() < 12 {
             ancestors.push(serde_json::json!({
                 "pid": pid,
                 "cmdline": split(pid, "cmdline"),
                 "environ": split(pid, "environ"),
             }));
             match parent_of(pid) {
-                Some(parent) => pid = parent,
-                None => break,
+                Some(parent) if pid > 1 => pid = parent,
+                _ => break,
             }
         }
         serde_json::Value::Array(ancestors)

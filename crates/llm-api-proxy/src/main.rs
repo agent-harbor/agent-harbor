@@ -869,6 +869,20 @@ enum Commands {
         )]
         remote_proxy_credential_fifo: Option<PathBuf>,
 
+        /// Open the TCP connection to the remote proxy at this address
+        /// (`IP:PORT`) instead of the `--remote-proxy` URL's host and port.
+        /// The TLS handshake still verifies the URL's host against
+        /// `--remote-proxy-ca`, so only the route changes. `ah` sets it when
+        /// the relay runs in a Linux namespace sandbox and the proxy listens
+        /// on the host's loopback, which the sandbox reaches only at its
+        /// gateway address.
+        #[arg(
+            long = "remote-proxy-dial",
+            value_name = "ADDR",
+            requires = "remote_proxy"
+        )]
+        remote_proxy_dial: Option<SocketAddr>,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1113,6 +1127,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_ca,
             remote_proxy_ca_sha256,
             remote_proxy_credential_fifo,
+            remote_proxy_dial,
             command,
         } => {
             if let Some(remote_proxy) = remote_proxy {
@@ -1122,6 +1137,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ca: remote_proxy_ca,
                         ca_sha256: remote_proxy_ca_sha256,
                         credential_fifo: remote_proxy_credential_fifo,
+                        dial: remote_proxy_dial,
                     },
                     host,
                     out_dir,
@@ -1937,6 +1953,7 @@ struct RemoteRelayCliArgs {
     ca: Option<PathBuf>,
     ca_sha256: Option<String>,
     credential_fifo: Option<PathBuf>,
+    dial: Option<SocketAddr>,
 }
 
 /// `raw-tls-mitm-launch --remote-proxy ...`: the device relay
@@ -2011,6 +2028,7 @@ async fn run_remote_relay_launch(
         ca_path,
         ca_sha256,
         credential,
+        dial: args.dial,
         out_dir,
         listen,
         trust,
