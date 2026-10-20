@@ -74,6 +74,16 @@
 //!   `required_signing_identity` and the signing identity's place in the
 //!   device-secret derivation context, so adding a measurer does not change the
 //!   key schedule.
+//! * **The uid half of the resistance predicate is `/proc`-based**, so it is
+//!   Linux-only like the measurement. [`current_uid`] reads
+//!   `/proc/self/status` and answers `u32::MAX` where `/proc` is absent, which
+//!   means [`policy::PathOwnership::classify`] cannot reach its
+//!   `OwnedByThisUser` arm off Linux: a path the deployment owns is reported as
+//!   `ForeignOwnedButWritable` instead. Both answers are
+//!   `is_external() == false`, so no gate decision changes — the describe()
+//!   text does. This is the deliberate fail-closed reading stated on
+//!   [`current_uid`], recorded here rather than left to be rediscovered from a
+//!   macOS test failure.
 //! * **Linux dm-verity/IMA**: not implemented. The Nix store path is the Linux
 //!   mechanism this crate uses, and it is an *input* hash plus an immutable
 //!   location rather than a per-block content attestation.
@@ -213,11 +223,14 @@ mod tests {
     /// independently maintained answers to "who is this process", so agreeing
     /// is evidence rather than a tautology.
     ///
-    /// Unix only: both sources are uid answers (`MetadataExt::uid` exists only
-    /// in `std::os::unix`), and Windows has neither `/proc` nor numeric uids, so
-    /// the test has no subject there and previously stopped the crate's test
-    /// target from compiling at all on Windows.
-    #[cfg(unix)]
+    /// Linux only: both sources ARE `/proc`, which only Linux has.
+    /// `MetadataExt::uid` is `std::os::unix`-only and Windows has neither
+    /// `/proc` nor numeric uids, so the test has no subject there and previously
+    /// stopped the crate's test target from compiling at all on Windows. On
+    /// macOS `/proc` is absent, so `current_uid` answers `u32::MAX` by design
+    /// (see its docs) and this test would assert against that deliberate
+    /// fail-closed value.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_uid_reader_agrees_with_an_independent_source() {
         use std::os::unix::fs::MetadataExt;

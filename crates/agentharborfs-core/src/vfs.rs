@@ -4138,6 +4138,9 @@ impl FsCore {
     ///
     /// * `\??\C:\dir` and `\\?\C:\dir` become `C:\dir`;
     /// * `\??\UNC\srv\share\dir` and `\\?\UNC\…` become `\\srv\share\dir`;
+    /// * off Windows, `\??\/abs/path` becomes `/abs/path` — the host's own
+    ///   absolute spelling, since a POSIX host has no drive letters and
+    ///   nothing there can open a `\\?\…` name;
     /// * any other `\??\…` (e.g. `\??\Volume{guid}\dir`) becomes the
     ///   verbatim Win32 spelling `\\?\…` of the same object, left to the
     ///   host to resolve.
@@ -4161,6 +4164,17 @@ impl FsCore {
             }
             let bytes = rest.as_bytes();
             if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return rest.to_string();
+            }
+            // Off Windows an absolute host path starts with `/` rather than
+            // with a drive letter, and the Linux and macOS interpose daemons
+            // resolve through this same function (see the `windows_links`
+            // module doc). Without this the fallback below respelled
+            // `\??\/ws/tdir` as `\\?\/ws/tdir`, a Win32 object name no POSIX
+            // host can open, so creating and querying such a link worked while
+            // FOLLOWING it answered `NotFound`.
+            #[cfg(not(windows))]
+            if rest.starts_with('/') {
                 return rest.to_string();
             }
             return format!(r"\\?\{rest}");

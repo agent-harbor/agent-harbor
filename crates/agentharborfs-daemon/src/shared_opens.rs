@@ -784,8 +784,14 @@ mod tests {
                 pid: OWNER.pid,
                 origin_pid: OWNER.pid,
             },
-            object: PathBuf::from(r"C:\backstore\ws")
-                .join(path.rsplit('\\').next().unwrap_or(path)),
+            // Spelled, not `join`ed: `Path::join` synthesizes the HOST's
+            // separator, so the object came out `C:\backstore\ws/Kept` on a
+            // POSIX host while every other Windows path in this module is a
+            // backslash literal -- which is what the daemon really receives.
+            object: PathBuf::from(format!(
+                r"C:\backstore\ws\{}",
+                path.rsplit('\\').next().unwrap_or(path)
+            )),
             scope,
         }
     }
@@ -834,7 +840,12 @@ mod tests {
         // `a.txt`'s delete was cancelled through another handle; `b.txt` is
         // still held.
         let done = shared.settle_deferred(|object| {
-            if object.ends_with("a.txt") {
+            // A string suffix, not `Path::ends_with`, which compares whole
+            // COMPONENTS: a Windows path is one opaque component on a POSIX
+            // host, so the component form matched here only while `deferred()`
+            // built the object with `Path::join` and the host separator got
+            // injected into the middle of it.
+            if object.to_string_lossy().ends_with("a.txt") {
                 DeferredState::Present
             } else {
                 DeferredState::Pending
