@@ -2899,6 +2899,77 @@ async fn a_sub_session_on_another_executor_works_on_the_tasks_state_and_merges_i
     cell.finish().await;
 }
 
+/// Batch E2 review: two sub-sessions of one task on the second executor (one
+/// replica: the same executor and directory) end at the same time, while the
+/// task changed its own copy. Both merge-backs land, each exactly once: the
+/// session's edits and the task's are both in the task's file, nothing is
+/// reported as a conflict, no conflict copy is written, and both placements
+/// finish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_merge_backs_of_one_replica_land_once_each() {
+    let cell = Cell::with_second_executor("sync-concurrent").await;
+    let (a, a2) = (&cell.a, cell.a2());
+    let workspace = shared_workspace_path("concurrent");
+    let task_side = a.on_disk(&workspace);
+    let replica = a2.on_disk(&workspace);
+    let notes = ".ah/memory/notes.md";
+    put_file(
+        &task_side.join(notes),
+        "# Notes\n\n- n1\n- n2\n- n3\n- n4\n- n5\n- n6\n",
+    );
+    // The task's workspace path exists on the second executor too.
+    std::fs::create_dir_all(&replica).expect("the replica's directory");
+    let (task, _root) = cell.create_task(a, &workspace, json!({})).await;
+    let first = cell.spawn_on_second_executor(&task, "e2 concurrent one").await;
+    let second = cell.spawn_on_second_executor(&task, "e2 concurrent two").await;
+    cell.wait_run(a2, &first).await;
+    cell.wait_run(a2, &second).await;
+    assert_eq!(
+        file_text(&replica.join(notes)),
+        file_text(&task_side.join(notes)),
+        "both sessions start on the task's state"
+    );
+
+    // The sessions (sharing their workspace) and the task edit far apart.
+    put_file(
+        &replica.join(notes),
+        "# Notes\n\n- n1\n- n2\n- n3\n- n4\n- n5\n- n6 (the sessions)\n",
+    );
+    put_file(
+        &replica.join(".ah/memory/episodes/concurrent.md"),
+        "an episode\n",
+    );
+    put_file(
+        &task_side.join(notes),
+        "# Notes\n\n- n1 (the task)\n- n2\n- n3\n- n4\n- n5\n- n6\n",
+    );
+    tokio::join!(
+        cell.finish_run(a2, &first, 0),
+        cell.finish_run(a2, &second, 0)
+    );
+    cell.wait_assignment(&first, "succeeded").await;
+    cell.wait_assignment(&second, "succeeded").await;
+
+    let merged = "# Notes\n\n- n1 (the task)\n- n2\n- n3\n- n4\n- n5\n- n6 (the sessions)\n";
+    assert_eq!(file_text(&task_side.join(notes)).as_deref(), Some(merged));
+    assert_eq!(file_text(&replica.join(notes)).as_deref(), Some(merged));
+    assert_eq!(
+        file_text(&task_side.join(".ah/memory/episodes/concurrent.md")).as_deref(),
+        Some("an episode\n")
+    );
+    let copies = conflict_copies(&task_side.join(".ah"));
+    assert!(copies.is_empty(), "no conflict copy: {copies:?}");
+    for session in [&first, &second] {
+        let log = cell.session_log(a, session).await;
+        assert!(log.contains("merged back"), "{session}: {log}");
+        assert!(
+            !log.contains("task state conflict"),
+            "{session} reports no conflict: {log}"
+        );
+    }
+    cell.finish().await;
+}
+
 /// Batch E2: a sub-session that ends while its task's executor is
 /// disconnected keeps its merge pending (its placement stays `merging`,
 /// durably), and the merge lands once a new instance of the server has

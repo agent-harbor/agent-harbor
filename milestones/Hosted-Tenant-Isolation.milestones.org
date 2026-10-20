@@ -1218,3 +1218,15 @@
     - test_name: a_service_daemon_with_no_session_account_fails_closed
       description: the Unix decision for root and ah-enroll with nothing resolvable is a refusal naming the daemon's account, the missing agent account and both remedies; companions cover the daemon's own account, root and a uid-0 alias as owners, the built-in account, a configured account and a user's own daemon
       status: passing
+    - test_name: concurrent_merge_backs_of_one_replica_land_once_each
+      description: (review) two sub-sessions sharing a replica on the second executor end together while the task edited its copy; both merges land once, the edits combine, no conflict and no conflict copy
+      status: passing
+    - test_name: a_three_way_merge_keeps_either_side_whole_and_is_bounded
+      description: (review) an unchanged side takes the other's version byte for byte (CRLF, no final newline, empty); CRLF lines merge; two 100,000-line unrelated rewrites conflict within the diff budget
+      status: passing
+    - test_name: the_service_account_is_recognised_by_how_the_daemon_runs
+      description: (review) uid 0 under any name, ah-enroll, or the account the unit declares in AH_ENROLLMENT_SERVICE_USER (a module user = override) is a service daemon; only an undeclared account is a user's own
+      status: passing
+    - test_name: the_declared_service_account_is_this_process_or_unknown
+      description: (review, Unix) AH_ENROLLMENT_SERVICE_USER counts for this process's own account or an unknown one, never another account
+      status: passing
