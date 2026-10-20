@@ -112,7 +112,7 @@ information or wait indefinitely — not because a category sounds relevant.
 
 ### 1. Halting and stall detection
 
-From the Anti-Halting Monitor
+Mostly from the Anti-Halting Monitor
 ([Agent-Anti-Halting.md](Agent-Anti-Halting.md)): a spawned session, or a command
 inside the current or a spawned session, has stopped making progress — "Progress
 Stall Detection: identify processes producing no output over extended periods" —
@@ -129,12 +129,20 @@ reading it.
 Delivered at the point the monitor concludes a stall, not while it escalates: the
 ladder's intermediate levels are diagnostic detail, not decisions.
 
-| Kind              | Detected by                                                                                                                                                                                                         | Why it beats silence                                                                                                                                                                   |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stall.concluded` | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                 | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                            |
-| `process.timeout` | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                 | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                      |
-| `loop.detected`   | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`) | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                           |
-| `thinking.stall`  | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)      | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have |
+The monitor is not the only detector that establishes a halt, and the class is
+defined by the halt rather than by the monitor. One of its kinds comes from the
+safety-prompt acceptance gate ([Agent-Safety-Prompts.md](Agent-Safety-Prompts.md)):
+a session stopped on a confirmation screen Agent Harbor has just decided it must
+not answer is as halted as one stopped on a stalled command, and the substrate
+knows it with certainty rather than by diagnosis.
+
+| Kind                   | Detected by                                                                                                                                                                                                         | Why it beats silence                                                                                                                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `stall.concluded`      | the Anti-Halting Monitor concluding a stall and persisting its evidence bundle (`conclude_stall`, or its ladder exhausting its deadline extensions)                                                                 | A stalled command keeps every cheap signal green; only the monitor can tell, and only once it has concluded                                                                                |
+| `process.timeout`      | the monitor re-diagnosing a concluded command that is **still running** when its `[anti_halting.process_timeouts]` reminder is due (`remind_stall`)                                                                 | A stream reader's cursor has moved past the conclusion; without a reminder an agent that chose to wait, or was busy, is left silent while the command stays stuck                          |
+| `loop.detected`        | the **agent loop detector** concluding that the agent keeps repeating itself — the same command, the same file read, the same test failing (`ah-loop-detector`, through `AntiHaltingMonitor::check_loop_detection`) | Every command exits cleanly and every signal stays green; the agent cannot see that it has run this one four times, because each turn only shows it the last                               |
+| `thinking.stall`       | the **thinking-stall detector** concluding that no meaningful change has happened for `[anti_halting.thinking_stall] stall_timeout` (`ah-stall-detector`, through `AntiHaltingMonitor::check_stall_detection`)      | Deliberation looks exactly like work from outside and from inside: no process is stuck, no command failed, and the agent's own sense of elapsed time is the one thing it does not have     |
+| `safety.prompt.parked` | the safety-prompt recognizer matching a destructive-removal confirmation whose acceptance gate was not met, so Agent Harbor parks it as an Input-Required question                                                  | The agent will not leave the prompt, nothing in the substrate will answer it, and the agent's own deadline (two minutes on Claude Code 2.1.300) then denies the call and clears the screen |
 
 #### The two behavioural detectors (M12)
 
@@ -302,6 +310,61 @@ agent's version-pinned capability model (see
   `ah agent monitor`; once the process is in the background, subsequent periodic
   timeout reminders for it follow the same exponential-backoff `monitor` schedule
   above.
+
+#### A safety prompt Agent Harbor would not answer (M-S3)
+
+Some third-party agents stop on a confirmation screen of their own before a
+destructive removal, and Agent Harbor can answer one — but only under the gate
+[Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) § "Auto-accepting safety
+prompts" states: the `safety-prompts` auto-answer category named explicitly, a
+veto-live session, and a filesystem sandbox that keeps the host's root and home
+read-only. When the gate is not met the prompt parks as an Input-Required
+question, and `safety.prompt.parked` is what makes that park visible.
+
+It belongs in this class, not in class 2, because it is a halt: the session has
+stopped making progress, the substrate has just established that it will not be
+the one to resume it, and nothing about the session's pane, process tree or
+workspace says so. It is also the one class-1 condition the substrate knows
+without diagnosing anything — the gate's own refusal is the detection.
+
+**Published the moment the prompt is recognised.** The prompt is not patient. On
+Claude Code 2.1.300 the breaker behind it runs a two-minute countdown and then
+denies the tool call itself
+([Claude-Code-Safety-Prompts.md § Halt semantics M-S3 and M-S4 depend on](3rd-Party-Agents/Claude-Code-Safety-Prompts.md)).
+That denial is safe — nothing runs — but it is invisible: the screen clears, the
+agent continues with a refused call, and the halt leaves no trace unless the
+notification already went out. So the park publishes from the synchronous
+recorder loop that recognised the screen, not from a later turn, a drain or a
+resolution.
+
+**Substrate-computed fields only.** The summary names the subject session, the
+removal tool, the request id, the remaining seconds the agent's own screen
+stated, and the gate's refusal from a closed vocabulary (`category_not_enabled`,
+`not_veto_live`, `veto_not_answering`, `not_sandboxed`, `no_accepting_option`,
+`deadline_too_close`, `answer_not_delivered`, `decision_not_recorded`). It
+carries **no screen prose**: not the command the agent proposed, not the reason
+line under it, not the option labels. The tool and the request id travel only as
+validated identifiers, and one that is not an identifier is withheld and said to
+be withheld rather than quoted — the same treatment `stall.concluded` gives a
+diagnosis id, for the same reason. The proposed command is not lost by this: it
+belongs in the acceptance/park log, which
+[Agent-Safety-Prompts.md](Agent-Safety-Prompts.md) already requires, where a
+person reads it instead of an agent paying context for it.
+
+**One standing line per request.** `correlation_id` is the request inside the
+session, so a prompt whose screen settles again — a redraw, a countdown tick, a
+second recognizer pass — refreshes its one entry in place; a second, different
+prompt in the same session is a line of its own. This is in-place coalescing and
+deliberately not the replacement a `process.timeout` reminder uses: a reminder
+carries a fresh diagnosis and a changed elapsed time, so it is news to a reader
+that already read the conclusion, while a re-park restates a prompt the reader
+has already been told about.
+
+**Its `follow_up` names no command**, the only kind on this channel that does
+not. A native-TUI confirmation screen is answered by selecting an option on the
+agent's own terminal; `ah agent send-keys` drives a backgrounded command the
+monitor took over, not a session's agent. So the field says that a person must
+answer it there, rather than naming a command that would not work.
 
 ### 2. Progress from sessions this agent spawned
 
@@ -2344,7 +2407,7 @@ organization was read from the request instead of the authenticated context.
   a child, as the Linux arms do.
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`), `process.timeout` (its backoff reminders, each replacing the last, naming `ah agent pty-snapshot|send-keys|kill|list-background` for a command the `auto_background` takeover owns), `loop.detected` and `thinking.stall` (the two behavioural detectors' conclusions, published once and retracted when the pattern stops; § "The two behavioural detectors"), `safety.prompt.parked` (a destructive-removal confirmation the acceptance gate would not answer, published the moment the recognizer sees it, with no command in its `follow_up` because a person answers it on the session's own terminal), the `auto_background` delivery itself (the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result, with the crash-recovery leases that reap what a killed Agent Harbor left running), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

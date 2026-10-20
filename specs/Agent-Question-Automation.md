@@ -1,7 +1,7 @@
 ---
 title: Agent Question Automation & Test Design
 status: Draft
-last_updated: 2026-07-05
+last_updated: 2026-10-20
 ---
 
 # Agent Question Automation & Test Design
@@ -208,8 +208,20 @@ Comma-separated, extensible, with two shortcuts:
 | `permissions`       | Tool/approval gates — ACP `request_permission`, policy gates, sudo-style approvals. |
 | `feedback`          | Async feedback requests (`CreateFeedbackRequest`).                                  |
 | `product-decisions` | The Manager decides an open product question itself rather than waiting.            |
-| `all`               | Shorthand for the full set (every category above enabled).                          |
+| `safety-prompts`    | A third-party agent's own destructive-command confirmation (not in `all`).          |
+| `all`               | Shorthand for every category above **except** `safety-prompts`.                     |
 | `none`              | Shorthand for the empty set (no category auto-answered).                            |
+
+`safety-prompts` is the odd one out, deliberately. It does not cover a question Agent Harbor
+asks or relays; it covers the confirmation screen a third-party agent raises for itself before a
+destructive command — today Claude Code's critical-path `rm` prompt, the one that survives
+`--dangerously-skip-permissions`. That prompt exists because the command can wipe a disk, so
+answering it removes a check, and Agent Harbor may do so only when it has put its own check in
+place. Hence the category is **not** part of `all` — a user writing `--auto-answer all` is
+asking for the Manager's ordinary autonomy, not for this — it must be named explicitly, and even
+when named it is only _permission_ to accept: acceptance is additionally gated on the session
+being veto-live and sandboxed. The recognizers, the gate, and the logging are specified in
+[`Agent-Safety-Prompts.md`](Agent-Safety-Prompts.md#auto-accepting-safety-prompts).
 
 ### Mapping onto `ConsentBoundary`
 
@@ -220,6 +232,7 @@ The resolved set is compiled into a `ConsentBoundary` and fed into `DecisionFram
 | `questions` **or** `permissions`   | `allow_answer_blocking`  |
 | `feedback`                         | `allow_async_feedback`   |
 | `product-decisions`                | `allow_product_decision` |
+| `safety-prompts`                   | _(none — see below)_     |
 | _(always, independent of the set)_ | `allow_continue = true`  |
 
 `all` sets every flag; `none` sets all three gated flags `false` while leaving
@@ -231,6 +244,11 @@ released the same way (`Session::deliver`); they are kept as **separate knob val
 can reason about them independently even though today they share one boundary flag (a future
 `ConsentBoundary` split can separate them without changing the knob's surface).
 
+`safety-prompts` maps to **no** `ConsentBoundary` flag. The boundary's four flags mirror the
+Manager's four actions, and accepting an agent's own safety confirmation is none of them — it is
+not a decision made from a question's text. Code therefore reads the category directly, with
+`ah_domain_types::safety_prompts_enabled`, and `consent_boundary_from_categories` ignores it.
+
 ### Surfaces (standard precedence chain)
 
 Documented per [`Configuration.md`](Configuration.md) conventions; the value is a set of enum
@@ -241,6 +259,12 @@ strings across all four surfaces:
 - **TOML**: `[manager] auto-answer = ["questions", "permissions"]`.
 - **REST**: per-task `{ "manager": { "autoAnswer": ["questions", "permissions"] } }` on
   `CreateTaskRequest` (serde default).
+
+Every category value, `safety-prompts` included, is accepted on all four surfaces — the one
+`AutoAnswerCategory` enum is what each surface parses, so there is no surface on which it is
+spelled differently or silently dropped. What no surface does is imply it: it is reachable only
+by naming it, never through `all` and never through the engine-derived default below (which is
+`all` or `none`).
 
 Precedence is the standard chain (CLI flags > `AH_*` env > repo-user > repo > user > system).
 As with every precedence-participating option, the CLI flag is `Option<Vec<…>>` (no clap
