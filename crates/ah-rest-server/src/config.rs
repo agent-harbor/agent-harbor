@@ -485,6 +485,11 @@ pub struct ServerConfig {
     ///   OSS-enforced baseline — see `platform/specs/Platform-Commercial.md`.
     pub sharing: SharingConfig,
 
+    /// `[history] key-storage`: where the chat history master key may be kept
+    /// (`specs/Encrypted-Chat-History-Database.md` § "Key storage"). The
+    /// production dependencies build the history key source from it.
+    pub chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage,
+
     /// Event storage policy controlling how session events are persisted.
     ///
     /// - `AhrOnly`: Events in AHR files only (minimal storage)
@@ -1075,6 +1080,7 @@ impl Default for ServerConfig {
             deployment_mode,
             platform: PlatformConfig::default(),
             sharing: SharingConfig::default(),
+            chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             rendezvous_url: None,

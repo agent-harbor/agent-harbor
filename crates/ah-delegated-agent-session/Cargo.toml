@@ -63,6 +63,11 @@ tempfile = { workspace = true }
 tokio = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# `geteuid` for the native provisioner's workspace ownership check.
+nix = { workspace = true, features = ["user"] }
+sandbox-core = { workspace = true }
+
 # Linux sandbox provisioner.  `sandbox-core` backs the production
 # `LinuxSandboxProvisioner` (native user/mount/PID/net namespaces,
 # seccomp; Bwrap-Retirement M2).
@@ -72,10 +77,5 @@ uuid = { workspace = true }
 # `ah sandbox` cannot start.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 ci-skip-tracker = { workspace = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# `geteuid` for the native provisioner's workspace ownership check.
-nix = { workspace = true, features = ["user"] }
-sandbox-core = { workspace = true }
 # Lifecycle integration test opens an on-disk sqlite database via
 # ah-local-db; that dependency is already in `[dependencies]`.

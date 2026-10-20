@@ -29,7 +29,7 @@ use crate::state::AppState;
 use ah_local_db::{
     BackfillCursor, ChatCitation, ChatHistoryError, ChatOrigin, ChatOriginFilter, ChatRole,
     ChatTurn, CodingSessionIndexInput, DecryptedChatSession, EncryptedChatHistoryStore,
-    SessionKind, SessionKindFilter, SymmetricKey,
+    SessionKind, SessionKindFilter,
 };
 use ah_rest_api_contract::{FilterQuery, SessionEvent};
 use axum::{
@@ -157,24 +157,29 @@ pub struct ChatHistoryStatusResponse {
 // =============================================================================
 
 fn map_chat_history_err(err: ChatHistoryError) -> ServerError {
-    ServerError::Internal(format!("Encrypted chat history error: {err}"))
+    match err {
+        ChatHistoryError::KeyUnavailable(reason) => ServerError::HistoryUnavailable(reason),
+        other => ServerError::Internal(format!("Encrypted chat history error: {other}")),
+    }
 }
 
+/// Open the history store under the master key from `state.chat_history_keys`.
+///
+/// There is no fallback key: when the key cannot be loaded every history
+/// endpoint answers `503 history-unavailable` with the reason
+/// (`specs/Encrypted-Chat-History-Database.md` § Known Defects item 2, fixed
+/// by SDS1). Content sealed under a constant key would be plaintext in all
+/// but name.
 async fn open_store_for_state(state: &AppState) -> ServerResult<EncryptedChatHistoryStore> {
     let pool = state.db.pool().clone();
-    match EncryptedChatHistoryStore::open_with_os_keychain(pool.clone()).await {
-        Ok(store) => Ok(store),
-        Err(err) => {
-            warn!(
-                error = %err,
-                "Falling back to deterministic process master key for EncryptedChatHistoryStore"
-            );
-            let fallback_key = SymmetricKey::from_bytes([0x5A; 32]);
-            EncryptedChatHistoryStore::open_with_master_key(pool, fallback_key)
-                .await
-                .map_err(map_chat_history_err)
-        }
-    }
+    EncryptedChatHistoryStore::open_with_key_source(pool, state.chat_history_keys.clone())
+        .await
+        .map_err(|err| {
+            if let ChatHistoryError::KeyUnavailable(reason) = &err {
+                warn!(reason = %reason, "chat history is unavailable: no master key");
+            }
+            map_chat_history_err(err)
+        })
 }
 
 /// Synchronize active/recent coding sessions from `state.session_store` into
@@ -454,11 +459,178 @@ pub async fn get_session_detail(
 
 #[cfg(test)]
 mod tests {
+    //! Mock justification: `FailingKeys` and `FixedKeys` stand in for the
+    //! production key loader, whose failure modes (a locked Keychain, an
+    //! absent Secret Service) cannot be produced on demand on a test host; the
+    //! loader itself is tested against real files and the `keyring_core` mock
+    //! in `ah_local_db::chat_history_keys`. `MockServerDependencies` supplies
+    //! the rest of `AppState` (task manager, sandbox backends) that the
+    //! history handlers never touch; the history store under test is the real
+    //! one on a real SQLite database.
     use super::*;
     use ah_local_db::{
-        ChatAeadCipher, ChatConversationPayload, ChatSearchQuery, ChatSurface, Database,
-        UpsertChatSessionRequest,
+        ChatAeadCipher, ChatConversationPayload, ChatHistoryKeySource, ChatHistoryResult,
+        ChatSearchQuery, ChatSurface, Database, SymmetricKey, UpsertChatSessionRequest,
     };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A key source that fails, counting its calls. Mock justification: the
+    /// production loader's failure modes (locked Keychain, absent Secret
+    /// Service) cannot be produced on demand on a test host; what is under
+    /// test here is the handler's reaction to *any* loader failure, and the
+    /// loader itself is tested against real files and the keyring mock in
+    /// `ah_local_db::chat_history_keys`.
+    #[derive(Debug, Default)]
+    struct FailingKeys {
+        calls: AtomicUsize,
+    }
+
+    impl ChatHistoryKeySource for FailingKeys {
+        fn load_master_key(&self) -> ChatHistoryResult<SymmetricKey> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(ChatHistoryError::KeyUnavailable(
+                "the macOS login Keychain is unavailable: locked".to_string(),
+            ))
+        }
+    }
+
+    /// A key source holding a fixed key (the positive control).
+    #[derive(Debug)]
+    struct FixedKeys;
+
+    impl ChatHistoryKeySource for FixedKeys {
+        fn load_master_key(&self) -> ChatHistoryResult<SymmetricKey> {
+            Ok(SymmetricKey::from_bytes([0x17; 32]))
+        }
+    }
+
+    async fn state_with_keys(keys: Arc<dyn ChatHistoryKeySource>) -> AppState {
+        let config = crate::ServerConfig {
+            deployment_mode: crate::DeploymentMode::SingleUser,
+            ..crate::ServerConfig::default()
+        };
+        let mut state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        state.chat_history_keys = keys;
+        state
+    }
+
+    fn router(state: AppState) -> axum::Router {
+        axum::Router::new()
+            .route(
+                "/api/v1/chat-history/status",
+                axum::routing::get(get_status),
+            )
+            .route(
+                "/api/v1/chat-history/sessions",
+                axum::routing::get(list_or_search_sessions),
+            )
+            .route(
+                "/api/v1/chat-history/sessions/:id",
+                axum::routing::get(get_session_detail),
+            )
+            .route(
+                "/api/v1/chat-history/facets",
+                axum::routing::get(get_facets),
+            )
+            .with_state(state)
+    }
+
+    async fn get(router: &axum::Router, uri: &str) -> (axum::http::StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+        let response = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await.expect("body");
+        let json = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    async fn history_tables_exist(state: &AppState) -> bool {
+        sqlx::query(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'chat_history_meta'",
+        )
+        .fetch_optional(state.db.pool())
+        .await
+        .expect("query sqlite_master")
+        .is_some()
+    }
+
+    /// SDS1 verification: when the key loader fails, every history endpoint
+    /// answers `503 history-unavailable` with the reason, and the store is
+    /// never opened (so nothing is ever sealed under a constant key).
+    #[tokio::test]
+    async fn test_chat_history_handler_refuses_without_key() {
+        let keys = Arc::new(FailingKeys::default());
+        let state = state_with_keys(keys.clone()).await;
+        let app = router(state.clone());
+        // The HSF2 endpoints (structured sessions filters and facets) take the
+        // same key path as the others.
+        let uris = [
+            "/api/v1/chat-history/status",
+            "/api/v1/chat-history/sessions?kind=all",
+            "/api/v1/chat-history/sessions?q=zstd",
+            "/api/v1/chat-history/sessions?provider=claude&origin=human&has=citations",
+            "/api/v1/chat-history/sessions/chat-1",
+            "/api/v1/chat-history/facets",
+        ];
+        for uri in uris {
+            let (status, body) = get(&app, uri).await;
+            assert_eq!(
+                status,
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "{uri}: {body}"
+            );
+            assert_eq!(
+                body["type"].as_str(),
+                Some("https://docs.example.com/errors/history-unavailable"),
+                "{uri}: {body}"
+            );
+            assert!(
+                body["detail"].as_str().is_some_and(|d| d.contains("Keychain is unavailable")),
+                "{uri}: the reason is reported: {body}"
+            );
+        }
+        assert_eq!(
+            keys.calls.load(Ordering::SeqCst),
+            uris.len(),
+            "every request asks the loader"
+        );
+        assert!(
+            !history_tables_exist(&state).await,
+            "the store must never be opened without the real key"
+        );
+
+        // Positive control: the same requests succeed once a key is available.
+        let state = state_with_keys(Arc::new(FixedKeys)).await;
+        let (status, body) = get(&router(state.clone()), "/api/v1/chat-history/status").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let (status, body) = get(&router(state.clone()), "/api/v1/chat-history/facets").await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert!(history_tables_exist(&state).await);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_servers_report_history_unavailable() {
+        let state = state_with_keys(crate::state::unconfigured_chat_history_keys()).await;
+        let (status, body) = get(&router(state), "/api/v1/chat-history/sessions").await;
+        assert_eq!(
+            status,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "{body}"
+        );
+    }
 
     #[tokio::test]
     async fn test_chat_history_rest_list_search_and_detail() {

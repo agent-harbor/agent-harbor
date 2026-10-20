@@ -1314,3 +1314,132 @@ fn third_party_profile_constants_match_the_conformance_gate() {
         ah_sandbox::THIRD_PARTY_PROFILE_NAME
     );
 }
+
+/// The hidden paths of a resolved spec, as strings.
+fn hidden(spec: &SandboxSpec) -> Vec<String> {
+    spec.filesystem.hidden_paths.iter().map(|p| p.as_str().to_string()).collect()
+}
+
+/// SDS1 verification (`Sensitive-Data-Sources.md` § "Session availability"):
+/// the resolved policy of every built-in profile hides Agent Harbor's daemon
+/// database, key files and vault, on the Linux, macOS and Windows layouts, and
+/// no profile definition, layer or flag can remove them.
+#[test]
+fn test_default_sensitive_paths_hide_agent_harbor_state() {
+    use ah_domain_types::agent_harbor_state::{StatePlatform, agent_harbor_sensitive_paths};
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    /// A platform, its environment, and the paths that must be hidden there.
+    type Layout = (
+        StatePlatform,
+        Vec<(&'static str, &'static str)>,
+        Vec<PathBuf>,
+    );
+    let layouts: Vec<Layout> = vec![
+        (
+            StatePlatform::Linux,
+            vec![("HOME", "/home/fixture")],
+            vec![
+                PathBuf::from("/home/fixture/.local/share/agent-harbor/daemon.sqlite"),
+                PathBuf::from("/home/fixture/.local/share/agent-harbor/sandbox-capability.key"),
+                PathBuf::from("/home/fixture/.local/state/agent-harbor/chat-history.master.key"),
+                PathBuf::from("/home/fixture/.local/state/agent-harbor/recordings"),
+                PathBuf::from("/home/fixture/.config/agent-harbor/credentials/vault"),
+            ],
+        ),
+        (
+            StatePlatform::MacOs,
+            vec![("HOME", "/Users/fixture")],
+            [
+                "daemon.sqlite",
+                "sandbox-capability.key",
+                "chat-history.master.key",
+                "credentials/vault",
+            ]
+            .iter()
+            .map(|rel| {
+                PathBuf::from("/Users/fixture/Library/Application Support/agent-harbor").join(rel)
+            })
+            .collect(),
+        ),
+        (
+            StatePlatform::Windows,
+            vec![
+                ("USERPROFILE", r"C:\Users\fixture"),
+                ("LOCALAPPDATA", r"C:\Users\fixture\AppData\Local"),
+                ("APPDATA", r"C:\Users\fixture\AppData\Roaming"),
+            ],
+            vec![
+                PathBuf::from(r"C:\Users\fixture\AppData\Roaming")
+                    .join("agent-harbor")
+                    .join("daemon.sqlite"),
+                PathBuf::from(r"C:\Users\fixture\AppData\Roaming")
+                    .join("agent-harbor")
+                    .join("sandbox-capability.key"),
+                PathBuf::from(r"C:\Users\fixture\AppData\Local")
+                    .join("agent-harbor")
+                    .join("chat-history.master.key"),
+                PathBuf::from(r"C:\Users\fixture\AppData\Roaming")
+                    .join("agent-harbor")
+                    .join("credentials")
+                    .join("vault"),
+            ],
+        ),
+    ];
+
+    for (platform, env, required) in &layouts {
+        let env: HashMap<String, OsString> =
+            env.iter().map(|(k, v)| ((*k).to_string(), OsString::from(v))).collect();
+        let sensitive = agent_harbor_sensitive_paths(*platform, &|key| env.get(key).cloned());
+        for name in BUILTIN_PROFILES {
+            // A user layer that blacklists something else, and an untrusted
+            // repository layer that tries to clear the list: neither may
+            // remove the sensitive set.
+            let request = SandboxRequest {
+                sensitive_data_paths: sensitive.clone(),
+                ..select(name)
+            };
+            let layers = vec![
+                user(json!({ "sandbox": { "blacklist-paths": ["/fixture/other-secret"] } })),
+                repo(json!({ "sandbox": { "blacklist-paths": [] } })),
+            ];
+            let spec =
+                resolve(&request, layers).unwrap_or_else(|e| panic!("{platform:?}/{name}: {e}"));
+            let hidden = hidden(&spec);
+            for path in required {
+                let path = path.to_string_lossy().into_owned();
+                assert!(
+                    hidden.contains(&path),
+                    "{platform:?}/{name}: {path} must be hidden; hidden = {hidden:?}"
+                );
+            }
+        }
+    }
+
+    // A request built without naming the set gets the running host's.
+    let spec = resolve(&select("local"), Vec::new()).expect("local resolves");
+    let host_set = ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths();
+    let hidden = hidden(&spec);
+    for path in &host_set {
+        assert!(
+            hidden.contains(&path.to_string_lossy().into_owned()),
+            "{path:?}: {hidden:?}"
+        );
+    }
+}
+
+/// A sensitive path that cannot be named in a policy fails resolution instead
+/// of leaving it visible.
+#[test]
+fn an_unrepresentable_sensitive_path_fails_resolution() {
+    let request = SandboxRequest {
+        sensitive_data_paths: vec![std::path::PathBuf::from("/fixture/bad\u{7}path")],
+        ..select("local")
+    };
+    let errors = resolve(&request, Vec::new()).expect_err("fails closed").errors;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].message.contains("cannot be hidden"), "{errors:?}");
+    assert_eq!(errors[0].profile.as_deref(), Some("local"), "{errors:?}");
+}

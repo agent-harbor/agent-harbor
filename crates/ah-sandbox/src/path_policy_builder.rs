@@ -207,13 +207,25 @@ pub fn platform_default_caches() -> Vec<PathBuf> {
 }
 
 /// Per-platform default sensitive paths (~/.ssh, cloud credentials,
-/// browser secret stores).  Always denied unless the user explicitly
-/// overrides.
+/// browser secret stores) plus Agent Harbor's own sensitive state (daemon and
+/// CLI databases, key files, recordings, the vault;
+/// [`ah_domain_types::agent_harbor_state`], `Sensitive-Data-Sources.md`
+/// § "Session availability").  Always denied.
+///
+/// An explicit carve-out nested inside one of these paths (the session's own
+/// `recordings/<session>/artifacts` directory) stays writable: the
+/// AgentHarborFS classifier lets a carve-out strictly inside a blacklisted
+/// path win (`agentharborfs_core::vfs::FsCore::classify_path`).
 pub fn platform_default_sensitive_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(home) = dirs_next_home() {
         for rel in DEFAULT_SENSITIVE_RELATIVE_PATHS {
             out.push(home.join(rel));
+        }
+    }
+    for path in ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths() {
+        if !out.contains(&path) {
+            out.push(path);
         }
     }
     out
@@ -357,6 +369,22 @@ mod tests {
             .default_outside_policy(OutsideWorkspacePolicy::Deny)
             .build();
         assert_eq!(p.default_outside_policy, OutsideWorkspacePolicy::Deny);
+    }
+
+    #[test]
+    fn platform_defaults_hide_agent_harbor_state() {
+        let sensitive = platform_default_sensitive_paths();
+        for path in ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths() {
+            assert!(sensitive.contains(&path), "{}", path.display());
+        }
+        let built = PathPolicyBuilder::new().build();
+        for path in ah_domain_types::agent_harbor_state::host_agent_harbor_sensitive_paths() {
+            assert!(
+                built.blacklisted_paths.contains(&path),
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[test]

@@ -42,7 +42,7 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 | Chat/session history store and REST endpoints        | ⚠     | Exist, but `/api/v1/chat-history/*` is unauthenticated on the default loopback daemon; see [Current state](#current-state) |
 | Data-source configuration and grants                 | ☐      | [Planned Changes](#planned-changes)                                                                                        |
 | Composition with repository provider/account routing | ☐      | Depends on RAR4–RAR6                                                                                                       |
-| Sandbox hiding of data-source stores                 | ☐      | The default blacklist covers neither Agent Harbor's state directory nor mail/chat client stores                            |
+| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); mail and chat client stores are not yet                            |
 | Daemon authentication, session capability tokens     | ☐      | Only manager launches get `AH_SDK_TOKEN`, and an unauthenticated daemon ignores its absence                                |
 | Step-up, read budgets, masking, audit                | ☐      |                                                                                                                            |
 
@@ -150,14 +150,17 @@ What exists today, stated plainly so the planned work is measured against it:
   The tenant middleware grants tenant zero with role `owner` to every caller
   when neither `AH_API_KEY` nor `AH_JWT_SECRET` is set, and that is the
   default for a loopback daemon (`crates/ah-cli/src/daemon/runtime.rs`).
-- The history master key is read from a `0600` file before the Keychain, and
-  that file is created whenever it is missing. Any same-user process can read
-  it. If loading fails, the REST handler falls back to a hard-coded key. See
-  [Encrypted-Chat-History-Database.md § Known Defects](Encrypted-Chat-History-Database.md#known-defects).
-- The default sandbox blacklist (`crates/ah-sandbox/src/path_policy_builder.rs`)
-  hides `~/.ssh`, `~/.aws` and similar paths, but not Agent Harbor's own state
-  directory (`daemon.sqlite`, key files, `vault/`). Mail and chat client stores
-  are not hidden either.
+- Since SDS1 the history master key is read from the OS store first and is
+  kept only there on macOS and Windows; Linux uses a `0600` key file only when
+  configured or without a Secret Service. There is no fallback key: history
+  endpoints answer `503 history-unavailable` when the key cannot be loaded. See
+  [Encrypted-Chat-History-Database.md § Key storage](Encrypted-Chat-History-Database.md#key-storage)
+  and § Known Defects.
+- Since SDS1 every sandbox profile hides Agent Harbor's own state: the daemon
+  and CLI databases, key files, `recordings/` and the credential `vault/`
+  (`crates/ah-domain-types/src/agent_harbor_state.rs`; see
+  [Session availability](#session-availability-three-conditions-all-required)).
+  Mail and chat client stores are not hidden yet.
 - On macOS, a sandbox profile with networking enabled can reach the daemon's
   loopback port. The Seatbelt network rule is all or nothing.
 
@@ -400,8 +403,15 @@ A session `S` can read source `D` only when all three hold:
 **The sandbox removes every other path.** All profiles hide a
 `sensitive-data` path set:
 
-- Agent Harbor's state directories: the daemon database, key files, the
-  vault, recordings.
+- Agent Harbor's state: the daemon database (`daemon.sqlite`) and CLI state
+  database (`state.db`) with their SQLite companions, the key files
+  (`chat-history.master.key`, `sandbox-capability.key`), the vault, recordings.
+  ✓ Delivered by SDS1 on Linux (sandbox-core masks each existing entry),
+  macOS (Seatbelt deny rules) and Windows (the AgentHarborFS blacklist), and in
+  every resolved `SandboxSpec` (`resolve_sandbox_spec` step 6). The set names
+  entries inside Agent Harbor's directories, not the directories, so the
+  daemon socket under `$AH_HOME` stays reachable, and a session's own
+  read-write `recordings/<session>/artifacts` carve-out stays writable.
 - The local stores of the mail and chat clients the adapters use.
 
 The daemon's loopback port is reachable from a session only through the
@@ -473,8 +483,8 @@ raises a notification through the notification channel.
 
 ## Planned Changes
 
-- ☐ Fix the key-handling defects and hide Agent Harbor's state directory in all
-  sandbox profiles (SDS1).
+- ✓ Fix the key-handling defects and hide Agent Harbor's state in all sandbox
+  profiles (SDS1).
 - ☐ Page-level encryption of the history and daemon databases
   ([Encrypted-Chat-History-Database.md § Planned Changes](Encrypted-Chat-History-Database.md#planned-changes))
   (SDS2–SDS4).
