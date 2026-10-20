@@ -7187,6 +7187,12 @@ async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_prec
         for custom_endpoint in [false, true] {
             let isolated = tempfile::TempDir::new().unwrap();
             let _ah_home = EnvVarGuard::set_path("AH_HOME", isolated.path());
+            // `native_policy_model` reads `CODEX_MODEL` from the process
+            // environment as a NATIVE model choice, which would make the model
+            // assertion below depend on the developer's shell. This test is
+            // about credential propagation, so ambient Codex configuration is
+            // noise it has to exclude.
+            let _codex_model = EnvVarGuard::remove("CODEX_MODEL");
             let mut args = Wrapper::parse_from([
                 "cmd",
                 "--agent",
@@ -7219,9 +7225,27 @@ async fn test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_prec
             );
             assert!(!config.api_key_is_placeholder);
             assert!(!config.copy_credentials);
-            assert!(
-                config.model.is_none(),
-                "credential propagation must not choose a model"
+            // The intent is that projecting a stored account does not influence
+            // the model choice -- not that no model is chosen. Since
+            // `2013cea4d5`/`4be77410ce` wired the quality-first policy into
+            // `build_agent_config`, a launch whose AH and native configuration
+            // both omit a model gets the policy default, which
+            // `specs/Configuration.md` §"Quality-first model defaults"
+            // requires: "When both AH and native agent configuration omit a
+            // model/provider choice, Agent Harbor selects the quality-first
+            // model". This test was written before that, so asserting `None`
+            // asserted the absence of a spec'd behaviour.
+            //
+            // Comparing against the central default keeps the real property: a
+            // model that came from the account, or from ambient Codex
+            // configuration, would not be this value. The constant is the one
+            // `default_model_ids_have_one_source_of_truth` keeps central, so
+            // this does not pin a literal.
+            assert_eq!(
+                config.model.as_deref(),
+                ah_domain_types::model_defaults::agent_model(AgentSoftware::Codex).as_deref(),
+                "credential propagation must not choose a model; \
+                 case={name} custom_endpoint={custom_endpoint}"
             );
             let projected: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(config.home_dir.join(".codex/auth.json")).unwrap(),
