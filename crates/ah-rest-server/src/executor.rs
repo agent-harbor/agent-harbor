@@ -14454,10 +14454,11 @@ mod tests {
 
     #[async_trait]
     impl crate::models::SessionInsertProbe for HeldSessionInsert {
-        async fn row_written(&self, session_id: &str) {
+        async fn row_written(&self, session_id: &str) -> anyhow::Result<()> {
             self.held.lock().expect("held sessions").push(session_id.to_string());
             self.reached.notify_one();
             self.release.notified().await;
+            Ok(())
         }
     }
 
@@ -14632,6 +14633,72 @@ mod tests {
                 .map(String::as_str),
             Some(operation_id)
         );
+        Ok(())
+    }
+
+    /// A session insert whose request is cancelled before its row commits —
+    /// the insert future is dropped while its row is written but uncommitted
+    /// — leaves no session behind in the cache it published to first, and the
+    /// rolled-back row is not in the database either.
+    #[tokio::test]
+    async fn a_cancelled_session_insert_leaves_no_cached_session() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("state.sqlite"), &PoolConfig::default())
+                .await?,
+        );
+        let probe = Arc::new(HeldSessionInsert::default());
+        let creator =
+            Arc::new(
+                DatabaseSessionStore::new(Arc::clone(&db)).with_insert_probe(
+                    Arc::clone(&probe) as Arc<dyn crate::models::SessionInsertProbe>
+                ),
+            );
+        let other_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let tenant = TenantContext::default();
+        let task = TaskId("cancelled-insert-task".to_string());
+        TaskStore::for_database(db.as_ref(), &tenant)
+            .create(&ah_local_db::CreateTaskParams {
+                id: Some(task.clone()),
+                prompt: "a task".to_string(),
+                workspace_path: Some("/repo".to_string()),
+                created_by_user_id: None,
+            })
+            .await?;
+        let template = other_store.create_session(&make_request()).await?.pop().expect("template");
+        let mut session = other_store.get_session(&template).await?.expect("template session");
+        let session_id = uuid::Uuid::new_v4().to_string();
+        session.session.id = session_id.clone();
+        session.session.status = SessionStatus::Queued;
+        let params = launch_params_for(&session_id, "cancelled", &HashMap::new());
+
+        let insert = {
+            let creator = Arc::clone(&creator);
+            let task = task.0.clone();
+            tokio::spawn(async move {
+                creator.insert_session_for_team(session, Some(task), Some(params), None).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(30), probe.reached.notified())
+            .await
+            .map_err(|_| anyhow::anyhow!("the insert never reached the probe"))?;
+        assert!(
+            creator.get_session(&session_id).await?.is_some(),
+            "the insert published the session to its cache before the commit"
+        );
+
+        insert.abort();
+        assert!(insert.await.is_err_and(|error| error.is_cancelled()));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while creator.get_session(&session_id).await?.is_some() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the cancelled insert's session is still cached"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(other_store.get_session(&session_id).await?.is_none());
         Ok(())
     }
 
