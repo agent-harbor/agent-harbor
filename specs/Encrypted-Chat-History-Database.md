@@ -6,17 +6,18 @@
 
 ## Implementation Status
 
-| Component                                                      | Status | Notes                                                                                                                                    |
-| -------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                 |
-| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                    |
-| Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                  |
-| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                              |
-| Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                           |
-| Paced, resumable reads; fallback reported `partial` (§6.6)     | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                        |
-| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
-| Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned      |
-| History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                 |
+| Component                                                      | Status | Notes                                                                                                                                                                                               |
+| -------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Per-row zstd + AEAD payloads, HKDF key hierarchy               | ✓      | `crates/ah-local-db/src/chat_history.rs`                                                                                                                                                            |
+| Blind word/trigram index, BM25 ranking, encrypted FTS snapshot | ✓      | Superseded by FTS5 inside an encrypted database ([Planned Changes](#planned-changes))                                                                                                               |
+| Master key in the OS Keychain                                  | ✓      | OS store first, no fallback key (SDS1); see [Key storage](#key-storage)                                                                                                                             |
+| `.ahr` `AHRE` envelope                                         | ⚠     | Library functions only; the recorder does not call them yet                                                                                                                                         |
+| Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                                                                                      |
+| Paced, resumable reads; fallback reported `partial` (§6.6)     | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                                                                                   |
+| History export/import between devices (`AHH1` bundle)          | ✓      | `chat_history/bundle.rs`, `chat_history_bundle_cmd.rs`; sealed to the vault identity keys ([Moving history between devices](#-moving-history-between-devices-ah-chat-history-export--import), HBR4) |
+| Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state))                                                            |
+| Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
+| History sidebar filter language                                | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
 
 ## Known Defects
 
@@ -1656,7 +1657,17 @@ view survives a reload and can be bookmarked.
   keyboard, the panel and text staying in sync both ways, tag clicks adding a
   filter, the URL round-trip, and the removed toggle.
 
-### ☐ Moving history between devices (`ah chat-history export` / `import`)
+### ✓ Moving history between devices (`ah chat-history export` / `import`)
+
+**Implementation Status:** ✓ Implemented by HBR4
+([milestones/2026-10-18-History-Backfill-Robustness.milestones.org](../milestones/2026-10-18-History-Backfill-Robustness.milestones.org)).
+The format and the import rules are in
+`crates/ah-local-db/src/chat_history/bundle.rs`, the commands in
+`crates/ah-cli/src/chat_history_bundle_cmd.rs`, the vault facades in
+`crates/ah-vault/src/vault.rs` and the signature domain in
+`crates/ah-vault-crypto/src/sign.rs`. The command syntax is in
+[CLI/chat-history.md](CLI/chat-history.md). The end-to-end tests are in
+`crates/ah-cli/tests/chat_history_bundle_e2e.rs`.
 
 Backfill needs the user's signed-in browser sessions. With managed browser
 profiles synced through the credentials vault
@@ -1668,40 +1679,152 @@ device's own history key, which never leaves its OS store. So rows cannot be
 copied between databases as they are.
 
 ```text
-ah chat-history export --to-device <device> [--service …] [--browser-profile …]
-                       [--since <RFC 3339>] --output <file.ahh>
+ah chat-history export [--to-device <label>] [--service …] [--browser-profile …]
+                       [--since <RFC 3339>] [--force] --output <file.ahh>
 ah chat-history import <file.ahh> [--dry-run] [--json]
 ```
 
-- **Recipient.** `--to-device` names an enrolled device of the vault. The
-  exporter takes the device's X25519 public key from the vault's device
-  registry, verified as for any vault wrap. A device that is not enrolled
-  cannot be a recipient. Nothing is exported unsealed, and there is no
-  passphrase mode.
-- **Bundle (`.ahh`).** The magic `AHH1`, a header (format version, source
-  device id, recipient device id, creation time, session count), and then
-  the body: each session's routing columns, its decrypted summary, payload
-  and source capture, zstd-compressed, then sealed with a fresh data key.
-  The data key is wrapped to the recipient with the vault's sealed-box wrap
-  (`ah-vault-crypto::wrap`), and the whole bundle is signed with the source
-  device's Ed25519 key. The bundle is safe to move over any channel (scp,
-  the server's blob storage).
-- **Import.**
-  1. Verify the signature against the source device's registered key.
-  2. Unwrap the data key with this device's private key.
-  3. Write each session through the same upsert path as a backfill: re-seal
-     under this device's history key, re-index, and apply the same precedence
-     rules. An entry with a newer `updated_at` replaces an older one. A
-     page-scraped copy never replaces a captured one.
-  4. Report inserted, updated and skipped counts.
-     Import is idempotent.
-- **Failure.** A bundle for another recipient, an unknown or revoked source
-  device, a bad signature, or a truncated body is rejected before anything is
-  written.
-- **Not a sync protocol.** One-way and explicit, for running a backfill
-  elsewhere. Continuous multi-device history sync is not specified here.
+- **Recipient: the vault, not a device.** The data key is wrapped to the
+  vault's **identity X25519 key**, and the bundle is signed with the vault's
+  **identity Ed25519 key**
+  ([Platform-Login-and-Credential-Sync.md](Platform-Login-and-Credential-Sync.md#key-hierarchy),
+  item 3). Their public keys are in `vault/umk.json`; the private keys are
+  wrapped under the UMK and are opened by the normal vault unlock (whichever
+  unlock path is configured; on a headless host `AH_VAULT_PASSPHRASE`). Any
+  device unlocked into the same vault can import a bundle; a device of
+  another vault cannot. Nothing is exported unsealed, and there is no
+  export-specific passphrase or sealing.
 
-Tests: a round trip between two devices of one test vault preserves turns,
-citations and source captures. Import into a third device fails. A
-tampered byte fails verification and writes nothing. Re-importing changes
-nothing. A captured row survives the import of a page-scraped copy.
+  **Why not per-device keys.** An earlier draft wrapped the data key to the
+  recipient device's X25519 key and signed with the source device's key.
+  Within one user's vault every enrolled device holds the UMK, and the UMK
+  unwraps the identity private keys, so a key wrapped to one device is no
+  more confidential than one wrapped to the vault. Device revocation rotates
+  the UMK. Per-device wrapping would therefore add no confidentiality, and it
+  needs a device registry that devices share and trust, which does not exist
+  yet: `vault/devices.json` is local, nothing syncs it, its records are never
+  verified, and no command enrolls a second device
+  ([issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org](../issues/2026-10-20-no-device-enrollment-or-shared-device-registry.org)).
+  What vault-level keys lose is **source attribution**: a bundle proves that
+  a device of this vault wrote it, not which one. The device labels in the
+  header are informational only.
+
+  **Revocation.** UMK rotation keeps the identity keypairs
+  (`WrappedVault::rotate_umk`), and nothing rotates the identity keys. A
+  revoked device may have kept them, so it can still produce a bundle this
+  vault accepts, and still read bundles exported after its revocation. A
+  revoked-source rejection needs identity-key rotation, which is part of the
+  same issue.
+
+- **What is exported.** Human chat sessions (`origin_kind = human`,
+  `session_kind = chat`): the conversations a backfill captures, and any
+  other human chat in the same table. `ah ask` consultations made by an agent
+  (`agent_ask`) and coding sessions are left out: their `.ahr` paths refer to
+  the device that recorded them. `--service` (a provider, a comma-separated
+  list or `all`) and `--browser-profile` (a profile name or an account email,
+  or `all`) narrow the selection, and `--since` keeps sessions whose
+  `updated_at` is at or after the given time. An export that selects no
+  session fails and writes no file. A session that cannot be decrypted fails
+  the export rather than being left out.
+- **Bundle (`.ahh`).** All integers are big-endian.
+
+  | Offset    | Length | Field                                                                        |
+  | --------- | ------ | ---------------------------------------------------------------------------- |
+  | 0         | 4      | Magic `AHH1`                                                                 |
+  | 4         | 1      | Format version, `1`                                                          |
+  | 5         | 3      | Reserved, zero                                                               |
+  | 8         | 1      | `S`, the source device label's length (at most 128)                          |
+  | 9         | `S`    | Source device label (UTF-8, no control characters): the exporter's device id |
+  | 9+S       | 1      | `R`, the recipient device label's length (at most 128)                       |
+  | 10+S      | `R`    | Recipient device label (`--to-device`, or empty)                             |
+  | 10+S+R    | 32     | The vault identity X25519 public key the data key is wrapped to              |
+  | 42+S+R    | 32     | The vault identity Ed25519 public key that signed the bundle                 |
+  | 74+S+R    | 8      | Creation time, Unix milliseconds (`i64`)                                     |
+  | 82+S+R    | 4      | `N`, the number of entries (at least 1)                                      |
+  | 86+S+R    | 2      | `W`, the wrapped key's length (32 to 1024)                                   |
+  | 88+S+R    | `W`    | The data key wrapped with `ah-vault-crypto::wrap::wrap_to_recipient`         |
+  | `H`       | 8      | `L`, the body's length (`H` = 88+S+R+W, the end of the header)               |
+  | `H`+8     | `L`    | `N` entries, each a `u32` length and a sealed entry                          |
+  | `H`+8+`L` | 64     | Ed25519 signature                                                            |
+
+  The file ends exactly after the signature. Each sealed entry is the entry
+  JSON, zstd-compressed and sealed (`AHZ1` in the key-committing `AV\x01`
+  AEAD, XChaCha20-Poly1305) under a fresh random data key, with the AAD
+  `AH/chat-history/bundle-entry/v1` ‖ SHA-256(bytes 0..`H`) ‖ `u32` index, so
+  an entry cannot be moved to another position or another bundle. The
+  signature is the vault identity Ed25519 key's (`verify_strict`) over
+  `AH/chat-history/bundle/v1` ‖ SHA-256 of every byte before it. One entry is
+  at most 64 MiB uncompressed (the store's limit), and a bundle at most 2 GiB.
+
+  The entry JSON is the session in the form the store's upsert takes:
+  `sessionId`, `provider`, `profileName`, `providerConversationId`, `origin`,
+  `cipher`, `createdAt`, `updatedAt`, `payload` (the decrypted
+  [conversation payload](#34-conversation-payload-turns-citations-and-source-captures)
+  with its turns and citations) and `source` (the source capture, or null).
+  The summary is not carried: the upsert derives it from the payload.
+
+  `--output` is written through a `0600` temporary file in the same directory
+  and a rename. An existing file is replaced only with `--force`. The bundle
+  is safe to move over any channel (scp, the server's blob storage).
+
+- **Import.** The bundle is checked completely before the store is opened:
+  1. Size (larger than 2 GiB: `too-large`, before reading), magic
+     (`not-a-bundle`), version (`unsupported-version`), then the structure:
+     every length against the bytes that remain, the label grammar, the
+     reserved bytes, entries that tile the body and match `N`, and the exact
+     length. A short file is `truncated`, any other violation `malformed`.
+  2. The wrapped-to key is this vault's identity X25519 key, else
+     `wrong-recipient`.
+  3. The signer key is this vault's identity Ed25519 key, else
+     `unknown-source`.
+  4. The signature verifies, else `bad-signature`. Only now is the vault
+     unlocked (`vault-locked` if it cannot be), so a bundle of another vault
+     is rejected without asking for a passphrase.
+  5. The data key unwraps with the identity X25519 private key, else
+     `key-unwrap-failed`.
+  6. Every entry opens under its AAD, parses, is a human chat session with
+     valid times and a capture of its own provider, and is not a second entry
+     for the same session id or provider conversation, else `bad-entry`.
+
+  The first failure is reported and nothing is written. Then each entry is
+  matched to a stored session as the upsert matches it (same provider,
+  profile and provider conversation id, or the same session id), and decided,
+  for all entries before any write:
+  1. Nothing stored: **inserted**.
+  2. The stored session has a source capture and the entry has none (a
+     page-scraped copy): **skipped, kept-captured**. A page-scraped copy never
+     replaces a captured one.
+  3. The same payload (the store's keyed content hash), the same source
+     capture and the same times: **skipped, unchanged**.
+  4. The entry has a source capture and the stored session has none:
+     **updated**.
+  5. The entry's `updated_at` is not later than the stored one:
+     **skipped, older**. Equal times with different content keep the local
+     session.
+  6. Otherwise **updated**.
+
+  Inserted and updated entries are written through the same upsert as a
+  backfill, which re-seals them under this device's history key and
+  re-indexes them. A skipped entry is not written at all: its sealed blobs,
+  index rows and `last_synced_at` stay as they were, so importing the same
+  bundle again leaves the store byte-identical. `--dry-run` reports the
+  decisions and writes nothing. A write that fails part-way leaves the
+  entries before it written (`write-failed` names the session and how many
+  were written); importing again completes the rest. Import reports
+  inserted, updated and skipped counts (unchanged, older, kept-captured) and
+  each session's decision. It does not touch the backfill cursors; a later
+  backfill on this device skips the captured conversations it received.
+
+- **Not a sync protocol.** One-way and explicit, for running a backfill
+  elsewhere. Importing an old bundle again is harmless (its sessions are
+  unchanged or older). Continuous multi-device history sync is not specified
+  here.
+
+Tests (`crates/ah-cli/tests/chat_history_bundle_e2e.rs`, real `ah` binary,
+real vaults and stores): a round trip between two devices of one test vault
+preserves turns, citations and source captures. Import on a device of another
+vault fails before any write, as does a bundle sealed to this vault but signed
+with another vault's key. A changed byte in each field class and a truncated
+bundle fail and write nothing; a unit test flips every byte. A re-import
+changes nothing, and a captured row survives the import of a page-scraped
+copy.
