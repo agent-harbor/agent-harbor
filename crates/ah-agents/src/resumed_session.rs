@@ -1155,6 +1155,173 @@ mod tests {
         );
     }
 
+    /// Every row of `table` in `path`, every column as its stored value (the
+    /// value carries its storage class), ordered by rowid.
+    fn dump_table(path: &Path, table: &str) -> Vec<Vec<rusqlite::types::Value>> {
+        let conn = rusqlite::Connection::open(path).expect("open");
+        let mut statement =
+            conn.prepare(&format!("SELECT * FROM {table} ORDER BY rowid")).expect("prepare");
+        let width = statement.column_count();
+        statement
+            .query_map([], |row| {
+                (0..width).map(|index| row.get::<_, rusqlite::types::Value>(index)).collect()
+            })
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("rows")
+    }
+
+    /// SDS2 review: the carry used to import with `ATTACH` and
+    /// `INSERT … SELECT`; it now reads the seed on its own connection and
+    /// inserts with bound parameters. The old statements are the oracle: on
+    /// two copies of the same store, the old import and `carry_goose_session`
+    /// must leave identical `sessions` and `messages` tables, every column and
+    /// storage class included. The fixture exercises what a column-by-column
+    /// copy can get wrong: NULL, REAL, BLOB and numeric-text values (converted
+    /// by the store's column affinity in both), a column only the seed has
+    /// (not copied), a column only the store has (its default), and the
+    /// store's own `messages.id` sequence. The oracle is a plain connection
+    /// because it re-creates the pre-SDS2 code; nothing here is planted.
+    #[test]
+    fn goose_carry_matches_the_attach_import_it_replaced() {
+        use rusqlite::types::Value;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let seeded = temp.path().join("seeded.db");
+        rusqlite::Connection::open(&seeded)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', \
+                         working_dir TEXT NOT NULL, metadata TEXT, total_tokens INTEGER, \
+                         seed_only TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, \
+                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+                     CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                         session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                         content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL, \
+                         tokens REAL, seed_only TEXT);
+                     INSERT INTO sessions (id, name, working_dir, metadata, total_tokens, \
+                         seed_only, created_at, updated_at) VALUES ('20261020_1000000001', \
+                         'invented', '/ws', NULL, '42', 'dropped', '2026-10-20 10:00:00', \
+                         '2026-10-20 10:05:00');
+                     INSERT INTO sessions (id, working_dir, updated_at) \
+                         VALUES ('20261019_9', '/other', '2026-10-19 00:00:00');
+                     INSERT INTO messages (session_id, role, content_json, created_timestamp, \
+                         tokens, seed_only) VALUES
+                         ('20261020_1000000001', 'user', 'first', 1, 1.5, 'x'),
+                         ('20261019_9', 'user', 'not carried', 2, NULL, NULL),
+                         ('20261020_1000000001', 'assistant', X'00FF10', '3', NULL, 'y'),
+                         ('20261020_1000000001', 'user', 'third', 4.25, 7, NULL);",
+                )
+            })
+            .expect("seed fixture");
+
+        let store = temp.path().join("store/sessions.db");
+        std::fs::create_dir_all(store.parent().expect("parent")).expect("dirs");
+        rusqlite::Connection::open(&store)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL DEFAULT '', \
+                         working_dir TEXT NOT NULL, metadata TEXT, total_tokens INTEGER, \
+                         store_only INTEGER NOT NULL DEFAULT 7, \
+                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, \
+                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+                     CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, \
+                         session_id TEXT NOT NULL, role TEXT NOT NULL, \
+                         content_json TEXT NOT NULL, created_timestamp INTEGER NOT NULL, \
+                         tokens REAL, store_only TEXT DEFAULT 'kept');
+                     INSERT INTO sessions (id, working_dir, created_at, updated_at) \
+                         VALUES ('20261018_1', '/ws', '2026-10-18 00:00:00', \
+                         '2026-10-18 00:00:00');
+                     INSERT INTO messages (session_id, role, content_json, created_timestamp) \
+                         VALUES ('20261018_1', 'user', 'mine', 0);",
+                )
+            })
+            .expect("store fixture");
+        let oracle = temp.path().join("oracle/sessions.db");
+        std::fs::create_dir_all(oracle.parent().expect("parent")).expect("dirs");
+        std::fs::copy(&store, &oracle).expect("copy the store for the oracle");
+
+        // The pre-SDS2 import, verbatim in its statements.
+        {
+            let mut conn = rusqlite::Connection::open(&oracle).expect("oracle open");
+            conn.execute("ATTACH DATABASE ?1 AS seeded", [seeded.to_string_lossy()])
+                .expect("oracle attach");
+            let tx = conn.transaction().expect("oracle tx");
+            for (table, skip, key, order) in [
+                ("sessions", None, "id", ""),
+                ("messages", Some("id"), "session_id", " ORDER BY id"),
+            ] {
+                let names = |schema: &str| -> Vec<String> {
+                    let mut statement = tx
+                        .prepare(&format!("PRAGMA {schema}.table_info({table})"))
+                        .expect("columns");
+                    statement
+                        .query_map([], |row| row.get::<_, String>(1))
+                        .expect("columns")
+                        .collect::<Result<Vec<_>, _>>()
+                        .expect("columns")
+                };
+                let seed_names = names("seeded");
+                let list = names("main")
+                    .into_iter()
+                    .filter(|name| Some(name.as_str()) != skip && seed_names.contains(name))
+                    .map(|name| format!("\"{name}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                tx.execute(
+                    &format!(
+                        "INSERT INTO main.{table} ({list}) SELECT {list} FROM seeded.{table} \
+                         WHERE {key} = ?1{order}"
+                    ),
+                    ["20261020_1000000001"],
+                )
+                .expect("oracle import");
+            }
+            tx.commit().expect("oracle commit");
+        }
+
+        assert_eq!(
+            carry_goose_session(&seeded, &store).expect("carried"),
+            "20261020_1000000001"
+        );
+        for table in ["sessions", "messages"] {
+            let carried = dump_table(&store, table);
+            assert_eq!(
+                carried,
+                dump_table(&oracle, table),
+                "{table}: the carry must match the ATTACH import"
+            );
+        }
+        // The fixture really exercised the cases: storage classes after
+        // affinity, the store-only defaults, and the seed's other session
+        // left behind.
+        let messages = dump_table(&store, "messages");
+        assert_eq!(
+            messages.len(),
+            4,
+            "the store's one message and the three carried"
+        );
+        assert_eq!(messages[2][3], Value::Blob(vec![0x00, 0xFF, 0x10]));
+        assert_eq!(
+            messages[2][4],
+            Value::Integer(3),
+            "'3' under INTEGER affinity"
+        );
+        assert_eq!(messages[3][4], Value::Real(4.25));
+        assert_eq!(messages[1][5], Value::Real(1.5));
+        assert_eq!(messages[3][5], Value::Real(7.0), "7 under REAL affinity");
+        assert_eq!(messages[1][6], Value::Text("kept".to_string()));
+        let sessions = dump_table(&store, "sessions");
+        assert_eq!(sessions.len(), 2, "the seed's other session is not carried");
+        assert_eq!(sessions[1][3], Value::Null);
+        assert_eq!(sessions[1][4], Value::Integer(42));
+        assert_eq!(sessions[1][5], Value::Integer(7), "store-only default");
+        assert_eq!(
+            sessions[1][7],
+            Value::Text("2026-10-20 10:05:00".to_string())
+        );
+    }
+
     #[test]
     fn goose_store_requiring_a_column_the_seed_lacks_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
