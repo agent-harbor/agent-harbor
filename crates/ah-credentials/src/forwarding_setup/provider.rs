@@ -96,6 +96,26 @@ impl MailProvider {
         }
     }
 
+    /// The `https` origins of the provider's settings pages: the only
+    /// origins the setup browser's `goto` loads for a production target
+    /// (spec § 4, "Navigation and the active page").
+    pub fn settings_origins(self) -> &'static [&'static str] {
+        match self {
+            Self::ConsumerGmail | Self::GoogleWorkspace => &["https://mail.google.com"],
+            _ => &[],
+        }
+    }
+
+    /// The `https` origins of the popups the settings pages open (Gmail's
+    /// forwarding-address confirmation, assumed on
+    /// `mail-settings.google.com` until the live verification confirms it).
+    pub fn dialog_origins(self) -> &'static [&'static str] {
+        match self {
+            Self::ConsumerGmail | Self::GoogleWorkspace => &["https://mail-settings.google.com"],
+            _ => &[],
+        }
+    }
+
     /// How a step-up challenge of this provider is recognized.
     ///
     /// Google serves its re-authentication ("Verify it's you") under
@@ -103,11 +123,17 @@ impl MailProvider {
     /// passkey, `dp` / `ipp` for a device prompt) and the older
     /// `/signin/v2/challenge`; the heading is the fallback marker. These are
     /// the URLs Google uses today; the M23 live verification confirms them.
+    /// Google's sign-in pages (`/v3/signin/identifier`, `/ServiceLogin`,
+    /// `/AccountChooser`) are a `sign-in` step-up: a throw-away profile
+    /// starts there, and the operator signs in in the window.
     pub fn step_up_detectors(self) -> Vec<StepUpDetector> {
         match self {
             Self::ConsumerGmail | Self::GoogleWorkspace => {
                 const GOOGLE: &str = "accounts.google.com";
                 vec![
+                    StepUpDetector::path(GOOGLE, "/v3/signin/identifier", StepUpKind::SignIn),
+                    StepUpDetector::path(GOOGLE, "/ServiceLogin", StepUpKind::SignIn),
+                    StepUpDetector::path(GOOGLE, "/AccountChooser", StepUpKind::SignIn),
                     StepUpDetector::path(GOOGLE, "/v3/signin/challenge/pwd", StepUpKind::Password),
                     StepUpDetector::path(GOOGLE, "/v3/signin/challenge/pk", StepUpKind::Passkey),
                     StepUpDetector::path(

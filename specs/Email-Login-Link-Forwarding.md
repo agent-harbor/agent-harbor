@@ -54,7 +54,7 @@ alternative** and its **automated multi-provider setup**:
 | Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                                                      |
 | `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ✓      | [`crates/ah-credentials/src/forwarding_setup/session.rs`](../crates/ah-credentials/src/forwarding_setup/session.rs) (M23 / CM5 part A; the Gmail confirmation profile)                                                                                    |
 | Tier-1 playbook framework: step model, step-up pause and resume, visible-window enforcement, scope gate                           | ✓      | [`crates/ah-credentials/src/forwarding_setup/`](../crates/ah-credentials/src/forwarding_setup/) ([§ 4](#4-tier-1-playbook-contract-cm5); M23 / CM5 part A)                                                                                                |
-| Tier-1 playbooks: Consumer Gmail, Google Workspace                                                                                | ◐      | UI and API paths tested against hermetic mocks; the CLI runs the API paths; the production visible-window browser backend is planned (M23 / CM5)                                                                                                          |
+| Tier-1 playbooks: Consumer Gmail, Google Workspace                                                                                | ◐      | UI (visible-window browser backend) and API paths implemented and tested against hermetic mocks; not yet run against a real account (M23 / CM5)                                                                                                           |
 | Tier-1 playbooks: Outlook/M365, Yahoo Mail, Fastmail, Proton Mail                                                                 | ☐      | Specified in [§ 4](#provider-playbooks); planned (M23 / CM5 parts B and C)                                                                                                                                                                                |
 | Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
 
@@ -197,19 +197,26 @@ The exact checks, and how a playbook reports a failed gate, are defined in
 
 ### 4. Tier-1 Playbook Contract (CM5)
 
-> **Status:** ◐ Partially implemented (Credential-Automation M23, part A, 2026-10-20). The
-> framework (step model, step-up pause and resume, visible-window enforcement,
-> `ForwardingSetupSession`, the verification step) and the Consumer Gmail and Google Workspace
-> playbooks (Gmail settings UI and Gmail API paths) are implemented and tested against hermetic
-> mocks. The production visible-window browser backend that drives the Gmail settings UI in the
-> operator's browser is not implemented yet, so the CLI runs the API paths only (see
-> [Playbook CLI](#playbook-cli)). The Outlook / Microsoft 365, Yahoo Mail, Fastmail and Proton
-> Mail playbooks are specified here and implemented in parts B and C. No playbook has been run
-> against a real account yet: the Gmail playbook's locators follow the labels of Gmail's settings
-> pages, and the interactive live verification of M23 confirms them. The settings-UI playbook
-> reads the forwarding state from attributes only the hermetic mock renders, so it runs only
-> against the mock until the visible-window backend reads Gmail's real settings pages. Consumer
-> Gmail setup through the settings UI therefore does not work end to end in production yet.
+> **Status:** ◐ Partially implemented (Credential-Automation M23, parts A and A2, 2026-10-20).
+> The framework (step model, step-up pause and resume, visible-window enforcement,
+> `ForwardingSetupSession`, the verification step), the Consumer Gmail and Google Workspace
+> playbooks (Gmail settings UI and Gmail API paths), and the production visible-window browser
+> backend that drives the settings UI ([Visible-window browser backend](#visible-window-browser-backend))
+> are implemented and tested against hermetic mocks; the CLI runs both `--via browser` (the
+> default) and `--via api` (see [Playbook CLI](#playbook-cli)). The Outlook / Microsoft 365,
+> Yahoo Mail, Fastmail and Proton Mail playbooks are specified here and implemented in parts B
+> and C. No playbook has been run against a real account yet: the Gmail playbook's locators follow
+> the labels of Gmail's settings pages, and the interactive live verification of M23 confirms them
+> and corrects `GmailUiLocators`.
+>
+> **Part A2 (implemented 2026-10-20):** the production browser backend `ElectronSetupBrowser`,
+> reading the forwarding state by accessible role, name and text
+> ([Reading the settings pages](#reading-the-settings-pages)), the Gmail-like hermetic mock,
+> hermetic tests that drive the real backend in a headed real Chromium
+> ([Testing the browser backend](#testing-the-browser-backend)), and one JSON document from
+> `setup --mode playbook --json` ([JSON output](#json-output)). The sections and bullets marked
+> "Part A2" describe this behaviour; [Part A2 implementation notes](#part-a2-implementation-notes)
+> lists where the implementation settles details this section left open.
 
 Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9.
 
@@ -230,7 +237,9 @@ OPTIONS:
                                      provider API
   --sender-profile <NAME>            The sender profile(s) whose domains the rule forwards
                                      (repeatable; default: claude)
-  --browser-profile <NAME>           The Agent Browser Profile in which the web-mail is signed in
+  --browser-profile <NAME>           --via browser: drive the web-mail in this existing Agent
+                                     Browser Profile and keep its session (default: a throw-away
+                                     profile the operator signs in to during the run)
   --gmail-access-token-file <FILE>   Consumer Gmail API path: an OAuth access token granted
                                      gmail.settings.basic (read from the file, never echoed)
   --service-account-key <FILE>       Google Workspace API path: a service-account key with
@@ -252,9 +261,16 @@ OPTIONS:
 - A request that cannot run exits non-zero **before** the mailbox is created, so it leaves
   nothing behind: a provider whose playbook is not implemented yet ("the playbook for
   `<provider>` is not implemented yet"), a missing API credential, an unknown sender profile, or
-  a step-up timeout out of range. Until the visible-window browser backend exists, `--via browser`
-  (the default) is refused the same way ("needs the visible-window browser backend"), so part A
-  runs only `--via api`.
+  a step-up timeout out of range. `--via browser` (the default) adds the browser preflight below.
+- **Part A2: `--via browser` order.** `setup` validates the options, then runs the browser
+  preflight (a display the operator can see, the automation host, a Chromium-family browser, the
+  `--browser-profile` and its lock). It then **opens the setup window and verifies that it is
+  visible** before it creates the login mailbox, because the window needs no inbound address. A
+  missing display, browser or profile, a profile already in use, or a window that cannot be shown
+  therefore exits non-zero before anything is created, like the refusals above. Only then does
+  `setup` create the mailbox and run the playbook in the window it opened.
+- `--browser-profile` applies only to `--via browser`. With `--via api` it is refused before
+  anything is created, and so are the API options with `--via browser`.
 - `--mode auto` (pick a Tier-1 playbook, otherwise Tier 2) and `--mode agent-interactive` stay
   planned.
 
@@ -305,13 +321,22 @@ the window to the operator:
    URL (host and path prefix, for example `accounts.google.com` + `/v3/signin/challenge`, or
    `login.microsoftonline.com`) or by a page marker (a heading such as "Verify it's you"). The
    runner checks the detectors after every `Browser` action and at every explicit `StepUp`
-   checkpoint.
+   checkpoint. **Part A2:** a page marker matches the page's headings (elements with the
+   `heading` role) only, not the whole page text, because the production backend reports only the
+   URL and the headings of the current page (see
+   [What the backend never reads](#what-the-backend-never-reads)). The provider's **sign-in**
+   pages are detectors too (kind `sign-in`; for Google, `accounts.google.com` with the path
+   prefixes `/v3/signin/identifier`, `/ServiceLogin` and `/AccountChooser`, to be confirmed by
+   the live verification). A throw-away profile therefore starts with a `sign-in` step-up, in
+   which the operator signs in to the web-mail in the window.
 2. **Prompt.** On detection, the runner records a `StepUp` step and calls the
    `OperatorPrompter` with a `StepUpPrompt`: the provider, the challenge kind (`password`,
-   `passkey`, `device-prompt`, `emailed-code`, `unknown`), and plain instructions ("Google is
+   `passkey`, `device-prompt`, `emailed-code`, `sign-in` (part A2), `unknown`), and plain
+   instructions ("Google is
    asking you to confirm it's you in the browser window. Complete the prompt there; setup
    continues by itself."). The prompt never contains a secret, and Agent Harbor never reads or
-   types the factor.
+   types the factor. **Part A2:** before it prompts, the runner asks the backend to bring the
+   setup window to the front (`SetupBrowser::bring_to_front`).
 3. **Wait.** The runner polls the page every second until no detector matches. It stops waiting
    when the step-up timeout elapses (`step-up-timed-out`) or when the operator cancels
    (`cancelled`, Ctrl-C in the CLI).
@@ -339,6 +364,349 @@ choosing hidden mode for a real provider is impossible rather than discouraged:
   `test-support`). It refuses to load any non-loopback URL.
 
 The CLI offers no option to hide the window.
+
+**Part A2** adds a third check, **evidence**: for a production target, the runner also asks the
+browser to prove that its window is visible (`SetupBrowser::verify_visible`, below) and refuses to
+start when it cannot (`window-not-visible`). A browser that only _claims_
+`WindowMode::VisibleManaged` is not enough.
+
+#### Visible-window browser backend
+
+> **Status:** ✓ Implemented (M23 part A2, 2026-10-20); tested against the hermetic mocks, not yet
+> against a real provider (M23 interactive live verification).
+
+The production `SetupBrowser` is **`ElectronSetupBrowser`** in `ah-cli`
+(`crates/ah-cli/src/credentials/setup_browser.rs`). It is built from what already drives real
+browsers for Agent Harbor, and adds no new browser stack:
+
+- the **Electron automation host** (`electron-app/src/main/automation-rpc.ts`), spawned by
+  `ElectronRpcClient` (`crates/ah-cli/src/cloud_coding.rs`), which already hosts Playwright for
+  `ah ask`, `ah browser` and the login drivers;
+- its **real-Chromium engine**: `launchRealChromium` starts a Chromium-family browser with
+  Playwright's `launchPersistentContext`, strips `--enable-automation`, and applies the stealth
+  init script. `ah ask --browser` (`crates/ah-cli/src/browser_engine.rs`) uses the same engine;
+- the browser lookup of `ah browser-profiles login` (`find_chromium_binary`, which prefers Google
+  Chrome), the managed-profile layout (`browsers/chromium` under an Agent Browser Profile;
+  `managed_chromium_user_data_dir`), and the profile lock of `ah browser` (`.ah-browser.lock`).
+
+**Decision: a visible managed window, not the operator's everyday browser profile.** The backend
+reports `WindowMode::VisibleManaged`. `WindowMode::OperatorBrowser`, driving the Chrome profile
+the operator uses every day, stays reserved and is not implemented. The reasons:
+
+1. Since Chrome 136, Chrome ignores `--remote-debugging-port` and `--remote-debugging-pipe` for
+   its default user-data directory
+   (<https://developer.chrome.com/blog/remote-debugging-port>). The everyday profile cannot be
+   automated over CDP at all.
+2. Working around that by copying the everyday profile into another user-data directory copies
+   its cookies. That is cookie export, which this design never does.
+3. Attaching to the operator's running browser over a remote-debugging **port** would let any
+   local process that reaches the port drive every signed-in site of that profile, not only the
+   web-mail. A copy of the profile has the same problem.
+4. A profile in use by the operator's running browser is locked. A second browser process cannot
+   open it.
+
+Driving the operator's own browser would need a browser extension, which belongs with Tier 2.
+
+**Decision: why Electron's own window is not used.** Google refuses sign-in in the embedded
+Electron browser (this is why `ah desktop login-session` opens Gemini in a real Chromium). The
+backend therefore always uses the real-Chromium engine, never an Electron `BrowserWindow`.
+
+##### Profile
+
+| `--browser-profile` | User-data directory                                                                                                                                  | Session after the run                                                           |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| omitted (default)   | A new throw-away directory: `$XDG_RUNTIME_DIR/agent-harbor/forwarding-setup/<random>` on Linux, a private temporary directory elsewhere, mode `0700` | Deleted with the directory when the window closes                               |
+| `<NAME>`            | The managed `browsers/chromium` directory of the existing Agent Browser Profile `<NAME>`                                                             | Kept in the profile, which the operator signed in to earlier or signs in to now |
+
+- The default is the least-privilege choice: no web-mail session outlives the run. The operator
+  signs in to the web-mail in the window, as the run's first step-up (`sign-in`). Setup is rare
+  (once per account, and again after a rotation), so signing in each time costs little.
+- `--browser-profile` never creates a profile. A missing profile is refused before anything is
+  created, with the hint `ah browser-profiles create <NAME>`. The backend holds the profile's
+  `.ah-browser.lock` for the whole run, so a profile in use by `ah browser` is refused, and
+  `ah browser` cannot open the profile during setup.
+- With `--browser-profile`, `setup` warns once on stderr that a web-mail session stored in an
+  Agent Browser Profile is sealed into the vault by `ah credentials push` and synchronized to the
+  operator's other devices, and that any agent allowed to run `ah browser --profile <NAME>` can
+  read the mailbox.
+- The backend never imports cookies into either kind of profile. In particular it does not run
+  the cookie priming that `launchRealChromium` performs for `ah ask`.
+
+##### Launch and transport
+
+- The CLI spawns one Electron automation host for the run and calls new JSON-RPC methods on it
+  (below). The host launches one browser with `launchPersistentContext(userDataDir, { headless:
+false, ... })`. `headless: false` is a constant in the host. The request has no `headless`,
+  `offscreen` or browser-arguments field, and the host rejects a request that carries one
+  (`InvalidParams`).
+- **No debugging port.** Playwright controls the browser it launches over
+  `--remote-debugging-pipe`, a pair of inherited file descriptors that no other process can
+  open. The host refuses to launch when the arguments would contain `--remote-debugging-port`.
+  (The automation host's own Electron process keeps its loopback debugging port, which exposes
+  only the host's own windows. The setup browser is a separate process.)
+- The browser runs on the operator's display. On Linux the backend requires `WAYLAND_DISPLAY` or
+  `DISPLAY` in the CLI's environment, and never starts the nested compositor that
+  `DisplaySession::ensure` starts on a headless host: a window on a display nobody watches is a
+  hidden window (`no-visible-display`). A hermetic target may use any display, including the
+  nested compositor and Xvfb ([Testing the browser backend](#testing-the-browser-backend)).
+  Showing the window over the noVNC remote view of an interactive login surface
+  ([Login-Surface-Lifecycle.md](Login-Surface-Lifecycle.md)) is not part of A2.
+- If the automation host's stdin closes (the CLI exited or was killed), the host closes the
+  browser. A setup window therefore never outlives the command that drives it.
+
+##### Visibility evidence
+
+After the browser has opened its first page, and before the runner starts, the backend collects
+`VisibilityEvidence` and the runner refuses a production run unless all of it holds:
+
+1. the browser was launched headed (the host constant above);
+2. the window state, read with CDP `Browser.getWindowForTarget`
+   (<https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getWindowForTarget>),
+   is `normal`, `maximized` or `fullscreen`, never `minimized`, and the window is at least
+   400 × 300 pixels;
+3. after `page.bringToFront()`, the page reports `document.visibilityState === "visible"`
+   (<https://html.spec.whatwg.org/multipage/interaction.html#page-visibility>). The setup page
+   does not get the Page Visibility override that the stealth init script applies for `ah ask`;
+   with that override the check would always pass.
+
+If a check fails, the backend restores the window once (`Browser.setWindowBounds` with
+`windowState: "normal"`) and checks again. If it still fails, setup stops with
+`window-not-visible` before anything is created. The evidence is part of the report
+(`"window": {"mode": "visible-managed", "verified": true}` in the JSON).
+
+##### Lifecycle
+
+- **One window for the whole run.** The window opens before the login mailbox exists and stays
+  open across every step, including step-up pauses. Before each step-up prompt the backend brings
+  it to the front.
+- **The operator closes the window.** The host reports it (`setupBrowserClosed`), and the next
+  browser call fails with `BrowserError::WindowClosed`. The run ends like a cancellation: the
+  confirmation login is closed and the report lists the applied changes.
+- **Success.** The backend closes the browser, deletes a throw-away profile directory, and
+  `setup` prints that it closed the setup window.
+- **Failure.** When stdin is a terminal, the window stays open so the operator can look at the
+  settings and undo the changes the report lists. `setup` prints "The setup window stays open;
+  close it or press Enter to finish" and waits for the window to close, Enter, Ctrl-C, or the
+  step-up timeout, whichever comes first. Without a terminal, the backend closes the window at
+  once. Either way the throw-away directory is deleted after the window closes. A directory that
+  cannot be deleted is reported by path, as a warning.
+
+##### Navigation and the active page
+
+- `goto` loads only URLs on the target's **settings origins**: for Gmail,
+  `https://mail.google.com`; for a hermetic target, the mock's loopback origin. Any other URL is
+  refused (`BrowserError::Refused`) before the browser sees it.
+- A popup that a settings page opens on a settings origin, or on the provider's settings-dialog
+  origin (Gmail: `https://mail-settings.google.com`), becomes the **active page**: actions and
+  queries go to the newest such popup until it closes or the next `goto`, which closes popups the
+  run opened and returns to the main tab.
+- The operator may navigate anywhere in the window during a step-up. The backend reads such a
+  page's URL and headings for step-up detection, and nothing else.
+
+##### What the backend never reads
+
+- **No cookies or storage.** The RPC surface of a setup session has no method that returns
+  cookies, `localStorage`, `sessionStorage`, IndexedDB or a Playwright `storageState`. The host
+  never calls `context.cookies()` or `storageState()` for a setup session, and never evaluates
+  `document.cookie`.
+- **No page dumps.** No screenshots, no outer HTML, no network capture (HAR or bodies), no
+  console capture. `snapshot` returns the URL and the page's headings, and nothing more.
+- **Scoped queries.** `query` returns, for the elements one locator matches on the active page:
+  the role, the accessible name, the text (at most 2 KiB per element), the value of form controls,
+  the checked and disabled states, and a select's options (value, label, selected). It answers only
+  on a settings origin. A playbook queries the settings regions it needs, never a mail view.
+- **No arbitrary scripts.** A setup session cannot run `sessionEvalScript` or any other
+  caller-supplied script. The host keeps setup sessions in their own table, which the other
+  methods do not see.
+- **No secrets in logs.** The inbound address that `fill` and `select` send is a secret. The
+  Rust client logs a setup call's method and id only, never its parameters (the existing
+  `send_rpc_request` trace of the full request is bypassed for setup calls). The host does not
+  log setup parameters. `ElementInfo`'s `Debug` prints sizes, not text.
+
+##### Automation-host RPC
+
+| Method                              | Parameters                                                                                                                                                                                     | Result                                                    |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| `setupBrowserOpen`                  | `executablePath`, `userDataDir`, `settingsOrigins`, `dialogOrigins`, `startUrl` (on a settings origin)                                                                                         | `sessionId`, `evidence`                                   |
+| `setupBrowserAct`                   | `sessionId`, `action` (`goto`, `fill`, `check`, `select`, `click`, `waitFor`, `query`, `snapshot`, `bringToFront`, `verifyVisible`), and the action's `url`, `locator`, `value` or `timeoutMs` | The action's result (a snapshot, element infos, evidence) |
+| `setupBrowserClose`                 | `sessionId`                                                                                                                                                                                    | `{}`                                                      |
+| `setupBrowserClosed` (notification) | `sessionId`, `reason`                                                                                                                                                                          | —                                                         |
+
+A locator travels as JSON (`{"role": "button", "name": "Next", "within": {...}}` or
+`{"label": "From"}`). The host maps it to Playwright's `getByRole(role, { name, exact: true })`
+and `getByLabel(label, { exact: true })`
+(<https://playwright.dev/docs/locators>), scoped by `within`. Actions need exactly one match
+(Playwright's strict mode): none is `BrowserError::NotFound`, several are
+`BrowserError::Ambiguous`. After `click`, the host waits for the page to settle (a navigation to
+finish, or 500 ms without DOM mutations, at most `timeoutMs`), and returns the snapshot.
+
+##### Library changes (`ah_credentials::forwarding_setup`)
+
+- `SetupBrowser` gains `wait_for(&Locator, Duration) -> bool`, `query(&Locator) ->
+Vec<ElementInfo>`, `bring_to_front()` and `verify_visible() -> VisibilityEvidence`.
+  `PageSnapshot` becomes `{ url, headings }`, so no playbook can depend on a page's full markup.
+  `FormBrowser` keeps the markup internally and answers the same calls from it.
+- `Locator` gains role-and-name, label and `within` forms, which the CSS form keeps alongside
+  for the hermetic mocks only. `html.rs` resolves them for `FormBrowser` with a documented
+  subset of the accessible-name computation (<https://www.w3.org/TR/accname-1.2/>): `aria-label`,
+  `aria-labelledby`, `<label for>` and wrapping labels, a button's `value`, and text content. The
+  real-backend hermetic test runs the same locators through Playwright against the same mock, so
+  a gap between the two implementations fails a test.
+- `enforce_window_policy` takes the evidence as well. `PlaybookError` gains `WindowNotVisible`
+  (`window-not-visible`) and `NoVisibleDisplay` (`no-visible-display`), and `BrowserError` gains
+  `WindowClosed` and `Ambiguous`.
+
+#### Reading the settings pages
+
+> **Status:** ✓ Implemented (M23 part A2, 2026-10-20). Replaced the mock-only `data-*` reads of
+> part A. The labels are confirmed against Gmail's real pages by the M23 live verification.
+
+The Gmail playbook reads the forwarding state from what Gmail shows a person: the accessible
+roles, names and text of the settings pages. It does not use Gmail's element ids, class names or
+generated attributes, which change without notice. Every locator lives in one table
+(`GmailUiLocators`), so a change in Gmail's pages is fixed in one place.
+
+The labels below follow Gmail's settings pages as documented by Google
+(<https://support.google.com/mail/answer/10957>) and as commonly shown. The M23 interactive live
+verification confirms each of them against the real pages and corrects the table.
+
+| State or action              | How the playbook finds it                                                                                                                                                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Settings loaded              | `goto` the settings URL, then `wait_for` the button "Add a forwarding address" (Forwarding and POP/IMAP) or the link "Create a new filter" (Filters and Blocked Addresses)                                                                        |
+| Confirmed forwarding address | The options of the combobox next to the radio button "Forward a copy of incoming mail to", where Gmail offers confirmed addresses only (to be confirmed by the live verification)                                                                 |
+| Pending forwarding address   | Text in the Forwarding region that contains the address together with a "Verify" button or a "Re-send email" control                                                                                                                              |
+| Global forwarding            | The checked state of the radio buttons "Disable forwarding" and "Forward a copy of incoming mail to"; when the second is checked, the combobox's selected option is the target                                                                    |
+| Filters                      | Each row of the filter list: its text after "Matches:" is the criteria, and its text after "Do this:" is the actions; "Forward to <address>" is the forwarding action. The sender criterion is the `from:` term, with Gmail's parentheses removed |
+| Add an address               | Button "Add a forwarding address", textbox in the dialog, button "Next"; Gmail asks to confirm in a popup (button "Proceed"; its origin, assumed `mail-settings.google.com`, is confirmed live), then shows a notice (button "OK")                |
+| Create a filter              | Link "Create a new filter", textbox "From", "Create filter", checkbox "Forward it to", the combobox beside it, "Create filter"                                                                                                                    |
+
+**Fail closed.** The state read feeds the scope gate, and a gate that misses a filter could pass
+an unscoped rule. So the reader refuses (`unexpected-page`) instead of guessing whenever:
+
+- a filter row mentions the inbound address but does not parse as "Matches: … Do this: …", or
+  parses but does not name it as its "Forward to" destination;
+- the Forwarding region mentions the inbound address but it is neither an option of the
+  combobox nor a pending address;
+- "Forward a copy of incoming mail to" is checked but its destination cannot be read;
+- the region it reads is missing, or a locator that must match once matches several elements.
+
+A row that does not mention the inbound address is still read when it parses, so the report can
+note other forwarding. When it does not parse, it is ignored.
+
+**The mock renders the same page structure.** The hermetic Gmail mock
+(`crates/ah-cred-test-server/src/webmail.rs`) renders the settings pages with Gmail's visible
+labels: `<label>` elements, `<input type="button" value="…">` controls, the "Matches:" and "Do
+this:" filter rows, a combobox of confirmed addresses, a pending-address block with "Verify" and
+"Re-send email", the confirmation popup (a form with a `target`, which a real browser opens as a
+new window and `FormBrowser` follows in place), and a sign-in page for a session that is not
+signed in. It renders **no** `data-forwarding-*`, `data-verification` or `data-filter-*`
+attributes, and a test asserts that, so no reader can depend on markup only the mock has.
+
+#### Testing the browser backend
+
+> **Status:** ✓ Implemented (M23 part A2, 2026-10-20); tested against the hermetic mocks, not yet
+> against a real provider (M23 interactive live verification).
+
+- **Hermetic and headed.** The real-backend tests run `ElectronSetupBrowser` against the Gmail
+  mock with a `PlaybookTarget::hermetic` target. The browser is headed on whatever display the
+  test runner provides: Xvfb under the `just test-*` recipes (`scripts/xvfb-run-test.sh`), or the
+  nested compositor on a host with no display. No real account, no network beyond loopback, and
+  no `--headless` anywhere: the hermetic tests exercise the same launch path as production.
+- **The human is simulated at the mock.** Where a person would complete a step-up, the test
+  completes the mock's challenge over HTTP while the runner polls. This stand-in is justified in
+  the test's header, as the test-writing rules require.
+- **The confirmation mail is real.** As in the part A end-to-end test, the mock sends the
+  forwarding-confirmation mail through the signed inbound message API of an in-process
+  `ah-rest-server` (SQLite), so `ForwardingSetupSession` takes it through DKIM verification and
+  purpose dispatch.
+- **When the browser stack is missing.** A test that needs the Electron host or a
+  Chromium-family browser and cannot find it reports a skip through the skip tracker
+  (`scripts/collect-skipped-tests.sh`). It never passes silently.
+- **The `FormBrowser` tests stay.** They cover the playbook logic in milliseconds and without a
+  browser. The real-backend test proves that the same locators work in a real browser.
+
+#### JSON output
+
+> **Status:** ✓ Implemented (M23 part A2, 2026-10-20). Part A printed two JSON documents (the
+> address, then the playbook report), which a JSON parser reading stdout rejects.
+
+`setup --mode playbook --json` prints **exactly one** JSON document on stdout, success or failure:
+
+```json
+{
+  "action": "set up",
+  "account": "<account>",
+  "slug": "<slug>",
+  "address": "<inbound address>",
+  "registeredAt": "<RFC 3339>",
+  "playbook": {
+    "action": "playbook",
+    "provider": "gmail",
+    "window": { "mode": "visible-managed", "verified": true },
+    "applied": [
+      "forwarding-address-registered",
+      "forwarding-address-confirmed",
+      "sender-filter-created"
+    ],
+    "steps": [{ "step": "register-forwarding-address", "kind": "browser", "outcome": "done" }],
+    "scope": { "scopedFilters": 1, "globalForwardingElsewhere": false, "deliveryProbed": false }
+  }
+}
+```
+
+- On failure `playbook` is `{"action": "playbook-failed", "provider", "error", "message",
+"applied"}`, the document is still printed once, and `setup` exits non-zero. `window` is
+  omitted for `--via api`.
+- A refusal before the mailbox exists prints no JSON document; the error goes to stderr, as for
+  every refusal today.
+- Progress lines, step-up prompts and the stay-open notice go to stderr, so stdout holds the one
+  document.
+- `--mode manual --json` is unchanged (one document without `playbook`).
+
+#### Part A2 implementation notes
+
+> **Status:** ✓ Implemented (M23 part A2, 2026-10-20).
+
+Where the implementation settles details the sections above leave open:
+
+- **Code.** `crates/ah-cli/src/credentials/setup_browser.rs` (`ElectronSetupBrowser`),
+  `electron-app/src/main/setup-browser.ts` (the host's setup sessions) and
+  `electron-app/src/main/real-chromium.ts` (the real-Chromium launcher and stealth script shared
+  with `ah ask --browser`), `crates/ah-cli/src/browser_profile_lock.rs` (the `.ah-browser.lock`
+  shared with `ah browser`), and `crates/ah-credentials/src/forwarding_setup/dom.rs` (the
+  `FormBrowser`'s role and label resolution).
+- **Preflight order.** `setup` runs `plan_playbook` (options only), resolves the account and the
+  server, then opens the window: display, Chromium-family browser, automation host, profile and its
+  lock, window, evidence. Only then is the mailbox created.
+- **The automation host's own state.** The host process is started with a private
+  `--user-data-dir` (the `host` directory beside the throw-away `browser` directory under
+  `$XDG_RUNTIME_DIR/agent-harbor/forwarding-setup/<random>/`, or a temporary directory with
+  `--browser-profile`) instead of `--profile-path`, so it never shares a directory with the setup
+  browser. `--browser-profile` creates the profile's `browsers/chromium` directory when the profile
+  exists without one; it never creates the profile.
+- **Agent Harbor's nested compositor** is recognized by `AH_NESTED_WAYLAND_DISPLAY`, which every
+  child of a session on that compositor inherits, by weston's `ah-<pid>-<n>-wl` socket name, and
+  by a socket inside an `ah desktop` session's private `ah-desktop-*` runtime directory (its
+  headless sway). These identify Agent Harbor's own compositors only: a process that deliberately
+  scrubs them can still point setup at a display nobody watches, and so can any invisible X server
+  (Xvfb) the operator's environment names in `DISPLAY`.
+- **Errors.** A closed window ends the run with `PlaybookError::WindowClosed` (code
+  `window-closed`); the confirmation login is closed and the report lists the applied changes.
+  `window-not-visible` and `no-visible-display` carry the reason.
+- **Settle after a click.** The host waits 500 ms for a navigation or a popup to start, then for
+  the active page's `DOMContentLoaded` (bounded by the action's timeout), rather than for a period
+  without DOM mutations.
+- **Locator roles.** Besides the roles listed above, locators may name `option`, `dialog`, `row`,
+  `cell`, `listitem` and `group`; the Gmail reader reads the Forwarding and Filters regions row by
+  row.
+- **Text.** The real backend reports an element's rendered text (`innerText`), which keeps table
+  cells apart; `FormBrowser` separates elements with spaces to match. A text the reader must see
+  whole and that was truncated at 2 KiB is refused (`unexpected-page`).
+- **Pending addresses.** A pending address is a row of the Forwarding region that names it next
+  to "Re-send email". The playbook clicks "Re-send email" only when the region has exactly one.
+- **Not implemented, for the live verification:** if Google refuses sign-in in the
+  Playwright-launched Chrome, sign in first in a plain browser launch on the same profile
+  (`--browser-profile`), then run setup on that profile.
 
 #### ForwardingSetupSession contract
 
@@ -396,7 +764,7 @@ account's email channel is not marked `Verified`.
 
 | Provider                    | Confirmation profile             | Playbook (part)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | --------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Consumer Gmail**          | `google-forwarding-confirmation` | (A, implemented.) **UI:** `#settings/fwdandpop`: "Add a forwarding address", enter the inbound address, "Next", "Proceed"; `AwaitConfirmation`; reload until the address shows as confirmed; leave "Disable forwarding" selected; `#settings/filters`: "Create a new filter", From = the profile domains, "Create filter", "Forward it to" the inbound address, "Create filter"; `Verify`. **API** (`--via api`): the operator adds the address in Gmail's settings, because consumer clients cannot call `forwardingAddresses.create`; the playbook waits for it to appear (`forwardingAddresses.get`), confirms it, creates the filter with `users.settings.filters.create` (`gmail.settings.basic`), and verifies with `forwardingAddresses.list`, `autoForwarding.get` and `filters.list`.                                                                                                                                                                                                                             |
+| **Consumer Gmail**          | `google-forwarding-confirmation` | (A, implemented; part A2 drives it in the visible window and reads the state as in [Reading the settings pages](#reading-the-settings-pages).) **UI:** `#settings/fwdandpop`: "Add a forwarding address", enter the inbound address, "Next", "Proceed"; `AwaitConfirmation`; reload until the address shows as confirmed; leave "Disable forwarding" selected; `#settings/filters`: "Create a new filter", From = the profile domains, "Create filter", "Forward it to" the inbound address, "Create filter"; `Verify`. **API** (`--via api`): the operator adds the address in Gmail's settings, because consumer clients cannot call `forwardingAddresses.create`; the playbook waits for it to appear (`forwardingAddresses.get`), confirms it, creates the filter with `users.settings.filters.create` (`gmail.settings.basic`), and verifies with `forwardingAddresses.list`, `autoForwarding.get` and `filters.list`.                                                                                                |
 | **Google Workspace**        | `google-forwarding-confirmation` | (A, implemented.) **API with domain-wide delegation:** a service-account JWT (RFC 7523) for `--workspace-user` with `gmail.settings.basic` and `gmail.settings.sharing`; `forwardingAddresses.create` (pending when Google requires confirmation; otherwise already accepted); `AwaitConfirmation` when pending; `filters.create`; `autoForwarding.update` to disable it only when it targets the inbound address; `Verify`. **Without delegation:** the Consumer Gmail UI playbook, unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | **Outlook / Microsoft 365** | Added in part B                  | **API:** Microsoft Graph `POST /me/mailFolders('inbox')/messageRules` with `conditions.senderContains` = the profile domains and `actions.forwardTo` = the inbound address (`MailboxSettings.ReadWrite`); Graph needs no destination confirmation. **UI:** `outlook.office.com/mail/options/mail/rules`: "Add new rule", condition "From" contains the domains, action "Forward to". Tenants that block external auto-forwarding (Exchange Online outbound spam policy) make the rule inert; the delivery probe detects this, and the report names the policy.                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | **Yahoo Mail**              | Added in part B                  | Yahoo's documented forwarding (Settings → More Settings → Mailboxes → primary mailbox → Forwarding, then "Verify", which mails a link to the forwarding address) forwards **all** mail. It requires Yahoo Mail Plus (or Access + Forwarding) and is not offered in every locale. Yahoo's filters (Settings → More Settings → Filters) document a "move to folder" action; some third-party guides describe a per-sender "Forward to" action, which we have not confirmed. The playbook therefore probes the filter editor: **if** it offers a forward action, the playbook registers and confirms the address (`ForwardingSetupSession`), creates a `From` contains filter with that action, leaves mailbox-wide forwarding off, and runs `Verify`. **If not**, sender-scoped forwarding is impossible on that account. The playbook never turns on mailbox-wide forwarding, because that would send the whole inbox to Agent Harbor. It stops with `sender-scoped-forwarding-unavailable` and offers the fallbacks below. |
@@ -815,8 +1183,14 @@ setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revo
   (step model, step-up pause and resume, visible-window enforcement, scope and delivery
   verification step) and the Consumer Gmail (settings UI + `gmail.settings.basic` API) and Google
   Workspace (delegated service-account API) playbooks, tested against hermetic mocks
-  ([§ 4](#4-tier-1-playbook-contract-cm5)). Still planned: the production visible-window browser
-  backend for the UI paths.
+  ([§ 4](#4-tier-1-playbook-contract-cm5)). The production browser backend followed in part A2.
+- ✓ **M23 (CM5) part A2 (2026-10-20)**: the production visible-window browser backend `ElectronSetupBrowser`
+  (a headed real Chromium launched by the Electron automation host over a debugging pipe, with
+  visibility evidence), reading Gmail's real settings pages by role, name and text, the
+  Gmail-like mock, the real-backend hermetic tests, `--browser-profile`, and one JSON document
+  from `setup --mode playbook --json`
+  ([§ Visible-window browser backend](#visible-window-browser-backend)), tested against hermetic
+  mocks. Still open: the interactive live verification against a real Gmail account.
 - ☐ **M23 (CM5) parts B and C**: the Outlook/M365, Yahoo Mail, Fastmail and Proton Mail playbooks,
   and the Tier-2 interactive agent-driven `ah browser` / `ah desktop` setup workflow.
 
@@ -900,3 +1274,10 @@ remove` runs first.
   `test_workspace_api_playbook_creates_address_and_scoped_filter`,
   `test_forwarding_setup_session_refuses_login_profiles_and_foreign_links`, and
   `test_confirmation_follower_stays_on_provider_origins`.
+- Part A2 (M23): `test_gmail_settings_reader_reads_realistic_markup_and_fails_closed`
+  and `test_webmail_mock_renders_no_mock_only_attributes` (`forwarding_playbooks_m23.rs`);
+  `test_production_setup_browser_refuses_hidden_mode` and
+  `test_setup_playbook_json_is_one_document` (`ah-cli`);
+  `test_setup_browser_open_is_headed_and_exposes_no_storage` (`automation-rpc.test.ts`); and
+  `test_real_browser_backend_drives_mock_gmail_end_to_end`
+  (`crates/ah-cli/tests/forwarding_setup_browser_m23.rs`).

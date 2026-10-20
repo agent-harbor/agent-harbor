@@ -96,6 +96,19 @@ impl ClientHome {
         output
     }
 
+    /// [`Self::run`] with no display in the environment: a `--via browser`
+    /// setup then stops at its display preflight, before anything opens.
+    async fn run_without_display(&self, args: &[&str], log: &mut TestLog) -> Output {
+        let mut cmd = self.command(args);
+        cmd.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+        let output = tokio::task::spawn_blocking(move || cmd.output())
+            .await
+            .expect("join")
+            .expect("run ah");
+        record(log, args, &output, &[]);
+        output
+    }
+
     async fn add_account(&self, name: &str) {
         let config = self.credentials_config();
         let mut registry = load_registry(&config).await.unwrap_or_else(|_| AccountRegistry::new());
@@ -273,16 +286,17 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         .await;
     assert!(!auto.status.success());
     assert!(stderr(&auto).contains("not implemented yet (CM5)"));
-    // M23 CM5 part A: a playbook request that cannot run is refused before
-    // the mailbox exists (the `setup` below would otherwise get 409): a
-    // provider of parts B/C, and the settings-UI path whose visible-window
-    // backend is not available yet.
+    // M23 CM5 parts A and A2: a playbook request that cannot run is refused
+    // before the mailbox exists (the `setup` below would otherwise get 409): a
+    // provider of parts B/C, and the settings-UI path (`--via browser`, the
+    // default) without a display the operator can see, which its preflight
+    // refuses before any window opens.
     for (provider, expected) in [
         ("yahoo", "not implemented yet"),
-        ("gmail", "visible-window browser backend"),
+        ("gmail", "no display the operator can see"),
     ] {
         let refused = home
-            .run(
+            .run_without_display(
                 &[
                     "credentials",
                     "email-forwarding",
@@ -296,12 +310,81 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
                     SERVER_NAME,
                 ],
                 &mut log,
-                &[],
             )
             .await;
         assert!(!refused.status.success());
         assert!(stderr(&refused).contains(expected), "{provider}");
     }
+    // M23 CM5 part A2: `setup --mode playbook --json` prints exactly ONE JSON
+    // document on stdout, also when the playbook fails after the mailbox
+    // exists (here the access-token file is empty, which is found only when
+    // the playbook starts): the address fields with the failure nested.
+    let json_account = "claude-json";
+    home.add_account(json_account).await;
+    let empty_token = home.root.join("empty-gmail-token");
+    std::fs::write(&empty_token, "").expect("write the empty token file");
+    let empty_token = empty_token.to_string_lossy().into_owned();
+    let json_args = [
+        "credentials",
+        "--json",
+        "email-forwarding",
+        "setup",
+        json_account,
+        "--mode",
+        "playbook",
+        "--provider",
+        "gmail",
+        "--via",
+        "api",
+        "--gmail-access-token-file",
+        empty_token.as_str(),
+        "--server",
+        SERVER_NAME,
+    ];
+    let mut cmd = home.command(&json_args);
+    let json_setup = tokio::task::spawn_blocking(move || cmd.output())
+        .await
+        .expect("join")
+        .expect("setup --json");
+    let documents: Vec<serde_json::Value> =
+        serde_json::Deserializer::from_slice(&json_setup.stdout)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<_, _>>()
+            .expect("stdout holds only JSON");
+    let json_address = documents
+        .first()
+        .and_then(|doc| doc["address"].as_str())
+        .unwrap_or_default()
+        .to_string();
+    record(
+        &mut log,
+        &json_args,
+        &json_setup,
+        std::slice::from_ref(&json_address),
+    );
+    assert!(
+        !json_setup.status.success(),
+        "a failed playbook fails setup"
+    );
+    assert_eq!(documents.len(), 1, "exactly one JSON document");
+    let document = &documents[0];
+    assert_eq!(document["action"], "set up");
+    assert!(
+        json_address.starts_with("claude-json.login-"),
+        "{json_address}"
+    );
+    assert_eq!(document["playbook"]["action"], "playbook-failed");
+    assert_eq!(document["playbook"]["error"], "invalid-request");
+    assert_eq!(document["playbook"]["applied"], serde_json::json!([]));
+    assert!(
+        document["playbook"].get("window").is_none(),
+        "no window for --via api"
+    );
+    assert!(
+        stderr(&json_setup).contains("is empty"),
+        "the error goes to stderr"
+    );
+
     // An account missing from the local registry is refused.
     let missing = home
         .run(

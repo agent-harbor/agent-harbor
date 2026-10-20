@@ -40,21 +40,21 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_cred_test_server::webmail::{
-    OutboundKind, OutboundMail, SERVICE_ACCOUNT_TEST_PRIVATE_KEY_PEM, StepUpTrigger, WebmailConfig,
-    WebmailHandle, WorkspaceDelegation, serve_webmail,
+    OutboundKind, OutboundMail, SERVICE_ACCOUNT_TEST_PRIVATE_KEY_PEM, SettingsTab, StepUpTrigger,
+    WebmailConfig, WebmailHandle, WorkspaceDelegation, serve_webmail,
 };
 use ah_credentials::email_link::{
     InboundEmail, InboxError, LoginLinkInbox, PendingLinkStore, PolledLinkInbox,
     RecordingInboundSource, ResolvedLink,
 };
-use ah_credentials::forwarding_setup::browser::FormBrowser;
+use ah_credentials::forwarding_setup::browser::{BrowserError, ElementInfo, FormBrowser};
 use ah_credentials::forwarding_setup::gmail_api::{SCOPE_SETTINGS_BASIC, SCOPE_SETTINGS_SHARING};
 use ah_credentials::forwarding_setup::{
     AppliedChange, ConfirmationFollower, ForwardingConfirmation, ForwardingSetupSession, GmailApi,
-    GmailApiPlaybook, GmailUiPlaybook, HermeticEndpoint, MailProvider, OperatorPrompter,
-    PlaybookError, PlaybookRunner, PlaybookTarget, RunnerConfig, ScopeViolation, ServiceAccountKey,
-    SetupBrowser, SetupCancel, SetupFailure, SetupReport, SetupRequest, StepKind, StepOutcome,
-    StepUpPrompt,
+    GmailApiPlaybook, GmailUiLocators, GmailUiPlaybook, HermeticEndpoint, Locator, MailProvider,
+    OperatorPrompter, PlaybookError, PlaybookRunner, PlaybookTarget, RunnerConfig, ScopeViolation,
+    ServiceAccountKey, SetupBrowser, SetupCancel, SetupFailure, SetupReport, SetupRequest,
+    StepKind, StepOutcome, StepUpPrompt, parse_gmail_filter_row,
 };
 use ah_credentials::login_mail_channel::{LoginMailChannel, LoginMailChannelError, PendingLogin};
 use ah_credentials::login_sender_profiles::LoginSenderProfiles;
@@ -1009,4 +1009,309 @@ async fn test_confirmation_follower_stays_on_provider_origins() {
         !error.to_string().contains("secret-fixture-token"),
         "{error}"
     );
+}
+
+/// Load `path` of the mock in `browser` and return what `locator` matches.
+async fn query_mock(
+    browser: &FormBrowser,
+    mock: &WebmailHandle,
+    path: &str,
+    locator: &Locator,
+) -> Vec<ElementInfo> {
+    browser.goto(&format!("{}{path}", mock.base)).await.expect("load the mock page");
+    browser.query(locator).await.expect("query")
+}
+
+/// CM5 part A2: the Gmail playbook reads the forwarding state the way Gmail
+/// shows it — confirmed addresses from the options of the "Forward a copy of
+/// incoming mail to" combobox, pending ones from the row with "Re-send
+/// email", global forwarding from the radio buttons, filters from the
+/// "Matches:" / "Do this:" rows — and refuses (`unexpected-page`) instead of
+/// guessing when a row or the Forwarding section mentions the login address
+/// in a way it cannot read, and when a control it must use once appears
+/// twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_gmail_settings_reader_reads_realistic_markup_and_fails_closed() {
+    let log = TestLog::new("test_gmail_settings_reader_reads_realistic_markup_and_fails_closed");
+
+    // --- The reads, through the playbook's own locators.
+    let fixture = Fixture::start(WebmailConfig::default()).await;
+    fixture.mock.seed_confirmed_address(INBOUND);
+    fixture.mock.seed_confirmed_address("backup@example.org");
+    fixture.mock.add_forwarding_address_as_user("pending@example.org");
+    fixture.mock.set_auto_forward(Some("backup@example.org"));
+    fixture.mock.seed_filter(Some(CLAUDE_SENDER), INBOUND);
+    fixture.mock.seed_filter(None, "backup@example.org");
+    let browser = FormBrowser::new().unwrap();
+    let mock = fixture.mock.as_ref();
+    let fwd = "/gmail/settings/fwdandpop";
+
+    let combobox = query_mock(&browser, mock, fwd, &GmailUiLocators::forward_copy_target()).await;
+    assert_eq!(combobox.len(), 1);
+    let mut confirmed: Vec<_> = combobox[0].options.iter().map(|o| o.value.clone()).collect();
+    confirmed.sort();
+    assert_eq!(confirmed, ["backup@example.org", INBOUND]);
+    assert_eq!(combobox[0].value.as_deref(), Some("backup@example.org"));
+    let pending: Vec<_> = browser
+        .query(&GmailUiLocators::forwarding_rows())
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| row.text.contains("Re-send email"))
+        .collect();
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].text.contains("pending@example.org"));
+    let copy = browser.query(&GmailUiLocators::forward_copy()).await.unwrap();
+    let disable = browser.query(&GmailUiLocators::disable_forwarding()).await.unwrap();
+    assert_eq!(
+        (copy[0].checked, disable[0].checked),
+        (Some(true), Some(false))
+    );
+    let rows = query_mock(
+        &browser,
+        mock,
+        "/gmail/settings/filters",
+        &GmailUiLocators::filter_rows(),
+    )
+    .await;
+    let parsed: Vec<_> = rows.iter().filter_map(|r| parse_gmail_filter_row(&r.text)).collect();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].from.as_deref(), Some(CLAUDE_SENDER));
+    assert_eq!(parsed[0].forward_to.as_deref(), Some(INBOUND));
+    assert_eq!(parsed[1].from, None);
+
+    // The whole playbook reads the same state: everything is in place, the
+    // other forward-all is noted, and nothing is changed.
+    let prompter = ScriptedPrompter::new(OnStepUp::Ignore);
+    let report = run_gmail_ui(
+        &fixture,
+        &browser,
+        &prompter,
+        SetupCancel::new(),
+        fast_config(Duration::from_secs(5)),
+    )
+    .await
+    .unwrap_or_else(|failure| panic!("{}", failure.summary()));
+    log.append(format!("read: {:?}", outcomes(&report.transcript)));
+    assert!(report.applied.is_empty());
+    assert_eq!(report.scope.scoped_filters, 1);
+    assert!(report.scope.global_forwarding_elsewhere);
+
+    // A pending login address is read as pending: the playbook asks Gmail to
+    // re-send the confirmation instead of adding the address again.
+    let fixture = Fixture::start(WebmailConfig::default()).await;
+    fixture.mock.add_forwarding_address_as_user(INBOUND);
+    let report = run_gmail_ui(
+        &fixture,
+        &FormBrowser::new().unwrap(),
+        &prompter,
+        SetupCancel::new(),
+        fast_config(Duration::from_secs(5)),
+    )
+    .await
+    .unwrap_or_else(|failure| panic!("{}", failure.summary()));
+    log.append(format!("pending: {:?}", outcomes(&report.transcript)));
+    assert_eq!(
+        report.applied,
+        [
+            AppliedChange::ForwardingAddressConfirmed,
+            AppliedChange::SenderFilterCreated
+        ]
+    );
+    assert_eq!(
+        fixture.mock.settings().addresses.len(),
+        1,
+        "not added twice"
+    );
+    assert_eq!(
+        fixture.confirmations_sent(),
+        2,
+        "the user's, then the re-send"
+    );
+
+    // --- Fail closed: what cannot be read is refused before anything changes.
+    let unreadable = [
+        (
+            SettingsTab::Filters,
+            format!("<tr><td>Forwards to {INBOUND} when the moon is full</td></tr>"),
+            "a filter row naming the login address that does not parse",
+            true,
+        ),
+        (
+            SettingsTab::Filters,
+            format!("<tr><td>Matches: from:(x.example Do this: Forward to {INBOUND}</td></tr>"),
+            "a malformed sender criterion",
+            true,
+        ),
+        (
+            SettingsTab::Filters,
+            format!("<tr><td>Matches: to:({INBOUND})</td><td>Do this: Skip Inbox</td></tr>"),
+            "a filter row naming the login address other than as its destination",
+            true,
+        ),
+        (
+            SettingsTab::Forwarding,
+            format!("<tr><td>Forwarding to {INBOUND} is paused</td></tr>"),
+            "the login address outside the combobox and the pending rows",
+            false,
+        ),
+        (
+            SettingsTab::Forwarding,
+            "<tr><td><input type=\"radio\" id=\"y0\" name=\"y\"><label for=\"y0\">Disable \
+             forwarding</label> <input type=\"radio\" id=\"y1\" name=\"y\" checked><label \
+             for=\"y1\">Forward a copy of incoming mail to</label></td></tr>"
+                .to_string(),
+            "forward-all on without a readable destination",
+            false,
+        ),
+        (
+            SettingsTab::Forwarding,
+            "<tr><td><input type=\"radio\" id=\"x\" name=\"x\"><label for=\"x\">Disable \
+             forwarding</label></td></tr>"
+                .to_string(),
+            "a duplicated forwarding option",
+            true,
+        ),
+    ];
+    for (tab, row, what, inbound_confirmed) in unreadable {
+        let fixture = Fixture::start(WebmailConfig::default()).await;
+        if inbound_confirmed {
+            fixture.mock.seed_confirmed_address(INBOUND);
+        }
+        fixture.mock.inject_row(tab, &row);
+        let failure = run_gmail_ui(
+            &fixture,
+            &FormBrowser::new().unwrap(),
+            &prompter,
+            SetupCancel::new(),
+            fast_config(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err(what);
+        log.append(format!("{what}: {}", failure.summary()));
+        assert!(
+            matches!(failure.error, PlaybookError::Page(_)),
+            "{what}: {:?}",
+            failure.error
+        );
+        assert_eq!(failure.error.code(), "unexpected-page");
+        assert!(failure.applied.is_empty(), "{what}");
+        assert!(!failure.summary().contains(INBOUND), "{what}");
+        assert!(fixture.mock.settings().filters.is_empty(), "{what}");
+    }
+
+    // A control an action needs exactly once, shown twice, is refused rather
+    // than clicked at random.
+    let fixture = Fixture::start(WebmailConfig::default()).await;
+    fixture.mock.inject_row(
+        SettingsTab::Forwarding,
+        "<tr><td><form method=\"post\" action=\"/gmail/settings/fwdandpop/add-start\">\
+         <input type=\"submit\" value=\"Add a forwarding address\"></form></td></tr>",
+    );
+    let failure = run_gmail_ui(
+        &fixture,
+        &FormBrowser::new().unwrap(),
+        &prompter,
+        SetupCancel::new(),
+        fast_config(Duration::from_secs(5)),
+    )
+    .await
+    .expect_err("ambiguous");
+    log.append(format!("ambiguous: {}", failure.summary()));
+    assert!(
+        matches!(
+            failure.error,
+            PlaybookError::Browser(BrowserError::Ambiguous(_))
+        ),
+        "{:?}",
+        failure.error
+    );
+    assert!(failure.applied.is_empty());
+    assert!(fixture.mock.settings().addresses.is_empty());
+}
+
+/// CM5 part A2: no page of the Gmail mock carries a `data-*` attribute (in
+/// particular no `data-forwarding-*`, `data-verification` or `data-filter-*`
+/// state), so no reader can depend on markup only the mock renders.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_webmail_mock_renders_no_mock_only_attributes() {
+    let log = TestLog::new("test_webmail_mock_renders_no_mock_only_attributes");
+    let fixture = Fixture::start(WebmailConfig::default()).await;
+    let mock = &fixture.mock;
+    mock.seed_confirmed_address(INBOUND);
+    mock.add_forwarding_address_as_user("pending@example.org");
+    mock.set_auto_forward(Some(INBOUND));
+    mock.seed_filter(Some(CLAUDE_SENDER), INBOUND);
+    mock.seed_filter(None, INBOUND);
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let base = &mock.base;
+    let form = [("address", "new@example.org"), ("from", CLAUDE_SENDER)];
+    let mut pages = Vec::new();
+    for path in [
+        "/gmail/settings/fwdandpop",
+        "/gmail/settings/filters",
+        "/gmail/settings/filters/new",
+        "/v3/signin/challenge/pwd?continue=/gmail/settings/fwdandpop",
+    ] {
+        pages.push((
+            path,
+            client.get(format!("{base}{path}")).send().await.unwrap(),
+        ));
+    }
+    for path in [
+        "/gmail/settings/fwdandpop/add-start",
+        "/mail-settings/fwd/confirm",
+        "/gmail/settings/filters/new/actions",
+    ] {
+        pages.push((
+            path,
+            client.post(format!("{base}{path}")).form(&form).send().await.unwrap(),
+        ));
+    }
+    mock.sign_out();
+    pages.push((
+        "/v3/signin/identifier",
+        client
+            .get(format!(
+                "{base}/v3/signin/identifier?continue=/gmail/settings/fwdandpop"
+            ))
+            .send()
+            .await
+            .unwrap(),
+    ));
+    // Proceed last: it registers (and "mails") the new address.
+    mock.complete_sign_in();
+    pages.push((
+        "/mail-settings/fwd/proceed",
+        client
+            .post(format!("{base}/mail-settings/fwd/proceed"))
+            .form(&form)
+            .send()
+            .await
+            .unwrap(),
+    ));
+    let mut checked = 0;
+    for (path, response) in pages {
+        assert!(
+            response.status().is_success(),
+            "{path}: {}",
+            response.status()
+        );
+        let html = response.text().await.unwrap();
+        log.append(format!("{path}: {} bytes", html.len()));
+        assert!(html.contains("<h1>"), "{path} is a page");
+        for forbidden in [
+            "data-forwarding",
+            "data-verification",
+            "data-filter",
+            "data-",
+        ] {
+            assert!(!html.contains(forbidden), "{path} renders {forbidden}");
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 9);
 }

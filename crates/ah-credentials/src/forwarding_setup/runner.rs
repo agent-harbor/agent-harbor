@@ -19,7 +19,12 @@
 //!    again and re-runs that step from its start — at most
 //!    [`RunnerConfig::max_step_ups_per_step`] times;
 //! 4. a failed run closes the pending confirmation login and reports exactly
-//!    the changes it applied ([`SetupFailure`]).
+//!    the changes it applied ([`SetupFailure`]);
+//! 5. before the first step of a production run it asks the browser to prove
+//!    its window is visible ([`SetupBrowser::verify_visible`]); before each
+//!    step-up prompt it brings the window to the front; and a window the
+//!    operator closed ends the run like a cancellation
+//!    ([`PlaybookError::WindowClosed`], the applied changes reported).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -27,7 +32,7 @@ use std::time::{Duration, Instant};
 use crate::login_mail_channel::LoginMailChannel;
 
 use super::PlaybookError;
-use super::browser::{PageSnapshot, SetupBrowser};
+use super::browser::{BrowserError, ElementInfo, PageSnapshot, SetupBrowser};
 use super::html::Locator;
 use super::provider::MailProvider;
 use super::scope::{ForwardingState, ScopeReport, ScopeViolation, verify_scope};
@@ -363,6 +368,28 @@ impl RunContext<'_> {
         Ok(self.browser()?.check(locator).await?)
     }
 
+    /// Whether `locator` appears on the active page within `timeout`. When
+    /// it does not, the page is checked for a step-up challenge first
+    /// (`Err(StepUpDetected)`), so a playbook waiting for a settings element
+    /// pauses for the operator instead of failing on a challenge page.
+    pub async fn wait_for(
+        &self,
+        locator: &Locator,
+        timeout: Duration,
+    ) -> Result<bool, PlaybookError> {
+        let browser = self.browser()?;
+        if browser.wait_for(locator, timeout).await? {
+            return Ok(true);
+        }
+        self.check_step_up(&browser.snapshot().await?)?;
+        Ok(false)
+    }
+
+    /// What the elements `locator` matches on the active page report.
+    pub async fn query(&self, locator: &Locator) -> Result<Vec<ElementInfo>, PlaybookError> {
+        Ok(self.browser()?.query(locator).await?)
+    }
+
     /// Select an option.
     pub async fn select(&self, locator: &Locator, value: &str) -> Result<(), PlaybookError> {
         Ok(self.browser()?.select(locator, value).await?)
@@ -525,9 +552,17 @@ impl<'r> PlaybookRunner<'r> {
             ));
         }
         // The visible-window rule is checked before anything touches the
-        // provider, for any browser the runner was given.
+        // provider, for any browser the runner was given. A production run
+        // also needs the browser to prove its window is visible: a visible
+        // mode that is only claimed is not enough.
         if let Some(browser) = self.browser {
-            enforce_window_policy(browser.window_mode(), &request.target)?;
+            let mode = browser.window_mode();
+            let evidence = if !request.target.is_hermetic() && mode.is_visible() {
+                Some(browser.verify_visible().await?)
+            } else {
+                None
+            };
+            enforce_window_policy(mode, evidence.as_ref(), &request.target)?;
         } else if playbook.uses_browser() {
             return Err(PlaybookError::BrowserRequired);
         }
@@ -681,6 +716,12 @@ impl<'r> PlaybookRunner<'r> {
     ) -> Result<(), PlaybookError> {
         let browser = cx.browser()?;
         let prompt = StepUpPrompt::new(cx.provider, kind, step);
+        // The window may be behind other windows: show it before asking.
+        // Only a closed window stops the run here; failing to raise it is
+        // not a reason to give up on the operator.
+        if let Err(BrowserError::WindowClosed) = browser.bring_to_front().await {
+            return Err(PlaybookError::WindowClosed);
+        }
         self.prompter.step_up_required(&prompt).await;
         let deadline = Instant::now() + self.config.step_up_timeout;
         loop {

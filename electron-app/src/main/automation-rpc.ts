@@ -75,6 +75,12 @@ import { chromium, type Browser, type BrowserContext, type Frame, type Page } fr
 import { type AutomationShell } from './browser-automation/automation-shell';
 import { AutomationStdioLink, armShutdownDeadline } from './automation-stdio';
 import {
+  launchRealChromiumContext,
+  PAGE_VISIBILITY_SPOOF_SCRIPT,
+  STEALTH_INIT_SCRIPT,
+} from './real-chromium';
+import { SetupBrowserFailure, SetupBrowserSessions } from './setup-browser';
+import {
   ChatServiceAdapter,
   ChatError,
   ChatGptAdapter,
@@ -251,82 +257,6 @@ function formatUnknownError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/**
- * Stealth / "look like an ordinary browser" init script, applied before any page
- * script runs (Playwright `addInitScript`). The automation browser is a real
- * Chromium, but a few residual tells make sites (notably Google's OAuth
- * "secure browsers" check, and chatgpt.com's edge) treat it as automation:
- *
- * - `navigator.webdriver === true` — set because the window is driven over CDP.
- * - **Broken/absent WebGL** — on headless/no-GPU hosts the browser previously ran
- *   with `--disable-gpu`, so `canvas.getContext('webgl')` returned `null`; a real
- *   desktop Chrome always has WebGL. The browser now runs software WebGL
- *   (SwiftShader), whose `UNMASKED_RENDERER` string ("SwiftShader"/"llvmpipe") is
- *   itself a software-rendering tell, so we present a plausible hardware GPU.
- * - Missing `window.chrome.runtime`, a duplicated `navigator.languages` entry, and
- *   backgrounded Page Visibility (the window is offscreen) are lesser tells.
- *
- * Kept as a single self-contained function so it serializes cleanly for
- * `addInitScript` (no external references).
- */
-const STEALTH_INIT_SCRIPT = () => {
-  try {
-    Object.defineProperty(navigator, 'webdriver', { configurable: true, get: () => false });
-  } catch {
-    /* ignore */
-  }
-  // A plausible desktop GPU so WebGL fingerprinting doesn't see SwiftShader/llvmpipe.
-  try {
-    const VENDOR = 0x9245; // UNMASKED_VENDOR_WEBGL
-    const RENDERER = 0x9246; // UNMASKED_RENDERER_WEBGL
-    const spoofVendor = 'Google Inc. (Intel)';
-    const spoofRenderer =
-      'ANGLE (Intel, Mesa Intel(R) UHD Graphics (CML GT2), OpenGL 4.6 (Core Profile))';
-    const patch = (proto: { prototype: { getParameter: (p: number) => unknown } } | undefined) => {
-      if (!proto || !proto.prototype || !proto.prototype.getParameter) return;
-      const orig = proto.prototype.getParameter;
-      proto.prototype.getParameter = function (param: number) {
-        if (param === VENDOR) return spoofVendor;
-        if (param === RENDERER) return spoofRenderer;
-        return orig.call(this, param);
-      };
-    };
-    patch((globalThis as any).WebGLRenderingContext);
-    patch((globalThis as any).WebGL2RenderingContext);
-  } catch {
-    /* ignore */
-  }
-  // Real Chrome exposes window.chrome.runtime; automation builds often lack it.
-  try {
-    const w = window as any;
-    w.chrome = w.chrome || {};
-    if (!w.chrome.runtime) w.chrome.runtime = {};
-  } catch {
-    /* ignore */
-  }
-  // De-duplicate navigator.languages (["en-US","en","en"] → ["en-US","en"]).
-  try {
-    Object.defineProperty(navigator, 'languages', {
-      configurable: true,
-      get: () => ['en-US', 'en'],
-    });
-  } catch {
-    /* ignore */
-  }
-  // Page Visibility spoofed visible — the window is offscreen/hidden and some sites
-  // pause work for backgrounded tabs.
-  try {
-    Object.defineProperty(document, 'visibilityState', {
-      configurable: true,
-      get: () => 'visible',
-    });
-    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
-    (document as any).hasFocus = () => true;
-  } catch {
-    /* page may restrict redefinition */
-  }
-};
-
 async function acceptGoogleConsentIfPresent(page: Page, timeoutMs: number): Promise<void> {
   if (!page.url().includes('consent.google.com')) {
     return;
@@ -353,8 +283,15 @@ async function acceptGoogleConsentIfPresent(page: Page, timeoutMs: number): Prom
   }
 }
 
+/**
+ * Prepare an `ah ask` / login page: the stealth init script plus the Page
+ * Visibility override (these windows are offscreen or hidden), then reload and
+ * accept Google's consent interstitial. Never used for a forwarding-setup
+ * window, which must be able to prove it is visible (`setup-browser.ts`).
+ */
 async function preparePageForProviderChecks(page: Page, timeoutMs: number): Promise<void> {
   await page.addInitScript(STEALTH_INIT_SCRIPT);
+  await page.addInitScript(PAGE_VISIBILITY_SPOOF_SCRIPT);
   await page.reload({ waitUntil: 'domcontentloaded', timeout: timeoutMs }).catch(() => undefined);
   await page.waitForLoadState('domcontentloaded', { timeout: timeoutMs }).catch(() => undefined);
   await acceptGoogleConsentIfPresent(page, timeoutMs);
@@ -747,11 +684,19 @@ export class AutomationRpcServer {
   private readonly stdio: AutomationStdioLink;
   private readonly exitProcess: (code: number) => void;
   private readonly shutdownDeadlineMs: number;
+  /**
+   * Forwarding-setup windows (`setup-browser.ts`), in their own table: no
+   * other method, `sessionEvalScript` in particular, sees them.
+   */
+  private readonly setupBrowsers: SetupBrowserSessions;
 
   constructor(options: AutomationRpcServerOptions = {}) {
     this.stdio = options.stdio ?? new AutomationStdioLink();
     this.exitProcess = options.exit ?? defaultAutomationExit;
     this.shutdownDeadlineMs = options.shutdownDeadlineMs ?? DEFAULT_SHUTDOWN_DEADLINE_MS;
+    this.setupBrowsers = new SetupBrowserSessions({
+      notify: (method, params) => this.sendNotification(method, params),
+    });
 
     // Register all RPC methods
     this.methods = new Map<string, RpcMethodHandler>([
@@ -773,6 +718,9 @@ export class AutomationRpcServer {
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
       ['backfillThreads', this.handleBackfillThreads.bind(this)],
+      ['setupBrowserOpen', params => this.runSetupCall(() => this.setupBrowsers.open(params))],
+      ['setupBrowserAct', params => this.runSetupCall(() => this.setupBrowsers.act(params))],
+      ['setupBrowserClose', params => this.runSetupCall(() => this.setupBrowsers.close(params))],
     ]);
   }
 
@@ -973,6 +921,30 @@ export class AutomationRpcServer {
   // ==========================================================================
   // RPC Method Handlers
   // ==========================================================================
+
+  /**
+   * Run a forwarding-setup call and map its failure to a JSON-RPC error whose
+   * `data.browserError` names the kind (the CLI maps it to `BrowserError`).
+   * The messages are fixed text; parameters are never logged or echoed.
+   */
+  private async runSetupCall<T>(call: () => Promise<T>): Promise<T> {
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof SetupBrowserFailure) {
+        const code =
+          error.kind === 'invalid-params'
+            ? JsonRpcErrorCode.InvalidParams
+            : error.kind === 'session-not-found'
+              ? JsonRpcErrorCode.SessionNotFound
+              : JsonRpcErrorCode.SessionError;
+        throw new RpcError(code, error.message, { browserError: error.kind });
+      }
+      throw new RpcError(JsonRpcErrorCode.SessionError, 'the setup window failed', {
+        browserError: 'navigation',
+      });
+    }
+  }
 
   /**
    * Health check method.
@@ -2019,6 +1991,13 @@ export class AutomationRpcServer {
   private async handleSessionEvalScript(params: unknown): Promise<SessionEvalScriptResponse> {
     const request = this.validateSessionEvalScriptRequest(params);
     const instanceId = request.instance_id ?? request.instanceId;
+    if (this.setupBrowsers.has(instanceId)) {
+      // A forwarding-setup window runs no caller-supplied script.
+      throw new RpcError(
+        JsonRpcErrorCode.InvalidParams,
+        'sessionEvalScript does not run scripts in a forwarding-setup window',
+      );
+    }
     const instance = this.browserInstances.get(instanceId);
     if (!instance || instance.window.isDestroyed()) {
       return {
@@ -2734,24 +2713,14 @@ export class AutomationRpcServer {
         Boolean(process.env.WAYLAND_DISPLAY) &&
         process.env.AH_BROWSER_HEADED !== '0');
 
-    // `--password-store=basic` matches the login flow so Chromium does not block
-    // on a system keyring; the next two suppress first-run/default-browser
-    // interstitials. Headed on Wayland needs the Ozone platform explicitly,
-    // otherwise Chromium tries X11 and aborts with "Missing X server".
-    const args = ['--password-store=basic', '--no-first-run', '--no-default-browser-check'];
-    if (headed && process.platform === 'linux' && process.env.WAYLAND_DISPLAY) {
-      args.push('--ozone-platform=wayland', '--enable-features=UseOzonePlatform');
-    }
-
-    const context = await chromium.launchPersistentContext(directive.userDataDir, {
+    // The shared real-Chromium launcher (`real-chromium.ts`): the same browser
+    // arguments, `--enable-automation` stripped, and never a debugging port.
+    const context = await launchRealChromiumContext({
       executablePath: directive.executablePath,
+      userDataDir: directive.userDataDir,
       headless: !headed,
-      timeout: timeoutMs,
+      timeoutMs,
       viewport: { width: DEFAULT_BROWSER_VIEWPORT_WIDTH, height: DEFAULT_BROWSER_VIEWPORT_HEIGHT },
-      // Strip Playwright's `--enable-automation`: it flips navigator.webdriver
-      // and other automation tells that Cloudflare's bot detection keys on.
-      ignoreDefaultArgs: ['--enable-automation'],
-      args,
     });
 
     try {
@@ -3859,6 +3828,12 @@ export class AutomationRpcServer {
       this.readline.close();
       this.readline = null;
     }
+
+    // Close the forwarding-setup windows: a setup window never outlives the
+    // command that drives it.
+    await this.setupBrowsers.closeAll().catch((error: unknown) => {
+      console.error('[AutomationRpcServer] Error closing setup windows:', error);
+    });
 
     // Close all sessions
     const sessionIds = Array.from(this.sessions.keys());

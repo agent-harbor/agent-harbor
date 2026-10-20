@@ -3,38 +3,45 @@
 
 //! `ah credentials email-forwarding setup --mode playbook`
 //! (`specs/Email-Login-Link-Forwarding.md` § 4 "Tier-1 Playbook Contract",
-//! "CLI"; Credential-Automation M23, CM5 part A).
+//! "CLI" and "JSON output"; Credential-Automation M23, CM5 parts A and A2).
 //!
 //! [`plan_playbook`] validates every option **before** the login mailbox is
-//! created, so a request that cannot run leaves nothing behind;
-//! [`run_playbook`] then runs the chosen `ah_credentials::forwarding_setup`
-//! playbook against the new mailbox and prints its report.
+//! created, so a request that cannot run leaves nothing behind. For
+//! `--via browser` (the default), [`open_setup_window`] then runs the browser
+//! preflight and opens the visible setup window, which must prove it is
+//! visible — still before the mailbox exists. [`run_playbook`] finally runs
+//! the chosen `ah_credentials::forwarding_setup` playbook against the new
+//! mailbox and returns its report as one JSON value, which `setup` nests in
+//! the single document it prints with `--json`; prompts and progress go to
+//! stderr then. [`finish_setup_window`] closes the window on success, and on
+//! a failure at a terminal leaves it open until the operator closes it or
+//! presses Enter.
 //!
-//! Part A runs the Gmail API paths (`--via api`). The settings-UI paths need a
-//! visible-window browser backend, which is not implemented yet; asking for
-//! them fails before anything is created. There is deliberately no option
-//! that hides a window.
+//! There is deliberately no option that hides a window.
 
 #![allow(clippy::disallowed_methods)] // CLI prints to stdout/stderr.
 
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ah_credentials::LoginMailChannel;
 use ah_credentials::forwarding_setup::gmail_api::{SCOPE_SETTINGS_BASIC, SCOPE_SETTINGS_SHARING};
 use ah_credentials::forwarding_setup::{
-    GmailApi, GmailApiPlaybook, MailProvider, OperatorPrompter, PlaybookRunner, PlaybookTarget,
-    RunnerConfig, ServiceAccountKey, SetupCancel, SetupReport, SetupRequest, StepOutcome,
-    StepUpPrompt,
+    GmailApi, GmailApiPlaybook, GmailUiPlaybook, MailProvider, OperatorPrompter, Playbook,
+    PlaybookRunner, PlaybookTarget, RunnerConfig, ServiceAccountKey, SetupBrowser, SetupCancel,
+    SetupReport, SetupRequest, StepOutcome, StepUpPrompt, VisibilityEvidence,
 };
 use ah_credentials::login_sender_profiles::{
     GOOGLE_FORWARDING_CONFIRMATION_PROFILE, LoginSenderProfiles,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
-use serde_json::json;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use super::email_forwarding::{LoginMailboxClient, RestLoginMailChannel};
+use super::setup_browser::{ElectronSetupBrowser, SetupBrowserOptions, SetupDisplay, SetupProfile};
 
 /// The `--provider` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -105,10 +112,14 @@ impl PlaybookOptions {
             || self.via != ViaArg::Browser
             || !self.sender_profiles.is_empty()
             || self.browser_profile.is_some()
-            || self.gmail_access_token_file.is_some()
+            || self.api_options_given()
+            || self.step_up_timeout_seconds.is_some()
+    }
+
+    fn api_options_given(&self) -> bool {
+        self.gmail_access_token_file.is_some()
             || self.service_account_key.is_some()
             || self.workspace_user.is_some()
-            || self.step_up_timeout_seconds.is_some()
     }
 }
 
@@ -129,13 +140,26 @@ pub enum ApiCredentials {
     },
 }
 
+/// How a validated playbook reaches the provider.
+#[derive(Debug)]
+pub enum PlaybookAccess {
+    /// The provider's settings API.
+    Api(ApiCredentials),
+    /// The settings UI in the visible setup window, in this existing Agent
+    /// Browser Profile or (`None`) a throw-away one.
+    Browser {
+        /// `--browser-profile`.
+        profile: Option<String>,
+    },
+}
+
 /// A validated playbook request.
 #[derive(Debug)]
 pub struct PlaybookPlan {
     /// The provider.
     pub provider: MailProvider,
-    /// The API credentials.
-    pub credentials: ApiCredentials,
+    /// How the playbook reaches the provider.
+    pub access: PlaybookAccess,
     /// The sender domains the rule forwards.
     pub sender_domains: Vec<String>,
     /// The step-up timeout.
@@ -154,30 +178,52 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
              manual"
         );
     }
-    if options.via == ViaArg::Browser {
-        bail!(
-            "the {provider} settings-UI playbook needs the visible-window browser backend, which \
-             is not available yet (M23 CM5); use --via api, or --mode manual"
-        );
-    }
-    let credentials = match provider {
-        MailProvider::ConsumerGmail => ApiCredentials::GmailAccessToken(
-            options.gmail_access_token_file.clone().ok_or_else(|| {
-                anyhow!(
-                    "--provider gmail --via api needs --gmail-access-token-file (an OAuth access \
-                     token granted gmail.settings.basic)"
-                )
-            })?,
-        ),
-        MailProvider::GoogleWorkspace => ApiCredentials::WorkspaceServiceAccount {
-            key: options.service_account_key.clone().ok_or_else(|| {
-                anyhow!("--provider google-workspace --via api needs --service-account-key")
-            })?,
-            user: options.workspace_user.clone().filter(|u| u.contains('@')).ok_or_else(|| {
-                anyhow!("--provider google-workspace --via api needs --workspace-user <EMAIL>")
-            })?,
-        },
-        other => bail!("the playbook for {other} is not implemented yet"),
+    let access = match options.via {
+        ViaArg::Browser => {
+            if options.api_options_given() {
+                bail!(
+                    "--gmail-access-token-file, --service-account-key and --workspace-user belong \
+                     to --via api; the settings-UI playbook (--via browser) needs none of them"
+                );
+            }
+            match provider {
+                MailProvider::ConsumerGmail | MailProvider::GoogleWorkspace => {
+                    PlaybookAccess::Browser {
+                        profile: options.browser_profile.clone(),
+                    }
+                }
+                other => bail!("the settings-UI playbook for {other} is not implemented yet"),
+            }
+        }
+        ViaArg::Api => {
+            if options.browser_profile.is_some() {
+                bail!("--browser-profile applies to --via browser only");
+            }
+            PlaybookAccess::Api(match provider {
+                MailProvider::ConsumerGmail => ApiCredentials::GmailAccessToken(
+                    options.gmail_access_token_file.clone().ok_or_else(|| {
+                        anyhow!(
+                            "--provider gmail --via api needs --gmail-access-token-file (an OAuth \
+                             access token granted gmail.settings.basic)"
+                        )
+                    })?,
+                ),
+                MailProvider::GoogleWorkspace => ApiCredentials::WorkspaceServiceAccount {
+                    key: options.service_account_key.clone().ok_or_else(|| {
+                        anyhow!("--provider google-workspace --via api needs --service-account-key")
+                    })?,
+                    user: options.workspace_user.clone().filter(|u| u.contains('@')).ok_or_else(
+                        || {
+                            anyhow!(
+                                "--provider google-workspace --via api needs --workspace-user \
+                                 <EMAIL>"
+                            )
+                        },
+                    )?,
+                },
+                other => bail!("the playbook for {other} is not implemented yet"),
+            })
+        }
     };
     let names: Vec<String> = if options.sender_profiles.is_empty() {
         vec!["claude".to_string()]
@@ -204,10 +250,49 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
     }
     Ok(PlaybookPlan {
         provider,
-        credentials,
+        access,
         sender_domains,
         step_up_timeout: Duration::from_secs(seconds),
     })
+}
+
+/// The warning `--browser-profile` prints once (spec § 4, "Profile").
+pub fn browser_profile_warning(name: &str) -> String {
+    format!(
+        "Warning: the web-mail session will be kept in the Agent Browser Profile '{name}'. `ah \
+         credentials push` seals that profile into the vault and synchronizes it to your other \
+         devices, and any agent allowed to run `ah browser --profile {name}` can read the \
+         mailbox. Omit --browser-profile to use a throw-away profile instead."
+    )
+}
+
+/// For `--via browser`: the browser preflight, and the visible setup window
+/// on the provider's Forwarding settings, proven visible. Runs before the
+/// mailbox is created; `None` for `--via api`.
+pub async fn open_setup_window(plan: &PlaybookPlan) -> Result<Option<ElectronSetupBrowser>> {
+    let PlaybookAccess::Browser { profile } = &plan.access else {
+        return Ok(None);
+    };
+    if let Some(name) = profile {
+        eprintln!("{}", browser_profile_warning(name));
+    }
+    let target = PlaybookTarget::Production;
+    let browser = ElectronSetupBrowser::open(SetupBrowserOptions {
+        provider: plan.provider,
+        start_url: GmailUiPlaybook::fwdandpop_url(&target),
+        target,
+        profile: profile.clone().map_or(SetupProfile::Throwaway, SetupProfile::Managed),
+        display: SetupDisplay::Operator,
+    })
+    .await
+    .context("open the setup window")?;
+    eprintln!(
+        "Opened the setup window ({}x{}); watch it, and complete sign-in and verification prompts \
+         there.",
+        browser.evidence().width,
+        browser.evidence().height
+    );
+    Ok(Some(browser))
 }
 
 /// Read a secret file, trimmed; the content is never echoed.
@@ -239,20 +324,90 @@ impl OperatorPrompter for TerminalPrompter {
     }
 }
 
-/// Run `plan` for `account`'s new login mailbox `address` and print the
-/// report; an error carries the failure summary (what was left in place).
+/// What a playbook run produced: the `playbook` object of the JSON document
+/// and, on failure, the error `setup` exits with.
+#[derive(Debug)]
+pub struct PlaybookOutcome {
+    /// The report (`"action": "playbook"`) or the failure
+    /// (`"action": "playbook-failed"`).
+    pub value: Value,
+    /// The failure summary (what was left in place), when the run failed.
+    pub error: Option<anyhow::Error>,
+}
+
+/// The `window` object of the JSON document (spec § 4, "JSON output").
+fn window_value(evidence: &VisibilityEvidence) -> Value {
+    json!({ "mode": "visible-managed", "verified": evidence.is_visible() })
+}
+
+/// Run `plan` for `account`'s new login mailbox `address`, in `browser` for
+/// the settings-UI playbook. Human output goes to `out`; with `json` nothing
+/// is written there (progress goes to stderr) and the report is only
+/// returned.
 pub async fn run_playbook(
     plan: &PlaybookPlan,
     client: &LoginMailboxClient,
     account: &str,
     address: &str,
+    browser: Option<&ElectronSetupBrowser>,
     json: bool,
-) -> Result<()> {
+    out: &mut dyn Write,
+) -> PlaybookOutcome {
     let target = PlaybookTarget::Production;
-    let playbook = match &plan.credentials {
+    let failed_before_start = |error: anyhow::Error| PlaybookOutcome {
+        value: json!({
+            "action": "playbook-failed",
+            "provider": plan.provider.id(),
+            "error": "invalid-request",
+            "message": format!("{error:#}"),
+            "applied": Vec::<String>::new(),
+        }),
+        error: Some(error),
+    };
+    let channel = RestLoginMailChannel::new(client.clone(), account);
+    match &plan.access {
+        PlaybookAccess::Browser { .. } => {
+            let Some(browser) = browser else {
+                return failed_before_start(anyhow!("the setup window is not open"));
+            };
+            let playbook = match GmailUiPlaybook::new(plan.provider) {
+                Ok(playbook) => playbook,
+                Err(error) => return failed_before_start(error.into()),
+            };
+            drive_playbook(
+                &playbook,
+                &channel,
+                Some(browser as &dyn SetupBrowser),
+                Some(browser.evidence()),
+                plan,
+                address,
+                target,
+                json,
+                out,
+            )
+            .await
+        }
+        PlaybookAccess::Api(credentials) => {
+            let playbook = match api_playbook(credentials, &target).await {
+                Ok(playbook) => playbook,
+                Err(error) => return failed_before_start(error),
+            };
+            drive_playbook(
+                &playbook, &channel, None, None, plan, address, target, json, out,
+            )
+            .await
+        }
+    }
+}
+
+async fn api_playbook(
+    credentials: &ApiCredentials,
+    target: &PlaybookTarget,
+) -> Result<GmailApiPlaybook> {
+    Ok(match credentials {
         ApiCredentials::GmailAccessToken(path) => {
             let token = read_secret(path, "Gmail access token file")?;
-            GmailApiPlaybook::consumer(GmailApi::new(&target, "me", token)?)
+            GmailApiPlaybook::consumer(GmailApi::new(target, "me", token)?)
         }
         ApiCredentials::WorkspaceServiceAccount { key, user } => {
             let text = read_secret(key, "service-account key file")?;
@@ -261,13 +416,28 @@ pub async fn run_playbook(
                 .delegated_access_token(
                     user,
                     &[SCOPE_SETTINGS_BASIC, SCOPE_SETTINGS_SHARING],
-                    &target,
+                    target,
                 )
                 .await?;
-            GmailApiPlaybook::workspace(GmailApi::new(&target, user, token)?)
+            GmailApiPlaybook::workspace(GmailApi::new(target, user, token)?)
         }
-    };
-    let channel = RestLoginMailChannel::new(client.clone(), account);
+    })
+}
+
+/// Run `playbook` (module documentation); the reusable core of
+/// [`run_playbook`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn drive_playbook(
+    playbook: &dyn Playbook,
+    channel: &dyn LoginMailChannel,
+    browser: Option<&dyn SetupBrowser>,
+    evidence: Option<&VisibilityEvidence>,
+    plan: &PlaybookPlan,
+    address: &str,
+    target: PlaybookTarget,
+    json: bool,
+    out: &mut dyn Write,
+) -> PlaybookOutcome {
     let cancel = SetupCancel::new();
     let on_interrupt = {
         let cancel = cancel.clone();
@@ -277,7 +447,6 @@ pub async fn run_playbook(
             }
         })
     };
-    let prompter = TerminalPrompter;
     let config = RunnerConfig {
         step_up_timeout: plan.step_up_timeout,
         ..RunnerConfig::default()
@@ -287,41 +456,71 @@ pub async fn run_playbook(
         sender_domains: plan.sender_domains.clone(),
         target,
     };
-    if !json {
-        println!(
-            "Configuring {} forwarding of {} mail with the shipped playbook…",
-            plan.provider,
-            plan.sender_domains.join(", ")
-        );
+    let progress = format!(
+        "Configuring {} forwarding of {} mail with the shipped playbook…",
+        plan.provider,
+        plan.sender_domains.join(", ")
+    );
+    if json {
+        eprintln!("{progress}");
+    } else {
+        let _ = writeln!(out, "{progress}");
     }
-    let outcome = PlaybookRunner::new(&channel, &prompter)?
-        .with_cancel(cancel)
-        .with_config(config)
-        .run(&playbook, &request)
-        .await;
+    let prompter = TerminalPrompter;
+    let runner = match PlaybookRunner::new(channel, &prompter) {
+        Ok(runner) => runner.with_cancel(cancel).with_config(config),
+        Err(error) => {
+            on_interrupt.abort();
+            return PlaybookOutcome {
+                value: json!({
+                    "action": "playbook-failed",
+                    "provider": plan.provider.id(),
+                    "error": error.code(),
+                    "message": error.to_string(),
+                    "applied": Vec::<String>::new(),
+                }),
+                error: Some(error.into()),
+            };
+        }
+    };
+    let runner = match browser {
+        Some(browser) => runner.with_browser(browser),
+        None => runner,
+    };
+    let outcome = runner.run(playbook, &request).await;
     on_interrupt.abort();
     match outcome {
-        Ok(report) => print_report(&report, json),
-        Err(failure) => {
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&json!({
-                        "action": "playbook-failed",
-                        "provider": failure.provider.id(),
-                        "error": failure.error.code(),
-                        "message": failure.error.to_string(),
-                        "applied": failure.applied.iter().map(|c| c.code()).collect::<Vec<_>>(),
-                    }))?
-                );
+        Ok(report) => {
+            let mut value = report_value(&report);
+            if let Some(evidence) = evidence {
+                value["window"] = window_value(evidence);
             }
-            Err(anyhow!("{}", failure.summary()))
+            if !json {
+                write_report_human(&report, out);
+            }
+            PlaybookOutcome { value, error: None }
+        }
+        Err(failure) => {
+            let mut value = json!({
+                "action": "playbook-failed",
+                "provider": failure.provider.id(),
+                "error": failure.error.code(),
+                "message": failure.error.to_string(),
+                "applied": failure.applied.iter().map(|c| c.code()).collect::<Vec<_>>(),
+            });
+            if let Some(evidence) = evidence {
+                value["window"] = window_value(evidence);
+            }
+            PlaybookOutcome {
+                value,
+                error: Some(anyhow!("{}", failure.summary())),
+            }
         }
     }
 }
 
-fn print_report(report: &SetupReport, json: bool) -> Result<()> {
-    let steps: Vec<_> = report
+fn steps_of(report: &SetupReport) -> Vec<(&'static str, &'static str, String)> {
+    report
         .transcript
         .iter()
         .map(|r| {
@@ -332,44 +531,177 @@ fn print_report(report: &SetupReport, json: bool) -> Result<()> {
             };
             (r.step, r.kind.as_str(), outcome)
         })
-        .collect();
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "action": "playbook",
-                "provider": report.provider.id(),
-                "applied": report.applied.iter().map(|c| c.code()).collect::<Vec<_>>(),
-                "steps": steps.iter().map(|(s, k, o)| json!({"step": s, "kind": k, "outcome": o})).collect::<Vec<_>>(),
-                "scope": {
-                    "scopedFilters": report.scope.scoped_filters,
-                    "globalForwardingElsewhere": report.scope.global_forwarding_elsewhere,
-                    "deliveryProbed": report.scope.delivery_probed,
-                },
-            }))?
-        );
-        return Ok(());
+        .collect()
+}
+
+/// The `playbook` object of a successful run.
+fn report_value(report: &SetupReport) -> Value {
+    json!({
+        "action": "playbook",
+        "provider": report.provider.id(),
+        "applied": report.applied.iter().map(|c| c.code()).collect::<Vec<_>>(),
+        "steps": steps_of(report)
+            .iter()
+            .map(|(s, k, o)| json!({"step": s, "kind": k, "outcome": o}))
+            .collect::<Vec<_>>(),
+        "scope": {
+            "scopedFilters": report.scope.scoped_filters,
+            "globalForwardingElsewhere": report.scope.global_forwarding_elsewhere,
+            "deliveryProbed": report.scope.delivery_probed,
+        },
+    })
+}
+
+fn write_report_human(report: &SetupReport, out: &mut dyn Write) {
+    for (step, kind, outcome) in &steps_of(report) {
+        let _ = writeln!(out, "  {step} ({kind}): {outcome}");
     }
-    for (step, kind, outcome) in &steps {
-        println!("  {step} ({kind}): {outcome}");
-    }
-    println!(
+    let _ = writeln!(
+        out,
         "Verified: {} sender-scoped filter(s) forward to the login address; global forwarding \
          does not.",
         report.scope.scoped_filters
     );
     if report.scope.global_forwarding_elsewhere {
-        println!(
+        let _ = writeln!(
+            out,
             "Note: forwarding of all mail to another address of yours is on; it was left as you \
              configured it."
         );
     }
-    Ok(())
+}
+
+/// The one JSON document of `setup --json` (spec § 4, "JSON output"): the
+/// address fields, plus the `playbook` object for `--mode playbook`.
+pub fn setup_document(address: Value, playbook: Option<Value>) -> Value {
+    let mut document = address;
+    if let Some(playbook) = playbook {
+        document["playbook"] = playbook;
+    }
+    document
+}
+
+/// Close the setup window after a run (module documentation): at once on
+/// success or without a terminal; after a failure at a terminal, once the
+/// operator closes it, presses Enter or Ctrl-C, or `limit` elapses.
+pub async fn finish_setup_window(
+    browser: ElectronSetupBrowser,
+    failed: bool,
+    limit: Duration,
+    json: bool,
+) {
+    let interactive = std::io::stdin().is_terminal();
+    finish_setup_window_with(browser, failed, limit, json, interactive, enter_pressed()).await;
+}
+
+/// Why [`finish_setup_window_with`] closed the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowFinish {
+    /// At once: the run succeeded, or there is no terminal to wait at.
+    Immediately,
+    /// The operator closed the window.
+    OperatorClosed,
+    /// The operator pressed Enter.
+    Enter,
+    /// The operator pressed Ctrl-C.
+    Interrupted,
+    /// The step-up timeout elapsed.
+    TimedOut,
+}
+
+/// Resolves when the operator presses Enter (or stdin ends).
+///
+/// The read runs on a plain thread, not on tokio's blocking pool: dropping a
+/// runtime waits for its running blocking tasks, so a `read_line` the operator
+/// never answers (they closed the window instead) would keep `ah` from
+/// exiting. A detached thread ends with the process.
+async fn enter_pressed() {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new().name("setup-window-enter".into()).spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let _ = sender.send(());
+    });
+    match spawned {
+        Ok(_) => {
+            let _ = receiver.await;
+        }
+        // Without the reader, only closing the window, Ctrl-C or the
+        // timeout end the wait.
+        Err(_) => std::future::pending::<()>().await,
+    }
+}
+
+/// [`finish_setup_window`] with the terminal check and the Enter key
+/// injected (`interactive`, `enter`), so the stay-open path can be tested.
+/// `enter` is polled only while the window stays open.
+pub(crate) async fn finish_setup_window_with(
+    browser: ElectronSetupBrowser,
+    failed: bool,
+    limit: Duration,
+    json: bool,
+    interactive: bool,
+    enter: impl std::future::Future<Output = ()>,
+) -> WindowFinish {
+    let mut finish = WindowFinish::Immediately;
+    if failed && interactive && !browser.is_closed() {
+        eprintln!("The setup window stays open; close it or press Enter to finish.");
+        finish = tokio::select! {
+            closed = browser.wait_closed(limit) => {
+                if closed { WindowFinish::OperatorClosed } else { WindowFinish::TimedOut }
+            }
+            _ = enter => WindowFinish::Enter,
+            _ = tokio::signal::ctrl_c() => WindowFinish::Interrupted,
+        };
+    }
+    let was_open = !browser.is_closed();
+    let outcome = browser.close().await;
+    if was_open {
+        let notice = "Closed the setup window.";
+        if json {
+            eprintln!("{notice}");
+        } else {
+            println!("{notice}");
+        }
+    }
+    if let Some(warning) = outcome.cleanup_warning {
+        eprintln!("Warning: {warning}");
+    }
+    finish
 }
 
 #[cfg(test)]
 mod tests {
+    //! # Fakes, and why each is justified
+    //!
+    //! * **The playbook** in `test_setup_playbook_json_is_one_document` is
+    //!   [`ApiStub`], a two-step API playbook whose state and outcome the test
+    //!   scripts: the test is about what `setup` prints, and the real
+    //!   playbooks are covered against the hermetic mocks elsewhere
+    //!   (`ah-credentials/tests/forwarding_playbooks_m23.rs`,
+    //!   `tests/forwarding_setup_browser_m23.rs`).
+    //! * **The login mailbox** is [`NoMailbox`]: the stub triggers no
+    //!   confirmation, so the runner never opens a login, and any use fails.
+    //! * **The automation host** in
+    //!   `test_setup_window_stays_open_after_a_failure_at_a_terminal` is
+    //!   [`WindowHost`], which answers the setup calls and reports the window
+    //!   closed when the test says the operator closed it. The test is about
+    //!   when `setup` closes the window (the terminal, Enter, Ctrl-C and the
+    //!   timeout), which needs no real browser; the host's own window-closed
+    //!   report is tested with a real browser in
+    //!   `tests/forwarding_setup_browser_m23.rs`. The terminal and the Enter
+    //!   key are injected for the same reason: a test has no operator.
+
     use super::*;
+    use ah_credentials::email_link::ResolvedLink;
+    use ah_credentials::forwarding_setup::{
+        AppliedChange, ForwardingAddress, ForwardingFilter, ForwardingState, GlobalForwarding,
+        PlaybookError, RunContext, StepKind, StepSpec,
+    };
+    use ah_credentials::login_mail_channel::{LoginMailChannelError, PendingLogin};
+    use uuid::Uuid;
+
+    const INBOUND: &str = "owner.login-fixturetoken@mail.example.test";
 
     fn options(provider: ProviderArg, via: ViaArg) -> PlaybookOptions {
         PlaybookOptions {
@@ -390,10 +722,28 @@ mod tests {
             let error = plan_playbook(&options(provider, ViaArg::Api)).unwrap_err().to_string();
             assert!(error.contains("not implemented yet"), "{error}");
         }
-        let error = plan_playbook(&options(ProviderArg::Gmail, ViaArg::Browser))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("visible-window browser backend"), "{error}");
+        // The settings-UI path is planned (part A2), in a throw-away profile
+        // unless --browser-profile names one.
+        let plan = plan_playbook(&options(ProviderArg::Gmail, ViaArg::Browser)).expect("browser");
+        assert!(matches!(
+            plan.access,
+            PlaybookAccess::Browser { profile: None }
+        ));
+        let mut named = options(ProviderArg::GoogleWorkspace, ViaArg::Browser);
+        named.browser_profile = Some("work-mail".into());
+        assert!(matches!(
+            plan_playbook(&named).unwrap().access,
+            PlaybookAccess::Browser { profile: Some(ref p) } if p == "work-mail"
+        ));
+        // API options with --via browser, and --browser-profile with --via
+        // api, are refused.
+        let mut mixed = options(ProviderArg::Gmail, ViaArg::Browser);
+        mixed.gmail_access_token_file = Some(PathBuf::from("/nonexistent/token"));
+        assert!(plan_playbook(&mixed).unwrap_err().to_string().contains("--via api"));
+        let mut mixed = options(ProviderArg::Gmail, ViaArg::Api);
+        mixed.gmail_access_token_file = Some(PathBuf::from("/nonexistent/token"));
+        mixed.browser_profile = Some("work-mail".into());
+        assert!(plan_playbook(&mixed).unwrap_err().to_string().contains("--via browser only"));
         assert!(
             plan_playbook(&options(ProviderArg::Gmail, ViaArg::Api)).is_err(),
             "token needed"
@@ -430,5 +780,437 @@ mod tests {
             plan_playbook(&workspace).unwrap().provider,
             MailProvider::GoogleWorkspace
         );
+        assert!(browser_profile_warning("work-mail").contains("ah credentials push"));
+    }
+
+    /// The login mailbox stand-in (module header).
+    struct NoMailbox;
+
+    #[async_trait::async_trait]
+    impl LoginMailChannel for NoMailbox {
+        async fn open(
+            &self,
+            _profile: &str,
+            _ttl: Option<Duration>,
+        ) -> std::result::Result<PendingLogin, LoginMailChannelError> {
+            Err(LoginMailChannelError::NoMailbox)
+        }
+        async fn take(
+            &self,
+            _nonce: Uuid,
+        ) -> std::result::Result<Option<ResolvedLink>, LoginMailChannelError> {
+            Err(LoginMailChannelError::NoMailbox)
+        }
+        async fn close(&self, _nonce: Uuid) -> std::result::Result<bool, LoginMailChannelError> {
+            Ok(false)
+        }
+    }
+
+    /// The scripted playbook (module header): it creates the scoped filter,
+    /// then either passes the gate or fails its second step.
+    struct ApiStub {
+        fail: bool,
+        filter_created: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Playbook for ApiStub {
+        fn provider(&self) -> MailProvider {
+            MailProvider::ConsumerGmail
+        }
+        fn uses_browser(&self) -> bool {
+            false
+        }
+        fn steps(&self) -> Vec<StepSpec> {
+            vec![
+                StepSpec::new("create-sender-filter", StepKind::Api, "create the filter"),
+                StepSpec::new("second", StepKind::Api, "a second step"),
+                StepSpec::new("verify-scope", StepKind::Verify, "verify"),
+            ]
+        }
+        async fn observe(
+            &self,
+            _cx: &RunContext<'_>,
+        ) -> std::result::Result<ForwardingState, PlaybookError> {
+            let mut filters = Vec::new();
+            if self.filter_created.load(std::sync::atomic::Ordering::SeqCst) {
+                filters.push(ForwardingFilter {
+                    from: Some("mail.anthropic.com".into()),
+                    forward_to: Some(INBOUND.into()),
+                });
+            }
+            Ok(ForwardingState {
+                addresses: vec![ForwardingAddress {
+                    email: INBOUND.into(),
+                    confirmed: true,
+                }],
+                global: GlobalForwarding::Disabled,
+                filters,
+            })
+        }
+        fn satisfied(&self, step: &StepSpec, _: &ForwardingState, _: &RunContext<'_>) -> bool {
+            step.id == "second" && !self.fail
+        }
+        async fn run_step(
+            &self,
+            step: &StepSpec,
+            _: &ForwardingState,
+            _: &RunContext<'_>,
+        ) -> std::result::Result<Vec<AppliedChange>, PlaybookError> {
+            match step.id {
+                "create-sender-filter" => {
+                    self.filter_created.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(vec![AppliedChange::SenderFilterCreated])
+                }
+                _ => Err(PlaybookError::Api("the provider answered 500".into())),
+            }
+        }
+    }
+
+    fn plan() -> PlaybookPlan {
+        PlaybookPlan {
+            provider: MailProvider::ConsumerGmail,
+            access: PlaybookAccess::Api(ApiCredentials::GmailAccessToken(PathBuf::from(
+                "/nonexistent",
+            ))),
+            sender_domains: vec!["mail.anthropic.com".into()],
+            step_up_timeout: Duration::from_secs(30),
+        }
+    }
+
+    fn address() -> Value {
+        json!({
+            "action": "set up",
+            "account": "mailbox-fixture",
+            "slug": "owner",
+            "address": INBOUND,
+            "registeredAt": "2026-10-20T00:00:00Z",
+        })
+    }
+
+    /// Every JSON value in `bytes`.
+    fn documents(bytes: &[u8]) -> Vec<Value> {
+        serde_json::Deserializer::from_slice(bytes)
+            .into_iter::<Value>()
+            .collect::<std::result::Result<_, _>>()
+            .expect("stdout is JSON")
+    }
+
+    /// CM5 part A2: `setup --mode playbook --json` writes exactly one JSON
+    /// document, on success and on failure; `--mode manual --json` is one
+    /// document without `playbook`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_setup_playbook_json_is_one_document() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-cli-test_setup_playbook_json_is_one_document-{}.log",
+            std::process::id()
+        ));
+        let mut test_log = String::new();
+        let target = PlaybookTarget::hermetic("http://127.0.0.1:9").unwrap();
+        for fail in [false, true] {
+            let playbook = ApiStub {
+                fail,
+                filter_created: Default::default(),
+            };
+            // Human output would go to stdout; with --json nothing does.
+            let mut human = Vec::new();
+            let outcome = drive_playbook(
+                &playbook,
+                &NoMailbox,
+                None,
+                None,
+                &plan(),
+                INBOUND,
+                target.clone(),
+                true,
+                &mut human,
+            )
+            .await;
+            assert!(human.is_empty(), "--json writes no human output to stdout");
+            assert_eq!(outcome.error.is_some(), fail);
+            let mut stdout = Vec::new();
+            writeln!(
+                stdout,
+                "{}",
+                serde_json::to_string_pretty(&setup_document(address(), Some(outcome.value)))
+                    .unwrap()
+            )
+            .unwrap();
+            let docs = documents(&stdout);
+            test_log.push_str(&format!("fail={fail}: {} document(s)\n", docs.len()));
+            assert_eq!(docs.len(), 1, "exactly one document (fail={fail})");
+            let doc = &docs[0];
+            assert_eq!(doc["address"], INBOUND);
+            assert_eq!(doc["action"], "set up");
+            if fail {
+                assert_eq!(doc["playbook"]["action"], "playbook-failed");
+                assert_eq!(doc["playbook"]["error"], "provider-api");
+                assert_eq!(doc["playbook"]["applied"], json!(["sender-filter-created"]));
+            } else {
+                assert_eq!(doc["playbook"]["action"], "playbook");
+                assert_eq!(doc["playbook"]["scope"]["scopedFilters"], 1);
+                assert!(
+                    doc["playbook"].get("window").is_none(),
+                    "no window for an API run"
+                );
+            }
+
+            // Without --json the report is human text on stdout.
+            let playbook = ApiStub {
+                fail,
+                filter_created: Default::default(),
+            };
+            let mut human = Vec::new();
+            let _ = drive_playbook(
+                &playbook,
+                &NoMailbox,
+                None,
+                None,
+                &plan(),
+                INBOUND,
+                target.clone(),
+                false,
+                &mut human,
+            )
+            .await;
+            let text = String::from_utf8(human).unwrap();
+            assert!(text.starts_with("Configuring Gmail forwarding"), "{text}");
+        }
+
+        // A browser run carries the window evidence.
+        let evidence = VisibilityEvidence {
+            headed: true,
+            window_state: "normal".into(),
+            width: 1280,
+            height: 900,
+            visibility_state: "visible".into(),
+            restore_attempted: false,
+        };
+        assert_eq!(
+            window_value(&evidence),
+            json!({ "mode": "visible-managed", "verified": true })
+        );
+
+        // --mode manual --json: one document, no playbook.
+        let mut stdout = Vec::new();
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&setup_document(address(), None)).unwrap()
+        )
+        .unwrap();
+        let docs = documents(&stdout);
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].get("playbook").is_none());
+        std::fs::write(&log_path, test_log).expect("write the test log");
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    //! The fakes of `test_setup_window_stays_open_after_a_failure_at_a_terminal`
+    //! are justified in the header of the `tests` module above.
+
+    use super::*;
+    use crate::cloud_coding::SetupRpcReply;
+    use crate::credentials::setup_browser::{ProfileHandle, SetupBrowserTransport};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const SESSION: &str = "setup-window-fixture";
+
+    /// The automation-host stand-in (header of the `tests` module).
+    struct WindowHost {
+        calls: Arc<Mutex<Vec<String>>>,
+        /// Set when the "operator" closed the window: the next reply carries
+        /// the host's `setupBrowserClosed` notification.
+        operator_closed: Arc<AtomicBool>,
+        shut_down: Arc<AtomicBool>,
+    }
+
+    impl SetupBrowserTransport for WindowHost {
+        fn call(
+            &mut self,
+            method: &str,
+            params: Value,
+            _timeout: Duration,
+        ) -> Result<SetupRpcReply> {
+            let action = params.get("action").and_then(Value::as_str).unwrap_or_default();
+            self.calls.lock().unwrap().push(format!("{method}:{action}"));
+            let result = match (method, action) {
+                ("setupBrowserOpen", _) => json!({
+                    "sessionId": SESSION,
+                    "evidence": {
+                        "headed": true, "windowState": "normal", "width": 1280,
+                        "height": 900, "visibilityState": "visible", "restoreAttempted": false,
+                    },
+                }),
+                ("setupBrowserAct", "snapshot") => {
+                    json!({ "url": "http://127.0.0.1:9/gmail/settings/fwdandpop", "headings": [] })
+                }
+                _ => json!({}),
+            };
+            let closed_sessions = if self.operator_closed.load(Ordering::SeqCst) {
+                vec![SESSION.to_string()]
+            } else {
+                Vec::new()
+            };
+            Ok(SetupRpcReply {
+                result,
+                closed_sessions,
+            })
+        }
+
+        fn shutdown(&mut self) {
+            self.shut_down.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct Window {
+        browser: ElectronSetupBrowser,
+        calls: Arc<Mutex<Vec<String>>>,
+        operator_closed: Arc<AtomicBool>,
+        shut_down: Arc<AtomicBool>,
+        root: PathBuf,
+        _parent: tempfile::TempDir,
+    }
+
+    /// A window on a hermetic target, with a real throw-away profile root.
+    fn window() -> Window {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let root = parent.path().join("profile");
+        std::fs::create_dir_all(root.join("browser")).expect("profile root");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let operator_closed = Arc::new(AtomicBool::new(false));
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let host = WindowHost {
+            calls: Arc::clone(&calls),
+            operator_closed: Arc::clone(&operator_closed),
+            shut_down: Arc::clone(&shut_down),
+        };
+        let browser = ElectronSetupBrowser::open_with(
+            Box::new(host),
+            json!({}),
+            &PlaybookTarget::hermetic("http://127.0.0.1:9").unwrap(),
+            None,
+            Some(ProfileHandle::Throwaway { root: root.clone() }),
+        )
+        .expect("the window opens");
+        Window {
+            browser,
+            calls,
+            operator_closed,
+            shut_down,
+            root,
+            _parent: parent,
+        }
+    }
+
+    /// CM5 part A2 (spec § 4, "Lifecycle"): after a failure at a terminal the
+    /// window stays open until the operator closes it, presses Enter or
+    /// Ctrl-C, or the step-up timeout elapses; on success, or without a
+    /// terminal, it closes at once. Every way out stops the host and deletes
+    /// the throw-away profile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_setup_window_stays_open_after_a_failure_at_a_terminal() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-cli-test_setup_window_stays_open_after_a_failure_at_a_terminal-{}.log",
+            std::process::id()
+        ));
+        let mut test_log = String::new();
+        let long = Duration::from_secs(60);
+        let never = std::future::pending::<()>;
+
+        for (case, failed, interactive) in [
+            ("success at a terminal", false, true),
+            ("failure without a terminal", true, false),
+        ] {
+            let w = window();
+            let started = std::time::Instant::now();
+            let finish =
+                finish_setup_window_with(w.browser, failed, long, true, interactive, never()).await;
+            test_log.push_str(&format!("{case}: {finish:?} in {:?}\n", started.elapsed()));
+            assert_eq!(finish, WindowFinish::Immediately, "{case}");
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{case}: no wait"
+            );
+            assert!(
+                w.calls.lock().unwrap().contains(&"setupBrowserClose:".to_string()),
+                "{case}: the window is closed"
+            );
+            assert!(
+                w.shut_down.load(Ordering::SeqCst),
+                "{case}: the host is stopped"
+            );
+            assert!(
+                !w.root.exists(),
+                "{case}: the throw-away profile is deleted"
+            );
+        }
+
+        // A failure at a terminal: Enter ends the wait.
+        let w = window();
+        let finish = finish_setup_window_with(w.browser, true, long, true, true, async {}).await;
+        test_log.push_str(&format!("enter: {finish:?}\n"));
+        assert_eq!(finish, WindowFinish::Enter);
+        assert!(w.calls.lock().unwrap().contains(&"setupBrowserClose:".to_string()));
+        assert!(!w.root.exists());
+
+        // The operator closes the window while setup waits: setup notices
+        // (the host's notification), does not close it again, and cleans up.
+        let w = window();
+        let closer = {
+            let operator_closed = Arc::clone(&w.operator_closed);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                operator_closed.store(true, Ordering::SeqCst);
+            })
+        };
+        let started = std::time::Instant::now();
+        let finish = finish_setup_window_with(w.browser, true, long, true, true, never()).await;
+        closer.await.unwrap();
+        test_log.push_str(&format!(
+            "operator closed: {finish:?} in {:?}\n",
+            started.elapsed()
+        ));
+        assert_eq!(finish, WindowFinish::OperatorClosed);
+        assert!(
+            started.elapsed() >= Duration::from_millis(1500),
+            "it waited"
+        );
+        let calls = w.calls.lock().unwrap().clone();
+        assert!(
+            calls.contains(&"setupBrowserAct:snapshot".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            !calls.contains(&"setupBrowserClose:".to_string()),
+            "{calls:?}"
+        );
+        assert!(w.shut_down.load(Ordering::SeqCst));
+        assert!(!w.root.exists());
+
+        // Nobody answers: the step-up timeout ends the wait.
+        let w = window();
+        let started = std::time::Instant::now();
+        let finish = finish_setup_window_with(
+            w.browser,
+            true,
+            Duration::from_millis(1500),
+            true,
+            true,
+            never(),
+        )
+        .await;
+        test_log.push_str(&format!(
+            "timed out: {finish:?} in {:?}\n",
+            started.elapsed()
+        ));
+        assert_eq!(finish, WindowFinish::TimedOut);
+        assert!(started.elapsed() >= Duration::from_millis(1500));
+        assert!(w.calls.lock().unwrap().contains(&"setupBrowserClose:".to_string()));
+        assert!(!w.root.exists());
+        std::fs::write(&log_path, test_log).expect("write the test log");
     }
 }

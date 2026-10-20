@@ -34,6 +34,10 @@ pub enum StepUpKind {
     EmailedCode,
     /// A challenge whose kind the page does not reveal.
     Unknown,
+    /// The provider's sign-in page: the window's profile is not signed in
+    /// (a throw-away profile always starts here). The operator signs in in
+    /// the window.
+    SignIn,
 }
 
 impl StepUpKind {
@@ -44,6 +48,7 @@ impl StepUpKind {
             Self::Passkey => "passkey",
             Self::DevicePrompt => "device-prompt",
             Self::EmailedCode => "emailed-code",
+            Self::SignIn => "sign-in",
             Self::Unknown => "unknown",
         }
     }
@@ -54,6 +59,7 @@ impl StepUpKind {
             Self::Passkey => "confirm with your passkey or security key",
             Self::DevicePrompt => "approve the prompt on your phone",
             Self::EmailedCode => "enter the code the provider sent you",
+            Self::SignIn => "sign in to the mailbox whose forwarding you are setting up",
             Self::Unknown => "complete the verification",
         }
     }
@@ -73,7 +79,9 @@ pub enum StepUpDetector {
         /// The kind it signals.
         kind: StepUpKind,
     },
-    /// The page's visible text contains `marker`.
+    /// One of the page's headings contains `marker`. Only headings are
+    /// matched: the production backend reports the URL and the headings of
+    /// the active page, never its full text.
     Marker {
         /// The marker text.
         marker: &'static str,
@@ -112,7 +120,9 @@ impl StepUpDetector {
                 };
                 (host_ok && url.path().starts_with(path_prefix)).then_some(*kind)
             }
-            Self::Marker { marker, kind } => page.visible_text().contains(marker).then_some(*kind),
+            Self::Marker { marker, kind } => {
+                page.headings.iter().any(|h| h.contains(marker)).then_some(*kind)
+            }
         }
     }
 }
@@ -143,11 +153,18 @@ pub struct StepUpPrompt {
 impl StepUpPrompt {
     /// The prompt for `kind` during `step`.
     pub fn new(provider: MailProvider, kind: StepUpKind, step: &'static str) -> Self {
-        let instructions = format!(
-            "{provider} is asking you to confirm it's you in the browser window: {}. Complete \
-             the prompt there; setup continues by itself when it clears.",
-            kind.instruction()
-        );
+        let instructions = match kind {
+            StepUpKind::SignIn => format!(
+                "{provider} needs you to sign in in the browser window: {}. Setup continues \
+                 by itself once you are signed in.",
+                kind.instruction()
+            ),
+            _ => format!(
+                "{provider} is asking you to confirm it's you in the browser window: {}. Complete \
+                 the prompt there; setup continues by itself when it clears.",
+                kind.instruction()
+            ),
+        };
         Self {
             provider,
             kind,
@@ -208,10 +225,14 @@ impl SetupCancel {
 mod tests {
     use super::*;
 
-    fn page(url: &str, html: &str) -> PageSnapshot {
+    fn page(url: &str, heading: &str) -> PageSnapshot {
         PageSnapshot {
             url: url.to_string(),
-            html: html.to_string(),
+            headings: if heading.is_empty() {
+                Vec::new()
+            } else {
+                vec![heading.to_string()]
+            },
         }
     }
 
@@ -232,7 +253,7 @@ mod tests {
                 gmail,
                 &page(
                     "https://mail.google.com/mail/u/0/",
-                    "<h1>Verify it\u{2019}s you</h1>"
+                    "Verify it\u{2019}s you"
                 ),
                 &production
             ),
@@ -243,7 +264,7 @@ mod tests {
                 gmail,
                 &page(
                     "https://mail.google.com/mail/u/0/#settings/fwdandpop",
-                    "<h1>Settings</h1>"
+                    "Settings"
                 ),
                 &production
             ),
@@ -267,6 +288,30 @@ mod tests {
             ),
             Some(StepUpKind::Password)
         );
+        // Google's sign-in pages are a `sign-in` step-up.
+        for url in [
+            "https://accounts.google.com/v3/signin/identifier?continue=x",
+            "https://accounts.google.com/ServiceLogin?service=mail",
+            "https://accounts.google.com/AccountChooser",
+        ] {
+            assert_eq!(
+                detect_step_up(gmail, &page(url, ""), &production),
+                Some(StepUpKind::SignIn),
+                "{url}"
+            );
+        }
+        // A marker in the body text but not in a heading does not match.
+        assert_eq!(
+            detect_step_up(
+                gmail,
+                &page("https://mail.google.com/mail/u/0/", "Inbox"),
+                &production
+            ),
+            None
+        );
+        let sign_in = StepUpPrompt::new(gmail, StepUpKind::SignIn, "observe");
+        assert!(sign_in.instructions.contains("browser window"));
+        assert!(sign_in.instructions.contains("sign in"));
     }
 
     #[test]

@@ -29,6 +29,7 @@
 //! token.
 
 pub mod browser;
+pub mod dom;
 pub mod gmail;
 pub mod gmail_api;
 pub mod html;
@@ -39,8 +40,10 @@ pub mod session;
 pub mod step_up;
 pub mod target;
 
-pub use browser::{BrowserError, PageSnapshot, SetupBrowser};
-pub use gmail::GmailUiPlaybook;
+pub use browser::{
+    BrowserError, ElementInfo, ElementOption, PageSnapshot, SetupBrowser, VisibilityEvidence,
+};
+pub use gmail::{GmailUiLocators, GmailUiPlaybook, parse_gmail_filter_row};
 pub use gmail_api::{GmailApi, GmailApiPlaybook, ServiceAccountKey};
 pub use html::Locator;
 pub use provider::MailProvider;
@@ -73,12 +76,24 @@ pub enum PlaybookError {
          runs in a window the operator can see"
     )]
     HiddenWindowRefused,
+    /// The browser could not prove that its window is visible (minimized,
+    /// too small, or the page reports itself hidden), even after one restore
+    /// attempt.
+    #[error("the setup window is not visible: {0}")]
+    WindowNotVisible(String),
+    /// There is no display the operator can see: no `WAYLAND_DISPLAY` /
+    /// `DISPLAY`, or only Agent Harbor's own nested compositor.
+    #[error("no display the operator can see: {0}")]
+    NoVisibleDisplay(String),
+    /// The operator closed the setup window (or the browser exited).
+    #[error("the setup window was closed")]
+    WindowClosed,
     /// The playbook drives a settings UI and no browser was supplied.
     #[error("this playbook drives the provider's settings UI and needs a visible browser")]
     BrowserRequired,
     /// A browser action failed.
     #[error("browser: {0}")]
-    Browser(#[from] BrowserError),
+    Browser(BrowserError),
     /// A step-up challenge appeared (the runner pauses on it; it escapes a
     /// run only if a playbook raises it outside the runner).
     #[error("the provider asked for a step-up ({})", .0.as_str())]
@@ -145,6 +160,9 @@ impl PlaybookError {
             Self::InvalidTarget(_) => "invalid-target",
             Self::HiddenWindowRefused => "hidden-window-refused",
             Self::BrowserRequired => "browser-required",
+            Self::WindowNotVisible(_) => "window-not-visible",
+            Self::NoVisibleDisplay(_) => "no-visible-display",
+            Self::WindowClosed => "window-closed",
             Self::Browser(_) => "browser",
             Self::StepUpDetected(_) => "step-up-detected",
             Self::StepUpTimedOut(_) => "step-up-timed-out",
@@ -163,6 +181,17 @@ impl PlaybookError {
             Self::ScopeViolations(_) => "scope-violation",
             Self::Invalid(_) => "invalid-request",
             Self::NotImplemented(_) => "not-implemented",
+        }
+    }
+}
+
+impl From<BrowserError> for PlaybookError {
+    /// A closed window ends the run like a cancellation, with its own code;
+    /// every other browser failure is reported as one.
+    fn from(error: BrowserError) -> Self {
+        match error {
+            BrowserError::WindowClosed => Self::WindowClosed,
+            other => Self::Browser(other),
         }
     }
 }

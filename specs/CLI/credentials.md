@@ -356,6 +356,10 @@ DESCRIPTION
 
 ```text
 ah credentials email-forwarding setup <ACCOUNT> --mode manual [--slug <SLUG>] [--server <NAME|URL>]
+ah credentials email-forwarding setup <ACCOUNT> --mode playbook --provider <PROVIDER>
+    [--via <browser|api>] [--sender-profile <NAME>]... [--browser-profile <NAME>]
+    [--gmail-access-token-file <FILE>] [--service-account-key <FILE> --workspace-user <EMAIL>]
+    [--step-up-timeout-seconds <N>] [--slug <SLUG>] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding status [<ACCOUNT>] [--server <NAME|URL>]
 ah credentials email-forwarding rotate <ACCOUNT> [--server <NAME|URL>]
 ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
@@ -377,6 +381,29 @@ DESCRIPTION
            shipped playbook (options and status in Email-Login-Link-Forwarding.md § 4, "Tier-1
            Playbook Contract"). `--mode auto` and `--mode agent-interactive` exit non-zero with
            "not implemented yet (CM5)".
+           --via api      The provider's settings API (Gmail API; Workspace delegation).
+           --via browser  The default. The settings UI in a visible browser window: a headed
+                          Chromium-family browser (Google Chrome preferred) on the operator's
+                          display, which the operator watches and in which they complete
+                          sign-in and step-up prompts. There is no option that hides it. The
+                          window opens, and must prove it is visible, before the mailbox is
+                          created. On success it closes; on a failure at a terminal it stays open
+                          until the operator closes it or presses Enter. Without a display the
+                          operator can see (only Agent Harbor's nested compositor, or none),
+                          setup refuses before anything is created (M23 part A2;
+                          Email-Login-Link-Forwarding.md § 4, "Visible-window browser backend").
+           --browser-profile <NAME>
+                          `--via browser` only. Drive the web-mail in the existing Agent Browser
+                          Profile <NAME> (its managed Chromium directory) and keep the session
+                          there; `setup` warns that `ah credentials push` seals that session into
+                          the vault and syncs it to the operator's other devices. Without it the
+                          window uses a throw-away profile, deleted when the window closes; the
+                          operator signs in to the web-mail in the window. Never creates a
+                          profile, never imports or exports cookies, and refuses a profile that
+                          `ah browser` holds.
+           --json         One JSON document: the address fields plus a `playbook` object (the
+                          report, or `playbook-failed` with the applied changes). Prompts and
+                          progress go to stderr.
   status   Metadata only (slug, registered and rotated times, the open pending login).
   rotate   Registers a fresh address, unregisters the old one and closes any open pending login;
            prints the new address once.
@@ -445,8 +472,11 @@ DESCRIPTION
   ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](../Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)).
   ✓ The first slice (Inbound Email M3B) — `setup --mode manual`, `status`, `rotate`, `revoke`
   and `receive`, plus revocation by `ah credentials remove` — is implemented; see
-  [ah credentials email-forwarding](#ah-credentials-email-forwarding). The automated modes,
-  `--all-claude` and `--browser-profile` remain planned
+  [ah credentials email-forwarding](#ah-credentials-email-forwarding). `--mode playbook` with
+  `--via api` (M23 part A) and `--via browser` with `--browser-profile` (M23 part A2) for Gmail
+  and Google Workspace are implemented, tested against hermetic mocks; the M23 live verification
+  against a real account is pending. `--mode auto`, `--mode agent-interactive` and
+  `--all-claude` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`

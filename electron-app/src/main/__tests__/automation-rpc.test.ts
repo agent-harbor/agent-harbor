@@ -184,6 +184,8 @@ interface AutomationRpcTestState {
   executeJavaScriptCalls: string[];
   textProbeResults: boolean[];
   launchPersistentContextCalls: unknown[][];
+  // When set, the Playwright mock launches this fake browser (forwarding-setup tests).
+  setupLaunch?: (...args: unknown[]) => Promise<unknown>;
   consoleMessages: string[];
 }
 
@@ -464,6 +466,10 @@ export const chromium = {
   }),
   launchPersistentContext: async (...args) => {
     globalThis.__automationRpcTestState.launchPersistentContextCalls.push(args);
+    const setupLaunch = globalThis.__automationRpcTestState.setupLaunch;
+    if (setupLaunch) {
+      return setupLaunch(...args);
+    }
     throw new Error('standalone Chromium must not be launched');
   },
 };
@@ -5483,6 +5489,332 @@ test.describe('automation server parent-link loss', () => {
       await (server as { shutdown(): Promise<void> }).shutdown();
       await new Promise(resolve => setTimeout(resolve, 100));
       expect(exits).toEqual([75]);
+    });
+  });
+});
+
+// ============================================================================
+// CM5 part A2: the forwarding-setup window (setup-browser.ts)
+// ============================================================================
+
+/**
+ * A recording stand-in for the real Chromium a setup session launches. The
+ * real browser needs a display and a Chromium binary; these tests check what
+ * the host asks of it (headed launch, no cookie or storage reads, the stealth
+ * script without the visibility override). The real launch path runs in
+ * `crates/ah-cli/tests/forwarding_setup_browser_m23.rs`.
+ */
+interface FakeSetupBrowser {
+  calls: string[];
+  initScripts: string[];
+  gotoUrls: string[];
+  cdpCalls: Array<{ method: string; params?: unknown }>;
+  windowState: string;
+  visibilityState: string;
+  closePage: () => void;
+  context: Record<string, unknown>;
+}
+
+function createFakeSetupBrowser(): FakeSetupBrowser {
+  const fake: FakeSetupBrowser = {
+    calls: [],
+    initScripts: [],
+    gotoUrls: [],
+    cdpCalls: [],
+    windowState: 'normal',
+    visibilityState: 'visible',
+    closePage: () => undefined,
+    context: {},
+  };
+  const forbidden = (name: string) => async () => {
+    fake.calls.push(name);
+    throw new Error(`${name} must never be called for a setup window`);
+  };
+  const pageListeners: Record<string, Array<() => void>> = {};
+  const contextListeners: Record<string, Array<(arg?: unknown) => void>> = {};
+  let currentUrl = 'about:blank';
+  let pageClosed = false;
+  const page = {
+    url: () => currentUrl,
+    isClosed: () => pageClosed,
+    on: (event: string, listener: () => void) => {
+      (pageListeners[event] ??= []).push(listener);
+    },
+    goto: async (url: string) => {
+      fake.gotoUrls.push(url);
+      currentUrl = url;
+    },
+    bringToFront: async () => {
+      fake.calls.push('bringToFront');
+    },
+    evaluate: async (fn: () => unknown) => {
+      fake.calls.push(
+        `evaluate:${String(fn).includes('visibilityState') ? 'visibility' : 'other'}`,
+      );
+      return fake.visibilityState;
+    },
+    locator: () => ({ allTextContents: async () => ['Settings'] }),
+    getByRole: () => ({ count: async () => 1, click: async () => undefined }),
+    getByLabel: () => ({ count: async () => 1 }),
+    waitForLoadState: async () => undefined,
+    opener: async () => null,
+    content: forbidden('page.content'),
+    screenshot: forbidden('page.screenshot'),
+    close: async () => undefined,
+  };
+  fake.closePage = () => {
+    pageClosed = true;
+    for (const listener of pageListeners.close ?? []) listener();
+  };
+  fake.context = {
+    pages: () => [page],
+    newPage: async () => page,
+    addInitScript: async (script: unknown) => {
+      fake.initScripts.push(String(script));
+    },
+    on: (event: string, listener: (arg?: unknown) => void) => {
+      (contextListeners[event] ??= []).push(listener);
+    },
+    newCDPSession: async () => ({
+      send: async (method: string, params?: unknown) => {
+        fake.cdpCalls.push({ method, params });
+        if (method === 'Browser.getWindowForTarget') {
+          return {
+            windowId: 7,
+            bounds: { windowState: fake.windowState, width: 1280, height: 900 },
+          };
+        }
+        return {};
+      },
+      detach: async () => undefined,
+    }),
+    close: async () => {
+      fake.calls.push('context.close');
+    },
+    cookies: forbidden('context.cookies'),
+    addCookies: forbidden('context.addCookies'),
+    storageState: forbidden('context.storageState'),
+    clearCookies: forbidden('context.clearCookies'),
+    tracing: { start: forbidden('tracing.start') },
+  };
+  return fake;
+}
+
+test.describe('forwarding-setup window', () => {
+  test('test_setup_browser_open_is_headed_and_exposes_no_storage', async () => {
+    await withAutomationRpcModule(async (module, state) => {
+      const dir = await mkdtemp(join(tmpdir(), 'setup-browser-test-'));
+      try {
+        const executablePath = join(dir, 'chromium');
+        await writeFile(executablePath, '#!/bin/sh\n');
+        const userDataDir = join(dir, 'profile');
+        await mkdir(userDataDir);
+        const fake = createFakeSetupBrowser();
+        state.setupLaunch = async () => fake.context;
+        const server = new module.AutomationRpcServer();
+        const open = {
+          executablePath,
+          userDataDir,
+          settingsOrigins: ['https://mail.google.com'],
+          dialogOrigins: ['https://mail-settings.google.com'],
+          startUrl: 'https://mail.google.com/mail/u/0/#settings/fwdandpop',
+        };
+
+        // Hidden, offscreen or argument-carrying requests are refused before
+        // any browser starts.
+        let id = 1;
+        for (const extra of [
+          { headless: true },
+          { offscreen: true },
+          { args: ['--remote-debugging-port=9222'] },
+          { headed: false },
+          { cookies: [] },
+        ]) {
+          const response = rpcResponse(
+            await invokeRpc(server, 'setupBrowserOpen', { ...open, ...extra }, id),
+            id,
+          );
+          expect((response.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+          id += 1;
+        }
+        // A start URL off the settings origins and plain-http origins too.
+        for (const bad of [
+          { ...open, startUrl: 'https://accounts.example.com/' },
+          { ...open, settingsOrigins: ['http://mail.google.com'] },
+        ]) {
+          const response = rpcResponse(await invokeRpc(server, 'setupBrowserOpen', bad, id), id);
+          expect((response.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+          id += 1;
+        }
+        expect(state.launchPersistentContextCalls).toEqual([]);
+
+        // A valid open launches headed, over the pipe, without priming cookies.
+        const opened = rpcResponse(await invokeRpc(server, 'setupBrowserOpen', open, id), id);
+        id += 1;
+        const result = opened.result as {
+          sessionId: string;
+          evidence: Record<string, unknown>;
+        };
+        expect(result.evidence).toEqual({
+          headed: true,
+          windowState: 'normal',
+          width: 1280,
+          height: 900,
+          visibilityState: 'visible',
+          restoreAttempted: false,
+        });
+        expect(state.launchPersistentContextCalls).toHaveLength(1);
+        const [launchedDir, launchOptions] = state.launchPersistentContextCalls[0] as [
+          string,
+          Record<string, unknown>,
+        ];
+        expect(launchedDir).toBe(userDataDir);
+        expect(launchOptions.headless).toBe(false);
+        expect(launchOptions.executablePath).toBe(executablePath);
+        const args = launchOptions.args as string[];
+        expect(args.some(arg => arg.startsWith('--remote-debugging-port'))).toBe(false);
+        expect(launchOptions.ignoreDefaultArgs).toEqual(['--enable-automation']);
+        expect(fake.gotoUrls).toEqual([open.startUrl]);
+        // The stealth script is installed without the Page Visibility override.
+        expect(fake.initScripts).toHaveLength(1);
+        expect(fake.initScripts[0]).toContain('webdriver');
+        expect(fake.initScripts[0]).not.toContain('visibilityState');
+        expect(fake.cdpCalls.map(call => call.method)).toEqual(['Browser.getWindowForTarget']);
+
+        // The action set is closed: no cookie, storage, screenshot, network
+        // or script request is answered.
+        const sessionId = result.sessionId;
+        for (const action of [
+          'cookies',
+          'storageState',
+          'screenshot',
+          'content',
+          'evaluate',
+          'eval',
+          'har',
+          'network',
+          'localStorage',
+        ]) {
+          const response = rpcResponse(
+            await invokeRpc(server, 'setupBrowserAct', { sessionId, action }, id),
+            id,
+          );
+          expect((response.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+          id += 1;
+        }
+        // Scripts cannot be smuggled in through extra fields either.
+        const smuggled = rpcResponse(
+          await invokeRpc(
+            server,
+            'setupBrowserAct',
+            { sessionId, action: 'snapshot', script: 'document.cookie' },
+            id,
+          ),
+          id,
+        );
+        expect((smuggled.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+        id += 1;
+        // sessionEvalScript refuses a setup session id.
+        const evalResponse = rpcResponse(
+          await invokeRpc(
+            server,
+            'sessionEvalScript',
+            { instance_id: sessionId, script: 'return document.cookie' },
+            id,
+          ),
+          id,
+        );
+        expect(evalResponse.error).toBeTruthy();
+        id += 1;
+        // goto off the settings origins is refused before the browser sees it.
+        for (const url of [
+          'https://accounts.google.com/',
+          'https://mail-settings.google.com/x',
+          'http://mail.google.com/',
+        ]) {
+          const response = rpcResponse(
+            await invokeRpc(server, 'setupBrowserAct', { sessionId, action: 'goto', url }, id),
+            id,
+          );
+          const error = response.error as { code: number; data?: { browserError?: string } };
+          expect(error.data?.browserError).toBe('refused');
+          id += 1;
+        }
+        expect(fake.gotoUrls).toEqual([open.startUrl]);
+        // A snapshot is the URL and the headings, nothing more.
+        const snapshot = rpcResponse(
+          await invokeRpc(server, 'setupBrowserAct', { sessionId, action: 'snapshot' }, id),
+          id,
+        );
+        expect(snapshot.result).toEqual({ url: open.startUrl, headings: ['Settings'] });
+        id += 1;
+        expect(
+          fake.calls.filter(call => call.includes('cookies') || call.includes('storage')),
+        ).toEqual([]);
+        expect(fake.calls).not.toContain('page.content');
+        expect(fake.calls).not.toContain('page.screenshot');
+        expect(fake.calls).not.toContain('context.addCookies');
+
+        // The operator closes the window: the host says so, and the session
+        // answers window-closed from then on.
+        const notices = await captureStdout(async () => {
+          fake.closePage();
+        });
+        expect(notices).toContainEqual({
+          jsonrpc: '2.0',
+          method: 'setupBrowserClosed',
+          params: { sessionId, reason: 'window-closed' },
+        });
+        const afterClose = rpcResponse(
+          await invokeRpc(server, 'setupBrowserAct', { sessionId, action: 'snapshot' }, id),
+          id,
+        );
+        expect((afterClose.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'window-closed',
+        );
+        id += 1;
+        expect(fake.calls).toContain('context.close');
+
+        // A minimized window is restored once; evidence that still fails is
+        // reported as such (the CLI refuses it).
+        const minimized = createFakeSetupBrowser();
+        minimized.windowState = 'minimized';
+        state.setupLaunch = async () => minimized.context;
+        const reopened = rpcResponse(await invokeRpc(server, 'setupBrowserOpen', open, id), id);
+        id += 1;
+        const evidence = (reopened.result as { evidence: Record<string, unknown> }).evidence;
+        expect(evidence.restoreAttempted).toBe(true);
+        expect(evidence.windowState).toBe('minimized');
+        expect(minimized.cdpCalls.map(call => call.method)).toEqual([
+          'Browser.getWindowForTarget',
+          'Browser.setWindowBounds',
+          'Browser.getWindowForTarget',
+        ]);
+        expect(minimized.cdpCalls[1].params).toEqual({
+          windowId: 7,
+          bounds: { windowState: 'normal' },
+        });
+        const reopenedId = (reopened.result as { sessionId: string }).sessionId;
+        const closed = rpcResponse(
+          await invokeRpc(server, 'setupBrowserClose', { sessionId: reopenedId }, id),
+          id,
+        );
+        expect(closed.result).toEqual({});
+        id += 1;
+        const gone = rpcResponse(
+          await invokeRpc(
+            server,
+            'setupBrowserAct',
+            { sessionId: reopenedId, action: 'snapshot' },
+            id,
+          ),
+          id,
+        );
+        expect((gone.error as { code: number }).code).toBe(JsonRpcErrorCode.SessionNotFound);
+        await shutdownServer(server);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
     });
   });
 });

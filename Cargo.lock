@@ -1212,6 +1212,7 @@ dependencies = [
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-cred-test-server",
  "ah-credentials",
  "ah-credentials-tests",
  "ah-devcontainer",
