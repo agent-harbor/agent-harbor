@@ -64,6 +64,9 @@ axum = { version = "0.7", default-features = false, features = [
   "tokio",
   "http1",
 ] }
+# Decodes go-keyring's `go-keyring-base64:` / `go-keyring-encoded:` (hex)
+# Keychain value encodings (`os_keyring::decode_go_keyring_value`).
+base64 = { workspace = true }
 chrono = "0.4"
 dirs = "5.0"
 # `dunce::canonicalize` keeps a canonicalized Windows path in the ordinary
@@ -75,6 +78,7 @@ dunce = "1.0"
 flate2 = "1.0"
 fs2 = { workspace = true }
 futures = { workspace = true }
+hex = { workspace = true }
 # Decodes the AntiGravity conversation database's protobuf metadata
 # (`agy_session::metadata`).
 prost = "0.14"
@@ -202,6 +206,7 @@ path = "../ah-static-inject"
 workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# `os_keyring`'s Secret Service backend (agy's go-keyring login).
 secret-service = { version = "3.0", features = ["rt-tokio-crypto-rust"] }
 
 # Linux-specific test dependencies for sandbox integration tests

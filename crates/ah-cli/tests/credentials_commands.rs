@@ -13,6 +13,15 @@
 //!
 //! Each test writes its stdout to a unique log file per AGENTS testing guidelines.
 //! On success: minimal output. On failure: path and size of the relevant log.
+//!
+//! The AntiGravity (`agy`) import tests pin the binary's home lookups to a
+//! temp directory (`HOME` and `_AH_TEST_HOME`, the existing test override of
+//! the real-home resolver). Every one of them except the keyring test also
+//! sets `AH_DISABLE_KEYCHAIN_FALLBACK` and clears `DBUS_SESSION_BUS_ADDRESS`,
+//! so no test reads the host's keyring. The keyring test points
+//! `DBUS_SESSION_BUS_ADDRESS` at a private bus that hosts a fake Secret Service
+//! (`common/fake_secret_service.rs`, which explains why that fake is needed).
+//! Every token in these tests is an obviously fake fixture string.
 
 use ah_credentials::{
     config::CredentialsConfig,
@@ -222,6 +231,227 @@ fn test_credentials_add_grok_imports_auth_json() -> Result<(), Box<dyn std::erro
     })?;
 
     Ok(())
+}
+
+// =============================================================================
+// AntiGravity (agy) import: keyring -> CLI token file -> login-stack token file
+// =============================================================================
+
+#[cfg(target_os = "linux")]
+#[path = "common/fake_secret_service.rs"]
+mod fake_secret_service;
+
+/// A fixture agy `StoredToken` (the go-keyring / token-file shape).
+fn agy_stored_token(access: &str) -> String {
+    serde_json::json!({
+        "token": {
+            "access_token": access,
+            "token_type": "Bearer",
+            "refresh_token": "fixture-agy-refresh-token",
+            "expiry": "2099-01-01T00:00:00Z"
+        },
+        "auth_method": "consumer",
+        "id_token": "fixture-agy-id-token"
+    })
+    .to_string()
+}
+
+/// `ah` with every agy lookup pinned to `user_home`, the registry at
+/// `ah_home`, and the OS keyring disabled.
+fn agy_import_cmd(ah_home: &std::path::Path, user_home: &std::path::Path) -> Command {
+    let mut cmd = ah_bin();
+    cmd.env("AH_HOME", ah_home)
+        .env("HOME", user_home)
+        .env("_AH_TEST_HOME", user_home)
+        .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("GEMINI_DIR");
+    cmd
+}
+
+/// Run `cmd`, log stdout and stderr to one file, and return the output and
+/// the log path.
+fn run_logged(test: &str, cmd: &mut Command) -> (std::process::Output, PathBuf) {
+    let output = cmd.output().expect("spawn ah");
+    let mut log = Vec::new();
+    log.extend_from_slice(format!("status={}\n--- stdout\n", output.status).as_bytes());
+    log.extend_from_slice(&output.stdout);
+    log.extend_from_slice(b"\n--- stderr\n");
+    log.extend_from_slice(&output.stderr);
+    let path = write_test_log(test, &log);
+    (output, path)
+}
+
+/// The imported agy account and its stored credential.
+fn imported_agy_account(home: &TempDir, name: &str) -> (Account, serde_json::Value) {
+    let cfg = config_for(home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        let registry = load_registry(&cfg).await.expect("load registry");
+        let account = registry
+            .find_account_by_name_and_agent(name, &AgentSoftware::AntiGravity)
+            .cloned()
+            .expect("imported agy account should be registered");
+        let stored = read_account_credentials(&cfg, &account, None).await.expect("read stored");
+        (account, stored)
+    })
+}
+
+/// Assert the import succeeded and stored the token with `access`, recorded
+/// as a rotating credential that was kept out of the vault.
+fn assert_agy_imported(
+    home: &TempDir,
+    output: &std::process::Output,
+    log: &std::path::Path,
+    access: &str,
+) {
+    let _failure_log = FailureLog(log.to_path_buf());
+    assert!(output.status.success(), "import must succeed");
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("import --json output");
+    assert_eq!(report["credential_kind"], "rotating-token");
+    assert!(
+        report["vault_object"].is_null(),
+        "a rotating import is never sealed"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("--include-rotating"),
+        "the rotating notice must say how to push it"
+    );
+
+    let (account, stored) = imported_agy_account(home, "agy-work");
+    assert_eq!(account.status, AccountStatus::Active);
+    assert_eq!(
+        account.credential_kind,
+        Some(ah_credentials::CredentialKind::RotatingToken)
+    );
+    assert_eq!(stored["token"]["access_token"], access);
+    assert_eq!(stored["auth_method"], "consumer");
+}
+
+/// Older agy releases (and current ones when the keyring fails) write
+/// `<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token`.
+#[test]
+fn test_credentials_import_agy_reads_legacy_cli_token_file() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let gemini_dir = TempDir::new().expect("gemini dir");
+    let token = gemini_dir.path().join("antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(token.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&token, agy_stored_token("fixture-agy-cli-access")).expect("write token");
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.env("GEMINI_DIR", gemini_dir.path()).args([
+        "credentials",
+        "--json",
+        "import",
+        "agy",
+        "agy-work",
+    ]);
+    let (output, log) = run_logged("credentials_import_agy_cli_file", &mut cmd);
+    assert_agy_imported(&ah_home, &output, &log, "fixture-agy-cli-access");
+}
+
+/// The login / language-server stack writes `~/.gemini/jetski-standalone-oauth-token`
+/// (ignoring `GEMINI_DIR`) when the keyring is unavailable.
+#[test]
+fn test_credentials_import_agy_reads_jetski_token_file() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let gemini_dir = TempDir::new().expect("empty GEMINI_DIR");
+    let token = user_home.path().join(".gemini/jetski-standalone-oauth-token");
+    std::fs::create_dir_all(token.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&token, agy_stored_token("fixture-agy-jetski-access")).expect("write token");
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.env("GEMINI_DIR", gemini_dir.path()).args([
+        "credentials",
+        "--json",
+        "import",
+        "agy",
+        "agy-work",
+    ]);
+    let (output, log) = run_logged("credentials_import_agy_jetski_file", &mut cmd);
+    assert_agy_imported(&ah_home, &output, &log, "fixture-agy-jetski-access");
+}
+
+/// With no usable login, the error names every location checked, in order,
+/// with its reason, and never echoes token content.
+#[test]
+fn test_credentials_import_agy_without_login_names_every_location() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let cli_token = user_home.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(cli_token.parent().expect("parent")).expect("mkdir");
+    // Present but unusable (no access token). The canary must not leak.
+    std::fs::write(
+        &cli_token,
+        r#"{"auth_method":"consumer","token":{"refresh_token":"fixture-leak-canary"}}"#,
+    )
+    .expect("write token");
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.args(["credentials", "import", "agy", "agy-work"]);
+    let (output, log) = run_logged("credentials_import_agy_nothing", &mut cmd);
+    let _failure_log = FailureLog(log.clone());
+    assert!(!output.status.success(), "import without a login must fail");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let jetski = user_home.path().join(".gemini/jetski-standalone-oauth-token");
+    for expected in [
+        "OS keyring (service \"gemini\", account \"antigravity\"): keyring unavailable: \
+         keyring access is disabled by AH_DISABLE_KEYCHAIN_FALLBACK"
+            .to_string(),
+        format!(
+            "{}: invalid: it must use auth_method `consumer` or `gcp`",
+            cli_token.display()
+        ),
+        format!("{}: not found", jetski.display()),
+    ] {
+        assert!(
+            stderr.contains(&expected),
+            "stderr must contain {expected:?}"
+        );
+    }
+    assert!(
+        !stderr.contains("fixture-leak-canary"),
+        "token content leaked"
+    );
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("fixture-leak-canary"),
+        "token content leaked"
+    );
+}
+
+/// agy keeps its login in the keyring (go-keyring service `gemini`, user
+/// `antigravity`). With no token file at all, `ah` must read it through the
+/// Secret Service and ask for exactly those attributes.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_credentials_import_agy_reads_keyring_only_login() {
+    let ah_home = TempDir::new().expect("ah home");
+    let user_home = TempDir::new().expect("user home");
+    let service = fake_secret_service::FakeSecretService::start(
+        &[("service", "gemini"), ("username", "antigravity")],
+        &agy_stored_token("fixture-agy-keyring-access"),
+    );
+
+    let mut cmd = agy_import_cmd(ah_home.path(), user_home.path());
+    cmd.env_remove("AH_DISABLE_KEYCHAIN_FALLBACK")
+        .env("DBUS_SESSION_BUS_ADDRESS", &service.address)
+        .args(["credentials", "--json", "import", "agy", "agy-work"]);
+    let (output, log) = run_logged("credentials_import_agy_keyring", &mut cmd);
+    let searches = service.searches();
+    let _failure_log = FailureLog(log.clone());
+    assert_eq!(
+        searches,
+        vec![std::collections::HashMap::from([
+            ("service".to_string(), "gemini".to_string()),
+            ("username".to_string(), "antigravity".to_string()),
+        ])],
+        "ah must look the entry up by go-keyring's attributes, once"
+    );
+    assert_agy_imported(&ah_home, &output, &log, "fixture-agy-keyring-access");
 }
 
 /// Tests help output for credentials remove subcommand.

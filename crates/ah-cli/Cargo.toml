@@ -55,6 +55,13 @@ path = "src/bin/deferred_delete_probe.rs"
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 signal-hook = "0.3"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# `tests/common/fake_secret_service.rs` serves a fake freedesktop Secret
+# Service on a private bus. The `ah` binary's real `secret-service` client
+# (zbus 3) reads an agy keyring entry from it. zbus 3 is already in the graph
+# through `ah-browser-detect` and `secret-service`.
+zbus = "3"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 agentharborfs = { workspace = true }
 ah-macos-launcher = { workspace = true }

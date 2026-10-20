@@ -479,3 +479,325 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
     mock.stop().await;
     let _ = std::fs::remove_file(&log);
 }
+
+// =============================================================================
+// Rotating imports stay local until pushed with --include-rotating
+// =============================================================================
+
+/// Run `ah <args>` like [`run_ah`], with agy and Grok login lookups pinned
+/// inside `ah_home`. `_AH_TEST_HOME` redirects the real-home resolver.
+/// `AH_DISABLE_KEYCHAIN_FALLBACK` and the cleared session bus keep the OS
+/// keyring out of reach.
+fn run_ah_isolated_logins(ah_home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
+        .args(args)
+        .env("AH_HOME", ah_home)
+        .env("HOME", ah_home)
+        .env("_AH_TEST_HOME", ah_home)
+        .env("GROK_HOME", ah_home.join("grok-home"))
+        .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("GEMINI_DIR")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GROK_CODE_XAI_API_KEY")
+        .env(
+            "AGENT_BROWSER_PROFILES_DIR",
+            ah_home.join("browser-profiles"),
+        )
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
+        .output()
+        .expect("spawn ah");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+/// `ah credentials import` of an agent's own OAuth login (agy, `grok login`)
+/// records it as a rotating credential and does not seal it, even when the
+/// device has a vault. A plain `push` therefore leaves it on the device, and
+/// `push --include-rotating` uploads it. Two machines refreshing one such
+/// token can invalidate it (refresh-token reuse detection), so syncing it
+/// must be an explicit choice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
+    let log = bridge_test_log();
+    let mock = start_mock().await;
+    let dev = tempdir().expect("tempdir");
+    let creds = credentials_dir(dev.path());
+    write_session(dev.path(), &mock.base_url);
+
+    let check = |what: &str, (ok, out, err): (bool, String, String)| -> (String, String) {
+        append_log(&log, &format!("== {what}\nstdout:\n{out}\nstderr:\n{err}"));
+        assert!(
+            ok,
+            "{what} failed; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+        (out, err)
+    };
+
+    check(
+        "init",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "init", "--device-name", "device-a"],
+        ),
+    );
+
+    // agy's token-file fallback and a `grok login` auth.json. Both carry a
+    // refresh token one level down. Every value is a fake fixture string.
+    let agy_token = dev.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().expect("parent")).expect("mkdir agy");
+    std::fs::write(
+        &agy_token,
+        json!({
+            "token": {"access_token": "fixture-agy-access", "token_type": "Bearer",
+                      "refresh_token": "fixture-agy-refresh", "expiry": "2099-01-01T00:00:00Z"},
+            "auth_method": "consumer"
+        })
+        .to_string(),
+    )
+    .expect("write agy token");
+    let grok_home = dev.path().join("grok-home");
+    std::fs::create_dir_all(&grok_home).expect("mkdir grok home");
+    std::fs::write(
+        grok_home.join("auth.json"),
+        json!({
+            "https://auth.x.ai::fixture-client": {
+                "key": "fixture-grok-access", "auth_mode": "oidc",
+                "refresh_token": "fixture-grok-refresh", "expires_at": "2099-01-01T00:00:00.000Z"
+            }
+        })
+        .to_string(),
+    )
+    .expect("write grok auth.json");
+
+    let agy_id = ah_vault::object_id("agy-login", "agy");
+    let grok_id = ah_vault::object_id("grok-login", "grok");
+    for (agent, name, id) in [
+        ("agy", "agy-login", &agy_id),
+        ("grok", "grok-login", &grok_id),
+    ] {
+        let (out, err) = check(
+            &format!("import {agent}"),
+            run_ah_isolated_logins(
+                dev.path(),
+                &["credentials", "--json", "import", agent, name],
+            ),
+        );
+        let report: Value = serde_json::from_str(out.trim()).expect("import json");
+        assert_eq!(
+            report["credential_kind"], "rotating-token",
+            "{agent}: {out}"
+        );
+        assert!(report["vault_object"].is_null(), "{agent}: {out}");
+        assert!(
+            err.contains("--include-rotating"),
+            "{agent}: the import must explain how to sync it; log: {}",
+            log.display()
+        );
+        assert!(
+            ah_vault::Vault::open(&creds).read_sealed_object(id).expect("read").is_none(),
+            "a rotating import must not be sealed ({id}); log: {}",
+            log.display()
+        );
+    }
+
+    let (out, _) = check(
+        "list",
+        run_ah_isolated_logins(dev.path(), &["credentials", "--json", "list"]),
+    );
+    let list: Value = serde_json::from_str(out.trim()).expect("list json");
+    for name in ["agy-login", "grok-login"] {
+        let account = list["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("{name} listed: {out}"));
+        assert_eq!(
+            account["credential_kind"], "rotating-token",
+            "{name}: {out}"
+        );
+    }
+
+    // A plain push skips both and uploads nothing.
+    let (out, _) = check(
+        "push",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "--json", "push", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("push json");
+    assert_eq!(
+        report["pushed"].as_array().map(Vec::len),
+        Some(0),
+        "rotating imports must not be uploaded without --include-rotating: {out}"
+    );
+    let skipped = report["registry"]["skipped"].to_string();
+    for label in ["agy-login/agy", "grok-login/grok"] {
+        assert!(
+            skipped.contains(label),
+            "{label} must be reported skipped: {out}"
+        );
+    }
+
+    // An explicit --include-rotating uploads both.
+    let (out, _) = check(
+        "push --include-rotating",
+        run_ah_isolated_logins(
+            dev.path(),
+            &[
+                "credentials",
+                "--json",
+                "push",
+                "--server",
+                &mock.base_url,
+                "--include-rotating",
+            ],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("push json");
+    let mut pushed: Vec<String> = report["pushed"]
+        .as_array()
+        .expect("pushed")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    pushed.sort();
+    let mut expected = vec![agy_id.clone(), grok_id.clone()];
+    expected.sort();
+    assert_eq!(pushed, expected, "--include-rotating uploads both: {out}");
+
+    mock.stop().await;
+    let _ = std::fs::remove_file(&log);
+}
+
+/// A Claude setup token minted with `ah credentials mint --provider claude` is
+/// a long-lived issued token with no refresh token. It must keep the behaviour
+/// it had before rotating imports were kept local: `mint` records it as
+/// `long-lived-issued-token`, seals it into the vault, and a plain `push`
+/// (without `--include-rotating`) uploads it. A rotating agy import on the
+/// same device is skipped by that push, and must not hold the minted account
+/// back with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_minted_long_lived_claude_token_syncs_without_include_rotating() {
+    let log = bridge_test_log();
+    let mock = start_mock().await;
+    let dev = tempdir().expect("tempdir");
+    let creds = credentials_dir(dev.path());
+    write_session(dev.path(), &mock.base_url);
+
+    let check = |what: &str, (ok, out, err): (bool, String, String)| -> String {
+        append_log(&log, &format!("== {what}\nstdout:\n{out}\nstderr:\n{err}"));
+        assert!(
+            ok,
+            "{what} failed; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+        out
+    };
+
+    check(
+        "init",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "init", "--device-name", "device-a"],
+        ),
+    );
+    // An obviously fake setup token in the shape `claude setup-token` prints.
+    check(
+        "mint claude",
+        run_ah_with_stdin(
+            dev.path(),
+            &[
+                "credentials",
+                "mint",
+                "--provider",
+                "claude",
+                "--account",
+                "fleet",
+                "--from-stdin",
+            ],
+            "sk-ant-oat01-FIXTURE-LONG-LIVED-TOKEN-0123456789\n",
+        ),
+    );
+    let claude_id = ah_vault::object_id("fleet", "claude");
+    assert!(
+        ah_vault::Vault::open(&creds)
+            .read_sealed_object(&claude_id)
+            .expect("read")
+            .is_some(),
+        "mint must seal the long-lived token ({claude_id}); log: {}",
+        log.display()
+    );
+
+    // A rotating agy login imported beside it (token-file fallback).
+    let agy_token = dev.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(agy_token.parent().expect("parent")).expect("mkdir agy");
+    std::fs::write(
+        &agy_token,
+        json!({
+            "token": {"access_token": "fixture-agy-access", "token_type": "Bearer",
+                      "refresh_token": "fixture-agy-refresh", "expiry": "2099-01-01T00:00:00Z"},
+            "auth_method": "consumer"
+        })
+        .to_string(),
+    )
+    .expect("write agy token");
+    check(
+        "import agy",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "--json", "import", "agy", "agy-login"],
+        ),
+    );
+
+    let out = check(
+        "list",
+        run_ah_isolated_logins(dev.path(), &["credentials", "--json", "list"]),
+    );
+    let list: Value = serde_json::from_str(out.trim()).expect("list json");
+    let kind_of = |name: &str| {
+        list["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .find(|a| a["name"] == name)
+            .unwrap_or_else(|| panic!("{name} listed: {out}"))["credential_kind"]
+            .clone()
+    };
+    assert_eq!(kind_of("fleet"), "long-lived-issued-token", "{out}");
+    assert_eq!(kind_of("agy-login"), "rotating-token", "{out}");
+
+    // A plain push uploads the minted token and only it.
+    let out = check(
+        "push",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "--json", "push", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("push json");
+    let pushed: Vec<&str> = report["pushed"]
+        .as_array()
+        .expect("pushed")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        pushed,
+        vec![claude_id.as_str()],
+        "a plain push must upload the minted long-lived token, and not the rotating import: {out}"
+    );
+
+    mock.stop().await;
+    let _ = std::fs::remove_file(&log);
+}

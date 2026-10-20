@@ -845,6 +845,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "chrono",
  "ci-skip-tracker",
  "dirs 5.0.1",
@@ -853,6 +854,7 @@ dependencies = [
  "flate2",
  "fs2",
  "futures",
+ "hex",
  "libc",
  "llm-api-proxy",
  "prost",
@@ -1396,6 +1398,7 @@ dependencies = [
  "winapi",
  "windows-sys 0.60.2",
  "x509-parser 0.16.0",
+ "zbus 3.15.2",
 ]
 
 [[package]]
