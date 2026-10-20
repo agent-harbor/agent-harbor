@@ -511,3 +511,68 @@
    exactly this gap -- it had simply come back for the roots that step does not name. Both
    now collect all three with =if-no-files-found: ignore=, so the next failing run hands the
    reader the sandbox's own output instead of a filename on a runner nobody can log into.
+
+* 2026-10-20: =ah-native-root='s integration tests run in no CI job
+
+  Checked while deciding whether the 600 s timeout of
+  =tpwi_m24_measured_launch t_native_measured_launch_declares_the_root_end_to_end= was a
+  gate risk. It is not, and the reason is worth more than the timeout:
+
+  - =test-rust-unit-shard= passes =--lib=, so it runs *no* =tests/= target in any package.
+  - The only other Rust tests =ci.yml= runs are four named =test-rust-package-focused= calls
+    -- =ah-extensions=, =sandbox-fs=, =ah-rest-server --test complete_rest_m11_session_files=
+    -- plus the =ah-cli= suites in the sandbox-isolation job.
+  - Neither =Justfile= nor any workflow names =ah-native-root= or =tpwi_m2[34]=.
+
+  So the M23/M24 root-of-trust end-to-end tests -- =tpwi_m23_native_root= and
+  =tpwi_m24_measured_launch=, 40 tests between them -- execute nowhere in CI. That is also
+  why the =/proc/version= failure fixed in =tpwi_m23_native_root= never appeared in the
+  darwin inventory: the gate does not run the file.
+
+  *Not wired in here, deliberately.* Adding a test target to a required job during a
+  promotion adds unknown failures to the gate, which is the opposite of what this campaign
+  is for. It belongs in a change of its own, with its own measurement, after #658 lands.
+
+  On the timeout itself: observed once, at nextest's 600 s limit, on a host that was
+  simultaneously running a nix GC, two other sessions' =nix develop=, a =qemu= guest at
+  ~198% CPU and the darwin CI leg. The cause is not established and load is a sufficient
+  explanation, so nothing is claimed about it beyond "it has never been run by CI, and it
+  was slow here once".
+
+* 2026-10-20: =test-agents-branch-ci-contract= cannot be run on macOS, and should not be made to
+
+  Found while trying to validate a =ci.yml= change locally. The recipe dies on macOS before
+  reaching any of its =ci.yml= checks:
+
+  - =check_cgroup_wrapper= reads =/proc/self/cgroup= unconditionally ->
+    =FileNotFoundError=;
+  - past that, =check_prereqs= requires =setsid= on PATH (and drives
+    =check-sandbox-isolation-prereqs.sh= with =unshare= and =slirp4netns=), all Linux-only.
+
+  Both are Linux-only *by subject*: a cgroup v2 delegated scope through =systemd-run=, and a
+  Linux namespace prerequisite probe. So the obvious fix is to skip them off Linux -- which I
+  wrote, and which the repo's own hostile harness immediately refused:
+
+  #+begin_example
+  mutation 'wrapper-is-a-plain-exec' was accepted by the contract
+  #+end_example
+
+  =tests/agents_branch_ci_contract_mutations.py= mutates the tree and asserts the contract
+  REJECTS each mutation. Skipping =check_cgroup_wrapper= made it stop catching a wrapper that
+  is a plain =exec=, so the skip did not make the contract portable -- it made it weaker, and
+  the harness said so. Reverted.
+
+  That is the right outcome, and the lesson is worth keeping: a check that cannot be
+  performed on a platform must not be turned into a check that silently passes there. Making
+  this contract genuinely macOS-runnable means teaching the mutation harness which
+  guarantees are unverifiable off Linux and having it *say so*, which is a change of its own
+  with its own hostile test -- not something to bolt on mid-promotion to satisfy one local
+  verification.
+
+  The =ci.yml= change it was meant to validate (=!cancelled()= on the unit shard and the four
+  steps it needs) was instead checked by reading the contract: =mandatory()= -- "cannot
+  conditionally skip coverage" -- is applied to the =test-matrix= job, the plugin-host step,
+  the =sandbox-isolation= job and its prerequisite, the ZFS list step and =lint=, none of
+  which it touches; and the only constraint on the shard is ordering
+  (=unit[0] < index(test, HOSTED_STEP)=), which it preserves. CI runs this contract on Linux,
+  where it will check the change properly.
