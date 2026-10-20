@@ -59,6 +59,20 @@ fn nested_scope() -> Option<PathBuf> {
     Some(scope)
 }
 
+/// The child's stdout lines, with libtest's progress text stripped.
+///
+/// The child is this test binary re-invoked with `--nocapture`, and libtest
+/// prints `test sandbox_command_child ... ` WITHOUT a trailing newline before
+/// the body runs, so SCRIPT's first `git rev-parse HEAD` shares that line.
+/// Stripping the one known prefix keeps the comparisons below exact
+/// whole-line matches: `ends_with(head)` would also accept a line that merely
+/// ENDS in that hash. The same defect cost ten failures in
+/// `sandbox_repository_boundary.rs`, which carries the same helper.
+fn child_lines(stdout: &str) -> impl Iterator<Item = &str> {
+    const PROGRESS: &str = "test sandbox_command_child ... ";
+    stdout.lines().map(|line| line.strip_prefix(PROGRESS).unwrap_or(line))
+}
+
 fn remove_scope(path: &Path) {
     for entry in fs::read_dir(path).unwrap() {
         let entry = entry.unwrap();
@@ -218,16 +232,10 @@ fn external_git_directory(gitfile: bool, alternate: bool) {
         output.status.success(),
         "sandbox must run Git and commit: {hint}"
     );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(child_lines(&stdout).any(|line| line == "sandbox"), "{hint}");
     assert!(
-        String::from_utf8_lossy(&output.stdout).lines().any(|line| line == "sandbox"),
-        "{hint}"
-    );
-    assert!(
-        // libtest prints "test sandbox_command_child ... " before the
-        // child's first line, so match the end of a line.
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .any(|line| line.ends_with(head.as_str())),
+        child_lines(&stdout).any(|line| line == head.as_str()),
         "wrong repository: {hint}"
     );
     assert!(
