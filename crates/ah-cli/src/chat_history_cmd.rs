@@ -374,6 +374,25 @@ fn final_sweep_outcome<'a>(
     (outcome, failures.len(), throttled)
 }
 
+/// The `error` of a sweep that ended `outcome` (with `error`, if it had one)
+/// but whose sweep state the store failed to record, with `cause`. Such a
+/// sweep is reported `error` (§6.6 "A sweep state not recorded fails
+/// closed"), so the reason starts with the outcome it would have had and what
+/// was not recorded. An earlier error follows rather than leads, so the text
+/// report's one-line summary still names the failed write.
+fn unrecorded_state_error(outcome: SweepOutcome, error: Option<&str>, cause: &str) -> String {
+    let lost = match outcome {
+        SweepOutcome::Throttled => "the throttle window could not be recorded",
+        _ => "the backfill sweep state could not be recorded",
+    };
+    let mut reason = format!("{}, but {lost}: {cause}", outcome.as_str());
+    if let Some(error) = error {
+        reason.push_str("; the sweep's own error: ");
+        reason.push_str(error);
+    }
+    reason
+}
+
 /// Throttle window after a stop without `Retry-After` (§6.6 "Pacing").
 const THROTTLE_WINDOW_WITHOUT_RETRY_AFTER_SECS: u64 = 900;
 
@@ -436,12 +455,14 @@ pub struct ProfileSweepReport {
     /// `api`, or `page` when the conversations were listed from the page.
     pub listing_source: Option<String>,
     /// For `throttled`: the earliest time to sweep the account again (RFC 3339).
+    /// Also kept on an `error` whose throttle window could not be recorded.
     pub retry_not_before: Option<String>,
     pub error: Option<String>,
     /// The JSON-RPC code of `error`, when the automation host answered with one.
     pub error_code: Option<i32>,
     /// For a `not-authenticated` sweep: whether the profile holds a stale copy
-    /// of the session, and how to refresh it.
+    /// of the session, and how to refresh it. Also kept when such a sweep is
+    /// reported `error` because its state could not be recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub staleness: Option<SessionStaleness>,
 }
@@ -490,7 +511,13 @@ impl ProfileSweepReport {
             self.deferred_count,
             self.scraped_count
         );
-        if let Some(retry_not_before) = &self.retry_not_before {
+        // An `error` line names its reason first: a throttled sweep whose
+        // window could not be recorded keeps its `retryNotBefore`, but the
+        // failed write is what the line must show.
+        if let (SweepOutcome::Error, Some(error)) = (self.outcome, &self.error) {
+            line.push_str(" - ");
+            line.push_str(error.lines().next().unwrap_or("failed"));
+        } else if let Some(retry_not_before) = &self.retry_not_before {
             line.push_str(" - throttled; retry after ");
             line.push_str(retry_not_before);
         } else if let Some(staleness) = &self.staleness {
@@ -1495,16 +1522,21 @@ pub async fn execute_backfill(
                 }
                 _ => Some(retry_not_before.map(rfc3339_secs)),
             };
+            let mut unrecorded_state: Option<String> = None;
             if let Some(throttled_until) = throttled_until {
                 let sweep_state = ah_local_db::chat_history::BackfillSweepState {
                     throttled_until,
                     last_outcome: Some(outcome.as_str().to_string()),
                     deferred_count: deferred_count as u64,
                 };
+                // A state the store failed to record fails closed (§6.6 "A
+                // sweep state not recorded fails closed"): a throttle window
+                // that is not stored lets the next run read the account
+                // again at once, so the sweep is reported `error` below.
                 if let Err(err) =
                     store.record_backfill_sweep_outcome(&provider, profile_name, &sweep_state).await
                 {
-                    tracing::warn!(error = %err, provider = %provider, profile = %profile_name, "could not record the backfill sweep outcome");
+                    unrecorded_state = Some(format!("{err:#}"));
                 }
             }
             let staleness = if outcome == SweepOutcome::NotAuthenticated {
@@ -1516,9 +1548,24 @@ pub async fn execute_backfill(
             } else {
                 None
             };
-            let (error, error_code) = match sweep.failure {
+            let (mut error, error_code) = match sweep.failure {
                 Some(failure) => (Some(failure.message), failure.code),
                 None => (None, None),
+            };
+            // The sweep is still reported as it ended (its counts, the
+            // `retryNotBefore` the host gave, a signed-out profile's
+            // staleness); only its outcome becomes `error`, with a reason
+            // that keeps the outcome it would have had visible.
+            let outcome = match unrecorded_state {
+                Some(cause) => {
+                    let reason = unrecorded_state_error(outcome, error.as_deref(), &cause);
+                    if !args.json {
+                        eprintln!("[chat-history]   -> error: {reason}");
+                    }
+                    error = Some(reason);
+                    SweepOutcome::Error
+                }
+                None => outcome,
             };
             reports.push(ProfileSweepReport {
                 provider,
@@ -2033,6 +2080,50 @@ mod tests {
         assert_eq!(
             final_sweep_outcome(Some(SweepOutcome::Error), &[failure("a", 429)], stopped),
             (SweepOutcome::Error, 1, 1)
+        );
+    }
+
+    /// A sweep whose state could not be recorded names the outcome it would
+    /// have had and the failed write first, then any error of its own, and
+    /// its text line shows that reason rather than the throttle window.
+    #[test]
+    fn unrecorded_state_error_keeps_the_original_outcome_visible() {
+        assert_eq!(
+            unrecorded_state_error(SweepOutcome::Throttled, None, "invented cause"),
+            "throttled, but the throttle window could not be recorded: invented cause"
+        );
+        assert_eq!(
+            unrecorded_state_error(SweepOutcome::Partial, None, "invented cause"),
+            "partial, but the backfill sweep state could not be recorded: invented cause"
+        );
+        assert_eq!(
+            unrecorded_state_error(
+                SweepOutcome::NotAuthenticated,
+                Some("invented signed-out page"),
+                "invented cause"
+            ),
+            "not-authenticated, but the backfill sweep state could not be recorded: \
+             invented cause; the sweep's own error: invented signed-out page"
+        );
+
+        let mut report = ProfileSweepReport::not_started(
+            "chatgpt",
+            "invented-profile",
+            None,
+            SweepOutcome::Error,
+        );
+        report.retry_not_before = Some("2026-10-20T08:00:02Z".to_string());
+        report.error = Some(unrecorded_state_error(
+            SweepOutcome::Throttled,
+            None,
+            "invented cause",
+        ));
+        assert!(
+            report.text_line().ends_with(
+                " - throttled, but the throttle window could not be recorded: invented cause"
+            ),
+            "{}",
+            report.text_line()
         );
     }
 

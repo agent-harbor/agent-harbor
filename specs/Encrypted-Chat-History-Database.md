@@ -883,7 +883,8 @@ already captured.
   - `last_outcome`: the last sweep's outcome (§6.5).
   - `deferred_count`: the listed conversations the last sweep left unread.
 
-  The CLI writes them when the sweep's report entry is made. A sweep that
+  The CLI writes them when the sweep's report entry is made; a failed write
+  makes the sweep `error` (below). A sweep that
   never started (`no-cookies`, or the throttle window below) leaves them
   unchanged.
 
@@ -922,6 +923,20 @@ already captured.
   `error` or `not-authenticated`, which would keep the old window, records
   nothing; one that ends otherwise records its own state, which does not
   depend on the old one.
+- **A sweep state not recorded fails closed.** If the store fails to
+  record a sweep's `BackfillSweepState`, the sweep is `error`, as a failed
+  store write is (§6.5): a throttle stop whose window is not stored would
+  let the next run read the account again at once. Its `error` starts with
+  the outcome it would have had and names the failed write and its cause.
+  A throttled sweep's `error` reads
+  `throttled, but the throttle window could not be recorded: <cause>`.
+  Another outcome's reads
+  `<outcome>, but the backfill sweep state could not be recorded: <cause>`,
+  followed by the sweep's own error, if it had one.
+  The rest of the entry is reported as the sweep ended: its counts, the
+  `retryNotBefore` of the stop, and a signed-out profile's `staleness`. The
+  report is still printed, and a single-profile run fails as for any
+  `error`. The stored state is whatever it was before the write.
 - **`--force`** sends an empty skip set, so every listed conversation is
   read again and its turns and source capture are replaced. It is still
   paced. It never stores a page-scraped copy over a captured row (§3.4), and
@@ -1009,7 +1024,10 @@ Every new field is optional on the wire: a host or CLI that predates HBR3
 reads and writes the earlier contract. Text mode adds `deferred=` and
 `scraped=` to the sweep line. A throttled line ends
 `- throttled; retry after <retryNotBefore>`. `throttled` and `partial` still
-do not fail a single-profile run (§6.5).
+do not fail a single-profile run (§6.5). An `error` entry whose throttle
+window could not be recorded keeps its `retryNotBefore`, and its text line
+ends with the `error` (the first line of it), not with the retry time
+("A sweep state not recorded fails closed" above).
 
 ---
 

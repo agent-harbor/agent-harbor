@@ -1574,3 +1574,134 @@ fn backfill_does_not_skip_unreadable_throttle_window() {
     );
     assert_eq!(throttled_until(&device, "chatgpt", "window-profile"), None);
 }
+
+/// A throttle window that cannot be recorded never lets the next run hammer
+/// the account: the sweep that was stopped as throttled is reported `error`,
+/// its reason naming the throttle and the failed write, the report is still
+/// printed (`--json` and text) and the run fails.
+///
+/// The write fails for real. Two triggers on `chat_backfill_cursors` raise
+/// `RAISE(ABORT, …)` on an insert or update that sets `throttled_until`, which
+/// only the sweep-outcome write does: the cursor bookkeeping each chunk writes
+/// leaves `throttled_until` NULL, so it, and every other write of the sweep,
+/// still succeeds, and the sweep ends `throttled` up to that write.
+#[test]
+fn backfill_reports_unrecordable_throttle_window_as_error() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "backfill_reports_unrecordable_throttle_window_as_error",
+    );
+    let device = Device::new();
+    device.write_profile(
+        "unrecorded-profile",
+        &google_session(Utc::now().timestamp() - 60),
+    );
+    let host = ScriptedHost::new(&device);
+    let args = |extra: &[&'static str]| {
+        let mut all = vec![
+            "--service",
+            "chatgpt",
+            "--browser-profile",
+            "unrecorded-profile",
+            "--request-spacing-ms",
+            "0",
+        ];
+        all.extend_from_slice(extra);
+        all
+    };
+    let listed = ["conv-0501", "conv-0502", "conv-0503"];
+
+    // A first, unthrottled sweep records the cursor row and its state.
+    host.script(&[backfill_result(&listed[..1], vec![])]);
+    device.run_json_with_host(&mut log, "first sweep", &host.path, &args(&["--json"]));
+    let state_sql = "SELECT throttled_until, last_outcome, deferred_count \
+                     FROM chat_backfill_cursors \
+                     WHERE provider = 'chatgpt' AND profile_name = 'unrecorded-profile'";
+    let stored = store_rows(&device, state_sql);
+    assert_eq!(
+        stored,
+        vec![vec![None, Some(b"ok".to_vec()), Some(b"0".to_vec())]],
+        "the first sweep must record an ok state without a window"
+    );
+    store_exec(
+        &device,
+        "CREATE TRIGGER invented_refuse_window_insert BEFORE INSERT ON chat_backfill_cursors \
+           WHEN NEW.throttled_until IS NOT NULL \
+           BEGIN SELECT RAISE(ABORT, 'invented refusal of the throttle window'); END;
+         CREATE TRIGGER invented_refuse_window_update BEFORE UPDATE ON chat_backfill_cursors \
+           WHEN NEW.throttled_until IS NOT NULL \
+           BEGIN SELECT RAISE(ABORT, 'invented refusal of the throttle window'); END;",
+    );
+
+    // One conversation is captured, then the host stops as throttled. No
+    // second chunk is scripted, so a sweep that went on would fail otherwise.
+    let throttled = || {
+        let mut stopped = backfill_result(
+            &listed,
+            vec![backfill_thread(
+                "chatgpt",
+                "conv-0501",
+                "answer before the stop",
+                true,
+            )],
+        );
+        stopped["throttleStop"] = serde_json::json!({ "status": 429, "retryAfterSecs": 600 });
+        stopped["deferred"] = serde_json::json!(["conv-0502", "conv-0503"]);
+        stopped
+    };
+    host.script(&[throttled()]);
+    let output = device.backfill(
+        &mut log,
+        "throttled, window not recorded (--json)",
+        &host.path,
+        &args(&["--json"]),
+    );
+    let report = failed_report(&output, "throttled, window not recorded (--json)");
+    let swept = sweep(&report, "unrecorded-profile");
+    assert_eq!(swept["outcome"], "error", "{report}");
+    assert_eq!(swept["status"], "error", "{report}");
+    let error = swept["error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("throttled, but the throttle window could not be recorded: ")
+            && error.contains("invented refusal of the throttle window"),
+        "the error must name the throttle and the failed write with its cause: {report}"
+    );
+    // The sweep itself is reported as it ended.
+    assert_eq!(swept["syncedCount"], 1, "{report}");
+    assert_eq!(swept["deferredCount"], 2, "{report}");
+    assert!(swept["retryNotBefore"].is_string(), "{report}");
+    assert_eq!(host.requests().len(), 1, "no chunk may follow the stop");
+    assert_eq!(
+        store_rows(&device, state_sql),
+        stored,
+        "the refused write must leave the stored state as it was"
+    );
+    assert_eq!(captured_ids(&device, "chatgpt"), vec!["conv-0501"]);
+
+    // Text mode: the sweep line shows the same reason, and the run fails.
+    host.script(&[throttled()]);
+    let output = device.backfill(
+        &mut log,
+        "throttled, window not recorded (text)",
+        &host.path,
+        &args(&[]),
+    );
+    assert!(
+        !output.status.success(),
+        "the text-mode run must fail too (see the test log)"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.lines().any(|line| {
+            line.starts_with("  chatgpt/unrecorded-profile: error (")
+                && line.contains(" - throttled, but the throttle window could not be recorded: ")
+                && line.contains("invented refusal of the throttle window")
+        }),
+        "the text report must carry the error line (see the test log)"
+    );
+    assert_eq!(
+        store_rows(&device, state_sql),
+        stored,
+        "the refused write must leave the stored state as it was"
+    );
+}
