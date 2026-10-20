@@ -1,0 +1,168 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Tier-1 forwarding playbooks (`specs/Email-Login-Link-Forwarding.md` § 4
+//! "Tier-1 Playbook Contract"; Credential-Automation M23, CM5 part A).
+//!
+//! A playbook configures, in the account's own mail provider, a forwarding
+//! rule that sends **only** the LLM provider's login mail to the account's
+//! login mailbox (`{slug}.login-<token>@…`), and proves that it did:
+//!
+//! * [`runner`] — the typed step model ([`StepKind`]) and [`PlaybookRunner`],
+//!   which skips steps whose effect is already present, pauses for human
+//!   step-up challenges and resumes the interrupted step, and reports exactly
+//!   what it changed when a run fails;
+//! * [`step_up`] — step-up detection, the operator prompt and cancellation;
+//! * [`target`] — [`WindowMode`] and [`PlaybookTarget`], which make a hidden
+//!   window impossible outside hermetic tests;
+//! * [`browser`] — the [`SetupBrowser`] action vocabulary (and, for tests,
+//!   the hermetic [`browser::FormBrowser`]);
+//! * [`session`] — [`ForwardingSetupSession`], which takes the provider's
+//!   forwarding-confirmation mail from the login mailbox, and the
+//!   [`ConfirmationFollower`];
+//! * [`scope`] — the provider-neutral [`ForwardingState`] and the scope gate
+//!   [`verify_scope`];
+//! * [`gmail`] and [`gmail_api`] — the Consumer Gmail and Google Workspace
+//!   playbooks (settings UI and Gmail API).
+//!
+//! Nothing here logs the inbound address, a confirmation link or code, or a
+//! token.
+
+pub mod browser;
+pub mod gmail;
+pub mod gmail_api;
+pub mod html;
+pub mod provider;
+pub mod runner;
+pub mod scope;
+pub mod session;
+pub mod step_up;
+pub mod target;
+
+pub use browser::{BrowserError, PageSnapshot, SetupBrowser};
+pub use gmail::GmailUiPlaybook;
+pub use gmail_api::{GmailApi, GmailApiPlaybook, ServiceAccountKey};
+pub use html::Locator;
+pub use provider::MailProvider;
+pub use runner::{
+    AppliedChange, DeliveryProbe, Playbook, PlaybookRunner, RunContext, RunnerConfig, SetupFailure,
+    SetupReport, SetupRequest, StepKind, StepOutcome, StepRecord, StepSpec,
+};
+pub use scope::{
+    ForwardingAddress, ForwardingFilter, ForwardingState, GlobalForwarding, ScopeReport,
+    ScopeViolation, verify_scope,
+};
+pub use session::{ConfirmationFollower, ForwardingConfirmation, ForwardingSetupSession};
+pub use step_up::{
+    OperatorPrompter, SetupCancel, SilentPrompter, StepUpDetector, StepUpKind, StepUpPrompt,
+};
+pub use target::{HermeticEndpoint, PlaybookTarget, WindowMode, enforce_window_policy};
+
+use crate::login_mail_channel::LoginMailChannelError;
+
+/// Why a playbook run failed. No variant carries the inbound address, a
+/// confirmation link or code, or a token.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlaybookError {
+    /// The target is not usable (a hermetic target that is not loopback, …).
+    #[error("invalid playbook target: {0}")]
+    InvalidTarget(String),
+    /// A hidden window was requested for a real provider.
+    #[error(
+        "refused to run a forwarding playbook in a hidden window against a real provider; setup \
+         runs in a window the operator can see"
+    )]
+    HiddenWindowRefused,
+    /// The playbook drives a settings UI and no browser was supplied.
+    #[error("this playbook drives the provider's settings UI and needs a visible browser")]
+    BrowserRequired,
+    /// A browser action failed.
+    #[error("browser: {0}")]
+    Browser(#[from] BrowserError),
+    /// A step-up challenge appeared (the runner pauses on it; it escapes a
+    /// run only if a playbook raises it outside the runner).
+    #[error("the provider asked for a step-up ({})", .0.as_str())]
+    StepUpDetected(StepUpKind),
+    /// The operator did not complete a step-up in time.
+    #[error("the step-up challenge during step '{0}' was not completed in time")]
+    StepUpTimedOut(&'static str),
+    /// One step was interrupted by step-up challenges too often.
+    #[error("step '{0}' kept hitting step-up challenges")]
+    StepUpLoop(&'static str),
+    /// The operator cancelled the run.
+    #[error("cancelled by the operator")]
+    Cancelled,
+    /// The provider has no forwarding-confirmation profile (yet).
+    #[error("{0} has no forwarding-confirmation sender profile")]
+    NoConfirmationProfile(MailProvider),
+    /// A `ForwardingSetupSession` was asked to open with a login profile.
+    #[error("{0:?} is not a forwarding-confirmation sender profile")]
+    NotAConfirmationProfile(String),
+    /// The login mailbox refused or failed.
+    #[error("login mailbox: {0}")]
+    Mailbox(LoginMailChannelError),
+    /// No confirmation mail arrived in time.
+    #[error("the provider's forwarding-confirmation mail did not arrive in time")]
+    ConfirmationTimedOut,
+    /// The confirmation was followed but the provider does not show the
+    /// address as confirmed.
+    #[error("the provider did not accept the forwarding confirmation")]
+    ConfirmationNotAccepted,
+    /// The confirmation link is not on the provider's confirmation origins.
+    #[error("the confirmation link is not on the provider's confirmation origins; not opened")]
+    UntrustedConfirmationLink,
+    /// Following the confirmation failed.
+    #[error("forwarding confirmation: {0}")]
+    Confirmation(String),
+    /// A confirmation is awaited but none was requested in this run.
+    #[error("no forwarding confirmation was requested in this run")]
+    ConfirmationNotRequested,
+    /// A provider API call failed.
+    #[error("provider API: {0}")]
+    Api(String),
+    /// A page did not have the expected shape (the UI drifted).
+    #[error("unexpected page: {0}")]
+    Page(String),
+    /// The scope gate failed.
+    #[error("scope verification failed: {}", violation_list(.0))]
+    ScopeViolations(Vec<ScopeViolation>),
+    /// The request is invalid (no sender domain, …).
+    #[error("invalid setup request: {0}")]
+    Invalid(String),
+    /// The provider's playbook is not implemented yet.
+    #[error("the playbook for {0} is not implemented yet")]
+    NotImplemented(MailProvider),
+}
+
+fn violation_list(violations: &[ScopeViolation]) -> String {
+    violations.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
+impl PlaybookError {
+    /// The stable code used in reports and the CLI's JSON.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidTarget(_) => "invalid-target",
+            Self::HiddenWindowRefused => "hidden-window-refused",
+            Self::BrowserRequired => "browser-required",
+            Self::Browser(_) => "browser",
+            Self::StepUpDetected(_) => "step-up-detected",
+            Self::StepUpTimedOut(_) => "step-up-timed-out",
+            Self::StepUpLoop(_) => "step-up-loop",
+            Self::Cancelled => "cancelled",
+            Self::NoConfirmationProfile(_) => "no-confirmation-profile",
+            Self::NotAConfirmationProfile(_) => "not-a-confirmation-profile",
+            Self::Mailbox(_) => "login-mailbox",
+            Self::ConfirmationTimedOut => "confirmation-timed-out",
+            Self::ConfirmationNotAccepted => "confirmation-not-accepted",
+            Self::UntrustedConfirmationLink => "untrusted-confirmation-link",
+            Self::Confirmation(_) => "confirmation",
+            Self::ConfirmationNotRequested => "confirmation-not-requested",
+            Self::Api(_) => "provider-api",
+            Self::Page(_) => "unexpected-page",
+            Self::ScopeViolations(_) => "scope-violation",
+            Self::Invalid(_) => "invalid-request",
+            Self::NotImplemented(_) => "not-implemented",
+        }
+    }
+}
