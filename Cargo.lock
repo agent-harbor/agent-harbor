@@ -2922,6 +2922,8 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "unicode-normalization",
+ "unicode-script",
  "url",
  "uuid",
 ]
