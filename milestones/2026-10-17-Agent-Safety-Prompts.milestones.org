@@ -220,8 +220,9 @@
       criticality, because the normal case IS the workspace root and the
       =may_write= test already refuses =/=, a top-level path, the home and
       every ancestor.
-    - [X] The enforcement self-test at session start, recorded on the session
-      as veto-live or not, with the reason
+    - [X] The enforcement self-test, recorded on the session as veto-live or
+      not, with the reason -- everything but its call site, which is S3's
+      (see the note at the end of this item and S3's first deliverable)
       -- =crates/ah-recorder/src/enforcement_self_test.rs=:
       =EnforcementSelfTest::prepare= creates a per-session nonce canary that
       the policy is told to refuse (=RemovalPolicy::with_canary=), runs a
