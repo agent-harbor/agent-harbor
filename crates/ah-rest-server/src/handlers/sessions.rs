@@ -7530,6 +7530,15 @@ async fn load_git_inspection(
     store: &dyn crate::models::SessionStore,
     session: &Session,
 ) -> ServerResult<crate::session_git::Inspection> {
+    // A workspace that lives in a VM or a container has no worktree on this
+    // server to inspect, recorded baseline or not: report it as unroutable
+    // (503) before a missing local baseline could report it as absent (404).
+    if session_requires_remote_executor(session) {
+        return Err(remote_workspace_unavailable(
+            session,
+            "inspect files or diffs",
+        ));
+    }
     crate::session_git::load(store, &session.id).await
         .map_err(|error| ServerError::Internal(error.to_string()))?
         .ok_or_else(|| ServerError::NotFound(format!("session '{}' has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD", session.id)))

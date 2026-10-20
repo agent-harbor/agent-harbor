@@ -17173,8 +17173,12 @@ mod tests {
         client.write_all(&payload).await?;
         client.shutdown().await?;
 
+        // A bound against a handler that never closes the connection, not a
+        // latency requirement: before it closes, the handler records the
+        // terminal status and captures the workspace (a `git` run), which took
+        // over a second in a full-suite run on a loaded host.
         let reverse_result = timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(30),
             TaskManagerMessage::read_from(&mut client),
         )
         .await
