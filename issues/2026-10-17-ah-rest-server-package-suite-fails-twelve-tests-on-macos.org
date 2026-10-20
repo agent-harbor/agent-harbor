@@ -141,6 +141,70 @@
   =rate_limit=, ownership or parking -- and the only one in a file it touched
   (=executor.rs=) is the load artefact above, which passes alone.
 
+* Linux too (2026-10-20): families 2 and 3 are not macOS-specific, plus one live failure
+
+  Observed in agent-harbor @ =097c035f2= (identical to =origin/agents= at the time), Linux
+  x86_64, =just test-rust-package ah-rest-server=. The branch that ran it adds only
+  =tests/email_forwarding_playbooks.rs=, which none of the failures below is in. Six tests
+  fail reproducibly:
+
+  | test | observed |
+  |------+----------|
+  | the four =session_diff_executor_routing= tests of family 2 | =404= where the test wants =503= |
+  | =session_sharing_redaction_honesty::external_grant_redacts_diff_files_and_content= | =404= where the test wants =200= |
+  | =devcontainer_image_task_launch_live::devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target= | the real target session ends =Failed=, the test asserts =Completed= |
+
+  So the title's "on macOS" no longer holds for families 2 and 3: the same five fail on
+  Linux, with the same status codes. The run output did not say which of the redaction
+  test's two =/diff= status assertions failed (the owner's or the external grantee's).
+  Both want =200=. That test's fixture is a real git worktree created through
+  =create_owned_session_at=, not a VM session, so the family-2 trace above
+  (=workspace_provider: "vm"= with =RuntimeType::Local=) does not explain it unchanged. It is
+  related only in that both answer "absent" where a served diff was expected.
+
+** Not introduced by =0d61ccff9=
+
+  =0d61ccff9 feat(hosted): serve hosted workspaces from the executor that holds them= was the
+  obvious suspect for the 404s. It rewrote large parts of =handlers/sessions.rs= and added
+  =hosted_workspace.rs=. History rules it out. All five failed in the macOS run at
+  =f72b57268a= recorded above, and =f72b57268a= is an *ancestor* of =0d61ccff9=
+  (=git merge-base --is-ancestor f72b57268a 0d61ccff9= succeeds; the reverse fails). That
+  commit's only change to =executor_routing.rs= is in
+  =DurableExecutorPullClient=: the enqueue flag became =request.is_idempotent()= instead of
+  =!execute_agent=, which does not touch =resolve_executor_dispatch= or the
+  =LocalFallback= / =Unreachable= decision. Inferred from history, not bisected: 0d61ccff9
+  may have changed the code these tests reach, but the failures predate it.
+
+** Spec grounding
+
+  - Family 2: =specs/REST-Service/API.md=, milestone *QC — QUIC streams for push + pull*,
+    says that "server REST handlers route to executor when the session is executor-resident"
+    and names a "=503= + =executor_unreachable= error contract". That supports a =503= for a
+    session the server cannot route. It does not settle the open question traced above,
+    whether a =RuntimeType::Local= session with =workspace_provider: "vm"= counts as
+    executor-resident.
+  - Redaction: =specs/Session-Sharing.md= (the *View* capability table, and the paragraph
+    on file diffs and snapshot browsing) gives a view grant the existing
+    =/sessions/{id}/diff= and =/files= endpoints, filtered to what the grant may see.
+    A =404= on =/diff= for an owned session over a real worktree contradicts it. Whichever
+    caller got the =404=, the redaction itself is never reached, so this test no longer
+    proves anything about scrubbing.
+
+** The live devcontainer failure may be environmental
+
+  The test needs a working Docker or Podman and builds a busybox image carrying a real =ah=
+  and =mock-agent= (the =target-acp-complete.yaml= scenario). Its per-test log
+  (=target/test-logs/ah-rest-server/devcontainer-image-task-launch-live/devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target-<uuid>.log=)
+  shows the image build, the retained launch and the target session reaching =Running=, and
+  then ends. The terminal session and its =failure_reason= are not written to it, so this
+  run does not say why the target session failed. Its sibling
+  =devcontainer_oci_image_task_launch_live_cleans_retained_container_after_remote_terminal=,
+  which uses a synthetic remote status instead of a real target =ah=, did not fail. That
+  points at the in-container =ah= or =mock-agent= run, or at the container environment,
+  rather than at the REST handoff. A host-side cause (container runtime, network, image
+  content) cannot be ruled out from this run. Confirming needs the target session's
+  =failure_reason=, and the test should log it on this assertion.
+
 * Expected
 
   Each family tracked and fixed on its own. The first one should be folded into the
