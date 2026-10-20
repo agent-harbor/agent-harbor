@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-18
+:last_updated: 2026-10-20
 :current_milestone: SDS2
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
 :next_steps: SDS1 is completed (verified on Linux; the macOS and Windows code paths are covered by platform-parameterized tests and were not compiled for those targets). Execute SDS2 (SQLCipher compatibility spike) next.
@@ -58,16 +58,17 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 - test_name: test_master_key_prefers_os_store_and_never_writes_mirror_on_macos
   file: crates/ah-local-db/src/chat_history_keys.rs
   description: With a mock keyring holding key A and a mirror file holding key B, loading returns A, and on macOS deletes the mirror. With an empty store and no mirror, a new key is created in the store only.
-  status: passing 2026-10-18 (Linux, platform-parameterized loader with the keyring_core mock store)
+  status: passing 2026-10-20 (Linux, platform-parameterized loader with the keyring_core mock store; first passed 2026-10-18)
   falsifying_mutation: Restoring the file-first read returns B. (Applied 2026-10-18: the test failed; reverted.)
 - test_name: test_chat_history_handler_refuses_without_key
   file: crates/ah-rest-server/src/handlers/chat_history.rs
   description: The REST handler returns 503 when the key loader fails, and never seals with a constant key.
-  status: passing 2026-10-18
+  status: passing 2026-10-20 (first passed 2026-10-18)
 - test_name: test_default_sensitive_paths_hide_agent_harbor_state
   file: crates/ah-config-types/src/sandbox_profiles/tests.rs
   description: The resolved policy of every built-in sandbox profile hides the daemon database, key files and vault paths.
-  status: passing 2026-10-18 (Linux, macOS and Windows layouts)
+  status: passing 2026-10-20 (Linux, macOS and Windows layouts; first passed 2026-10-18)
+  falsifying_mutation: Resolving with an empty sensitive-data set. (Applied 2026-10-20: the test failed; reverted.)
 
 *** Implementation Details
 

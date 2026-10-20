@@ -1331,7 +1331,13 @@ fn test_default_sensitive_paths_hide_agent_harbor_state() {
     use std::ffi::OsString;
     use std::path::PathBuf;
 
-    let layouts: Vec<(StatePlatform, Vec<(&str, &str)>, Vec<PathBuf>)> = vec![
+    /// A platform, its environment, and the paths that must be hidden there.
+    type Layout = (
+        StatePlatform,
+        Vec<(&'static str, &'static str)>,
+        Vec<PathBuf>,
+    );
+    let layouts: Vec<Layout> = vec![
         (
             StatePlatform::Linux,
             vec![("HOME", "/home/fixture")],
@@ -1399,13 +1405,8 @@ fn test_default_sensitive_paths_hide_agent_harbor_state() {
                 user(json!({ "sandbox": { "blacklist-paths": ["/fixture/other-secret"] } })),
                 repo(json!({ "sandbox": { "blacklist-paths": [] } })),
             ];
-            let spec = match resolve(&request, layers) {
-                Ok(spec) => spec,
-                // The third-party profile may refuse the layers' overrides
-                // (tighten-only); resolve it plainly then.
-                Err(_) => resolve(&request, Vec::new())
-                    .unwrap_or_else(|e| panic!("{platform:?}/{name}: {e}")),
-            };
+            let spec =
+                resolve(&request, layers).unwrap_or_else(|e| panic!("{platform:?}/{name}: {e}"));
             let hidden = hidden(&spec);
             for path in required {
                 let path = path.to_string_lossy().into_owned();
@@ -1440,4 +1441,5 @@ fn an_unrepresentable_sensitive_path_fails_resolution() {
     let errors = resolve(&request, Vec::new()).expect_err("fails closed").errors;
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].message.contains("cannot be hidden"), "{errors:?}");
+    assert_eq!(errors[0].profile.as_deref(), Some("local"), "{errors:?}");
 }

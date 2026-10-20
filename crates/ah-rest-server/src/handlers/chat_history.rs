@@ -565,6 +565,14 @@ pub async fn get_session_detail(
 
 #[cfg(test)]
 mod tests {
+    //! Mock justification: `FailingKeys` and `FixedKeys` stand in for the
+    //! production key loader, whose failure modes (a locked Keychain, an
+    //! absent Secret Service) cannot be produced on demand on a test host; the
+    //! loader itself is tested against real files and the `keyring_core` mock
+    //! in `ah_local_db::chat_history_keys`. `MockServerDependencies` supplies
+    //! the rest of `AppState` (task manager, sandbox backends) that the
+    //! history handlers never touch; the history store under test is the real
+    //! one on a real SQLite database.
     use super::*;
     use ah_local_db::{
         ChatAeadCipher, ChatConversationPayload, ChatHistoryKeySource, ChatHistoryResult,
