@@ -692,8 +692,24 @@
 
    Worth reconciling: either =mandatory()= should require =if: ${{ !cancelled() }}= rather
    than forbid any =if:=, or it should say that it governs event conditions only. As written
-   it reads as a guarantee it does not give. Not changed here -- it is a hostile-tested
-   contract and the change belongs with its own mutation case.
+   it reads as a guarantee it does not give.
+
+   *Deliberately not changed, and the two open contract items share one root cause.* The
+   change belongs with its own mutation case in
+   =tests/agents_branch_ci_contract_mutations.py=, which asserts the contract *rejects* each
+   mutation -- and I cannot run that harness here, because the contract is the same one that
+   is unrunnable on macOS (=check_cgroup_wrapper= reads =/proc/self/cgroup=,
+   =check_prereqs= wants =setsid= and =unshare=). So "reconcile =mandatory()=" is blocked on
+   "make the contract runnable off Linux", not independent of it.
+
+   That ordering matters because of what happened when I ignored it: the first attempt here
+   added =sys.platform != "linux"= skips to those two checks, and the mutation harness
+   immediately reported =mutation 'wrapper-is-a-plain-exec' was accepted by the contract= --
+   a check that cannot be performed on a platform must not become one that silently passes
+   there. The honest fix is a third outcome (NOT PERFORMED, distinct from pass) that the
+   mutation harness also understands, which is a design change to someone else's hostile
+   test, and editing it blind while =lint= is the gate I have just turned green is how =lint=
+   went red in the first place. Left to its owner with both options named.
 
 * 2026-10-20: =Commercial platform Postgres tests= timed out, 35m -> 45m+ on the same code
 
