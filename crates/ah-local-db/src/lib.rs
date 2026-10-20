@@ -66,6 +66,7 @@ pub mod session_suggestions;
 pub mod shard_coordinator;
 pub mod shards;
 pub mod share_grants;
+pub mod sqlcipher;
 pub mod starting_point_selection;
 pub mod task_operations;
 pub mod task_wait_events;

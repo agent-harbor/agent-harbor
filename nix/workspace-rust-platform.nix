@@ -10,10 +10,20 @@
 # extraRegistries describes alternate Cargo sources and therefore cannot
 # replace the already built-in crates.io source without generating a duplicate
 # source entry in .cargo/config.toml.
+#
+# The one other addition is perl on every package's build PATH. Since SDS2
+# (milestones/2026-10-16-Sensitive-Data-Sources.milestones.org) `ah-local-db`
+# links SQLCipher through `libsqlite3-sys`'s `bundled-sqlcipher-vendored-openssl`
+# feature on Linux, so any package whose graph includes it compiles OpenSSL from
+# the `openssl-src` crate, whose `Configure` is a perl script. The stdenv build
+# PATH has no perl, and adding it here keeps every caller from having to know
+# which of its binaries reach `ah-local-db`. Callers pass attribute sets (not
+# `finalAttrs` functions), which is what the merge below requires.
 {
   lib,
   rustPlatform,
   fetchurl,
+  perl,
 }:
 let
   cratesIoApiPrefix = "https://crates.io/api/v1/crates/";
@@ -44,5 +54,9 @@ let
 in
 {
   inherit importCargoLock workspaceFetchurl;
-  buildRustPackage = rustPlatform.buildRustPackage.override { inherit importCargoLock; };
+  buildRustPackage =
+    args:
+    (rustPlatform.buildRustPackage.override { inherit importCargoLock; }) (
+      args // { nativeBuildInputs = (args.nativeBuildInputs or [ ]) ++ [ perl ]; }
+    );
 }

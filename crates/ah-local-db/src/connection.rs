@@ -72,7 +72,11 @@ const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(60);
 ///
 /// <https://www.sqlite.org/pragma.html#pragma_synchronous>
 /// <https://www.sqlite.org/pragma.html#pragma_fullfsync>
-const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
+///
+/// Public so a keyed pool (SDS3) and the SQLCipher spike suite
+/// (`tests/sqlcipher_compat.rs`) apply exactly this sequence after the key,
+/// instead of a copy that could drift. Each entry is `(name, statement)`.
+pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
     ("busy_timeout", "PRAGMA busy_timeout = 60000"),
     ("synchronous", "PRAGMA synchronous = FULL"),
     ("fullfsync", "PRAGMA fullfsync = ON"),

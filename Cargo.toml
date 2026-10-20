@@ -260,6 +260,8 @@ members = [
   "crates/ah-session-supervision",
   "crates/ah-snapshot-service",
   "crates/ah-source-snapshot",
+  # SDS2: plain SQLite vs SQLCipher insert/FTS5/open benchmark (`just bench-sqlite-engines`).
+  "crates/ah-sqlite-engine-bench",
   "crates/ah-ssh-bridge",
   # Agent stall detector for anti-halting system (thinking progress watchdog)
   "crates/ah-stall-detector",

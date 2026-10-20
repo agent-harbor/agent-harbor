@@ -170,11 +170,13 @@ def validate_source_contract(sources: SourceFiles) -> None:
     native_platform = """workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
+        inherit (pkgs.buildPackages) perl;
       };"""
     static_platform = """workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
+        inherit (pkgs.pkgsStatic.buildPackages) perl;
       };"""
     require(
         packages.count(native_platform) == 1,
@@ -261,6 +263,11 @@ def validate_source_contract(sources: SourceFiles) -> None:
         helper.count("rustPlatform.buildRustPackage.override") == 1
         and helper.count("inherit importCargoLock;") == 1,
         "workspace builder must inject its importer into buildRustPackage",
+    )
+    require(
+        helper.count("(args.nativeBuildInputs or [ ]) ++ [ perl ]") == 1,
+        "workspace builder must put perl on every package's build PATH "
+        "(openssl-src, vendored by ah-local-db's SQLCipher engine since SDS2)",
     )
     require(
         re.search(r"\bextraRegistries\s*=", helper) is None,
@@ -605,11 +612,13 @@ def nix_expression(
         platform_arguments = """
     inherit (pkgs) lib;
     inherit (pkgs.pkgsStatic) rustPlatform;
-    inherit (pkgs.pkgsStatic.buildPackages) fetchurl;"""
+    inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
+    inherit (pkgs.pkgsStatic.buildPackages) perl;"""
         package_name = "cargo-registry-contract-static"
     else:
         platform_arguments = """
-    inherit (pkgs) lib rustPlatform fetchurl;"""
+    inherit (pkgs) lib rustPlatform fetchurl;
+    inherit (pkgs.buildPackages) perl;"""
         package_name = "cargo-registry-contract"
     return f"""
 let
@@ -654,6 +663,7 @@ let
   pkgs = import source {{ system = builtins.currentSystem; }};
   workspaceRustPlatform = import {json.dumps(str(helper_path))} {{
     inherit (pkgs) lib rustPlatform fetchurl;
+    inherit (pkgs.buildPackages) perl;
   }};
   singular = workspaceRustPlatform.workspaceFetchurl {{
     name = "cargo-registry-singular-probe";
