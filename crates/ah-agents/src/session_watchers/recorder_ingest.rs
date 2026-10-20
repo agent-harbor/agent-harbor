@@ -6410,10 +6410,35 @@ mod tests {
         );
         std::fs::remove_file(&deleted).context("delete pre-spawn rollout")?;
 
+        // ext4 stamps birth times from the coarse kernel clock (one tick is
+        // milliseconds) and recycles the deleted inode at once, so a file
+        // written right after the delete can carry the deleted file's
+        // identity AND birth time: that is indistinguishable from the deleted
+        // file, not the recycled number this test is about. Recreate it until
+        // the clock has moved past the deleted file's birth time. A launch
+        // cannot hit that tie: every baseline file was born before the
+        // pre-spawn baseline scan, and the agent creates its rollout only
+        // after it has been spawned and started up, which takes far longer
+        // than one tick. Were it to happen anyway, the rollout would be
+        // skipped (not recorded), never a pre-spawn file adopted.
         let current = sessions.join("rollout-current.jsonl");
-        std::fs::write(&current, codex_session(&workspace, "current recording"))
-            .context("write current rollout")?;
-        let current_metadata = std::fs::symlink_metadata(&current).context("stat current")?;
+        let mut attempts = 0;
+        let current_metadata = loop {
+            std::fs::write(&current, codex_session(&workspace, "current recording"))
+                .context("write current rollout")?;
+            let metadata = std::fs::symlink_metadata(&current).context("stat current")?;
+            if metadata.created().ok() != deleted_created {
+                break metadata;
+            }
+            attempts += 1;
+            anyhow::ensure!(
+                attempts < 100,
+                "the current rollout keeps the deleted file's birth time; {}",
+                log.failure_hint()
+            );
+            std::fs::remove_file(&current).context("delete same-tick current rollout")?;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
         let current_identity = native_session_file_identity(&current, &current_metadata);
         plan.baseline.identities.insert(current_identity, deleted_created);
         log.append(format!(

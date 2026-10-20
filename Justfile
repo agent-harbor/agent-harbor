@@ -3018,6 +3018,15 @@ build-rust-unit-test-binaries:
     # depending on the whole set, which drags in FUSE and the snapshot
     # harness the unit shard does not need.
     {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_HANG_DIAG_FIXTURES}}
+    # Same shape, one crate over: `ah-cli` and `ah-agents` depend on
+    # `ah-command-relay` as a LIBRARY, which produces no
+    # `target/debug/ah-command-relay`, and the recorder looks for that binary
+    # beside its own executable. Its live tests then fail with "the
+    # ah-command-relay binary is not beside ...; build it (cargo build -p
+    # ah-command-relay)" -- six of them on the darwin leg once M11 phase 2b
+    # landed. It is in `CARGO_BUILD_RUST_TEST_BINARIES` already; the unit
+    # shard needs it too.
+    {{CARGO_DEBUG_ENV}} cargo build {{CARGO_BUILD_JOBS}} {{CARGO_BUILD_AH_COMMAND_RELAY}}
     {{ if os_family() == "windows" { "echo 'Skipping FUSE host build on Windows (test is linux/macos-gated)'" } else { CARGO_DEBUG_ENV + " cargo build " + CARGO_BUILD_JOBS + " -p agentharborfs-fuse-host --bin agentharborfs-fuse-host" } }}
 
 # Build the real production CLI plus the bounded pressure/evidence binaries.
