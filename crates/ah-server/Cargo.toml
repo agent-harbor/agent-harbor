@@ -76,6 +76,15 @@ tokio = { workspace = true, features = [
 ] }
 tracing-subscriber = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# `pidfile::is_zombie`. XNU has no `/proc`, and the question "has this pid
+# exited but not been reaped" already has one answer in this workspace:
+# `ah-proc-inspect` reports `ProcessExited` exactly for a pid that exists while
+# `proc_pidinfo` answers `ESRCH`, which is a zombie. A second reading of
+# `kinfo_proc.kp_proc.p_stat` here would be a second instrument nobody
+# calibrated against the first. macOS-only, so no other platform gains the edge.
+ah-proc-inspect = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
 

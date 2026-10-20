@@ -3624,6 +3624,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-passthrough-protocol",
+ "ah-proc-inspect",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
