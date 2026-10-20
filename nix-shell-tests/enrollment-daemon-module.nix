@@ -282,6 +282,22 @@ let
     else
       throw "M12 assertion failed: module must declare the ah-enroll system user with group ah-enroll";
 
+  # Executor-Enrollment.md §2.3.3: the daemon's own account is never the
+  # identity an agent session runs as, so the module provisions the one
+  # sessions do run as.
+  assertSessionUserDeclared =
+    if
+      builtins.hasAttr "agent" users
+      && users.agent.isSystemUser == true
+      && users.agent.group == "agent"
+      && users.agent.home == "/home/agent"
+      && builtins.hasAttr "agent" groups
+      && builtins.elem "ah-enroll-client" users.agent.extraGroups
+    then
+      true
+    else
+      throw "E2 assertion failed: module must declare the agent session user (group agent, home /home/agent, in ah-enroll-client)";
+
   allChecks = [
     assertWantedByEmpty
     assertExecStartContainsSuffix
@@ -294,6 +310,7 @@ let
     assertWorkspaceRoots
     assertGroupsDeclared
     assertServiceUserDeclared
+    assertSessionUserDeclared
   ];
 
 in

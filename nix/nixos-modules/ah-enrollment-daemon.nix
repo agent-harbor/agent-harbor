@@ -318,6 +318,23 @@ in
     users.groups.${cfg.adminGroup} = { };
     users.groups.${cfg.clientGroup} = { };
 
+    # The account agent sessions run as (Executor-Enrollment.md §2.3.3):
+    # the daemon's own account never is one, and the unit below already
+    # binds and writes `/home/agent` for it. Without it (and without
+    # `agent-session-user`), the daemon falls back on inferring each
+    # workspace's owner and refuses the session when that is itself or
+    # root. `mkDefault` so an image that provisions `agent` with its own
+    # uid, shell and groups (ah-linux-nixos-base.nix) keeps them.
+    users.users.agent = {
+      isSystemUser = lib.mkDefault true;
+      group = lib.mkDefault "agent";
+      home = lib.mkDefault "/home/agent";
+      createHome = lib.mkDefault true;
+      description = lib.mkDefault "Agent Harbor agent session user";
+      extraGroups = [ cfg.clientGroup ];
+    };
+    users.groups.agent = { };
+
     # Make the `ah` binary available system-wide so `ah enroll daemon
     # enable` and the admin/client CLI flows resolve without operators
     # having to opt into a separate `environment.systemPackages` entry.

@@ -1166,6 +1166,14 @@
       (as =resolve= is), the Unix-only monitor and live Anti-Halting tests and
       their helpers are gated, and the launch-plan fixture spells a
       platform-absolute path.
+    - [X] An executor daemon never runs a session as itself because no other
+      identity resolved (Executor-Enrollment §2.3.3): on Unix, root or
+      =ah-enroll= without =agent-session-user= or the built-in =agent= account
+      goes on to the lower sources and refuses the agent, its hosted workspace
+      operations and its ancillary =git= with =session_identity_refused= when
+      they name only itself or root; every source is held to the
+      daemon-equivalence check; a user's own daemon runs sessions as its user;
+      the NixOS module provisions =agent=.
 
 *** Verification
     - test_name: a_sub_session_on_another_executor_works_on_the_tasks_state_and_merges_it_back
@@ -1200,4 +1208,13 @@
       status: passing
     - test_name: executor_snapshot_registry_entries_are_listed_and_deleted_per_org
       description: through the real request login under forced RLS, the registry is listed and deleted only in the signed organization
+      status: passing
+    - test_name: execute_agent_refuses_when_only_the_daemons_own_identity_resolves
+      description: a service daemon with no agent account and no agent-session-user, whose workspace it owns, refuses the agent with session_identity_refused and runs nothing
+      status: passing
+    - test_name: a_service_daemon_with_no_session_identity_refuses_workspace_operations
+      description: the same daemon refuses a hosted workspace operation; as a user's own daemon it serves it
+      status: passing
+    - test_name: a_service_daemon_with_no_session_account_fails_closed
+      description: the Unix decision for root and ah-enroll with nothing resolvable is a refusal naming the daemon's account, the missing agent account and both remedies; companions cover the daemon's own account, root and a uid-0 alias as owners, the built-in account, a configured account and a user's own daemon
       status: passing

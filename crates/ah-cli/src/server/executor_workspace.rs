@@ -364,18 +364,18 @@ pub fn served_directories(
 ///
 /// Roots: [`served_directories`] (the override variable, the
 /// `enrollment.workspace-roots` key, else the session identity's own home:
-/// the `drop-privs-exec` target's home on Unix, the daemon's own home when
-/// sessions run as the daemon, none for a Windows service, whose sessions'
-/// identities are resolved per session), plus `default_cwd`, the daemon's
-/// default agent workspace.
+/// the `drop-privs-exec` target's home on Unix, the user's home for a user's
+/// own daemon, whose sessions run as that user, none for a service daemon
+/// whose sessions' identities are resolved per session), plus `default_cwd`,
+/// the daemon's default agent workspace.
 ///
 /// Protected: the enrollment state directory and the control socket's
 /// directory (the SVID private key and `enrollments.toml` live there), the
 /// durable database's directory (and with it the daemon's snapshot store), the
 /// recordings directories, the configuration files, and the daemon's own home
-/// when sessions do not run as the daemon. A directory that is the daemon's
-/// home when sessions run as the daemon is never protected as a whole (its
-/// files are), so the workspaces in it stay servable.
+/// unless it is a user's own daemon. A user's own daemon's home is never
+/// protected as a whole (its files are), so the workspaces in it stay
+/// servable.
 pub fn production_policy(default_cwd: Option<&Path>) -> WorkspaceRootPolicy {
     let mut policy = WorkspaceRootPolicy::default();
     let resolved_config = crate::config::load_config(None, None, None)
@@ -4375,6 +4375,63 @@ mod tests {
             "{refused:?}; log: {}",
             log.display()
         );
+    }
+
+    /// A service daemon (root or `ah-enroll`; here, a user daemon made to
+    /// report one) with no `agent` account and no `agent-session-user`, whose
+    /// workspace the daemon itself owns, has no session identity but its own,
+    /// so it refuses the workspace operation rather than performing it as
+    /// itself (`specs/Executor-Enrollment.md` §2.3.3).
+    #[tokio::test]
+    async fn a_service_daemon_with_no_session_identity_refuses_workspace_operations() {
+        let log = review_log("service-daemon-without-a-session-identity");
+        #[cfg(unix)]
+        if crate::server::session_identity::unix_account_named(
+            crate::server::session_identity::BUILT_IN_SESSION_ACCOUNT,
+        )
+        .is_some()
+        {
+            append_log(&log, "skipped: this host has the built-in session account");
+            return;
+        }
+        let machine = DaemonMachine::new();
+        let state = ExecutorWorkspaceState::new(machine.policy())
+            .with_snapshot_root(machine.served.join("snapshots"));
+        std::fs::create_dir_all(machine.workspace.join(".ah")).expect(".ah");
+        std::fs::write(machine.workspace.join(".ah").join("x"), "x").expect("file");
+        let answer = {
+            let _service = crate::server::session_identity::service_daemon_for_test();
+            serve(
+                &state,
+                "s",
+                &machine.workspace.to_string_lossy(),
+                op_read(".ah/x"),
+            )
+            .await
+        };
+        append_log(&log, &format!("{answer:?}"));
+        let refused = answer.expect_err("a service daemon with no session identity refuses");
+        assert_eq!(
+            refused.code,
+            ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE,
+            "{refused:?}; log: {}",
+            log.display()
+        );
+        assert!(
+            refused.message.contains("refusing to run an agent session as"),
+            "the workspace owner (the daemon's own account) was not refused as such:              {refused:?}; log: {}",
+            log.display()
+        );
+        // Control: the same daemon, as the user's own, serves the operation.
+        let served = serve(
+            &state,
+            "s",
+            &machine.workspace.to_string_lossy(),
+            op_read(".ah/x"),
+        )
+        .await;
+        append_log(&log, &format!("{served:?}"));
+        assert!(served.is_ok(), "{served:?}; log: {}", log.display());
     }
 
     /// The account this test process runs as: the daemon's own, here.

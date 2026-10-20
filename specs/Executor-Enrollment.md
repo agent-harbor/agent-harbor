@@ -386,19 +386,35 @@ fails closed, with a diagnostic naming the user and the path. The full
 rules, the `agent-session-user` key and its scoping are in
 [Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
 
+On Unix, the built-in `agent` account, which the executor images and the NixOS
+module provision, is what configuration names when no layer sets
+`agent-session-user`. A daemon running as root or `ah-enroll` on a host without
+it goes on to the lower sources (the workspace owner, for the remote requests
+an executor receives), and when they name nothing it may run as, the session
+fails closed with `session_identity_refused` and a diagnostic naming the
+daemon's account, the missing `agent` account and both remedies: it never runs
+the agent, or the session's hosted workspace operations, as itself. A user's
+own daemon (§2.4) is not a service account: it runs its sessions as its user,
+who asked for them and owns what it serves, and refuses a configured account,
+which it cannot switch to.
+
 `agent-session-user` is settable from a repository's own
 `.agents/config.toml`, so no value of it may make the daemon's account, or one
 equivalent to it, the session identity: an agent running as the daemon (or as
 an account that can read its secrets) can read the SVID private key by absolute
-path from any workspace, whatever §6.9's root policy refuses. A configured
-account is therefore refused, before an agent or a hosted workspace operation
-runs, when it is the daemon's own account (by uid on Unix, by SID on Windows),
-the superuser or a machine service account or group (the deny-list), or an
-account that can read an enrollment's identity key or bootstrap handoff or the
-enrollment registry, or connect to the control socket (asked of the operating
-system: mode bits on Unix, an impersonated open on Windows;
-`session_identity::refuse_daemon_equivalent_account`). The refusal is
-`session_identity_refused`, terminal at the gateway.
+path from any workspace, whatever §6.9's root policy refuses. A session
+account is therefore refused, whichever source named it, before an agent or a
+hosted workspace operation runs, when it is the daemon's own account (by uid
+on Unix, by SID on Windows), the superuser or a machine service account or
+group (the deny-list), or an account that can read an enrollment's identity
+key or bootstrap handoff or the enrollment registry, or connect to the control
+socket (asked of the operating system: mode bits on Unix, an impersonated open
+on Windows; `session_identity::refuse_daemon_equivalent_account`). The refusal
+is `session_identity_refused`, terminal at the gateway. Privilege the account
+can gain is not consulted: an image that grants the session account
+passwordless `sudo` (the images do today) gives its agents the daemon's
+identity whatever this check finds; that gap is open
+(`issues/2026-10-20-the-session-account-the-images-provision-has-passwordless-sudo.org`).
 
 ### 2.4 Automatic enrollment — the default path for a user's own machine
 
@@ -2076,20 +2092,22 @@ prepared or spawned in it.
   `services.agent-harbor.enrollment-daemon.workspaceRoots` sets for the unit
   (and binds each directory into it). Unset, the default is narrow: the home of
   the session identity itself (Unix: the `drop-privs-exec` target's home,
-  `/home/agent`; the daemon's own home when sessions run as the daemon), never
-  the directory that holds every user's home — on a multi-user executor that
-  would let one session's operations reach another user's home. A Windows
-  service resolves each session's identity per session, so it serves nothing
-  by default but its default agent workspace: its operator names the
-  directories. The daemon's default agent workspace (`pick_in_vm_default_cwd`)
-  is always served.
+  `/home/agent`; a user's own daemon (§2.4), whose sessions run as that user:
+  the user's home), never the directory that holds every user's home — on a
+  multi-user executor that would let one session's operations reach another
+  user's home. A service daemon that resolves each session's identity per
+  session (a Windows service; a Unix one with neither `agent-session-user` nor
+  the `agent` account, §2.3.3) serves nothing by default but its default agent
+  workspace: its operator names the directories. The daemon's default agent
+  workspace (`pick_in_vm_default_cwd`) is always served.
 - _The daemon's own directories_: the enrollment state directory (where the
   host's configuration puts it and where the default does), the directory of
   the control socket, each enrollment's identity directory (certificate and
   SVID private key) and bootstrap handoff, the durable database's directory
   (with the daemon's snapshot store beside it), the recordings directories,
   the configuration files, every snapshot store an operation uses, and the
-  daemon's own home when sessions do not run as the daemon.
+  daemon's own home unless it is a user's own daemon (whose sessions run as
+  that user, in that home).
 
 An executor that declares no policy (no hosted workspace service) refuses
 every root.
@@ -2097,23 +2115,24 @@ every root.
 **Identity (on the executor).** A workspace operation never runs with more
 privilege than the session's own agent: it runs as the identity the executor
 runs that session's agent as, decided exactly as `ExecuteAgent` decides it
-(`agent-session-user` at the workspace's configuration scope, then the
-request origin; `in_vm_local_services::as_session_identity`):
+(§2.3.3; `in_vm_local_services::as_session_identity`):
 
-| Platform | Agent runs as another identity                                                                                                   | Agent runs as the daemon                  |
-| -------- | -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------- |
-| Unix     | the hidden `ah server workspace-op` helper, through `ah server drop-privs-exec` (directly, or the `sudo` bridge for `ah-enroll`) | in the daemon, with the agent's privilege |
-| Windows  | the same helper, through `ah server run-as-user` (a service-hosted daemon)                                                       | in the daemon, with the agent's privilege |
+| Daemon                                         | Where the operation runs                                                                                                         |
+| ---------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| Unix, root or `ah-enroll`                      | the hidden `ah server workspace-op` helper, through `ah server drop-privs-exec` (directly, or the `sudo` bridge for `ah-enroll`) |
+| Windows service                                | the same helper, through `ah server run-as-user`                                                                                 |
+| A user's own daemon (§2.4), nothing configured | in the daemon: its sessions run as its user, so this is the agent's privilege                                                    |
 
 The helper reads one request on standard input (the operation, the root and
 the daemon's policy) and answers on standard output; it re-checks the root,
 canonically, as the session identity, and keeps its snapshots in that
 identity's own store. The daemon still serializes what must be atomic: the
 per-file write lock behind a compare-and-set, the milestone file, and every
-snapshot operation. An identity that cannot be resolved, or a configured
-account that does not exist, is a refusal; nothing runs as the daemon in its
-place. Nor does a configured account equivalent to the daemon (§2.3.3): that is
-`session_identity_refused`.
+snapshot operation. A service daemon's own account is never the session
+identity, so an identity that cannot be resolved, an account that does not
+exist, and an account equivalent to the daemon (§2.3.3) are refusals,
+`session_identity_refused`: nothing runs as the daemon in the session
+identity's place.
 
 <!-- cspell:words fsmonitor textconv -->
 
