@@ -3433,6 +3433,7 @@ dependencies = [
 name = "ah-safety-harness"
 version = "0.6.14"
 dependencies = [
+ "ah-command-trace-proto",
  "libc",
  "tempfile",
  "uuid",
