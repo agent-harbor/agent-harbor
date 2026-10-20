@@ -450,15 +450,15 @@ DESCRIPTION
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`
   ([Hard-Credential-Enrollment-and-Transfer.md](../Hard-Credential-Enrollment-and-Transfer.md)).
-- ☐ **Repository-scoped account routing preview, session account affinity, and 5-hour session-limit wait-out (`RAR2`–`RAR6`):**
+- ✓ **Repository-scoped account routing preview, session account affinity, and rate/usage-limit wait-out (`RAR2`–`RAR6`):**
 
   ```text
   ah credentials resolve [--agent <AGENT>] [--repo <NAME_OR_PATH>...] [--profile <EXECUTION_PROFILE>] [--explain] [--json]
   ```
 
-  - Resolves and explains the effective `allowed-providers`, `allowed-accounts`, matched `[[credentials.routing.rules]]` per layer, and selected account for a repository set or execution profile without starting a session.
+  - ✓ (`RAR6`) Resolves and explains the effective `allowed-providers`, `allowed-accounts`, matched `[[credentials.routing.rules]]` per layer, and selected account for a repository set or execution profile without starting a session.
   - ✓ (`RAR5`) Session launch commands that run the agent through `ah agent start` (`ah agent start`, the agent launchers `ah claude`, `ah codex`, `ah gemini`, `ah grok`, …, and `ah session new`, which share the launch flags) accept `--wait-out-session-limit-up-to <DURATION>` (or integer minutes `N`; env `AH_CREDENTIALS_WAIT_OUT_SESSION_LIMIT_UP_TO`) to override `credentials.switching.wait-out-session-limit-up-to` (default `15m`) for that session; the value reaches the LLM API proxy's credential switcher with the proxy session. `ah task` has no such flag: daemon-executed tasks run `ah agent start` without `--llm-api-proxy-url`, so they get no managed proxy session and no wait-out; the managed proxy (and with it the wait-out) applies to launches given `--llm-api-proxy-url`, which resolve the value from the flag, the environment and the configuration where they run.
-  - `ah session show <ID> [--json]` and `ah execution-profile preview` surface `associated_account`, `associated_provider`, `account_lineage`, `governed_repositories` ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), `allowed_providers`, `allowed_accounts`, and any active `rate_limit_wait` state (`reset_at`, `remaining_seconds`, `wait_out_up_to_seconds`)
+  - ✓ (`RAR6`) `ah session show <ID> [--json]` and `ah execution-profile preview` surface `associated_account`, `associated_provider`, `account_lineage`, `governed_repositories` ($\text{RemainingRepos}(S) \cup \text{HistoryExposedRepos}(S)$), `allowed_providers`, `allowed_accounts`, and any active `rate_limit_wait` state (`reset_at`, `remaining_seconds`, `wait_out_up_to_seconds`)
     ([Credentials-Management.md](../Credentials-Management.md)).
 
 ---
