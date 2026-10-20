@@ -21,6 +21,25 @@
   disk stops and asks; it never runs a destructive-shaped command on the host
   to "see what happens".
 
+* Campaign Executor Table
+
+  Manager: =main-manager= (m1-mini, =ai:5=) shepherds the campaign; S2 stays
+  with the session already driving it (operator, 2026-10-20).
+
+  | Milestone | Host | Window | Workspace | State |
+  |-----------+------+--------+-----------+-------|
+  | S1 | — | — | — | completed |
+  | S2 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | in progress (driven by =anti-halting-mgr=) |
+  | S3 | same driver as S2 | | | after S2's enforcement self-test is green |
+  | S4 (Linux) | =arch= or =gpu-server-001= (Claude quota probed 2026-10-20) | =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4= | launched by =main-manager= once S3 lands |
+  | S5 (macOS) | =m3= or =m1= (probe quota first) | =safety-prompts-s5@main-manager= | =~/ah/safety-prompts-s5= | launched by =main-manager= once S2 lands |
+
+  Every driver brief repeats the rule from the Introduction: destructive-shaped
+  commands run only inside the sandbox, behind every defence layer in
+  Agent-Safety-Prompts.md § Testing (real sandbox with a read-only remounted
+  root, recording stub binaries that must never be reached, the mock inside the
+  sandbox); never on a host to "see what happens".
+
 * Milestones
 
 ** S1: Catalogue of Claude Code safety prompts
