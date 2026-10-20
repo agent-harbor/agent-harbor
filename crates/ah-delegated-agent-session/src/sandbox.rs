@@ -1286,11 +1286,6 @@ mod linux_native_tests {
         }
     }
 
-    /// `default-tight` end to end: the workspace is writable and shared
-    /// with the host, `/nix` is not, the only interface is loopback, and
-    /// no name resolves.  Teardown retires the handle (idempotently) and
-    /// leaves no process, mount or stray file behind.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     /// Whether this host lets the sandbox RUN a command, not merely be
     /// provisioned. `provision` only records a handle; the private mount tree
     /// is built on first `run`, and that is where a host without the needed
@@ -1336,6 +1331,11 @@ mod linux_native_tests {
         }
     }
 
+    /// `default-tight` end to end: the workspace is writable and shared
+    /// with the host, `/nix` is not, the only interface is loopback, and
+    /// no name resolves.  Teardown retires the handle (idempotently) and
+    /// leaves no process, mount or stray file behind.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_default_tight_session_runs_isolated_and_tears_down_cleanly() {
         // This host may not be able to give the sandbox its own mount tree;
         // see `sandbox_run_available`.
