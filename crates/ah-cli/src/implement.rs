@@ -1040,10 +1040,23 @@ pub struct AgenticSupervisorLaunch<'a> {
 /// be resolved at all, in which case nothing is exported and the child keeps
 /// its own resolution.
 pub(crate) fn browser_profiles_dir_env() -> Option<PathBuf> {
-    if std::env::var_os(agent_browser_profiles::ENV_BASE_DIR).is_some() {
+    browser_profiles_dir_to_export(
+        std::env::var_os(agent_browser_profiles::ENV_BASE_DIR).is_some(),
+        agent_browser_profiles::resolve_base_dir,
+    )
+}
+
+/// [`browser_profiles_dir_env`] with its two environment reads passed in, so
+/// the decision is testable without mutating the process environment (which
+/// races every concurrently running test that reads `HOME`, git among them).
+fn browser_profiles_dir_to_export<E>(
+    already_pinned: bool,
+    resolve: impl FnOnce() -> Result<PathBuf, E>,
+) -> Option<PathBuf> {
+    if already_pinned {
         return None;
     }
-    agent_browser_profiles::resolve_base_dir().ok()
+    resolve().ok()
 }
 
 /// Launch the agentic supervisor and, if configured, supervise it with an
@@ -4558,52 +4571,19 @@ large = \"heavy\"
     /// real `HOME`) and hand it down — unless the operator already pinned one.
     #[test]
     fn browser_profiles_dir_env_follows_the_launcher_home_unless_pinned() {
-        use std::sync::{Mutex, OnceLock};
-        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
-
-        let saved_dir = std::env::var_os(agent_browser_profiles::ENV_BASE_DIR);
-        let saved_home = std::env::var_os("HOME");
-        let saved_xdg = std::env::var_os("XDG_DATA_HOME");
-
-        let launcher_home = tempfile::tempdir().unwrap();
-        unsafe {
-            std::env::remove_var(agent_browser_profiles::ENV_BASE_DIR);
-            std::env::remove_var("XDG_DATA_HOME");
-            std::env::set_var("HOME", launcher_home.path());
-        }
-
-        // Unpinned: the launcher resolves its OWN base directory (under the
-        // real HOME) so the child does not derive one from its isolated HOME.
-        let resolved = browser_profiles_dir_env();
-        if cfg!(target_os = "linux") {
-            assert_eq!(
-                resolved.as_deref(),
-                Some(launcher_home.path().join(".local/share/agent-browser-profiles").as_path())
-            );
-        } else {
-            assert!(resolved.is_some(), "a base directory must be resolvable");
-        }
-
+        let launcher_dir = PathBuf::from("/home/operator/.local/share/agent-browser-profiles");
+        // Unpinned: the launcher exports the directory IT resolves, so the
+        // child does not derive one from its isolated HOME.
+        assert_eq!(
+            browser_profiles_dir_to_export(false, || Ok::<_, ()>(launcher_dir.clone())),
+            Some(launcher_dir.clone())
+        );
         // Pinned by the operator: never clobbered (the child inherits it as is).
-        unsafe {
-            std::env::set_var(agent_browser_profiles::ENV_BASE_DIR, "/pinned/profiles");
-        }
-        assert_eq!(browser_profiles_dir_env(), None);
-
-        unsafe {
-            match saved_dir {
-                Some(v) => std::env::set_var(agent_browser_profiles::ENV_BASE_DIR, v),
-                None => std::env::remove_var(agent_browser_profiles::ENV_BASE_DIR),
-            }
-            match saved_home {
-                Some(v) => std::env::set_var("HOME", v),
-                None => std::env::remove_var("HOME"),
-            }
-            match saved_xdg {
-                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
-                None => std::env::remove_var("XDG_DATA_HOME"),
-            }
-        }
+        assert_eq!(
+            browser_profiles_dir_to_export(true, || Ok::<_, ()>(launcher_dir.clone())),
+            None
+        );
+        // Nothing resolvable: export nothing and let the child resolve its own.
+        assert_eq!(browser_profiles_dir_to_export(false, || Err(())), None);
     }
 }

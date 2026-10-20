@@ -7697,6 +7697,13 @@ write-off transition.\n";
             rendered.contains("--review-only"),
             "prompt must dispatch reviewers via --review-only:\n{rendered}"
         );
+        // The prompt is the playbook's fenced block; a code fence nested inside
+        // it would end the block early and silently drop everything after.
+        assert!(
+            rendered.contains("# OPTIONAL SCALE NOTE")
+                && rendered.contains("# WAITING FOR A REVIEW"),
+            "the rendered prompt must reach the playbook's last section:\n{rendered}"
+        );
 
         // Natural turn-end, not a forced mechanical-gate stop.
         assert!(
