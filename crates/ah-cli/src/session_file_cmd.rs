@@ -1211,6 +1211,18 @@ fn event_kind_tag(kind: &ObservedEventKind) -> u8 {
 /// The timeline of an AHR recording, and what its `SessionInfo` events and
 /// path say about its identity. The process working directory is never
 /// consulted (R4): without a recorded cwd the timeline's is empty.
+/// The observed timeline of the AHR recording at `path`: what this host's
+/// recorder captured of a session's run, as the native-session exporter reads
+/// it. A hosted branch's child is launched with the user turns of its parent's
+/// timeline, read on the parent's executor
+/// (`crate::server::executor_workspace`, `SessionConversation`).
+pub(crate) fn recorded_timeline(path: &Path) -> Result<ObservedEventTimeline> {
+    let events = read_ahr_events(path)?;
+    let (timeline, _) =
+        ahr_events_to_timeline(path, AgentType::Unknown("recorded".to_string()), &events)?;
+    Ok(timeline)
+}
+
 fn ahr_events_to_timeline(
     path: &Path,
     target_agent_type: AgentType,
