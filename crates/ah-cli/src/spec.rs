@@ -2307,7 +2307,17 @@ impl SpecRefineArgs {
                     )),
                     &triage.content,
                 )?;
-                let triaged_findings = match parse_triaged_findings(&triage.content) {
+                let parsed = if answer_echoes_prompt(&triage.content, &triage_prompt) {
+                    TriageOutcome::Unreadable {
+                        reason: "the triage answer is the triage prompt echoed back — the chat \
+                                 automation returned the question instead of the reply"
+                            .to_string(),
+                        findings: Vec::new(),
+                    }
+                } else {
+                    parse_triaged_findings(&triage.content)
+                };
+                let triaged_findings = match parsed {
                     TriageOutcome::Unreadable {
                         reason,
                         findings: salvaged,
@@ -3580,6 +3590,11 @@ where
     for provider in providers {
         let results = query(&frame_prompt, std::slice::from_ref(provider), query_config).await;
         if let Ok(result) = first_successful_result(&results) {
+            // A scraped piece of the lens's own prompt is no answer; ask the
+            // next provider rather than count it.
+            if answer_is_prompt_fragment(&result.content, &frame_prompt) {
+                continue;
+            }
             answer = Some(result.content.clone());
             break;
         }
@@ -4095,21 +4110,38 @@ fn review_substance_shortfall(review: &str, prompt: &str) -> Option<String> {
              with its mandatory sections needs — most likely a truncated or mis-extracted answer"
         ));
     }
+    answer_echoes_prompt(review, prompt).then(|| {
+        "the answer begins with the review prompt itself — the chat automation returned \
+         the question instead of the reply"
+            .to_string()
+    })
+}
+
+/// Whether `answer` is `prompt` scraped back as the reply.
+///
+/// The probe is taken from the ANSWER and looked up in the prompt, not the
+/// other way round: a scraped echo does not start where the prompt starts.
+/// Seen live, the chat automation returned the user turn with the prompt's
+/// `# External Design Review` heading dropped by rendering, so an answer
+/// compared against the prompt's own first characters passed as a review and
+/// its triage certified a reviewer that had said nothing. The same scrape has
+/// returned the TRIAGE prompt as the triage answer, whose embedded format
+/// template then parsed as one placeholder finding.
+/// Whether `answer` is a scraped FRAGMENT of `prompt` too short for the echo
+/// probe — the frame-challenge lens has come back as just its prompt's heading,
+/// `Frame Challenge` — or a longer echo [`answer_echoes_prompt`] recognises.
+fn answer_is_prompt_fragment(answer: &str, prompt: &str) -> bool {
     let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
-    // The probe is taken from the ANSWER and looked up in the prompt, not the
-    // other way round: a scraped echo does not start where the prompt starts.
-    // Seen live, the chat automation returned the user turn with the prompt's
-    // `# External Design Review` heading dropped by rendering, so an answer
-    // compared against the prompt's own first characters passed as a review
-    // and its triage certified a reviewer that had said nothing.
-    let probe: String = squeeze(review).chars().take(PROMPT_ECHO_PROBE_CHARS).collect();
-    (probe.chars().count() == PROMPT_ECHO_PROBE_CHARS && squeeze(prompt).contains(&probe)).then(
-        || {
-            "the answer begins with the review prompt itself — the chat automation returned \
-             the question instead of the reply"
-                .to_string()
-        },
-    )
+    let answer_squeezed = squeeze(answer);
+    let prompt_squeezed = squeeze(prompt);
+    (!answer_squeezed.is_empty() && prompt_squeezed.contains(&answer_squeezed))
+        || answer_echoes_prompt(answer, prompt)
+}
+
+fn answer_echoes_prompt(answer: &str, prompt: &str) -> bool {
+    let squeeze = |text: &str| -> String { text.chars().filter(|c| !c.is_whitespace()).collect() };
+    let probe: String = squeeze(answer).chars().take(PROMPT_ECHO_PROBE_CHARS).collect();
+    probe.chars().count() == PROMPT_ECHO_PROBE_CHARS && squeeze(prompt).contains(&probe)
 }
 
 /// What one reviewer dispatch produced.
@@ -4268,6 +4300,25 @@ impl TriageOutcome {
 
     fn is_unreadable(&self) -> bool {
         matches!(self, Self::Unreadable { .. })
+    }
+}
+
+impl TriagedFinding {
+    /// Whether this is the triage prompt's format template rather than a
+    /// finding: an angle-bracket placeholder where a value belongs, or the
+    /// severity alternatives `critical|high|medium|low` where one severity
+    /// belongs. Only the severity is held to the `|` test: a real summary may
+    /// quote a table cell or a type union.
+    fn is_template_placeholder(&self) -> bool {
+        let angle = |value: &str| {
+            let value = value.trim();
+            value.starts_with('<') && value.ends_with('>')
+        };
+        angle(&self.location)
+            || angle(&self.section)
+            || angle(&self.summary)
+            || angle(&self.severity)
+            || self.severity.contains('|')
     }
 }
 
@@ -4440,13 +4491,20 @@ fn parse_triaged_findings_as_lines(content: &str) -> TriageOutcome {
         // either. Reporting it unreadable keeps it out of both counts; the old
         // hard error aborted the whole campaign over one malformed block.
         let parsed = (|| {
-            Ok::<_, anyhow::Error>(TriagedFinding {
+            let finding = TriagedFinding {
                 location: extract_triage_field(&block, "LOCATION")?,
                 section: extract_triage_field(&block, "SECTION")?,
                 summary: extract_triage_field(&block, "SUMMARY")?,
                 instruction: extract_triage_field(&block, "INSTRUCTION")?,
                 severity,
-            })
+            };
+            // The prompt's own format template, echoed back, parses as a
+            // finding located at `<document path>` with severity
+            // `critical|high|medium|low`. That is nobody's verdict.
+            if finding.is_template_placeholder() {
+                anyhow::bail!("the block is the prompt's own format template, not a finding");
+            }
+            Ok::<_, anyhow::Error>(finding)
         })();
         match parsed {
             Ok(finding) => findings.push(finding),
@@ -8538,6 +8596,50 @@ write-off transition.\n";
         assert!(!second.contains("Define retry budgets"), "{hint}");
     }
 
+    /// A frame-challenge answer that is only a piece of the lens's own prompt
+    /// (seen live: `Frame Challenge`, the prompt's heading) is not an answer;
+    /// the lens moves on to the next provider.
+    #[tokio::test]
+    async fn a_frame_challenge_answer_that_is_its_own_prompt_heading_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers: Vec<provider_discovery::Provider> =
+            test_reviewers(&["mock:security", "mock:sre"])
+                .into_iter()
+                .map(|reviewer| reviewer.provider)
+                .collect();
+        let calls = Arc::new(Mutex::new(0usize));
+        let record = Arc::clone(&calls);
+        let query = move |_prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let mut calls = record.lock().unwrap();
+            *calls += 1;
+            let content = if *calls == 1 {
+                "Frame Challenge".to_string()
+            } else {
+                FRAME_CHALLENGE_CLEAN.to_string()
+            };
+            let result = mock_result(content);
+            async move { vec![result] }
+        };
+        let measured = measure_frame_challenge(
+            "demo",
+            "bundle body",
+            &providers,
+            &test_query_config(),
+            &query,
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            2,
+            "the fragment is skipped, the next provider asked"
+        );
+        assert_eq!(measured.0, 0);
+    }
+
     /// The frame-challenge lens asks its providers one at a time and stops at
     /// the first answer. Fanned out to every reviewer it paid N deep-think
     /// answers for the one it kept, and a provider that hung held the round
@@ -10015,6 +10117,46 @@ write-off transition.\n";
         // is still unreadable after it.
         let truncated = "STATUS: ACCEPTSEVERITY: highLOCATION: spec/A.md";
         assert!(parse_triaged_findings(truncated).is_unreadable());
+    }
+
+    /// The triage prompt echoed back carries its own format template, and a
+    /// parser that reads the template as a finding records a reviewer that
+    /// said nothing as having raised `<one-line summary>` at `<document path>`.
+    ///
+    /// Seen live in a round-3 review-only run. DISCRIMINATING: without the
+    /// placeholder check the first assertion fails with one "finding".
+    #[test]
+    fn an_echoed_triage_template_is_not_a_finding() {
+        let echoed = "Un-primed TriageJudge each finding against the current subsystem bundle \
+                      without assuming it is already covered.Return one item per finding in \
+                      this exact format:- STATUS: ACCEPT|ALREADY_PRESENT  SEVERITY: \
+                      critical|high|medium|low  LOCATION: <document path>  SECTION: <section \
+                      heading or NEW SECTION>  SUMMARY: <one-line summary>  INSTRUCTION: \
+                      <design-as-planned update instruction>SEVERITY carries the review's \
+                      severity for that finding, lower-cased(one of critical, high, medium, \
+                      low).If NO finding survives triage, say so explicitly by returning \
+                      exactly:- STATUS: NO_FINDINGSDo not answer with prose that names no \
+                      STATUS.";
+        let outcome = parse_triaged_findings(echoed);
+        assert!(
+            outcome.findings().is_empty(),
+            "the template's placeholders are not a finding: {outcome:?}"
+        );
+        assert!(
+            outcome.is_unreadable(),
+            "an echoed template certifies nothing: {outcome:?}"
+        );
+
+        // And the dispatch-level probe catches it before parsing at all.
+        let prompt = render_unprimed_triage_prompt("# Architecture\n", "SEVERITY: HIGH\n");
+        let collapsed: String = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed: String = collapsed.chars().skip(2).take(3_000).collect();
+        assert!(answer_echoes_prompt(&collapsed, &prompt));
+        assert!(!answer_echoes_prompt(
+            "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: A.md\n  SECTION: S\n  \
+             SUMMARY: s\n  INSTRUCTION: i\n",
+            &prompt
+        ));
     }
 
     /// `--reuse-reviews` resumes a round from the raw answers already on disk:
