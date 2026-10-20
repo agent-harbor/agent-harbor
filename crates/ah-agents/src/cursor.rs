@@ -1375,8 +1375,18 @@ impl CursorAgent {
                 "HOME not set; cannot locate Cursor database"
             ))
         })?;
+        Self::cursor_login_token_for_home(&home)
+    }
 
-        let db_path = Self::cursor_db_path_for_home(&home);
+    /// The token [`Self::check_cursor_login_status`] returns, read from the
+    /// Cursor database under `home`.
+    ///
+    /// The debug logs name the keys found and which kind of token was chosen,
+    /// with its length at most. No part of a token is ever logged: a prefix
+    /// and a suffix together narrow a bearer token enough to matter, and a
+    /// debug log is routinely attached to bug reports.
+    fn cursor_login_token_for_home(home: &Path) -> AgentResult<Option<String>> {
+        let db_path = Self::cursor_db_path_for_home(home);
         if !db_path.exists() {
             return Ok(None);
         }
@@ -1398,23 +1408,25 @@ impl CursorAgent {
         // Try different token types in order of preference
         // 1. Look for an API key first (if it exists)
         if let Some(api_key) = all_data.get("cursorAuth/apiKey") {
-            debug!("Found API key in database");
+            debug!(length = api_key.len(), "Found API key in database");
             return Ok(Some(api_key.clone()));
         }
 
         // 2. Try access token (what we were using before)
         if let Some(access_token) = all_data.get("cursorAuth/accessToken") {
             debug!(
-                "Found access token in database: {}...{}",
-                &access_token[..20],
-                &access_token[access_token.len() - 20..]
+                length = access_token.len(),
+                "Found access token in database"
             );
             return Ok(Some(access_token.clone()));
         }
 
         // 3. Check if there's a refresh token that might work
         if let Some(refresh_token) = all_data.get("cursorAuth/refreshToken") {
-            debug!("Found refresh token in database");
+            debug!(
+                length = refresh_token.len(),
+                "Found refresh token in database"
+            );
             return Ok(Some(refresh_token.clone()));
         }
 
@@ -2306,6 +2318,109 @@ mod tests {
             error.to_string().contains("no table named ItemTable"),
             "{error}"
         );
+    }
+
+    /// The Cursor token lookup logs no part of the token it returns, at any
+    /// level. It used to log the first and last 20 characters of the access
+    /// token at debug level (and panicked on a token shorter than 20 bytes).
+    /// Each token kind is looked up from an invented `state.vscdb` under a
+    /// temporary home with every event captured at TRACE; the log must name
+    /// the kind found and its length (so the capture is not vacuous) and must
+    /// contain no 4-character window of the token.
+    #[test]
+    fn test_cursor_token_lookup_never_logs_token_material() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedLog(Arc<Mutex<Vec<u8>>>);
+        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+        impl<'a> MakeWriter<'a> for SharedLog {
+            type Writer = SharedLogWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                SharedLogWriter(Arc::clone(&self.0))
+            }
+        }
+        impl io::Write for SharedLogWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().expect("log lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Invented tokens. The short one is under 20 bytes, which the old
+        // prefix/suffix slicing could not handle.
+        let cases = [
+            (
+                "cursorAuth/accessToken",
+                "Qx7Vb2Lm9Rt4Wk8Np3Hs6Jd1Fg5Zc0YuEa7Ti2Ob4Kw9Mn3P",
+                "Found access token in database",
+            ),
+            (
+                "cursorAuth/accessToken",
+                "Zk3Qw8Yv",
+                "Found access token in database",
+            ),
+            (
+                "cursorAuth/apiKey",
+                "Hm4Rx9Tq2Lw7Vb5Nc8Jp1Fz6Gd3Ks0Ye",
+                "Found API key in database",
+            ),
+            (
+                "cursorAuth/refreshToken",
+                "Wd6Pq1Zn8Bx3Kt5Mv9Rc2Lh7Gy4Js0Fa",
+                "Found refresh token in database",
+            ),
+        ];
+        for (key, token, message) in cases {
+            let home = tempfile::TempDir::new().expect("temp home");
+            let db_path = CursorAgent::cursor_db_path_for_home(home.path());
+            std::fs::create_dir_all(db_path.parent().expect("parent")).expect("dirs");
+            let conn = rusqlite::Connection::open(&db_path).expect("create fixture");
+            conn.execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+                .expect("schema");
+            conn.execute(
+                "INSERT INTO ItemTable (key, value) VALUES (?1, ?2)",
+                [key, token],
+            )
+            .expect("insert invented token");
+            drop(conn);
+
+            let logs = SharedLog::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(logs.clone())
+                .without_time()
+                .with_ansi(false)
+                .finish();
+            let found = tracing::subscriber::with_default(subscriber, || {
+                CursorAgent::cursor_login_token_for_home(home.path())
+            })
+            .expect("lookup");
+            assert_eq!(
+                found.as_deref(),
+                Some(token),
+                "{key}: the token is returned"
+            );
+
+            let log =
+                String::from_utf8(logs.0.lock().expect("log lock").clone()).expect("utf-8 log");
+            assert!(log.contains(message), "{key}: the lookup was logged");
+            assert!(
+                log.contains(&format!("length={}", token.len())),
+                "{key}: the token's length is logged"
+            );
+            let window = 4.min(token.len());
+            let leaked = (0..=token.len() - window)
+                .filter(|start| log.contains(&token[*start..*start + window]))
+                .count();
+            // The count only: the assertion message must not echo the token.
+            assert_eq!(leaked, 0, "{key}: {leaked} token windows appear in the log");
+        }
     }
 
     /// SDS2: the credential copy writes into the target `state.vscdb` through
