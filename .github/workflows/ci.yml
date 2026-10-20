@@ -1994,8 +1994,14 @@ jobs:
           # REPROBUILD_SRC; point it at the release's own copy (no `../reprobuild`
           # sits beside this checkout).
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
+          # --no-runquota: the release archive ships no runquotad and the runner
+          # has none on PATH, and under tarball provisioning the engine refuses
+          # to run unleased without being told to (reprobuild-pm issue
+          # 2026-10-20-windows-release-archive-cannot-build-a-from-source-recipe-
+          # without-runquotad). One build on a dedicated runner has nothing to
+          # share leases with.
           Push-Location $packages
-          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
           Pop-Location
           if ($code -ne 0) {
@@ -2031,7 +2037,7 @@ jobs:
           $env:REPROBUILD_SRC = $env:CACHE_CHECK_REPRO_SOURCE
           Push-Location (Join-Path $env:CACHE_CHECK_ROOT 'reprobuild-packages')
           # The same command as the first build.
-          repro build $env:CACHE_CHECK_TARGET --daemon=off --tool-provisioning=tarball --measure=trace "--write-report=$report"
+          repro build $env:CACHE_CHECK_TARGET --daemon=off --no-runquota --tool-provisioning=tarball --measure=trace "--write-report=$report"
           $code = $LASTEXITCODE
           Pop-Location
           if (-not (Test-Path -LiteralPath $report)) {
