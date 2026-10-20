@@ -165,6 +165,14 @@ pub struct Config {
     /// Rendezvous directory configuration for cross-machine AgentHarborFS imports.
     pub rendezvous: Option<RendezvousConfig>,
 
+    /// The remote LLM proxy agent launches route through (`[llm-proxy]`:
+    /// `url`, `server`, `ca-sha256`). Whether a launch uses it is
+    /// [`ah_config_types::llm_proxy::select_llm_proxy_mode`] (decision Q5 of
+    /// `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`). See
+    /// `specs/Remote-LLM-Proxy.md` § "Client side".
+    #[serde(default, rename = "llm-proxy", skip_serializing_if = "Option::is_none")]
+    pub llm_proxy: Option<ah_config_types::llm_proxy::LlmProxyConfig>,
+
     /// Starting-point configuration for session workspace persistence.
     ///
     /// Controls how starting points are selected, created, and cached.
@@ -1018,6 +1026,11 @@ impl Config {
         self.rendezvous.as_ref()
     }
 
+    /// The `[llm-proxy]` section, if configured.
+    pub fn llm_proxy(&self) -> Option<&ah_config_types::llm_proxy::LlmProxyConfig> {
+        self.llm_proxy.as_ref()
+    }
+
     /// Get starting-point configuration
     pub fn starting_point(&self) -> Option<&StartingPointConfig> {
         self.starting_point.as_ref()
@@ -1206,6 +1219,7 @@ mod tests {
             }),
             ask: None,
             rendezvous: None,
+            llm_proxy: None,
             starting_point: None,
             ah_lib_config: None,
             remote: None,

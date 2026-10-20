@@ -445,6 +445,34 @@ impl RestTarget {
         })
     }
 
+    /// Send `method path` (with an optional JSON body) presenting the
+    /// target's credential, and return the status and body text **whatever
+    /// the status**. An `Err` means no HTTP answer was obtained (transport
+    /// failure, or a stored session that could not be renewed). For callers
+    /// that must tell refusals apart (`404` "not registered" from `403`
+    /// "device revoked", say) instead of reading an error string.
+    pub async fn send_json_status<B: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<(StatusCode, String)> {
+        let url = self.url(path)?;
+        let body = body.map(serde_json::to_value).transpose().context("encode the request body")?;
+        let response = self
+            .send_authorized(|headers| {
+                let mut request = self.http.request(method.clone(), url.clone()).headers(headers);
+                if let Some(body) = body.as_ref() {
+                    request = request.json(body);
+                }
+                request
+            })
+            .await?;
+        let status = response.status();
+        let text = response.text().await.context("failed to read REST response")?;
+        Ok((status, text))
+    }
+
     async fn request_json<T: DeserializeOwned, B: Serialize>(
         &self,
         method: Method,
