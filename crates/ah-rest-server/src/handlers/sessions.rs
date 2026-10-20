@@ -596,7 +596,7 @@ impl MaterializedBranchSnapshotProvider {
     }
 }
 
-fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
+pub(crate) fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
     match choice.agent.software {
         AgentSoftware::Claude => Some(CoreAgentType::ClaudeCode),
         AgentSoftware::Codex => Some(CoreAgentType::Codex),
@@ -614,9 +614,9 @@ fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
 
 /// The native session the forker seeded for a branched session.
 #[derive(Debug)]
-struct SeededBranchSession {
+pub(crate) struct SeededBranchSession {
     /// The written session file.
-    session_file_path: PathBuf,
+    pub(crate) session_file_path: PathBuf,
     /// How the child's agent context is restored.
     restore_method: ah_core::RestoreMethod,
     /// The warning a replay fallback raises.
@@ -639,7 +639,7 @@ struct SeededBranchSession {
 /// that cannot resume, or one launched through an ACP adapter (whose launch
 /// has no native resume arguments), is launched fresh with the parent's user
 /// turns and then the injected message replayed as its prompt.
-async fn seed_native_session_for_branch(
+pub(crate) async fn seed_native_session_for_branch(
     parent: &InternalSession,
     child_agent: &AgentChoice,
     snapshot: &SnapshotMetadata,
@@ -717,9 +717,10 @@ async fn seed_native_session_for_branch(
 /// none, and the child's agent is not installed or does not report one:
 /// `ah_core::Error::AgentVersionUnknown`) is a predictable condition of this
 /// server, cleared by installing the agent, so it is a 503 that says so
-/// rather than an opaque internal error. The REST executor's own recordings
-/// carry no agent version, so on a server without the child's agent every
-/// Codex or Claude Code branch ends here.
+/// rather than an opaque internal error. The REST executor's recordings carry
+/// the version the launched agent reported, so a branch ends here only when
+/// that was unknown (an agent launched through an ACP command, or one that
+/// did not answer `--version`) and the child's agent is not installed.
 fn branch_seed_error(err: ah_core::ForkError) -> ServerError {
     match err {
         ah_core::ForkError::SessionWriter(ah_core::Error::AgentVersionUnknown { message }) => {
@@ -731,6 +732,77 @@ fn branch_seed_error(err: ah_core::ForkError) -> ServerError {
         err => ServerError::Internal(format!(
             "failed to seed native session files for branched session: {err}"
         )),
+    }
+}
+
+/// What a branch has created for its child before the child's session row
+/// exists, removed again when the branch is refused or fails before that row
+/// is written.
+///
+/// Both are the child's alone: the workspace is the child's own
+/// materialised copy (`child_workspace_path`, named by the child's fresh,
+/// server-generated id) and the branch is the AgentHarborFS branch created
+/// for the child. The snapshot the copy was materialised from belongs to the
+/// parent's timeline and is never touched.
+///
+/// The rollback runs on drop unless [`Self::keep`] was called, so every way
+/// out of the handler before the row is written is covered — an early return
+/// and a request whose future is dropped (the client went away) alike.
+struct BranchCreationRollback {
+    snapshots: Arc<dyn crate::agentharborfs_snapshots::AgentHarborFsSnapshotManager>,
+    workspace_path: PathBuf,
+    branch_id: Option<String>,
+    armed: bool,
+}
+
+impl BranchCreationRollback {
+    fn new(
+        snapshots: Arc<dyn crate::agentharborfs_snapshots::AgentHarborFsSnapshotManager>,
+        workspace_path: PathBuf,
+    ) -> Self {
+        Self {
+            snapshots,
+            workspace_path,
+            branch_id: None,
+            armed: true,
+        }
+    }
+
+    /// The child's session row exists: its workspace and branch are released
+    /// with the session from here on, not rolled back.
+    fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BranchCreationRollback {
+    /// Remove the child's branch record, then its workspace copy. A failure
+    /// is logged, not returned: the caller is already reporting the error
+    /// that made the branch fail.
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(branch_id) = self.branch_id.as_deref() {
+            if let Err(err) = self.snapshots.delete_branch(branch_id) {
+                tracing::warn!(
+                    branch_id,
+                    error = %err,
+                    "failed to remove the AgentHarborFS branch of a refused session branch"
+                );
+            }
+        }
+        // `remove_dir_all` removes a symlink inside the copy, never what it
+        // points at.
+        match std::fs::remove_dir_all(&self.workspace_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => tracing::warn!(
+                workspace = %self.workspace_path.display(),
+                error = %err,
+                "failed to remove the workspace copy of a refused session branch"
+            ),
+        }
     }
 }
 
@@ -4433,6 +4505,14 @@ async fn create_session_branch_from_request(
         child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
     let workspace_mount = workspace_path.to_string_lossy().to_string();
 
+    // Until the child's session row exists, a failure leaves nothing behind:
+    // the materialised copy and (once created) the AgentHarborFS branch are
+    // the child's alone and are removed. The snapshot the copy came from is
+    // the parent's and is kept.
+    let mut rollback = BranchCreationRollback::new(
+        Arc::clone(&state.agentharborfs_snapshots),
+        workspace_path.clone(),
+    );
     state
         .agentharborfs_snapshots
         .materialize_snapshot(&snapshot.id, &workspace_path)?;
@@ -4442,18 +4522,9 @@ async fn create_session_branch_from_request(
         .clone()
         .or_else(|| request.moment_id.as_ref().map(|moment| format!("branch-{moment}")))
         .unwrap_or_else(|| format!("branch-{}", &child_session_id[..8]));
-    let branch = state.agentharborfs_snapshots.create_branch(CreateAgentHarborFsBranch {
-        from_snapshot: snapshot.id.clone(),
-        session_id: Some(child_session_id.clone()),
-        name: Some(branch_name.clone()),
-        workspace_path: Some(workspace_mount.clone()),
-        org_id: Some(tenant_id_string(tenant_ctx)),
-    })?;
 
     let now = chrono::Utc::now();
     let status_event = SessionEvent::status(SessionStatus::Queued, now.timestamp_millis() as u64);
-    let base_snapshot = branch.base_snapshot.clone();
-    let head_snapshot = branch.head_snapshot.clone();
     let injected_message_id = request
         .injected_message
         .as_ref()
@@ -4480,10 +4551,22 @@ async fn create_session_branch_from_request(
         .map(|envelope| envelope.agent.clone())
         .unwrap_or_else(|| parent.session.agent.clone());
 
-    // The parent's history is seeded for the agent the child runs.
+    // The parent's history is seeded for the agent the child runs, before the
+    // branch is recorded: a branch whose history cannot be seeded is refused,
+    // and its materialised copy removed, without ever having been listed.
     let seeded_native_session =
         seed_native_session_for_branch(&parent, &child_agent, &snapshot, &workspace_path, &prompt)
             .await?;
+    let branch = state.agentharborfs_snapshots.create_branch(CreateAgentHarborFsBranch {
+        from_snapshot: snapshot.id.clone(),
+        session_id: Some(child_session_id.clone()),
+        name: Some(branch_name.clone()),
+        workspace_path: Some(workspace_mount.clone()),
+        org_id: Some(tenant_id_string(tenant_ctx)),
+    })?;
+    rollback.branch_id = Some(branch.id.clone());
+    let base_snapshot = branch.base_snapshot.clone();
+    let head_snapshot = branch.head_snapshot.clone();
     if let Some(seeded) = seeded_native_session.as_ref() {
         tracing::info!(
             parent_session_id = %parent_session_id,
@@ -4624,6 +4707,9 @@ async fn create_session_branch_from_request(
         .map_err(|err| {
             ServerError::Internal(format!("failed to persist branched session: {err}"))
         })?;
+    // The child's row exists from here on, so its workspace and branch are
+    // released with the session, not rolled back.
+    rollback.keep();
     state
         .session_store
         .register_parent_session(&child_session_id, parent_session_id)

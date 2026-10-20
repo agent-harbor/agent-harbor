@@ -447,6 +447,16 @@ jobs:
       - name: Run complete Extras package tests
         run: just test-rust-package-focused ah-extensions --locked --retries 0
 
+      # SDS2 (Sensitive Data Sources): the SQLCipher compatibility spike. Its
+      # suite is an integration test, outside the --lib shard below, so it runs
+      # here on both Unix platforms: CommonCrypto on macOS, vendored OpenSSL on
+      # Linux. Self-contained; needs no Postgres, daemon or AgentHarborFS. Shard
+      # 1 only: the suite is the same on every shard of a platform, so one run
+      # per platform is the verdict.
+      - name: Run SQLCipher compatibility spike (SDS2)
+        if: matrix.shard == 1
+        run: just test-sqlcipher-compat --locked --retries 0
+
       # Plugin Framework X10: `ah-plugin-host`'s integration tests are outside
       # the --lib unit shard below, so the complete package runs here on both
       # required Unix platforms. Its namespace tests (foreign /proc, hidepid) need
@@ -1460,6 +1470,13 @@ jobs:
             }
           }
 
+      # SDS2: `ah-local-db` links SQLCipher over a vendored OpenSSL on Windows,
+      # and OpenSSL's MSVC `Configure` refuses the MSYS perl Git puts on PATH.
+      # Install the pinned Strawberry Perl and export it as OPENSSL_SRC_PERL, or
+      # fail with the remedy before the build does.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
+
       - name: Install JS dependencies
         shell: bash
         run: dev-exec yarn install --immutable
@@ -1671,9 +1688,25 @@ jobs:
           restore-keys: |
             cargo-windows-v3-${{ runner.arch }}-
 
+      # SDS2: see the same step in `build-electron-windows`.
+      - name: Install a native Windows perl for the vendored OpenSSL build
+        uses: ./.github/actions/setup-strawberry-perl
+
       - name: Build test binaries
         shell: bash
         run: dev-exec just build-rust-test-binaries
+
+      # SDS2 (Sensitive Data Sources): the SQLCipher compatibility spike on
+      # Windows: FTS5 under SQLCipher with the vendored OpenSSL provider, no
+      # plaintext in the database, WAL or SHM files, `PRAGMA key` first in the
+      # migration pool and the runtime AnyPool, unkeyed connections unaffected.
+      # Named here, once, rather than left to whichever hash partition of the
+      # shards below happens to draw it, so its result reads as the Windows
+      # verdict of the spike.
+      - name: Run SQLCipher compatibility spike (SDS2)
+        if: matrix.shard == 1
+        shell: bash
+        run: dev-exec just test-sqlcipher-compat --locked --retries 0
 
       # Start agentharborfs-winfsp-host on drive Z: and export AGENTHARBORFS_CONTROL_PATH
       # so the windows_sandbox_agentharborfs_interpose_* integration tests in

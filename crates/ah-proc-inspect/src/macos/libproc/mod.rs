@@ -53,7 +53,7 @@ use std::sync::OnceLock;
 use crate::error::InspectError;
 
 pub use fd_info::{MacFdEntry, MacFdKind, VnodeType, list_fds};
-pub use procargs::process_args;
+pub use procargs::{process_args, process_env_var};
 pub use socket_info::MacSocketInfo;
 pub use task_info::{
     BsdStatus, ResourceUsage, ShortBsdInfo, TaskSnapshot, ensure_same_process, resource_usage,

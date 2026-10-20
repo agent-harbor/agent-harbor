@@ -1,0 +1,131 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Install a pinned, hash-checked Strawberry Perl and export it for the vendored
+# OpenSSL build.
+#
+# Why: since SDS2 (milestones/2026-10-16-Sensitive-Data-Sources.milestones.org)
+# `ah-local-db` links SQLCipher through `libsqlite3-sys`'s
+# `bundled-sqlcipher-vendored-openssl` feature on Windows, so every Windows
+# Cargo build of the workspace compiles OpenSSL from source (`openssl-src`).
+# OpenSSL's `Configure` for the MSVC targets refuses the MSYS perl that Git for
+# Windows provides ("This perl implementation doesn't produce Windows like
+# paths"); it needs a native Windows perl.
+# https://github.com/openssl/openssl/blob/master/NOTES-WINDOWS.md
+#
+# The runner images carry none. This action installs one per job instead of
+# relying on the image. The long-term home is a Windows download realization of
+# Reprobuild's stdlib `perl` package, so that `repro.nim` provisions perl for CI
+# and for developers alike (spec: specs/Encrypted-Chat-History-Database.md,
+# "Build consequences"). Until that lands, this is the pin.
+#
+# What it does:
+# 1. Downloads the Strawberry Perl portable zip pinned below, unless the
+#    runner's tool cache already holds that exact build. The zip is ~300 MB,
+#    so a persistent runner reuses its extraction across jobs. The extraction
+#    is keyed by the SHA-256, so changing the pin can never reuse a stale tree.
+# 2. Refuses the zip unless its SHA-256 matches the pin.
+# 3. Exports OPENSSL_SRC_PERL (the variable `openssl-src` reads first) for the
+#    following steps, and leaves PATH alone on purpose. OpenSSL's `Configure`
+#    records the perl that ran it (`$^X`, an absolute path) in the generated
+#    makefile, so nothing in the build needs `perl` on PATH. Prepending
+#    Strawberry's `perl\bin` would shadow Git's MSYS perl in every later bash
+#    step and put Strawberry's x64 MinGW runtime DLLs on the DLL search path
+#    of every later process (on the arm64 runner too); its `c\bin` would also
+#    shadow the dev environment's toolchain with a MinGW gcc and gmake.
+# 4. Runs scripts/select-native-windows-perl-ci.ps1, which proves the perl is a
+#    native one (`$^O` = `MSWin32`) and fails with the remedy otherwise.
+#
+# Windows on arm64: Strawberry Perl publishes no arm64 build. The x64 zip runs
+# there under Windows 11's x64 emulation. That suffices, because perl only runs
+# OpenSSL's `Configure` and generates the makefile; the arm64 MSVC toolchain
+# does the compiling.
+#
+# Updating the pin: take the new `*-64bit-portable.zip` from
+# https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases, download it,
+# compute its SHA-256 locally (`sha256sum`), and check that it equals the
+# `digest` GitHub reports for the release asset before changing the values
+# below. Pin a release that is at least two weeks old.
+#
+# Pinned 2026-10-20: 5.42.3.1, released 2026-08-17. The SHA-256 was computed
+# from the downloaded zip and matched GitHub's asset digest.
+
+name: 'Install Strawberry Perl (pinned)'
+description: 'Installs a pinned, hash-checked Strawberry Perl and exports it as OPENSSL_SRC_PERL for the vendored OpenSSL build.'
+
+outputs:
+  perl:
+    description: 'Absolute path of the installed perl.exe.'
+    value: ${{ steps.install.outputs.perl }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install pinned Strawberry Perl
+      id: install
+      shell: pwsh
+      env:
+        STRAWBERRY_PERL_VERSION: '5.42.3.1'
+        STRAWBERRY_PERL_URL: 'https://github.com/StrawberryPerl/Perl-Dist-Strawberry/releases/download/SP_54231_64bit/strawberry-perl-5.42.3.1-64bit-portable.zip'
+        STRAWBERRY_PERL_SHA256: '6a081a811781c30aca51dbc036afd93092af91e3297901f02c17043795a10690'
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        if ($env:RUNNER_OS -ne 'Windows') {
+          throw "setup-strawberry-perl runs only on Windows runners (RUNNER_OS=$env:RUNNER_OS)"
+        }
+
+        $cacheRoot = if ($env:RUNNER_TOOL_CACHE) { $env:RUNNER_TOOL_CACHE } else { $env:RUNNER_TEMP }
+        $root = Join-Path $cacheRoot "strawberry-perl\$env:STRAWBERRY_PERL_VERSION-$($env:STRAWBERRY_PERL_SHA256.Substring(0, 16))"
+        $perl = Join-Path $root 'perl\bin\perl.exe'
+        $stamp = Join-Path $root '.sha256'
+
+        $cached = (Test-Path -LiteralPath $perl -PathType Leaf) -and
+          (Test-Path -LiteralPath $stamp -PathType Leaf) -and
+          ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $env:STRAWBERRY_PERL_SHA256)
+        if ($cached) {
+          Write-Host "Reusing Strawberry Perl $env:STRAWBERRY_PERL_VERSION from $root"
+        } else {
+          if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "strawberry-perl-$env:STRAWBERRY_PERL_VERSION-portable.zip"
+          $attempt = 0
+          while ($true) {
+            $attempt++
+            try {
+              Invoke-WebRequest -Uri $env:STRAWBERRY_PERL_URL -OutFile $zip -UseBasicParsing
+              break
+            } catch {
+              if ($attempt -ge 3) { throw }
+              Write-Host "Download attempt $attempt failed: $($_.Exception.Message); retrying"
+              Start-Sleep -Seconds (10 * $attempt)
+            }
+          }
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:STRAWBERRY_PERL_SHA256) {
+            Remove-Item -LiteralPath $zip -Force
+            throw "Strawberry Perl zip SHA-256 mismatch: expected $env:STRAWBERRY_PERL_SHA256, got $actual ($env:STRAWBERRY_PERL_URL)"
+          }
+          # Windows' own bsdtar reads zip archives; Git's GNU tar, which may
+          # come first on PATH, does not. It is also much faster than
+          # Expand-Archive on an archive this size.
+          & (Join-Path $env:SystemRoot 'System32\tar.exe') -xf $zip -C $root
+          if ($LASTEXITCODE -ne 0) { throw "extracting $zip failed with exit code $LASTEXITCODE" }
+          Remove-Item -LiteralPath $zip -Force
+          if (-not (Test-Path -LiteralPath $perl -PathType Leaf)) {
+            throw "Strawberry Perl zip did not contain perl\bin\perl.exe"
+          }
+          Set-Content -LiteralPath $stamp -Value $env:STRAWBERRY_PERL_SHA256 -Encoding ascii
+          Write-Host "Installed Strawberry Perl $env:STRAWBERRY_PERL_VERSION into $root"
+        }
+
+        "OPENSSL_SRC_PERL=$perl" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        "perl=$perl" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+    - name: Verify the native perl
+      shell: pwsh
+      env:
+        OPENSSL_SRC_PERL: ${{ steps.install.outputs.perl }}
+      run: |
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $env:GITHUB_WORKSPACE 'scripts\select-native-windows-perl-ci.ps1')
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,463 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The shared harness for the **live recorder** tests of the anti-halting
+//! takeover: the per-test log, the scratch directories and process tree every
+//! process a test starts belongs to, the session's daemon database and queue,
+//! the stand-in agent harnesses that replicate each surveyed tool-call
+//! contract, and the staleness check that keeps a test from passing against a
+//! helper binary the test build did not rebuild.
+//!
+//! Used by `live_anti_halting_record.rs` (the takeover itself, end to end
+//! through the real recorder) and by `background_proc_cli.rs` (the
+//! `ah agent pty-snapshot|send-keys|kill|list-background` commands against a
+//! real taken-over process). Both drive the **same** recorder, shim and relay,
+//! so the harness is shared rather than written twice: a second copy would be
+//! a second definition of what Claude Code's Bash tool does, which is the one
+//! thing these tests must not get wrong independently.
+
+#![allow(dead_code)]
+
+use std::fs::File;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use ah_notification_routing::{
+    AdmissionAllowlist, AgentEventQueue, NO_EVENT_SEEN, NotificationEvent, NotificationStore,
+};
+use ah_test_process_tree::ProcessTree;
+
+pub const ORG: &str = "org-record";
+
+/// Per-test log file, named (with its size) in assertion messages.
+pub struct TestLog {
+    pub path: PathBuf,
+    pub file: File,
+}
+
+impl TestLog {
+    pub fn new(test: &str) -> Self {
+        let dir = std::env::temp_dir().join("ah-cli-test-logs");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        let path = dir.join(format!("{test}-{}-{nanos}.log", std::process::id()));
+        let file = File::create(&path).expect("create test log");
+        Self { path, file }
+    }
+
+    pub fn line(&mut self, message: impl AsRef<str>) {
+        let _ = writeln!(self.file, "{}", message.as_ref());
+    }
+}
+
+impl std::fmt::Display for TestLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        write!(f, "log={} ({size} bytes)", self.path.display())
+    }
+}
+
+/// The first `name` on `PATH` outside the system directories: the
+/// development shell's (Nix) build, which loads the `arm64` shim on macOS.
+pub fn tool_from_path(name: &str) -> PathBuf {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| {
+            candidate.is_file()
+                && !["/bin", "/usr/bin", "/sbin", "/usr/sbin", "/System"]
+                    .iter()
+                    .any(|system| candidate.starts_with(system))
+        })
+        .unwrap_or_else(|| panic!("no {name} outside the system directories is on PATH; run inside the development shell"))
+}
+
+pub fn make_executable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
+}
+
+/// The session the recording is of, in a daemon database `ah agent monitor`
+/// can read (migrated, with the session's row).
+pub async fn prepare_session_database(ah_home: &Path, session_id: &str) -> NotificationStore {
+    let path = ah_home.join("daemon.sqlite");
+    let url = format!("sqlite:{}", path.display());
+    drop(
+        ah_local_db::Database::open(&url, &Default::default())
+            .await
+            .expect("migrate the daemon database"),
+    );
+    let store = NotificationStore::open_at_url(&url).await.expect("migrate the queue");
+    sqlx::query(
+        "INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, 'running', ?, ?)",
+    )
+    .bind(session_id)
+    .bind("2026-10-17T00:00:00.000Z")
+    .bind(ORG)
+    .execute(store.pool())
+    .await
+    .expect("record the session");
+    store
+}
+
+pub async fn queue_events(store: &NotificationStore, session_id: &str) -> Vec<NotificationEvent> {
+    AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new())
+        .read_from(ORG, session_id, NO_EVENT_SEEN)
+        .await
+        .expect("read the session's queue")
+}
+
+/// `text` without ANSI escape sequences (the log file's field styling).
+pub fn strip_ansi(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            for next in chars.by_ref() {
+                if next.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        plain.push(c);
+    }
+    plain
+}
+
+/// A test's directories, and the process tree everything it starts belongs to.
+pub struct Fixture {
+    /// Declared first, so it is dropped first: every process is torn down
+    /// before the directories they use are removed.
+    pub tree: ProcessTree,
+    pub tmp: tempfile::TempDir,
+    pub ah_home: PathBuf,
+    pub home: PathBuf,
+    pub work: PathBuf,
+    pub evidence: PathBuf,
+    pub unblock: PathBuf,
+}
+
+impl Fixture {
+    pub fn new(test: &str) -> Self {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ah_home = tmp.path().join("ah-home");
+        let home = tmp.path().join("home");
+        let work = tmp.path().join("work");
+        let evidence = tmp.path().join("evidence");
+        for dir in [&ah_home, &home, &work, &evidence] {
+            std::fs::create_dir_all(dir).expect("create a test directory");
+        }
+        let unblock = tmp.path().join("unblock");
+        Self {
+            tree: ProcessTree::new(test),
+            tmp,
+            ah_home,
+            home,
+            work,
+            evidence,
+            unblock,
+        }
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.tmp.path()
+    }
+}
+
+/// Refuse to run against a **stale** helper binary.
+///
+/// These tests drive binaries from the build directory that the test build
+/// does not rebuild: `cargo nextest run -p ah-cli` builds this harness and
+/// the `ah` binary, never the separate `ah-command-relay` package nor the
+/// command-trace shim's cdylib. A stale one makes the test prove nothing and
+/// it still passes — measured: the `relay::release` → `_exit(1)` mutation
+/// passed `just test-rust-package-focused ah-cli --test
+/// live_anti_halting_record` until the relay was rebuilt. `just
+/// test-rust-package ah-cli` pre-builds both (`CARGO_BUILD_AH_COMMAND_RELAY`,
+/// `CARGO_BUILD_AH_COMMAND_TRACE_SHIM`); the focused form does not, so the
+/// check is here.
+pub fn require_fresh_helper_binaries() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().map(Path::to_path_buf);
+    let Some(crates) = crates else {
+        return;
+    };
+    let target = Path::new(env!("CARGO_BIN_EXE_ah")).parent().map(Path::to_path_buf);
+    let Some(target) = target else {
+        return;
+    };
+    ah_command_relay::testing::require_fresh(
+        &target.join("ah-command-relay"),
+        &crates.join("ah-command-relay/src"),
+        "cargo build -p ah-command-relay",
+    );
+    if let Some(shim) = ah_command_trace_proto::shim_artifact::find_in_dir(&target) {
+        ah_command_relay::testing::require_fresh(
+            &shim,
+            &crates.join("ah-command-trace-shim/src"),
+            "cargo build -p ah-command-trace-shim",
+        );
+    }
+}
+
+/// What a stand-in harness replicates, and where that behaviour was read from.
+///
+/// Each shape reproduces one real harness's **tool-call contract** — how it
+/// spawns the command, what it waits for before the call completes, and what
+/// it does to the process afterwards — from the sources cited in
+/// `specs/Agent-Anti-Halting.md` § "What each harness waits for (the
+/// transport's contract)". The paths below are inside each project's own
+/// checkout at the revision named in that table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarnessShape {
+    /// Claude Code 2.1.272's Bash tool: `bash -c -l <snapshot && eval '<cmd>'
+    /// < /dev/null && pwd -P>` spawned `detached` with **stdout and stderr on
+    /// one regular file** and stdin a pipe; the call completes on the shell's
+    /// `exit` event **alone**, the output file is then re-read from offset 0
+    /// and deleted; a signal death is reported as 144 (`SIGTERM`) or 1.
+    /// (bundle `chunk_g7_272.pretty.js`: spawn 143611-143635, command 143004 /
+    /// 143026, stdio 143870-143874, exit-only completion 33485, re-read 33497 /
+    /// 33295, `deleteOutputFile` 33504-33507, signal mapping 33450.)
+    ClaudeCodeBashTool,
+    /// Codex's unified exec (`openai/codex` 6b991972c5): `<shell> -lc <cmd>`
+    /// in a **new session**, stdin `/dev/null`, stdout and stderr two pipes;
+    /// the call completes on exit plus an output-closure wait capped at 50 ms
+    /// (`POST_EXIT_CLOSE_WAIT_CAP`), and the process group is **`SIGKILL`ed**
+    /// when the call's process handle drops. A signal death is 128 + signal.
+    /// (`codex-rs/core/src/tools/handlers/unified_exec.rs:102-118`,
+    /// `utils/pty/src/pipe.rs:156,272-282`, `posix_child.rs:148-152,209`,
+    /// `core/src/unified_exec/process_manager.rs:1605,1643-1672`,
+    /// `process.rs:700-704`, `utils/pty/src/process_group.rs:269-283`.)
+    CodexUnifiedExec,
+    /// Gemini CLI's `ShellExecutionService` child_process path (0.66.0-nightly,
+    /// what `-p`/non-TTY runs): `bash -c "( <cmd> ); exit $__code"` spawned
+    /// `detached`, stdin `/dev/null`, two pipes; the call completes on
+    /// **`close`** — the exit *and* end-of-file on both pipes, with no cap.
+    /// (`packages/core/src/services/shellExecutionService.ts:698-705,934`,
+    /// `packages/core/src/tools/shell.ts:144`.)
+    GeminiChildProcess,
+    /// opencode 1.19.0's shell tool: `$SHELL -c <cmd>` spawned `detached`,
+    /// stdin ignored, two pipes; the call completes on **`close`** (exit and
+    /// both pipes closed, no cap), and a **non-zero exit sends one `SIGTERM`
+    /// to the process group** — which exit 130 is. The model is shown the
+    /// output text and no exit code at all.
+    /// (the 1.19.0 bundle's `ChildProcess.make`/`CrossSpawnSpawner`, extracted
+    /// as `oc-bash-region.js` / `opencode-strings.txt:114448,114453`.)
+    OpencodeShell,
+}
+
+impl HarnessShape {
+    /// The `--agent-software` the recorder is told the session runs, which is
+    /// what selects the transport's verified harness
+    /// (`ah_cli::live_anti_halting::takeover_harness`).
+    pub fn agent_software(self) -> &'static str {
+        match self {
+            Self::ClaudeCodeBashTool => "claude",
+            Self::CodexUnifiedExec => "codex",
+            Self::GeminiChildProcess => "gemini",
+            Self::OpencodeShell => "opencode",
+        }
+    }
+
+    /// The shape's name in the stand-in harness's specification.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::ClaudeCodeBashTool => "claude",
+            Self::CodexUnifiedExec => "codex",
+            Self::GeminiChildProcess => "gemini",
+            Self::OpencodeShell => "opencode",
+        }
+    }
+
+    /// Whether the harness shows its model the command's exit code at all
+    /// (opencode shows only the output text, so for it the block's wording is
+    /// the whole message).
+    pub fn reports_exit_code(self) -> bool {
+        self != Self::OpencodeShell
+    }
+}
+
+/// The stand-in harness: one Node.js program that implements every shape in
+/// [`HarnessShape`], runs the command its specification names, writes the
+/// tool call's result as JSON the moment the call completes, and then idles
+/// until the test unblocks it (so the test can inspect the session while the
+/// recorder is still running).
+pub fn write_harness(dir: &Path) -> PathBuf {
+    let node = tool_from_path("node");
+    let path = dir.join("harness.js");
+    std::fs::write(
+        &path,
+        format!(
+            r#"#!{node}
+// A stand-in for one real agent harness's tool call. See `HarnessShape` in
+// crates/ah-cli/tests/live_anti_halting_record.rs for what each shape
+// replicates and the sources it was read from.
+const {{ spawn }} = require('child_process');
+const fs = require('fs');
+const spec = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+const SIGNALS = {{ SIGHUP: 1, SIGINT: 2, SIGQUIT: 3, SIGKILL: 9, SIGTERM: 15 }};
+
+function finish(result) {{
+  // Written atomically: the test polls for this file.
+  fs.writeFileSync(spec.result + '.tmp', JSON.stringify(result));
+  fs.renameSync(spec.result + '.tmp', spec.result);
+  // Idle until the test says the session may end.
+  const wait = setInterval(() => {{
+    if (fs.existsSync(spec.unblock)) {{ clearInterval(wait); process.exit(0); }}
+  }}, 50);
+}}
+
+function collect(child) {{
+  let text = '';
+  child.stdout.on('data', (chunk) => {{ text += chunk; }});
+  child.stderr.on('data', (chunk) => {{ text += chunk; }});
+  return () => text;
+}}
+
+if (spec.shape === 'claude') {{
+  // stdout and stderr are ONE regular file; stdin is a pipe. The call
+  // completes on `exit` alone, then the file is read from offset 0 and
+  // deleted. `eval '<cmd>' < /dev/null && pwd -P >| <file>` is the real
+  // command chain.
+  const out = fs.openSync(spec.outputFile, 'w');
+  const chain = "eval " + JSON.stringify(spec.command).replace(/'/g, "'\\''")
+    + " < /dev/null && pwd -P >| " + JSON.stringify(spec.cwdFile);
+  // `stdinFromAgent` drops the `< /dev/null` the real tool always writes, so
+  // the command reads the stdin PIPE the tool gave the shell. Claude Code
+  // never does that; it is here for the one test that has to observe
+  // `ah agent send-keys` reaching a real taken-over command, which needs a
+  // command that reads its standard input. Everything else about the shape —
+  // the spawn, the one regular file for both output streams, the exit-only
+  // completion, the re-read and the delete — is unchanged.
+  const stdin = spec.stdinFromAgent ? "" : " < /dev/null";
+  const child = spawn('/bin/bash', ['-c', '-l', "eval '" + spec.command + "'" + stdin + " && pwd -P >| '" + spec.cwdFile + "'"], {{
+    detached: true,
+    stdio: ['pipe', out, out],
+    env: {{ ...process.env, AI_AGENT: 'claude-code_2-1-272_agent' }},
+  }});
+  void chain;
+  child.on('exit', (code, signal) => {{
+    const text = fs.readFileSync(spec.outputFile, 'utf8');
+    try {{ fs.unlinkSync(spec.outputFile); }} catch (error) {{ void error; }}
+    // Claude Code maps a signal death to 144 (SIGTERM) or 1.
+    const reported = code === null ? (signal === 'SIGTERM' ? 144 : 1) : code;
+    finish({{ code: reported, signal: signal || null, text }});
+  }});
+}} else if (spec.shape === 'codex') {{
+  const child = spawn('/bin/bash', ['-lc', spec.command], {{
+    detached: true,                      // ProcessMode::NewSession
+    stdio: ['ignore', 'pipe', 'pipe'],   // stdin /dev/null, two pipes
+  }});
+  const text = collect(child);
+  child.on('exit', (code, signal) => {{
+    // POST_EXIT_CLOSE_WAIT_CAP: at most 50 ms for the pipes to close.
+    setTimeout(() => {{
+      const reported = code === null ? 128 + (SIGNALS[signal] || 0) : code;
+      finish({{ code: reported, signal: signal || null, text: text() }});
+      // Dropping the process handle SIGKILLs its process group.
+      try {{ process.kill(-child.pid, 'SIGKILL'); }} catch (error) {{ void error; }}
+    }}, 50);
+  }});
+}} else if (spec.shape === 'gemini') {{
+  // A subshell, never exec'd in place, and `close`: exit AND EOF on both
+  // pipes, with no cap.
+  const child = spawn('/bin/bash', ['-c', '( ' + spec.command + ' )\nexit $?'], {{
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }});
+  const text = collect(child);
+  child.on('close', (code, signal) => {{
+    finish({{ code, signal: signal || null, text: text() }});
+  }});
+}} else if (spec.shape === 'opencode') {{
+  const child = spawn(process.env.SHELL || '/bin/bash', ['-c', spec.command], {{
+    detached: true,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }});
+  const text = collect(child);
+  child.on('close', (code, signal) => {{
+    finish({{ code, signal: signal || null, text: text() }});
+    // A non-zero exit sends one SIGTERM to the process group.
+    if (code !== 0) {{
+      try {{ process.kill(-child.pid, 'SIGTERM'); }} catch (error) {{ void error; }}
+    }}
+  }});
+}} else {{
+  throw new Error('unknown shape ' + spec.shape);
+}}
+"#,
+            node = node.display()
+        ),
+    )
+    .expect("write the stand-in harness");
+    make_executable(&path);
+    path
+}
+
+/// What the stand-in harness reported for its tool call.
+#[derive(Debug, serde::Deserialize)]
+pub struct ToolCall {
+    pub code: Option<i32>,
+    pub signal: Option<String>,
+    pub text: String,
+}
+
+/// Fast monitor tuning for a takeover: a 1 s deadline, `auto_background`
+/// delivery, and a generous interactive-background timeout so nothing is
+/// auto-terminated while the test looks at it.
+pub fn write_takeover_config(dir: &Path, evidence: &Path) -> PathBuf {
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[anti_halting.timeouts]\n\
+             base_timeout = \"1s\"\n\
+             max_extended_timeout = \"1s\"\n\
+             extension_increment = \"1s\"\n\
+             sample_interval = \"100ms\"\n\
+             min_runtime_before_stuck_check = \"0s\"\n\
+             \n\
+             [anti_halting.diagnostics]\n\
+             level = \"L1\"\n\
+             budget = \"2s\"\n\
+             artifacts_dir = \"{}\"\n\
+             \n\
+             [anti_halting.process_timeouts]\n\
+             mode = \"auto_background\"\n\
+             initial_timeout = \"1h\"\n\
+             \n\
+             [anti_halting.interactive_background]\n\
+             timeout = \"5m\"\n",
+            evidence.display()
+        ),
+    )
+    .expect("write the takeover configuration");
+    path
+}
+
+/// Whether `pid` is gone (or an unreaped zombie).
+pub fn process_gone(pid: u32) -> bool {
+    let state = Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    state.is_empty() || state.starts_with('Z')
+}
+
+pub fn poll_for(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    done()
+}

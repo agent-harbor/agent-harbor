@@ -210,6 +210,9 @@ impl RegistryVaultPayload {
             status: self.account.status.clone(),
             telemetry: HealthTelemetry::default(),
             credential_kind: self.account.credential_kind,
+            // Which server holds a login mailbox is this device's record of
+            // its own setup, not part of the synced credential.
+            login_mailbox_server: None,
         }
     }
 }

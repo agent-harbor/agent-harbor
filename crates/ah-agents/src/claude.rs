@@ -926,6 +926,7 @@ impl AgentExecutor for ClaudeAgent {
 
         let output = crate::binary_resolver::agent_command(&self.binary_path)
             .arg("--version")
+            .kill_on_drop(true)
             .output()
             .await
             .map_err(|e| {

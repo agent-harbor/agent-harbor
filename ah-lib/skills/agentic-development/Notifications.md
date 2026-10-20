@@ -211,6 +211,13 @@ behind it. Every registered kind names its follow-up command in `follow_up`:
   bundle (`ah agent evidence show <bundle>`, its `follow_up`). Act on the latest one:
   kill the command, unblock it, or keep waiting on purpose. The stall is over only
   when a line with `supersession: "retraction"` names the standing reminder.
+  If the command was **taken over** — your tool call for it already returned exit
+  code 130 with an `[AH-ANTI-HALT]` block, and Agent Harbor owns the process — the
+  reminder's `follow_up` also names the commands that drive it:
+  `ah agent pty-snapshot <id>` shows the screen it is waiting at,
+  `ah agent send-keys <id> "y" --enter` types into it, `ah agent kill <id>` ends it,
+  and `ah agent list-background` lists them all, which is how you find the id again
+  after a compaction.
 - **`feedback.responded`**, **`manager.corrected`**, **`notification.responded`** —
   someone answered or redirected you and is waiting on you. Each names who, which
   request, and the command that reads it: `ah feedback show <id> --task <task>`,

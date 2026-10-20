@@ -77,6 +77,17 @@ pub enum Error {
     /// description of the transport/protocol failure.
     #[error("Usage-limit reset failed: {0}")]
     UsageReset(String),
+
+    /// A [`crate::email_link::LoginLinkInbox`] produced no login link: nothing
+    /// is held yet, the held mail was refused, the inbox is unavailable, or
+    /// the held mail was sealed under another replica's key. Kept structured
+    /// (rather than flattened into [`Error::LoginFlow`]) so a caller can tell
+    /// "wait and poll again" from "this login is gone" from "retry on a
+    /// correctly keyed replica" (the take route of
+    /// `specs/Email-Login-Link-Forwarding.md` "Production Login-Mailbox
+    /// Entry Point"). Its text never carries mail content.
+    #[error("login mailbox: {0}")]
+    Inbox(crate::email_link::InboxError),
 }
 
 impl Error {
@@ -133,6 +144,7 @@ impl Error {
             Self::LoginFlow(_) => "login-flow automation error",
             Self::HotSwapFailClosed(_) => "credential hot-swap failed closed",
             Self::UsageReset(_) => "usage-limit reset failed",
+            Self::Inbox(_) => "login mailbox error",
         }
     }
 }

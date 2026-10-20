@@ -327,7 +327,10 @@ impl EmailLinkError {
 }
 
 /// The extracted one-time material from a correlated, authenticated email.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// The link and the code are bearer credentials: `Debug` prints whether each
+/// is present, never its value.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedLink {
     /// The correlation nonce that was consumed.
     pub nonce: Uuid,
@@ -338,6 +341,17 @@ pub struct ResolvedLink {
     pub code: Option<String>,
     /// The DKIM/SPF-authenticated sender domain the link came from.
     pub sender_domain: String,
+}
+
+impl std::fmt::Debug for ResolvedLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedLink")
+            .field("nonce", &self.nonce)
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("code", &self.code.as_ref().map(|_| "<redacted>"))
+            .field("sender_domain", &self.sender_domain)
+            .finish()
+    }
 }
 
 /// Tracks open pending link requests and enforces single-use / timing /
@@ -555,10 +569,19 @@ pub enum InboxError {
     /// (its request was consumed by the attempt where the engine says so).
     #[error("email link refused: {0}")]
     Refused(EmailLinkError),
-    /// The inbox's storage failed, or held mail could not be opened. The
-    /// message never carries mail content.
+    /// The inbox's storage failed, or held mail was malformed. The message
+    /// never carries mail content.
     #[error("login mailbox unavailable: {0}")]
     Unavailable(String),
+    /// Mail is held, but it was sealed under a key this server does not hold
+    /// (replicas that disagree on `AH_INBOUND_LOGIN_MAIL_KEY`, or a process
+    /// key after a restart). Nothing was consumed: the login is left for a
+    /// correctly keyed replica, and otherwise expires with its mail.
+    #[error(
+        "held login mail does not open with this server's key; the replicas must share \
+         AH_INBOUND_LOGIN_MAIL_KEY"
+    )]
+    KeyMismatch,
 }
 
 /// Where an [`EmailLinkAuthenticator`] takes login links from: the next login
@@ -742,11 +765,10 @@ impl<'a> EmailLinkAuthenticator<'a> {
             )));
         }
 
-        let resolved = self
-            .inbox
-            .take_link(&self.account, now)
-            .await
-            .map_err(|e| Error::LoginFlow(e.to_string()))?;
+        // Kept structured: an empty inbox (poll again), a refusal (the login
+        // is gone) and a key mismatch (retry elsewhere) call for different
+        // answers.
+        let resolved = self.inbox.take_link(&self.account, now).await.map_err(Error::Inbox)?;
 
         // Mandatory audit on a consumed link — metadata only, never the link/code.
         self.audit.record(EmailLinkAuditEvent {
@@ -771,27 +793,12 @@ impl<'a> EmailLinkAuthenticator<'a> {
         now: DateTime<Utc>,
     ) -> Result<CapturedCredential> {
         let resolved = self.resolve(now).await?;
-        let url = resolved.url.ok_or_else(|| {
+        let url = resolved.url.as_deref().ok_or_else(|| {
             Error::LoginFlow(
                 "email carried a code, not a link; relay the code to the requester".into(),
             )
         })?;
-        let page = transport.navigate(&url).await?;
-        if page.has_testid("login-error") {
-            return Err(Error::LoginFlow(
-                "following the email link did not complete the login".into(),
-            ));
-        }
-        let access_token =
-            page.testid("minted-token").filter(|s| !s.is_empty()).ok_or_else(|| {
-                Error::LoginFlow("email link followed but no credential was captured".into())
-            })?;
-        Ok(CapturedCredential {
-            provider: "email".to_string(),
-            access_token,
-            expires_at: page.testid("token-expiry").filter(|s| !s.is_empty()),
-            mint_count: page.testid("mint-count").and_then(|s| s.parse().ok()),
-        })
+        crate::login_mail_channel::follow_login_link(transport, url).await
     }
 }
 

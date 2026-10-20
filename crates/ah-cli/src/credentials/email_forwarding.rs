@@ -1,0 +1,941 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! `ah credentials email-forwarding …` and the REST login-mail channel
+//! (`specs/Email-Login-Link-Forwarding.md` § "Production Login-Mailbox Entry
+//! Point", "CLI"; Inbound Email M3B, the CM5 broker wiring of
+//! Credential-Automation M23).
+//!
+//! A login mailbox lives on the server whose mail domain receives the
+//! forwarded login mail. Everything here talks to that server's owner-scoped
+//! `/api/v1/login-mailboxes` routes:
+//!
+//! * [`LoginMailboxClient`] — a typed client of the routes;
+//! * [`RestLoginMailChannel`] — the production
+//!   [`ah_credentials::LoginMailChannel`]: the seam the email-class login
+//!   driver ([`ah_credentials::drive_email_login`]) opens, takes and closes a
+//!   pending login through;
+//! * [`EmailForwardingCommands`] — `setup --mode manual`, `status`, `rotate`,
+//!   `revoke` and `receive`;
+//! * [`revoke_before_remove`] — what `ah credentials remove` runs before it
+//!   removes an account whose login mailbox it set up.
+//!
+//! # Secrets
+//!
+//! The address is printed once, by `setup` and `rotate`; it is stored nowhere
+//! client-side (the server keeps only its token's hash). The link or code a
+//! `receive` takes is printed only with `--reveal`, and only to stdout. No
+//! log line or error message carries an address, a link or a code: errors
+//! carry the server's problem code and its secret-free detail.
+
+#![allow(clippy::disallowed_methods)] // CLI prints to stdout/stderr.
+
+use std::time::Duration;
+
+use ah_credentials::email_link::ResolvedLink;
+use ah_credentials::{
+    AccountRegistry, CredentialsConfig, LoginMailChannel, LoginMailChannelError, PendingLogin,
+};
+use ah_rest_api_contract::{
+    CreateLoginMailboxRequest, LoginMailboxAddressResponse, LoginMailboxView,
+    OpenPendingLoginRequest, OpenPendingLoginResponse, ProblemDetails, TakePendingLoginResponse,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
+use clap::{Subcommand, ValueEnum};
+use reqwest::{Method, StatusCode, Url};
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::config::ConfigResult;
+use crate::login::session::SessionStore;
+
+/// How often `receive` polls `take`.
+pub const RECEIVE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long one request to the server may take.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+/// How requests authenticate: a user API key (`Authorization: ApiKey`) or the
+/// `ah login` session JWT (`Authorization: Bearer`). Both are user sessions,
+/// the only credentials the routes accept.
+#[derive(Clone)]
+pub enum ServerAuth {
+    /// A user API key of a `[servers.<name>]` catalog entry.
+    ApiKey(String),
+    /// The session token `ah login` stored for the server.
+    Bearer(String),
+}
+
+impl std::fmt::Debug for ServerAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::ApiKey(_) => "ApiKey(<redacted>)",
+            Self::Bearer(_) => "Bearer(<redacted>)",
+        })
+    }
+}
+
+/// Why a login-mailbox request failed. The text never carries an address, a
+/// link or a code.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoginMailboxClientError {
+    /// The server refused the request with a problem document.
+    #[error("{detail} ({status} {code})")]
+    Problem {
+        /// The HTTP status.
+        status: u16,
+        /// The problem code (the last segment of the problem `type`).
+        code: String,
+        /// The problem's detail (secret-free by the server's contract).
+        detail: String,
+    },
+    /// The request did not reach the server, or its answer was not the
+    /// route's document.
+    #[error("{0}")]
+    Transport(String),
+}
+
+impl LoginMailboxClientError {
+    /// The HTTP status of a refusal.
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Problem { status, .. } => Some(*status),
+            Self::Transport(_) => None,
+        }
+    }
+}
+
+type ClientResult<T> = std::result::Result<T, LoginMailboxClientError>;
+
+/// Whether a revoke removed a mailbox or found none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeOutcome {
+    /// The mailbox existed and is revoked.
+    Revoked,
+    /// The server has no mailbox for the account (already revoked, or never
+    /// set up).
+    NotFound,
+}
+
+/// A typed client of `/api/v1/login-mailboxes` (module documentation).
+#[derive(Debug, Clone)]
+pub struct LoginMailboxClient {
+    base: Url,
+    auth: ServerAuth,
+    http: reqwest::Client,
+}
+
+impl LoginMailboxClient {
+    /// A client of the server at `base_url`.
+    pub fn new(base_url: &str, auth: ServerAuth) -> Result<Self> {
+        let mut base =
+            Url::parse(base_url).with_context(|| format!("invalid server URL {base_url:?}"))?;
+        if !matches!(base.scheme(), "http" | "https") {
+            bail!("server URL {base_url:?} must be http(s)");
+        }
+        // Join relative to the server root even when the URL has a path.
+        if !base.path().ends_with('/') {
+            let path = format!("{}/", base.path());
+            base.set_path(&path);
+        }
+        let http = reqwest::Client::builder()
+            .timeout(REQUEST_TIMEOUT)
+            .build()
+            .context("build the HTTP client")?;
+        Ok(Self { base, auth, http })
+    }
+
+    /// The server's base URL.
+    pub fn base_url(&self) -> &str {
+        self.base.as_str().trim_end_matches('/')
+    }
+
+    /// `api/v1/login-mailboxes[/segments…]`, with every segment escaped.
+    fn url(&self, segments: &[&str]) -> ClientResult<Url> {
+        let mut url = self
+            .base
+            .join("api/v1/login-mailboxes")
+            .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
+        url.path_segments_mut()
+            .map_err(|()| {
+                LoginMailboxClientError::Transport("the server URL cannot carry a path".into())
+            })?
+            .extend(segments);
+        Ok(url)
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: Option<serde_json::Value>,
+    ) -> ClientResult<reqwest::Response> {
+        let url = self.url(segments)?;
+        let mut request = self.http.request(method, url);
+        request = match &self.auth {
+            ServerAuth::ApiKey(key) => request.header("Authorization", format!("ApiKey {key}")),
+            ServerAuth::Bearer(token) => request.bearer_auth(token),
+        };
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.map_err(|error| {
+            // Without the URL: it is only the account and the nonce, but the
+            // message stays the same shape as every other failure.
+            LoginMailboxClientError::Transport(format!(
+                "the server at {} is unreachable: {}",
+                self.base_url(),
+                error.without_url()
+            ))
+        })?;
+        if response.status().is_success() {
+            Ok(response)
+        } else {
+            Err(problem_of(response).await)
+        }
+    }
+
+    async fn json<T: DeserializeOwned>(response: reqwest::Response) -> ClientResult<T> {
+        response.json::<T>().await.map_err(|_| {
+            LoginMailboxClientError::Transport(
+                "the server's answer is not the route's document".into(),
+            )
+        })
+    }
+
+    /// Set up the login mailbox of `account`; the answer carries the address.
+    pub async fn create(
+        &self,
+        account: &str,
+        slug: Option<&str>,
+    ) -> ClientResult<LoginMailboxAddressResponse> {
+        let body = serde_json::to_value(CreateLoginMailboxRequest {
+            account: account.to_string(),
+            slug: slug.map(str::to_string),
+        })
+        .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
+        Self::json(self.send(Method::POST, &[], Some(body)).await?).await
+    }
+
+    /// The caller's mailboxes, metadata only.
+    pub async fn list(&self) -> ClientResult<Vec<LoginMailboxView>> {
+        Self::json(self.send(Method::GET, &[], None).await?).await
+    }
+
+    /// One mailbox, metadata only.
+    pub async fn get(&self, account: &str) -> ClientResult<LoginMailboxView> {
+        Self::json(self.send(Method::GET, &[account], None).await?).await
+    }
+
+    /// Rotate the mailbox's address; the answer carries the new address.
+    pub async fn rotate(&self, account: &str) -> ClientResult<LoginMailboxAddressResponse> {
+        Self::json(self.send(Method::POST, &[account, "rotate"], None).await?).await
+    }
+
+    /// Revoke the mailbox. A `404` is [`RevokeOutcome::NotFound`], not an
+    /// error: it is already revoked.
+    pub async fn revoke(&self, account: &str) -> ClientResult<RevokeOutcome> {
+        match self.send(Method::DELETE, &[account], None).await {
+            Ok(_) => Ok(RevokeOutcome::Revoked),
+            Err(LoginMailboxClientError::Problem {
+                status: 404, code, ..
+            }) if code == ah_rest_api_contract::login_mailbox_problem::NOT_FOUND => {
+                Ok(RevokeOutcome::NotFound)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Open a pending login with a sender profile.
+    pub async fn open(
+        &self,
+        account: &str,
+        profile: &str,
+        ttl_seconds: Option<u64>,
+    ) -> ClientResult<OpenPendingLoginResponse> {
+        let body = serde_json::to_value(OpenPendingLoginRequest {
+            profile: profile.to_string(),
+            ttl_seconds,
+        })
+        .map_err(|error| LoginMailboxClientError::Transport(error.to_string()))?;
+        Self::json(self.send(Method::POST, &[account, "pending-logins"], Some(body)).await?).await
+    }
+
+    /// Take the login's link or code: `None` while nothing is held (`204`).
+    pub async fn take(
+        &self,
+        account: &str,
+        nonce: Uuid,
+    ) -> ClientResult<Option<TakePendingLoginResponse>> {
+        let nonce = nonce.to_string();
+        let response = self
+            .send(
+                Method::POST,
+                &[account, "pending-logins", &nonce, "take"],
+                None,
+            )
+            .await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        Self::json(response).await.map(Some)
+    }
+
+    /// Close the login: `false` when it was no longer open (`410`).
+    pub async fn close(&self, account: &str, nonce: Uuid) -> ClientResult<bool> {
+        let nonce = nonce.to_string();
+        match self.send(Method::DELETE, &[account, "pending-logins", &nonce], None).await {
+            Ok(_) => Ok(true),
+            Err(LoginMailboxClientError::Problem { status: 410, .. }) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// The refusal a non-success answer carries. Only the problem document's
+/// code and detail are kept; a body that is not one is not echoed.
+async fn problem_of(response: reqwest::Response) -> LoginMailboxClientError {
+    let status = response.status();
+    let problem = response.json::<ProblemDetails>().await.ok();
+    let (code, detail) = match problem {
+        Some(problem) => (
+            problem.problem_type.rsplit('/').next().unwrap_or_default().to_string(),
+            problem.detail,
+        ),
+        None => (
+            String::new(),
+            status.canonical_reason().unwrap_or("request refused").to_string(),
+        ),
+    };
+    LoginMailboxClientError::Problem {
+        status: status.as_u16(),
+        code,
+        detail,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LoginMailChannel
+// ---------------------------------------------------------------------------
+
+/// The production [`LoginMailChannel`]: one account's login mailbox on one
+/// server, over [`LoginMailboxClient`].
+#[derive(Debug, Clone)]
+pub struct RestLoginMailChannel {
+    client: LoginMailboxClient,
+    account: String,
+}
+
+impl RestLoginMailChannel {
+    /// The channel of `account`'s mailbox on the server `client` talks to.
+    pub fn new(client: LoginMailboxClient, account: impl Into<String>) -> Self {
+        Self {
+            client,
+            account: account.into(),
+        }
+    }
+}
+
+fn channel_error(error: LoginMailboxClientError) -> LoginMailChannelError {
+    match error {
+        LoginMailboxClientError::Problem {
+            status: 410, code, ..
+        } => LoginMailChannelError::Gone { reason: code },
+        LoginMailboxClientError::Problem { status: 404, .. } => LoginMailChannelError::NoMailbox,
+        LoginMailboxClientError::Problem {
+            status: 400 | 409,
+            detail,
+            ..
+        } => LoginMailChannelError::Rejected(detail),
+        other => LoginMailChannelError::Unavailable(other.to_string()),
+    }
+}
+
+#[async_trait]
+impl LoginMailChannel for RestLoginMailChannel {
+    async fn open(
+        &self,
+        profile: &str,
+        ttl: Option<Duration>,
+    ) -> std::result::Result<PendingLogin, LoginMailChannelError> {
+        let opened = self
+            .client
+            .open(&self.account, profile, ttl.map(|ttl| ttl.as_secs()))
+            .await
+            .map_err(channel_error)?;
+        Ok(PendingLogin {
+            nonce: opened.nonce,
+            profile: opened.profile,
+            sender_domains: opened.sender_domains,
+            expires_at: opened.expires_at,
+        })
+    }
+
+    async fn take(
+        &self,
+        nonce: Uuid,
+    ) -> std::result::Result<Option<ResolvedLink>, LoginMailChannelError> {
+        let taken = self.client.take(&self.account, nonce).await.map_err(channel_error)?;
+        Ok(taken.map(|taken| ResolvedLink {
+            nonce: taken.nonce,
+            url: taken.link,
+            code: taken.code,
+            sender_domain: taken.sender_domain,
+        }))
+    }
+
+    async fn close(&self, nonce: Uuid) -> std::result::Result<bool, LoginMailChannelError> {
+        self.client.close(&self.account, nonce).await.map_err(channel_error)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server resolution
+// ---------------------------------------------------------------------------
+
+/// Resolve `--server` (a `[servers.<name>]` entry, a URL, or the platform
+/// session's server) and its user credential, exactly as `ah credentials
+/// sync` does: a catalog entry's API key, else the session `ah login` stored.
+pub fn resolve_client(
+    server: Option<&str>,
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+) -> Result<LoginMailboxClient> {
+    let (url, api_key) = crate::credentials::sync::resolve_sync_target(server, config)?;
+    let auth = match api_key {
+        Some(key) => ServerAuth::ApiKey(key),
+        None => {
+            let credentials_dir = credentials_config
+                .storage_dir()
+                .map_err(|e| anyhow!("resolve credentials storage dir: {e}"))?;
+            let store = SessionStore::load(&SessionStore::path_in(&credentials_dir))?;
+            let entry = store.get(&url).ok_or_else(|| {
+                anyhow!(
+                    "no session for {url}; run `ah login --server {url}` first, or register the \
+                     server with `ah servers add <name> <url> --api-key <key>`"
+                )
+            })?;
+            ServerAuth::Bearer(entry.access_token.clone())
+        }
+    };
+    LoginMailboxClient::new(&url, auth)
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+/// How `setup` configures the forwarding rule. Only `manual` exists in this
+/// slice; the automated modes are CM5's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ForwardingSetupMode {
+    /// Print the address and the filter; the owner creates the rule.
+    Manual,
+    /// Pick a playbook, else interactive automation (CM5, not implemented).
+    Auto,
+    /// A shipped deterministic playbook (CM5, not implemented).
+    Playbook,
+    /// Agent-driven interactive setup (CM5, not implemented).
+    AgentInteractive,
+}
+
+/// `ah credentials email-forwarding …`.
+#[derive(Debug, Clone, Subcommand)]
+pub enum EmailForwardingCommands {
+    /// Set up the login mailbox of a local account on a server and print its
+    /// forwarding address once.
+    Setup {
+        /// Account name (must exist in the local credential registry).
+        account: String,
+        /// How the forwarding rule is configured; only `manual` is
+        /// implemented.
+        #[arg(long, value_enum)]
+        mode: ForwardingSetupMode,
+        /// The user slug of the address (defaults to the account name).
+        #[arg(long)]
+        slug: Option<String>,
+        /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s)
+        /// URL); defaults to the same resolution `ah login` uses.
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Show login mailbox metadata (never the address).
+    Status {
+        /// One account; all of them when omitted.
+        account: Option<String>,
+        /// Server (NAME or URL); defaults to the account's recorded server.
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Rotate a mailbox's address and print the new one once.
+    Rotate {
+        /// Account name.
+        account: String,
+        /// Server (NAME or URL); defaults to the account's recorded server.
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Revoke a mailbox: its address stops routing.
+    Revoke {
+        /// Account name.
+        account: String,
+        /// Server (NAME or URL); defaults to the account's recorded server.
+        #[arg(long)]
+        server: Option<String>,
+    },
+    /// Open a pending login and wait for its forwarded mail.
+    Receive {
+        /// Account name.
+        account: String,
+        /// The sender profile (`claude`, `openai`, `cursor`,
+        /// `google-forwarding-confirmation`, or one the server defines).
+        #[arg(long)]
+        profile: String,
+        /// How long to wait (default: the pending login's window).
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+        /// Print the link or code (to stdout only).
+        #[arg(long)]
+        reveal: bool,
+        /// Server (NAME or URL); defaults to the account's recorded server.
+        #[arg(long)]
+        server: Option<String>,
+    },
+}
+
+/// The local account's name and its recorded login-mailbox server.
+async fn local_account(
+    credentials_config: &CredentialsConfig,
+    identifier: &str,
+) -> Result<(AccountRegistry, ah_credentials::Account)> {
+    let registry = AccountRegistry::new(credentials_config.clone());
+    registry.load().await?;
+    let account = registry.find_account(identifier).await.ok_or_else(|| {
+        anyhow!("Account '{identifier}' not found in the local credential registry")
+    })?;
+    Ok((registry, account))
+}
+
+/// The `--server` flag, else the server the account's mailbox was set up on.
+async fn server_for(
+    credentials_config: &CredentialsConfig,
+    account: &str,
+    server: Option<String>,
+) -> Option<String> {
+    if server.is_some() {
+        return server;
+    }
+    let registry = AccountRegistry::new(credentials_config.clone());
+    registry.load().await.ok()?;
+    registry
+        .find_account(account)
+        .await
+        .and_then(|account| account.login_mailbox_server)
+}
+
+fn print_address(response: &LoginMailboxAddressResponse, action: &str, json: bool) -> Result<()> {
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": action,
+                "account": response.account,
+                "slug": response.slug,
+                "address": response.address,
+                "registeredAt": response.registered_at,
+            }))?
+        );
+    } else {
+        println!("Login mailbox for account '{}' {action}.", response.account);
+        println!("Forwarding address (shown once; the server keeps only its hash):");
+        println!("  {}", response.address);
+        println!(
+            "Create a filter in your mail provider that forwards only the provider's login mail \
+             to it, for example `from:mail.anthropic.com` for Claude. An address that is lost is \
+             rotated: `ah credentials email-forwarding rotate {}`.",
+            response.account
+        );
+    }
+    Ok(())
+}
+
+fn print_views(views: &[LoginMailboxView], json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&views)?);
+        return Ok(());
+    }
+    if views.is_empty() {
+        println!("No login mailboxes.");
+    }
+    for view in views {
+        println!("{}", view.account);
+        println!("  slug: {}", view.slug.as_deref().unwrap_or("-"));
+        println!("  registered: {}", view.registered_at.to_rfc3339());
+        if let Some(rotated) = view.rotated_at {
+            println!("  rotated: {}", rotated.to_rfc3339());
+        }
+        match &view.pending_login {
+            Some(login) => println!(
+                "  pending login: {} (profile {}, expires {})",
+                login.nonce,
+                login.profile.as_deref().unwrap_or("-"),
+                login.expires_at.to_rfc3339()
+            ),
+            None => println!("  pending login: none"),
+        }
+    }
+    Ok(())
+}
+
+/// Run `ah credentials email-forwarding …`.
+pub async fn run_email_forwarding(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    command: EmailForwardingCommands,
+    json: bool,
+) -> Result<()> {
+    match command {
+        EmailForwardingCommands::Setup {
+            account,
+            mode,
+            slug,
+            server,
+        } => {
+            if mode != ForwardingSetupMode::Manual {
+                bail!(
+                    "--mode {} is not implemented yet (CM5); use --mode manual",
+                    mode.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
+                );
+            }
+            let (registry, local) = local_account(credentials_config, &account).await?;
+            let client = resolve_client(server.as_deref(), config, credentials_config)?;
+            let created = client
+                .create(&local.name, slug.as_deref())
+                .await
+                .with_context(|| format!("set up the login mailbox on {}", client.base_url()))?;
+            // Record the server (not secret) so `remove` can revoke there.
+            registry
+                .set_login_mailbox_server(
+                    &local.name,
+                    &local.agent,
+                    Some(client.base_url().to_string()),
+                )
+                .await?;
+            registry.save().await?;
+            print_address(&created, "set up", json)
+        }
+        EmailForwardingCommands::Status { account, server } => {
+            let server = match &account {
+                Some(account) => server_for(credentials_config, account, server).await,
+                None => server,
+            };
+            let client = resolve_client(server.as_deref(), config, credentials_config)?;
+            let views =
+                match &account {
+                    Some(account) => vec![client.get(account).await.with_context(|| {
+                        format!("read the login mailbox on {}", client.base_url())
+                    })?],
+                    None => client.list().await.with_context(|| {
+                        format!("list login mailboxes on {}", client.base_url())
+                    })?,
+                };
+            print_views(&views, json)
+        }
+        EmailForwardingCommands::Rotate { account, server } => {
+            let server = server_for(credentials_config, &account, server).await;
+            let client = resolve_client(server.as_deref(), config, credentials_config)?;
+            let rotated = client
+                .rotate(&account)
+                .await
+                .with_context(|| format!("rotate the login mailbox on {}", client.base_url()))?;
+            print_address(&rotated, "rotated", json)
+        }
+        EmailForwardingCommands::Revoke { account, server } => {
+            let server = server_for(credentials_config, &account, server).await;
+            let client = resolve_client(server.as_deref(), config, credentials_config)?;
+            let outcome = client
+                .revoke(&account)
+                .await
+                .with_context(|| format!("revoke the login mailbox on {}", client.base_url()))?;
+            forget_recorded_server(credentials_config, &account).await;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "action": "revoked",
+                        "account": account,
+                        "existed": outcome == RevokeOutcome::Revoked,
+                    }))?
+                );
+            } else if outcome == RevokeOutcome::Revoked {
+                println!("Revoked the login mailbox of account '{account}'.");
+            } else {
+                println!(
+                    "Account '{account}' has no login mailbox on {}.",
+                    client.base_url()
+                );
+            }
+            Ok(())
+        }
+        EmailForwardingCommands::Receive {
+            account,
+            profile,
+            timeout_seconds,
+            reveal,
+            server,
+        } => {
+            let server = server_for(credentials_config, &account, server).await;
+            let client = resolve_client(server.as_deref(), config, credentials_config)?;
+            receive(&client, &account, &profile, timeout_seconds, reveal, json).await
+        }
+    }
+}
+
+/// Drop the recorded server of a revoked mailbox, best effort.
+async fn forget_recorded_server(credentials_config: &CredentialsConfig, account: &str) {
+    let registry = AccountRegistry::new(credentials_config.clone());
+    if registry.load().await.is_err() {
+        return;
+    }
+    let Some(local) = registry.find_account(account).await else {
+        return;
+    };
+    if local.login_mailbox_server.is_some()
+        && registry.set_login_mailbox_server(&local.name, &local.agent, None).await.is_ok()
+    {
+        let _ = registry.save().await;
+    }
+}
+
+/// What a `receive` ended with.
+enum Received {
+    Taken(TakePendingLoginResponse),
+    TimedOut,
+    Interrupted,
+}
+
+/// `receive`: open, print the nonce and expiry, poll `take` every
+/// [`RECEIVE_POLL_INTERVAL`], and close the login on timeout or Ctrl-C.
+async fn receive(
+    client: &LoginMailboxClient,
+    account: &str,
+    profile: &str,
+    timeout_seconds: Option<u64>,
+    reveal: bool,
+    json: bool,
+) -> Result<()> {
+    // The login's window is at most 15 minutes; a longer wait asks for the
+    // longest window and keeps waiting only as long as the login is open.
+    let ttl = timeout_seconds.map(|secs| {
+        secs.clamp(
+            ah_rest_server::handlers::login_mailboxes::MIN_PENDING_LOGIN_TTL_SECS,
+            ah_rest_server::handlers::login_mailboxes::MAX_PENDING_LOGIN_TTL_SECS,
+        )
+    });
+    let opened = client
+        .open(account, profile, ttl)
+        .await
+        .with_context(|| format!("open a pending login on {}", client.base_url()))?;
+    if !json {
+        println!(
+            "Pending login {} opened (profile {}, senders {}); waiting until {}.",
+            opened.nonce,
+            opened.profile,
+            opened.sender_domains.join(", "),
+            opened.expires_at.to_rfc3339()
+        );
+    }
+    let deadline = match timeout_seconds {
+        Some(secs) => {
+            let wanted = chrono::Utc::now() + chrono::Duration::seconds(secs.min(86_400) as i64);
+            wanted.min(opened.expires_at)
+        }
+        None => opened.expires_at,
+    };
+
+    let polling = async {
+        loop {
+            match client.take(account, opened.nonce).await {
+                Ok(Some(taken)) => return Ok(Received::Taken(taken)),
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+            if chrono::Utc::now() >= deadline {
+                return Ok(Received::TimedOut);
+            }
+            tokio::time::sleep(RECEIVE_POLL_INTERVAL).await;
+        }
+    };
+    let outcome = tokio::select! {
+        outcome = polling => outcome,
+        _ = tokio::signal::ctrl_c() => Ok(Received::Interrupted),
+    };
+    match outcome {
+        Ok(Received::Taken(taken)) => {
+            if json {
+                let mut value = json!({
+                    "action": "consumed",
+                    "account": account,
+                    "nonce": taken.nonce,
+                    "senderDomain": taken.sender_domain,
+                    "consumedAt": taken.consumed_at,
+                });
+                if reveal {
+                    value["link"] = json!(taken.link);
+                    value["code"] = json!(taken.code);
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!(
+                    "consumed: login mail from {} for pending login {}",
+                    taken.sender_domain, taken.nonce
+                );
+                if reveal {
+                    if let Some(link) = &taken.link {
+                        println!("link: {link}");
+                    }
+                    if let Some(code) = &taken.code {
+                        println!("code: {code}");
+                    }
+                } else {
+                    println!("(the link or code is printed only with --reveal)");
+                }
+            }
+            Ok(())
+        }
+        Ok(Received::TimedOut) | Ok(Received::Interrupted) => {
+            let interrupted = matches!(outcome, Ok(Received::Interrupted));
+            // Close it, so nothing arriving later is held for nobody.
+            let _ = client.close(account, opened.nonce).await;
+            if interrupted {
+                bail!("interrupted; pending login {} closed", opened.nonce)
+            }
+            bail!(
+                "no login mail arrived before the deadline; pending login {} closed",
+                opened.nonce
+            )
+        }
+        Err(error) => {
+            if !matches!(error, LoginMailboxClientError::Problem { status: 410, .. }) {
+                let _ = client.close(account, opened.nonce).await;
+            }
+            Err(anyhow!(error)).with_context(|| format!("take the pending login {}", opened.nonce))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Removal
+// ---------------------------------------------------------------------------
+
+/// What [`revoke_before_remove`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemovalRevoke {
+    /// No login mailbox was set up from this device.
+    NoneRecorded,
+    /// The mailbox is revoked, or the server had none (`404`).
+    Revoked,
+    /// The revoke failed and `--force` let the removal go on; the command to
+    /// run later.
+    Forced {
+        /// The revoke command to run later.
+        command: String,
+    },
+}
+
+/// Revoke `account`'s login mailbox on its recorded server before the
+/// account is removed. A failed revoke stops the removal unless `force`.
+pub async fn revoke_before_remove(
+    config: &ConfigResult,
+    credentials_config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+    force: bool,
+) -> Result<RemovalRevoke> {
+    let Some(server) = account.login_mailbox_server.as_deref() else {
+        return Ok(RemovalRevoke::NoneRecorded);
+    };
+    let attempt = async {
+        let client = resolve_client(Some(server), config, credentials_config)?;
+        client.revoke(&account.name).await.map_err(anyhow::Error::from)
+    };
+    match attempt.await {
+        Ok(_) => Ok(RemovalRevoke::Revoked),
+        Err(error) if force => {
+            let command = format!(
+                "ah credentials email-forwarding revoke {} --server {server}",
+                account.name
+            );
+            eprintln!(
+                "warning: could not revoke the login mailbox of '{}' on {server}: {error:#}; \
+                 removing anyway (--force). Revoke it later with: {command}",
+                account.name
+            );
+            Ok(RemovalRevoke::Forced { command })
+        }
+        Err(error) => Err(error.context(format!(
+            "could not revoke the login mailbox of '{}' on {server}; the account was not \
+             removed (retry, or pass --force to remove it anyway)",
+            account.name
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_escape_segments_and_keep_a_base_path() {
+        let client = LoginMailboxClient::new(
+            "https://ah.example.test/prefix",
+            ServerAuth::ApiKey("k".into()),
+        )
+        .expect("client");
+        assert_eq!(
+            client.url(&["acct", "rotate"]).expect("url").as_str(),
+            "https://ah.example.test/prefix/api/v1/login-mailboxes/acct/rotate"
+        );
+        assert_eq!(
+            client.url(&["a/b"]).expect("url").as_str(),
+            "https://ah.example.test/prefix/api/v1/login-mailboxes/a%2Fb"
+        );
+        assert!(LoginMailboxClient::new("ftp://x.test", ServerAuth::ApiKey("k".into())).is_err());
+        assert_eq!(
+            format!("{:?}", ServerAuth::Bearer("secret-token".into())),
+            "Bearer(<redacted>)"
+        );
+    }
+
+    #[test]
+    fn channel_errors_follow_the_status() {
+        let problem = |status, code: &str| LoginMailboxClientError::Problem {
+            status,
+            code: code.to_string(),
+            detail: "detail".into(),
+        };
+        assert_eq!(
+            channel_error(problem(410, "pending-login-gone")),
+            LoginMailChannelError::Gone {
+                reason: "pending-login-gone".into()
+            }
+        );
+        assert_eq!(
+            channel_error(problem(404, "login-mailbox-not-found")),
+            LoginMailChannelError::NoMailbox
+        );
+        assert!(matches!(
+            channel_error(problem(400, "unknown-sender-profile")),
+            LoginMailChannelError::Rejected(_)
+        ));
+        assert!(matches!(
+            channel_error(problem(503, "login-mailbox-unavailable")),
+            LoginMailChannelError::Unavailable(_)
+        ));
+    }
+}

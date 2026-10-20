@@ -164,6 +164,27 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent monitor",
         argv: &["agent", "monitor"],
     },
+    // Agent Notification Channel M11 phase 3: the commands the
+    // `[AH-ANTI-HALT]` block tells an agent to run when its command has been
+    // taken over. The block prints three of them verbatim, so a flag the
+    // document promises and the binary refuses would send an agent — not a
+    // human who can read `--help` — to a remedy that does not exist.
+    DocumentedCommand {
+        heading: "ah agent list-background",
+        argv: &["agent", "list-background"],
+    },
+    DocumentedCommand {
+        heading: "ah agent pty-snapshot",
+        argv: &["agent", "pty-snapshot"],
+    },
+    DocumentedCommand {
+        heading: "ah agent send-keys",
+        argv: &["agent", "send-keys"],
+    },
+    DocumentedCommand {
+        heading: "ah agent kill",
+        argv: &["agent", "kill"],
+    },
 ];
 
 /// Flags every clap command carries; documenting them per command would be

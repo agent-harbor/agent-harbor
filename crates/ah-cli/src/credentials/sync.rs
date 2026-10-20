@@ -270,7 +270,7 @@ pub(crate) fn sync_transport(
 /// `Authorization: ApiKey <key>` scheme; an `oauth2`/`header` entry returns its
 /// URL with no key (the SessionStore JWT path). A raw URL or an unknown name
 /// falls through to [`crate::login::resolve_server`].
-fn resolve_sync_target(
+pub(crate) fn resolve_sync_target(
     server_arg: Option<&str>,
     config: &ConfigResult,
 ) -> Result<(String, Option<String>)> {

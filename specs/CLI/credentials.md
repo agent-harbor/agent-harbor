@@ -109,16 +109,22 @@ OPTIONS
 ### ah credentials remove / delete
 
 ```text
-ah credentials remove <ACCOUNT> [--json]
-ah credentials delete <NAME> [OPTIONS]
+ah credentials remove <ACCOUNT> [--force] [--json]
+ah credentials delete <ACCOUNT> [--force] [--json]
 
 DESCRIPTION
   Remove an account or vault credential and delete both plaintext and encrypted files.
-  Errors on unknown accounts.
+  Errors on unknown accounts. `delete` is an alias of `remove`.
+
+  When `ah credentials email-forwarding setup` recorded a login mailbox for the account, the
+  mailbox is revoked on its recorded server first. If that revoke fails, the account is kept and
+  the command exits non-zero naming the server; `--force` removes it anyway and prints the
+  `email-forwarding revoke` command to run later. A server answer of `404` counts as already
+  revoked.
 
 OPTIONS
-  --scope <SCOPE>               Scope of the credential to remove (default: user)
-  --force                       Skip confirmation prompt
+  --service <NAME>              Remove the named service credential from the vault instead
+  --force                       Remove the account even when its login mailbox cannot be revoked
   --json                        Output JSON confirmation
 ```
 
@@ -323,6 +329,41 @@ DESCRIPTION
   authorized executors. Never echoes a TOTP seed, generated code, or private key.
 ```
 
+### ah credentials email-forwarding
+
+```text
+ah credentials email-forwarding setup <ACCOUNT> --mode manual [--slug <SLUG>] [--server <NAME|URL>]
+ah credentials email-forwarding status [<ACCOUNT>] [--server <NAME|URL>]
+ah credentials email-forwarding rotate <ACCOUNT> [--server <NAME|URL>]
+ah credentials email-forwarding revoke <ACCOUNT> [--server <NAME|URL>]
+ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal] [--server <NAME|URL>]
+
+DESCRIPTION
+  Manage the login mailbox of a credential account: the secret `{slug}.login-<token>` inbound
+  address the account's provider login mail is forwarded to, held on a server's owner-scoped
+  `/api/v1/login-mailboxes` routes (Inbound Email M3B).
+
+  --server resolves like `ah credentials sync` (a `[servers.<name>]` entry's API key, or the
+  session `ah login` stored); without it `setup` uses the platform session's server, and the other
+  commands use the server `setup` recorded in the account's metadata (`login-mailbox-server`).
+
+  setup    The account must exist in the local registry. Prints the address once, with the filter
+           to create (`from:` the provider's sender domains); `--json` includes the address. The
+           address is stored nowhere client-side; an owner who loses it rotates. Any `--mode`
+           other than `manual` (`auto`, `playbook`, `agent-interactive`) exits non-zero with
+           "not implemented yet (CM5)".
+  status   Metadata only (slug, registered and rotated times, the open pending login).
+  rotate   Registers a fresh address, unregisters the old one and closes any open pending login;
+           prints the new address once.
+  revoke   Unregisters the address, closes the pending login and deletes the mailbox.
+  receive  Opens a pending login with a sender profile (`claude`, `openai`, `cursor`,
+           `google-forwarding-confirmation`, or one the server defines), prints its nonce and
+           expiry, polls every 2 seconds and closes the login on timeout (default: its window) or
+           Ctrl-C. On success prints `consumed` with the sender domain and nonce; the link or code
+           only with `--reveal`, and only to stdout. This is the operator path and the manual
+           relay for a code-shaped mail or Gmail's forwarding confirmation.
+```
+
 ### Operational Notes
 
 - Passphrases may be supplied via `--passphrase` or will be prompted from stdin.
@@ -377,10 +418,10 @@ DESCRIPTION
   Workspace, Outlook/M365, Fastmail, Proton Mail) or Tier-2 interactive agent-driven (`ah browser` +
   `ah desktop`) automation
   ([Email-Login-Link-Forwarding.md § Automated Forwarding Setup Across Email Providers](../Email-Login-Link-Forwarding.md#automated-forwarding-setup-across-email-providers)).
-  The first slice (Inbound Email M3B, draft awaiting review) is `setup --mode manual`, `status`,
-  `rotate`, `revoke` and `receive <ACCOUNT> --profile <NAME> [--timeout-seconds <N>] [--reveal]`
-  over the owner-scoped `/api/v1/login-mailboxes` routes, plus revocation of the account's login
-  mailbox by `ah credentials remove`
+  ✓ The first slice (Inbound Email M3B) — `setup --mode manual`, `status`, `rotate`, `revoke`
+  and `receive`, plus revocation by `ah credentials remove` — is implemented; see
+  [ah credentials email-forwarding](#ah-credentials-email-forwarding). The automated modes,
+  `--all-claude` and `--browser-profile` remain planned
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`

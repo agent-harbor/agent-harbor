@@ -88,12 +88,14 @@
       workspaceRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs) rustPlatform fetchurl;
+        inherit (pkgs.buildPackages) perl;
       };
 
       workspaceStaticRustPlatform = import ./workspace-rust-platform.nix {
         inherit lib;
         inherit (pkgs.pkgsStatic) rustPlatform;
         inherit (pkgs.pkgsStatic.buildPackages) fetchurl;
+        inherit (pkgs.pkgsStatic.buildPackages) perl;
       };
 
       # nixpkgs renamed this package from `claude-code-acp` to

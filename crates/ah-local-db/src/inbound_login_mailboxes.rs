@@ -233,10 +233,10 @@ pub struct InboundLoginMailboxStore<'a> {
     pool: &'a AnyPool,
 }
 
-const REQUEST_COLUMNS: &str = "nonce, account, allowed_sender_domains, subject_contains, \
+pub(crate) const REQUEST_COLUMNS: &str = "nonce, account, allowed_sender_domains, subject_contains, \
                                issued_at, expires_at, sealed_mail IS NOT NULL AS held";
 
-fn request_row(row: &sqlx::any::AnyRow) -> Result<LoginRequestRow> {
+pub(crate) fn request_row(row: &sqlx::any::AnyRow) -> Result<LoginRequestRow> {
     let domains: String = row.try_get("allowed_sender_domains")?;
     // SQLite reports the boolean expression as an integer, PostgreSQL as a
     // boolean.

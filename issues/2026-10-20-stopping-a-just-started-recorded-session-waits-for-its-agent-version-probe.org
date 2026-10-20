@@ -1,0 +1,70 @@
+#+TITLE: Stopping or cancelling a just-started recorded session waits up to 15 s for the agent's =--version= probe
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: code review of df0b510b2b; source read at `agents` @ bba146358a
+  :area: `crates/ah-rest-server/src/executor.rs` (`start_command_trace_bridge`, `cleanup_command_trace_bridge`, `recorded_agent_version`, `RECORDED_AGENT_VERSION_PROBE_TIMEOUT`)
+  :END:
+
+* Observed
+
+  Found in review, not in a run. df0b510b2b spawns a background version probe
+  when the command trace bridge starts (=start_command_trace_bridge=, before
+  the agent is spawned). It stores the probe's =JoinHandle= in
+  =recording_version_probes=. =cleanup_command_trace_bridge= awaits that
+  handle, with no bound of its own, before it persists the final timeline:
+
+  #+begin_example
+  let version_probe = self.recording_version_probes.lock().await.remove(session_id);
+  if let Some(version_probe) = version_probe {
+      let _ = version_probe.await;
+  }
+  #+end_example
+
+  The probe is =tokio::time::timeout(RECORDED_AGENT_VERSION_PROBE_TIMEOUT,
+  adapter.detect_version())=, with the timeout set to 15 s. If the agent binary
+  hangs on =--version=, the probe runs for the full 15 s. Every caller of
+  =cleanup_command_trace_bridge= then waits for whatever is left of those
+  15 s:
+
+  - =stop_task= and =cancel_task= (both the terminal and the non-terminal
+    arm). These back the REST stop/cancel handlers
+    (=handlers/tasks.rs=), session delivery and the ACP transport.
+  - =abandon_withdrawn_launch=: a stop or cancel that arrives while the
+    launch is still in progress.
+  - =cleanup_completed_tasks=: an agent that exits quickly.
+
+  In the stop and cancel paths, the snapshot cleanup, workspace cleanup and
+  provider-native image cleanup all run after the trace-bridge cleanup, so
+  they are delayed too, and so is the caller's response.
+
+* Expected
+
+  A stop or cancel is not delayed by bookkeeping for the recording. The
+  version is worth waiting for while the session runs normally. When the
+  session is being torn down, the probe should be abandoned (its adapters
+  spawn with =kill_on_drop=, so aborting the task kills the binary). The
+  alternative is a short bound on the wait in the teardown path.
+
+* Evidence
+
+  - =RECORDED_AGENT_VERSION_PROBE_TIMEOUT= = =Duration::from_secs(15)=.
+  - =cleanup_command_trace_bridge= has no timeout around =version_probe.await=.
+  - The commit message of df0b510b2b says the final timeline "is persisted
+    only after it finishes". It does not discuss the stop and cancel paths.
+
+* Suggested direction
+
+  Pass the reason into =cleanup_command_trace_bridge=. On a stop, cancel or
+  withdrawn launch, =abort()= the probe, or await it under a short bound
+  (about 1 s), and persist the timeline without a version. On normal
+  completion, keep the full wait. A regression test would use a fake agent
+  whose =--version= sleeps, stop the session right after start, and assert
+  that =stop_task= returns well under 15 s.
+
+* Related
+
+  - [[file:2026-10-20-the-recording-version-probe-runs-on-the-server-host-for-container-and-vm-launches.org][2026-10-20-the-recording-version-probe-runs-on-the-server-host-for-container-and-vm-launches.org]]:
+    the same probe, and where it runs.

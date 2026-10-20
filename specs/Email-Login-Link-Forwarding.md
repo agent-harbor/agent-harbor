@@ -1,7 +1,7 @@
 ---
 title: Scoped Email One-Time Login-Link Forwarding
 status: Draft
-last_updated: 2026-10-16
+last_updated: 2026-10-18
 related:
   - Credential-Automation.md
   - Credential-Minting-and-Sync.md
@@ -43,18 +43,18 @@ alternative** and its **automated multi-provider setup**:
 
 ## Implementation Status
 
-| Component                                                                                                                         | Status | Notes                                                                                                                                                                                                                |
-| --------------------------------------------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard                                         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                              |
-| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                              |
-| IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                                |
-| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4)             |
-| Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                       |
-| Login addresses registered and pending logins opened by the running credential broker                                             | ☐      | No login driver uses `AppState::inbound_login_mailboxes` yet. Entry point drafted in [§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point) (awaiting review; Inbound Email M3B, M23 / CM5) |
-| Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                 |
-| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                  |
-| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)                                            | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                  |
-| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                  |
+| Component                                                                                                                         | Status | Notes                                                                                                                                                                                                                                                     |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard                                         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                   |
+| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                   |
+| IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                                                                     |
+| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4)                                                  |
+| Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                                                            |
+| Login addresses registered and pending logins opened by the running credential broker                                             | ✓      | The owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding` and the `LoginMailChannel` driver seam ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point); Inbound Email M3B, M23 / CM5 broker wiring) |
+| Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                                                      |
+| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
+| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)                                            | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
+| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
 
 ## Runtime Login-Link Flow
 
@@ -240,18 +240,20 @@ Confirmed sender domains and message mechanics consumed by `EmailLinkAuthenticat
 
 ## Production Login-Mailbox Entry Point
 
-> **Status:** Draft — awaiting review. ☐ Planned
-> ([Inbound Email M3B](../milestones/2026-10-15-Inbound-Email.milestones.org)). It closes production gap (a) of
-> Inbound Email M3 and the CM5 "broker wiring" deliverable of
-> [Credential-Automation M23](../milestones/Credential-Automation.milestones.org). Nothing in this
-> section is implemented yet.
+> **Status:** ✓ Implemented
+> ([Inbound Email M3B](../milestones/2026-10-15-Inbound-Email.milestones.org), 2026-10-18). It
+> closes production gap (a) of Inbound Email M3 and the CM5 "broker wiring" deliverable of
+> [Credential-Automation M23](../milestones/Credential-Automation.milestones.org): production
+> `login-<token>` mail is consumed once a mailbox is set up and a login opened. The live Claude
+> web login driving the seam unattended, `ForwardingSetupSession` and the forwarding playbooks
+> remain CM5 (see "Out of scope").
 
 Serves: CRED-AREQ4, CRED-AREQ8.
 
-The inbound bridge can hold and hand out login mail today, but no production caller registers a
-login address, opens a pending login or takes a link, so every production `login-<token>` delivery
-is dropped as `unknown_login_address`. This section defines the smallest product path that closes
-that gap:
+Before this entry point the inbound bridge could hold and hand out login mail, but no production
+caller registered a login address, opened a pending login or took a link, so every production
+`login-<token>` delivery was dropped as `unknown_login_address`. This section defines the smallest
+product path that closes that gap:
 
 1. An account's login address is minted, registered, rotated and unregistered, including when the
    account is deleted.
@@ -327,8 +329,12 @@ browser in this flow.
   consumption cannot cross accounts, users or tenants, even when two users both name an account
   `claude-work`. The migration also indexes `inbound_login_addresses (account)`. M3B only adds
   tables and indexes; it rewrites no existing row (nothing in production writes the two M3 tables).
+  The owner row also records the sender profile of the mailbox's open pending login
+  (`pending_profile`), because the login rows carry domains, not a profile name.
 - **Tenancy.** The owner table carries `org_id` and is tenant-scoped under the hosted RLS
-  guardrail. The two M3 tables stay tenant-less, because mail is routed before any organization
+  guardrail: a served tenant table whose request role holds SELECT, INSERT, UPDATE and DELETE,
+  reached in the owner organization's signed tenant transaction (`REQUEST_SIGNED_TENANT_TABLES`
+  in `ah-migrate`). The two M3 tables stay tenant-less, because mail is routed before any organization
   is known. Every route reads the owner row under the request's tenant first, and only then
   touches the tenant-less tables by `mailbox_id`.
 - **Who may act.** Only the owner may mint, rotate, revoke, inspect, open or take for a mailbox.
@@ -375,7 +381,8 @@ convention of [REST-Service/API.md](REST-Service/API.md). Every response carries
   widen what a login mailbox accepts. The built-in profiles come from the
   [Per-Provider Login Email Survey](#per-provider-login-email-survey): `claude`
   (`mail.anthropic.com`), `openai` (`tm.openai.com`, `openai.com`), `cursor` (`cursor.sh`,
-  `cursor.com`). They carry no subject hint until live samples confirm one. A deployment may add
+  `cursor.com`), and `google-forwarding-confirmation` (`google.com`, Decision 1). They carry no
+  subject hint until live samples confirm one. A deployment may add
   profiles in configuration: `[[inbound-email.login-sender-profiles]]` with `name`,
   `sender-domains` and an optional `subject-contains`. Built-in names cannot be redefined, and the
   list is empty by default. M7 uses a deployment-defined `acceptance` profile for its DKIM-signed
@@ -396,7 +403,9 @@ convention of [REST-Service/API.md](REST-Service/API.md). Every response carries
   replica.
 - **Cap.** `inbound-email.max-login-mailboxes-per-user` defaults to 50 (range 1-1000). It bounds
   `inbound_login_addresses`, which has no expiry of its own (Communication-Channels.md "Bounded
-  growth").
+  growth"). It is enforced strictly: a setup counts the owner's mailboxes and inserts under a lock
+  that serializes the owner's setups (a transaction-scoped PostgreSQL advisory lock keyed by
+  `(org_id, user_id)`; SQLite's writer lock), so concurrent setups never exceed it.
 - Store failures are `503` with `Retry-After`. The routes are rate-limited per tenant like the
   other user routes, and they are documented in the OpenAPI contract (`ApiDoc`).
 
@@ -476,14 +485,15 @@ or the code. Dispatch audit (`inbound_email_dispatch`) is unchanged.
    identical mail shows up in the dispatch audit as `uncorrelated`, and `status` shows no pending
    login.
 5. For the Gmail-filter check, open a `claude` login with `receive`, trigger a Claude sign-in mail
-   for the account, and see it consumed. See Open Question 1 for confirming the Gmail forwarding
+   for the account, and see it consumed. See Decision 1 for confirming the Gmail forwarding
    address.
 6. Run `revoke`. Mail to the address is then dropped as `unknown_login_address`.
 
-### Verification (planned)
+### Verification
 
-All of these are pending. They run on a SQLite file and on PostgreSQL where noted, and the only
-fakes are DNS and the mock provider, as in the existing inbound tests.
+They run on a SQLite file and on PostgreSQL where noted. Every SQLite run passes (reviewed
+2026-10-20); the PostgreSQL legs are still to be run (Inbound Email M3B). The
+only fakes are DNS and the mock provider, as in the existing inbound tests.
 
 - `crates/ah-rest-server/tests/login_mailboxes_api.rs`:
   - `test_login_mailbox_setup_returns_address_once`: the address is returned by `setup` and
@@ -524,37 +534,33 @@ fakes are DNS and the mock provider, as in the existing inbound tests.
   forwarded mail goes through the inbound message API, the driver takes and follows the link, and
   it captures the minted token.
 
-### Open Questions
+### Decisions
 
-> **Decision Needed 1: Gmail forwarding confirmation before CM5.** Gmail sends a forwarding
-> confirmation (sender domain `google.com`) to the login address before its filter forwards
-> anything, and `ForwardingSetupSession` is CM5. Until it exists, M7's Gmail-filter check cannot be
-> completed.
->
-> - Option A (recommended): ship a built-in `google-forwarding-confirmation` profile in M3B. The
->   owner runs `receive --profile google-forwarding-confirmation --reveal` and pastes the code.
-> - Option B: wait for `ForwardingSetupSession`, so M7 depends on CM5.
-> - Option C: drop the Gmail-filter check from M7.
->
-> **Decision Needed 2: persisting the address client-side.** Should `setup` also seal the address
-> as the account's synced `InboundAddress` factor (`SecretTier::TwoFactor`), so that `status` can
-> show it on any device? Proposed: no, not in M3B. Rotate if the address is lost. The factor
-> belongs to the CM5 / M17 email-channel enrollment.
->
-> **Decision Needed 3: server-side autonomy.** Is "a registered mailbox means `PlusEmail`" an
-> acceptable opt-in, or should the owner row also store an autonomy level that `take` enforces
-> (raising a durable `LoginRequest` below `PlusEmail`)? Proposed: registration is the opt-in.
->
-> **Decision Needed 4: second pending login.** Should a second `open` supersede the first
-> (proposed) or be refused with `409` until the first closes?
->
-> **Check during implementation: credential types.** Confirm that executor enrollment
-> credentials and task-, session- or agent-scoped tokens can be told apart from user sessions in
-> `AuthenticatedTenantPrincipal`. If they cannot, M3B adds the distinction the `403` rule needs.
->
-> **Follow-up: user deletion.** No user-deletion path exists today. When one lands, it must delete
-> the user's owner rows through the same atomic revoke. Until then, deleting a credential account
-> through the CLI is the only deletion path, and it revokes.
+Recorded when M3B was implemented (2026-10-18).
+
+1. **Gmail forwarding confirmation before CM5.** Gmail sends a forwarding confirmation (sender
+   domain `google.com`) to the login address before its filter forwards anything, and
+   `ForwardingSetupSession` is CM5. Decision: a built-in `google-forwarding-confirmation` profile
+   ships in M3B. The owner runs `receive --profile google-forwarding-confirmation --reveal` and
+   pastes the code or opens the link, so M7's Gmail-filter check does not wait for CM5.
+2. **No client-side copy of the address.** `setup` does not seal the address as the account's
+   synced `InboundAddress` factor. An owner who loses the address rotates; the factor belongs to
+   the CM5 / M17 email-channel enrollment.
+3. **Registration is the autonomy opt-in.** A registered mailbox grants `PlusEmail` to that
+   `mailbox_id` on this server; the owner row stores no autonomy level, and the client-side
+   autonomy dial decides whether a driver uses the channel at all.
+4. **A second open supersedes.** Opening a pending login closes the mailbox's previous one (audited
+   `superseded`); the displaced driver sees `410`.
+5. **Credential types.** No new middleware was needed: task-scoped SDK tokens carry
+   `SdkAuthContext` and executor recording-upload tokens carry `RecordingUploadAuthorization`, both
+   already confined to their own routes; the handlers refuse either with `403` again, and a
+   multi-tenant server refuses a recording token outright (`401`).
+6. **Hosted tenancy.** The owner table is a served tenant table (see "Tenancy"); the platform
+   repository's hosted migration test covers its forced row-level security.
+
+**Follow-up: user deletion.** No user-deletion path exists today. When one lands, it must delete
+the user's owner rows through the same atomic revoke. Until then, deleting a credential account
+through the CLI is the only deletion path, and it revokes.
 
 ## Planned Changes
 
@@ -571,11 +577,10 @@ Tracked in
   [docs/operations/inbound-email-self-hosted.md](../docs/operations/inbound-email-self-hosted.md)).
 - ☐ **M23 (CM4)**: The hosted Amazon SES receiving adapter (Inbound Email M6/M7) and
   `ForwardingSetupSession`.
-- ☐ **Inbound Email M3B (M23 / CM5 broker wiring)**: the production login-mailbox entry point —
+- ✓ **Inbound Email M3B (M23 / CM5 broker wiring)**: the production login-mailbox entry point —
   owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding
 setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revocation on account
-  removal ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point), draft
-  awaiting review).
+  removal ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point)).
 - ☐ **M23 (CM5)**: `ForwardingSetupSession` auto-confirmation handler, Tier-1 deterministic
   forwarding playbooks (Gmail consumer browser-UI + `gmail.settings.basic` API, Google Workspace
   service-account API, Outlook/M365, Fastmail, Proton Mail), and Tier-2 interactive agent-driven
@@ -602,6 +607,18 @@ setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revo
 - [`crates/ah-rest-server/src/inbound_email/dispatch.rs`](../crates/ah-rest-server/src/inbound_email/dispatch.rs)
   and [`handlers.rs`](../crates/ah-rest-server/src/inbound_email/handlers.rs): purpose dispatch of
   the inbound message API, the authentication gate, and the login handler.
+- [`crates/ah-credentials/src/login_mail_channel.rs`](../crates/ah-credentials/src/login_mail_channel.rs):
+  the `LoginMailChannel` seam and the email-class login driver `drive_email_login`;
+  [`login_sender_profiles.rs`](../crates/ah-credentials/src/login_sender_profiles.rs): the built-in
+  and deployment-defined sender profiles.
+- [`crates/ah-local-db/src/inbound_login_mailbox_owners.rs`](../crates/ah-local-db/src/inbound_login_mailbox_owners.rs):
+  the owner table and the atomic setup, rotate, revoke, open and close over the login tables.
+- [`crates/ah-rest-server/src/handlers/login_mailboxes.rs`](../crates/ah-rest-server/src/handlers/login_mailboxes.rs)
+  and [`inbound_email/login_audit.rs`](../crates/ah-rest-server/src/inbound_email/login_audit.rs):
+  the `/api/v1/login-mailboxes` routes, their audit rows and the production `EmailLinkAuditSink`.
+- [`crates/ah-cli/src/credentials/email_forwarding.rs`](../crates/ah-cli/src/credentials/email_forwarding.rs):
+  `ah credentials email-forwarding`, `RestLoginMailChannel` and the revocation `ah credentials
+remove` runs first.
 - [`crates/ah-credentials/src/two_factor.rs`](../crates/ah-credentials/src/two_factor.rs):
   `AutonomyLevel::PlusEmail` policy gating and `LoginRequest` escalation fallback.
 
@@ -621,5 +638,10 @@ setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revo
   opened through one is fed by mail posted to the other and consumed exactly once, also under a
   concurrent race), `test_inbound_login_state_survives_restart`, and
   `test_inbound_login_held_mail_deleted_after_consume_and_expiry`.
+- The Inbound Email M3B tests listed under [Verification](#verification):
+  [`login_mailboxes_api.rs`](../crates/ah-rest-server/tests/login_mailboxes_api.rs),
+  [`login_mailboxes_driver.rs`](../crates/ah-rest-server/tests/login_mailboxes_driver.rs),
+  [`inbound_login_mailbox_owners.rs`](../crates/ah-local-db/tests/inbound_login_mailbox_owners.rs)
+  and [`credentials_email_forwarding.rs`](../crates/ah-cli/tests/credentials_email_forwarding.rs).
 - [`crates/ah-local-db/tests/inbound_login_mailboxes.rs`](../crates/ah-local-db/tests/inbound_login_mailboxes.rs):
   the store on SQLite and PostgreSQL — sealed at rest, racing holds and takes, pruning.

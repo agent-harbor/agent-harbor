@@ -324,6 +324,11 @@ pub async fn setup_for_recording(
         agent_capability = %capability.basis,
         "stalls in the session's commands are delivered per [anti_halting.process_timeouts]"
     );
+    // A new session is one of the entry points the spec names for the
+    // crash-recovery sweep: before this session starts taking commands over,
+    // anything a crashed predecessor left running is reaped.
+    #[cfg(unix)]
+    reap_orphaned_processes(SESSION_START_REAP_BUDGET);
     let harness = takeover_harness(agent_software);
     let mut setup = LiveAntiHaltingSetup::new(config, session_id)
         .with_agent_capability(capability)
@@ -410,6 +415,47 @@ async fn session_channel(session_id: &str) -> Option<ProgressChannel> {
         session_id,
     )
     .await
+}
+
+/// How long the sweep at `ah` startup may spend. Every `ah` invocation runs
+/// it, so it is bounded to what a user cannot notice — and the ordinary
+/// case, where no Agent Harbor has crashed and the lease directory is empty,
+/// costs one `read_dir` rather than anything near this budget.
+#[cfg(unix)]
+pub const CLI_STARTUP_REAP_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// How long the sweep at session initialization may spend. A session is about
+/// to start processes of its own, and five seconds of its startup is worth
+/// not leaving a crashed predecessor's tree running beside it; what the
+/// budget does not finish, the next sweep does.
+#[cfg(unix)]
+pub const SESSION_START_REAP_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Reap the processes a crashed Agent Harbor left behind, spending at most
+/// `budget` (`ah_background_proc::reap_orphaned_leases`).
+///
+/// Called at `ah` startup and at session initialization — the entry points
+/// `specs/Agent-Anti-Halting.md` § "Cleanup Safety Guarantees" item 3 names,
+/// the third (daemon startup) being an `ah` invocation itself. It is safe to
+/// run concurrently from several `ah` processes: each lease is reaped under
+/// an exclusive lock, and one already held is left to whoever holds it.
+#[cfg(unix)]
+pub fn reap_orphaned_processes(budget: std::time::Duration) {
+    let report = ah_background_proc::reap_orphaned_leases(budget);
+    if report.reaped == 0 && report.processes_terminated == 0 && !report.budget_exhausted {
+        return;
+    }
+    info!(
+        component = "ah-cli",
+        operation = "live_anti_halting",
+        leases_seen = report.leases_seen,
+        reaped = report.reaped,
+        incomplete = report.incomplete,
+        processes_terminated = report.processes_terminated,
+        budget_exhausted = report.budget_exhausted,
+        "swept the crash-recovery process leases of Agent Harbor instances that are no longer \
+         running"
+    );
 }
 
 /// `dir`, or — when relative — `dir` under the session's working tree (the

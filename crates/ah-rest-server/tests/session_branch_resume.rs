@@ -539,27 +539,43 @@ async fn the_resume_record_is_neither_inherited_nor_caller_writable() -> anyhow:
     Ok(())
 }
 
-/// A Codex branch of a session that records no agent version, on a server
-/// whose Codex does not report one, cannot be stamped
-/// (`specs/Native-Session-Migration.md` R5). That is a condition of the
-/// server, cleared by installing the agent, so the branch is refused with a
-/// 503 that names the cause instead of an opaque internal error, and no child
-/// session is created.
-#[tokio::test]
-async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> anyhow::Result<()> {
-    let mut log = TestLog::new("version-unknown");
-    let temp = tempfile::tempdir()?;
+/// A Codex branch of an unversioned parent refused over REST
+/// ([`refuse_unversioned_branch`]), with what the tests inspect afterwards.
+struct RefusedBranch {
+    server: RunningServer,
+    store: Arc<dyn SessionStore>,
+    client: RestClient,
+    /// The temporary root the parent's workspace (and so every branch's
+    /// workspace copy, `<root>/.ah-session-branches/<child id>`) lives in.
+    root: tempfile::TempDir,
+    parent_id: String,
+    snapshot_id: String,
+    missing_codex: PathBuf,
+    sessions_before: usize,
+    branches_before: usize,
+    refused: Result<ah_rest_api_contract::SessionBranchResponse, ah_rest_client::RestClientError>,
+}
+
+/// Branch, over REST, a Codex session that records no agent version on a
+/// server whose Codex does not report one: the fork cannot be stamped
+/// (`specs/Native-Session-Migration.md` R5), so seeding refuses it.
+///
+/// Such a parent is one whose recording could not learn the version — its
+/// agent was launched through an ACP command, or did not answer
+/// `--version` — or a recording made before recordings carried one.
+async fn refuse_unversioned_branch(log: &mut TestLog) -> anyhow::Result<RefusedBranch> {
+    let root = tempfile::tempdir()?;
     // The Codex a fork launches is AH_CODEX_BINARY when set: point it at a
     // binary that does not exist, so its version cannot be probed whatever
     // the host has installed.
-    let missing_codex = temp.path().join("no-such-codex");
+    let missing_codex = root.path().join("no-such-codex");
     // SAFETY: set before the server or any other thread reads the
     // environment; nextest runs each test in its own process.
     unsafe { std::env::set_var("AH_CODEX_BINARY", &missing_codex) };
-    let (server, store) = start_server(temp.path()).await?;
+    let (server, store) = start_server(root.path()).await?;
     let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
 
-    let workspace = temp.path().join("workspace-unversioned");
+    let workspace = root.path().join("workspace-unversioned");
     fs::create_dir_all(&workspace)?;
     fs::write(workspace.join("story.txt"), "base\n")?;
     let task = client
@@ -573,7 +589,6 @@ async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> 
     let mut unversioned = history(AgentType::Codex, &workspace);
     unversioned.session.agent_version = None;
     stage(&store, &parent_id, AgentSoftware::Codex, Some(unversioned)).await;
-    let sessions_before = store.list_sessions(&Default::default()).await?.len();
 
     let snapshot = client
         .create_session_fs_snapshot(
@@ -584,6 +599,8 @@ async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> 
             },
         )
         .await?;
+    let sessions_before = store.list_sessions(&Default::default()).await?.len();
+    let branches_before = client.list_agentharborfs_branches(None).await?.branches.len();
     let refused = client
         .branch_session(
             &parent_id,
@@ -596,21 +613,93 @@ async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> 
         )
         .await;
     log.record(format!("branch: {refused:?}"));
-    let Err(ah_rest_client::RestClientError::ServerError { status, details }) = refused else {
-        panic!("the branch is refused with a server error status: {refused:?}");
+    Ok(RefusedBranch {
+        server,
+        store,
+        client,
+        root,
+        parent_id,
+        snapshot_id: snapshot.id,
+        missing_codex,
+        sessions_before,
+        branches_before,
+        refused,
+    })
+}
+
+/// A branch that cannot be stamped is a condition of the server, cleared by
+/// installing the agent, so it is refused with a 503 that names the cause
+/// instead of an opaque internal error, and no child session is created.
+#[tokio::test]
+async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> anyhow::Result<()> {
+    let mut log = TestLog::new("version-unknown");
+    let branch = refuse_unversioned_branch(&mut log).await?;
+    let Err(ah_rest_client::RestClientError::ServerError { status, details }) = &branch.refused
+    else {
+        panic!(
+            "the branch is refused with a server error status: {:?}",
+            branch.refused
+        );
     };
     assert_eq!(status.as_u16(), 503, "{details:?}");
     assert!(
         details.detail.contains("records none")
-            && details.detail.contains(&missing_codex.display().to_string()),
+            && details.detail.contains(&branch.missing_codex.display().to_string()),
         "the refusal names the missing version and the Codex probed: {details:?}"
     );
     assert_eq!(
-        store.list_sessions(&Default::default()).await?.len(),
-        sessions_before,
+        branch.store.list_sessions(&Default::default()).await?.len(),
+        branch.sessions_before,
         "a refused branch creates no child session"
     );
 
-    server.stop().await;
+    branch.server.stop().await;
+    Ok(())
+}
+
+/// A branch refused while seeding leaves nothing behind: not the workspace
+/// copy it materialised for the child, and not an AgentHarborFS branch
+/// record. What the parent owns — the snapshot the branch would have forked
+/// from, and the parent's own workspace — is kept.
+#[tokio::test]
+async fn a_refused_branch_leaves_no_workspace_copy_or_branch_record() -> anyhow::Result<()> {
+    let mut log = TestLog::new("refused-cleanup");
+    let branch = refuse_unversioned_branch(&mut log).await?;
+    assert!(branch.refused.is_err(), "the branch is refused");
+
+    let copies = branch.root.path().join(".ah-session-branches");
+    let left: Vec<_> = match fs::read_dir(&copies) {
+        Ok(entries) => {
+            entries.map(|entry| entry.map(|entry| entry.path())).collect::<Result<_, _>>()?
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err.into()),
+    };
+    log.record(format!("workspace copies left: {left:?}"));
+    assert!(
+        left.is_empty(),
+        "no workspace copy is left behind: {left:?}"
+    );
+
+    let branches = branch.client.list_agentharborfs_branches(None).await?.branches;
+    log.record(format!("branches: {branches:?}"));
+    assert_eq!(
+        branches.len(),
+        branch.branches_before,
+        "no branch record is left behind: {branches:?}"
+    );
+
+    let snapshots = branch.client.list_session_fs_snapshots(&branch.parent_id, None).await?;
+    assert!(
+        snapshots.snapshots.iter().any(|snapshot| snapshot.id == branch.snapshot_id),
+        "the parent's snapshot is kept: {snapshots:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(branch.root.path().join("workspace-unversioned").join("story.txt"))?,
+        "base\n",
+        "the parent's workspace is untouched"
+    );
+
+    branch.server.stop().await;
     Ok(())
 }

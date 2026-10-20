@@ -15,7 +15,7 @@
 | Backfill sweep outcomes and stale-session report (§6.5)        | ✓      | `chat_history_cmd.rs`, `chat_history_staleness.rs`, `chat-history/backfill.ts`, `gemini/login-check.ts` (HBR2)                           |
 | Paced, resumable reads; fallback reported `partial` (§6.6)     | ✓      | `page-fetch.ts`, `chat-history/backfill.ts`, `chat_history_cmd.rs`, store sweep state in `chat_history.rs` (HBR3)                        |
 | Backfill CLI, REST endpoints, WebUI history view               | ✓      | REST endpoints are unauthenticated on a default loopback daemon ([Sensitive-Data-Sources.md](./Sensitive-Data-Sources.md#current-state)) |
-| Page-level database encryption, lockable history key           | ☐      | [Planned Changes](#planned-changes)                                                                                                      |
+| Page-level database encryption, lockable history key           | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned      |
 | History sidebar filter language                                | ⚠     | Query parser only (`webui/shared/src/lib/history-query.ts`, HSF1); REST filters and the sidebar UI are planned (HSF2, HSF3)              |
 
 ## Known Defects
@@ -1029,7 +1029,7 @@ do not fail a single-profile run (§6.5).
 
 ## Planned Changes
 
-<!-- cspell:ignore sqlcipher -->
+<!-- cspell:ignore sqlcipher contentless unhex DBCONFIG cpan -->
 
 ### Why not encrypt the trigrams themselves
 
@@ -1070,13 +1070,203 @@ encryption that hides its structure. That means encrypting the database pages.
   test suite on all three platforms with the swapped engine before the switch
   is committed. If it fails, the fallback is SQLite3 Multiple Ciphers: MIT
   license, no OpenSSL, a SQLCipher-compatible scheme, linked through
-  `LIBSQLITE3_SYS_USE_PKG_CONFIG` or a patched `libsqlite3-sys`.
+  `LIBSQLITE3_SYS_USE_PKG_CONFIG` or a patched `libsqlite3-sys`. The spike's
+  results and the decision are in
+  [SDS2 spike results](#sds2-spike-results-sqlcipher-compatibility).
 - Under sqlx, `PRAGMA key` must be the first statement of every connection. For
   the runtime `AnyPool` that means the first statement in `after_connect`.
   Keys are passed raw (`x'…'`) to skip PBKDF2 on every open.
+  `crates/ah-local-db/src/sqlcipher.rs` holds the helpers:
+  `keyed_sqlite_connect_options` for SQLx pools built from
+  `SqliteConnectOptions` (the migration pool), and `key_connection` for the
+  `AnyPool` hook. `key_connection` fails closed: it refuses a connection whose
+  engine does not answer `PRAGMA cipher_version` (plain SQLite ignores
+  `PRAGMA key` and would write plaintext), and reads the schema so a wrong key
+  fails at connect time.
 - Migration: existing chat rows are decrypted with the current key hierarchy
   and copied into `history.sqlite`. The old tables are then dropped and
   `VACUUM`ed.
+
+#### SDS2 spike results (SQLCipher compatibility)
+
+Run on 2026-10-20. **Linux: verified** with `just test-sqlcipher-compat`
+(10 of 10 tests passed). **macOS and Windows: pending.** They run through
+the macOS and Windows CI jobs of a pull request against `dev`
+(`just test-sqlcipher-compat`, wired into `ci.yml`). Windows CI installs its
+native perl with a pinned action (see "Build consequences" below).
+
+**Decision: SQLCipher**, as specified above. It is final for Linux. It becomes
+final for macOS and Windows when their CI runs pass `just test-sqlcipher-compat`
+and build the workspace. The fallback to SQLite3 Multiple Ciphers applies to a
+platform where either fails for a reason other than runner provisioning, or
+where its crypto provider cannot be built (CommonCrypto on macOS, the vendored
+OpenSSL on Windows).
+
+What is linked: `libsqlite3-sys` 0.28 (the version the workspace's sqlx 0.8.0
+and rusqlite 0.31 pin) bundles SQLCipher **4.5.3 community** on SQLite
+**3.39.4**. The features are declared in `crates/ah-local-db/Cargo.toml` as
+target-specific dependencies, so every build that includes `ah-local-db` links
+SQLCipher. A `cargo -p` build of a crate that does not depend on `ah-local-db`
+still links the plain bundled SQLite 3.45.0. That is safe, because only
+`ah-local-db` opens keyed databases, and `key_connection` refuses a plain
+engine.
+
+What was proven on Linux (`crates/ah-local-db/tests/sqlcipher_compat.rs`, no
+mocks, real files):
+
+- FTS5 with `unicode61` (word) and `trigram` (substring, also through `LIKE`)
+  works on a keyed WAL database. `bm25()` honours per-column weights: swapping
+  the title and body weights swaps the order of a title hit and a body hit.
+- No plaintext on disk. A unique sentinel phrase and its indexed word appear in
+  none of the main, `-wal` and `-shm` files. The files are scanned three
+  times: while the pages are only in the WAL (auto-checkpoint off), after a
+  checkpoint, and after close. The main file has no plaintext `SQLite format 3`
+  header. The same scenario on an unkeyed database finds the sentinel in the
+  WAL and the main file (the negative control). Removing the key from
+  `keyed_sqlite_connect_options` makes the test fail (falsifying mutation,
+  2026-10-20).
+- `PRAGMA key` first in the migration pool: the full daemon migration set (31
+  migrations) applies through a keyed `SqlitePool` with the production
+  migration pragmas. The file then holds no readable schema text, and every
+  migration is recorded in the ledger. SQLx sends a `key` pragma before every
+  other pragma it is configured with.
+- `PRAGMA key` in the runtime `AnyPool`: keying in `after_connect`, followed by
+  the runtime pragmas, works on every physical connection of the pool. The
+  only statement SQLx runs before the hook is `PRAGMA foreign_keys = ON`, which
+  does not read the file. The same pool without the hook gets "file is not a
+  database".
+- Unkeyed connections are plain SQLite: a Chromium-style cookie database
+  written and reopened read-only through rusqlite keeps its plaintext header
+  and rows, and an unkeyed SQLx pool reads it. The 10 SQLite-using crates
+  (`ah-local-db`, `ah-db-migrations`, `ah-browser-detect`,
+  `agent-browser-profiles-utils`, `ah-domain-types`,
+  `browser-credentials-migration`, `ah-semantic-index`,
+  `ah-scheduled-tasks-runtime`, `ah-execution-profiles`,
+  `ah-notification-routing`) fail exactly the tests they fail on plain SQLite.
+  All but two of those tests need the ephemeral Postgres that this run had
+  no access to. The two others are `ah-notification-routing` tests that fail
+  the same way on plain SQLite at `origin/agents`, so they predate SDS2.
+  The complete workspace compiles with the engine.
+- A wrong key, or no key, fails with "file is not a database". Keying a
+  plaintext database also fails that way. A plaintext database therefore has
+  to be converted, and `sqlcipher_export` into an attached keyed database does
+  it. That is the SDS3 path for `daemon.sqlite`.
+- Opening with a passphrase costs about 100 ms (PBKDF2, 256,000 iterations).
+  Opening with a raw key costs 0.17 ms, which confirms the raw-key decision.
+
+Benchmark (`just bench-sqlite-engines`, `crates/ah-sqlite-engine-bench`;
+Linux x86-64, 32 cores, release build). The corpus is 10,000
+conversations of 6 turns (60,000 turns of 30–80 generated words), stored
+in the SDS3 layout: a `turns` table with two external-content FTS5 indexes.
+Inserts run in transactions of 100 conversations, WAL, `synchronous = FULL`.
+Each query type runs 200 times with `LIMIT 20`, ranked by `bm25(10, 1)`.
+Open is open + key + schema read, the median of 50 opens.
+
+| Engine                   | Mode    | Insert 10k (s) | Word query p50 / p95 (ms) | Substring query p50 / p95 (ms) | Open p50 (ms) | File (MiB) |
+| ------------------------ | ------- | -------------- | ------------------------- | ------------------------------ | ------------- | ---------- |
+| SQLite 3.45.0 (current)  | unkeyed | 9.11           | 0.96 / 3.04               | 7.10 / 20.00                   | 0.12          | 156.6      |
+| SQLCipher 4.5.3 (3.39.4) | unkeyed | 9.39           | 1.07 / 3.05               | 7.40 / 21.11                   | 0.10          | 155.6      |
+| SQLCipher 4.5.3 (3.39.4) | keyed   | 13.66          | 2.05 / 3.49               | 14.24 / 28.81                  | 0.17          | 171.3      |
+
+The engine downgrade costs nothing measurable. Encryption costs about 50% on
+inserts (1.4 ms per conversation), roughly doubles median query latency (still
+2 ms for words and 14 ms for substrings over 60,000 turns), and adds 9% to the
+file size: each 4 KiB page reserves 80 bytes for its IV and HMAC-SHA512, and
+the extra page splits that causes. Every figure is well inside interactive
+budgets. The page cache size (`PRAGMA cache_size`) is the first tuning knob
+for SDS3, because the query overhead is decryption on cache misses.
+
+Constraints this places on SDS3 and later work:
+
+- SQL must stay within SQLite **3.39.4** while the workspace is on
+  `libsqlite3-sys` 0.28. That rules out FTS5 `contentless_delete` (3.43),
+  `trigram` `remove_diacritics` (3.45), `jsonb` (3.45), `concat`/`string_agg`
+  (3.44) and `unhex` (3.41). FTS indexes are therefore external-content tables
+  over the turns table, kept in step with explicit inserts and `'delete'`
+  commands. Moving to a newer SQLCipher needs a newer `libsqlite3-sys`, which
+  is blocked by the same `rookie`/sqlx 0.8.0 pin described in the workspace
+  `Cargo.toml`.
+- **Security fixes are lost with the downgrade, and the cookie importer is
+  the exposed path.** Feature unification gives every binary that links
+  `ah-local-db` (the CLI and the daemon among them) SQLite 3.39.4 (September 2022) instead of 3.45.0 (January 2024). Both are well behind current SQLite.
+  Evaluated against the [SQLite CVE list](https://www.sqlite.org/cves.html)
+  (re-check it when this is revisited):
+  - The engine CVEs fixed in that window need either attacker-controlled SQL
+    or an extension that is not compiled in. CVE-2025-7458 (3.39.2–3.41.1,
+    `ORDER BY` integer overflow) affects 3.39.4 and not 3.45.0.
+    CVE-2025-6965 (before 3.50.2) affects both. CVE-2025-29087 (`concat_ws`,
+    3.44–3.49.0) affects only 3.45.0. CVE-2023-7104 is in the session
+    extension, which `rusqlite`'s `bundled-full` does not enable.
+    CVE-2022-46908 is in the CLI shell. Agent Harbor runs only fixed SQL
+    with bound parameters, so none of these is reachable today. A future
+    query that splices user text into SQL would make them reachable.
+  - The real exposure is a **malformed foreign database file**. The cookie
+    readers (`agent-browser-profiles-utils` `cookie_check`,
+    `browser-credentials-migration`, `ah-browser-detect`, and `rookie`) open
+    browser databases that same-user malware can write, and that attacker is
+    in scope (§2.1). SQLite fixes defects in parsing corrupt b-trees and
+    records in nearly every release, mostly without CVEs. The downgrade
+    gives up about 16 months of those fixes. The SQLite
+    [security guidance](https://www.sqlite.org/security.html) for untrusted
+    database files therefore applies to every such open, whatever the engine
+    version: read-only, `PRAGMA trusted_schema = OFF`,
+    `PRAGMA cell_size_check = ON`, `SQLITE_DBCONFIG_DEFENSIVE`, and ideally
+    `PRAGMA quick_check` before any query. Today `cookie_check` opens
+    read-only and sets none of the others.
+  - Decision: the downgrade is accepted for SDS2 and SDS3, on two
+    conditions. First, the foreign-database opens adopt the hardening above
+    before SDS3 lands. Second, no foreign database is opened in a process
+    that holds the unlocked history key, so a memory-corruption bug in the
+    importer cannot reach the key. Moving to SQLCipher 4.6 or later
+    (SQLite 3.46+) is tracked as follow-up work. It is unblocked by the same
+    `libsqlite3-sys` bump as the previous item.
+- Keyed SQLx options must disable statement logging. SQLx logs the text of
+  every statement (target `sqlx::query`), and the `PRAGMA key` text contains
+  the key. `keyed_sqlite_connect_options` turns logging off, and so does
+  `keyed_any_connect_options` for an `AnyPool` that keys in `after_connect`.
+  An `AnyPool` that uses `key_connection` must be built from
+  `keyed_any_connect_options`, because `key_connection` cannot see the
+  logging settings of the connection it is handed.
+  `test_sqlcipher_key_never_reaches_statement_logs` captures every tracing
+  event of both pool shapes and finds no key. Its control pool does log
+  statements, and there the key shows up. Removing
+  `disable_statement_logging()` from either helper makes the test fail
+  (falsifying mutations, 2026-10-20).
+- Build consequences. On Linux and Windows the build compiles OpenSSL from
+  source (`openssl-src`), so it needs perl. The Nix dev shell has it. The Nix
+  package builds get it through `nix/workspace-rust-platform.nix`. Windows
+  needs a native Windows perl (Strawberry Perl), because OpenSSL's MSVC
+  `Configure` refuses the MSYS perl that Git for Windows provides. In CI,
+  the composite action `.github/actions/setup-strawberry-perl` installs a
+  pinned Strawberry Perl portable zip and checks its SHA-256. It exports
+  `OPENSSL_SRC_PERL`, and `scripts/select-native-windows-perl-ci.ps1` then
+  verifies that perl is native. The runner images carry no perl. Every
+  Windows job that compiles `ah-local-db` runs the action:
+  `build-electron-windows`, `test-rust-windows`, and release
+  `build-windows-x64` and `build-windows-arm64`. Strawberry publishes no arm64
+  build, so arm64 runs the x64 perl under Windows 11's x64 emulation. That
+  works because perl only runs OpenSSL's `Configure`; the arm64 MSVC
+  toolchain does the compiling. The same requirement applies to **Windows
+  developers**. Every Cargo build of the workspace on Windows (`just`
+  recipes, `cargo build`, `cargo test`) fails without a native perl, and the
+  Reprobuild dev environment (`repro.nim`) does not provision one yet. Until
+  it does, a Windows developer installs Strawberry Perl and sets
+  `OPENSSL_SRC_PERL` to its `perl.exe` (or puts it ahead of Git's perl on
+  `PATH`). **The long-term fix is in Reprobuild's stdlib `perl` package**
+  (`repro_dsl_stdlib/packages/perl.nim`). Its only `tarball` realization is
+  the cpan source tree, whose executable is `Configure`, so this repository's
+  `defaultToolProvisioning "tarball"` cannot get a perl from it. A Windows
+  download realization of the Strawberry portable zip there would let
+  `repro.nim` declare `perl` for CI and developers alike and retire the
+  action. That defect is recorded in `reprobuild-specs/issues/`
+  (`2026-10-20-stdlib-perl-tarball-realization-is-a-source-tree-not-a-perl.md`).
+  Enabling
+  `openssl-sys/vendored` also moves the Linux `native-tls` users (the
+  `fastembed` model download) onto the same static OpenSSL. On macOS, setting
+  `OPENSSL_DIR` (or both `OPENSSL_LIB_DIR` and `OPENSSL_INCLUDE_DIR`) at build
+  time silently replaces CommonCrypto with a dynamically linked OpenSSL. The
+  provider assertion in `test_sqlcipher_engine_reports_platform_crypto_provider`
+  catches that.
 
 ### ☐ Encrypting `daemon.sqlite` (SDS3)
 
