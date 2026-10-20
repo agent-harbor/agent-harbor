@@ -345,7 +345,12 @@ impl ProcessManager {
 
     /// Hide `path` behind an empty mount (a tmpfs for directories, `/dev/null`
     /// for anything else), carrying the given sandbox mounts across it.
-    fn hide_carrying(&self, path: &Path, dir_mode: &str, carry: &[PathBuf]) -> Result<()> {
+    pub(super) fn hide_carrying(
+        &self,
+        path: &Path,
+        dir_mode: &str,
+        carry: &[PathBuf],
+    ) -> Result<()> {
         if !path.exists() {
             return Ok(());
         }

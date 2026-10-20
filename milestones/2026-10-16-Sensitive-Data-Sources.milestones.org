@@ -2,11 +2,11 @@
 
 * Document
 :PROPERTIES:
-:status: planned
-:last_updated: 2026-10-18
-:current_milestone: SDS1
+:status: in_progress
+:last_updated: 2026-10-20
+:current_milestone: SDS2
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
-:next_steps: Execute SDS1 (key-handling defects and sandbox hiding of Agent Harbor state). SDS2 (SQLCipher compatibility spike) can run in parallel with SDS1.
+:next_steps: SDS1 is completed (verified on Linux; the macOS and Windows code paths are covered by platform-parameterized tests and were not compiled for those targets). Execute SDS2 (SQLCipher compatibility spike) next.
 :END:
 
 * Introduction
@@ -40,31 +40,55 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 
 ** SDS1: Key-handling defects and sandbox hiding of Agent Harbor state
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] =load_or_provision_keychain_master_key= consults the OS store first. On macOS and Windows the =0600= mirror is never written, and an existing mirror is deleted once the key is confirmed in the Keychain. On Linux the file is used only when =[history] key-storage = "file"= is configured or no Secret Service exists, with a warning.
-- [ ] Remove the hard-coded fallback key in =crates/ah-rest-server/src/handlers/chat_history.rs=. When no key is available, history endpoints return =503 history-unavailable= with the reason.
-- [ ] Create key files atomically with mode =0600= (=OpenOptions::mode=). Fail if permissions cannot be set.
-- [ ] The secret filter in tokenization and masking recognizes =sk-…=, =sk-ant-…=, =xai-…=, JWTs and PEM blocks.
-- [ ] Add Agent Harbor's state and data directories (daemon database, key files, =vault/=, =recordings/=, =sandbox-capability.key=) to the default sensitive-path set for every sandbox profile on Linux, macOS and Windows.
+- [x] =load_or_provision_keychain_master_key= consults the OS store first. On macOS and Windows the =0600= mirror is never written, and an existing mirror is deleted once the key is confirmed in the Keychain. On Linux the file is used only when =[history] key-storage = "file"= is configured or no Secret Service exists, with a warning.
+- [x] Remove the hard-coded fallback key in =crates/ah-rest-server/src/handlers/chat_history.rs=. When no key is available, history endpoints return =503 history-unavailable= with the reason.
+- [x] Create key files atomically with mode =0600= (=OpenOptions::mode=). Fail if permissions cannot be set.
+- [x] The secret filter in tokenization and masking recognizes =sk-…=, =sk-ant-…=, =xai-…=, JWTs and PEM blocks.
+- [x] Add Agent Harbor's state and data directories (daemon database, key files, =vault/=, =recordings/=, =sandbox-capability.key=) to the default sensitive-path set for every sandbox profile on Linux, macOS and Windows.
 
 *** Verification
 
 - test_name: test_master_key_prefers_os_store_and_never_writes_mirror_on_macos
+  file: crates/ah-local-db/src/chat_history_keys.rs
   description: With a mock keyring holding key A and a mirror file holding key B, loading returns A, and on macOS deletes the mirror. With an empty store and no mirror, a new key is created in the store only.
-  status: pending
-  falsifying_mutation: Restoring the file-first read returns B.
+  status: passing 2026-10-20 (Linux, platform-parameterized loader with the keyring_core mock store; first passed 2026-10-18)
+  falsifying_mutation: Restoring the file-first read returns B. (Applied 2026-10-18: the test failed; reverted.)
 - test_name: test_chat_history_handler_refuses_without_key
+  file: crates/ah-rest-server/src/handlers/chat_history.rs
   description: The REST handler returns 503 when the key loader fails, and never seals with a constant key.
-  status: pending
+  status: passing 2026-10-20 (first passed 2026-10-18)
 - test_name: test_default_sensitive_paths_hide_agent_harbor_state
+  file: crates/ah-config-types/src/sandbox_profiles/tests.rs
   description: The resolved policy of every built-in sandbox profile hides the daemon database, key files and vault paths.
-  status: pending
+  status: passing 2026-10-20 (Linux, macOS and Windows layouts; first passed 2026-10-18)
+  falsifying_mutation: Resolving with an empty sensitive-data set. (Applied 2026-10-20: the test failed; reverted.)
+
+*** Implementation Details
+
+- =ChatHistoryMasterKeyLoader= takes the platform policy as a value (=KeyStorePlatform=) and the credential store as an injectable =KeyStoreSource=, so the macOS and Windows policies run on every host against the =keyring_core= mock. A legacy key file is imported into an empty store only after a read-back confirms the write, and deleted only then; a store that exists but fails is never replaced by a new file key on Linux.
+- Every consumer takes a =ChatHistoryKeySource=. The daemon builds the production loader from =[history] key-storage= (=ServerConfig::chat_history_key_storage=); servers that configure none (test harnesses, mock dependencies) get =UnavailableKeySource= and answer =503 history-unavailable=.
+- =secret_file::create_secret_file= writes a =0600= temporary file (=O_EXCL=, explicit =fchmod= and verification), =fsync=s it and publishes it with =link(2)=, so an existing key is never overwritten. The sandbox-job capability key uses it too.
+- One detector set (=ah_domain_types::secret_patterns=) serves the blind-index tokenizer (blanking matches before splitting) and REST masking (=redact_secrets=).
+- The sensitive-state set (=ah_domain_types::agent_harbor_state=) names entries inside Agent Harbor's directories, not the directories, so the daemon socket under =$AH_HOME= stays reachable. Linux masks existing entries in sandbox-core (an entry created or re-created after launch is not covered; SDS3's encrypted =daemon.sqlite= closes that for the database), macOS adds Seatbelt deny rules (approach 2), Windows adds them to the AgentHarborFS blacklist, and =resolve_sandbox_spec= appends them to every resolved spec.
+
+*** Key Source Files
+
+- crates/ah-local-db/src/chat_history_keys.rs - master-key loader, platform policy, key sources
+- crates/ah-local-db/src/secret_file.rs - atomic owner-only key-file creation
+- crates/ah-rest-server/src/handlers/chat_history.rs - 503 history-unavailable, no fallback key
+- crates/ah-domain-types/src/secret_patterns.rs - shared secret detectors
+- crates/ah-domain-types/src/agent_harbor_state.rs - Agent Harbor sensitive-state path set
+- crates/sandbox-core/src/process/mod.rs - =hide_agent_harbor_state= (Linux)
+- crates/ah-cli/src/sandbox.rs - Seatbelt deny rules (macOS)
+- crates/ah-sandbox/src/path_policy_builder.rs - AgentHarborFS blacklist defaults (Windows)
+- crates/ah-config-types/src/sandbox_profiles.rs - step 6 of =resolve_sandbox_spec=
 
 ** SDS2: SQLCipher compatibility spike
 :PROPERTIES:

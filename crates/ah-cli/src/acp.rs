@@ -1361,6 +1361,9 @@ pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
     config.acp.auth_policy = AcpAuthPolicy::Anonymous;
     config.acp.idle_timeout_secs = idle_timeout;
     config.acp.uds_path = None;
+    // The same `[history] key-storage` the daemon honours, so this server
+    // never migrates a configured Linux key file into the Secret Service.
+    config.chat_history_key_storage = crate::chat_history_cmd::configured_history_key_storage();
 
     let deps = DefaultServerDependencies::new(config.clone())
         .await

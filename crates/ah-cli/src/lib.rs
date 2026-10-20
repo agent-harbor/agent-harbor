@@ -30,6 +30,7 @@ pub mod browser_guest;
 pub mod browser_profiles;
 pub mod bundle;
 pub mod chat_history_cmd;
+pub mod chat_history_staleness;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;

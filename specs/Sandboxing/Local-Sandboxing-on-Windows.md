@@ -555,6 +555,7 @@ The Windows local sandbox tightens the generic AgentHarborFS capabilities into f
   - DPAPI-protected secret stores unless explicitly brokered
 
 - Sensitive directories remain blocked even when the user selects a more relaxed static model.
+- Agent Harbor's own sensitive state is hidden in every profile and cannot be un-hidden: the daemon and CLI databases (`daemon.sqlite`, `state.db` and their `-wal`/`-shm`/`-journal` files), the key files (`chat-history.master.key`, `sandbox-capability.key`), `recordings/` and the credential `vault/` ([Sensitive-Data-Sources.md § Session availability](../Sensitive-Data-Sources.md#session-availability-three-conditions-all-required); the path set is [`ah_domain_types::agent_harbor_state`](../../crates/ah-domain-types/src/agent_harbor_state.rs)). The set names entries, not Agent Harbor's directories, so the daemon socket under `$AH_HOME` stays reachable. A read-write carve-out nested strictly inside a hidden path (the session's own `recordings/<session>/artifacts`) stays reachable. On Windows the set is part of the AgentHarborFS branch policy's blacklist (`PathPolicyBuilder`, `platform_default_sensitive_paths`), and the classifier lets a writable carve-out strictly inside a blacklisted path win (`FsCore::blacklist_covers`).
 
 ### 5.4 Dynamic read allow-list (default mode)
 

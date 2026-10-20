@@ -218,6 +218,11 @@ mod macos {
         }
 
         pub fn build(self) -> String {
+            // Computed before the lists are consumed below.
+            let reopened = super::write_subpaths_reopened_after_denies(
+                &self.allow_write_subpaths,
+                &self.deny_read_subpaths,
+            );
             let mut lines = vec![
                 "(version 1)".to_string(),
                 "(deny default)".to_string(),
@@ -269,6 +274,14 @@ mod macos {
             // In SBPL, the last matching rule wins, so these deny rules override broader allows.
             for p in self.deny_read_subpaths {
                 lines.push(format!("(deny file-read* (subpath \"{}\"))", p));
+            }
+            // A write allowance nested strictly inside a denied subpath is an
+            // explicit exception to the deny (the session's own artifact
+            // directory inside the hidden `recordings/`): re-allow it after the
+            // denies, since the last matching rule wins.
+            for p in reopened {
+                lines.push(format!("(allow file-read* (subpath \"{}\"))", p));
+                lines.push(format!("(allow file-write* (subpath \"{}\"))", p));
             }
 
             // Networking: deny by default
@@ -396,6 +409,56 @@ mod macos {
 }
 
 pub use macos::*;
+
+/// The write allowances that lie strictly inside a denied read subpath.
+///
+/// Seatbelt applies the last matching rule, and the builder emits denies after
+/// allows so a deny such as Agent Harbor's `recordings/` wins over the broad
+/// read baseline. An explicit write allowance nested inside a denied path (the
+/// session's own `recordings/<session>/artifacts`) would then be unreadable,
+/// so the builder re-allows these after the denies. A write allowance equal to
+/// or above a denied path does not re-open it. Paths are compared by
+/// component ([`std::path::Path::starts_with`]), so `/a/bc` is not inside
+/// `/a/b`. This matches the Linux sandbox, which carries a sandbox mount across
+/// the tmpfs that hides its ancestor.
+pub fn write_subpaths_reopened_after_denies(write: &[String], deny: &[String]) -> Vec<String> {
+    use std::path::Path;
+    write
+        .iter()
+        .filter(|w| {
+            deny.iter().any(|d| {
+                let (w, d) = (Path::new(w.as_str()), Path::new(d.as_str()));
+                w != d && w.starts_with(d)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::write_subpaths_reopened_after_denies;
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn only_strictly_nested_write_allowances_are_reopened() {
+        let deny = strings(&["/s/recordings", "/s/vault", "/s/state.db"]);
+        let write = strings(&[
+            "/s/recordings/s1/artifacts",
+            "/s/vault",
+            "/s/recordingsX/out",
+            "/w/workspace",
+            "/s",
+        ]);
+        assert_eq!(
+            write_subpaths_reopened_after_denies(&write, &deny),
+            strings(&["/s/recordings/s1/artifacts"])
+        );
+    }
+}
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {

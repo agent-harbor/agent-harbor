@@ -291,6 +291,7 @@ impl MockServerDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             config,
+            chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials: Some(Arc::new(
                 crate::credentials_provider::InMemoryCredentialsProvider::new(),
@@ -2158,6 +2159,7 @@ impl RealAgentDependencies {
             db,
             background_db: Arc::clone(&db_for_m2),
             config,
+            chat_history_keys: crate::state::unconfigured_chat_history_keys(),
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials: Some(Arc::new(
                 crate::credentials_provider::InMemoryCredentialsProvider::new(),

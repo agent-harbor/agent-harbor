@@ -590,6 +590,92 @@ fn test_sandbox_secrets_protection() {
     }
 }
 
+/// SDS1: Agent Harbor's own state is hidden inside the sandbox
+/// (`Sensitive-Data-Sources.md` § "Session availability"). With `AH_HOME`
+/// pointing at a fixture state root, the daemon database and the history key
+/// file read as empty and `recordings/` lists nothing, while an unrelated file
+/// in the same root (where the daemon socket lives) stays readable.
+///
+/// The fixture lives under the workspace `target/` directory rather than
+/// `/tmp`, because the sandbox's private `/tmp` would hide a `/tmp` fixture on
+/// its own and make the test pass vacuously.
+#[test]
+#[serial_test::file_serial]
+fn test_sandbox_hides_agent_harbor_state() {
+    let base =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/sandbox-core-tests");
+    std::fs::create_dir_all(&base).expect("fixture base");
+    let home = tempfile::tempdir_in(&base).expect("fixture AH_HOME");
+    let root = home.path().canonicalize().expect("canonical fixture");
+    std::fs::write(root.join("daemon.sqlite"), b"FIXTURE-DATABASE").expect("db");
+    std::fs::write(root.join("chat-history.master.key"), b"FIXTURE-KEY").expect("key");
+    std::fs::create_dir_all(root.join("recordings").join("s1")).expect("recordings");
+    std::fs::write(
+        root.join("recordings").join("s1").join("recording.ahr"),
+        b"x",
+    )
+    .expect("rec");
+    std::fs::write(root.join("visible.txt"), b"VISIBLE").expect("visible");
+    // The sandbox resolves the set from the environment captured before it
+    // forks; nextest runs each test in its own process.
+    std::env::set_var("AH_HOME", &root);
+
+    let r = root.display();
+    let check_script = format!(
+        r#"
+        set -u
+        [ "$(cat '{r}/visible.txt')" = "VISIBLE" ] || {{ echo "control file unreadable" >&2; exit 2; }}
+        db=$(cat '{r}/daemon.sqlite' 2>/dev/null || true)
+        [ -z "$db" ] || {{ echo "daemon.sqlite readable" >&2; exit 1; }}
+        key=$(cat '{r}/chat-history.master.key' 2>/dev/null || true)
+        [ -z "$key" ] || {{ echo "history key readable" >&2; exit 1; }}
+        n=$(ls -A '{r}/recordings' 2>/dev/null | wc -l)
+        [ "$n" = "0" ] || {{ echo "recordings visible: $n" >&2; exit 1; }}
+    "#
+    );
+
+    let config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentharborfs_overlay: None,
+        agentharborfs_interpose_runtime_dir: None,
+        allow_containers: false,
+        init_files: vec![],
+        egress_allowlist_ips: vec![],
+        egress_allowlist_hosts: vec![],
+        dns_upstream: None,
+        dns_min_ttl_secs: None,
+        resolver_control_fd: None,
+    };
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+    let result = ProcessManager::with_config(config)
+        .with_namespace_config(namespace_config)
+        .exec_as_pid1();
+    std::env::remove_var("AH_HOME");
+    // Negative control: outside the sandbox the fixture is readable.
+    assert_eq!(
+        std::fs::read(root.join("daemon.sqlite")).expect("host read"),
+        b"FIXTURE-DATABASE"
+    );
+    if let Err(e) = result {
+        panic!("Agent Harbor state is visible inside the sandbox (or the launch failed): {e}");
+    }
+}
+
 /// Verify that the sandbox cannot write to `/etc` (read-only filesystem protection).
 ///
 /// This test validates the M2 verification criterion from Local-Sandboxing-on-Linux.md:

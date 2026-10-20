@@ -4474,10 +4474,13 @@ impl DefaultServerDependencies {
         let sdk_tokens = Arc::new(crate::sdk_auth::SdkTokenIssuer::for_deployment(
             config.platform.sdk_token_key.as_ref(),
         ));
+        let chat_history_keys =
+            crate::state::production_chat_history_keys(config.chat_history_key_storage);
         let state = AppState {
             db,
             background_db,
             config,
+            chat_history_keys,
             marketplace_catalog: Arc::new(crate::state::MarketplaceCatalogState::new()),
             credentials: Some(Arc::new(
                 crate::credentials_provider::InMemoryCredentialsProvider::new(),

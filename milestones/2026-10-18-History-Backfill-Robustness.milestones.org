@@ -3,10 +3,10 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-19
-:current_milestone: HBR2
-:executive_summary: HBR1 done: email-named profiles work end to end, and credentials push and the backfill's =all= sweep name every profile they skip and fail. Next: report signed-out and stale sessions instead of empty successes, pace and resume provider reads, never pass a degraded scrape as a capture, and move history between devices with a sealed export and import.
-:next_steps: Execute HBR2 (signed-out and stale sessions), then HBR3 and HBR4, then the end-to-end run HBR5.
+:last_updated: 2026-10-20
+:current_milestone: HBR3
+:executive_summary: HBR1 and HBR2 done: email-named profiles work end to end, push and backfill name every profile they skip, and each backfill sweep reports a typed outcome (signed out is never an empty success) and says when a signed-out session is a stale copy and how to refresh it. Next: pace and resume provider reads, never pass a degraded scrape as a capture, and move history between devices with a sealed export and import.
+:next_steps: Execute HBR3 (paced, resumable reads) and HBR4 (history export and import), then the end-to-end run HBR5. The type-check errors in chat-history-gemini.test.ts and chat-history-page-fetch.test.ts predate HBR2 and remain to be fixed.
 :END:
 
 * Introduction
@@ -105,26 +105,75 @@ Run 2026-10-19 on edc404951b with the HBR1 change set: =cargo clippy -D warnings
 
 ** HBR2: Signed-out and stale sessions are reported, not empty
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: HBR1
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] Each provider's login check distinguishes signed-in from signed-out pages. Gemini's no longer accepts the signed-out landing page. The two failing Gemini =verifyLogin= tests pass.
-- [ ] Backfill reports a per-(provider, profile) outcome: =ok=, =not-authenticated=, =throttled=, =partial= (with counts) or =error=. =not-authenticated= is never reported as =ok= with zero conversations.
-- [ ] When authentication fails and the managed profile's cookies are older than the vault's latest push for that profile, or than the source browser's cookie store on the device that has it, the outcome says the session is stale and names the profile to refresh.
+- [x] Each provider's login check distinguishes signed-in from signed-out pages. Gemini's no longer accepts the signed-out landing page. The two failing Gemini =verifyLogin= tests pass.
+- [x] Backfill reports a per-(provider, profile) outcome: =ok=, =not-authenticated=, =throttled=, =partial= (with counts) or =error=. =not-authenticated= is never reported as =ok= with zero conversations.
+- [x] When authentication fails and the managed profile's cookies are older than the vault's latest push for that profile, or than the source browser's cookie store on the device that has it, the outcome says the session is stale and names the profile to refresh.
 
 *** Verification
 
 - test_name: gemini_verify_login_rejects_signed_out_page
+  file: electron-app/src/main/browser-automation/adapters/__tests__/gemini-login-check.test.ts
   description: Against a signed-out fixture of the real page structure, the login check returns not-authenticated; against a signed-in fixture it returns the account.
-  status: pending
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the exact status objects, including the signed-in account label parsed from the account control, so a check that returns a constant cannot pass both halves.
+  falsifying_mutation: Restoring the pre-HBR2 selector check (any "Google Account" label passes, sign-in detected only through ServiceLogin links or a <button>) accepts the signed-out landing fixture, whose sign-in invitation mentions the Google Account. Verified 2026-10-20 by restoring =gemini/index.ts= from =origin/agents=: the test received ={ status: 'authenticated' }= for the signed-out page and failed (as did the =accounts.google.com= case of the same file, which got =unknown=).
 - test_name: backfill_outcomes_distinguish_signed_out_from_empty
+  file: electron-app/src/main/browser-automation/adapters/__tests__/chat-history-backfill-outcomes.test.ts
   description: A signed-out profile reports not-authenticated; a signed-in profile with no conversations reports ok with zero.
-  status: pending
-  falsifying_mutation: Treating an empty sidebar as success reports ok for the signed-out profile.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the error class, its =listing= and =loginStatus= fields and the logged re-check verdict for the signed-out page, and for the signed-in page that the re-check ran and reported =authenticated= before the empty result was accepted.
+  falsifying_mutation: Treating an empty sidebar as success reports ok for the signed-out profile. Apply it by removing the settleListing call from backfillThroughPage (chat-history/backfill.ts), which restores the pre-HBR2 behaviour of turning an empty or failed listing into an empty account. Verified 2026-10-20: with the call removed, both tests of the file fail (an empty result object instead of =BackfillNotAuthenticatedError= / =BackfillListingError=).
+  allowed_mocks: Request routing serves the fixture pages from gemini.google.com and answers the MaZiqc listing RPC (the live endpoint needs a real Google account). Header comment of the test file.
+- test_name: backfill_reports_typed_outcome_per_sweep
+  file: crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs
+  description: The CLI reports ok (zero), not-authenticated, error, partial and throttled with their counts in --json and text mode, decides not-authenticated from the JSON-RPC code, and prints the report before a failing single-profile run exits non-zero.
+  status: passing 2026-10-20
+  vacuity_guard: Every sweep is looked up by profile name and its outcome, counts and error code are asserted; the signed-out run's JSON is parsed from stdout of a run that must exit non-zero.
+  falsifying_mutation: Classifying the sweep by message text again (is_authentication_error without the AutomationRpcError code) reports the signed-out sweep as error, because its message avoids the old keywords. Verified 2026-10-20: with the code branch of =is_authentication_error= deleted, the signed-out sweep reported =outcome: error= and the test failed.
+  allowed_mocks: The Electron automation host, which speaks the production stdio JSON-RPC. Header comment of the test file.
+- test_name: backfill_names_stale_session_to_refresh
+  file: crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs
+  description: A signed-out sweep is stale when the vault holds a newer push of the profile (refresh with credentials pull) or the source browser holds a newer session (refresh with the printed import-cookies command), and current when no copy is newer; running each printed refresh makes the session current.
+  status: passing 2026-10-20
+  vacuity_guard: Asserts the import recorded =sourceBrowserProfile=, both pushes uploaded the profiles' object ids, and each stale case names exactly one newer copy with its exact cookie time and refresh command.
+  falsifying_mutation: Comparing all cookies instead of session cookies, or dropping the relay fetch (local vault copy only), fails the vault-newer case. Verified 2026-10-20 for both. The all-cookies mutation first left the test green, because the profile held only session cookies; the test now also gives device A's profile a newer non-session =NID= cookie, and with it the mutation reports the vault-newer case =current= and fails. Dropping the relay fetch compares the local copy, also =current=, and fails.
+  allowed_mocks: The vault relay and the Electron automation host, as in HBR1. Header comment of the test file.
+
+*** Implementation Details
+
+- Specified in =specs/Encrypted-Chat-History-Database.md= §6.5 (status table row now ✓); =sourceBrowserProfile= in =specs/Agent-Browsers/Agent-Browser-Profiles.md= and =specs/CLI/browser.md=.
+- Gemini login check (=adapters/gemini/login-check.ts=): =classifyGeminiLoginHost= makes only =accounts.google.com= signed out by URL, any other Google host =unknown=, and Gemini or a non-Google host (a fixture, a proxy) is read in-page by =classifyGeminiLoginPage=, which checks sign-in markers (the =sign-in-button= test ids, =ServiceLogin= / =/v3/signin/= / =/signin/v2/= links, a rendered "Sign in" control) before requiring an account control labelled =Google Account: <name>=. Frames without =evaluate= keep the selector fallback. The two Gemini =verifyLogin= tests that failed before HBR2 were the mock-server cases of =gemini-adapter.test.ts= (=verifyLogin detects authenticated / unauthenticated state from mock server=): the old check returned =unknown= for any non-Gemini host, including the 127.0.0.1 mock server. Confirmed failing with the =origin/agents= adapter and passing now. Claude and Grok check signed-out markers first too.
+- Automation host: the backfill re-checks the login (=settleListing=) whenever a listing fails or comes back empty; a signed-out page becomes JSON-RPC =-32003= (=BackfillNotAuthenticatedError=), a failed listing on a page that still looks signed in =-32603= (=BackfillListingError=), and only an answered empty listing on a confirmed signed-in page is an empty account. Gemini's =listGeminiConversationsWithStatus= tells an answered =MaZiqc= with no rows from one that got no answer. =backfillThreads= returns =failures= (id, HTTP status, error) and =throttledCount=.
+- CLI: =SweepOutcome= (=ok=, =not-authenticated=, =throttled=, =partial=, =error=, =no-cookies=) per sweep in =--json= (=outcome=, =status= alias, =failedCount=, =throttledCount=, =errorCode=, =staleness=) and one text line per sweep. JSON-RPC errors now travel as a typed =AutomationRpcError=, so =is_authentication_error= decides from the code and falls back to message text only for errors without one. Failures are tracked per id across chunks (a later read clears one), a store write failure ends the sweep as =error= without losing the report, and a single-profile single-provider run fails after printing the report when its outcome is =not-authenticated= or =error=.
+- Stale-session check (=chat_history_staleness.rs=): for a =not-authenticated= sweep, the newest creation time of the provider's session cookies in the profile is compared with the vault's latest push (fetched from the relay via the shared =sync::sync_transport=, opened with the vault unlocked non-interactively; the local last-synced copy when the relay cannot be reached) and with the source browser recorded in =sourceBrowserProfile= (read without decrypting, on the device that recorded it). The result is =stale= (with each newer copy and its refresh command), =current= or =unknown=, with notes. It is best effort and never fails the run. =ah browser-profiles import-cookies= records =sourceBrowserProfile= on every import.
+- Fixes made while verifying (2026-10-20): one clippy finding (=push_str("\n")= in =ensure_single_sweep_succeeded=), the spec's text-mode example aligned with the printed line, and the stale-session e2e test strengthened as described under its falsifying mutation. In review, the printed =import-cookies= refresh command now also escapes =$= and backquotes inside its double quotes (=shell_quote=, with a unit test). Everything else compiled and passed as written.
+
+*** Key Source Files
+
+- electron-app/src/main/browser-automation/adapters/gemini/login-check.ts - =classifyGeminiLoginHost= / =classifyGeminiLoginPage=
+- electron-app/src/main/browser-automation/adapters/gemini/index.ts - =verifyLogin=, the listing that tells "no rows" from "no answer"
+- electron-app/src/main/browser-automation/chat-history/backfill.ts - =settleListing=, the two typed errors, per-conversation =failures=, =countThrottled=
+- electron-app/src/main/automation-rpc.ts - maps the backfill errors to =-32003= / =-32603=, =pollLoginStatus= for the re-check
+- crates/ah-cli/src/chat_history_cmd.rs - =SweepOutcome=, =final_sweep_outcome=, the per-sweep report and exit rule
+- crates/ah-cli/src/chat_history_staleness.rs - the stale-session check
+- crates/ah-cli/src/cloud_coding.rs - =AutomationRpcError=, =is_authentication_error= by code, =BackfillFailure=
+- crates/agent-browser-profiles/src/lib.rs - =SourceBrowserProfile=
+- crates/ah-cli/src/browser_profiles/commands.rs - =import-cookies= records =sourceBrowserProfile=
+- crates/ah-cli/tests/chat_history_backfill_outcomes_e2e.rs - the two CLI verification tests
+- electron-app/src/main/browser-automation/adapters/__tests__/gemini-login-check.test.ts, chat-history-backfill-outcomes.test.ts, gemini-login-fixtures.ts - the two Playwright verification tests and their fixtures
+
+*** Gates
+
+Run 2026-10-20 on 94e8a40f7 (the HBR2 commit 0cfc2e654 with =origin/agents= merged in) plus the uncommitted fixes above. The worktree's AgentHarborFS snapshot daemon was not running and starting it needs operator sudo, so no =just test-*= recipe or =run-test-suite.sh= ran. Every Rust test below was first checked to touch no AgentHarborFS, snapshot, branch or Postgres path (they use temp directories, SQLite, an in-process relay and shell-script hosts), then run directly as =cargo nextest run -p <crate> --profile single …= in the dev shell with =AH_TEST_RESOURCE_GUARD=1= (the nextest setup script otherwise refuses runs outside =run-test-suite.sh=; it guards memory cgroups and tmux sockets, neither of which these tests use). Passed: =chat_history_backfill_outcomes_e2e= (2), =browser_profile_email_names_e2e= and =vault_sync_e2e= (5 together), the =ah-cli= unit tests of =chat_history_cmd=, =chat_history_staleness=, =credentials::sync=, =credentials::vault_bridge=, =cloud_coding= and =threads= (134), and all of =agent-browser-profiles= (23). Electron: the Playwright =unit= project over =src/main/browser-automation= (443 tests, including every adapter suite) passes, and so does =yarn run lint=. =cargo clippy -D warnings= passes for =agent-browser-profiles= (all targets) and =ah-cli= (lib, bins, all tests), and =cargo fmt --check= is clean. =prek run --files= over every changed file passes every hook except =clippy=. Not caused by this change: (1) the prek =clippy= hook fails to compile the lib tests of =ah-delegated-agent-session= (8 errors in =src/sandbox.rs=, lines 1321 to 2263: a =Result= awaited as a future, and a =PathBuf= passed where a =MaterializedWorkspace= is expected). That crate is identical to =origin/agents= and depends on neither changed crate, so it fails the same way there; with that hook skipped, prek passes. (2) =yarn run type-check= fails with three errors in =chat-history-gemini.test.ts= (218, 219) and =chat-history-page-fetch.test.ts= (83). Neither file is touched here, and the same errors occur with all of this change's TypeScript sources reverted to =origin/agents=.
+
+Independent review, 2026-10-20, under the same constraints (no snapshot daemon, so the same direct =cargo nextest … --profile single= runs with =AH_TEST_RESOURCE_GUARD=1=): the four verification tests pass; the falsifying mutations of all four were re-applied and each turned its test red (for the fourth, both variants failed the vault-newer case), then reverted; restoring the =origin/agents= Gemini adapter also fails the two mock-server =verifyLogin= cases of =gemini-adapter.test.ts=. Re-run and passing: the 134 =ah-cli= unit tests, =browser_profile_email_names_e2e= and =vault_sync_e2e=, =agent-browser-profiles= (23), the Playwright =unit= project over =src/main/browser-automation= (443), =yarn run lint=, clippy =-D warnings= and =cargo fmt --check=; =prek run --files= fails only the =clippy= hook on =ah-delegated-agent-session=, and =yarn run type-check= shows only the three errors above.
 
 ** HBR3: Paced, resumable provider reads with no silent degradation
 :PROPERTIES:

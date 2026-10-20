@@ -254,23 +254,44 @@ export async function callGeminiBatchExecute(
   return typeof body === 'string' ? parseBatchExecuteResponse(body, rpcId) : undefined;
 }
 
+/** The `MaZiqc` listing, and whether the server answered it at all. */
+export interface GeminiConversationListing {
+  /**
+   * The first `MaZiqc` request returned a decoded payload. `false` means the
+   * request got no answer (no XSRF token in the page, an HTTP error, an error
+   * envelope), which is not the same as an account with no conversations.
+   */
+  answered: boolean;
+  /** Conversations in the sidebar's order (newest first). */
+  items: GeminiConversationListItem[];
+}
+
 /**
- * List the account's Gemini conversations with their last-activity times.
+ * List the account's Gemini conversations with their last-activity times,
+ * telling a listing that answered "no conversations" apart from one that got
+ * no answer.
  *
- * @returns conversations in the sidebar's order (newest first); empty when the
- *   RPC is unavailable
+ * A decoded payload is an answer even when it has no rows; `callGeminiBatchExecute`
+ * yields `undefined` for every failure, including the error envelope
+ * (`["wrb.fr", id, null, …]`) the server sends instead of a payload.
  */
-export async function listGeminiConversations(
+export async function listGeminiConversationsWithStatus(
   frame: Frame,
   maxItems: number,
-): Promise<GeminiConversationListItem[]> {
+): Promise<GeminiConversationListing> {
   const out: GeminiConversationListItem[] = [];
   const seen = new Set<string>();
+  let answered = false;
   let token: string | undefined;
   for (let page = 0; page < MAX_PAGES && out.length < maxItems; page++) {
-    const parsed = parseGeminiConversationList(
-      await callGeminiBatchExecute(frame, 'MaZiqc', [LIST_PAGE_SIZE, token ?? null, LIST_FILTER]),
-    );
+    const payload = await callGeminiBatchExecute(frame, 'MaZiqc', [
+      LIST_PAGE_SIZE,
+      token ?? null,
+      LIST_FILTER,
+    ]);
+    if (!Array.isArray(payload)) break;
+    answered = true;
+    const parsed = parseGeminiConversationList(payload);
     const before = out.length;
     for (const item of parsed.items) {
       if (seen.has(item.id)) continue;
@@ -284,7 +305,21 @@ export async function listGeminiConversations(
     }
     token = parsed.nextPageToken;
   }
-  return out.slice(0, maxItems);
+  return { answered, items: out.slice(0, maxItems) };
+}
+
+/**
+ * List the account's Gemini conversations with their last-activity times.
+ *
+ * @returns conversations in the sidebar's order (newest first); empty when the
+ *   RPC is unavailable (see {@link listGeminiConversationsWithStatus} to tell
+ *   the two apart)
+ */
+export async function listGeminiConversations(
+  frame: Frame,
+  maxItems: number,
+): Promise<GeminiConversationListItem[]> {
+  return (await listGeminiConversationsWithStatus(frame, maxItems)).items;
 }
 
 /**

@@ -37,28 +37,50 @@ impl CapabilitySigner {
         Self { key }
     }
 
-    /// Load the 32-byte seed at `path`, generating it (mode 0600) on first use.
+    /// Load the 32-byte seed at `path`, generating it on first use.
+    ///
+    /// A new key is created atomically and owner-only
+    /// ([`ah_local_db::secret_file::create_secret_file`]): mode `0600` from
+    /// `open(2)` itself, content written and synced before the file gets its
+    /// name, and creation fails when the mode cannot be set. When another
+    /// process creates the key first, its key is loaded instead.
     pub fn load_or_generate(path: &Path) -> Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
-                    anyhow::anyhow!(
-                        "capability signing key {} must be exactly 32 bytes",
-                        path.display()
-                    )
-                })?;
-                Ok(Self::from_key(SigningKey::from_bytes(&seed)))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let key = SigningKey::generate(&mut rand::rngs::OsRng);
-                if let Some(parent) = path.parent() {
-                    std::fs::create_dir_all(parent)?;
+        for _ in 0..2 {
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    ah_local_db::secret_file::ensure_secret_file_private(path).with_context(
+                        || format!("making capability key {} owner-only", path.display()),
+                    )?;
+                    let seed: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+                        anyhow::anyhow!(
+                            "capability signing key {} must be exactly 32 bytes",
+                            path.display()
+                        )
+                    })?;
+                    return Ok(Self::from_key(SigningKey::from_bytes(&seed)));
                 }
-                write_secret(path, &key.to_bytes())?;
-                Ok(Self::from_key(key))
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let key = SigningKey::generate(&mut rand::rngs::OsRng);
+                    match ah_local_db::secret_file::create_secret_file(path, &key.to_bytes())
+                        .with_context(|| format!("creating capability key {}", path.display()))?
+                    {
+                        ah_local_db::secret_file::SecretFileCreation::Created => {
+                            return Ok(Self::from_key(key));
+                        }
+                        // Another process won the race: load its key.
+                        ah_local_db::secret_file::SecretFileCreation::AlreadyExists => {}
+                    }
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("reading capability key {}", path.display()));
+                }
             }
-            Err(e) => Err(e).with_context(|| format!("reading capability key {}", path.display())),
         }
+        bail!(
+            "capability key {} disappeared while it was being created",
+            path.display()
+        )
     }
 
     /// The verifying key.
@@ -132,19 +154,36 @@ pub fn verify_signed_manifest(
     Ok(manifest)
 }
 
-fn write_secret(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.mode(0o600);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_key_is_owner_only_and_reloads_identically() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state").join("sandbox-capability.key");
+        let first = CapabilitySigner::load_or_generate(&path).expect("generate");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "the capability key must be owner-only");
+        }
+        assert_eq!(std::fs::read(&path).expect("read").len(), 32);
+        let second = CapabilitySigner::load_or_generate(&path).expect("reload");
+        assert_eq!(first.key_id(), second.key_id());
     }
-    let mut f = opts
-        .open(path)
-        .with_context(|| format!("creating capability key {}", path.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
+
+    #[cfg(unix)]
+    #[test]
+    fn an_existing_world_readable_key_is_tightened_on_load() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("sandbox-capability.key");
+        std::fs::write(&path, [7u8; 32]).expect("seed");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        CapabilitySigner::load_or_generate(&path).expect("load");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }
