@@ -80,7 +80,8 @@ connect 7–10 ms; NetBird 4.5 / 47 ms avg, jittery):
 third of each request for turbo (0.27–0.35 s for the 7.2 s file); the rest
 is request handling on a host whose CPUs are busy with CI builds (load ~45
 on 24 cores). Raising the containers' CPU weight cut STT from 0.5–0.8 s to
-0.3–0.4 s.
+0.3–0.4 s; it still drifts up to 0.4–0.6 s (turbo) and 0.7–1.1 s (large-v3)
+when the CI load peaks.
 
 | TTS                            | first byte  | total (9.5 s of audio) | RTF        |
 | ------------------------------ | ----------- | ---------------------- | ---------- |

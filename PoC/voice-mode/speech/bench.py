@@ -119,8 +119,12 @@ def bench_stt(client: httpx.Client, b: dict, cases, headers) -> list[dict]:
     for i, (name, path, ref, dur) in enumerate(cases):
         data = {"model": b["stt_model"], "response_format": "json", "language": "en"}
         t = time.perf_counter()
-        r = client.post(url, headers=headers, data=data,
-                        files={"file": (path.name, path.read_bytes(), "audio/wav")})
+        try:
+            r = client.post(url, headers=headers, data=data,
+                            files={"file": (path.name, path.read_bytes(), "audio/wav")})
+        except httpx.HTTPError as e:
+            rows.append(dict(case=name, error=str(e)))
+            continue
         dt = time.perf_counter() - t
         if r.status_code != 200:
             rows.append(dict(case=name, error=f"HTTP {r.status_code}: {r.text[:200]}"))
@@ -199,7 +203,10 @@ def main():
         print(f"\n## {b['name']}  STT {b.get('stt_url')} ({b['stt_model']})  TTS {b.get('tts_url')} "
               f"({b['tts_model']}, {b['voice']})")
         rtt = tcp_rtt(b.get("stt_url") or b["tts_url"])
-        print(f"TCP connect RTT (min of 5): {rtt * 1000:.1f} ms" if rtt is not None else "TCP connect failed")
+        if rtt is None:
+            print("SKIPPED: cannot connect (server not running?)")
+            continue
+        print(f"TCP connect RTT (min of 5): {rtt * 1000:.1f} ms")
         res = dict(backend=b["name"], rtt_ms=rtt and round(rtt * 1000, 1), runs=[])
         with httpx.Client(timeout=httpx.Timeout(120, connect=5)) as client:
             for run in range(args.repeat):
