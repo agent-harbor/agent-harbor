@@ -605,6 +605,9 @@ pub struct PlacedSession {
 pub struct HostedByoExecutionJob {
     session_id: String,
     request: PullRpcRequest,
+    /// The agent run has ended; only the task-state merge-back is left
+    /// (a `merging` placement recovered after a restart).
+    merge_only: bool,
 }
 
 impl HostedByoExecutionJob {
@@ -709,6 +712,7 @@ pub async fn place_session(
     Ok(HostedByoExecutionJob {
         session_id,
         request,
+        merge_only: false,
     })
 }
 
@@ -741,15 +745,154 @@ pub fn spawn_jobs(state: &AppState, tenant: &TenantContext, jobs: Vec<HostedByoE
     }
 }
 
+/// The placement status of a session whose agent run has ended while its
+/// task-state merge-back is still pending (`specs/Hosted-Tenant-Isolation.md`
+/// §"Task state on more than one executor"). It is incomplete: every replica
+/// resumes it after a restart ([`recover_jobs`]).
+pub const MERGING_ASSIGNMENT_STATUS: &str = "merging";
+
+/// Run one placed session: copy the task's state in when it is placed on
+/// another executor than its task's, dispatch it, record its outcome and its
+/// task's, merge the task's state back, and only then mark its placement
+/// finished.
 async fn run_job(state: AppState, tenant: TenantContext, job: HostedByoExecutionJob) {
     let session_id = job.session_id.clone();
-    execute_job(&state, &tenant, job).await;
+    let replica_root =
+        crate::hosted_task_state_sync::execute_agent_cwd(&job.request).map(str::to_string);
+    let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
+    if job.merge_only {
+        crate::hosted_task_state_sync::merge_back(
+            &state,
+            &tenant,
+            &session_id,
+            replica_root.as_deref(),
+        )
+        .await;
+        finish_assignment(&state, &tenant, &session_id).await;
+        return;
+    }
+
+    // The task's state, into the session's workspace, before its agent starts.
+    // A session whose agent had already started (recovered after a restart)
+    // is not copied in again.
+    let not_started = match ah_local_db::SessionStore::new(state.background_db.pool(), &tenant)
+        .get(&session_id)
+        .await
+    {
+        Ok(Some(session)) => crate::hosted_task_state_sync::not_started(&session.status),
+        Ok(None) => false,
+        Err(err) => {
+            tracing::error!(session_id, error = %err, "failed to read the hosted session");
+            false
+        }
+    };
+    if not_started {
+        if let Err(reason) = crate::hosted_task_state_sync::copy_in(
+            &state,
+            &tenant,
+            &session_id,
+            replica_root.as_deref(),
+        )
+        .await
+        {
+            append_log(&state, &session_id, SessionLogLevel::Error, reason).await;
+            let _ = crate::handlers::tasks::update_background_session_status(
+                &state,
+                &session_id,
+                SessionStatus::Failed,
+            )
+            .await;
+            let _ = assignment_store.set_status(&session_id, "failed").await;
+            if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
+                tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
+            }
+            return;
+        }
+    }
+
+    let outcome = execute_job(&state, &tenant, job).await;
+    let Some(succeeded) = outcome else {
+        if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
+            tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
+        }
+        return;
+    };
+    // A session placed on another executor than its task's has its task state
+    // to merge back; its placement stays incomplete until that has landed.
+    let synced = match crate::hosted_task_state_sync::SyncedSession::resolve(
+        &state,
+        &tenant,
+        &session_id,
+        replica_root.as_deref(),
+    )
+    .await
+    {
+        Ok(synced) => synced.is_some(),
+        // Unknown is treated as synced: the merge-back resolves again, and
+        // finds nothing to do for a session that is not.
+        Err(err) => {
+            tracing::warn!(session_id, error = %err, "could not tell whether the hosted session's task state is synced");
+            true
+        }
+    };
+    let status = if synced {
+        MERGING_ASSIGNMENT_STATUS
+    } else if succeeded {
+        "succeeded"
+    } else {
+        "failed"
+    };
+    if let Err(err) = assignment_store.set_status(&session_id, status).await {
+        tracing::error!(session_id, error = %err, "failed to persist hosted assignment outcome");
+    }
     if let Err(err) = reconcile_task(&state, &tenant, &session_id).await {
         tracing::error!(session_id, error = %err, "failed to reconcile hosted task outcome");
     }
+    if synced {
+        crate::hosted_task_state_sync::merge_back(
+            &state,
+            &tenant,
+            &session_id,
+            replica_root.as_deref(),
+        )
+        .await;
+        finish_assignment(&state, &tenant, &session_id).await;
+    }
 }
 
-async fn append_log(state: &AppState, session_id: &str, level: SessionLogLevel, message: String) {
+/// Mark a merged session's placement finished, by the outcome its session
+/// recorded.
+async fn finish_assignment(state: &AppState, tenant: &TenantContext, session_id: &str) {
+    let status = match ah_local_db::SessionStore::new(state.background_db.pool(), tenant)
+        .get(session_id)
+        .await
+    {
+        Ok(Some(session)) => match session.status.as_str() {
+            "completed" => "succeeded",
+            "cancelled" | "stopped" => "cancelled",
+            _ => "failed",
+        },
+        Ok(None) => "failed",
+        Err(err) => {
+            tracing::error!(session_id, error = %err, "failed to read the merged hosted session");
+            "failed"
+        }
+    };
+    if let Err(err) = HostedExecutorAssignmentStore::new(state.background_db.pool())
+        .set_status(session_id, status)
+        .await
+    {
+        tracing::error!(session_id, error = %err, "failed to finish the merged hosted assignment");
+    }
+}
+
+/// Append `message` to `session_id`'s log (nothing when it is empty).
+pub(crate) async fn append_log(
+    state: &AppState,
+    session_id: &str,
+    level: SessionLogLevel,
+    message: String,
+) {
     if message.is_empty() {
         return;
     }
@@ -834,7 +977,15 @@ async fn dispatch_request(
 
 /// Dispatch a placed session to its executor through the durable command
 /// queue, and record the executor's result as the SESSION's outcome.
-async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExecutionJob) -> bool {
+///
+/// `Some(succeeded)` once the agent ran (the caller records the placement's
+/// outcome); `None` when it never started, in which case the placement is
+/// already `failed`.
+async fn execute_job(
+    state: &AppState,
+    tenant: &TenantContext,
+    job: HostedByoExecutionJob,
+) -> Option<bool> {
     let assignment_store = HostedExecutorAssignmentStore::new(state.background_db.pool());
     let request = match dispatch_request(state, tenant, &job).await {
         Ok(request) => request,
@@ -854,12 +1005,12 @@ async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExe
             )
             .await;
             let _ = assignment_store.set_status(&job.session_id, "failed").await;
-            return false;
+            return None;
         }
     };
     if let Err(err) = assignment_store.set_status(&job.session_id, "running").await {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted assignment running");
-        return false;
+        return None;
     }
     if let Err(err) = crate::handlers::tasks::update_background_session_status(
         state,
@@ -870,7 +1021,7 @@ async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExe
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to mark hosted session running");
         let _ = assignment_store.set_status(&job.session_id, "failed").await;
-        return false;
+        return None;
     }
 
     // The command carries the run's credentials only as a single-use
@@ -940,16 +1091,7 @@ async fn execute_job(state: &AppState, tenant: &TenantContext, job: HostedByoExe
     {
         tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted session outcome");
     }
-    if let Err(err) = assignment_store
-        .set_status(
-            &job.session_id,
-            if succeeded { "succeeded" } else { "failed" },
-        )
-        .await
-    {
-        tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted assignment outcome");
-    }
-    succeeded
+    Some(succeeded)
 }
 
 /// Reconcile the task a finished placed session belongs to.
@@ -1050,14 +1192,7 @@ pub async fn recover_jobs(state: AppState) {
             ),
             None => false,
         };
-        if task_cancelled || matches!(session.status.as_str(), "cancelled" | "stopped") {
-            let _ = CommandStore::new(pool).cancel(&assignment.command_id).await;
-            let _ = HostedExecutorAssignmentStore::new(pool)
-                .set_status(&assignment.session_id, "cancelled")
-                .await;
-            continue;
-        }
-        let request = match serde_json::from_str(&assignment.request_payload) {
+        let request: PullRpcRequest = match serde_json::from_str(&assignment.request_payload) {
             Ok(request) => request,
             Err(err) => {
                 tracing::error!(session_id = %assignment.session_id, error = %err, "hosted recovery request is invalid");
@@ -1067,12 +1202,61 @@ pub async fn recover_jobs(state: AppState) {
                 continue;
             }
         };
+        // A session whose agent run ended with its task-state merge pending:
+        // the merge is resumed, never dropped.
+        if assignment.status == MERGING_ASSIGNMENT_STATUS {
+            spawn_jobs(
+                &state,
+                &tenant,
+                vec![HostedByoExecutionJob {
+                    session_id: assignment.session_id,
+                    request,
+                    merge_only: true,
+                }],
+            );
+            continue;
+        }
+        if task_cancelled || matches!(session.status.as_str(), "cancelled" | "stopped") {
+            let _ = CommandStore::new(pool).cancel(&assignment.command_id).await;
+            // A cancelled session's agent may have written task state on
+            // another executor: that is merged back before its placement
+            // ends.
+            let synced = crate::hosted_task_state_sync::SyncedSession::resolve(
+                &state,
+                &tenant,
+                &assignment.session_id,
+                crate::hosted_task_state_sync::execute_agent_cwd(&request),
+            )
+            .await
+            .map(|synced| synced.is_some())
+            .unwrap_or(true);
+            if synced {
+                let _ = HostedExecutorAssignmentStore::new(pool)
+                    .set_status(&assignment.session_id, MERGING_ASSIGNMENT_STATUS)
+                    .await;
+                spawn_jobs(
+                    &state,
+                    &tenant,
+                    vec![HostedByoExecutionJob {
+                        session_id: assignment.session_id,
+                        request,
+                        merge_only: true,
+                    }],
+                );
+            } else {
+                let _ = HostedExecutorAssignmentStore::new(pool)
+                    .set_status(&assignment.session_id, "cancelled")
+                    .await;
+            }
+            continue;
+        }
         spawn_jobs(
             &state,
             &tenant,
             vec![HostedByoExecutionJob {
                 session_id: assignment.session_id,
                 request,
+                merge_only: false,
             }],
         );
     }
