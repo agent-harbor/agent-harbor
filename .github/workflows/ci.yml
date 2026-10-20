@@ -64,7 +64,31 @@ env:
 
 jobs:
   lint:
-    runs-on: [self-hosted, linux, x64]
+    # Pinned to bare-metal, for the reason the cargo-heavy jobs below are:
+    # this job substitutes the devshell and builds the workspace (the `ah`
+    # CLI that `ah lint` runs, plus the rustfmt/clippy hooks), and only the
+    # persistent hosts carry a warm CARGO_TARGET_DIR. The generic
+    # `[self-hosted, linux, x64]` set this used to carry also matches the
+    # ephemeral `garm-*` guests, whose target dir is empty.
+    #
+    # Raising the timeout was tried first and is not enough. Measured on the
+    # same tree in run 39466852231 vs 39433389667:
+    #
+    #   garm-qno8igtdf1nq (ephemeral, cold)          120m52s -> CANCELLED at 120
+    #   gpu-server-002-agent-harbor-002 (bare-metal)  19m01s -> reported real errors
+    #
+    # The 60 -> 120 raise recorded below bought nothing: a cold guest simply
+    # spends whatever it is given. A timed-out job also reports as
+    # `cancelled`, not `failure`, which is why this read as flaky rather than
+    # as a required gate that never got to speak -- every earlier `lint` in
+    # that session was cancelled, so its two one-line failures stayed hidden
+    # behind a capacity story for a day.
+    #
+    # `bare-metal` is a live label and ten other jobs already select it. Do
+    # NOT substitute the retired `eph-linux-x64` class, which no runner
+    # serves. `sandbox-isolation` keeps `ephemeral` deliberately -- it needs a
+    # fresh guest for cgroup delegation, and the branch contract pins it.
+    runs-on: [self-hosted, linux, x64, bare-metal]
     # Warm persistent runners finish in 14-45 min; a cold ephemeral guest
     # substitutes the devshell and builds the release binaries from scratch
     # and hit 60 min in "Build release binaries" (2026-09-28).
