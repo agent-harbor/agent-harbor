@@ -6133,18 +6133,56 @@ mod tests {
     }
 
     /// Whether `pid` has terminated (gone or a zombie).
+    ///
+    /// Gone is `kill(pid, 0)` failing with `ESRCH`; a zombie (exited, only
+    /// its exit status left for a parent to reap) is read from the process
+    /// table: `/proc/<pid>/stat` on Linux (NixOS has no `/bin/ps`), `ps`
+    /// elsewhere.
     #[cfg(unix)]
     fn pid_terminated(pid: u32) -> bool {
-        let output = std::process::Command::new("/bin/ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output();
-        match output {
-            Ok(output) => {
-                let state = String::from_utf8_lossy(&output.stdout);
-                let state = state.trim();
-                state.is_empty() || state.starts_with('Z')
+        let Ok(raw) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: signal 0 only checks whether the process exists.
+        if unsafe { libc::kill(raw, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // The state is the field after the parenthesized command name,
+            // which may itself contain spaces and parentheses.
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .is_none_or(|state| state == "Z" || state == "X"),
+                Err(_) => true,
             }
-            Err(_) => true,
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            // `/bin/ps` where the system has one (macOS, the BSDs), else
+            // whichever `ps` is on `PATH`. The process exists (`kill`
+            // succeeded), so a `ps` that cannot run says nothing about a
+            // zombie and the process counts as running.
+            let ps = if std::path::Path::new("/bin/ps").is_file() {
+                "/bin/ps"
+            } else {
+                "ps"
+            };
+            match std::process::Command::new(ps)
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            {
+                Ok(output) => {
+                    let state = String::from_utf8_lossy(&output.stdout);
+                    let state = state.trim();
+                    state.is_empty() || state.starts_with('Z')
+                }
+                Err(_) => false,
+            }
         }
     }
 
