@@ -248,6 +248,24 @@ pub fn process_args(pid: u32) -> Result<Vec<String>, InspectError> {
 /// Nothing but `key`'s value is returned, and nothing is logged: see the
 /// module documentation.
 ///
+/// # On macOS this answers only for the calling process
+///
+/// `Ok(None)` here does **not** mean "that process has no such variable"
+/// unless `pid` is this process. macOS serves another process's `argv` to any
+/// same-uid reader but withholds its environment from every reader but the
+/// process itself, and it does so by serving a buffer with no environment in
+/// it rather than by refusing: measured on Darwin 25.5.0, a spawned
+/// `/bin/sleep` answers `Ok(None)` for `PATH`, which it certainly inherited.
+///
+/// So a caller that asks this about another process cannot distinguish "not
+/// tagged" from "cannot be read", and on macOS it always gets the former. The
+/// module's named caller -- the crash-recovery sweep that asks whether a
+/// reparented process carries `AH_SESSION_ID` -- therefore matches nothing at
+/// all on macOS. That consequence is recorded, with both affected call sites
+/// in `ah-background-proc`, in
+/// issues/2026-10-20-macos-withholds-another-process-environment.org; it is a
+/// policy question for that crate, not something this function can fix.
+///
 /// # Errors
 ///
 /// See [`procargs2`].
@@ -392,24 +410,35 @@ mod tests {
     /// The real process: this test binary's own environment, read back
     /// through the kernel rather than from a hand-built buffer, so the
     /// `KERN_PROCARGS2` layout assumptions are checked against XNU itself.
+    ///
+    /// It has to be THIS process, and that is a platform fact rather than a
+    /// convenience. macOS serves another process's `argv` to any same-uid
+    /// reader but withholds its ENVIRONMENT from every reader but the process
+    /// itself: measured on Darwin 25.5.0, a spawned `/bin/sleep` answers
+    /// `Ok(None)` for its own marker variable *and* for `PATH`, which it
+    /// certainly inherited -- a successful read of a buffer that carries no
+    /// environment at all, not an error. The earlier form of this test
+    /// spawned such a child and asserted its marker came back, so it could
+    /// never pass on any macOS; a ten-second poll does not change the answer.
+    /// See issues/2026-10-20-macos-withholds-another-process-environment.org.
     #[test]
     fn a_live_process_s_own_variable_is_read_from_the_kernel() {
-        let key = "AH_PROCARGS2_ENV_PROBE";
-        let value = format!("probe-{}", std::process::id());
-        // SAFETY: single-threaded at this point of the test; the variable is
-        // read back only through the kernel's copy of the *initial*
-        // environment, which is why the child below is what proves the read.
-        let child = std::process::Command::new("/bin/sleep").arg("30").env(key, &value).spawn();
-        let Ok(mut child) = child else {
-            return;
-        };
-        let pid = child.id();
-        let read = process_env_var(pid, key);
-        let other = process_env_var(pid, "AH_PROCARGS2_ENV_ABSENT");
-        let _ = child.kill();
-        let _ = child.wait();
-        assert_eq!(read.expect("read the child's environment"), Some(value));
-        assert_eq!(other.expect("read the child's environment"), None);
+        // The kernel's copy is the environment this process was EXEC'd with,
+        // so compare it against a variable nothing here has rewritten rather
+        // than against one this test sets.
+        let expected = std::env::var("PATH").expect("the test runner exports PATH");
+        assert_eq!(
+            process_env_var(std::process::id(), "PATH")
+                .expect("read this process's own environment"),
+            Some(expected),
+            "the kernel's copy of PATH must agree with this process's own view of it"
+        );
+        assert_eq!(
+            process_env_var(std::process::id(), "AH_PROCARGS2_ENV_ABSENT")
+                .expect("read this process's own environment"),
+            None,
+            "a variable that is not in the environment reads as absent, not as an error"
+        );
     }
 
     #[test]
