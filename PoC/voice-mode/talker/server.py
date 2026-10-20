@@ -46,11 +46,8 @@ def load_backend(args):
     if args.backend == "lfm-mlx":
         from lfm_mlx import LfmTalker
 
-        return LfmTalker(args.model or "mlx-community/LFM2.5-Audio-1.5B-8bit")
-    if args.backend == "lfm-torch":
-        from lfm_torch import LfmTorchTalker
-
-        return LfmTorchTalker(args.model or "LiquidAI/LFM2.5-Audio-1.5B")
+        hint = os.environ.get("TALKER_TURN_HINT")  # "" disables it
+        return LfmTalker(args.model or "mlx-community/LFM2.5-Audio-1.5B-8bit", turn_hint=hint)
     if args.backend == "minicpm":
         from minicpm import MiniCpmTalker
 
@@ -107,6 +104,7 @@ class Talker:
         global MODEL_NAME
         MODEL_NAME = self.backend.name
         self.owner: Session | None = None
+        self.last_used = time.monotonic()
         self.parked: dict[str, object] = {}
 
     def forget(self, session: Session) -> None:
@@ -115,7 +113,24 @@ class Talker:
         self.parked.pop(session.id, None)
 
     async def run(self, fn, *a):
-        return await asyncio.get_running_loop().run_in_executor(self.pool, fn, *a)
+        self.last_used = time.monotonic()
+        try:
+            return await asyncio.get_running_loop().run_in_executor(self.pool, fn, *a)
+        finally:
+            self.last_used = time.monotonic()
+
+    async def keep_warm(self, every: float) -> None:
+        """While idle, exercise the model so its memory stays resident."""
+        if not hasattr(self.backend, "keep_warm") or every <= 0:
+            return
+        while True:
+            await asyncio.sleep(every)
+            if time.monotonic() - self.last_used >= every:
+                t0 = time.monotonic()
+                await self.run(self.backend.keep_warm)
+                dt = time.monotonic() - t0
+                if dt > 1.0:
+                    log.info("keep-warm took %.2fs (memory was paged out)", dt)
 
     def _sync(self, session: Session) -> None:
         """(worker thread) Make the backend hold exactly `session`'s conversation.
@@ -394,6 +409,7 @@ def max_rss_mb() -> float:
 async def main_async(args) -> None:
     talker = Talker(args)
     log.info("model ready (%s), rss %.0f MB", talker.backend.name, max_rss_mb())
+    warm_task = asyncio.create_task(talker.keep_warm(args.keep_warm))  # noqa: F841
 
     async def handler(ws: ServerConnection):
         await Connection(talker, ws).serve()
@@ -406,10 +422,12 @@ async def main_async(args) -> None:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", default=os.environ.get("TALKER_BACKEND", "lfm-mlx"),
-                    choices=["lfm-mlx", "lfm-torch", "minicpm"])
+                    choices=["lfm-mlx", "minicpm"])
     ap.add_argument("--model", default=os.environ.get("TALKER_MODEL"))
     ap.add_argument("--voice-ref", default=os.environ.get("TALKER_VOICE_REF"),
                     help="minicpm: reference WAV for the voice (default: the model's English assistant voice)")
+    ap.add_argument("--keep-warm", type=float, default=float(os.environ.get("TALKER_KEEP_WARM", "2")),
+                    help="seconds of idleness between keep-warm passes (lfm-mlx; 0 disables)")
     ap.add_argument("--host", default=os.environ.get("TALKER_HOST", "127.0.0.1"))
     ap.add_argument("--port", type=int, default=int(os.environ.get("TALKER_PORT", "8770")))
     args = ap.parse_args()

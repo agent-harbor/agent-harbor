@@ -20,6 +20,7 @@ from typing import Callable, Iterator
 
 import mlx.core as mx
 import numpy as np
+from scipy.signal import resample_poly
 
 from mlx_audio.sts.models.lfm_audio import LFM2AudioModel, LFM2AudioProcessor
 from mlx_audio.sts.models.lfm_audio.model import (
@@ -34,6 +35,13 @@ DEFAULT_MODEL = "mlx-community/LFM2.5-Audio-1.5B-8bit"
 # LFM2.5-Audio's chat recipe needs this exact sentence in the system prompt
 # to answer with interleaved text + audio; the persona follows it.
 INTERLEAVED_PREFIX = "Respond with interleaved text and audio."
+# LFM2.5-Audio (1.5B) forgets system-prompt rules after a turn or two; a
+# short hint after every user audio turn keeps "let me check" working
+# (measured: without it, it explains how to check CI instead).
+DEFAULT_TURN_HINT = (
+    "(Instruction: greetings and chit-chat: answer briefly yourself. Requests to check, run, fix "
+    "or look at code, CI, builds or files: reply only 'Sure, let me check.')"
+)
 FRAME_SAMPLES = 1920  # one 12.5 Hz audio frame at 24 kHz
 SAMPLE_RATE = 24000
 
@@ -51,6 +59,7 @@ class LfmTalker:
         decode_context: int = 16,
         max_new_tokens: int = 1024,
         wired_limit_mb: int = 3072,
+        turn_hint: str | None = None,
     ):
         t0 = time.monotonic()
         # Keep the weights resident: on a Mac under memory pressure, unwired
@@ -67,6 +76,7 @@ class LfmTalker:
         self.decode_every = decode_every
         self.decode_context = decode_context
         self.max_new_tokens = max_new_tokens
+        self.turn_hint = DEFAULT_TURN_HINT if turn_hint is None else turn_hint
         self.n_text = self.model.config.interleaved_n_text
         self.n_audio = self.model.config.interleaved_n_audio
         self.cache = None
@@ -92,9 +102,14 @@ class LfmTalker:
     def add_user_audio(self, pcm: np.ndarray) -> None:
         """A user turn made of 24 kHz float32 audio."""
         self._prefill_text("<|im_start|>user\n", special=True)
-        features = self.processor.preprocess_audio(mx.array(pcm), SAMPLE_RATE)
+        # Resample here: mlx-audio's own 24->16 kHz path takes 2-11 s after
+        # the process sat idle on a memory-starved Mac; resample_poly is ~1 ms.
+        pcm16k = resample_poly(pcm, 2, 3).astype(np.float32)
+        features = self.processor.preprocess_audio(mx.array(pcm16k), 16000)
         emb, _ = self.model._encode_audio(features[None])
         self._prefill_emb(emb)
+        if self.turn_hint:
+            self._prefill_text("\n" + self.turn_hint, special=True)
         self._prefill_text("<|im_end|>\n", special=True)
 
     def add_text(self, role: str, text: str) -> None:
@@ -216,6 +231,21 @@ class LfmTalker:
         self.last_hidden = h[:, -1:, :]
         mx.eval(self.last_hidden)
         self.tokens_in_cache += emb.shape[1]
+
+    def keep_warm(self) -> None:
+        """Touch every weight (encoder, LFM, audio head, detokenizer) on a
+        scratch cache, leaving the conversation alone. On a Mac short of
+        memory an idle model's pages get compressed or swapped and the next
+        turn pays seconds to fault them back in; server.py calls this while
+        idle."""
+        m = self.model
+        feat = self.processor.preprocess_audio(mx.zeros(8000), 16000)
+        emb, _ = m._encode_audio(feat[None])
+        h = m.lfm(inputs=None, cache=m.make_cache(), input_embeddings=emb)
+        frame, _ = m._sample_audio_frame(h[:, -1:, :], audio_cache=None, temperature=None, top_k=None)
+        logits = m.lfm.embed_tokens.as_linear(h[:, -1:, :])
+        wav = self.processor.decode_audio(mx.stack([frame[0]] * 3, axis=1)[None])
+        mx.eval(logits, wav)
 
     def warmup(self) -> None:
         t0 = time.monotonic()
