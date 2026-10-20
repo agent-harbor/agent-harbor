@@ -1,0 +1,282 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The "pause for human step-up and resume" step
+//! (`specs/Email-Login-Link-Forwarding.md` § 4, "Pause for human step-up and
+//! resume").
+//!
+//! A provider re-authenticates the owner before sensitive settings changes. A
+//! playbook never answers the challenge: it recognizes the challenge page
+//! ([`StepUpDetector`]), tells the operator what to do in the visible window
+//! ([`OperatorPrompter`]), waits until the page no longer is a challenge (or
+//! the timeout elapses, or the operator cancels), and the runner then re-runs
+//! the interrupted step from its start.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use reqwest::Url;
+
+use super::browser::PageSnapshot;
+use super::provider::MailProvider;
+use super::target::PlaybookTarget;
+
+/// What kind of factor the provider asks for, as far as the page shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepUpKind {
+    /// Re-enter the account password.
+    Password,
+    /// Use a passkey or security key.
+    Passkey,
+    /// Approve a prompt on a signed-in phone.
+    DevicePrompt,
+    /// Enter a code the provider emailed or texted.
+    EmailedCode,
+    /// A challenge whose kind the page does not reveal.
+    Unknown,
+}
+
+impl StepUpKind {
+    /// The stable identifier used in reports.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Passkey => "passkey",
+            Self::DevicePrompt => "device-prompt",
+            Self::EmailedCode => "emailed-code",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn instruction(self) -> &'static str {
+        match self {
+            Self::Password => "re-enter your password",
+            Self::Passkey => "confirm with your passkey or security key",
+            Self::DevicePrompt => "approve the prompt on your phone",
+            Self::EmailedCode => "enter the code the provider sent you",
+            Self::Unknown => "complete the verification",
+        }
+    }
+}
+
+/// One way a provider's challenge page is recognized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepUpDetector {
+    /// The page URL is on `host` (for a production target) and its path starts
+    /// with `path_prefix`. For a hermetic target, the host is the mock's and
+    /// only the path is compared.
+    UrlPath {
+        /// The production host.
+        host: &'static str,
+        /// The path prefix.
+        path_prefix: &'static str,
+        /// The kind it signals.
+        kind: StepUpKind,
+    },
+    /// The page's visible text contains `marker`.
+    Marker {
+        /// The marker text.
+        marker: &'static str,
+        /// The kind it signals.
+        kind: StepUpKind,
+    },
+}
+
+impl StepUpDetector {
+    /// A URL-path detector.
+    pub const fn path(host: &'static str, path_prefix: &'static str, kind: StepUpKind) -> Self {
+        Self::UrlPath {
+            host,
+            path_prefix,
+            kind,
+        }
+    }
+
+    /// A page-marker detector.
+    pub const fn marker(marker: &'static str, kind: StepUpKind) -> Self {
+        Self::Marker { marker, kind }
+    }
+
+    /// The kind, if `page` (loaded under `target`) is this challenge.
+    pub fn detect(&self, page: &PageSnapshot, target: &PlaybookTarget) -> Option<StepUpKind> {
+        match self {
+            Self::UrlPath {
+                host,
+                path_prefix,
+                kind,
+            } => {
+                let url = Url::parse(&page.url).ok()?;
+                let host_ok = match target {
+                    PlaybookTarget::Production => url.host_str() == Some(host),
+                    PlaybookTarget::Hermetic(_) => true,
+                };
+                (host_ok && url.path().starts_with(path_prefix)).then_some(*kind)
+            }
+            Self::Marker { marker, kind } => page.visible_text().contains(marker).then_some(*kind),
+        }
+    }
+}
+
+/// The first detector of `provider` that matches `page`.
+pub fn detect_step_up(
+    provider: MailProvider,
+    page: &PageSnapshot,
+    target: &PlaybookTarget,
+) -> Option<StepUpKind> {
+    provider.step_up_detectors().iter().find_map(|d| d.detect(page, target))
+}
+
+/// What the operator is told when a step-up interrupts setup. Carries no
+/// secret: Agent Harbor never reads or types the factor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepUpPrompt {
+    /// The provider asking.
+    pub provider: MailProvider,
+    /// The challenge kind.
+    pub kind: StepUpKind,
+    /// The playbook step that was interrupted.
+    pub step: &'static str,
+    /// The instruction shown to the operator.
+    pub instructions: String,
+}
+
+impl StepUpPrompt {
+    /// The prompt for `kind` during `step`.
+    pub fn new(provider: MailProvider, kind: StepUpKind, step: &'static str) -> Self {
+        let instructions = format!(
+            "{provider} is asking you to confirm it's you in the browser window: {}. Complete \
+             the prompt there; setup continues by itself when it clears.",
+            kind.instruction()
+        );
+        Self {
+            provider,
+            kind,
+            step,
+            instructions,
+        }
+    }
+}
+
+/// The operator-facing side of a run: step-up prompts and notices. The CLI
+/// prints them; tests script them.
+#[async_trait::async_trait]
+pub trait OperatorPrompter: Send + Sync {
+    /// A step-up challenge needs the operator in the window.
+    async fn step_up_required(&self, prompt: &StepUpPrompt);
+    /// The challenge cleared; setup resumes.
+    async fn step_up_cleared(&self, prompt: &StepUpPrompt);
+    /// Something the operator must do or know (for example, adding the
+    /// forwarding address by hand on the consumer Gmail API path).
+    async fn notice(&self, message: &str);
+}
+
+/// A prompter that tells nobody anything (library callers that report
+/// through the run's transcript instead).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SilentPrompter;
+
+#[async_trait::async_trait]
+impl OperatorPrompter for SilentPrompter {
+    async fn step_up_required(&self, _prompt: &StepUpPrompt) {}
+    async fn step_up_cleared(&self, _prompt: &StepUpPrompt) {}
+    async fn notice(&self, _message: &str) {}
+}
+
+/// A cancellation flag shared between the run and whatever cancels it
+/// (Ctrl-C in the CLI). Every wait of the runner checks it once per poll.
+#[derive(Debug, Clone, Default)]
+pub struct SetupCancel(Arc<AtomicBool>);
+
+impl SetupCancel {
+    /// A flag that is not set.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cancel the run.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether the run was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(url: &str, html: &str) -> PageSnapshot {
+        PageSnapshot {
+            url: url.to_string(),
+            html: html.to_string(),
+        }
+    }
+
+    #[test]
+    fn google_challenges_are_detected_by_url_or_heading() {
+        let production = PlaybookTarget::Production;
+        let gmail = MailProvider::ConsumerGmail;
+        assert_eq!(
+            detect_step_up(
+                gmail,
+                &page("https://accounts.google.com/v3/signin/challenge/pk?x=1", ""),
+                &production
+            ),
+            Some(StepUpKind::Passkey)
+        );
+        assert_eq!(
+            detect_step_up(
+                gmail,
+                &page(
+                    "https://mail.google.com/mail/u/0/",
+                    "<h1>Verify it\u{2019}s you</h1>"
+                ),
+                &production
+            ),
+            Some(StepUpKind::Unknown)
+        );
+        assert_eq!(
+            detect_step_up(
+                gmail,
+                &page(
+                    "https://mail.google.com/mail/u/0/#settings/fwdandpop",
+                    "<h1>Settings</h1>"
+                ),
+                &production
+            ),
+            None
+        );
+        // A challenge path on another host is not Google's challenge.
+        assert_eq!(
+            detect_step_up(
+                gmail,
+                &page("https://evil.example/v3/signin/challenge/pwd", ""),
+                &production
+            ),
+            None
+        );
+        let hermetic = PlaybookTarget::hermetic("http://127.0.0.1:5").unwrap();
+        assert_eq!(
+            detect_step_up(
+                gmail,
+                &page("http://127.0.0.1:5/v3/signin/challenge/pwd?continue=/x", ""),
+                &hermetic
+            ),
+            Some(StepUpKind::Password)
+        );
+    }
+
+    #[test]
+    fn prompts_name_the_window_and_no_secret() {
+        let prompt = StepUpPrompt::new(
+            MailProvider::ConsumerGmail,
+            StepUpKind::Passkey,
+            "add-address",
+        );
+        assert!(prompt.instructions.contains("browser window"));
+        assert!(prompt.instructions.contains("passkey"));
+    }
+}

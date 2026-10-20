@@ -273,6 +273,35 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         .await;
     assert!(!auto.status.success());
     assert!(stderr(&auto).contains("not implemented yet (CM5)"));
+    // M23 CM5 part A: a playbook request that cannot run is refused before
+    // the mailbox exists (the `setup` below would otherwise get 409): a
+    // provider of parts B/C, and the settings-UI path whose visible-window
+    // backend is not available yet.
+    for (provider, expected) in [
+        ("yahoo", "not implemented yet"),
+        ("gmail", "visible-window browser backend"),
+    ] {
+        let refused = home
+            .run(
+                &[
+                    "credentials",
+                    "email-forwarding",
+                    "setup",
+                    account,
+                    "--mode",
+                    "playbook",
+                    "--provider",
+                    provider,
+                    "--server",
+                    SERVER_NAME,
+                ],
+                &mut log,
+                &[],
+            )
+            .await;
+        assert!(!refused.status.success());
+        assert!(stderr(&refused).contains(expected), "{provider}");
+    }
     // An account missing from the local registry is refused.
     let missing = home
         .run(

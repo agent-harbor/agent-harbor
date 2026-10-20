@@ -48,6 +48,9 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use uuid::Uuid;
 
+use super::email_forwarding_playbook::{
+    PlaybookOptions, ProviderArg, ViaArg, plan_playbook, run_playbook,
+};
 use crate::config::ConfigResult;
 use crate::login::session::SessionStore;
 
@@ -431,15 +434,16 @@ pub fn resolve_client(
 // Commands
 // ---------------------------------------------------------------------------
 
-/// How `setup` configures the forwarding rule. Only `manual` exists in this
-/// slice; the automated modes are CM5's.
+/// How `setup` configures the forwarding rule. `manual` and `playbook` are
+/// implemented; `auto` and `agent-interactive` are CM5's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ForwardingSetupMode {
     /// Print the address and the filter; the owner creates the rule.
     Manual,
     /// Pick a playbook, else interactive automation (CM5, not implemented).
     Auto,
-    /// A shipped deterministic playbook (CM5, not implemented).
+    /// A shipped deterministic playbook (`--provider`; see
+    /// [`super::email_forwarding_playbook`]).
     Playbook,
     /// Agent-driven interactive setup (CM5, not implemented).
     AgentInteractive,
@@ -453,10 +457,37 @@ pub enum EmailForwardingCommands {
     Setup {
         /// Account name (must exist in the local credential registry).
         account: String,
-        /// How the forwarding rule is configured; only `manual` is
-        /// implemented.
+        /// How the forwarding rule is configured: `manual` or `playbook`.
         #[arg(long, value_enum)]
         mode: ForwardingSetupMode,
+        /// The mail provider whose shipped playbook configures the rule
+        /// (`--mode playbook`).
+        #[arg(long, value_enum)]
+        provider: Option<ProviderArg>,
+        /// The provider's settings UI in a visible browser window, or its API.
+        #[arg(long, value_enum, default_value_t = ViaArg::Browser)]
+        via: ViaArg,
+        /// A sender profile whose domains the rule forwards (repeatable;
+        /// default `claude`).
+        #[arg(long = "sender-profile")]
+        sender_profiles: Vec<String>,
+        /// The Agent Browser Profile in which the web-mail is signed in.
+        #[arg(long)]
+        browser_profile: Option<String>,
+        /// Consumer Gmail API path: a file holding an OAuth access token
+        /// granted `gmail.settings.basic` (never echoed).
+        #[arg(long)]
+        gmail_access_token_file: Option<std::path::PathBuf>,
+        /// Google Workspace API path: a service-account key file with
+        /// domain-wide delegation.
+        #[arg(long)]
+        service_account_key: Option<std::path::PathBuf>,
+        /// Google Workspace API path: the mailbox the service account acts as.
+        #[arg(long)]
+        workspace_user: Option<String>,
+        /// How long to wait for you at a step-up prompt (30-3600 seconds).
+        #[arg(long)]
+        step_up_timeout_seconds: Option<u64>,
         /// The user slug of the address (defaults to the account name).
         #[arg(long)]
         slug: Option<String>,
@@ -604,15 +635,40 @@ pub async fn run_email_forwarding(
         EmailForwardingCommands::Setup {
             account,
             mode,
+            provider,
+            via,
+            sender_profiles,
+            browser_profile,
+            gmail_access_token_file,
+            service_account_key,
+            workspace_user,
+            step_up_timeout_seconds,
             slug,
             server,
         } => {
-            if mode != ForwardingSetupMode::Manual {
-                bail!(
-                    "--mode {} is not implemented yet (CM5); use --mode manual",
-                    mode.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
-                );
-            }
+            let options = PlaybookOptions {
+                provider,
+                via,
+                sender_profiles,
+                browser_profile,
+                gmail_access_token_file,
+                service_account_key,
+                workspace_user,
+                step_up_timeout_seconds,
+            };
+            // Validate everything before the mailbox exists, so a request
+            // that cannot run leaves nothing behind.
+            let plan = match mode {
+                ForwardingSetupMode::Manual if options.any() => {
+                    bail!("--provider and the other playbook options need --mode playbook")
+                }
+                ForwardingSetupMode::Manual => None,
+                ForwardingSetupMode::Playbook => Some(plan_playbook(&options)?),
+                other => bail!(
+                    "--mode {} is not implemented yet (CM5); use --mode manual or --mode playbook",
+                    other.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
+                ),
+            };
             let (registry, local) = local_account(credentials_config, &account).await?;
             let client = resolve_client(server.as_deref(), config, credentials_config)?;
             let created = client
@@ -628,7 +684,13 @@ pub async fn run_email_forwarding(
                 )
                 .await?;
             registry.save().await?;
-            print_address(&created, "set up", json)
+            print_address(&created, "set up", json)?;
+            match plan {
+                Some(plan) => {
+                    run_playbook(&plan, &client, &local.name, &created.address, json).await
+                }
+                None => Ok(()),
+            }
         }
         EmailForwardingCommands::Status { account, server } => {
             let server = match &account {
@@ -910,6 +972,52 @@ mod tests {
             format!("{:?}", ServerAuth::Bearer("secret-token".into())),
             "Bearer(<redacted>)"
         );
+    }
+
+    /// The visible-window requirement (Email-Login-Link-Forwarding.md § 4):
+    /// `setup` has no option that hides a window, and playbook options need
+    /// `--mode playbook`.
+    #[test]
+    fn setup_offers_no_hidden_window_option() {
+        use clap::{CommandFactory, Parser};
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: EmailForwardingCommands,
+        }
+        let command = Cli::command();
+        let setup = command.find_subcommand("setup").expect("setup");
+        for arg in setup.get_arguments() {
+            let long = arg.get_long().unwrap_or_default();
+            assert!(
+                !["headless", "hidden", "headed", "no-window", "background"].contains(&long),
+                "--{long}"
+            );
+        }
+        let base = [
+            "ah",
+            "setup",
+            "acct",
+            "--mode",
+            "playbook",
+            "--provider",
+            "gmail",
+        ];
+        for hidden in ["--headless", "--hidden"] {
+            assert!(Cli::try_parse_from(base.iter().copied().chain([hidden])).is_err());
+        }
+        let parsed = Cli::try_parse_from(base.iter().copied().chain(["--via", "api"]))
+            .expect("playbook options parse");
+        assert!(matches!(
+            parsed.command,
+            EmailForwardingCommands::Setup {
+                mode: ForwardingSetupMode::Playbook,
+                provider: Some(ProviderArg::Gmail),
+                via: ViaArg::Api,
+                ..
+            }
+        ));
     }
 
     #[test]
