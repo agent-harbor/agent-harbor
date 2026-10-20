@@ -29,8 +29,22 @@
 //!   platform auth. The stand-in implements the same object endpoints and
 //!   optimistic concurrency, and only ever sees ciphertext.
 //!
-//! Fixtures use invented identities only (`dana.example@example.test`,
-//! `erin.example@example.test`).
+//! HBR3 (§6.6) adds two tests on the same boundaries: a throttled sweep
+//! resumes on a later run without reading again what it captured, and a
+//! page-scraped fallback is reported `partial`. Their stand-in host
+//! ([`SCRIPTED_HOST`]) answers each chunk with a scripted `backfillThreads`
+//! result (`throttleStop`, `deferred`, `listingSource`, threads with or
+//! without `source`) and records every request it receives, so the tests
+//! assert on what the CLI sent (skip set, `requestSpacingMs`,
+//! `throttledEarlier`) and on whether a host was started at all. How the real
+//! host produces those fields against a throttling server is covered in real
+//! Chromium by `chatgpt_reads_paced_and_honour_retry_after`
+//! (`electron-app/src/main/browser-automation/adapters/__tests__/chat-history-paced-reads.test.ts`).
+//! The store, the key and the profiles are real; the tests read the store's
+//! rows directly (sealed blobs, never decrypted) to check what was stored.
+//!
+//! Fixtures use invented identities and conversation ids only
+//! (`dana.example@example.test`, `erin.example@example.test`, `conv-0001`…).
 
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
@@ -713,4 +727,582 @@ async fn backfill_names_stale_session_to_refresh() {
     );
 
     relay.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// HBR3: resumable sweeps and reported fallbacks (§6.6)
+// ---------------------------------------------------------------------------
+
+/// Stand-in host whose answers the test scripts per chunk. Each start is
+/// appended to `starts.log` and each `backfillThreads` request to
+/// `requests.log` beside the script; chunk `n` of a run (counted in `chunk`,
+/// which [`ScriptedHost::script`] resets) is answered with the `result`
+/// object in `answers/<n>.json`. An unscripted chunk exits non-zero, so a
+/// sweep that asks for more than the test expects fails.
+const SCRIPTED_HOST: &str = r#"#!/bin/sh
+dir="$(cd "$(dirname "$0")" && pwd)"
+printf 'start\n' >> "$dir/starts.log"
+printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
+IFS= read -r request || exit 10
+case "$request" in
+  *'"method":"backfillThreads"'*) ;;
+  *) exit 11 ;;
+esac
+printf '%s\n' "$request" >> "$dir/requests.log"
+id="$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
+test -n "$id" || exit 13
+n="$(cat "$dir/chunk" 2>/dev/null || echo 0)"
+printf '%s\n' "$((n + 1))" > "$dir/chunk"
+answer="$dir/answers/$n.json"
+test -f "$answer" || exit 12
+printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$(cat "$answer")"
+while IFS= read -r _line; do :; done
+"#;
+
+/// A [`SCRIPTED_HOST`] in its own directory.
+struct ScriptedHost {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl ScriptedHost {
+    fn new(device: &Device) -> Self {
+        let dir = device.root.path().join("scripted-host");
+        std::fs::create_dir_all(dir.join("answers")).expect("mkdir host answers");
+        let path = write_host(&dir, "host", SCRIPTED_HOST);
+        Self { dir, path }
+    }
+
+    /// Answer the next run's chunks with `chunks`, in order.
+    fn script(&self, chunks: &[Value]) {
+        let answers = self.dir.join("answers");
+        std::fs::remove_dir_all(&answers).expect("clear host answers");
+        std::fs::create_dir_all(&answers).expect("mkdir host answers");
+        for (n, chunk) in chunks.iter().enumerate() {
+            std::fs::write(answers.join(format!("{n}.json")), chunk.to_string())
+                .expect("write host answer");
+        }
+        std::fs::write(self.dir.join("chunk"), "0\n").expect("reset chunk counter");
+        let _ = std::fs::remove_file(self.dir.join("requests.log"));
+    }
+
+    /// The `params` of every `backfillThreads` request since the last [`Self::script`].
+    fn requests(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.join("requests.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let request: Value = serde_json::from_str(line).expect("request is JSON");
+                request["params"].clone()
+            })
+            .collect()
+    }
+
+    /// How often the host was started in this test.
+    fn starts(&self) -> usize {
+        std::fs::read_to_string(self.dir.join("starts.log"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+}
+
+/// A conversation in a `backfillThreads` result, with a source capture when
+/// `captured` (as an endpoint read returns it) and without (page-scraped).
+fn backfill_thread(provider: &str, id: &str, answer: &str, captured: bool) -> Value {
+    let mut thread = serde_json::json!({
+        "id": id,
+        "title": format!("Invented {id}"),
+        "turns": [
+            { "role": "user", "content": format!("question about {id}") },
+            { "role": "assistant", "content": answer },
+        ],
+    });
+    if captured {
+        thread["source"] = serde_json::json!({
+            "provider": provider,
+            "schema": format!("{provider}.invented-capture/v1"),
+            "capturedAt": "2026-10-20T08:00:00Z",
+            "body": format!("{{\"id\":\"{id}\",\"answer\":\"{answer}\"}}"),
+        });
+    }
+    thread
+}
+
+fn backfill_result(discovered: &[&str], threads: Vec<Value>) -> Value {
+    serde_json::json!({
+        "provider": "chatgpt",
+        "discoveredThreads": discovered.iter().map(|id| serde_json::json!({ "id": id })).collect::<Vec<_>>(),
+        "threads": threads,
+        "failures": [],
+        "throttledCount": 0,
+        "deferred": [],
+        "listingSource": "api",
+    })
+}
+
+/// Rows of the device's chat history store, read directly (no decryption).
+fn store_rows(device: &Device, sql: &str) -> Vec<Vec<Option<Vec<u8>>>> {
+    let db = rusqlite::Connection::open_with_flags(
+        device.home().join("daemon.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open the chat history store");
+    let mut statement = db.prepare(sql).expect("prepare store query");
+    let columns = statement.column_count();
+    statement
+        .query_map([], |row| {
+            (0..columns)
+                .map(|i| {
+                    Ok(match row.get_ref(i)? {
+                        rusqlite::types::ValueRef::Null => None,
+                        rusqlite::types::ValueRef::Text(t) | rusqlite::types::ValueRef::Blob(t) => {
+                            Some(t.to_vec())
+                        }
+                        rusqlite::types::ValueRef::Integer(n) => Some(n.to_string().into_bytes()),
+                        rusqlite::types::ValueRef::Real(r) => Some(r.to_string().into_bytes()),
+                    })
+                })
+                .collect()
+        })
+        .expect("query the store")
+        .map(|row| row.expect("store row"))
+        .collect()
+}
+
+fn text_of(cell: &Option<Vec<u8>>) -> Option<String> {
+    cell.as_ref().map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// The ids of the stored conversations of `provider` that have a source capture.
+fn captured_ids(device: &Device, provider: &str) -> Vec<String> {
+    store_rows(
+        device,
+        &format!(
+            "SELECT provider_conversation_id FROM chat_sessions WHERE provider = '{provider}' \
+             AND encrypted_source_blob IS NOT NULL ORDER BY provider_conversation_id"
+        ),
+    )
+    .iter()
+    .filter_map(|row| text_of(&row[0]))
+    .collect()
+}
+
+/// `throttled_until` of the `(provider, profile)` cursor row (`None` when NULL or absent).
+fn throttled_until(device: &Device, provider: &str, profile: &str) -> Option<String> {
+    store_rows(
+        device,
+        &format!(
+            "SELECT throttled_until FROM chat_backfill_cursors \
+             WHERE provider = '{provider}' AND profile_name = '{profile}'"
+        ),
+    )
+    .first()
+    .and_then(|row| text_of(&row[0]))
+}
+
+/// A throttled sweep resumes on a later run without reading again what it
+/// captured: the throttle stop ends the sweep and opens a window, a run
+/// inside the window starts no browser, and the run after it skips exactly
+/// the captured conversations (not a page-scraped one) and clears the window.
+#[test]
+fn backfill_resumes_after_throttle() {
+    let mut log = FailureLog::new(SUITE, "backfill_resumes_after_throttle");
+    let device = Device::new();
+    for profile in ["resume-profile", "calm-profile", "early-429-profile"] {
+        device.write_profile(profile, &google_session(Utc::now().timestamp() - 60));
+    }
+    // The configured spacing reaches the host; the flag overrides it below.
+    std::fs::write(
+        device.home().join("config.toml"),
+        "[ask]\nbackfill-request-spacing-ms = 1234\n",
+    )
+    .expect("write config.toml");
+    let host = ScriptedHost::new(&device);
+    let sweep_args = |profile: &'static str, extra: &[&'static str]| {
+        let mut args = vec![
+            "--service",
+            "chatgpt",
+            "--browser-profile",
+            profile,
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        args
+    };
+    let all = [
+        "conv-0001",
+        "conv-0002",
+        "conv-0003",
+        "conv-0004",
+        "conv-0005",
+        "conv-0006",
+    ];
+
+    // --- Run 0: conv-0006 is stored page-scraped (no source capture).
+    host.script(&[
+        backfill_result(
+            &["conv-0006"],
+            vec![backfill_thread(
+                "chatgpt",
+                "conv-0006",
+                "scraped answer",
+                false,
+            )],
+        ),
+        backfill_result(&["conv-0006"], vec![]),
+    ]);
+    let seeded = device.run_json_with_host(
+        &mut log,
+        "run 0 (page-scraped seed)",
+        &host.path,
+        &sweep_args("resume-profile", &[]),
+    );
+    assert_eq!(
+        sweep(&seeded, "resume-profile")["scrapedCount"],
+        1,
+        "{seeded}"
+    );
+    assert_eq!(
+        host.requests()[0]["requestSpacingMs"],
+        1234,
+        "config key must reach the host"
+    );
+    assert!(captured_ids(&device, "chatgpt").is_empty());
+
+    // --- Run 1: two conversations are captured, then the host stops as
+    // throttled and defers the other three.
+    let mut stopped = backfill_result(
+        &all[..5],
+        vec![
+            backfill_thread("chatgpt", "conv-0001", "answer one", true),
+            backfill_thread("chatgpt", "conv-0002", "answer two", true),
+        ],
+    );
+    stopped["throttleStop"] = serde_json::json!({ "status": 429, "retryAfterSecs": 2 });
+    stopped["deferred"] = serde_json::json!(["conv-0003", "conv-0004", "conv-0005"]);
+    host.script(&[stopped]);
+    let run1 = device.run_json_with_host(
+        &mut log,
+        "run 1 (throttled)",
+        &host.path,
+        &sweep_args("resume-profile", &["--request-spacing-ms", "250"]),
+    );
+    let swept = sweep(&run1, "resume-profile");
+    assert_eq!(swept["outcome"], "throttled", "{run1}");
+    assert_eq!(swept["deferredCount"], 3, "{run1}");
+    assert_eq!(swept["syncedCount"], 2, "{run1}");
+    assert_eq!(swept["failedCount"], 0, "{run1}");
+    let retry_not_before = swept["retryNotBefore"].as_str().expect("retryNotBefore").to_string();
+    assert_eq!(
+        throttled_until(&device, "chatgpt", "resume-profile").as_deref(),
+        Some(retry_not_before.as_str())
+    );
+    let requests = host.requests();
+    assert_eq!(requests.len(), 1, "no chunk may follow a throttle stop");
+    assert_eq!(
+        requests[0]["skipSessionIds"],
+        serde_json::json!([]),
+        "{:?}",
+        requests
+    );
+    assert_eq!(requests[0]["requestSpacingMs"], 250);
+    assert_eq!(requests[0]["throttledEarlier"], false);
+    assert_eq!(captured_ids(&device, "chatgpt"), ["conv-0001", "conv-0002"]);
+
+    // --- Run 2, inside the window: reported throttled, no host started.
+    let starts_before = host.starts();
+    host.script(&[]);
+    let run2 = device.run_json_with_host(
+        &mut log,
+        "run 2 (inside the window)",
+        &host.path,
+        &sweep_args("resume-profile", &[]),
+    );
+    let waiting = sweep(&run2, "resume-profile");
+    assert_eq!(waiting["outcome"], "throttled", "{run2}");
+    assert_eq!(
+        waiting["retryNotBefore"],
+        retry_not_before.as_str(),
+        "{run2}"
+    );
+    assert_eq!(waiting["deferredCount"], 3, "{run2}");
+    assert_eq!(
+        host.starts(),
+        starts_before,
+        "a sweep inside its throttle window starts no host"
+    );
+
+    // --- Run 3, after the window: only the captured conversations are skipped.
+    let window_end = chrono::DateTime::parse_from_rfc3339(&retry_not_before)
+        .expect("retryNotBefore is RFC 3339")
+        .with_timezone(&Utc);
+    while Utc::now() <= window_end {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    host.script(&[
+        backfill_result(
+            &all,
+            vec![
+                backfill_thread("chatgpt", "conv-0003", "answer three", true),
+                backfill_thread("chatgpt", "conv-0004", "answer four", true),
+                backfill_thread("chatgpt", "conv-0005", "answer five", true),
+                backfill_thread("chatgpt", "conv-0006", "captured answer", true),
+            ],
+        ),
+        backfill_result(&all, vec![]),
+    ]);
+    let run3 = device.run_json_with_host(
+        &mut log,
+        "run 3 (resumed)",
+        &host.path,
+        &sweep_args("resume-profile", &[]),
+    );
+    assert_eq!(sweep(&run3, "resume-profile")["outcome"], "ok", "{run3}");
+    assert_eq!(
+        sweep(&run3, "resume-profile")["retryNotBefore"],
+        Value::Null,
+        "{run3}"
+    );
+    let requests = host.requests();
+    assert_eq!(
+        requests[0]["skipSessionIds"],
+        serde_json::json!(["conv-0001", "conv-0002"]),
+        "the skip set is the captured conversations, without the page-scraped conv-0006"
+    );
+    assert_eq!(captured_ids(&device, "chatgpt"), all);
+    assert_eq!(throttled_until(&device, "chatgpt", "resume-profile"), None);
+
+    // --- Run 4: --force sends an empty skip set.
+    host.script(&[backfill_result(&all, vec![])]);
+    device.run_json_with_host(
+        &mut log,
+        "run 4 (--force)",
+        &host.path,
+        &sweep_args("resume-profile", &["--force"]),
+    );
+    assert_eq!(host.requests()[0]["skipSessionIds"], serde_json::json!([]));
+
+    // --- Negative control: a sweep never throttled records no window, and
+    // the next run starts at once.
+    for attempt in ["calm run 1", "calm run 2"] {
+        host.script(&[backfill_result(&["conv-calm-0001"], vec![])]);
+        let starts = host.starts();
+        let calm = device.run_json_with_host(
+            &mut log,
+            attempt,
+            &host.path,
+            &sweep_args("calm-profile", &[]),
+        );
+        assert_eq!(sweep(&calm, "calm-profile")["outcome"], "ok", "{calm}");
+        assert_eq!(host.starts(), starts + 1, "{attempt} must start the host");
+        assert_eq!(throttled_until(&device, "chatgpt", "calm-profile"), None);
+    }
+
+    // --- A 429 in one chunk makes the next chunk send `throttledEarlier`.
+    let mut refused = backfill_result(
+        &["conv-e-0001", "conv-e-0002"],
+        vec![backfill_thread(
+            "chatgpt",
+            "conv-e-0001",
+            "early answer",
+            true,
+        )],
+    );
+    refused["failures"] =
+        serde_json::json!([{ "id": "conv-e-0002", "status": 429, "error": "HTTP 429" }]);
+    host.script(&[
+        refused,
+        backfill_result(&["conv-e-0001", "conv-e-0002"], vec![]),
+    ]);
+    let early = device.run_json_with_host(
+        &mut log,
+        "throttledEarlier",
+        &host.path,
+        &sweep_args("early-429-profile", &[]),
+    );
+    assert_eq!(
+        sweep(&early, "early-429-profile")["outcome"],
+        "throttled",
+        "{early}"
+    );
+    let flags: Vec<Value> = host.requests().iter().map(|r| r["throttledEarlier"].clone()).collect();
+    assert_eq!(flags, [Value::Bool(false), Value::Bool(true)]);
+}
+
+/// A page-scraped fallback is `partial` with its count, never `ok`, and its
+/// copy never replaces a captured row.
+#[test]
+fn backfill_reports_page_scraped_fallback_as_partial() {
+    let mut log = FailureLog::new(SUITE, "backfill_reports_page_scraped_fallback_as_partial");
+    let device = Device::new();
+    for profile in ["page-profile", "gemini-profile", "captured-profile"] {
+        device.write_profile(profile, &google_session(Utc::now().timestamp() - 60));
+    }
+    let host = ScriptedHost::new(&device);
+    let args = |service: &'static str, profile: &'static str| {
+        vec![
+            "--service",
+            service,
+            "--browser-profile",
+            profile,
+            "--request-spacing-ms",
+            "0",
+        ]
+    };
+    let json_args = |service, profile| {
+        let mut all = args(service, profile);
+        all.push("--json");
+        all
+    };
+
+    // --- conv-0101 is captured first.
+    host.script(&[
+        backfill_result(
+            &["conv-0101"],
+            vec![backfill_thread(
+                "chatgpt",
+                "conv-0101",
+                "captured answer",
+                true,
+            )],
+        ),
+        backfill_result(&["conv-0101"], vec![]),
+    ]);
+    device.run_json_with_host(
+        &mut log,
+        "capture conv-0101",
+        &host.path,
+        &json_args("chatgpt", "page-profile"),
+    );
+    let blobs_sql = "SELECT encrypted_payload_blob, encrypted_source_blob, content_hash \
+                     FROM chat_sessions WHERE provider_conversation_id = 'conv-0101'";
+    let before = store_rows(&device, blobs_sql);
+    assert_eq!(before.len(), 1);
+    assert!(
+        before[0][1].is_some(),
+        "conv-0101 must have a source capture"
+    );
+
+    // --- A sweep listed from the page, with three scraped threads.
+    let page_sweep = || {
+        let mut scraped = backfill_result(
+            &["conv-0101", "conv-0102", "conv-0103"],
+            vec![
+                backfill_thread("chatgpt", "conv-0101", "scraped over a capture", false),
+                backfill_thread("chatgpt", "conv-0102", "scraped two", false),
+                backfill_thread("chatgpt", "conv-0103", "scraped three", false),
+            ],
+        );
+        scraped["listingSource"] = Value::from("page");
+        let mut done = backfill_result(&["conv-0101", "conv-0102", "conv-0103"], vec![]);
+        done["listingSource"] = Value::from("page");
+        host.script(&[scraped, done]);
+    };
+    page_sweep();
+    let report = device.run_json_with_host(
+        &mut log,
+        "page sweep",
+        &host.path,
+        &json_args("chatgpt", "page-profile"),
+    );
+    let page = sweep(&report, "page-profile");
+    assert_eq!(page["outcome"], "partial", "{report}");
+    assert_eq!(page["scrapedCount"], 2, "{report}");
+    assert_eq!(page["keptCapturedCount"], 1, "{report}");
+    assert_eq!(page["syncedCount"], 2, "{report}");
+    assert_eq!(page["listingSource"], "page", "{report}");
+    assert_eq!(page["failedCount"], 0, "{report}");
+
+    // The captured row is untouched, byte for byte (an overwrite reseals it
+    // under a fresh nonce), and still reads back with its own turns.
+    assert_eq!(store_rows(&device, blobs_sql), before);
+    let shown = device.run_json(
+        &mut log,
+        "show conv-0101",
+        &[
+            "chat-history",
+            "show",
+            "chatgpt:page-profile:conv-0101",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        shown["payload"]["turns"][1]["content"], "captured answer",
+        "{shown}"
+    );
+    let scraped_rows = store_rows(
+        &device,
+        "SELECT provider_conversation_id, encrypted_source_blob FROM chat_sessions \
+         WHERE provider_conversation_id IN ('conv-0102', 'conv-0103') ORDER BY 1",
+    );
+    assert_eq!(scraped_rows.len(), 2);
+    assert!(
+        scraped_rows.iter().all(|row| row[1].is_none()),
+        "scraped rows carry no capture"
+    );
+
+    // Text mode says so on the sweep line.
+    page_sweep();
+    let text = device.backfill(
+        &mut log,
+        "page sweep (text)",
+        &host.path,
+        &args("chatgpt", "page-profile"),
+    );
+    assert!(
+        text.status.success(),
+        "page sweep (text) failed (see the test log)"
+    );
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("chatgpt/page-profile: partial (") && stdout.contains("scraped=2"),
+        "the text line must report the scraped count (see the test log)"
+    );
+
+    // --- An API listing with one Gemini-style thread read from the page.
+    let mut gemini = backfill_result(
+        &["c-gem-0001"],
+        vec![backfill_thread(
+            "gemini",
+            "c-gem-0001",
+            "rendered page answer",
+            false,
+        )],
+    );
+    gemini["provider"] = Value::from("gemini");
+    host.script(&[gemini, backfill_result(&["c-gem-0001"], vec![])]);
+    let report = device.run_json_with_host(
+        &mut log,
+        "gemini sweep",
+        &host.path,
+        &json_args("gemini", "gemini-profile"),
+    );
+    let gem = sweep(&report, "gemini-profile");
+    assert_eq!(gem["outcome"], "partial", "{report}");
+    assert_eq!(gem["scrapedCount"], 1, "{report}");
+    assert_eq!(gem["listingSource"], "api", "{report}");
+
+    // --- Negative control: every thread captured is `ok` with nothing scraped.
+    host.script(&[
+        backfill_result(
+            &["conv-0201", "conv-0202"],
+            vec![
+                backfill_thread("chatgpt", "conv-0201", "one", true),
+                backfill_thread("chatgpt", "conv-0202", "two", true),
+            ],
+        ),
+        backfill_result(&["conv-0201", "conv-0202"], vec![]),
+    ]);
+    let report = device.run_json_with_host(
+        &mut log,
+        "captured sweep",
+        &host.path,
+        &json_args("chatgpt", "captured-profile"),
+    );
+    let ok = sweep(&report, "captured-profile");
+    assert_eq!(ok["outcome"], "ok", "{report}");
+    assert_eq!(ok["scrapedCount"], 0, "{report}");
+    assert_eq!(ok["keptCapturedCount"], 0, "{report}");
+    assert_eq!(ok["listingSource"], "api", "{report}");
 }

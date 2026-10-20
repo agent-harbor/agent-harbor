@@ -87,6 +87,17 @@ pub struct ChatHistoryBackfillArgs {
     #[arg(long)]
     pub force: bool,
 
+    /// Least time in milliseconds between the starts of two requests to the
+    /// provider (default: `[ask] backfill-request-spacing-ms`, else 2000; `0`
+    /// turns the spacing off).
+    #[arg(long, value_name = "MS")]
+    pub request_spacing_ms: Option<u64>,
+
+    /// Sweep a `(service, profile)` even while its last throttle window
+    /// (`Retry-After`) is still open.
+    #[arg(long)]
+    pub ignore_throttle: bool,
+
     /// Per-(service, profile) browser automation timeout in seconds.
     #[arg(long, default_value_t = 240, value_name = "SECONDS")]
     pub timeout: u64,
@@ -241,9 +252,10 @@ pub enum SweepOutcome {
     Ok,
     /// The profile is not signed in to the provider.
     NotAuthenticated,
-    /// Rate limiting refused some reads.
+    /// Rate limiting refused some reads, or stopped the sweep (§6.6).
     Throttled,
-    /// Some listed conversations could not be read for another reason.
+    /// Some listed conversations could not be read for another reason, or
+    /// were stored page-scraped (without a source capture).
     Partial,
     /// The sweep failed for another reason.
     Error,
@@ -313,24 +325,89 @@ struct SweepTotals {
     failures: BTreeMap<String, cloud_coding::BackfillFailure>,
     /// The failure that ended the sweep, if any.
     failure: Option<SweepFailure>,
+    /// Page-scraped conversations stored (no source capture).
+    scraped: usize,
+    /// `page` once any chunk listed from the page, else the hosts' answer.
+    listing_source: Option<String>,
+    /// Listed conversations the last chunk left unread because it stopped early.
+    deferred: Vec<String>,
+    /// The throttle stop that ended the sweep, and when it was received.
+    throttle_stop: Option<(cloud_coding::BackfillThrottleStop, DateTime<Utc>)>,
+    /// A chunk saw an HTTP 429, so later chunks treat a 403 as a stop.
+    saw_429: bool,
+}
+
+/// What besides failures decides a sweep's outcome (§6.6).
+#[derive(Debug, Default, Clone, Copy)]
+struct OutcomeSignals {
+    /// The host stopped reading the account as throttled.
+    throttle_stopped: bool,
+    /// Page-scraped conversations stored.
+    scraped: usize,
+    /// The listing came from the page, not the endpoint.
+    page_listing: bool,
+    /// Listed conversations left unread without a throttle stop.
+    deferred: usize,
 }
 
 /// The outcome of a sweep that ended with `failure` (if any) and left
-/// `failures` unread, with the failed and throttled counts.
+/// `failures` unread, with the failed and throttled counts. The precedence
+/// is `error` / `not-authenticated` (whichever ended the sweep), then
+/// `throttled`, `partial`, `ok` (§6.6 "Page-scraped fallback is `partial`").
 fn final_sweep_outcome<'a>(
     failure: Option<SweepOutcome>,
     failures: impl IntoIterator<Item = &'a cloud_coding::BackfillFailure>,
+    signals: OutcomeSignals,
 ) -> (SweepOutcome, usize, usize) {
     let failures: Vec<&cloud_coding::BackfillFailure> = failures.into_iter().collect();
-    let saw_429 = failures.iter().any(|f| f.status == 429);
+    // A throttle stop means rate limiting was in play, so its 403 counts too.
+    let saw_429 = signals.throttle_stopped || failures.iter().any(|f| f.status == 429);
     let throttled = failures.iter().filter(|f| f.is_throttled(saw_429)).count();
+    let degraded =
+        !failures.is_empty() || signals.scraped > 0 || signals.page_listing || signals.deferred > 0;
     let outcome = match failure {
         Some(outcome) => outcome,
-        None if throttled > 0 => SweepOutcome::Throttled,
-        None if !failures.is_empty() => SweepOutcome::Partial,
+        None if signals.throttle_stopped || throttled > 0 => SweepOutcome::Throttled,
+        None if degraded => SweepOutcome::Partial,
         None => SweepOutcome::Ok,
     };
     (outcome, failures.len(), throttled)
+}
+
+/// Throttle window after a stop without `Retry-After` (§6.6 "Pacing").
+const THROTTLE_WINDOW_WITHOUT_RETRY_AFTER_SECS: u64 = 900;
+
+/// The earliest time to sweep the account again after `stop`, received at `at`.
+fn retry_not_before(stop: &cloud_coding::BackfillThrottleStop, at: DateTime<Utc>) -> DateTime<Utc> {
+    // `Retry-After` comes from the provider: an absurd value is clamped to
+    // a window that is still a valid RFC 3339 time, instead of overflowing.
+    let secs = stop
+        .retry_after_secs
+        .unwrap_or(THROTTLE_WINDOW_WITHOUT_RETRY_AFTER_SECS)
+        .min(MAX_THROTTLE_WINDOW_SECS);
+    i64::try_from(secs)
+        .ok()
+        .and_then(chrono::Duration::try_seconds)
+        .and_then(|window| at.checked_add_signed(window))
+        .unwrap_or(at)
+}
+
+/// Longest throttle window recorded (366 days), whatever `Retry-After` says.
+const MAX_THROTTLE_WINDOW_SECS: u64 = 366 * 24 * 60 * 60;
+
+/// RFC 3339 with whole seconds, as the report and the store spell times.
+fn rfc3339_secs(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The throttle window of `state` that is still open at `now`, if any.
+fn open_throttle_window(
+    state: &ah_local_db::chat_history::BackfillSweepState,
+    now: DateTime<Utc>,
+) -> Option<String> {
+    let until = state.throttled_until.as_deref()?;
+    let parsed = DateTime::parse_from_rfc3339(until).ok()?.with_timezone(&Utc);
+    (parsed > now).then(|| until.to_string())
 }
 
 /// One `(provider, profile)` sweep in the backfill report.
@@ -350,6 +427,16 @@ pub struct ProfileSweepReport {
     pub failed_count: usize,
     /// How many of `failed_count` rate limiting refused.
     pub throttled_count: usize,
+    /// Listed conversations left for the next run (§6.6).
+    pub deferred_count: usize,
+    /// Page-scraped conversations stored (no source capture).
+    pub scraped_count: usize,
+    /// Page-scraped copies not stored over a source-captured row.
+    pub kept_captured_count: usize,
+    /// `api`, or `page` when the conversations were listed from the page.
+    pub listing_source: Option<String>,
+    /// For `throttled`: the earliest time to sweep the account again (RFC 3339).
+    pub retry_not_before: Option<String>,
     pub error: Option<String>,
     /// The JSON-RPC code of `error`, when the automation host answered with one.
     pub error_code: Option<i32>,
@@ -360,18 +447,53 @@ pub struct ProfileSweepReport {
 }
 
 impl ProfileSweepReport {
+    /// The report of a sweep that never started: `no-cookies`, or a
+    /// `throttled` sweep whose throttle window is still open.
+    fn not_started(
+        provider: &str,
+        profile_name: &str,
+        account_email: Option<String>,
+        outcome: SweepOutcome,
+    ) -> Self {
+        Self {
+            provider: provider.to_string(),
+            profile_name: profile_name.to_string(),
+            account_email,
+            outcome,
+            status: outcome,
+            discovered_count: 0,
+            synced_count: 0,
+            skipped_existing_count: 0,
+            failed_count: 0,
+            throttled_count: 0,
+            deferred_count: 0,
+            scraped_count: 0,
+            kept_captured_count: 0,
+            listing_source: None,
+            retry_not_before: None,
+            error: None,
+            error_code: None,
+            staleness: None,
+        }
+    }
+
     /// One line of the text report.
     fn text_line(&self) -> String {
         let mut line = format!(
-            "  {}/{}: {} (discovered={} synced={} failed={})",
+            "  {}/{}: {} (discovered={} synced={} failed={} deferred={} scraped={})",
             self.provider,
             self.profile_name,
             self.outcome.as_str(),
             self.discovered_count,
             self.synced_count,
-            self.failed_count
+            self.failed_count,
+            self.deferred_count,
+            self.scraped_count
         );
-        if let Some(staleness) = &self.staleness {
+        if let Some(retry_not_before) = &self.retry_not_before {
+            line.push_str(" - throttled; retry after ");
+            line.push_str(retry_not_before);
+        } else if let Some(staleness) = &self.staleness {
             line.push_str(" - ");
             line.push_str(&staleness.summary());
         } else if let Some(error) = &self.error {
@@ -921,6 +1043,13 @@ pub async fn execute_backfill(
         }
     }
     let is_multi_sweep = services.len() > 1 || profiles.len() > 1;
+    let request_spacing_ms = config
+        .config
+        .ask()
+        .cloned()
+        .unwrap_or_default()
+        .backfill_request_spacing_ms_or_default(args.request_spacing_ms)
+        .map_err(anyhow::Error::msg)?;
 
     let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
         .await
@@ -948,32 +1077,70 @@ pub async fn execute_backfill(
             // Fast pre-check when sweeping multiple profiles/services: if the profile
             // directory has no cookies for this provider at all, skip spawning Electron.
             if is_multi_sweep && !profile_has_provider_cookies(profile_path, &provider) {
-                reports.push(ProfileSweepReport {
-                    provider: provider.clone(),
-                    profile_name: profile_name.clone(),
-                    account_email: metadata_email,
-                    outcome: SweepOutcome::NoCookies,
-                    status: SweepOutcome::NoCookies,
-                    discovered_count: 0,
-                    synced_count: 0,
-                    skipped_existing_count: 0,
-                    failed_count: 0,
-                    throttled_count: 0,
-                    error: None,
-                    error_code: None,
-                    staleness: None,
-                });
+                reports.push(ProfileSweepReport::not_started(
+                    &provider,
+                    profile_name,
+                    metadata_email,
+                    SweepOutcome::NoCookies,
+                ));
                 continue;
             }
 
+            // A sweep whose last throttle window is still open is not
+            // started: no browser, and the stored state stays as it is
+            // (§6.6 "Throttle window").
+            let previous_state = store
+                .get_backfill_sweep_state(&provider, profile_name)
+                .await
+                .unwrap_or_default();
+            let open_window = if args.ignore_throttle {
+                None
+            } else {
+                open_throttle_window(&previous_state, Utc::now())
+            };
+            if let Some(until) = open_window {
+                if !args.json {
+                    eprintln!(
+                        "[chat-history] Not sweeping provider={provider} profile={profile_name}: throttled until {until} (--ignore-throttle sweeps anyway)"
+                    );
+                }
+                let mut report = ProfileSweepReport::not_started(
+                    &provider,
+                    profile_name,
+                    metadata_email,
+                    SweepOutcome::Throttled,
+                );
+                report.deferred_count =
+                    usize::try_from(previous_state.deferred_count).unwrap_or(usize::MAX);
+                report.retry_not_before = Some(until);
+                reports.push(report);
+                continue;
+            }
+
+            // A resumed sweep skips what is already captured: every stored
+            // conversation of this provider with a source capture. A
+            // page-scraped row is read again, so its capture replaces it.
             let skip_ids: Vec<String> = if args.force {
                 Vec::new()
             } else {
-                existing_sessions
-                    .iter()
-                    .filter(|s| s.provider == provider && s.turn_count > 0)
-                    .filter_map(|s| s.provider_conversation_id.clone())
-                    .collect()
+                match store.captured_conversation_ids(&provider).await {
+                    Ok(ids) => ids,
+                    Err(err) => {
+                        // Never fall back to an empty skip set: that would
+                        // read the whole account again.
+                        let mut report = ProfileSweepReport::not_started(
+                            &provider,
+                            profile_name,
+                            metadata_email,
+                            SweepOutcome::Error,
+                        );
+                        report.error = Some(format!(
+                            "Failed to read the captured conversations: {err:#}"
+                        ));
+                        reports.push(report);
+                        continue;
+                    }
+                }
             };
 
             if !args.json {
@@ -1003,6 +1170,10 @@ pub async fn execute_backfill(
                 let skip_ids_cloned = skip.clone();
                 let limit = Some(chunk_limit as u64);
                 let timeout = args.timeout;
+                let pacing = cloud_coding::BackfillPacing {
+                    request_spacing_ms,
+                    throttled_earlier: sweep.saw_429,
+                };
 
                 let rpc_outcome = tokio::task::spawn_blocking(move || -> Result<_> {
                     let display_session = DisplaySession::ensure()?;
@@ -1011,6 +1182,7 @@ pub async fn execute_backfill(
                         &profile_path_cloned,
                         limit,
                         &skip_ids_cloned,
+                        pacing,
                         timeout,
                         &display_session,
                     )
@@ -1105,6 +1277,7 @@ pub async fn execute_backfill(
                                 },
                             };
 
+                            let scraped = req.source.is_none();
                             if let Err(err) = store.upsert_session(&req).await {
                                 // A store failure ends the sweep as `error`; the
                                 // report is still printed.
@@ -1120,6 +1293,9 @@ pub async fn execute_backfill(
                                 break 'chunks;
                             }
                             synced_in_batch += 1;
+                            if scraped {
+                                sweep.scraped += 1;
+                            }
                         }
 
                         // Update durable backfill cursor in `chat_backfill_cursors`.
@@ -1166,12 +1342,26 @@ pub async fn execute_backfill(
                         }
                         skip.extend(resp.threads.iter().map(|t| t.id.clone()));
                         skip.extend(resp.failures.iter().map(|f| f.id.clone()));
+                        sweep.saw_429 |= resp.failures.iter().any(|f| f.status == 429)
+                            || resp.throttle_stop.is_some_and(|s| s.status == 429);
+                        if let Some(source) = &resp.listing_source {
+                            if sweep.listing_source.as_deref() != Some("page") {
+                                sweep.listing_source = Some(source.clone());
+                            }
+                        }
+                        sweep.deferred = resp.deferred.clone();
 
                         if !args.json {
                             eprintln!(
                                 "[chat-history]   -> chunk ok: discovered={} synced={} (sweep total {})",
                                 discovered_count, synced_in_batch, sweep.synced
                             );
+                        }
+                        // A throttle stop ends the sweep: no further chunk is
+                        // requested, and the next run continues after the window.
+                        if let Some(stop) = resp.throttle_stop {
+                            sweep.throttle_stop = Some((stop, Utc::now()));
+                            break;
                         }
                         // A chunk that returns nothing new means every remaining
                         // conversation is stored, skipped or failing to fetch.
@@ -1209,20 +1399,34 @@ pub async fn execute_backfill(
             // Update durable backfill cursor accounting and the sweep report.
             total_synced += sweep.synced;
             total_discovered += sweep.discovered;
+            let deferred_count = sweep.deferred.len();
             let (outcome, failed_count, throttled_count) = final_sweep_outcome(
                 sweep.failure.as_ref().map(|f| f.outcome),
                 sweep.failures.values(),
+                OutcomeSignals {
+                    throttle_stopped: sweep.throttle_stop.is_some(),
+                    scraped: sweep.scraped,
+                    page_listing: sweep.listing_source.as_deref() == Some("page"),
+                    deferred: deferred_count,
+                },
             );
-            let skipped_count =
-                sweep.discovered.saturating_sub(sweep.extracted).saturating_sub(failed_count);
+            let retry_not_before =
+                sweep.throttle_stop.as_ref().map(|(stop, at)| retry_not_before(stop, *at));
+            let skipped_count = sweep
+                .discovered
+                .saturating_sub(sweep.extracted)
+                .saturating_sub(failed_count)
+                .saturating_sub(deferred_count);
             if !args.json && sweep.failure.is_none() {
                 eprintln!(
-                    "[chat-history]   -> {}: discovered={} newly_synced={} skipped_existing={} failed={}{}",
+                    "[chat-history]   -> {}: discovered={} newly_synced={} skipped_existing={} failed={} deferred={} scraped={}{}{}",
                     outcome.as_str(),
                     sweep.discovered,
                     sweep.synced,
                     skipped_count,
                     failed_count,
+                    deferred_count,
+                    sweep.scraped,
                     if sweep.kept_captured > 0 {
                         format!(
                             " kept_captured={} (page-scraped copies not stored over API captures)",
@@ -1230,8 +1434,30 @@ pub async fn execute_backfill(
                         )
                     } else {
                         String::new()
-                    }
+                    },
+                    retry_not_before
+                        .map(|at| format!(" (retry after {})", rfc3339_secs(at)))
+                        .unwrap_or_default()
                 );
+            }
+            // The sweep ran, so its state replaces the previous one: a throttle
+            // stop opens a window, `ok` and `partial` close it, and a sweep that
+            // failed for another reason leaves the window as it was.
+            let throttled_until = match outcome {
+                SweepOutcome::Error | SweepOutcome::NotAuthenticated => {
+                    previous_state.throttled_until.clone()
+                }
+                _ => retry_not_before.map(rfc3339_secs),
+            };
+            let sweep_state = ah_local_db::chat_history::BackfillSweepState {
+                throttled_until,
+                last_outcome: Some(outcome.as_str().to_string()),
+                deferred_count: deferred_count as u64,
+            };
+            if let Err(err) =
+                store.record_backfill_sweep_outcome(&provider, profile_name, &sweep_state).await
+            {
+                tracing::warn!(error = %err, provider = %provider, profile = %profile_name, "could not record the backfill sweep outcome");
             }
             let staleness = if outcome == SweepOutcome::NotAuthenticated {
                 let staleness = staleness_probe.assess(profile_name, profile_path, &provider).await;
@@ -1257,6 +1483,11 @@ pub async fn execute_backfill(
                 skipped_existing_count: skipped_count,
                 failed_count,
                 throttled_count,
+                deferred_count,
+                scraped_count: sweep.scraped,
+                kept_captured_count: sweep.kept_captured,
+                listing_source: sweep.listing_source,
+                retry_not_before: retry_not_before.map(rfc3339_secs),
                 error,
                 error_code,
                 staleness,
@@ -1670,6 +1901,7 @@ mod tests {
             id: id.to_string(),
             status,
             error: None,
+            account_context: None,
         }
     }
 
@@ -1678,20 +1910,36 @@ mod tests {
     /// (a 403 counts once a 429 was seen), and an ending failure wins.
     #[test]
     fn final_sweep_outcome_from_failures() {
-        assert_eq!(final_sweep_outcome(None, &[]), (SweepOutcome::Ok, 0, 0));
         assert_eq!(
-            final_sweep_outcome(None, &[failure("a", 500), failure("b", 403)]),
+            final_sweep_outcome(None, &[], OutcomeSignals::default()),
+            (SweepOutcome::Ok, 0, 0)
+        );
+        assert_eq!(
+            final_sweep_outcome(
+                None,
+                &[failure("a", 500), failure("b", 403)],
+                OutcomeSignals::default()
+            ),
             (SweepOutcome::Partial, 2, 0)
         );
         assert_eq!(
             final_sweep_outcome(
                 None,
-                &[failure("a", 429), failure("b", 403), failure("c", 0)]
+                &[failure("a", 429), failure("b", 403), failure("c", 0)],
+                OutcomeSignals::default()
             ),
             (SweepOutcome::Throttled, 3, 2)
         );
         assert_eq!(
-            final_sweep_outcome(Some(SweepOutcome::NotAuthenticated), &[]),
+            final_sweep_outcome(
+                Some(SweepOutcome::NotAuthenticated),
+                &[],
+                OutcomeSignals {
+                    throttle_stopped: true,
+                    scraped: 1,
+                    ..OutcomeSignals::default()
+                }
+            ),
             (SweepOutcome::NotAuthenticated, 0, 0)
         );
         assert_eq!(
@@ -1699,6 +1947,91 @@ mod tests {
             serde_json::json!("not-authenticated")
         );
         assert_eq!(SweepOutcome::NotAuthenticated.as_str(), "not-authenticated");
+    }
+
+    /// HBR3 (§6.6): a stored page-scraped conversation, a listing from the
+    /// page, or conversations left unread make a sweep with no failure
+    /// `partial`; a throttle stop makes it `throttled` even with no failure
+    /// (and its 403 counts as throttled), and `throttled` beats `partial`.
+    #[test]
+    fn final_sweep_outcome_reports_degraded_and_stopped_sweeps() {
+        let only = |signals| final_sweep_outcome(None, &[], signals);
+        let scraped = OutcomeSignals {
+            scraped: 2,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(scraped), (SweepOutcome::Partial, 0, 0));
+        let page = OutcomeSignals {
+            page_listing: true,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(page), (SweepOutcome::Partial, 0, 0));
+        let deferred = OutcomeSignals {
+            deferred: 3,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(deferred), (SweepOutcome::Partial, 0, 0));
+        let stopped = OutcomeSignals {
+            throttle_stopped: true,
+            scraped: 1,
+            deferred: 3,
+            ..OutcomeSignals::default()
+        };
+        assert_eq!(only(stopped), (SweepOutcome::Throttled, 0, 0));
+        assert_eq!(
+            final_sweep_outcome(None, &[failure("a", 403)], stopped),
+            (SweepOutcome::Throttled, 1, 1)
+        );
+        assert_eq!(
+            final_sweep_outcome(Some(SweepOutcome::Error), &[failure("a", 429)], stopped),
+            (SweepOutcome::Error, 1, 1)
+        );
+    }
+
+    /// A stop's window is its `Retry-After`, or 900 s without one, and only a
+    /// window still in the future keeps a sweep from starting.
+    #[test]
+    fn throttle_windows() {
+        let at = DateTime::parse_from_rfc3339("2026-10-20T08:00:00Z")
+            .expect("valid time")
+            .with_timezone(&Utc);
+        let stop = |retry_after_secs| cloud_coding::BackfillThrottleStop {
+            status: 429,
+            retry_after_secs,
+        };
+        assert_eq!(
+            rfc3339_secs(retry_not_before(&stop(Some(2)), at)),
+            "2026-10-20T08:00:02Z"
+        );
+        assert_eq!(
+            rfc3339_secs(retry_not_before(&stop(None), at)),
+            "2026-10-20T08:15:00Z"
+        );
+        // An absurd `Retry-After` is clamped to 366 days, not overflowed.
+        assert_eq!(
+            rfc3339_secs(retry_not_before(&stop(Some(u64::MAX)), at)),
+            "2027-10-21T08:00:00Z"
+        );
+        let state = |until: &str| ah_local_db::chat_history::BackfillSweepState {
+            throttled_until: Some(until.to_string()),
+            ..ah_local_db::chat_history::BackfillSweepState::default()
+        };
+        assert_eq!(
+            open_throttle_window(&state("2026-10-20T08:00:01Z"), at),
+            Some("2026-10-20T08:00:01Z".to_string())
+        );
+        assert_eq!(
+            open_throttle_window(&state("2026-10-20T08:00:00Z"), at),
+            None
+        );
+        assert_eq!(open_throttle_window(&state("not a time"), at), None);
+        assert_eq!(
+            open_throttle_window(
+                &ah_local_db::chat_history::BackfillSweepState::default(),
+                at
+            ),
+            None
+        );
     }
 
     fn thread(
