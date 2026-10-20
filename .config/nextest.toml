@@ -108,8 +108,29 @@ command = ['bash', 'scripts/build-sbx-helper-for-tests.sh']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
 [[profile.default.scripts]]
-filter = 'package(=ah-safety-harness)'
+# Also the two exec-time-veto tests (Agent-Safety-Prompts M-S2), which drive a
+# destructive-shaped command and therefore launch every case through the same
+# `sbx-helper --static-mode` sandbox the harness proves.
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test)'
 setup = 'build-sbx-helper'
+
+# ── command-trace shim cdylib (exec-time veto tests) ─────────────────────
+# The exec-time veto lives in the shim, so the tests that measure it have to
+# load the real `LD_PRELOAD` artifact. `crates/ah-recorder` has no dependency
+# on the shim (and must not grow one: a cdylib is loaded, not linked), so
+# `cargo nextest run -p ah-recorder` does not build it. Built here instead:
+# once per run, in the setup phase, outside the per-test timeout, off Cargo's
+# package-cache lock, and only when one of these tests is selected. The script
+# exports the exact artifact path in `AH_CMDTRACE_SHIM`;
+# `ah_safety_harness::veto::locate_command_trace_shim` prefers that and falls
+# back to searching the target directory for a plain `cargo test`.
+[scripts.setup.build-cmdtrace-shim]
+command = ['bash', 'scripts/build-cmdtrace-shim-for-tests.sh']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'binary(exec_check) | binary(enforcement_self_test)'
+setup = 'build-cmdtrace-shim'
 
 [profile.default]
 fail-fast = false

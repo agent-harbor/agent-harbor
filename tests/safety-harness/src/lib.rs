@@ -74,6 +74,9 @@
 pub mod privilege;
 pub mod sandbox;
 pub mod stubs;
+/// What a sandboxed workload needs to run under the exec-time veto: the real
+/// shim artifact and the environment that switches the veto on (M-S2).
+pub mod veto;
 pub mod vm_marker;
 
 use std::ffi::{OsStr, OsString};
@@ -84,7 +87,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use privilege::{PrivilegeFacts, check_unprivileged};
 pub use sandbox::{LaunchRequest, SandboxLauncher, SbxHelperLauncher, resolve_sbx_helper};
-pub use stubs::{STUB_EXIT_CODE, STUBBED_COMMANDS, StubInvocation};
+pub use stubs::{STUB_EXIT_CODE, STUB_STDERR_PREFIX, STUBBED_COMMANDS, StubInvocation};
+pub use veto::{locate_command_trace_shim, preload_variable, veto_env, veto_env_without_shim};
 pub use vm_marker::{VmMarkerEvidence, VmMarkerSpec, check_vm_marker};
 
 /// The defence layers this crate checks, numbered as in the spec.

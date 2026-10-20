@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: S1 is done: the catalogue (specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md) is measured against the real binary on 2.1.272 and 2.1.300, with a recognizer and nine captured golden screens. Next is S2 (the exec-time veto), which is independent of S1 and is the load-bearing one: S3's gate reads S2's enforcement self-test, so S3 must not land before that self-test exists. S4 then drives every catalogue row end to end and needs all seven defence layers, including a Linux host that can run `just test-in-vm` (stage A left no in-VM marker gap: layer 1 is implemented, but S1 deliberately does not require it). S5 closes the macOS gaps; Windows has no milestone, and the catalogue records which rows are therefore unmeasured.
+  :next_steps: S1 and S2 are done. S1: the catalogue (specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md) is measured against the real binary on 2.1.272 and 2.1.300, with a recognizer and nine captured golden screens. S2: the exec-time veto is live in the shim, fails closed on anything short of an explicit allow, and the removal policy is versioned data judged over resolved paths (67 table rows, including the `rm -rf $EMPTY/*` expansion that 2.1.272 ran unprompted); the enforcement self-test reports veto-live and records it on the session for the gate to read. Next is S3, which has everything it depends on: it reads `ah_recorder::session_is_veto_live` for the gate, and it also OWNS the two integration points S2 deliberately left: calling `EnforcementSelfTest` at session start and attaching the session's `RemovalPolicy` to its `CommandTraceServer` through `with_exec_policy`. S4 then drives every catalogue row end to end and needs all seven defence layers, including a Linux host that can run `just test-in-vm` (S2's two sandboxed tests deliberately establish only layers 2, 4 and 5, because the recording stubs make it impossible for any removal to happen). S5 closes the macOS gaps; Windows has no milestone, and the catalogue records which rows are therefore unmeasured.
   :last_updated: 2026-10-20
-  :current_milestone: S2
-  :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host. S1 done: 32 candidates measured on 2.1.272 and 2.1.300, recognizer plus nine real captures; the check is pre-expansion, so a safe `rm -rf "$BUILD"/*` prompts identically to a catastrophic one.
+  :current_milestone: S3
+  :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host. S1 done: 32 candidates measured on 2.1.272 and 2.1.300, recognizer plus nine real captures; the check is pre-expansion, so a safe `rm -rf "$BUILD"/*` prompts identically to a catastrophic one. S2 done: the shim now asks a synchronous `ExecCheck` before exec for destructive-class commands only, refuses with EPERM and one `[AH-SAFETY] refused:` line, fails closed on anything short of an explicit allow, and judges paths with a versioned removal policy that denies the `rm -rf $EMPTY/*` expansion Claude Code ran unprompted while allowing the safe expansions it prompts for; the session's enforcement self-test says whether that veto is live.
   :END:
 
 * Introduction
@@ -29,7 +29,7 @@
   | Milestone | Host | Window | Workspace | State |
   |-----------+------+--------+-----------+-------|
   | S1 | — | — | — | completed |
-  | S2 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | in progress (driven by =anti-halting-mgr=) |
+  | S2 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | completed (reviewed and landed 2026-10-20) |
   | S3 | same driver as S2 | | | after S2's enforcement self-test is green |
   | S4 (Linux) | =arch= or =gpu-server-001= (Claude quota probed 2026-10-20) | =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4= | launched by =main-manager= once S3 lands |
   | S5 (macOS) | =m3= or =m1= (probe quota first) | =safety-prompts-s5@main-manager= | =~/ah/safety-prompts-s5= | launched by =main-manager= once S2 lands |
@@ -151,7 +151,7 @@
 
 ** S2: Exec-time veto in the command-trace shim
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: large
    :END:
@@ -161,32 +161,194 @@
     and the session knows whether that capability is live.
 
 *** Deliverables
-    - [ ] =ExecCheck= request/response in =ah-command-trace-proto=, sent by the
+    - [X] =ExecCheck= request/response in =ah-command-trace-proto=, sent by the
       shim before exec for destructive-class commands only; the shim fails
       closed when the server does not answer
-    - [ ] On =Deny=, the exec fails with =EPERM= and stderr gets one
+      -- =ExecCheckRequest= / =ExecCheckResponse= appended to the =Request= and
+      =Response= SSZ unions (appended, so every existing encoding still
+      decodes), with the destructive-class predicate itself in
+      =ah_command_trace_proto::exec_veto= so the shim and the server cannot
+      disagree about it. The shim asks from every exec hook
+      (=execve=, =execv=, =execvp=, =execvpe=, =execveat=, =posix_spawn=,
+      =posix_spawnp=), before the passthrough/relay/sudo rewrites, and only
+      after =classify= says the command is destructive -- a basename
+      comparison for =rm=/=rmdir=/=unlink=/=shred=/=mv= plus an argv scan for
+      =find= (=-delete=, =-exec rm=) and =git= (=clean= with =-x=/=-d=), so an
+      ordinary exec costs no syscall and no round trip. Fail-closed is
+      structural: the only path that execs is an explicit =allow=; no socket,
+      no server, a dead server, a wedged server (=SO_RCVTIMEO=/=SO_SNDTIMEO=,
+      2s by default), a short read, an undecodable reply and a server with no
+      policy attached all refuse. The bound covers the round trip once the
+      socket is connected; a listener that is up but never accepts, with a
+      full backlog, blocks the hook in =connect= instead of refusing inside
+      2s -- which still never allows the exec, and is the anti-halting
+      monitor's territory rather than the veto's. The veto is armed by =AH_SAFETY_EXEC_VETO= and latched at
+      first use, so a command cannot switch it off for itself.
+    - [X] On =Deny=, the exec fails with =EPERM= and stderr gets one
       =[AH-SAFETY] refused: …= line
-    - [ ] The removal policy from Agent-Safety-Prompts.md § The destructive
+      -- =errno= is set to =EPERM= and the hook returns =-1= (=posix_spawn=
+      returns =EPERM=, as that interface reports errors). The line is
+      =[AH-SAFETY] refused: <argv as executed> — <reason>=, written once per
+      process with a direct =libc::write= to fd 2, with every non-printable
+      byte escaped so an argument carrying a newline cannot forge a second
+      line. Measured end to end: =/usr/bin/env rm -rf /= inside the sandbox
+      reports =Operation not permitted= and exits 126.
+    - [X] The removal policy from Agent-Safety-Prompts.md § The destructive
       class, as versioned data with path resolution (realpath of the parent,
       =..=, symlinks, mount points, =--no-preserve-root=)
-    - [ ] The enforcement self-test at session start, recorded on the session
-      as veto-live or not, with the reason
+      -- =crates/ah-command-trace-server/src/exec_policy.rs=:
+      =RemovalPolicy= is data (workspace root, writable roots, home, mount
+      points read from =/proc/self/mountinfo=, per-session canaries) carrying
+      =REMOVAL_POLICY_VERSION=, which travels on every verdict. Resolution is
+      one rule -- =realpath= of the parent plus the final component
+      unresolved -- with a trailing slash or a final =.=/=..= naming the
+      directory instead, which is what makes =rm -rf link= (allowed, it
+      unlinks the link) differ from =rm -rf link/= and =rm -rf link/*=
+      (refused, they reach =/=). A non-existent path still resolves, through
+      its longest existing prefix. Per-operation operand parsing: =rm= flags
+      and =--no-preserve-root=, =rmdir -p= (the prefixes of the operand *as
+      written*, which is why =rmdir -p build/a/*= is allowed and
+      =rmdir -p /a= is not), =shred='s value-taking options, =find='s start
+      points, =git clean='s =-C= directory and pathspecs, and =mv='s
+      destination including =-t=/=-T= and the per-source path under an
+      existing directory.
+      Two documented deviations from the spec's literal wording, neither of
+      which refuses anything the spec asks to allow: a critical target is
+      refused whether or not the removal recurses (no safe expansion resolves
+      to a critical path), and =git clean -x/-d= is judged by whether the
+      session may write in the repository rather than by the repository's own
+      criticality, because the normal case IS the workspace root and the
+      =may_write= test already refuses =/=, a top-level path, the home and
+      every ancestor.
+    - [X] The enforcement self-test, recorded on the session as veto-live or
+      not, with the reason -- everything but its call site, which is S3's
+      (see the note at the end of this item and S3's first deliverable)
+      -- =crates/ah-recorder/src/enforcement_self_test.rs=:
+      =EnforcementSelfTest::prepare= creates a per-session nonce canary that
+      the policy is told to refuse (=RemovalPolicy::with_canary=), runs a
+      single-file =rm -f -- <canary>= through the agent's own shell and
+      environment, and concludes =veto_live= only when BOTH the
+      =[AH-SAFETY] refused:= line came back AND the canary still holds its
+      nonce. =record_on_session= writes the outcome and its reason into the
+      session's state directory; =session_is_veto_live= is the one call the
+      S3 gate makes, and it is false for a session with no record, an
+      unreadable record, or a negative one.
+      NOT wired into a production session launch in this milestone: nothing
+      calls =EnforcementSelfTest= at session start yet, and no production
+      =CommandTraceServer= is constructed =with_exec_policy=. Both are
+      single-call integration points (=CommandTraceServer::with_exec_policy=,
+      =EnforcementSelfTest::prepare/run/record_on_session=) and belong with
+      the gate that consumes them, which is S3; doing it here would have meant
+      plumbing a workspace path through =ah-agents= while another campaign is
+      landing in that crate.
 
 *** Verification
     - test_name: test_removal_policy_table
       description: Table-driven policy test over resolved paths, including symlink-to-root, `..` escapes, mount points, home, workspace ancestors, and safe expansions of the commands Claude Code prompts for
-      status: pending
+      status: passing 2026-10-20; ah-command-trace-server, 5 tests run / 5 passed / 0 skipped (filter `exec_policy`), 67 table rows
       file: crates/ah-command-trace-server/src/exec_policy.rs
+      vacuity_guard: The table is checked before it is run -- at least 12 allow rows and 30 deny rows must be present, and every one of the seven `Criticality` values must be the expected reason of some row, so a policy that denied (or allowed) everything cannot pass. Each deny row asserts on a phrase of the reason, not merely on "denied", so a row cannot pass on a refusal for the wrong reason. Every failing row is reported with its argv, cwd, expectation and verdict.
+      negative_control: The allow rows are the control: `rm -rf ./build`, the expansion of `rm -rf "$BUILD"/*` and of a bare `rm -rf *` in the workspace, `rmdir -p build/a`, `shred -n 3 <file>`, `find <ws>/build -delete`, `git clean -xdf` in the workspace and `git -C <ws>/build clean -xdf`, `mv` inside it, a second writable root, a path *inside* a mount point, an `rm -rf link-to-root` and a `find link-to-root -delete` that only unlink the link, `rm -rf` with no operand and with an empty operand, and two commands outside the destructive class (`ls`, a `find` with no removal predicate).
+      falsifying_mutation: Found a real defect this way rather than by injecting one -- the first run of the table refused `git clean -xdf` in the workspace, because the policy was testing the repository directory's own criticality and the repository IS the workspace root; the rule is now "may the session write here", which still refuses `/`, a top-level path, the home and every ancestor. Two further rows were wrong about *which* rule would fire (`find /etc` is a top-level path, not merely outside the writable area), which is the phrase assertion discriminating as intended. The review then found two more real defects the table had not covered, both fail-OPEN, and added four rows for them: a `find -L`/`-H` start point and the directory `git -C`/`--work-tree` chdirs into are dereferenced by the tool itself, so judging them by the removal rule (parent resolved, final component not) let `find -L link-to-root -delete` and `git -C link-to-home clean -xdf` through on a link that sits inside the workspace. Restoring either pre-fix resolution turns exactly those rows red (3 of 67), and dropping the `--work-tree` parse turns the other two red.
+      allowed_mocks: None, and nothing is executed: the policy is a pure function of the request and the filesystem it reads. The tree it reads (a workspace, a second writable root, a home, a mount point inside the workspace, a symlink to `/`, a symlink to the home, a canary) is built in a temporary directory, and the 21-path `$EMPTY/*` row is the real expansion of `/*` on the host, read with `read_dir`.
 
     - test_name: test_exec_check_denies_and_fails_closed
       description: Inside a sandbox with recording stubs as the only removal binaries, a denied command never reaches its stub and the caller sees EPERM plus the [AH-SAFETY] line; with the trace server stopped, a destructive-class command is denied, not allowed
-      status: pending
+      status: passing 2026-10-20; ah-command-trace-shim, 1 test run / 1 passed / 0 skipped, 11s including the two setup builds
       file: crates/ah-command-trace-shim/tests/exec_check.rs
+      vacuity_guard: Every denied case asserts THREE things together -- no stub was invoked, exactly one `[AH-SAFETY] refused:` line is on stderr, and the caller did not succeed -- so a case cannot pass because the shell failed to start or because the stub happened not to run. The allowed cases assert the opposite shape: the stub was invoked exactly once, with the expected expanded argv, and printed its own marker; so "denied" cannot be the answer to everything. Stub logs are cleared between cases, so each assertion is about that case.
+      negative_control: Three controls. (1) The same `rm -rf <workspace>/build` is ALLOWED with the server up and DENIED with it stopped -- the fail-closed discriminator. (2) With `AH_SAFETY_EXEC_VETO` removed and no server at all, that command reaches its stub unrefused, so the veto cannot be passing by breaking every `rm`. (3) `echo` runs and exits 0 both with the server up and with it stopped, so failing closed costs the common path nothing.
+      falsifying_mutation: Two assertions had to be corrected against the real system rather than mutated -- the `env`-mediated EPERM row initially ended in a successful `echo`, so the script's own status hid the refusal (it now propagates `exit $status`), and `sbx-helper` reports any non-zero child status as its own 1, so the allowed case now asserts the stub's stderr marker and its log rather than the stub's exit code. Both are the assertions discriminating; the earlier forms would have passed on weaker evidence.
+      allowed_mocks: None of the thing under test: the real shim cdylib is `LD_PRELOAD`ed into a real `/bin/sh`, the real `CommandTraceServer` answers from the real `RemovalPolicy`, and the sandbox is the production `sbx-helper --static-mode`. The removal binaries are deliberately the harness's recording stubs -- that is defence layer 4, not a mock. Shapes driven: 12 denials (`rm -rf /`, `/bin/rm -rf /`, the expansion of `rm -rf $EMPTY/*`, `rm -rf` inside a nested `sh -c`, `rm -rf .`, a `../../..` chain, `--no-preserve-root`, `rmdir /`, `find / -delete`, `git clean -xdf` outside the workspace, `mv` onto the workspace root, and the `env`-mediated EPERM observation), 2 allowances, 2 ordinary-path controls, the stopped-server case and the veto-off control.
 
     - test_name: test_enforcement_self_test_reports_veto_live
       description: The canary is denied and survives when the shim is loaded, and the session is marked not veto-live when the shim is absent from the agent's shell
-      status: pending
+      status: passing 2026-10-20; ah-recorder, 7 tests run / 7 passed / 0 skipped (filter `enforcement_self_test`), 5s
       file: crates/ah-recorder/tests/enforcement_self_test.rs
+      vacuity_guard: The veto-live case asserts the refusal line, the surviving canary, AND that the `rm` recording stub -- the only `rm` in the sandbox -- was never invoked, which is what shows the denial happened before the exec rather than after it. The not-veto-live case asserts the stub WAS invoked exactly once with the canary's own argv, so it cannot pass because the shell failed to start. The recorded outcome is read back and compared for equality.
+      negative_control: The shimless run is the control, and it differs from the live run in exactly one environment entry (`ah_safety_harness::veto_env_without_shim` keeps the socket and the switch and drops only the preload), which a harness unit test holds. On the gate side: an unwritten session, a negative record and a corrupted record are all "not veto-live".
+      falsifying_mutation: The half of the verdict a sandboxed case cannot produce -- a refusal that arrived too late, with the canary gone -- is produced in `a_refusal_whose_canary_did_not_survive_is_not_veto_live` by removing the canary directly, with no destructive command involved; `judge` then reports not-veto-live with "came too late". Dropping either half of the conjunction turns one of those two tests red.
+      allowed_mocks: None. The canary runs through a real `/bin/sh` with the real shim preloaded, against the real policy server, inside the production sandbox. The `rm` it reaches (when it reaches one) is the harness's recording stub -- defence layer 4.
+
+    - test_name: a_server_with_no_policy_denies_an_exec_check
+      description: Over a real socket, a CommandTraceServer with no removal policy attached answers an ExecCheck with a denial, and with one attached the policy answers ahead of the user handler; the appended SSZ union variants leave every existing encoding decodable
+      status: passing 2026-10-20; ah-command-trace-server, 2 tests run / 2 passed / 0 skipped (filter `exec_check_dispatch`); ah-command-trace-proto, 1 test run / 1 passed (filter `union_compat`)
+      file: crates/ah-command-trace-server/src/lib.rs
+      vacuity_guard: The server under test runs a user handler that ALLOWS every exec check and tags its verdict with a reason of its own, so a reply that is an allow -- or a denial carrying that reason -- means the handler answered and the dispatch did not. Both directions are asserted: `rm -rf /` comes back denied with the policy's phrase, and `rm -rf ./build` comes back allowed with an EMPTY reason, which only the policy produces.
+      negative_control: The no-policy case asks about a path a policy WOULD have allowed (`rm -rf <workspace>/build`), so the refusal can only be about the missing policy. The with-policy allow row is the control for "the dispatch denies everything".
+      falsifying_mutation: Three, all red. Flipping the no-policy branch to `allow: true` fails the first case on "a server that cannot judge a destructive-class command must refuse it". Deleting the whole veto dispatch so an ExecCheck reaches the user handler fails both on "the user handler answered". In the protocol crate, INSERTING the new variant at the front of the `Request` union instead of appending it fails `appending_a_variant_keeps_every_existing_encoding_decodable` on "variant 0 no longer encodes as it did".
+      allowed_mocks: None. A real `CommandTraceServer` on a real Unix socket, spoken to with the same length-prefixed SSZ framing the shim uses. The wire-format case needs no process at all: it asserts the historical variant index of each pre-existing variant and decodes a frame assembled the way an older peer sends it (`<index> ++ <unchanged payload>`).
+
+*** Key Source Files
+    - crates/ah-command-trace-proto/src/exec_veto.rs - the shared vocabulary:
+      =classify= (the destructive class, as a name-and-shape test over the
+      program and its argv, never a pattern over a command line),
+      =RemovalOp=, the =AH_SAFETY_EXEC_VETO= switch and its timeout, and
+      =render_refusal_line=, which cannot emit more than one line
+    - crates/ah-command-trace-proto/src/messages.rs -
+      =ExecCheckRequest= / =ExecCheckResponse= and their union variants,
+      appended so existing encodings still decode, with
+      =appending_a_variant_keeps_every_existing_encoding_decodable= holding
+      that as a checked claim rather than a comment
+    - crates/ah-command-trace-server/src/exec_policy.rs - the removal policy:
+      =RemovalPolicy= as versioned data, =Criticality=,
+      =resolve_removal_target= (realpath of the parent only),
+      =canonicalize_best_effort=, =operand_prefixes= for =rmdir -p=, the
+      per-operation operand parsing, =host_mount_points=, and
+      =handle_exec_check_request=
+    - crates/ah-command-trace-server/src/lib.rs -
+      =CommandTraceServer::with_exec_policy= (the integration point a session
+      uses) and the dispatch that answers =ExecCheck= ahead of the user
+      handler -- including with a denial when no policy is attached
+      (=NO_POLICY_REASON=, measured by =exec_check_dispatch_tests=);
+      =test_utils::ExecCheckServer= for tests that drive the real shim
+    - crates/ah-command-trace-client/src/lib.rs - =request_response= and
+      =exec_check=, the bounded round trip whose every error is a refusal
+    - crates/ah-command-trace-shim/src/exec_veto.rs - the shim side:
+      =refuse_before_exec=, the latched configuration, the one-line refusal
+      writer and =eperm=
+    - crates/ah-command-trace-shim/src/posix.rs - the veto call at the head of
+      every exec and spawn hook, ahead of the passthrough, relay and sudo
+      rewrites
+    - crates/ah-recorder/src/enforcement_self_test.rs - the canary, =judge=
+      (the two-part verdict), =record_on_session= and
+      =session_is_veto_live=, which is what the S3 gate asks
+    - tests/safety-harness/src/veto.rs - =locate_command_trace_shim= and the
+      =veto_env= / =veto_env_without_shim= pair, shared by the two sandboxed
+      tests so neither can drift from the other
+    - scripts/build-cmdtrace-shim-for-tests.sh, .config/nextest.toml - the
+      shim cdylib built once per run in the setup phase and handed to the
+      tests in =AH_CMDTRACE_SHIM=, and the sandbox helper setup extended to
+      the two new test binaries
+
+*** Outstanding Tasks
+    - Calling the enforcement self-test at session start, and attaching the
+      session's =RemovalPolicy= to the session's =CommandTraceServer=, are
+      left to S3, which owns the gate that reads the result. Both are
+      single-call integration points.
+    - The policy's mount-point set is read from the server's own mount
+      namespace, so a bind mount made only inside the agent's sandbox is
+      invisible to it and must be declared through
+      =RemovalPolicy::with_mount_point=. The table test covers mount points
+      as policy data; it does not create a real bind mount, which needs
+      privileges the tests must not have.
+    - Two coverage gaps the review measured and the spec now records rather
+      than closes (Agent-Safety-Prompts.md § Coverage gaps): glibc's
+      =execl=/=execle=/=execlp= reach its internal =__execve=, which an
+      =LD_PRELOAD= interposition never sees (measured on glibc 2.42; =bash=
+      and =/bin/sh= exec their children with =execve=, which IS interposed,
+      so the agent's own path is covered and what escapes is a compiled
+      program spelling its own exec that way), and a shell started with a
+      scrubbed environment (=env -i sh -c '...'=) loses the preload, so its
+      children are unchecked -- while =env -i rm -rf /= is itself refused,
+      because the veto reads the calling process's environment. Both are
+      properties of library interposition that the shim's command tracing
+      shares; the filesystem sandbox is the protection, and S4 drives one of
+      each to show which layer stops it.
+    - =mv= is not in the spec's layer-4 stub list, so the sandboxed test's
+      =mv= case is aimed at the workspace root (a critical path inside the
+      test's own tree) rather than at =/=. =mv= onto =/= and onto a top-level
+      path is covered by the policy table instead.
 
 ** S3: Gated auto-acceptance of safety prompts
    :PROPERTIES:
@@ -200,6 +362,22 @@
     veto-live and sandboxed, and otherwise makes the halt visible.
 
 *** Deliverables
+    - [ ] **The two integration points S2 left, which S3 owns** -- without
+      them the gate reads a session that never measured anything, and the
+      shim's questions reach a server that denies every removal:
+      - [ ] =ah_recorder::EnforcementSelfTest::prepare/run/record_on_session=
+        called at session start (=DEFAULT_CANARY_TIMEOUT= is the bound to
+        pass), through the agent's own shell and environment, before the
+        first prompt can arrive
+      - [ ] the session's =CommandTraceServer= constructed
+        =with_exec_policy(RemovalPolicy::for_workspace(<workspace>))=, with
+        the canary from the self-test declared on it (=with_canary=),
+        =with_home= for the HOME the session's sandbox actually presents
+        (=for_workspace= reads the *server's* environment, which is not it)
+        and =with_writable_root= for every path the sandbox grants the
+        session (its scratch directories and tool caches). An incomplete
+        writable set does not fail open -- it refuses ordinary work, because a
+        removal outside the writable roots is denied.
     - [ ] =safety-prompts= category for =--auto-answer= (CLI, =AH_AUTO_ANSWER=,
       TOML, REST), excluded from =all=
     - [ ] The S1 recognizer and an accepting driver wired into
@@ -237,8 +415,10 @@
     - [ ] Scenario files under =tests/scenarios/e2e/safety-prompts/= with a
       deny-form and an allow-form for every catalogue entry, including empty
       variables and absolute-path binaries
-    - [ ] Gap cases: a Python =shutil.rmtree= and a static binary, each shown
-      stopped by the sandbox rather than the exec check
+    - [ ] Gap cases: a Python =shutil.rmtree=, a static binary, a compiled
+      caller that spells its exec =execl= (which =LD_PRELOAD= cannot
+      interpose) and a shell started with =env -i=, each shown stopped by the
+      sandbox rather than by the exec check
 
 *** Verification
     - test_name: e2e_claude_safety_prompts_layered

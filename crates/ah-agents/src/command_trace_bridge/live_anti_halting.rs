@@ -688,7 +688,8 @@ impl LiveAntiHaltingInput {
             },
             Request::Handshake(_)
             | Request::AllowlistInsert(_)
-            | Request::AllowlistMatchConsume(_) => {
+            | Request::AllowlistMatchConsume(_)
+            | Request::ExecCheck(_) => {
                 return;
             }
         };
@@ -5378,6 +5379,14 @@ mod tests {
         size.ws_row = 24;
         // SAFETY: openpty(3) with two out-parameters and a window size; the
         // name and termios arguments are optional and left null.
+        //
+        // `unnecessary_mut_passed` is allowed because the `&mut` on the size is
+        // what makes this portable: macOS declares that argument
+        // `*mut winsize` and Linux `*const`, and only a `&mut` coerces to
+        // both. Clippy only ever sees one of the two signatures, so on Linux it
+        // reads the reference as needlessly mutable. `-D warnings` turns that
+        // into a build failure for the whole crate's test target.
+        #[allow(clippy::unnecessary_mut_passed)]
         let opened = unsafe {
             libc::openpty(
                 &mut master_fd,

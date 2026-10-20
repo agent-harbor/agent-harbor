@@ -13,7 +13,9 @@ use ssz_derive::{Decode, Encode};
 ///
 /// The ordering of variants matters for SSZ union encoding - new variants
 /// must be added at the end to maintain backward compatibility with existing
-/// encoded messages.
+/// encoded messages. `appending_a_variant_keeps_every_existing_encoding_decodable`
+/// below holds that: it asserts the historical index of each pre-existing
+/// variant and decodes a frame assembled the way an older peer sends it.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 #[ssz(enum_behaviour = "union")]
 pub enum Request {
@@ -35,6 +37,12 @@ pub enum Request {
     /// shim whether to rewrite-route this exec to the remote (`true`) or run it
     /// local (`false`). @spec specs/Proxy-Driven-Command-Routing.md
     AllowlistMatchConsume(AllowlistMatchConsume),
+    /// The exec-time veto: the shim asks, **before** it execs a
+    /// destructive-class command, whether this expanded `argv` may run.
+    /// Synchronous — the shim waits for [`Response::ExecCheck`] and denies the
+    /// exec when no answer arrives. @spec specs/Agent-Safety-Prompts.md
+    /// § "Exec-time veto"
+    ExecCheck(ExecCheckRequest),
 }
 
 /// Response union - each variant contains operation-specific response data
@@ -47,6 +55,8 @@ pub enum Response {
     AllowlistInsert(AllowlistInsertResponse),
     /// Result of an [`AllowlistMatchConsume`] request.
     AllowlistMatchConsume(AllowlistMatchConsumeResponse),
+    /// Verdict for an [`ExecCheckRequest`].
+    ExecCheck(ExecCheckResponse),
 }
 
 /// Insert a per-command allowlist entry (server-owned allowlist transport).
@@ -90,6 +100,53 @@ pub struct AllowlistMatchConsumeResponse {
     /// `true` = an entry matched and was consumed; the shim should rewrite-route
     /// this exec to the remote. `false` = no match; the shim runs it local.
     pub route: bool,
+}
+
+/// The exec-time veto's request: may this already-expanded command run?
+///
+/// Sent by the command-trace shim from inside an `execve`/`posix_spawn` hook,
+/// *before* the real call, and only for a command the shim classified as
+/// destructive ([`crate::exec_veto::classify`]) — the common path sends
+/// nothing and pays nothing.
+///
+/// The argv is the one the shell already expanded, which is the whole point:
+/// the agent's own pre-execution string check sees `rm -rf $EMPTY/*`, this
+/// sees `rm -rf /bin /boot /dev …`.
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ExecCheckRequest {
+    /// The traced process asking ([`crate::command_id_for_pid`]); `0` when
+    /// unattributed.
+    pub command_id: u64,
+    /// The asking process.
+    pub pid: u32,
+    /// Its parent.
+    pub ppid: u32,
+    /// Working directory the command would run in: what relative operands
+    /// resolve against.
+    pub cwd: Vec<u8>,
+    /// The executable the exec names, as the caller spelled it (`rm`,
+    /// `/bin/rm`, `./rm`).
+    pub executable: Vec<u8>,
+    /// The expanded `argv`, `argv[0]` included.
+    pub args: Vec<Vec<u8>>,
+    /// The session the asking process belongs to (`AH_SESSION_ID`), empty
+    /// when it names none.
+    pub session_id: Vec<u8>,
+}
+
+/// The verdict for an [`ExecCheckRequest`].
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+pub struct ExecCheckResponse {
+    /// `true` = the exec may proceed. `false` = the shim must not exec: the
+    /// caller sees `EPERM` and one `[AH-SAFETY] refused:` line on stderr.
+    pub allow: bool,
+    /// Why it was denied, for the refusal line the agent reads. Empty on an
+    /// allow.
+    pub reason: Vec<u8>,
+    /// Which version of the removal policy produced this verdict
+    /// (`ah_command_trace_server::exec_policy::REMOVAL_POLICY_VERSION`), so a
+    /// recorded denial can be read back against the policy that made it.
+    pub policy_version: u32,
 }
 
 /// Top-level message union for command trace communication
@@ -248,5 +305,108 @@ impl From<CommandEnd> for CommandEvent {
 impl From<FileWrite> for CommandEvent {
     fn from(event: FileWrite) -> Self {
         CommandEvent::FileWrite(event)
+    }
+}
+
+#[cfg(test)]
+mod union_compatibility_tests {
+    use super::*;
+    use crate::encode_ssz;
+    use ssz::Decode;
+
+    /// Appending a union variant must leave every existing encoding readable.
+    ///
+    /// `ssz_derive`'s union encoding is a one-byte **variant index** followed
+    /// by that variant's own payload, so a frame from a shim built before
+    /// [`Request::ExecCheck`] existed is `<index> ++ <payload>` with the index
+    /// it had then. Appending leaves those indices alone; inserting or
+    /// reordering a variant would silently decode an old `CommandStart` as
+    /// something else — this test is what makes the comment on `Request` a
+    /// checked claim rather than a note.
+    /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    #[test]
+    fn appending_a_variant_keeps_every_existing_encoding_decodable() {
+        let handshake = HandshakeMessage {
+            version: b"1.0".to_vec(),
+            pid: 4242,
+            platform: b"linux".to_vec(),
+        };
+        let start = CommandStart {
+            command_id: 7,
+            pid: 4242,
+            ppid: 4241,
+            cwd: b"/w".to_vec(),
+            executable: b"/bin/rm".to_vec(),
+            args: vec![b"rm".to_vec(), b"-rf".to_vec(), b"/".to_vec()],
+            env: vec![b"PATH=/bin".to_vec()],
+            start_time_ns: 1,
+        };
+        let consume = AllowlistMatchConsume {
+            command: b"printf remote-only".to_vec(),
+        };
+
+        // The historical wire format of the three variants that bracket the
+        // append: the first, one in the middle, and the one that used to be
+        // last. Assembled from the index and the (unchanged) payload struct,
+        // which is exactly what an older peer put on the socket.
+        for (index, frame, expected) in [
+            (
+                0u8,
+                encode_ssz(&handshake),
+                Request::Handshake(handshake.clone()),
+            ),
+            (1, encode_ssz(&start), Request::CommandStart(start.clone())),
+            (
+                6,
+                encode_ssz(&consume),
+                Request::AllowlistMatchConsume(consume.clone()),
+            ),
+        ] {
+            let historical: Vec<u8> = std::iter::once(index).chain(frame).collect();
+            assert_eq!(
+                encode_ssz(&expected),
+                historical,
+                "variant {index} no longer encodes as it did"
+            );
+            assert_eq!(
+                Request::from_ssz_bytes(&historical).expect("an older peer's frame must decode"),
+                expected
+            );
+        }
+
+        // The appended variants take the next index in each union, so nothing
+        // that existed before them moved.
+        assert_eq!(
+            encode_ssz(&Request::ExecCheck(ExecCheckRequest {
+                command_id: 7,
+                pid: 4242,
+                ppid: 4241,
+                cwd: b"/w".to_vec(),
+                executable: b"rm".to_vec(),
+                args: vec![b"rm".to_vec(), b"-rf".to_vec(), b"/".to_vec()],
+                session_id: b"s".to_vec(),
+            }))[0],
+            7,
+            "ExecCheck must be APPENDED to the Request union"
+        );
+        assert_eq!(
+            encode_ssz(&Response::ExecCheck(ExecCheckResponse {
+                allow: false,
+                reason: b"the filesystem root".to_vec(),
+                policy_version: 1,
+            }))[0],
+            3,
+            "ExecCheck must be APPENDED to the Response union"
+        );
+        let handshake_response = HandshakeResponse {
+            success: true,
+            error_message: None,
+        };
+        let historical_response: Vec<u8> =
+            std::iter::once(0u8).chain(encode_ssz(&handshake_response)).collect();
+        assert_eq!(
+            Response::from_ssz_bytes(&historical_response).expect("an older response must decode"),
+            Response::Handshake(handshake_response)
+        );
     }
 }

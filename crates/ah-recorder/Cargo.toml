@@ -53,7 +53,14 @@ tui-textarea = { workspace = true }
 vt100 = { workspace = true }
 
 [dev-dependencies]
+# `tests/enforcement_self_test.rs` runs the canary through the real shim and
+# the real removal policy, inside the safety harness's defence layers. The
+# production module (`src/enforcement_self_test.rs`) deliberately depends on
+# none of this: it judges a refusal line and a surviving file.
+ah-command-trace-proto = { workspace = true }
+ah-command-trace-server = { workspace = true }
 ah-passthrough-protocol = { workspace = true }
+ah-safety-harness = { workspace = true }
 # M13: `tests/m13_service_token_guard.rs` toggles a process-global env
 # var to simulate a service token, so its three cases must not interleave.
 serial_test = { workspace = true }
