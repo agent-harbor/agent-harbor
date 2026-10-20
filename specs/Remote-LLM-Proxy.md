@@ -123,7 +123,14 @@ When `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given), `ah <agent>`:
    environment, argv or files
    ([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
    Every provider credential the operator exported is removed from the
-   agent's environment and the placeholder is set instead (Q12).
+   agent's environment and the placeholder is set instead (Q12). Under the
+   default Linux namespace sandbox the relay runs inside the sandbox with the
+   agent, as the local capture wrapper does, and the sandbox's egress
+   allowlist admits the proxy as the agent's LLM endpoint
+   ([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
+   `--account` names an account of the proxy host's registry; it travels in
+   the capture-session request and is never resolved against the device's
+   registry (Q2).
 
 4. records the proxy's capture session id in the session record, so capture
    from the remote proxy can be correlated with the local AHR recording.
@@ -136,7 +143,10 @@ access. A fallback would send traffic around the user's chosen controls.
 
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: devcontainer and VM executors, the
-ACP client, browser-automation agents and Go-based agents on macOS (Q11).
+ACP client, browser-automation agents and Go-based agents on macOS (Q11). It
+also refuses a session whose repository LLM policy restricts providers or
+accounts, because the device cannot check an account of the proxy host
+against that policy.
 
 ## Open Questions
 
@@ -185,3 +195,9 @@ separate network namespaces, decision Q16):
   recorded launch records the proxy and its capture session in the AHR
   session metadata
   (`e2e_remote_proxy_recorded_launch_records_and_joins_capture_session`).
+- The default sandboxed launch (`ah claude` in the Linux namespace sandbox)
+  routes the agent through the remote proxy, with the relay inside the
+  sandbox (`e2e_remote_proxy_works_under_default_linux_sandbox`), and
+  `--account` selects an account that exists only on the proxy host while an
+  account the proxy does not have fails the launch before the agent starts
+  (`e2e_remote_proxy_account_resolved_on_proxy_host`).

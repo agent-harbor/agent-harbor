@@ -3858,6 +3858,9 @@ impl AgentStartArgs {
                 config,
                 self.session_id.as_deref(),
                 self.account.as_deref(),
+                // The Linux sandbox arm runs this command (the relay) inside
+                // the namespace sandbox.
+                cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local",
             )
             .await?;
             return Ok((command, true));
@@ -6688,6 +6691,23 @@ impl AgentStartArgs {
         // proxy's provider and its switching alternates — stays inside it.
         let repo_llm_policy = self.resolve_repo_llm_policy().await?;
 
+        // Remote LLM proxy (milestone M5), decided before any account is
+        // resolved, a continuation's re-binding below included: in remote
+        // mode `--account` names an account of the proxy host's registry
+        // (decision Q2), which travels in the capture-session request and is
+        // resolved there. The device's own registry is not consulted, and
+        // nothing of it is projected into the session home (decision Q12).
+        // Every remote-mode step lives in `super::remote_llm_proxy`.
+        self.remote_llm_proxy = super::remote_llm_proxy::resolve_for_launch(
+            self.cwd.as_deref(),
+            self.llm_api_proxy_url.as_deref(),
+            self.agent,
+            matches!(
+                self.execution_target(),
+                ExecutionTarget::Devcontainer | ExecutionTarget::Vm
+            ),
+        )?;
+
         // RAR4: durable session-to-account affinity. A continuation (a resume
         // after `Session::deliver` or a daemon/host crash, a `switch-os`
         // target) re-binds its persisted account instead of re-running
@@ -6709,7 +6729,19 @@ impl AgentStartArgs {
         }
 
         // Resolve credentials account if --account specified or defaults available
-        let resolved_credentials = self.resolve_credentials(repo_llm_policy.as_ref()).await?;
+        let resolved_credentials = match &self.remote_llm_proxy {
+            Some(remote) => {
+                super::remote_llm_proxy::refuse_policy_restricted(
+                    repo_llm_policy.as_ref().is_some_and(|policy| policy.restricts())
+                        || crate::agent::session_affinity::persisted_restricts(
+                            self.launch_affinity.persisted.as_ref(),
+                        ),
+                    &remote.proxy,
+                )?;
+                ResolvedCredentials::EnvironmentFallback
+            }
+            None => self.resolve_credentials(repo_llm_policy.as_ref()).await?,
+        };
         if let (Some(record), ResolvedCredentials::Account(account)) =
             (session_record.as_ref(), &resolved_credentials)
         {
@@ -6918,31 +6950,11 @@ impl AgentStartArgs {
         // selected Claude account can refresh before the proxy captures provider
         // credentials. This is required for local and remote proxy launches.
         //
-        // Remote LLM proxy (milestone M5): decided first, because a remote
-        // launch projects no device-side provider credential into the session
-        // home (the proxy injects the credential, decision Q12) and has no
-        // local MITM to carry a bootstrap or a note. Every remote-mode step
-        // lives in `super::remote_llm_proxy`.
-        self.remote_llm_proxy = super::remote_llm_proxy::resolve_for_launch(
-            self.cwd.as_deref(),
-            self.llm_api_proxy_url.as_deref(),
-            agent_software,
-            matches!(
-                self.execution_target(),
-                ExecutionTarget::Devcontainer | ExecutionTarget::Vm
-            ),
-        )?;
-        let no_device_credentials = ResolvedCredentials::EnvironmentFallback;
-        let mut config = self
-            .build_agent_config(
-                agent_software,
-                if self.remote_llm_proxy.is_some() {
-                    &no_device_credentials
-                } else {
-                    &resolved_credentials
-                },
-            )
-            .await?;
+        // Remote LLM proxy (milestone M5): decided before account resolution
+        // above, so `resolved_credentials` is the environment fallback and no
+        // device-side provider credential is projected into the session home
+        // (the proxy injects the credential, decision Q12).
+        let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
         if self.remote_llm_proxy.is_some() {
             config = super::remote_llm_proxy::launch_config(config);
         }
@@ -8238,11 +8250,21 @@ impl AgentStartArgs {
                 // `claude-code-acp` unable to resolve api.anthropic.com).
                 let egress_agent =
                     egress_agent_software(agent_software, self.acp_agent_cmd.as_deref());
-                let llm_egress_hosts = llm_endpoint_egress_hosts(
-                    config.api_server.as_deref(),
-                    &env_vars,
-                    egress_agent,
-                );
+                // Remote LLM proxy: the relay runs in here with the agent, and
+                // the proxy is where every LLM request goes, so it — not the
+                // provider — is the LLM endpoint the allowlist admits.
+                let remote_route = self
+                    .remote_llm_proxy
+                    .as_ref()
+                    .map(super::remote_llm_proxy::RemoteLlmProxyLaunch::linux_sandbox_route);
+                let llm_egress_hosts = match &remote_route {
+                    Some(route) => route.egress_hosts.clone(),
+                    None => llm_endpoint_egress_hosts(
+                        config.api_server.as_deref(),
+                        &env_vars,
+                        egress_agent,
+                    ),
+                };
                 let egress_firewall_requested = !allow_network
                     || resolver_control_fd.is_some()
                     || !extras_egress_allowlist_hosts.is_empty();
@@ -8256,8 +8278,12 @@ impl AgentStartArgs {
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
-                let host_loopback_ports =
-                    llm_endpoint_host_loopback_ports(config.api_server.as_deref(), &env_vars);
+                let host_loopback_ports = match remote_route {
+                    Some(route) => route.host_loopback_ports,
+                    None => {
+                        llm_endpoint_host_loopback_ports(config.api_server.as_deref(), &env_vars)
+                    }
+                };
                 let egress_plan = sandbox_egress_plan(
                     allow_network,
                     resolver_control_fd.is_some(),
@@ -10812,7 +10838,14 @@ impl AgentStartArgs {
         {
             self.launch_affinity.persisted = Some(persisted);
         }
-        if self.account.is_some() || self.should_skip_stored_credentials_for_custom_llm_api() {
+        // A remote-mode launch selects its account on the proxy host
+        // (decision Q2), so a continuation is not re-bound against the
+        // device's registry; its persisted allow-lists still reach
+        // `refuse_policy_restricted` through `persisted` above.
+        if self.account.is_some()
+            || self.should_skip_stored_credentials_for_custom_llm_api()
+            || self.remote_llm_proxy.is_some()
+        {
             return Ok(());
         }
         let credentials_config = self.load_credentials_config()?;
