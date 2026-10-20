@@ -77,3 +77,28 @@
   for -- "this payload is not an alias for another file"), or =save_publishers= installs in
   a way that never raises the count. Until then the test is a load-dependent gate on the
   whole Linux leg.
+
+* Update 2026-10-20: does not reproduce on macOS/APFS in 15 attempts
+
+  =just test-rust-package-focused ah-extensions -E
+  "test(concurrent_cross_generation_registration_never_rekeys_or_loses_publishers)"=, fifteen
+  consecutive runs on m3 (macOS 26.5.1, APFS): *15 passed, 0 failed*.
+
+  That is weak evidence and worth labelling as such. Fifteen attempts rule out a race that
+  reproduces easily; they say little about a rare interleaving, and the host was also busy
+  enough that the timing profile is not the runner's. What it does do is shift weight toward
+  the second candidate above -- something filesystem- or platform-specific about the Linux
+  runner -- rather than a plain logic race that any host would show, because the writer's
+  install really is a =rename= and a rename cannot raise either inode's link count on a
+  POSIX filesystem.
+
+  The measurement that would settle it has to run on the runner class that failed: log
+  =st_dev=, =st_ino= and =st_nlink= of the handle the reader opened, next to the same three
+  for the temp file the writer persisted, under the same eight-thread barrier. On an overlay
+  filesystem the two inode numbers disagreeing would be the answer by itself.
+
+  Not pursued further here. It is not this campaign's crate, the mechanism is not
+  establishable from the platform I can run, and the consequence that mattered -- a single
+  flaky test in step 10 skipping the library-unit shard in step 21 -- is closed separately by
+  the =!cancelled()= change to =ci.yml=. What remains is one required-gate test that fails
+  under load on one runner class, which wants its owner and a reproduction there.

@@ -576,3 +576,103 @@
   which it touches; and the only constraint on the shard is ordering
   (=unit[0] < index(test, HOSTED_STEP)=), which it preserves. CI runs this contract on Linux,
   where it will check the change properly.
+
+** A tension in =mandatory()=: it forbids the =if:= that would make a step unconditional
+
+   =tests/agents_branch_ci_contract.py='s =mandatory(node, name)= is
+   =require("if" not in node, f"{name}: cannot conditionally skip coverage")=, applied to the
+   =test-matrix= job, the plugin-host step, the =sandbox-isolation= job and its prerequisite,
+   the ZFS list step and =lint=. The intent is clear: nobody may add a condition that lets
+   required coverage be skipped.
+
+   But a step with *no* =if:= already carries the implicit =success()=, so it is skipped
+   whenever any earlier step in its job fails. In run 39416216194 that is exactly what
+   happened to =Run complete plugin-host package tests= -- a =mandatory()= step, skipped,
+   because an unrelated =ah-extensions= test failed three steps earlier. The guard did not
+   prevent the skip; it only prevents writing down the condition that would *stop* it.
+
+   So =!cancelled()= -- which makes a step run even after an earlier failure, i.e. genuinely
+   unconditional short of cancellation -- is the one thing =mandatory()= would reject. That
+   is why the =!cancelled()= change covers the library-unit shard and the four steps it
+   needs, and *not* plugin-host: the contract forbids it there.
+
+   Worth reconciling: either =mandatory()= should require =if: ${{ !cancelled() }}= rather
+   than forbid any =if:=, or it should say that it governs event conditions only. As written
+   it reads as a guarantee it does not give. Not changed here -- it is a hostile-tested
+   contract and the change belongs with its own mutation case.
+
+* 2026-10-20: =Commercial platform Postgres tests= timed out, 35m -> 45m+ on the same code
+
+  A required gate, =success= in run 39398329158 and =cancelled= in run 39416216194 with no
+  code change between them that touches it:
+
+  | run        | runner                        | started  | ended    | elapsed | result    |
+  |------------+-------------------------------+----------+----------+---------+-----------|
+  | 39398329158 | (bare-metal)                 | 10:15:15 | 10:50:29 | 35m14s  | success   |
+  | 39416216194 | gpu-server-001-agent-harbor-002 | 12:27:03 | 13:12:36 | 45m33s  | cancelled |
+
+  =timeout-minutes: 45=, and step 12 =Run hosted migration/serving split against real
+  Postgres= reads =cancelled= -- which is how GitHub reports a step killed by the job
+  timeout. So this is time, not code: ten minutes of headroom over a 35-minute baseline,
+  spent.
+
+  *Not raising the timeout.* The job's own comment says the tight value is deliberate: it
+  exists so an ephemeral =garm-*= runner with a cold =CARGO_TARGET_DIR= -- which rebuilds the
+  whole tree -- fails instead of passing slowly. Raising it trades that signal away, and the
+  decision belongs to whoever wrote it down.
+
+  Two candidate causes, the first much better supported:
+
+  - *Host load.* At the time, 19-21 of 23 org runners were busy, =gpu-server-001= hosts two
+    of them, and this job compiles the platform workspace with =cargo= rather than
+    =nix build= (so Attic cannot help it; only the persistent target dir can).
+  - *A swept cache*, which I cannot rule out and should name because it touches my own
+    change. =scripts/sweep-cargo-target.sh= prunes incremental sessions older than
+    =--max-age-hours= (default 24) across *every* workspace directory under the shared
+    =.cache/ah/cargo-target= root, not just the calling job's. The =test= job's sweep step
+    reported "103GiB free >= 40GiB floor -- no escalation", so it did not take whole
+    directories; it could still have pruned day-old incremental state belonging to this job.
+    Four other workflows already invoke the same script the same way, so this is not new
+    behaviour -- but it is a plausible cross-job interaction and nobody has measured it.
+
+  Action: rerun the job (a required check whose identical code passed ten minutes faster one
+  run earlier is a fair demonstration of flakiness), and leave the timeout to its author.
+
+* 2026-10-20: run 39416216194, or: the gate is now capacity-bound, not code-bound
+
+  The first run this promotion has got past the queue in a day. Every required job that
+  reported, failed -- and not one of them failed on code:
+
+  | required job                      | result    | cause                                        |
+  |-----------------------------------+-----------+----------------------------------------------|
+  | =Rust tests \vert x86_64-linux=   | failure   | a flaky 8-thread =ah-extensions= race, crate unchanged in range |
+  | =Commercial platform Postgres=    | cancelled | job timeout: 45m33s against =timeout-minutes: 45=, same code passed in 35m14s |
+  | =Sandbox isolation \vert x86_64-linux= | failure | =ld returned 139= -- the linker killed by a signal while linking =ah-cli= |
+  | =Rust tests \vert aarch64-darwin= | (started late) | -- |
+
+  The sandbox failure is worth separating from the previous run's. In 39398329158 that job
+  failed at step 9 with eleven real test failures; here it failed at *step 8*, in
+  =build-sandbox-isolation-tests=:
+
+  #+begin_example
+  error: linking with `cc` failed: exit status: 1
+            collect2: error: ld returned 139 exit status
+  error: could not compile `ah-cli` (bin "ah") due to 1 previous error
+  #+end_example
+
+  139 is 128+11: the linker took SIGSEGV, which linking a binary that size means resource
+  exhaustion rather than a bad object. It ran on =garm-uzmgzu7p9gps=, and the job asks for
+  that class deliberately -- =runs-on: [self-hosted, linux, x64, ephemeral] # fresh guest:
+  lingering for cgroup delegation=. So the bare-metal pinning that ten other jobs use is not
+  available to it, and the same class succeeded two runs ago (=garm-g5zqu7avtfnx=). The
+  guest's memory is infrastructure configuration and does not live in this repository.
+
+  It also means the =target/ah-w6f/= artifact the upload fix was for is *not* in this run:
+  step 9 never executed, so the suites that write it never ran. The fix is unchanged and
+  still right; it had nothing to collect.
+
+  The conclusion for anyone picking this up: the darwin test layer is closed (22 -> 0, all
+  verified locally), and what stands between #658 and a green gate right now is fleet
+  capacity -- 19 to 21 of 23 runners busy, a 29-deep queue, a 45-minute timeout with ten
+  minutes of headroom, and a linker dying on an ephemeral guest. Those are not fixed by
+  editing tests.
