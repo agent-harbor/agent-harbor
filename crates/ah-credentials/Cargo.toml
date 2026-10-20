@@ -63,9 +63,17 @@ mail-parser = { workspace = true }
 password-hash = "0.5"
 rand = { version = "0.8", features = ["std"] }
 
+# M23 CM5: signs Google service-account JWT-bearer assertions (RS256, RFC 7523)
+# for the Google Workspace forwarding playbook.
+jsonwebtoken = { version = "10.0", default-features = false, features = [
+  "rust_crypto",
+  "use_pem",
+] }
 # Regular expressions
 regex = "1.10"
 reqwest = { workspace = true }
+# M23 CM5: loopback checks of hermetic playbook targets (`url::Host`).
+url = { workspace = true }
 
 # JSON Schema generation
 schemars = "0.8"

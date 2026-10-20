@@ -284,9 +284,19 @@ automates the forwarding configuration using two complementary tiers (specified 
    - **Google Workspace with domain-wide delegation:** zero-touch REST API setup via
      `forwardingAddresses.create(<inbound>)` + `ForwardingSetupSession` auto-confirm +
      `filters.create`.
-   - **Outlook / Microsoft 365, Fastmail, Proton Mail, Yahoo, Zoho, and iCloud:** shipped
-     `ah browser` and API (Microsoft Graph / Fastmail Sieve) playbooks paired with
-     `ForwardingSetupSession` auto-confirmation.
+   - **Outlook / Microsoft 365, Yahoo Mail, Fastmail and Proton Mail** (the rest of the M23 Tier-1
+     set), then Zoho and iCloud: shipped `ah browser` and API (Microsoft Graph / Fastmail JMAP
+     Sieve) playbooks paired with `ForwardingSetupSession` auto-confirmation. Yahoo Mail's
+     documented forwarding is mailbox-wide and needs Yahoo Mail Plus; its playbook configures
+     forwarding only when the account's filters can forward per sender, and otherwise stops and
+     offers the fallbacks below.
+   - Every playbook follows one contract (typed idempotent steps, a first-class "pause for human
+     step-up and resume" step, a mandatory visible window outside hermetic tests, and a final
+     scope and delivery verification step):
+     [Email-Login-Link-Forwarding.md § 4 Tier-1 Playbook Contract](Email-Login-Link-Forwarding.md#4-tier-1-playbook-contract-cm5).
+     Part A (2026-10-20) implements the framework and the Gmail and Workspace playbooks. The CLI
+     runs their API paths; the settings-UI path runs only against hermetic mocks until the
+     visible-window browser backend lands.
 3. **Tier 2 — Agent-Driven Interactive Setup (Universal Fallback via `ah browser` and
    `ah desktop`):**
    - For any email provider without a Tier-1 playbook (custom corporate web-mail, self-hosted
@@ -298,6 +308,10 @@ automates the forwarding configuration using two complementary tiers (specified 
      `ForwardingSetupSession`, and verifies that the resulting filter is strictly sender-scoped
      before marking the channel `Verified`.
 4. **Fallbacks:**
+   - **Manual relay** when no sender-scoped rule is possible (Yahoo without a per-sender forward
+     action, a tenant that blocks external forwarding):
+     `ah credentials email-forwarding receive --reveal` or the `LoginRequest` code prompt.
+     Mailbox-wide forwarding is never a fallback.
    - **Manual forwarding rule:** the developer creates the `from:mail.anthropic.com → <inbound>`
      filter by hand while `ForwardingSetupSession` still auto-confirms the target address.
    - **Opt-in IMAP read (`ImapEmailSource`):** offered only as an explicit, non-default fallback
@@ -338,7 +352,8 @@ email-forwarding setup|status|rotate|revoke|receive`, revocation by `ah credenti
   [Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point).
 - ☐ **M23 (CM4 / CM5)**: Email-Channel inbound webhook/IMAP bridge replacing the test-double
   `InboundEmailSource`, `ForwardingSetupSession` auto-confirmation, Tier-1 deterministic forwarding
-  playbooks (Gmail browser+API, Workspace API, Outlook/M365, Fastmail, Proton Mail), and Tier-2
+  playbooks (Gmail browser+API and Workspace API: framework and playbooks done in part A,
+  2026-10-20; Outlook/M365, Yahoo Mail, Fastmail, Proton Mail: parts B and C), and Tier-2
   interactive agent-driven `ah browser` / `ah desktop` setup.
 - ☐ **M24 (CM6)**: `LoginRequest` overdue `expiresAt` sweeper and WebUI resume guard.
 

@@ -29,6 +29,7 @@ pub mod live_secret;
 pub mod quarantine;
 pub mod registry;
 pub mod webauthn_rp;
+pub mod webmail;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};

@@ -367,6 +367,8 @@ ah-devcontainer = { workspace = true }
 # `ah_device_id::resolve_device_name` (Executor-Enrollment.md §2.4.3).
 ah-device-id = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
+# M23 CM5: the forwarding-playbook CLI holds API tokens in `Zeroizing`.
+zeroize = "1.6"
 
 # Mock REST client for testing
 ah-egress-broker = { workspace = true }

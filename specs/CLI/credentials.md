@@ -349,8 +349,10 @@ DESCRIPTION
 
   setup    The account must exist in the local registry. Prints the address once, with the filter
            to create (`from:` the provider's sender domains); `--json` includes the address. The
-           address is stored nowhere client-side; an owner who loses it rotates. Any `--mode`
-           other than `manual` (`auto`, `playbook`, `agent-interactive`) exits non-zero with
+           address is stored nowhere client-side; an owner who loses it rotates.
+           `--mode playbook --provider <PROVIDER>` then configures the sender-scoped rule with a
+           shipped playbook (options and status in Email-Login-Link-Forwarding.md § 4, "Tier-1
+           Playbook Contract"). `--mode auto` and `--mode agent-interactive` exit non-zero with
            "not implemented yet (CM5)".
   status   Metadata only (slug, registered and rotated times, the open pending login).
   rotate   Registers a fresh address, unregisters the old one and closes any open pending login;
