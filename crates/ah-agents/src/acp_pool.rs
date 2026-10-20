@@ -567,7 +567,6 @@ impl Default for AcpAgentPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     /// Helper function to create a test configuration using the mock-agent binary.
     ///
@@ -575,20 +574,11 @@ mod tests {
     /// to enable testing of pool management logic without requiring a full
     /// agent implementation.
     fn create_test_config() -> AcpSessionConfig {
-        // Find the workspace root by looking for Cargo.toml
-        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
-        let manifest_path = PathBuf::from(&manifest_dir);
-        let workspace_root = manifest_path
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("Failed to find workspace root")
-            .to_path_buf();
+        let workspace_root = ah_test_paths::workspace_root();
 
-        // Path to the mock-agent binary (built by cargo)
-        let mock_agent_binary = std::env::var("CARGO_BIN_EXE_mock-agent")
-            .or_else(|_| std::env::var("CARGO_BIN_EXE_mock_agent"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| workspace_root.join("target").join("debug").join("mock-agent"));
+        // The mock-agent binary, honouring `CARGO_BIN_EXE_mock-agent` and
+        // `CARGO_TARGET_DIR` like the rest of the suite.
+        let mock_agent_binary = ah_test_paths::require_executable("mock-agent");
 
         // Path to a minimal test scenario
         let scenario_path = workspace_root
