@@ -525,6 +525,14 @@ fn session_metadata_event(args: &RecordArgs) -> Option<SessionEvent> {
             }
         }
     }
+    // Remote LLM proxy (decision Q15): the proxy's origin and the capture
+    // session its log files this session's requests under.
+    if let Some(llm_proxy) = args.llm_proxy.as_deref().and_then(RecordedLlmProxy::parse) {
+        payload["llm_proxy"] = serde_json::json!({
+            "url": llm_proxy.url,
+            "capture_session_id": llm_proxy.capture_session_id,
+        });
+    }
     Some(SessionEvent::Orchestration(
         ah_rest_api_contract::types::SessionOrchestrationEvent {
             kind: b"session_metadata".to_vec(),
@@ -1147,9 +1155,10 @@ async fn feed_direct_session_file_event(
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
-        CliGutterPosition, RecordArgs, SessionEvent, detected_recording_terminal_dimensions,
-        explicit_recording_terminal_dimensions, recorder_status_event, session_metadata_event,
-        terminal_status_for_exit_success, validate_runtime_pty_event,
+        CliGutterPosition, RecordArgs, RecordedLlmProxy, SessionEvent,
+        detected_recording_terminal_dimensions, explicit_recording_terminal_dimensions,
+        recorder_status_event, session_metadata_event, terminal_status_for_exit_success,
+        validate_runtime_pty_event,
     };
     use ah_recorder::PtyEvent;
     use ah_rest_api_contract::types::SessionStatus;
@@ -1195,6 +1204,7 @@ mod session_metadata_tests {
             task_prompt: None,
             workspace_provider: None,
             remote_starting_point: None,
+            llm_proxy: None,
             rows: None,
             headless: false,
             overlay_key: 2,
@@ -1409,6 +1419,73 @@ mod session_metadata_tests {
             payload["agent"].is_object(),
             "payload must still carry agent: {payload}"
         );
+    }
+
+    /// Remote LLM Proxy M5 (decision Q15): `AH_RECORD_LLM_PROXY` becomes
+    /// `session_metadata.llm_proxy` with exactly the url and the capture
+    /// session id; without it (or with a malformed or token-bearing value)
+    /// the field is absent.
+    #[test]
+    fn session_metadata_event_emits_llm_proxy_when_set() {
+        let log = write_test_log(
+            "session-metadata-llm-proxy",
+            "verifies session metadata records the remote LLM proxy url and capture session id, \
+             and nothing else, only when AH_RECORD_LLM_PROXY is set\n",
+        );
+        let payload_of = |args: &RecordArgs| -> serde_json::Value {
+            let event = session_metadata_event(args).expect("metadata event must be emitted");
+            let SessionEvent::Orchestration(orchestration) = event else {
+                panic!(
+                    "expected an Orchestration event; {}",
+                    log_failure_hint(&log)
+                );
+            };
+            serde_json::from_slice(&orchestration.payload.expect("payload")).expect("JSON payload")
+        };
+        let mut args = minimal_record_args();
+        args.agent_software = Some("claude".to_string());
+
+        // Unset: no field (negative control).
+        let payload = payload_of(&args);
+        assert!(
+            payload.get("llm_proxy").is_none(),
+            "no llm_proxy without the variable: {payload}; {}",
+            log_failure_hint(&log)
+        );
+
+        // Set: exactly the two values.
+        let recorded = RecordedLlmProxy {
+            url: "https://proxy.example.com:18443".to_string(),
+            capture_session_id: "0190f1d2-3a4b-7c5d-8e6f-0123456789ab".to_string(),
+        };
+        args.llm_proxy = Some(recorded.to_env_value());
+        let payload = payload_of(&args);
+        assert_eq!(
+            payload["llm_proxy"],
+            serde_json::json!({
+                "url": "https://proxy.example.com:18443",
+                "capture_session_id": "0190f1d2-3a4b-7c5d-8e6f-0123456789ab",
+            }),
+            "llm_proxy carries the url and the capture session id: {payload}; {}",
+            log_failure_hint(&log)
+        );
+
+        // A value carrying anything else (a token) is refused whole, and a
+        // malformed one is ignored: neither is recorded.
+        for bad in [
+            r#"{"url":"https://proxy.example.com","capture_session_id":"abc","token":"ahpx_fake"}"#,
+            r#"{"url":"http://proxy.example.com","capture_session_id":"abc"}"#,
+            r#"{"url":"https://proxy.example.com","capture_session_id":"a:b"}"#,
+            "not json",
+        ] {
+            args.llm_proxy = Some(bad.to_string());
+            let payload = payload_of(&args);
+            assert!(
+                payload.get("llm_proxy").is_none() && !payload.to_string().contains("ahpx_fake"),
+                "{bad} must not be recorded: {payload}; {}",
+                log_failure_hint(&log)
+            );
+        }
     }
 
     #[test]
@@ -3379,6 +3456,72 @@ pub struct RecordArgs {
         env = "AH_RECORD_REMOTE_STARTING_POINT"
     )]
     pub remote_starting_point: Option<String>,
+
+    /// The remote LLM proxy the recorded launch routes through, as the JSON
+    /// object [`RecordedLlmProxy`] (`{"url", "capture_session_id"}`), recorded
+    /// as `session_metadata.llm_proxy` so the remote proxy's capture log can
+    /// be correlated with this recording (`specs/Remote-LLM-Proxy.md` § Client
+    /// side, step 4; decision Q15 of the Remote LLM Proxy milestones).
+    ///
+    /// Read from [`RECORD_LLM_PROXY_ENV`] only: it is deliberately not a
+    /// command-line option. It never carries the device token.
+    #[arg(skip = std::env::var(RECORD_LLM_PROXY_ENV).ok())]
+    pub llm_proxy: Option<String>,
+}
+
+/// The environment variable a launcher hands the recorder the remote LLM
+/// proxy's session metadata in ([`RecordArgs::llm_proxy`]).
+pub const RECORD_LLM_PROXY_ENV: &str = "AH_RECORD_LLM_PROXY";
+
+/// `session_metadata.llm_proxy`: which remote LLM proxy a recorded launch
+/// went through and the capture session its requests are logged under. Both
+/// are non-secret; the proxy binds the capture session to the device token,
+/// which is never recorded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedLlmProxy {
+    /// The proxy's `https://` origin.
+    pub url: String,
+    /// The capture session id the proxy issued.
+    pub capture_session_id: String,
+}
+
+impl RecordedLlmProxy {
+    /// Parse and validate the [`RECORD_LLM_PROXY_ENV`] value: exactly the two
+    /// fields, an `https://` URL without whitespace, and a capture session id
+    /// of 1-128 letters, digits, `-`, `_` and `.`. `None` (with a warning that
+    /// does not echo the value) for anything else, so a malformed value is
+    /// never recorded.
+    pub fn parse(value: &str) -> Option<Self> {
+        let parsed: Self = match serde_json::from_str(value) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                warn!("Ignoring {RECORD_LLM_PROXY_ENV}: not a {{url, capture_session_id}} object");
+                return None;
+            }
+        };
+        let url_ok = parsed.url.starts_with("https://")
+            && parsed.url.len() <= 2048
+            && !parsed.url.chars().any(|c| c.is_whitespace() || c.is_control());
+        let id_ok = !parsed.capture_session_id.is_empty()
+            && parsed.capture_session_id.len() <= 128
+            && parsed
+                .capture_session_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+        if url_ok && id_ok {
+            Some(parsed)
+        } else {
+            warn!("Ignoring {RECORD_LLM_PROXY_ENV}: invalid url or capture session id");
+            None
+        }
+    }
+
+    /// The [`RECORD_LLM_PROXY_ENV`] value for this record.
+    pub fn to_env_value(&self) -> String {
+        serde_json::json!({ "url": self.url, "capture_session_id": self.capture_session_id })
+            .to_string()
+    }
 }
 
 /// Extract branch points from a recorded session

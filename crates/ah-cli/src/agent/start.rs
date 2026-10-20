@@ -3037,6 +3037,12 @@ pub struct AgentStartArgs {
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
 
+    /// The remote LLM proxy this launch routes its agent through
+    /// (`specs/Remote-LLM-Proxy.md`, milestone M5), decided by `run` through
+    /// [`crate::agent::remote_llm_proxy::resolve_for_launch`]. Not a flag.
+    #[arg(skip)]
+    pub remote_llm_proxy: Option<crate::agent::remote_llm_proxy::RemoteLlmProxyLaunch>,
+
     /// The arguments a direct launcher received after `--`
     /// (`ah <agent> … -- AGENT_ARGS…`), forwarded to the agent CLI verbatim
     /// and in order (`specs/CLI/direct-launchers.md`).
@@ -3840,6 +3846,22 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: AgentLaunchConfig,
     ) -> anyhow::Result<(tokio::process::Command, bool)> {
+        // Remote LLM proxy (milestone M5): the agent runs behind the device
+        // relay instead, whatever `--no-monitoring` says. The relay is a
+        // wrapper with an `--out-dir` like the capture wrapper, which the
+        // sandbox arms make visible to it.
+        if let Some(remote) = &self.remote_llm_proxy {
+            let command = super::remote_llm_proxy::prepare_agent_command(
+                remote,
+                agent,
+                agent_software,
+                config,
+                self.session_id.as_deref(),
+                self.account.as_deref(),
+            )
+            .await?;
+            return Ok((command, true));
+        }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
         let codex_capture = capture_requested
             && matches!(
@@ -4035,7 +4057,9 @@ impl AgentStartArgs {
         let agent_home_cleanup = self
             .agent_home_session_cleanup_target(agent_software, &config.home_dir)
             .map(|home_dir| (agent_software, home_dir));
-        if !self.request_capture_should_wrap_agent(agent_software) {
+        if !self.request_capture_should_wrap_agent(agent_software)
+            && self.remote_llm_proxy.is_none()
+        {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
             // whole session; there is no post-child point at which to tear them
@@ -6893,7 +6917,35 @@ impl AgentStartArgs {
         // Build the selected-account projection before proxy preparation so a
         // selected Claude account can refresh before the proxy captures provider
         // credentials. This is required for local and remote proxy launches.
-        let mut config = self.build_agent_config(agent_software, &resolved_credentials).await?;
+        //
+        // Remote LLM proxy (milestone M5): decided first, because a remote
+        // launch projects no device-side provider credential into the session
+        // home (the proxy injects the credential, decision Q12) and has no
+        // local MITM to carry a bootstrap or a note. Every remote-mode step
+        // lives in `super::remote_llm_proxy`.
+        self.remote_llm_proxy = super::remote_llm_proxy::resolve_for_launch(
+            self.cwd.as_deref(),
+            self.llm_api_proxy_url.as_deref(),
+            agent_software,
+            matches!(
+                self.execution_target(),
+                ExecutionTarget::Devcontainer | ExecutionTarget::Vm
+            ),
+        )?;
+        let no_device_credentials = ResolvedCredentials::EnvironmentFallback;
+        let mut config = self
+            .build_agent_config(
+                agent_software,
+                if self.remote_llm_proxy.is_some() {
+                    &no_device_credentials
+                } else {
+                    &resolved_credentials
+                },
+            )
+            .await?;
+        if self.remote_llm_proxy.is_some() {
+            config = super::remote_llm_proxy::launch_config(config);
+        }
 
         // The session's notification readers are bound to it here, while
         // `AH_HOME` and `AH_DAEMON_DB_PATH` still name its database: the scrub
@@ -6988,9 +7040,11 @@ impl AgentStartArgs {
         //
         // The agent is launched for it too: the adapter starts the conversation
         // under the id the spec pinned and allows exactly the bootstrapped
-        // command (`AgentLaunchConfig::monitor_bootstrap`).
-        let proxied = self.llm_api_proxy_url.is_some()
-            || self.request_capture_should_wrap_agent(agent_software);
+        // command (`AgentLaunchConfig::monitor_bootstrap`). A remote-mode
+        // launch (decided above) has no local MITM to start it.
+        let proxied = self.remote_llm_proxy.is_none()
+            && (self.llm_api_proxy_url.is_some()
+                || self.request_capture_should_wrap_agent(agent_software));
         self.monitor_bootstrap = match monitor_bootstrap_for_launch(
             agent_software,
             agent.as_ref(),
@@ -7193,8 +7247,9 @@ impl AgentStartArgs {
             .await;
         }
 
-        // Handle LLM API proxy configuration.
-        if let Some(proxy_url) = &self.llm_api_proxy_url {
+        // Handle LLM API proxy configuration. In remote mode the flag names
+        // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
+        if let (Some(proxy_url), None) = (&self.llm_api_proxy_url, &self.remote_llm_proxy) {
             let session_api_key = Self::prepare_proxy_session_for_launch_with(
                 agent_software,
                 &config,

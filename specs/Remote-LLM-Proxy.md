@@ -1,6 +1,9 @@
 # Remote LLM Proxy
 
-> **Status:** ☐ Planned
+> **Status:** ✓ Implemented — milestones M0-M5 of
+> [2026-10-16-Remote-LLM-Proxy.milestones.org](../milestones/2026-10-16-Remote-LLM-Proxy.milestones.org).
+> The open points below were resolved conservatively there (decisions Q1-Q16),
+> pending confirmation by the spec owner.
 
 ## Overview
 
@@ -111,6 +114,17 @@ When `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given), `ah <agent>`:
 3. points the agent at the proxy (`HTTPS_PROXY` or the agent's base-URL
    variable) with the token, and gives it a placeholder credential when the
    agent requires one to start;
+
+   _Implemented as (decision Q6):_ the agent is pointed at a loopback
+   **device relay** (`HTTPS_PROXY`), and only the relay holds the token: it
+   adds `Proxy-Authorization: Basic base64(capture_session_id:token)` on its
+   own connections to the proxy, and tunnels non-provider `CONNECT` targets
+   from the device directly (Q8). The token is never in the agent's
+   environment, argv or files
+   ([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
+   Every provider credential the operator exported is removed from the
+   agent's environment and the placeholder is set instead (Q12).
+
 4. records the proxy's capture session id in the session record, so capture
    from the remote proxy can be correlated with the local AHR recording.
 
@@ -120,27 +134,54 @@ An unreachable proxy, a fingerprint mismatch, or a rejected token fails the
 launch with a diagnostic. There is no silent fallback to direct provider
 access. A fallback would send traffic around the user's chosen controls.
 
+Remote mode applies with or without `--no-monitoring`. It refuses, with a
+diagnostic, the launches it cannot route: devcontainer and VM executors, the
+ACP client, browser-automation agents and Go-based agents on macOS (Q11).
+
 ## Open Questions
 
 - **Go clients on macOS.** Go ignores `SSL_CERT_FILE` on macOS, so Go-based
   agents need the CA in the user's login keychain trust settings or an
   agent-specific option. Which agents are affected is tracked in
   [3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md](3rd-Party-Agents/Monitoring-Transport-Trust-and-Proxy-Research.md).
+
+  _Resolved (Q11):_ an affected agent (`agy`) fails the launch on macOS
+  with a diagnostic; a launch never modifies the keychain.
+
 - **Subscription credentials.** Some subscription logins (OAuth refresh tokens)
   rotate on use. A proxy injecting them centrally must be their only user, or
   refresh-token reuse invalidates them on every device.
 
+  _Resolved (Q10):_ the proxy refuses credentials that rotate on use
+  (`remote_proxy_rotating_credential_unsupported`) until single-holder
+  ownership is designed.
+
 ## Key Integration Tests
 
-Planned:
+Implemented (the processes run on separate `127.0.0.1` ports rather than in
+separate network namespaces, decision Q16):
 
 - A device with a valid token runs an agent against a simulated provider
-  through a remote proxy on another network namespace. The provider sees the
-  real credential, and the agent's process environment contains only the
-  placeholder.
+  through a remote proxy. The provider sees the real credential, and the
+  agent's process environment contains only the placeholder
+  (`e2e_remote_proxy_injects_server_credential_and_rejects_unauthenticated`,
+  `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`;
+  `device_relay_keeps_token_out_of_child_env_argv_and_files`,
+  `crates/llm-api-proxy/tests/device_relay.rs`).
 - A request without a token, or with a revoked one, is rejected before any
-  upstream connection.
+  upstream connection (the same e2e test;
+  `e2e_remote_proxy_revoked_device_token_rejected_before_upstream_connection`;
+  `serve_remote_rejects_missing_and_unknown_token_before_upstream_connection`).
 - A tampered certificate (fingerprint mismatch) fails the launch. A rotated CA
-  is picked up on the next launch.
+  is picked up on the next launch
+  (`remote_proxy_ca_fetch_fails_closed_on_fingerprint_mismatch`, the wrong-pin
+  phase of the first e2e test, `e2e_remote_proxy_rotated_ca_picked_up_on_next_launch`).
 - A certificate for a host outside the name constraints, signed by the proxy CA, is
-  rejected by the agent's TLS stack.
+  rejected by the agent's TLS stack
+  (`remote_proxy_ca_out_of_scope_leaf_rejected_by_agent_tls_stacks`,
+  `crates/llm-api-proxy/tests/remote_proxy_ca.rs`: rustls, curl and Node.js).
+- An unreachable proxy fails the launch with no direct provider request
+  (`e2e_remote_proxy_unreachable_fails_launch_without_fallback`), and a
+  recorded launch records the proxy and its capture session in the AHR
+  session metadata
+  (`e2e_remote_proxy_recorded_launch_records_and_joins_capture_session`).

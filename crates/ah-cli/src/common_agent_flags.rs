@@ -819,6 +819,7 @@ impl CommonAgentFlags {
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            remote_llm_proxy: None,
             // The launcher sets these from its own arguments after `--`.
             passthrough_args: Vec::new(),
             no_record: self.no_record,

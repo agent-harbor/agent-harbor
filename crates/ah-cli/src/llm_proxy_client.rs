@@ -402,6 +402,23 @@ impl RemoteProxyClient {
         }
     }
 
+    /// Prepare a launch that joins a capture session an earlier step of the
+    /// same launch opened with [`RemoteProxyClient::prepare`] (the recorded
+    /// launcher opens it before the recorder starts, so the recording names
+    /// it): the verified CA (steps 1-2) and the cached device token (step 3),
+    /// without opening a second session.
+    ///
+    /// The token is the one that opened the session, read back from the
+    /// owner-only cache. When the cache no longer holds a token (it was
+    /// discarded in between), a new one is issued; the proxy then refuses
+    /// the session, because it is bound to the token that opened it, and the
+    /// agent's requests fail closed.
+    pub async fn verified_ca_and_token(&self) -> ClientResult<(VerifiedCa, DeviceProxyToken)> {
+        let ca = self.verified_ca().await?;
+        let (token, _) = self.load_or_issue_token().await?;
+        Ok((ca, token))
+    }
+
     /// The proxy's CA certificate, verified against the server's report and
     /// the optional pin, from the cache when the report still names it.
     pub async fn verified_ca(&self) -> ClientResult<VerifiedCa> {

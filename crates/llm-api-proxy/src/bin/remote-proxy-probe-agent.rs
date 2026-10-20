@@ -1,0 +1,439 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! A **probe agent** for the remote LLM proxy's end-to-end tests
+//! (milestone M5 of `milestones/2026-10-16-Remote-LLM-Proxy.milestones.org`).
+//!
+//! It stands in for a real agent CLI where a test must observe what the agent
+//! was given rather than what an LLM said. It:
+//!
+//! 1. records its argv, its whole environment and its working directory;
+//! 2. sends one provider request the way a proxied agent does: a `CONNECT`
+//!    through `HTTPS_PROXY` (when set) to the provider host, then TLS that
+//!    trusts **only** the roots named by the process-scoped trust variables
+//!    (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
+//!    `CODEX_CA_CERTIFICATE`), carrying the API key from its environment;
+//! 3. writes a JSON report with all of it, plus every file it read or wrote.
+//!
+//! Without `HTTPS_PROXY` it connects to `--direct-addr` (a test's loopback
+//! provider standing in for the provider's own address), so a launch that
+//! fell back to direct access is observable without leaving the host; with
+//! neither it sends nothing.
+//!
+//! It also reports the command line and environment of each of its ancestor
+//! processes as `/proc` shows them to any process of the same user (Linux),
+//! whether the `--check-path` paths exist while it runs, and, with
+//! `--tunnel-target`, the result of a `CONNECT` round trip to that target.
+//!
+//! Usage: `remote-proxy-probe-agent --report PATH [--host HOST] [--path PATH]
+//! [--api-key-env NAME] [--api-key-header NAME] [--direct-addr ADDR]
+//! [--tunnel-target HOST:PORT] [--check-path PATH]... [--ready-file PATH]
+//! [--wait-for PATH] [-- AGENT-ARGS...]`. `--version` prints a version and
+//! exits.
+
+// A test helper binary: it reports on stdout and stderr by design.
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{self, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+
+/// The trust variables a launch may set, in the order they are read.
+const TRUST_VARS: &[&str] = &[
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "CODEX_CA_CERTIFICATE",
+];
+
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct Options {
+    report: PathBuf,
+    host: String,
+    path: String,
+    api_key_env: String,
+    api_key_header: String,
+    direct_addr: Option<SocketAddr>,
+    tunnel_target: Option<String>,
+    paths_to_check: Vec<PathBuf>,
+    ready_file: Option<PathBuf>,
+    wait_for: Option<PathBuf>,
+    agent_args: Vec<String>,
+}
+
+fn parse_options() -> Result<Option<Options>, String> {
+    let mut args = std::env::args().skip(1);
+    let mut report = None;
+    let mut options = Options {
+        report: PathBuf::new(),
+        host: "api.anthropic.com".to_string(),
+        path: "/v1/messages".to_string(),
+        api_key_env: "ANTHROPIC_API_KEY".to_string(),
+        api_key_header: "x-api-key".to_string(),
+        direct_addr: None,
+        tunnel_target: None,
+        paths_to_check: Vec::new(),
+        ready_file: None,
+        wait_for: None,
+        agent_args: Vec::new(),
+    };
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--version" => return Ok(None),
+            "--report" => report = Some(PathBuf::from(value("--report")?)),
+            "--host" => options.host = value("--host")?,
+            "--path" => options.path = value("--path")?,
+            "--api-key-env" => options.api_key_env = value("--api-key-env")?,
+            "--api-key-header" => options.api_key_header = value("--api-key-header")?,
+            "--tunnel-target" => options.tunnel_target = Some(value("--tunnel-target")?),
+            "--check-path" => options.paths_to_check.push(PathBuf::from(value("--check-path")?)),
+            "--ready-file" => options.ready_file = Some(PathBuf::from(value("--ready-file")?)),
+            "--wait-for" => options.wait_for = Some(PathBuf::from(value("--wait-for")?)),
+            "--direct-addr" => {
+                options.direct_addr = Some(
+                    value("--direct-addr")?
+                        .parse()
+                        .map_err(|error| format!("--direct-addr: {error}"))?,
+                );
+            }
+            "--" => {
+                options.agent_args = args.collect();
+                break;
+            }
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    options.report = report.ok_or("--report is required")?;
+    Ok(Some(options))
+}
+
+/// The result of the provider request.
+#[derive(Default)]
+struct Outcome {
+    route: String,
+    status: Option<u16>,
+    body: String,
+    error: Option<String>,
+}
+
+fn main() {
+    let options = match parse_options() {
+        Ok(Some(options)) => options,
+        Ok(None) => {
+            println!("1.0.0 (remote-proxy-probe-agent)");
+            return;
+        }
+        Err(error) => {
+            eprintln!("remote-proxy-probe-agent: {error}");
+            std::process::exit(2);
+        }
+    };
+    wait_until_released(&options);
+    let mut files_read = Vec::new();
+    let tunnel = options.tunnel_target.as_deref().map(open_tunnel);
+    let outcome = send_request(&options, &mut files_read);
+    let ancestors = ancestor_processes();
+    let env: BTreeMap<String, String> = std::env::vars_os()
+        .map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    let report = serde_json::json!({
+        "argv": std::env::args().collect::<Vec<_>>(),
+        "agent_args": options.agent_args,
+        "env": env,
+        "cwd": std::env::current_dir().ok(),
+        "files_read": files_read,
+        "files_written": [options.report.clone()],
+        "request": {
+            "route": outcome.route,
+            "status": outcome.status,
+            "body": outcome.body,
+            "error": outcome.error,
+        },
+        "tunnel": tunnel,
+        "paths": options
+            .paths_to_check
+            .iter()
+            .map(|path| (path.display().to_string(), path.exists()))
+            .collect::<BTreeMap<_, _>>(),
+        "ancestors": ancestors,
+    });
+    let written = std::fs::File::create(&options.report).and_then(|mut file| {
+        file.write_all(report.to_string().as_bytes())?;
+        file.sync_all()
+    });
+    if let Err(error) = written {
+        eprintln!("remote-proxy-probe-agent: writing the report failed: {error}");
+        std::process::exit(2);
+    }
+    // Exit 0 only when the provider answered 2xx, so the launcher's exit code
+    // reflects the agent's outcome.
+    let ok = outcome.status.is_some_and(|status| (200..300).contains(&status));
+    std::process::exit(if ok { 0 } else { 3 });
+}
+
+fn send_request(options: &Options, files_read: &mut Vec<PathBuf>) -> Outcome {
+    let mut outcome = Outcome::default();
+    let proxy = ["HTTPS_PROXY", "https_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()));
+    let result = (|| -> Result<(u16, String), String> {
+        let mut roots = RootCertStore::empty();
+        for name in TRUST_VARS {
+            let Some(path) = std::env::var_os(name).map(PathBuf::from) else {
+                continue;
+            };
+            let pem = std::fs::read(&path).map_err(|error| format!("{name}: {error}"))?;
+            if !files_read.contains(&path) {
+                files_read.push(path);
+            }
+            for cert in rustls_pemfile::certs(&mut pem.as_slice()).flatten() {
+                // A bundle may hold certificates rustls cannot use; skip them.
+                let _ = roots.add(cert);
+            }
+        }
+        if roots.is_empty() {
+            return Err("no trust variable names a CA certificate".to_string());
+        }
+        let tcp = match (&proxy, options.direct_addr) {
+            (Some(proxy), _) => {
+                outcome.route = format!("proxy {proxy}");
+                connect_through_proxy(proxy, &options.host)?
+            }
+            (None, Some(direct)) => {
+                outcome.route = format!("direct {direct}");
+                TcpStream::connect_timeout(&direct, IO_TIMEOUT)
+                    .map_err(|error| format!("direct connect: {error}"))?
+            }
+            (None, None) => {
+                outcome.route = "none".to_string();
+                return Err("no HTTPS_PROXY and no --direct-addr: nothing sent".to_string());
+            }
+        };
+        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+        tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+        let mut config = ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|error| error.to_string())?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let server_name =
+            ServerName::try_from(options.host.clone()).map_err(|error| error.to_string())?;
+        let connection = ClientConnection::new(Arc::new(config), server_name)
+            .map_err(|error| error.to_string())?;
+        let mut tls = StreamOwned::new(connection, tcp);
+        let api_key = std::env::var(&options.api_key_env).unwrap_or_default();
+        let body =
+            r#"{"model":"probe","max_tokens":1,"messages":[{"role":"user","content":"probe"}]}"#;
+        let request = format!(
+            "POST {path} HTTP/1.1\r\nHost: {host}\r\n{header}: {api_key}\r\ncontent-type: \
+             application/json\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}",
+            path = options.path,
+            host = options.host,
+            header = options.api_key_header,
+            length = body.len(),
+        );
+        tls.write_all(request.as_bytes())
+            .map_err(|error| format!("TLS write: {error}"))?;
+        tls.flush().map_err(|error| format!("TLS flush: {error}"))?;
+        let mut raw = Vec::new();
+        match tls.read_to_end(&mut raw) {
+            Ok(_) => {}
+            // A peer that closes without close_notify still delivered its
+            // response; anything else before a head is a failure.
+            Err(error) if !raw.is_empty() => {
+                let _ = error;
+            }
+            Err(error) => return Err(format!("TLS read: {error}")),
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .ok_or_else(|| "no HTTP status in the response".to_string())?;
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_string())
+            .unwrap_or_default();
+        Ok((status, body))
+    })();
+    match result {
+        Ok((status, body)) => {
+            outcome.status = Some(status);
+            outcome.body = body;
+        }
+        Err(error) => outcome.error = Some(error),
+    }
+    outcome
+}
+
+/// `CONNECT host:443` through an `http://` proxy; the open tunnel.
+fn connect_through_proxy(proxy: &str, host: &str) -> Result<TcpStream, String> {
+    let authority = proxy
+        .trim()
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("HTTPS_PROXY {proxy} is not an http:// proxy"))?
+        .trim_end_matches('/');
+    // Like real clients, accept (and ignore) user info in the proxy URL.
+    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let addr: SocketAddr =
+        authority.parse().map_err(|error| format!("HTTPS_PROXY {proxy}: {error}"))?;
+    let mut tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
+        .map_err(|error| format!("proxy connect: {error}"))?;
+    tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+    write!(
+        tcp,
+        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"
+    )
+    .map_err(|error| format!("proxy write: {error}"))?;
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match tcp.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            Ok(_) => break,
+            Err(error) => return Err(format!("proxy read: {error}")),
+        }
+        if head.len() > 16 * 1024 {
+            return Err("proxy response head too large".to_string());
+        }
+    }
+    let text = String::from_utf8_lossy(&head);
+    let status = text.split_whitespace().nth(1).unwrap_or("");
+    if status != "200" {
+        return Err(format!(
+            "proxy refused CONNECT: {}",
+            text.lines().next().unwrap_or("")
+        ));
+    }
+    Ok(tcp)
+}
+
+/// `CONNECT target` through `HTTPS_PROXY` and read what the target sends
+/// first: `{status_line, received}` or `{error}`.
+fn open_tunnel(target: &str) -> serde_json::Value {
+    let Some(proxy) = ["HTTPS_PROXY", "https_proxy"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.trim().is_empty()))
+    else {
+        return serde_json::json!({ "error": "no HTTPS_PROXY" });
+    };
+    let result = (|| -> Result<(String, String), String> {
+        let authority = proxy
+            .trim()
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("HTTPS_PROXY {proxy} is not an http:// proxy"))?
+            .trim_end_matches('/');
+        let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let addr: SocketAddr = authority.parse().map_err(|error| format!("{error}"))?;
+        let mut tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
+            .map_err(|error| format!("proxy connect: {error}"))?;
+        tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
+        write!(tcp, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
+            .map_err(|error| format!("proxy write: {error}"))?;
+        let mut head = Vec::new();
+        let mut byte = [0_u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
+            match tcp.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                Ok(_) => break,
+                Err(error) => return Err(format!("proxy read: {error}")),
+            }
+        }
+        let status_line = String::from_utf8_lossy(&head).lines().next().unwrap_or("").to_string();
+        let mut received = vec![0_u8; 64];
+        let read = if status_line.split_whitespace().nth(1) == Some("200") {
+            // Round trip: send a line and read what the target answers.
+            tcp.write_all(b"ping\n").map_err(|error| format!("tunnel write: {error}"))?;
+            tcp.read(&mut received).unwrap_or(0)
+        } else {
+            0
+        };
+        received.truncate(read);
+        Ok((status_line, String::from_utf8_lossy(&received).into_owned()))
+    })();
+    match result {
+        Ok((status_line, received)) => {
+            serde_json::json!({ "status_line": status_line, "received": received })
+        }
+        Err(error) => serde_json::json!({ "error": error }),
+    }
+}
+
+/// The command line and environment of every ancestor process (parent
+/// first, at most 12, stopping before pid 1) as any process of the same user
+/// can read them (`/proc/<pid>/cmdline`, `/proc/<pid>/environ`); an empty
+/// list where `/proc` does not exist. An ancestor whose files cannot be read
+/// (another user's) is listed with `null` contents.
+fn ancestor_processes() -> serde_json::Value {
+    #[cfg(target_os = "linux")]
+    {
+        let split = |pid: u32, name: &str| -> Option<Vec<String>> {
+            let raw = std::fs::read(format!("/proc/{pid}/{name}")).ok()?;
+            Some(
+                raw.split(|byte| *byte == 0)
+                    .filter(|part| !part.is_empty())
+                    .map(|part| String::from_utf8_lossy(part).into_owned())
+                    .collect(),
+            )
+        };
+        // `/proc/<pid>/stat`: "pid (comm) state ppid ..."; comm may contain
+        // spaces and parentheses, so parse after the last ')'
+        // (https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html).
+        let parent_of = |pid: u32| -> Option<u32> {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            let rest = &stat[stat.rfind(')')? + 1..];
+            rest.split_whitespace().nth(1)?.parse().ok()
+        };
+        let mut ancestors = Vec::new();
+        let mut pid = std::os::unix::process::parent_id();
+        while pid > 1 && ancestors.len() < 12 {
+            ancestors.push(serde_json::json!({
+                "pid": pid,
+                "cmdline": split(pid, "cmdline"),
+                "environ": split(pid, "environ"),
+            }));
+            match parent_of(pid) {
+                Some(parent) => pid = parent,
+                None => break,
+            }
+        }
+        serde_json::Value::Array(ancestors)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        serde_json::Value::Array(Vec::new())
+    }
+}
+
+/// `--ready-file` / `--wait-for`: tell a test the agent is running, then
+/// hold the provider request until the test releases it (for example after
+/// it revoked the device token mid-session). Gives up after two minutes.
+fn wait_until_released(options: &Options) {
+    if let Some(ready) = &options.ready_file {
+        let _ = std::fs::write(ready, b"ready");
+    }
+    let Some(release) = &options.wait_for else {
+        return;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    while !release.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
