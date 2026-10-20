@@ -2162,14 +2162,31 @@ same way on every platform (only the null device differs, `/dev/null` or
 | `snapshot_manifest { snapshot_id, query_json }`        | one of the session's snapshots          | the manifest                                                                             | no                 |
 | `snapshot_blob { snapshot_id, algorithm, hash }`       | one of the session's snapshots          | the blob, only if the snapshot contains it                                               | no                 |
 | `snapshot_materialize { snapshot_id, purpose }`        | `seek` or `fork { child_session_id }`   | `{"mountPath", "snapshot", "branch"?}`                                                   | yes                |
+| `list_hashed { scope, path, max_depth, max_entries }`  | as `list`                               | as `list`, each regular file with its BLAKE3 (none over 4 MiB)                           | no                 |
+| `remove { path, expect }`                              | `task_state` only                       | `missing`; a regular file only, never a link or through one                              | yes                |
+| `session_conversation {}`                              | the executor's recording of the session | `{"turns", "events", "truncated"}`: the user turns it recorded (newest 1 MiB)            | no                 |
+| `snapshot_diff { snapshot_id, against }`               | two of the session's snapshots          | the `SnapshotDiffResponse`                                                               | no                 |
+| `snapshot_delete { snapshot_id }`                      | one of the session's snapshots          | the `DeleteSnapshotResponse`                                                             | yes                |
+| `fork_discard { child_session_id }`                    | the fork a `fork` materialized          | `{"discarded"}`: its AgentHarborFS branch, then its directory; already gone is no error  | yes                |
 
-A `write`'s `expect` (`absent`, or `blake3 { hash }`) is checked and applied
-under the executor's per-file lock: the compare-and-set behind `If-Match`. A
-write, a milestone append, a snapshot and a materialization are not
-idempotent (`PullRpcRequest::is_idempotent`), so the server enqueues them as
+A `write`'s or a `remove`'s `expect` (`absent`, or `blake3 { hash }`) is
+checked and applied under the executor's per-file lock: the compare-and-set
+behind `If-Match`. A write, a removal, a milestone append, a snapshot, a
+materialization, a snapshot deletion and a fork discard are not idempotent
+(`PullRpcRequest::is_idempotent`), so the server enqueues them as
 non-idempotent commands and the executor runs them behind its command journal
 (§6.5; [Durable-Execution-State-and-HA.md §4](Durable-Execution-State-and-HA.md#4-ha-team-sharded-ownership--executor-gateways)):
 a redelivered append does not append twice.
+
+`list_hashed`, `remove` and the reads and writes are what the server moves a
+hosted task's state between two executors with
+([Hosted-Tenant-Isolation.md §Task state on more than one executor](Hosted-Tenant-Isolation.md#task-state-on-more-than-one-executor)).
+`session_conversation` is answered by the daemon itself, never the helper: the
+recording is the daemon's own (below its protected recordings directory),
+located by the session id alone, as a safe path component, never by a path
+the request names; a session this executor recorded nothing for has no turns.
+A hosted branch's child is launched with them
+([Hosted-Tenant-Isolation.md §Branches](Hosted-Tenant-Isolation.md#branches)).
 
 **Confinement (below the root).** Every `path` is relative to `root`:
 `/`-separated, non-empty, no `.` or `..` component, no absolute or drive
@@ -2200,7 +2217,12 @@ handle (a link or a junction in its place is refused), a fork's directory must
 not exist yet (`precondition_failed`), a seek view in its place is removed as
 what it is (a link as the link), and the content is copied through handles
 with every entry created new: nothing is ever written through a pre-existing
-link. The server keeps only the registry entry.
+link. The server keeps only the registry entry. A `fork_discard` opens the
+same directories the same way, deletes the fork's AgentHarborFS branch, and
+removes the fork's directory as what it is (a link in its place as the link;
+`remove_dir_all` removes a link inside the fork as the link); a `snapshot_diff`
+or `snapshot_delete` names only the session's own snapshots, as the manifest
+does.
 
 **Availability.** The server checks the executor's gateway lease for the
 organization before it enqueues anything: an executor that is not connected

@@ -1031,7 +1031,7 @@
     - [X] Follow-ups recorded as issues: the task routes' loop-state projections,
       seeding a hosted branch's agent conversation, executor-held snapshots in
       the generic snapshot routes, task state for a sub-session on another
-      executor.
+      executor (all four done in M13, Batch E2).
 
 *** Verification
     - test_name: hosted_task_state_is_served_from_the_tasks_executor
@@ -1111,4 +1111,93 @@
       status: passing
     - test_name: the_windows_null_device_is_a_log_sink
       description: on Windows, --log-file NUL initializes and discards the log instead of failing with Incorrect function
+      status: passing
+
+** M13: Hosted task state across executors, branch conversations, single-task projections and executor-held snapshots (Batch E2)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M12
+   :complexity: large
+   :END:
+
+   The design is in
+   [[file:../specs/Hosted-Tenant-Isolation.md][Hosted-Tenant-Isolation.md §Task state on more than one executor]],
+   §"The server's own filesystem" and §"Branches", and
+   [[file:../specs/Executor-Enrollment.md][Executor-Enrollment.md §6.9]].
+   Batch E1 left four follow-ups open; the owner decided the first
+   (2026-10-16): a session placed on another executor than its task's gets the
+   task's =.ah/= state synced, copied in when it starts and merged back when it
+   ends.
+
+*** Deliverables
+    - [X] The sync (=hosted_task_state_sync.rs=): a replica per executor and
+      workspace path, its base kept on the task's executor
+      (=.ah/sync/replicas/<key>/=); a copy at a replica's first start; a
+      reconcile by base, task and replica hashes at every start and end;
+      separate memory edits merged three-way by line; structured files
+      (=loop-state.json=, =graph.json=) carried by compare-and-set and never
+      merged textually; a concurrent change kept as a conflict copy on the
+      task's executor and logged on the session, never lost; every write and
+      removal a compare-and-set, a reconcile that meets a concurrent writer
+      starting over.
+    - [X] The merge-back is durable: the placement stays =merging= until it
+      lands, every replica resumes a =merging= placement at boot, a merge that
+      cannot reach an executor is retried with backoff and never dropped; the
+      copy-in waits up to 15 minutes for its executors, then fails the session
+      with the reason.
+    - [X] Executor operations =list_hashed=, =remove= (a compare-and-set
+      recorded in the operation journal, never through a link),
+      =session_conversation= (the daemon's own recording, by session id),
+      =snapshot_diff=, =snapshot_delete= and =fork_discard=.
+    - [X] A hosted branch carries its parent's conversation by prompt replay
+      (=contextReconstruction: "replay"=), read from the parent's executor's
+      recording before the fork.
+    - [X] A hosted branch whose placement (or request) fails after the fork
+      has the fork discarded on the executor.
+    - [X] =GET /api/v1/tasks/{id}=, its =sessions=, =features= and =events=
+      routes read the loop state from the task's executor, absent (never an
+      error) when it does not answer; the listing does not.
+    - [X] The generic snapshot routes (list, show, diff, delete, reclaim)
+      serve executor-held snapshots through their registry entries; the
+      request role holds =DELETE= on =fs_snapshots= (converged by ah-migrate,
+      checked at boot); a blob read without its snapshot names the form that
+      works.
+    - [X] Windows: ah-background-proc's =InteractError= is platform-independent
+      (as =resolve= is), the Unix-only monitor and live Anti-Halting tests and
+      their helpers are gated, and the launch-plan fixture spells a
+      platform-absolute path.
+
+*** Verification
+    - test_name: a_sub_session_on_another_executor_works_on_the_tasks_state_and_merges_it_back
+      description: two executors of one organization over a real gateway and QUIC; a sub-session placed on the second by a requirement only it meets gets the task's state copied in before its agent starts (pre-existing replica files replaced or removed, the backstore and recipes untouched); at its end a clean memory merge, a structured file and an added file carried, a removal carried, two conflicts (memory and graph) kept as copies and logged; org B's executor reached by none of it; the server's disk untouched
+      status: passing
+    - test_name: a_merge_that_cannot_reach_the_tasks_executor_waits_and_survives_a_restart
+      description: a sub-session ending while the task's executor is disconnected stays merging; a new server instance recovers it and the merge lands once the executor reconnects
+      status: passing
+    - test_name: a_hosted_branch_carries_its_parents_conversation
+      description: the child is launched with the parent's recorded user turns and the injected message, contextReconstruction replay; a parent with no recording leaves the child unseeded
+      status: passing
+    - test_name: a_hosted_branch_whose_placement_fails_leaves_no_fork_behind
+      description: a placement refused by the database after the fork leaves no fork on the executor; a later branch keeps its fork
+      status: passing
+    - test_name: the_single_task_routes_read_the_loop_state_from_the_tasks_executor
+      description: phase, summary, iteration, the startup session and the feature catalog come from the task's executor; the listing shows none; org B reads its own; offline is 200 with the projections absent
+      status: passing
+    - test_name: the_generic_snapshot_routes_serve_executor_held_snapshots
+      description: list, show and diff of executor-held snapshots; delete and reclaim on the executor and in the registry (the active snapshot pinned); cross-org answers as missing; a bare blob read names ?snapshot=; offline delete is 503 and keeps the entry
+      status: passing
+    - test_name: a_hashed_listing_and_a_removal_are_confined_compare_and_sets
+      description: list_hashed hashes regular files (none over the limit); remove is a compare-and-set below .ah/, refuses outside paths and directories
+      status: passing
+    - test_name: a_removal_never_acts_on_or_through_a_link
+      description: (Unix) a link at or on the way to the path is refused and nothing outside is removed
+      status: passing
+    - test_name: a_session_conversation_comes_from_the_executors_own_recording
+      description: the user turns of the executor's recording by session id; none without one; an unsafe id is refused; the helper never reads a recording
+      status: passing
+    - test_name: snapshot_diffs_deletions_and_fork_discards_belong_to_their_session
+      description: diff and delete only the session's own snapshots; a fork discard removes the fork and its branch, again is no error
+      status: passing
+    - test_name: executor_snapshot_registry_entries_are_listed_and_deleted_per_org
+      description: through the real request login under forced RLS, the registry is listed and deleted only in the signed organization
       status: passing

@@ -1126,6 +1126,16 @@ Optional fields (present only when available):
 - `executive_summary`: Human-readable summary of task progress from the loop driver. Absent when not written by the loop driver.
 - `elapsed_ms`: Milliseconds elapsed since `created_at`. Server-computed.
 
+In a hosted deployment the loop-driver fields (`loop_state`, `iteration`,
+`phase`, `executive_summary` and the loop-state session ids) are read from
+`.ah/loop-state/loop-state.json` in the task's workspace on the task's
+executor, with a bounded wait (5 s), and so are `GET /api/v1/tasks/{id}/sessions`
+(with `task-config.json`) and `GET /api/v1/tasks/{id}/features`
+(`feature-catalog.json`). An executor that is not connected or does not answer
+leaves them absent and the route still answers `200`. `GET /api/v1/tasks` never
+reads them in a hosted deployment
+([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+
 Response `404 Not Found` when the task does not exist.
 
 #### Stream Task Events
@@ -2580,6 +2590,8 @@ Implemented M7 snapshot endpoints:
 - `GET /api/v1/snapshots/{a}/diff?against={b}` — diff two AgentHarborFS snapshots by local id or `ah1s:` content id. This is the fundamental primitive every other snapshot-derived diff endpoint reduces to.
 - `PUT /api/v1/snapshots/{id}/files/{path}`, `DELETE /api/v1/snapshots/{id}/files/{path}`, and `POST /api/v1/snapshots/{id}/directories/{path}` — registered mutation guards that return `403 Forbidden` because snapshots are immutable/read-only resources.
 
+**Hosted deployments.** A hosted session's snapshots are held by its executor, and the server keeps their registry entries. `GET /api/v1/snapshots` lists the organization's executor-held snapshots (of the sessions the caller may address) with its own, filtered by `sessionId` and `branchId`; `GET /api/v1/snapshots/{id}` answers the registry's record; `GET /api/v1/snapshots/{a}/diff?against={b}` is computed by the executor, and both must be snapshots of the same session (`400` otherwise); `DELETE /api/v1/snapshots/{id}` and `POST /api/v1/sessions/{id}/fs-snapshots/reclaim` delete the snapshot on its executor, then its registry entry. Another organization's snapshot answers as a missing one; an executor that is not connected is `503 {"code": "executor_unavailable"}` and the entry is kept ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+
 Implemented M8 AgentHarborFS branch endpoints:
 
 - `GET /api/v1/branches` — list AgentHarborFS task-management branches, optionally filtered by `workspacePath` or `sessionId`.
@@ -2607,7 +2619,7 @@ implementations.
 
 Implemented Editor-Support M29 AgentHarborFS sync endpoints:
 
-- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)). In a hosted deployment the blob of a hosted session's snapshot is read from the session's executor, which holds the content: the request names the snapshot (`?snapshot={id}`), and the executor releases the blob only if that snapshot contains it. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` likewise serves such a snapshot's manifest from its executor.
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)). In a hosted deployment the blob of a hosted session's snapshot is read from the session's executor, which holds the content: the request names the snapshot (`?snapshot={id}`), and the executor releases the blob only if that snapshot contains it; without `?snapshot` a blob the server does not hold itself is `404`, and the answer names that form. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` likewise serves such a snapshot's manifest from its executor.
 - `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
 - `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
 - `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
@@ -2628,7 +2640,7 @@ Implemented M10 session branching endpoint:
 
 - `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
 
-  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The snapshot is resolved against the parent's timeline (the server's registry of the snapshots that executor holds); the executor then forks it into a new workspace beside the parent's (`<parent of the workspace>/.ah-session-branches/<child>`) with an AgentHarborFS branch of its own, and the child is placed on that executor, and only there, atomically with its row. `workspaceMount` and `branchId` are the executor's. The server never materializes a snapshot or runs a branch itself. Another organization's session is `404`; a parent whose executor is not connected is `503 {"code": "executor_unavailable"}`, before any session exists ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches)).
+  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The snapshot is resolved against the parent's timeline (the server's registry of the snapshots that executor holds); the executor then forks it into a new workspace beside the parent's (`<parent of the workspace>/.ah-session-branches/<child>`) with an AgentHarborFS branch of its own, and the child is placed on that executor, and only there, atomically with its row. `workspaceMount` and `branchId` are the executor's. The server never materializes a snapshot or runs a branch itself. Another organization's session is `404`; a parent whose executor is not connected is `503 {"code": "executor_unavailable"}`, before any session exists. The child carries its parent's conversation by prompt replay: the parent's executor answers the user turns its own recording of the parent holds, the child is launched with them and then the injected message, and the response carries `"contextReconstruction": "replay"` with a warning (an executor's launch cannot resume a native session); a parent its executor recorded nothing for leaves both absent. A branch that fails after the fork (its placement, or a dropped request) has its fork discarded on the executor ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches)).
 
   Request:
 
