@@ -2771,6 +2771,39 @@ test.describe('modern browser automation path', () => {
     });
   });
 
+  test('backfillThreads rejects invalid pacing parameters before starting a browser', async () => {
+    await withAutomationRpcModule(async ({ AutomationRpcServer, JsonRpcErrorCode }, _state) => {
+      const server = new AutomationRpcServer();
+      const profilePath = testProfilePath('invalid-backfill-pacing-profile');
+      const spacingError = 'requestSpacingMs must be an integer from 0 to 600000';
+      const cases: Array<[Record<string, unknown>, string]> = [
+        [{ requestSpacingMs: 600_001 }, spacingError],
+        [{ requestSpacingMs: -1 }, spacingError],
+        [{ requestSpacingMs: 1.5 }, spacingError],
+        [{ requestSpacingMs: '2000' }, spacingError],
+        [{ throttledEarlier: 'yes' }, 'throttledEarlier must be a boolean'],
+      ];
+
+      try {
+        for (const [i, [extra, message]] of cases.entries()) {
+          const id = 9301 + i;
+          const messages = await invokeRpc(
+            server,
+            'backfillThreads',
+            { provider: 'chatgpt', profilePath, ...extra },
+            id,
+          );
+          expect(rpcResponse(messages, id).error).toMatchObject({
+            code: JsonRpcErrorCode.InvalidParams,
+            message,
+          });
+        }
+      } finally {
+        await shutdownServer(server);
+      }
+    });
+  });
+
   test('awaitLogin accepts timeout=0 as the no-expiry sentinel', async () => {
     await withAutomationRpcModule(async ({ AutomationRpcServer }, state) => {
       const server = new AutomationRpcServer();

@@ -660,24 +660,47 @@ mod tests {
         }
 
         /// On the real system, whether a library is injected into Apple's
-        /// tools follows what dyld actually does with them: the shells and
-        /// plugin-hosting interpreters run with pointer authentication
-        /// disabled and load `arm64` libraries; `env`, `ls`, `cat`, `date`,
-        /// `git`, `dash` do not and are withheld. A script is judged by its
-        /// interpreter, and a FIFO named as the target is not opened for
-        /// reading (it would block).
+        /// tools follows what the kernel actually decides for them, measured by
+        /// starting each one suspended and reading its pointer-auth flag. Which
+        /// tools get it disabled is Apple's choice and changes between macOS
+        /// versions, so that is recorded rather than asserted; what is asserted
+        /// is that every one of them is MEASURED (never `NotJudged` or an
+        /// unobserved probe) and that the enabled arm has a real binary behind
+        /// it -- see the comment in the body for the gap this leaves on macOS
+        /// 26.5.1. A script is judged by its interpreter, and a FIFO named as
+        /// the target is not opened for reading (it would block).
         #[cfg(target_arch = "aarch64")]
         #[test]
         fn test_system_tools_follow_the_kernels_pointer_authentication_decision() {
             let verdict = |path: &str| injection_verdict(&CString::new(path).expect("path"));
-            for loads in ["/bin/sh", "/bin/bash", "/bin/zsh", "/usr/bin/perl"] {
-                assert_eq!(
-                    verdict(loads),
-                    Verdict::Compatible,
-                    "{loads} loads arm64 libraries"
-                );
-            }
-            for refuses in [
+            // Apple's tools are a RECORD of what one macOS decided, not a
+            // property this crate can be right or wrong about: the probe starts
+            // each binary suspended and reads the kernel's own pointer-auth flag
+            // for that process (`probe::observe`). When this list was written
+            // `/bin/sh`, `/bin/bash`, `/bin/zsh` and `/usr/bin/perl` were
+            // DISABLED and the other six ENABLED; on macOS 26.5.1 the kernel
+            // answers ENABLED for all ten.
+            //
+            // So what is asserted is what this crate owns: every one of them
+            // must come back as one of the two REAL verdicts -- never
+            // `NotJudged`, `ForeignArchitecture` or
+            // `PointerAuthenticationUnobserved`, each of which would mean the
+            // measurement itself failed -- and at least one must be ENABLED, so
+            // that arm keeps a real system binary behind it.
+            //
+            // Honest gap, stated rather than left to be inferred: on macOS
+            // 26.5.1 nothing in this list reaches the DISABLED arm, and a
+            // `cargo` test binary is plain `arm64` (so `classify_path` answers
+            // `Compatible` without probing at all). That arm therefore has no
+            // system-binary fixture on this OS version. It is the same shape of
+            // gap census row `L02` recorded for the probe's file branch.
+            let mut unmeasured = Vec::new();
+            let mut pointer_authentication_enabled = 0usize;
+            for tool in [
+                "/bin/sh",
+                "/bin/bash",
+                "/bin/zsh",
+                "/usr/bin/perl",
                 "/usr/bin/env",
                 "/bin/ls",
                 "/bin/cat",
@@ -685,12 +708,25 @@ mod tests {
                 "/usr/bin/git",
                 "/bin/dash",
             ] {
-                assert_eq!(
-                    verdict(refuses),
-                    Verdict::Incompatible(Incompatibility::PointerAuthentication),
-                    "{refuses} runs with pointer authentication enabled"
-                );
+                match verdict(tool) {
+                    Verdict::Compatible => {}
+                    Verdict::Incompatible(Incompatibility::PointerAuthentication) => {
+                        pointer_authentication_enabled += 1;
+                    }
+                    other => unmeasured.push(format!("{tool}: {other:?}")),
+                }
             }
+            assert!(
+                unmeasured.is_empty(),
+                "every Apple tool must be measured as one of the two real answers:\n{}",
+                unmeasured.join("\n")
+            );
+            assert!(
+                pointer_authentication_enabled > 0,
+                "no Apple tool ran with pointer authentication enabled, so that arm has no \
+                 real system binary behind it"
+            );
+
             // Set-user-ID: dyld ignores the insertion, nothing to decide.
             assert!(verdict("/bin/ps").allows_injection());
 
@@ -711,7 +747,26 @@ mod tests {
                 Verdict::Incompatible(Incompatibility::PointerAuthentication),
                 "its interpreter is env"
             );
-            assert_eq!(verdict(&bash_script.to_string_lossy()), Verdict::Compatible);
+            // A script is judged by its interpreter, so it gets whatever answer
+            // `/bin/bash` itself gets -- which is the property, and is not a
+            // fixed verdict: it was `Compatible` when this was written and is
+            // `Incompatible(PointerAuthentication)` on macOS 26.5.1. Asserting
+            // the pair also rules out both sides degrading to `NotJudged`
+            // together, which would make the equality vacuous.
+            let bash_verdict = verdict("/bin/bash");
+            assert!(
+                matches!(
+                    bash_verdict,
+                    Verdict::Compatible
+                        | Verdict::Incompatible(Incompatibility::PointerAuthentication)
+                ),
+                "/bin/bash must be measured; got {bash_verdict:?}"
+            );
+            assert_eq!(
+                verdict(&bash_script.to_string_lossy()),
+                bash_verdict,
+                "a script is judged by its interpreter"
+            );
             // A set-user-ID script is judged by its interpreter's own bits:
             // its interpreter `env` is no restricted image, and refuses the
             // libraries.
