@@ -87,3 +87,103 @@
     also served the darwin CI leg, and 44 failed + 0 timed out when it did not.
 
   Always read the "N tests run" count, not just the absence of FAIL lines.
+
+* 2026-10-20: measured again, after the fixes landed (run 39246155416)
+
+  | leg    | before | now |
+  |--------+--------+-----|
+  | Linux  |     30 |  25 |
+  | darwin |     44 |  22 |
+
+  And =Sandbox isolation | x86_64-linux= is *green* for the first time, while =ah-plugin-host=
+  holds at 157/157 on Linux and 138/138 on darwin.
+
+  What the fixes did, per crate, read from the leg logs rather than assumed:
+
+  | crate                   | before | now | fix                                  |
+  |-------------------------+--------+-----+--------------------------------------|
+  | ah-hang-diag            |     12 |   0 | fixtures added to the shard's build  |
+  | ah-proc-contain         |      7 |   2 | =hidepid= tracked skips + self-check |
+  | llm-api-proxy (Linux)   |      2 |   0 | assert the central model defaults    |
+  | ah-domain-types         |      1 |   0 | literals that name no model          |
+  | ah-cli                  |      4 |   3 | a doc comment is not an encoding     |
+  | ah-command-trace-server |      2 |   1 | fixtures                             |
+
+** =iproute2= worked, and uncovered the layer under it
+
+   "ip (iproute2) ... not found on PATH" is gone from the Linux leg. The same seven
+   =ah-delegated-agent-session= tests now fail on
+
+   #+begin_example
+   Failed to establish the sandbox's private mount tree:
+   Failed to mount /proc: EPERM: Operation not permitted
+   #+end_example
+
+   which is a capability the shard's host does not have: the =Sandbox isolation= job asks for
+   =[self-hosted, linux, x64, ephemeral]= (a fresh guest, for cgroup delegation) while
+   =test-rust-unit-shard= runs on a persistent runner. Guarded with a real probe and a tracked
+   skip, as four other suites already do.
+
+   *The better home for those seven is the =Sandbox isolation= job*, where the capability
+   exists. That is a bigger change than a skip and belongs to whoever owns the split.
+
+** New since the fixtures let the shard run further
+
+   - =ah-background-proc= (5) and =ah-agents= (2) on Linux: not previously visible, because
+     the shard stopped earlier. No evidence gathered yet -- do not assume they relate to
+     anything above.
+   - =llm-api-proxy= still has 5 on *darwin* and 0 on Linux: the two stale-literal assertions
+     cleared on both, so the darwin five are the =credential_broker= tests that read =/proc=,
+     which macOS does not have.
+
+** One trap worth repeating
+
+   Adding a dev-dependency without refreshing =Cargo.lock= fails CI before a single test runs,
+   because the Rust legs build =--locked=. It reads exactly like a fresh regression. Check
+   with =cargo metadata --locked= (0 = consistent).
+
+* 2026-10-20: measured again on run 39246155416, and six more causes found
+
+  The Linux leg went *30 -> 26* with ah-plugin-host at 157/157 for the third run. What the
+  fixes actually did, per crate:
+
+  | crate                     | was | now | cause                                            |
+  |---------------------------+-----+-----+--------------------------------------------------|
+  | ah-proc-contain           |   7 |   2 | =hidepid= gates worked; the 2 left are the ones   |
+  |                           |     |     | this note already said were NOT =hidepid=         |
+  | llm-api-proxy             |   2 |   0 | central model constants                           |
+  | ah-server                 |   2 |   0 | -                                                 |
+  | ah-domain-types           |   1 |   0 | prefix-matching allowlist                         |
+  | ah-command-trace-server   |   2 |   1 | fixture build; the last one fixed since           |
+  | ah-delegated-agent-session|   7 |   7 | =iproute2= cleared ONE blocker, not the failure   |
+  | ah-background-proc        | new |   5 | =perl= absent from the dev shell (fixed since)    |
+
+** Corrected: "iproute2 fixes seven" was wrong
+
+  The =ip (iproute2)= error is gone from the log entirely, so that fix worked -- but the same
+  seven tests now fail one step later:
+
+  #+begin_example
+  agent-harbor sandbox: Failed to establish the sandbox's private mount tree:
+      Process execution failed: Failed to mount /proc: EPERM: Operation not permitted
+  #+end_example
+
+  Mounting =/proc= inside the sandbox's namespace is denied on these runners. That is a
+  capability question for whoever owns =ah-delegated-agent-session='s native sandbox, and it
+  sits *underneath* the tool gap, so clearing the tool only revealed it.
+
+** ah-agents =live_anti_halting= (2) -- examined, not solved
+
+  =test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it= and
+  =test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick= fail on "the taken-over
+  tree keeps running". They spawn =/bin/sh -c "sleep 100000"= through
+  =ah_test_process_tree::ProcessTree=, so the tree starts; what fails is adoption or
+  termination. Ruled out: =perl= (they do not use it) and =hidepid= hiding the
+  =/proc/*/environ= scan the helper describes -- =hidepid=invisible= hides OTHER users'
+  processes, and these are the test's own children. Needs its own look.
+
+** Still untouched
+
+  =agentharborfs-core windows_links= (3, both platforms, owner's intent),
+  =agentharborfs-daemon= (1, same Windows-semantics family), =ah-cli= (3, one already tracked),
+  =ah-background fetches_the_tray_feedback_list= (1, =Connection reset by peer=).

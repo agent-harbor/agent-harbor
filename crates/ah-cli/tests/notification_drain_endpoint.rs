@@ -2023,3 +2023,136 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
     let both: Vec<u64> = noted.iter().filter(|id| monitor.contains(id)).copied().collect();
     assert!(both.is_empty(), "delivered twice: {both:?}");
 }
+
+/// M6: a recorder inside a sandbox claims TUI injection's batches through a
+/// `tui-inject` drain endpoint. Over the real socket, the production client
+/// (`ah_notification_routing::InjectionClaimer` on its endpoint route) peeks
+/// a batch that skips what the Active Proxy note delivered, claims it under
+/// `tui-inject` — not the note's reader, not the hook's — and a release puts
+/// it back. The endpoint refuses a single-shot drain and forged keys, the
+/// note's endpoint never moves TUI injection's position, and the session's
+/// own monitor, recording through its endpoint, learns how far TUI injection
+/// typed (so it never streams those events again).
+///
+/// Fails if `DrainReader::TuiInject` is given the note's reader name (the
+/// claim moves `proxy-inject`: "the claim moves TUI injection's position"),
+/// or if the monitor endpoint reads only the note's position ("the monitor
+/// learns how far TUI injection typed").
+///
+/// @tag notifications
+/// @tag agent-notification-channel
+/// @tag security
+/// @tag integration
+#[tokio::test]
+async fn test_a_tui_inject_endpoint_claims_for_its_own_reader() {
+    use ah_cli::notification_drain::{DrainOp, DrainRequest, exchange};
+    use ah_domain_types::notification_readers::TUI_INJECT_FLOORS;
+    use ah_domain_types::notification_readers::{HOOK_READER, PROXY_INJECT_READER};
+    use ah_domain_types::tui_inject::{MAX_EVENTS_PER_INJECTION, TUI_INJECT_READER};
+    use ah_notification_routing::{
+        InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute,
+    };
+    let mut log = FailureLog::new("notification_drain_endpoint", "tui-inject-endpoint");
+    let ledger = Ledger::new().await;
+    let session = "ses-tui-endpoint";
+    ledger.record_session(session, ORG).await;
+    let mut ids = Vec::new();
+    for summary in ["one", "two", "three", "four"] {
+        ids.push(ledger.append(ORG, session, summary).await);
+    }
+    let queue = AgentEventQueue::new(ledger.store.pool().clone(), AdmissionAllowlist::new());
+    // An earlier, proxied launch's note delivered event 1.
+    assert!(
+        queue
+            .advance_reader_cursor(ORG, session, PROXY_INJECT_READER, 0, ids[0])
+            .await
+            .expect("note position")
+    );
+    let endpoint = ledger.bind_for(session, ORG, DrainReader::TuiInject);
+    let socket = endpoint.socket_path().to_path_buf();
+    let refused = |response: &DrainResponse| matches!(response, DrainResponse::Refused { .. });
+    let single = request_drain(&socket).await.expect("an answer");
+    assert!(
+        refused(&single),
+        "TUI injection's endpoint never drains in one shot"
+    );
+    for forged in [
+        r#"{"protocol":1,"op":"peek","session_id":"ses-other"}"#,
+        r#"{"protocol":1,"op":"peek","reader":"proxy-inject"}"#,
+        r#"{"protocol":1,"op":"heartbeat","through":1}"#,
+    ] {
+        let answer: DrainResponse =
+            serde_json::from_str(raw_exchange(&socket, forged).await.trim()).expect("one response");
+        log.note(&format!("{forged} -> {answer:?}"));
+        assert!(refused(&answer), "{forged} must be refused: {answer:?}");
+    }
+
+    let claimer = InjectionClaimer::new(
+        InjectionReader {
+            reader: TUI_INJECT_READER,
+            floors: &TUI_INJECT_FLOORS,
+            batch: MAX_EVENTS_PER_INJECTION,
+        },
+        InjectionRoute::Endpoint(socket.clone()),
+    );
+    let batch = claimer.peek().await.expect("peek").expect("a batch");
+    log.note(&format!("peek -> {batch:?}"));
+    assert_eq!(
+        batch.notices.iter().map(|notice| notice.id).collect::<Vec<_>>(),
+        ids[1..].to_vec(),
+        "what the note delivered is skipped"
+    );
+    assert_eq!(claimer.claim(&batch).await, InjectionClaim::Claimed);
+    let position = |reader: &'static str| {
+        let queue = queue.clone();
+        async move { queue.reader_position(ORG, session, reader).await.expect("position") }
+    };
+    assert_eq!(
+        position(TUI_INJECT_READER).await,
+        ids[3],
+        "the claim moves TUI injection's position"
+    );
+    assert_eq!(
+        position(PROXY_INJECT_READER).await,
+        ids[0],
+        "the note's is untouched"
+    );
+    assert_eq!(position(HOOK_READER).await, 0, "the hook's is untouched");
+
+    // The session's own monitor, recording through its endpoint, learns how
+    // far TUI injection typed.
+    let monitor = ledger.bind_for(session, ORG, DrainReader::Monitor);
+    let recorded = exchange(
+        monitor.socket_path(),
+        &DrainRequest::monitor(DrainOp::RecordDelivery, Some(ids[3])),
+    )
+    .await
+    .expect("an answer");
+    assert_eq!(
+        recorded,
+        DrainResponse::MonitorRecorded {
+            note_position: ids[3]
+        },
+        "the monitor learns how far TUI injection typed"
+    );
+    let _ = exchange(
+        monitor.socket_path(),
+        &DrainRequest::monitor(DrainOp::Withdraw, None),
+    )
+    .await;
+
+    assert!(claimer.release(&batch).await, "the claim is given back");
+    assert_eq!(position(TUI_INJECT_READER).await, 0);
+    assert!(!claimer.release(&batch).await, "a claim is given back once");
+
+    // The note's endpoint speaks the same phases but never for TUI injection.
+    let note = ledger.bind_for(session, ORG, DrainReader::ProxyInject);
+    let peek = exchange(
+        note.socket_path(),
+        &DrainRequest::phase(DrainOp::Peek, None, None),
+    )
+    .await
+    .expect("an answer");
+    assert!(matches!(peek, DrainResponse::Peeked { .. }), "{peek:?}");
+    assert_eq!(position(TUI_INJECT_READER).await, 0);
+}

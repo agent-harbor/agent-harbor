@@ -701,6 +701,227 @@ pub(crate) async fn proxy_note_for_launch(
     })
 }
 
+/// The TUI-injection decision for this launch (Agent Notification Channel M6,
+/// `inject-next-turn` / `inject-mid-turn`; `specs/Agent-Notification-Channel.md`
+/// § "TUI injection"), which `ah agent start` hands the recorder that owns the
+/// agent's PTY ([`send_tui_inject_decision`]). `None` only when the launch has
+/// no session binding, so there is no session to decide for.
+///
+/// The tier is the capability record's answer for a session **without** a
+/// proxy (`NotificationCapability::delivery_tier(false)`): TUI injection types
+/// into the operator's own input surface, so it serves only a session that
+/// nothing else reaches. A proxied session is declined — its note (or its
+/// monitor bootstrap) delivers — as is a verified hook's (the hook delivers at
+/// the next tool call), a non-interactive launch (no prompt to type into) and
+/// an agent whose TUI contract is not verified for the version it reports.
+/// Declining is a decision too: it is sent all the same, so the recorder,
+/// which accepts one decision per recording, never takes one from the agent.
+///
+/// The agent's `--version` decides the tier only for an agent with a verified
+/// TUI row, so it is probed only for one, and only when no caller already
+/// probed it (`probed_version`).
+pub(crate) async fn tui_inject_for_launch(
+    agent: AgentSoftware,
+    executor: &dyn AgentExecutor,
+    binding: Option<&ah_agents::notification_capability::HookBinding>,
+    proxied: bool,
+    interactive: bool,
+    isolated_home: bool,
+    probed_version: Option<Option<String>>,
+) -> Option<ah_domain_types::tui_inject::TuiInjectDecision> {
+    use ah_agents::notification_capability::{
+        NotificationTier, VERIFIED_TUI_INJECTION, notification_capability_for_key,
+    };
+    use ah_domain_types::tui_inject::{DECISION_PROTOCOL, InjectionBoundary, TuiInjectDecision};
+    let binding = binding?;
+    let key = match notification_agent_type(agent) {
+        Some(agent_type) => ah_agents::agent_compaction::capability::agent_key(&agent_type),
+        None => agent.to_string(),
+    };
+    let decline = |agent_version: Option<String>, reason: String| {
+        tracing::info!(
+            component = "ah-cli",
+            operation = "tui_inject",
+            agent = executor.name(),
+            session_id = binding.session_id(),
+            reason = %reason,
+            "the session is not served by TUI injection"
+        );
+        Some(TuiInjectDecision {
+            protocol: DECISION_PROTOCOL,
+            session_id: binding.session_id().to_string(),
+            agent: key.clone(),
+            agent_version,
+            boundary: None,
+            reason: Some(reason),
+        })
+    };
+    if proxied {
+        return decline(
+            None,
+            "the session's model traffic passes an Agent Harbor proxy, which delivers its \
+             events (the Active Proxy note, or the monitor bootstrap)"
+                .to_string(),
+        );
+    }
+    if !interactive {
+        return decline(
+            None,
+            "a non-interactive launch shows no prompt to type into".to_string(),
+        );
+    }
+    let has_tui_row = VERIFIED_TUI_INJECTION.iter().any(|row| row.agent == key);
+    if !has_tui_row {
+        return decline(
+            None,
+            format!("no TUI-injection contract is verified for {key}"),
+        );
+    }
+    let version = match probed_version {
+        Some(version) => version,
+        None => probe_agent_version(executor, AGENT_VERSION_PROBE_TIMEOUT).await,
+    };
+    let capability = notification_capability_for_key(&key, version.as_deref());
+    let boundary = match capability.delivery_tier(false) {
+        NotificationTier::InjectNextTurn => InjectionBoundary::NextTurn,
+        NotificationTier::InjectMidTurn => InjectionBoundary::MidTurnSteer,
+        NotificationTier::NativeHook => {
+            return decline(
+                version,
+                "the agent's verified notification hook delivers at its next tool call".to_string(),
+            );
+        }
+        _ => {
+            return decline(
+                version,
+                capability
+                    .tui_degradation()
+                    .unwrap_or_else(|| "the capability record names no TUI tier".to_string()),
+            );
+        }
+    };
+    // A next-turn agent other than Claude Code learns its turn boundaries from
+    // hooks the launcher installs into its managed home; on the operator's
+    // real home nothing is installed, so the recorder would never see a turn
+    // end — decline rather than arm an injector that cannot fire.
+    if !isolated_home
+        && matches!(
+            ah_agents::notification_capability::tui_injection_row(&key).map(|row| row.hooks),
+            Some(ah_agents::notification_capability::TuiTurnSignal::Install(
+                _
+            ))
+        )
+    {
+        return decline(
+            version,
+            "the turn-boundary hooks are installed only into an Agent-Harbor-managed home, and \
+             this launch uses the operator's own"
+                .to_string(),
+        );
+    }
+    tracing::info!(
+        component = "ah-cli",
+        operation = "tui_inject",
+        agent = executor.name(),
+        session_id = binding.session_id(),
+        reported_version = version.as_deref().unwrap_or_default(),
+        tier = boundary.tier_name(),
+        "the session is served by TUI injection: its recorder types queued events into the \
+         agent's input at the boundary the capability record names"
+    );
+    Some(TuiInjectDecision {
+        protocol: DECISION_PROTOCOL,
+        session_id: binding.session_id().to_string(),
+        agent: key,
+        agent_version: version,
+        boundary: Some(boundary),
+        reason: None,
+    })
+}
+
+/// How long `ah agent start` waits for its recorder to acknowledge the TUI
+/// injection decision. The recorder answers from its event loop at once; a
+/// recorder that does not answer within this bound has not armed injection,
+/// and the launch goes on.
+pub(crate) const TUI_INJECT_DECISION_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Hand `decision` to the recorder that owns this launch's PTY — the
+/// `ah agent record` whose IPC socket (`AH_RECORDER_IPC_SOCKET`) this process
+/// inherited — before the agent starts, so the recorder's one decision per
+/// recording is this launch's and never one the agent sends later.
+///
+/// Returns whether the recorder accepted it. A launch with no recorder (the
+/// agent runs under `--no-record`) has no injector: the decision is logged
+/// and queued events stay queued for another reader.
+pub(crate) async fn send_tui_inject_decision(
+    decision: &ah_domain_types::tui_inject::TuiInjectDecision,
+    recorder_socket: Option<PathBuf>,
+) -> bool {
+    let Some(socket) = recorder_socket else {
+        if decision.boundary.is_some() {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "tui_inject",
+                session_id = %decision.session_id,
+                "no recorder owns this session's terminal (AH_RECORDER_IPC_SOCKET is unset), so \
+                 nothing can type its queued events into the agent; they stay queued"
+            );
+        }
+        return false;
+    };
+    let client = ah_recorder::ipc::IpcClient::new(socket.clone());
+    match tokio::time::timeout(
+        TUI_INJECT_DECISION_TIMEOUT,
+        client.notify_tui_injection(decision.to_bytes()),
+    )
+    .await
+    {
+        Ok(Ok(response)) if response.is_success() => {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "tui_inject",
+                session_id = %decision.session_id,
+                armed = decision.boundary.is_some(),
+                "the recorder accepted the TUI injection decision"
+            );
+            true
+        }
+        Ok(Ok(response)) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "tui_inject",
+                session_id = %decision.session_id,
+                socket = %socket.display(),
+                "the recorder refused the TUI injection decision: {}",
+                response.error_message().unwrap_or_default()
+            );
+            false
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "tui_inject",
+                session_id = %decision.session_id,
+                socket = %socket.display(),
+                "could not hand the TUI injection decision to the recorder: {error}"
+            );
+            false
+        }
+        Err(_) => {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "tui_inject",
+                session_id = %decision.session_id,
+                socket = %socket.display(),
+                "the recorder did not acknowledge the TUI injection decision within {:?}",
+                TUI_INJECT_DECISION_TIMEOUT
+            );
+            false
+        }
+    }
+}
+
 /// Every agent `ah agent start` can run locally — for the questions that are
 /// about all of them at once, such as which configuration directories hold
 /// credentials a branch view must leave live
@@ -2965,6 +3186,9 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     // agent (`AgentLaunchConfig::env`), together with the session it is scoped
     // to, so an inherited one never reaches a nested agent's monitor.
     crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET,
+    // TUI injection's (M6): the recorder that hosts the injector reads it
+    // from its own environment; the agent never uses it.
+    crate::notification_drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
     crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID,
     // A session declaration for `ah sandbox`: inherited by the agent, it would
     // make every `ah sandbox` the agent runs host a drain endpoint for that
@@ -6742,6 +6966,40 @@ impl AgentStartArgs {
                 }),
         )
         .await;
+        // Agent notification channel M6 (`inject-next-turn` /
+        // `inject-mid-turn`): for a session whose traffic passes no proxy and
+        // that no native tier reaches, the recorder that owns the agent's PTY
+        // types queued events into the agent's input at its prompt boundary
+        // (Codex: into the running turn, through its steer path). Decided
+        // here from the same `proxied` the note's decision used, so the two
+        // are never both armed; handed to the recorder below, before the
+        // agent starts.
+        let mut tui_inject = tui_inject_for_launch(
+            agent_software,
+            agent.as_ref(),
+            session_binding.as_ref(),
+            proxied || std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1"),
+            !self.non_interactive,
+            config.uses_isolated_home(),
+            config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
+        )
+        .await;
+        let tui_inject_armed =
+            tui_inject.as_ref().is_some_and(|decision| decision.boundary.is_some());
+        // The hooks that tell the recorder where the agent's turns end, in the
+        // agent's own format (Claude Code's come with its snapshot hooks).
+        if let (true, Some(decision), Ok(ah)) =
+            (tui_inject_armed, tui_inject.as_ref(), ah_full_path())
+        {
+            if let Some(ah_agents::notification_capability::TuiTurnSignal::Install(format)) =
+                ah_agents::notification_capability::tui_injection_row(&decision.agent)
+                    .map(|row| row.hooks)
+            {
+                config = config.turn_hooks(
+                    ah_agents::notification_capability::TurnHookLaunch::new(ah, format),
+                );
+            }
+        }
         // A transparent-capture proxy inside the local sandbox cannot write
         // the daemon database, so its note claims events through a drain
         // endpoint outside: the one an enclosing `ah sandbox` handed down,
@@ -6783,22 +7041,23 @@ impl AgentStartArgs {
         // duplicate every event the monitor streams.
         #[cfg(target_os = "linux")]
         let mut monitor_drain_endpoint = None;
-        let monitor_socket = if self.proxy_note.is_some() || self.monitor_bootstrap.is_some() {
-            match inherited_monitor_socket.clone() {
-                Some(socket) => Some(socket),
-                #[cfg(target_os = "linux")]
-                None if self.sandbox && self.sandbox_type == "local" => {
-                    monitor_drain_endpoint =
-                        session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
-                    monitor_drain_endpoint
-                        .as_ref()
-                        .map(|endpoint| endpoint.socket_path().to_path_buf())
+        let monitor_socket =
+            if self.proxy_note.is_some() || self.monitor_bootstrap.is_some() || tui_inject_armed {
+                match inherited_monitor_socket.clone() {
+                    Some(socket) => Some(socket),
+                    #[cfg(target_os = "linux")]
+                    None if self.sandbox && self.sandbox_type == "local" => {
+                        monitor_drain_endpoint =
+                            session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
+                        monitor_drain_endpoint
+                            .as_ref()
+                            .map(|endpoint| endpoint.socket_path().to_path_buf())
+                    }
+                    None => None,
                 }
-                None => None,
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         match (monitor_socket.as_ref(), session_binding.as_ref()) {
             (Some(socket), Some(binding)) => {
                 config = config
@@ -6835,7 +7094,45 @@ impl AgentStartArgs {
                         }
                     }
                 }
+                // TUI injection relies on the same rows: its claims are
+                // refused while the session's own monitor is attached and skip
+                // what it delivered. A monitor that can record nothing would
+                // stream every event the recorder also types, so the session
+                // is declined instead (and the decision says why).
+                if let (true, Some(binding), Some(decision)) = (
+                    tui_inject_armed,
+                    session_binding.as_ref(),
+                    tui_inject.as_mut(),
+                ) {
+                    if !own_monitor_can_record(agent_in_local_sandbox, binding.database()).await {
+                        let reason = "the session's own ah agent monitor could record neither \
+                                      its presence nor its deliveries (no monitor endpoint, and \
+                                      the daemon database is not writable here), so TUI \
+                                      injection is withheld: it would deliver every event the \
+                                      monitor streams";
+                        tracing::warn!(
+                            component = "ah-cli",
+                            operation = "tui_inject",
+                            session_id = %decision.session_id,
+                            "{reason}"
+                        );
+                        decision.boundary = None;
+                        decision.reason = Some(reason.to_string());
+                    }
+                }
             }
+        }
+        // Hand the decision to the recorder that owns the agent's PTY now,
+        // before the agent starts: the recorder accepts one decision per
+        // recording, and its IPC socket is reachable from the agent.
+        if let Some(decision) = tui_inject.as_ref() {
+            send_tui_inject_decision(
+                decision,
+                std::env::var_os("AH_RECORDER_IPC_SOCKET")
+                    .filter(|value| !value.is_empty())
+                    .map(PathBuf::from),
+            )
+            .await;
         }
 
         // Handle LLM API proxy configuration.

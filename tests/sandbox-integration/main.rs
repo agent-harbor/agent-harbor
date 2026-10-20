@@ -128,6 +128,7 @@ fn fs_with_out(out: &std::path::Path, static_mode: bool) -> sandbox_fs::Filesyst
         session_state_dir: None,
         static_mode,
         ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
     }
 }
 
@@ -384,6 +385,7 @@ async fn test_static_mode_reopens_only_the_workspace_subtree() {
         session_state_dir: None,
         static_mode,
         ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
     };
     run_sandboxed(all_namespaces(), Some(fs(true)), &script)
         .await
@@ -753,6 +755,7 @@ async fn test_bind_mount_source_presented_at_target() {
         session_state_dir: None,
         static_mode: true,
         ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
     };
     run_sandboxed(all_namespaces(), Some(fs), &script).await.expect("bind probe");
     assert_eq!(
@@ -796,6 +799,7 @@ async fn test_private_tmp_carries_nested_mounts_and_files() {
         session_state_dir: None,
         static_mode: true,
         ipc_endpoint_dirs: Vec::new(),
+        readonly_bind_mounts: Vec::new(),
     };
     run_sandboxed(all_namespaces(), Some(fs), &script)
         .await

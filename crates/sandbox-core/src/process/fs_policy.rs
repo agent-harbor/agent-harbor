@@ -75,7 +75,13 @@ impl ProcessManager {
         let mut targets: Vec<PathBuf> = self
             .filesystem_config
             .as_ref()
-            .map(|fs| fs.bind_mounts.iter().map(|(_, t)| PathBuf::from(t)).collect())
+            .map(|fs| {
+                fs.bind_mounts
+                    .iter()
+                    .chain(&fs.readonly_bind_mounts)
+                    .map(|(_, t)| PathBuf::from(t))
+                    .collect()
+            })
             .unwrap_or_default();
         if let Some(overlay) = &self.config.agentharborfs_overlay {
             // The overlay is mounted at its bind target (the working directory
@@ -441,6 +447,17 @@ impl ProcessManager {
         mounted_overlays: &[PathBuf],
     ) -> Result<()> {
         self.seal_tree(plan, mounted_overlays)?;
+        // Re-opening a writable area is recursive, so a read-only bind whose
+        // target lies inside one (a stub over a file in the workspace) was
+        // just made writable with it. Seal each one again. Fail closed: the
+        // caller relies on the workload being unable to replace what the
+        // bind shows.
+        if let Some(fs) = self.filesystem_config.as_ref() {
+            for (_, target) in &fs.readonly_bind_mounts {
+                mount_api::set_readonly_recursive(Path::new(target), true)
+                    .map_err(|e| fs_err(&format!("re-seal read-only bind {target}"), e))?;
+            }
+        }
         // Last: re-opening a writable area is recursive, and an endpoint
         // directory carried below one (the private `/tmp`) must not be
         // re-opened with it. Fail closed: a squattable endpoint directory is

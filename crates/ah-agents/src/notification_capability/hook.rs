@@ -145,7 +145,7 @@ use crate::agent_compaction::launch::CodexHookEntry;
 /// (`agent_session_reader_cursors.reader`). One name for all three formats: a
 /// session runs one agent, and the position is the session's, not the
 /// format's.
-pub const HOOK_READER: &str = "native-hook";
+pub const HOOK_READER: &str = ah_domain_types::notification_readers::HOOK_READER;
 
 /// How many events one hook run adds to the agent's context at most. The rest
 /// wait for the next tool call, and the context says how many are waiting.

@@ -355,6 +355,14 @@ impl AgentExecutor for AntiGravityAgent {
             cmd.stderr(Stdio::inherit());
         }
 
+        // Agent Notification Channel M6: the turn-boundary hooks TUI injection
+        // relies on, when `ah agent start` armed it for this session.
+        config
+            .apply_turn_hooks(
+                crate::notification_capability::TurnHookFormat::AntiGravity,
+                &mut cmd,
+            )
+            .await?;
         Ok(cmd)
     }
 

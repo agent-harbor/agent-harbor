@@ -28,10 +28,15 @@ ah-domain-types = { workspace = true }
 ah-egress-broker = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-llm-cost = { workspace = true }
+# Agent Notification Channel M6 (TUI injection): the recorder claims its
+# session's queued events (`ah-notification-routing`) in the daemon database
+# its environment names (`ah-local-db`).
+ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-ah = { workspace = true }
 ah-mux-core = { workspace = true }
+ah-notification-routing = { workspace = true }
 # Experimental Plugin Framework: composite a plugin's ANSI terminal frame into a
 # host-allocated Rect (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-plugin-protocol = { workspace = true }
@@ -112,6 +117,12 @@ portable-pty = "0.8"
 proptest = "1.6"
 regex = "1.0"
 reqwest = { workspace = true }
+# Agent Notification Channel M6: the TUI injector's tests record a session in a
+# real daemon database.
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio-rustls",
+  "sqlite",
+] }
 sysinfo = { workspace = true }
 tokio-test = "0.4"
 tui-testing = { workspace = true }

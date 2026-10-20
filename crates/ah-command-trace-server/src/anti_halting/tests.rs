@@ -830,6 +830,31 @@ fn test_monitor_runs_real_hang_diagnostic_engine_on_stuck_process() {
             .conclusion
             .clone()
             .unwrap_or_else(|| panic!("{name}: the engine's verdict was concluded: {log}"));
+        // The engine's L2 reads kernel stacks from `/proc/<pid>/task/*/stack`,
+        // which needs CAP_SYS_ADMIN or a ptrace-capable caller; without that
+        // `level2` returns `LevelFindings::degraded("L2 unavailable: ...")`
+        // and nothing classifies the stacks, so the verdict is `Unknown`
+        // rather than the fixture's category. That is the documented
+        // behaviour, not a defect, and it is why this read
+        // `left: Unknown, right: BusyLoop` on a CI runner whose own guard
+        // reports "Passwordless sudo: Not available".
+        //
+        // Key the expectation to the SAME predicate the engine keys its
+        // behaviour to, so this asserts something true on a capable host and
+        // on a restricted one alike, without either guessing at the runner's
+        // capability or dropping the assertion.
+        #[cfg(target_os = "linux")]
+        let category = if ah_hang_diag::stack::linux::LinuxStackSampler::with_defaults()
+            .can_sample(std::process::id())
+        {
+            category
+        } else {
+            log.line(format!(
+                "{name}: /proc/<pid>/task/*/stack is unreadable here, so L2 is degraded and \
+                 the verdict can only be Unknown"
+            ));
+            ah_hang_diag::BlockedCategory::Unknown
+        };
         assert_eq!(conclusion.category, category, "{name}: {log}");
 
         // The engine ran level by level, and only the conclusion is one.

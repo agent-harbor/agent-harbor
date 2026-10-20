@@ -75,7 +75,7 @@ sha1 = "0.10"
 [target.'cfg(unix)'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
-nix = { workspace = true, features = ["fs", "ioctl", "user"] }
+nix = { workspace = true, features = ["fs", "ioctl", "term", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 ah-sandbox-windows = { workspace = true }
@@ -597,6 +597,10 @@ which = "6.0"
 x509-parser = "0.16"
 
 [dev-dependencies]
+# `live_anti_halting_record` runs the `ah-command-relay` BINARY and the
+# command-trace shim from the build directory; `testing::require_fresh`
+# refuses a stale one rather than letting the test pass vacuously.
+ah-command-relay = { workspace = true }
 ah-credentials-tests = { path = "../ah-credentials-tests" }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).

@@ -18,13 +18,47 @@
 /// that is a SemVer version once a leading `v` is dropped (`codex-cli 0.162.1`,
 /// `v3.0.71`, `2.1.272 (Claude Code)`, `0.66.0-nightly.20261013.g204db94ae`).
 /// Build metadata is ignored, as SemVer precedence ignores it.
+///
+/// A date-stamped release (`2026.09.28-64d2043`, Cursor CLI's scheme: the
+/// release date and a commit hash) is read as the version
+/// `year.month.day`, so releases compare by date; the commit hash names the
+/// build of that date and is dropped. Its zero-padded month and day are not
+/// SemVer, which is why it needs its own reading.
 pub fn parse_agent_version(raw: &str) -> Option<semver::Version> {
     raw.split_whitespace().find_map(|token| {
         let token = token.trim_start_matches('v');
+        if let Some(version) = parse_date_version(token) {
+            return Some(version);
+        }
         let mut version = semver::Version::parse(token).ok()?;
         version.build = semver::BuildMetadata::EMPTY;
         Some(version)
     })
+}
+
+/// `YYYY.MM.DD` or `YYYY.MM.DD-<hex commit>` as `YYYY.M.D`.
+fn parse_date_version(token: &str) -> Option<semver::Version> {
+    let (date, commit) = match token.split_once('-') {
+        Some((date, commit)) => (date, Some(commit)),
+        None => (token, None),
+    };
+    if commit.is_some_and(|commit| {
+        commit.is_empty() || !commit.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return None;
+    }
+    let mut parts = date.split('.');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    let (year, month, day) = (
+        year.parse::<u64>().ok()?,
+        month.parse::<u64>().ok()?,
+        day.parse::<u64>().ok()?,
+    );
+    ((1..=12).contains(&month) && (1..=31).contains(&day))
+        .then(|| semver::Version::new(year, month, day))
 }
 
 /// The version a `User-Agent` header names for `product`: the token
@@ -82,6 +116,17 @@ mod tests {
             Some(semver::Version::new(3, 0, 71))
         );
         assert_eq!(parse_agent_version("0.64"), None);
+        // Cursor CLI's date-stamped releases compare by date.
+        assert_eq!(
+            parse_agent_version("cursor-agent version 2026.09.28-64d2043"),
+            Some(semver::Version::new(2026, 9, 28))
+        );
+        assert_eq!(
+            parse_agent_version("2026.01.17"),
+            Some(semver::Version::new(2026, 1, 17))
+        );
+        assert_eq!(parse_agent_version("2026.13.01-abc"), None);
+        assert_eq!(parse_agent_version("2026.09.28-not-hex"), None);
         assert_eq!(parse_agent_version(""), None);
     }
 

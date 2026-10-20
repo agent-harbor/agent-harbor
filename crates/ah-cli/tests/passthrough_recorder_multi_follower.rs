@@ -700,3 +700,123 @@ async fn late_follower_after_completion() -> Result<()> {
 //
 // - backlog_expiration: Test behavior when follower tries to connect after the
 //   5-second backlog window has expired
+
+// ============================================================================
+// Test: A nested recording never takes over a live session socket
+// ============================================================================
+
+/// A recorder asked to bind a session socket that another live recorder
+/// serves binds one of its own instead, and leaves the served one in place
+/// when it exits — in both recorder backends (`--passthrough --headless`, the
+/// passthrough API, and `--passthrough` alone, the full recorder).
+///
+/// This is the command-trace shim's passthrough rewrite of an agent's command
+/// inside a recording that has a session socket: the rewrite hands the nested
+/// `ah agent record` the enclosing recorder's own socket
+/// (`AH_CMDTRACE_SESSION_SOCKET`). Before the fix the nested recorder removed
+/// the enclosing recorder's socket file, bound its own listener there and
+/// removed it on exit, so every later follower — `ah attach`, the WebUI
+/// terminal, the operator's typing over `InjectInput` — got "No such file or
+/// directory" (issues/2026-10-17-an-agents-first-exec-under-a-session-socket-recording-clobbers-the-recorder.org).
+///
+/// Fails before the fix: "the enclosing recorder's session socket must still be
+/// served".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_recording_never_takes_over_a_live_session_socket() -> Result<()> {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("repo root")
+        .to_path_buf();
+    let log_dir = repo_root.join("tests").join("logs").join("passthrough_multi_follower");
+    std::fs::create_dir_all(&log_dir)?;
+    let ah_bin = cargo_bin_fallback("ah");
+
+    for (label, extra) in [
+        ("passthrough-api", vec!["--headless"]),
+        ("full-recorder", vec![]),
+    ] {
+        let test_dir = tempfile::tempdir()?;
+        let socket = test_dir.path().join("enclosing.sock");
+        // The enclosing recorder's session socket, served for the whole test.
+        let enclosing = std::os::unix::net::UnixListener::bind(&socket)?;
+        enclosing.set_nonblocking(true)?;
+        let (log_file, log_path) = create_log_file(&log_dir, &format!("nested_{label}"));
+        let full_recorder = extra.is_empty();
+        let mut nested = Command::new(&ah_bin);
+        nested
+            .args(["agent", "record", "--passthrough"])
+            .args(&extra)
+            .arg("--session-socket")
+            .arg(&socket)
+            .args(["--cmd", "echo nested", "--", "sh", "-c", "echo nested"])
+            .env_remove("AH_TASK_MANAGER_SOCKET")
+            .env_remove("AH_CMDTRACE_SESSION_SOCKET")
+            .env_remove("AH_RECORDER_IPC_SOCKET")
+            .stderr(std::process::Stdio::from(log_file.try_clone()?))
+            .kill_on_drop(true);
+        // The full recorder draws its viewer on a terminal, as it does inside
+        // the agent's PTY where the shim's rewrite starts it; the passthrough
+        // API needs none.
+        let terminal = if full_recorder {
+            let pty = nix::pty::openpty(
+                Some(&nix::pty::Winsize {
+                    ws_row: 24,
+                    ws_col: 80,
+                    ws_xpixel: 0,
+                    ws_ypixel: 0,
+                }),
+                None,
+            )?;
+            let slave = File::from(pty.slave);
+            nested
+                .stdin(std::process::Stdio::from(slave.try_clone()?))
+                .stdout(std::process::Stdio::from(slave));
+            // SAFETY: between fork and exec the closure only makes the PTY,
+            // already the child's standard input, its controlling terminal.
+            unsafe {
+                nested.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            // Drain the viewer's output so the recorder never blocks on it.
+            let mut master = File::from(pty.master);
+            Some(std::thread::spawn(move || {
+                let mut sink = [0u8; 8192];
+                while matches!(std::io::Read::read(&mut master, &mut sink), Ok(n) if n > 0) {}
+            }))
+        } else {
+            nested
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::from(log_file.try_clone()?));
+            None
+        };
+        drop(log_file);
+        let status = tokio::time::timeout(Duration::from_secs(120), nested.status())
+            .await
+            .with_context(|| format!("{label}: the nested recorder did not exit"))??;
+        drop(nested);
+        drop(terminal);
+        let log_len = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let evidence = format!("{label}: log {} ({log_len} bytes)", log_path.display());
+        assert!(
+            status.success(),
+            "{evidence}: the nested recording failed: {status}"
+        );
+        // Drain whatever the nested recorder's liveness probe left queued.
+        while enclosing.accept().is_ok() {}
+        let probe = std::os::unix::net::UnixStream::connect(&socket);
+        assert!(
+            probe.is_ok() && enclosing.accept().is_ok(),
+            "{evidence}: the enclosing recorder's session socket must still be served by it: \
+             {probe:?}"
+        );
+    }
+    Ok(())
+}

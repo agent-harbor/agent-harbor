@@ -685,7 +685,17 @@ impl SessionSocket {
         max_bytes: usize,
         send_timeout_ms: u64,
     ) -> Result<Self> {
-        // Clean up any existing socket
+        // A socket file nobody serves is a leftover and is replaced; one that
+        // another live recorder serves is never taken over (or removed when
+        // this one exits). A recorder nested inside another recording — the
+        // command-trace shim's passthrough rewrite of an agent's command — is
+        // handed the enclosing recorder's socket in `AH_CMDTRACE_SESSION_SOCKET`.
+        if session_socket_is_served(path) {
+            anyhow::bail!(
+                "the session socket {} is served by another live recorder; refusing to take it over",
+                path.display()
+            );
+        }
         if path.exists() {
             let _ = std::fs::remove_file(path);
         }
@@ -916,6 +926,22 @@ impl Drop for SessionSocketUmaskGuard {
             libc::umask(self.previous);
         }
     }
+}
+
+/// Whether another process is serving a session socket at `path` right now:
+/// a connection to it is accepted. A recorder never binds over, or removes, a
+/// socket that is served (`specs/ah-agent-record.md`, session sockets), so a
+/// nested recording cannot take its enclosing recorder's followers away.
+#[cfg(unix)]
+pub fn session_socket_is_served(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// Named pipes (Windows) cannot be bound twice, so a served pipe already
+/// refuses a second listener; nothing needs probing.
+#[cfg(not(unix))]
+pub fn session_socket_is_served(_path: &std::path::Path) -> bool {
+    false
 }
 
 #[cfg(unix)]

@@ -69,6 +69,9 @@
 //! `AntiHaltingResumeConfirmed` session events.
 
 pub mod live_anti_halting;
+/// The production `auto_background` takeover transport (`ah-command-relay`).
+#[cfg(unix)]
+pub mod relay_takeover;
 
 use ah_command_trace_proto::{CommandChunk, CommandEnd, CommandStart, FileWrite, Request};
 use ah_command_trace_server::CommandTraceServer;
@@ -80,10 +83,13 @@ use tokio::sync::{broadcast, oneshot};
 use tracing::{debug, error, info};
 
 pub use live_anti_halting::{
-    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, EnvScriptLaunch, LiveAntiHalting,
-    LiveAntiHaltingInput, LiveAntiHaltingSetup, ReportedAgent, agent_shim_incompatibility,
-    env_script_launch, recorded_image_blocker, recorded_image_blocker_in,
+    AgentBackgroundLaunches, AgentFileWrites, BackgroundLaunch, CommandTakeover, EnvScriptLaunch,
+    LiveAntiHalting, LiveAntiHaltingInput, LiveAntiHaltingSetup, ReportedAgent,
+    agent_shim_incompatibility, env_script_launch, recorded_image_blocker,
+    recorded_image_blocker_in,
 };
+#[cfg(unix)]
+pub use relay_takeover::{RelayTakeover, find_relay_binary};
 
 /// Configuration for the command trace bridge.
 #[derive(Debug, Clone)]

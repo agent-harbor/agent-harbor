@@ -813,6 +813,7 @@ dependencies = [
  "ah-analytics",
  "ah-background-proc",
  "ah-cmdtrace-allowlist",
+ "ah-command-relay",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
@@ -1196,6 +1197,7 @@ dependencies = [
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
  "ah-cmdtrace-allowlist",
+ "ah-command-relay",
  "ah-command-trace-proto",
  "ah-command-trace-server",
  "ah-config-types",
@@ -1464,6 +1466,22 @@ name = "ah-cmdtrace-allowlist"
 version = "0.6.14"
 
 [[package]]
+name = "ah-command-relay"
+version = "0.6.14"
+dependencies = [
+ "ah-command-trace-proto",
+ "ah-proc-contain",
+ "ah-test-process-tree",
+ "ctor 0.2.9",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+]
+
+[[package]]
 name = "ah-command-trace-client"
 version = "0.6.14"
 dependencies = [
@@ -1524,6 +1542,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
+ "shell-words",
  "tempfile",
 ]
 
@@ -1833,6 +1852,7 @@ dependencies = [
  "ah-notification-routing",
  "async-trait",
  "chrono",
+ "ci-skip-tracker",
  "nix 0.30.1",
  "regex",
  "sandbox-core",
@@ -2306,6 +2326,7 @@ dependencies = [
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",
+ "ah-safety-harness",
  "ah-source-snapshot",
  "anyhow",
  "assert_cmd",
@@ -2317,12 +2338,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tar",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-test",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "windows-sys 0.60.2",
 ]
 
@@ -3365,6 +3388,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-safety-harness"
+version = "0.6.14"
+dependencies = [
+ "libc",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "ah-sandbox"
 version = "0.6.14"
 dependencies = [
@@ -3765,10 +3797,12 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-local-db",
  "ah-logging",
  "ah-mux",
  "ah-mux-ah",
  "ah-mux-core",
+ "ah-notification-routing",
  "ah-plugin-protocol",
  "ah-proc-contain",
  "ah-recorder",
@@ -3816,6 +3850,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "similar",
+ "sqlx",
  "ssz_rs",
  "strsim",
  "sysinfo",

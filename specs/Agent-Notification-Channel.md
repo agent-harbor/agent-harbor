@@ -982,8 +982,8 @@ does, so it reaches exactly the sessions whose model traffic passes one: an
 `ah agent start` launch with request capture or with `--llm-api-proxy-url`.
 Request capture is opt-in, so a default `ah agent start` routes no traffic
 through a proxy and its session is not bootstrapped. That is the boundary of
-this mechanism, not unfinished work: next-turn TUI injection (M6) is the
-delivery path designed for sessions without a proxy. Inside a proxied session the
+this mechanism, not unfinished work: next-turn TUI injection (M6, § "TUI
+injection") is the delivery path for sessions without a proxy. Inside a proxied session the
 bootstrap still needs the agent to offer the tool. The provider gates Claude
 Code's `Monitor` server-side (`tengu_amber_sentinel`, default off). With the gate
 off the tool is neither declared nor announced. Tool search deferring it is no
@@ -1230,14 +1230,14 @@ established two things that shape the design:
 every other agent the same queue is drained by a different mechanism. One
 producer, several readers:
 
-| Reader            | Drains the queue…                   | Applies to                 |
-| ----------------- | ----------------------------------- | -------------------------- |
-| `monitor` stream  | continuously, as events arrive      | Claude Code                |
-| AH-installed hook | on each tool call / model step      | Codex, Gemini CLI, Cline   |
-| Typed steer call  | immediately, mid-turn               | Codex (`turn/steer`)       |
-| Active Proxy note | on the next upstream response       | any agent proxied by AH    |
-| TUI keystrokes    | at the agent's next prompt boundary | agents with an input queue |
-| The model itself  | when it chooses to read             | anything with a shell tool |
+| Reader            | Drains the queue…                   | Applies to                           |
+| ----------------- | ----------------------------------- | ------------------------------------ |
+| `monitor` stream  | continuously, as events arrive      | Claude Code                          |
+| AH-installed hook | on each tool call / model step      | Codex, Gemini CLI, Cline             |
+| Typed steer call  | immediately, mid-turn               | Codex (`turn/steer`)                 |
+| Active Proxy note | on the next upstream response       | any agent proxied by AH              |
+| TUI keystrokes    | at the agent's next prompt boundary | unproxied agents (§ "TUI injection") |
+| The model itself  | when it chooses to read             | anything with a shell tool           |
 
 ### Tiers
 
@@ -1285,6 +1285,10 @@ on the system message staying uncached, and a single memoization commit removes 
 Goose's MCP elicitation path reaches `Message` values but source did not settle
 whether they enter the conversation sent upstream; a captured request taken while
 an elicitation fires mid-turn would decide it.
+
+This survey covers the hook and stream tiers. The TUI-injection survey of Goose,
+opencode, Cursor CLI, Copilot CLI, Grok, Qwen Code, AntiGravity and Amp, which
+read their current builds, is in § "TUI injection".
 
 An agent whose tier is unknown falls back to `proxy-inject`, and to `none` if it is
 not proxied. Failing closed costs a missed notification; failing open puts
@@ -1358,7 +1362,13 @@ event is produced.
   later tool call is handed only what arrived since, and parallel tool calls split
   the queue rather than both delivering it. The guarantee is at-most-once: a hook
   killed between committing its drain and printing its output loses that batch
-  rather than delivering it twice.
+  rather than delivering it twice. The drain also starts after what the Active
+  Proxy note (`proxy-inject`) and TUI injection (`tui-inject`) delivered
+  (`AgentEventQueue::drain_for_reader_above`, `HOOK_FLOORS`). A session has
+  either the hook or one of them, so this matters only when a resumed session
+  gains its verified hook, such as a Codex upgraded past TUI injection's
+  range. The hook keeps its own position independently of the session's own
+  monitor.
 - **Bound to its session at install time.** The hook cannot find its session in
   its environment: `ah agent start` scrubs `AH_SESSION_ID`, `AH_HOME` and
   `AH_DAEMON_DB_PATH` from the agent (re-adding only the session id, and only on
@@ -1760,11 +1770,13 @@ id.
 First, only once it holds a boundary, the proxy reads the next batch for its
 reader (`proxy-inject`, a cursor in `agent_session_reader_cursors`) without
 consuming it (`AgentEventQueue::peek_for_reader_above`). The batch starts after
-both its own position and the monitor's `monitor-delivered` row. The proxy
-renders the note. Second, it claims the batch with a compare-and-set of its
-cursor from the position it read (`claim_unless_monitor_attached`, with the
-batch's start), refused while the monitor is attached or once it has delivered
-past that start. Of two claimants, exactly one wins, and the loser adds
+its own position, the monitor's `monitor-delivered` row and TUI injection's
+position (`tui-inject`, § "TUI injection"; a session has one of the two, so this
+matters only across a resume whose tier changed). The proxy renders the note.
+Second, it claims the batch with a compare-and-set of its cursor from the
+position it read (`claim_unless_delivered_elsewhere`, with the batch's start),
+refused while the monitor is attached or once it, or TUI injection, has
+delivered past that start. Of two claimants, exactly one wins, and the loser adds
 nothing. Events with no boundary to go to are never claimed: the queue was empty,
 or the response was suppressed or ended uncleanly. One note carries at most eight
 events, and claims within one proxy are serialized. A note the audit ledger
@@ -1927,6 +1939,256 @@ monitor logs that it records through its endpoint (`info`), an unreachable one
 `operation = "agent_monitor"`; the endpoint logs each recorded delivery
 (`debug`) under `operation = "notification_drain"`. Event text is never logged.
 
+### TUI injection (`inject-next-turn`, `inject-mid-turn`)
+
+A session whose model traffic passes no Agent Harbor proxy — a bring-your-own-key
+agent talking straight to its provider, or a launch with proxying disabled, which
+is the default `ah agent start` — has no Active Proxy note. If its agent also has
+neither a verified hook nor a verified background stream-watching tool, nothing
+else reaches it. For such a session the recorder types the session's queued
+events into the agent's own input. The implementation is
+`crates/ah-tui/src/notification_inject.rs`, the recorder's event loop
+(`crates/ah-tui/src/record.rs`) and
+`ah_notification_routing::agent_injection`.
+
+**It is next-turn, and says so.** For every agent but Codex, text typed into the
+PTY while a turn runs is held until a turn boundary (§ "Tiers"). TUI injection
+therefore types only at the agent's **next prompt boundary**: after its turn has
+ended, never into a running turn. It is not a mid-turn mechanism. The one
+exception is Codex: Codex submits text entered during a running turn into that
+turn through its typed steer path (`turn/steer`), so for Codex the recorder
+types whenever the composer is free, and the notice lands in the running turn.
+
+**Which sessions.** The tier is the capability record's answer for a session
+without a proxy (`NotificationCapability::delivery_tier(false)`):
+
+| Agent       | Verified versions                              | Tier               | Boundary the recorder observes                                                                                                                                  |
+| ----------- | ---------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code | 2.1.140..=2.1.300                              | `inject-next-turn` | the turn end and start Claude Code's `Stop` and `UserPromptSubmit` hooks report; Agent Harbor's launcher installs them as `ah agent fs snapshot --activity`     |
+| Codex       | 0.154.0..=0.162.1                              | `inject-mid-turn`  | none needed: the composer's submit key steers a running turn (`turn/steer`) or starts one                                                                       |
+| Gemini CLI  | 0.40.1..<0.64.0 (row: ..=0.66.0-nightly)       | `inject-next-turn` | `BeforeAgent` / `AfterAgent` in `~/.gemini/settings.json`. From 0.64.0 the verified `AfterTool` hook outranks it (`native-hook`)                                |
+| Qwen Code   | 0.14.5..=0.23.4                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure` in `~/.qwen/settings.json`                                                                                           |
+| Goose       | 1.50.1                                         | `inject-next-turn` | `UserPromptSubmit` / `Stop` in `~/.agents/plugins/agent-harbor-turns/hooks/hooks.json`                                                                          |
+| Grok        | 1.0.40..=1.0.52                                | `inject-next-turn` | `UserPromptSubmit` / `Stop`, `StopFailure`, `StopCancelled` in `~/.grok/hooks/agent-harbor-turns.json`                                                          |
+| Copilot CLI | 1.0.40                                         | `inject-next-turn` | `userPromptSubmitted` / `agentStop` in `$COPILOT_HOME/hooks/agent-harbor-turns.json`                                                                            |
+| Cursor CLI  | 2026.01.17..=2026.10.14                        | `inject-next-turn` | `beforeSubmitPrompt` / `stop` in `~/.cursor/hooks.json`                                                                                                         |
+| AntiGravity | 1.1.26..=1.3.5                                 | `inject-next-turn` | `PreInvocation` / `Stop` in the `agent-harbor-turns` set of `~/.gemini/config/hooks.json` (it has no prompt event; the first model call marks the turn's start) |
+| opencode    | 1.1.30..=1.19.0                                | `inject-next-turn` | the root session's `session.status` busy / idle, followed by a plugin in `$XDG_CONFIG_HOME/opencode/plugin/agent-harbor-turns.js`; child sessions are skipped   |
+| Amp         | none (surveyed 0.0.1782851652, 0.0.1792022479) | `none`             | no reliable boundary: no shell hooks; its plugin API's `agent.end` could not be shown to fire in the interactive TUI, and Enter during a turn steers it         |
+| others      | —                                              | `none`             | no prompt-boundary signal is verified, so nothing is typed                                                                                                      |
+
+Amp is recorded in `UNQUALIFIED_TUI_INJECTION` with that evidence, and a degraded
+Amp session logs it. Amp is therefore served only by `proxy-inject` when its
+traffic passes a proxy, and by nothing but human sinks when it does not. A unit
+test (`every_interactive_agent_has_a_tui_injection_answer`) fails when an agent
+Agent Harbor launches interactively has neither a row nor a recorded reason.
+
+The evidence for each row is in `VERIFIED_TUI_INJECTION`
+(`crates/ah-agents/src/notification_capability/capability.rs`): real binaries
+observed enabling bracketed-paste mode under a PTY, the hook events named in
+every build of the range (the installed builds, or the release tags read), and
+for each agent that its TUI holds text submitted during a turn for the next one.
+Cursor CLI reports date versions (`2026.09.28-64d2043`); they are compared as
+`year.month.day` (`ah_domain_types::agent_version::parse_agent_version`).
+A version outside a row's range degrades to `none`, as the hook and stream rows
+do. TUI injection types into the operator's own input surface, so it is chosen
+only where nothing else reaches the agent: a proxied session keeps the note,
+which occupies no input, and a verified hook outranks it (a Codex 0.162.1 is
+`native-hook`). A non-interactive launch shows no prompt and is declined.
+
+**Turn-boundary hooks for the other next-turn agents.** Every next-turn row but
+Claude Code's is served by hooks that `ah agent start` installs into the agent's
+own hook system when it arms the tier
+(`ah_agents::notification_capability::install_turn_hooks`, applied by each
+launcher through `AgentLaunchConfig::apply_turn_hooks`). Each hook runs the
+hidden `ah agent turn-boundary started|ended`
+(`crates/ah-cli/src/agent/turn_boundary.rs`), which sends the recorder's IPC
+socket the same `Activity` message Claude Code's hooks send. The installed
+commands name no session: the socket comes from the hook's environment
+(`AH_RECORDER_IPC_SOCKET`). Gemini CLI runs hooks in an environment that keeps
+only `GEMINI_CLI_` names, so its launcher also exports
+`GEMINI_CLI_AH_RECORDER_IPC_SOCKET`. Because several agents treat a hook's
+output or exit status as a decision (exit 2 continues a Goose or Copilot turn,
+Qwen adds `UserPromptSubmit` output to the model's context), the command always
+exits 0 and prints nothing. The exception is AntiGravity, whose handlers must
+answer JSON, so its hook passes `--ack json` and prints `{}`. The command reads
+and discards the payload on stdin and waits on the recorder for at most 3 s.
+
+The hooks are written only into an Agent-Harbor-managed home. On the
+operator's own home (`--home-isolation host`) nothing is installed, so the
+recorder would never see a turn end, and `ah agent start` declines the tier with
+that reason instead of arming an injector that cannot fire. Claude Code is not
+affected: its hooks go in through `--settings`.
+
+A turn that ends without its hook firing, such as a cancelled Gemini CLI turn
+or an aborted Copilot one, leaves the gate closed. Events stay queued until the
+next turn end the hook reports. This fails closed: a missed signal delays a
+notice, and never types one into a running turn.
+
+**Where it runs.** In the recorder: `ah agent record`, which owns the agent's
+PTY. The interactive launchers (`ah claude`, `ah codex`) run it in-process,
+outside the agent's sandbox. `ah agent start`'s local-sandbox arm wraps only
+the agent, and the static posture runs no recorder at all (§ "The drain
+endpoint"). The recorder is the only process that has all three things the
+decision needs at the moment of typing:
+
+- every byte of input the agent receives, whoever typed it: the operator at the
+  recorder's terminal, a follower on the session socket (`ah attach`, the WebUI
+  terminal), and the task manager's `TaskManagerMessage::InjectInput` frames;
+- the agent's boundary signals;
+- the PTY writer.
+
+The recorder claims through the daemon database directly. A recorder that runs
+inside a sandbox, for which an enclosing `ah sandbox --session-id` hosts
+endpoints, claims through the `tui-inject` drain endpoint. `ah sandbox` hands
+that endpoint down as `AH_NOTIFICATION_TUI_DRAIN_SOCKET`, scoped by
+`AH_NOTIFICATION_DRAIN_SESSION_ID`. The endpoint speaks the note's two phases
+(§ "Active Proxy delivery"), and the recorder falls back to the database only
+when it is unreachable.
+
+**How the recorder learns the tier.** `ah agent start` decides it from the same
+`proxied` value it decides the note from, so the two are never both armed. It
+hands the decision (`ah_domain_types::tui_inject::TuiInjectDecision`) to its
+recorder over the recorder's IPC socket (`AH_RECORDER_IPC_SOCKET`) before it
+starts the agent. It sends a decline too, with its reason. The recorder accepts
+**one decision per recording**, for its own session only. The decision names no
+database, organization or endpoint. The agent can reach the IPC socket too, so
+the recorder resolves the queue from its own session and environment
+(`AH_TENANT_ID`, the daemon database, a handed-down endpoint scoped to its
+session). A later decision, such as one the agent sends, is refused. So the
+agent can neither turn injection on for a session that declined it nor point the
+recorder at another queue.
+
+The agent can send the recorder the **turn boundary** itself, because its hooks
+do exactly that over the same socket. The worst that buys it is a notice of its
+own session's events typed at a moment it chose. It cannot thereby read another
+session's queue (the recorder resolves the scope itself), obtain an event the
+queue would not have given it anyway, or have anything else typed: the text is
+Agent Harbor's own rendering of events admitted by the allowlist, and the gate
+still requires an empty composer, an operator who has been quiet, bracketed
+paste and no question on screen. The recorder also caps an IPC request at
+64 KiB, so a length the peer announces never becomes an allocation.
+
+**When it types: the gate.** Nothing is claimed while the gate is closed, so
+events that reach no boundary stay queued. The gate opens only when all of
+these hold:
+
+- **The agent is at a boundary.** For a next-turn agent, its turn has ended and
+  nothing has been submitted since. A session that has not ended a turn yet,
+  such as one idle since startup, is not at a boundary. For Codex, any time.
+- **The operator is not composing.** A model of the composer (`ComposerModel`)
+  watches every byte typed since the last submit. It is exact only while the
+  operator types printable characters or pastes text and erases with
+  backspace, because the cursor is then at the end of the line. Anything else
+  makes it uncertain, which counts as non-empty, until the next submit: cursor
+  and history keys (Up recalls an earlier prompt into an empty composer), Tab,
+  Alt combinations, mouse reports and other escape sequences, a lone `ESC`,
+  Ctrl+J and `\` followed by Enter (newlines; an LF submit from a follower
+  starts a turn but leaves the composer uncertain), and Ctrl+U and Ctrl+C, which
+  clear the line in some agents but not in all of them, and not while a turn
+  runs. A submit key pressed while the last word starts with `@` or the first
+  word starts with `/` may select a completion instead of submitting, so it
+  also leaves the composer uncertain. Focus reports change nothing. The model
+  can therefore hold a notice back while the composer is empty, until the
+  operator's next submit. It never types into the operator's text.
+- **The operator has been quiet.** No keystroke for 1.5 s, and the boundary is
+  0.5 s old, so the agent has redrawn its prompt. A steering agent is typed into
+  at most once every 2 s.
+- **The screen is safe.** The agent has enabled bracketed-paste mode, and no
+  question or approval that the native-TUI question recognizer knows is on its
+  screen. The recognizer runs on the current screen at that moment, not only on
+  the debounced settle, because keystrokes typed under a question would answer
+  it.
+
+**How it types.** The text goes in as one bracketed paste, then a carriage
+return after 0.5 s. TUIs render a paste before they accept the submit key, which
+is the same gap the recorder's `--initial-input` uses. Operator input that
+arrives during that gap is held and written right after the carriage return,
+so it starts the next composition instead of joining the notice. Both writes
+take the recorder's `InjectInput` path to the agent's PTY.
+
+**The text.** It opens with `[Agent Harbor event notice ahevent_<32 hex digits>]`
+and a line saying that Agent Harbor typed it, that the operator did not, and that
+it reports events rather than asking for anything. It closes with
+`[end of Agent Harbor event notice ahevent_…]`. Between them is the batch,
+rendered by the renderer every reader uses (`ah_domain_types::notification_notice`).
+External events are marked `UNTRUSTED` and quoted with `|` prefixes; for Codex
+they get Codex's own `<external_…>` wrapper. The whole text is passed through
+`paste_safe`, which replaces every control character but line feed and tab. No
+event can therefore end the paste early, submit it, or forge either marker.
+Every `@` becomes U+FF20 (`inert_mentions`): the notice is submitted like a
+prompt, and Gemini CLI, Qwen Code and Claude Code expand an `@path` anywhere in
+a prompt into that file's contents, so an event summary could otherwise make
+the agent read a file without a tool call or an approval. The text starts with
+`[`, so no agent reads it as a slash command, a shell escape or a memory note.
+
+**At most once, and only what was typed.** The recorder runs the two phases of
+the note (`ah_notification_routing::InjectionClaimer`):
+
+1. It peeks the next batch for reader `tui-inject`, at most eight events. The
+   batch starts after its own position and after the positions of the session's
+   own monitor (`monitor-delivered`), the note (`proxy-inject`) and the hook
+   (`native-hook`).
+2. It renders the batch and claims it by compare-and-set. The claim is refused
+   while the monitor is attached, and once the monitor, the note or the hook
+   has delivered past the batch's start
+   (`AgentEventQueue::claim_unless_delivered_elsewhere`).
+3. It asks the recorder's loop to type the notice. The loop re-checks the gate
+   and writes in the same step, so no operator keystroke can land in between.
+   If the gate has closed, or the paste or submit fails, the claim is released
+   and the batch stays queued.
+
+**A recorder that dies between the claim and the write loses that batch**, and
+this at-most-once window is the chosen guarantee. Neither of the alternatives
+closes it:
+
+- _Claim after the write is confirmed_ moves the window rather than closing it.
+  A recorder that dies after typing but before claiming leaves the batch
+  unclaimed although the agent saw it, and the next reader delivers it again.
+  The design rejects a duplicate notice, which looks to the agent like a second
+  event, in favour of a lost one, which the agent's own `ah agent monitor` or
+  the session report still shows.
+- _A two-phase "typing" mark that a later recorder releases_ cannot be decided.
+  The recorder owns the agent's PTY, so the agent dies with it. Whether the
+  notice reached the agent before that is known only from the agent's
+  transcript, and the resumed session may or may not replay it. Releasing the
+  mark risks the duplicate above, and keeping it is today's behaviour.
+
+Every failure the recorder survives already gives the claim back: a gate that
+closed, a paste or submit that failed, or an event loop that is gone. The window
+is therefore exactly a crash of the recorder process in the gap of at most
+0.5 s between the claim and the carriage return. That is the same window the
+note accepts between its claim and the response reaching the agent (§ "Active
+Proxy delivery").
+
+The session's own monitor reads the furthest of the note's and TUI injection's
+positions in its delivery record (`MonitorPresence::record_delivery_above`).
+The note's batch also skips what TUI injection delivered, and the hook's drain
+skips what either delivered. A tier that changes between two launches of one
+session, such as a resume that gained or lost a proxy or gained a verified
+hook, therefore never repeats an event. A session whose own monitor could
+record nothing is declined, as the note is (§ "Active Proxy delivery").
+
+**Logging** follows [Logging-Guidelines.md](Logging-Guidelines.md), under
+`operation = "tui_inject"`. `ah agent start` logs, under `component = "ah-cli"`:
+
+- the decision, as `info` with the tier, or the decline with its reason;
+- a recorder that refused or did not acknowledge the decision, as `warn`;
+- a decline because the monitor could record nothing, as `warn`.
+
+The recorder logs, under `component = "ah-tui"`:
+
+- the armed tier, the database and the endpoint, as `info`;
+- each typed notice, as `info`, with the injection id, the tier, the route, and
+  the event ids and counts;
+- a claim it gave back, as `info`;
+- a gate that closed between the claim and the write, as `debug`;
+- a failed peek or claim, as `warn` the first time and `debug` after, because
+  the gate offers every half second while it is open;
+- a refused decision, as `warn`.
+
+Event text is never logged.
+
 ## Security
 
 This channel writes text into an agent's context, which makes it a
@@ -1955,11 +2217,10 @@ organization was read from the request instead of the authenticated context.
 
 ## Implementation gap
 
-- The TUI (`inject-next-turn`) queue reader, for sessions whose model traffic passes no proxy (M6). The hook-mediated (`native-hook`, M4) and Active Proxy (`proxy-inject`, M5) readers are shipped (§ "Hook-mediated delivery", § "Active Proxy delivery").
 - Class 1 `auto_background` delivery: the in-band takeover that detaches a hung foreground command and returns `[AH-ANTI-HALT]` with synthetic exit code 130 in its tool result (M11 phase 2). `[anti_halting.process_timeouts]` is resolved per command today — the mode, the agent's capability record, foreground or background — and recorded on each conclusion, and the `monitor` delivery's backoff reminders (`process.timeout`) are shipped; a conclusion resolved to `auto_background` is delivered on the queue until the takeover lands.
 - Class 1 where there is no queue or no trace: a REST server whose database is PostgreSQL keeps no agent notification queue (the queue is a SQLite store), so its sessions' live conclusions are persisted and recorded with the session but published nowhere (the recorder says so once); and GitHub Copilot CLI and Cursor CLI do not run with the command-trace shim loaded, so their commands are not monitored (the recorder warns).
 
-`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`) and `process.timeout` (its backoff reminders, each replacing the last), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
+`SinkKind::AgentSession`, `ah agent monitor` (with own-reader presence), the proxy's first-response monitor bootstrap and its synthesized-turn ledger (`native-stream`, M9), the `native-hook` reader (`ah agent notification-hook`), the Active Proxy's `proxy-inject` response note and its fold and audit record (M5), TUI injection for sessions whose traffic passes no proxy (`inject-next-turn` for Claude Code, and through installed turn-boundary hooks for Gemini CLI, Qwen Code, Goose, Grok, Copilot CLI, Cursor CLI, AntiGravity and opencode; `inject-mid-turn` through Codex's steer path; M6, § "TUI injection"), per-session monotonic event ids with `--since` replay, `session.finished`, `session.slow`, `issue.confirmed` (`ah agent issue confirmed|withdrawn|show`), `workflow.milestone_landed` (the milestone integrity gate), `stall.concluded` (the monitor's conclusion; `ah agent evidence show`) and `process.timeout` (its backoff reminders, each replacing the last), and the class-3 pointers `feedback.responded`, `manager.corrected` and `notification.responded` (`ah feedback show [--with-request]`, `ah session delivery`, `ah agent command reply [--with-request]`) are shipped and registered — each by its own registrar, because admission follows a detector.
 
 ## Cross-links
 

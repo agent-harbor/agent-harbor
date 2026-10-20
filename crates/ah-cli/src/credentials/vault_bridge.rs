@@ -579,6 +579,28 @@ pub fn seal_after_store_note(outcome: &SealAfterStore) -> String {
 /// Format tag for an Agent Harbor managed browser profile sealed in the vault.
 pub const BROWSER_PROFILE_VAULT_PAYLOAD_FORMAT: &str = "ah-browser-profile-session/v1";
 
+/// Why a managed browser profile directory produced no [`BrowserProfileVaultPayload`].
+///
+/// [`reconcile_browser_profiles_into_vault`] reports the two cases differently:
+/// a profile that holds no cookies has nothing to push (an advisory), while an
+/// unreadable or invalid profile is one the user expected to sync and did not
+/// (a skip, which makes `ah credentials push` fail).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserProfilePayloadError {
+    /// The profile has no Chromium cookie database, or an empty one.
+    NoCookies(String),
+    /// The profile's metadata or cookie database cannot be read or is invalid.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for BrowserProfilePayloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoCookies(reason) | Self::Unreadable(reason) => f.write_str(reason),
+        }
+    }
+}
+
 /// Sealed plaintext envelope for an Agent Harbor managed browser profile (`<profile>/metadata.json`
 /// plus normalized cookies from `<profile>/browsers/chromium/Default/Cookies`).
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -601,9 +623,12 @@ pub struct BrowserProfileVaultPayload {
 
 impl BrowserProfileVaultPayload {
     /// Build a vault payload from an on-disk Agent Harbor browser profile directory.
-    pub fn from_profile_dir(profile_dir: &Path) -> std::result::Result<Self, String> {
-        let discovered = agent_browser_profiles::load_profile(profile_dir)
-            .map_err(|e| format!("cannot load profile metadata: {e}"))?;
+    pub fn from_profile_dir(
+        profile_dir: &Path,
+    ) -> std::result::Result<Self, BrowserProfilePayloadError> {
+        let discovered = agent_browser_profiles::load_profile(profile_dir).map_err(|e| {
+            BrowserProfilePayloadError::Unreadable(format!("cannot load profile metadata: {e}"))
+        })?;
         let default_chromium = profile_dir.join("browsers").join("chromium").join("Default");
         let root_chromium = profile_dir.join("browsers").join("chromium");
         let default_store =
@@ -611,7 +636,9 @@ impl BrowserProfileVaultPayload {
         let root_store =
             browser_credentials_migration::chromium::ChromiumCookieStore::new(&root_chromium);
         if !default_store.cookie_db_path().exists() && !root_store.cookie_db_path().exists() {
-            return Err("no Chromium Cookies database in profile".to_string());
+            return Err(BrowserProfilePayloadError::NoCookies(
+                "no Chromium Cookies database in profile".to_string(),
+            ));
         }
 
         let cookie_rank = |c: &browser_credentials_migration::Cookie| -> (bool, i64, i64, i64) {
@@ -634,9 +661,9 @@ impl BrowserProfileVaultPayload {
             if !store.cookie_db_path().exists() {
                 continue;
             }
-            let store_cookies = store
-                .read_all_cookies_decrypted()
-                .map_err(|e| format!("cannot read cookies: {e}"))?;
+            let store_cookies = store.read_all_cookies_decrypted().map_err(|e| {
+                BrowserProfilePayloadError::Unreadable(format!("cannot read cookies: {e}"))
+            })?;
             for cookie in store_cookies {
                 let key = (
                     cookie.domain.clone(),
@@ -655,7 +682,9 @@ impl BrowserProfileVaultPayload {
 
         let cookies: Vec<browser_credentials_migration::Cookie> = merged.into_values().collect();
         if cookies.is_empty() {
-            return Err("profile cookie database is empty".to_string());
+            return Err(BrowserProfilePayloadError::NoCookies(
+                "profile cookie database is empty".to_string(),
+            ));
         }
 
         let now = Utc::now().timestamp();
@@ -736,8 +765,24 @@ pub fn seal_browser_profile(vault: &mut Vault, profile_dir: &Path) -> Result<Sea
     Ok(SealOutcome::Sealed(sealed))
 }
 
-/// Reconcile all Agent Harbor managed browser profiles under `base_dir` that hold
-/// non-empty cookie stores into the unlocked vault before a push.
+/// Reconcile all Agent Harbor managed browser profiles under `base_dir` into the
+/// unlocked vault before a push.
+///
+/// Every directory under `base_dir` that carries a `metadata.json` is a managed
+/// profile, and each one lands in exactly one bucket of the returned report, so
+/// none is dropped silently:
+///
+/// - `sealed` / `unchanged` — the profile's cookies are (now) in the vault;
+/// - `warnings` — the profile holds no cookies, so there is nothing to push;
+/// - `skipped` — the profile could not be pushed, as
+///   `"<name>/browser-profile: <reason>"`. The reasons are: unreadable or
+///   invalid metadata, a `metadata.json` naming another profile than its
+///   directory, an unreadable cookie database, a vault object id already used
+///   by another profile name ([`ah_vault::object_id`] maps `@` and `_` alike),
+///   an existing vault object this device cannot open, or a sealing failure.
+///
+/// `ah credentials push` exits non-zero when `skipped` is non-empty. An `Err` is
+/// returned only when `base_dir` itself cannot be listed.
 pub fn reconcile_browser_profiles_into_vault(
     vault: &mut Vault,
     base_dir: &Path,
@@ -747,32 +792,112 @@ pub fn reconcile_browser_profiles_into_vault(
         return Ok(report);
     }
     let mut entries: Vec<std::path::PathBuf> = std::fs::read_dir(base_dir)
-        .context("read browser profiles base dir")?
+        .with_context(|| format!("read browser profiles dir {}", base_dir.display()))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir() && p.join("metadata.json").is_file())
         .collect();
     entries.sort();
 
+    // Vault object id -> the profile name that claimed it in this pass.
+    let mut claimed: BTreeMap<String, String> = BTreeMap::new();
     for profile_dir in entries {
-        let payload = match BrowserProfileVaultPayload::from_profile_dir(&profile_dir) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let label = browser_profile_label(&payload.profile_name);
-        let id = browser_profile_object_id(&payload.profile_name);
-        if let Some(existing) = open_browser_profile_payload(vault, &id)? {
-            if existing.same_content(&payload) {
-                report.unchanged.push(label);
-                continue;
+        let dir_name = profile_dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let label = browser_profile_label(&dir_name);
+        match reconcile_one_browser_profile(vault, &profile_dir, &dir_name, &mut claimed) {
+            ProfileReconcile::Sealed => report.sealed.push(label),
+            ProfileReconcile::Unchanged => report.unchanged.push(label),
+            ProfileReconcile::NothingToPush(reason) => {
+                report.warnings.push(format!("{label}: nothing to push ({reason})"));
             }
+            ProfileReconcile::Skipped(reason) => report.skipped.push(format!("{label}: {reason}")),
         }
-        let bytes = payload.to_bytes()?;
-        vault
-            .seal_registry_credential(&payload.profile_name, "browser-profile", &bytes)
-            .context("seal browser profile into the vault")?;
-        report.sealed.push(label);
     }
     Ok(report)
+}
+
+/// The outcome of reconciling one managed browser profile directory.
+enum ProfileReconcile {
+    Sealed,
+    Unchanged,
+    NothingToPush(String),
+    Skipped(String),
+}
+
+/// Reconcile the profile in `profile_dir` (named `dir_name`) into the vault.
+/// `claimed` records the object ids earlier profiles of the same pass sealed.
+fn reconcile_one_browser_profile(
+    vault: &mut Vault,
+    profile_dir: &Path,
+    dir_name: &str,
+    claimed: &mut BTreeMap<String, String>,
+) -> ProfileReconcile {
+    use ProfileReconcile::{NothingToPush, Sealed, Skipped, Unchanged};
+
+    let payload = match BrowserProfileVaultPayload::from_profile_dir(profile_dir) {
+        Ok(payload) => payload,
+        Err(BrowserProfilePayloadError::NoCookies(reason)) => return NothingToPush(reason),
+        Err(BrowserProfilePayloadError::Unreadable(reason)) => return Skipped(reason),
+    };
+    // A pull materializes the profile under the name its metadata carries, so a
+    // mismatch would move it to another directory on every other device.
+    if payload.profile_name != dir_name {
+        return Skipped(format!(
+            "metadata.json names profile '{}', but its directory is '{dir_name}'",
+            payload.profile_name
+        ));
+    }
+    let id = browser_profile_object_id(&payload.profile_name);
+    if let Some(other) = claimed.get(&id) {
+        return Skipped(format!(
+            "its vault object id {id} is already used by profile '{other}'; rename one of them"
+        ));
+    }
+    claimed.insert(id.clone(), payload.profile_name.clone());
+
+    match open_browser_profile_payload(vault, &id) {
+        // Another device sealed a different profile whose name maps to this id;
+        // sealing over it would replace that profile everywhere.
+        Ok(Some(existing)) if existing.profile_name != payload.profile_name => {
+            return Skipped(format!(
+                "its vault object id {id} already holds profile '{}'; rename one of them",
+                existing.profile_name
+            ));
+        }
+        Ok(Some(existing)) if existing.same_content(&payload) => return Unchanged,
+        Ok(_) => {}
+        Err(e) => return Skipped(format!("cannot open its existing vault object: {e:#}")),
+    }
+    let bytes = match payload.to_bytes() {
+        Ok(bytes) => bytes,
+        Err(e) => return Skipped(format!("cannot serialize the profile: {e:#}")),
+    };
+    match vault.seal_registry_credential(&payload.profile_name, "browser-profile", &bytes) {
+        Ok(_) => Sealed,
+        Err(e) => Skipped(format!("cannot seal it into the vault: {e:#}")),
+    }
+}
+
+/// Whether vault object `id` holds a managed browser profile that has no
+/// directory under `base_dir` on this device yet.
+///
+/// The profile name is read from the sealed envelope rather than recovered from
+/// `id`: the id is sanitized (`alice@example.test` becomes `alice_example.test`),
+/// so it does not spell the directory name of an email-named profile. Any
+/// object that is not a browser profile, or that cannot be opened, is reported
+/// as not missing; [`materialize_into_registry`] reports unreadable objects
+/// when they are pulled.
+pub fn browser_profile_missing_locally(vault: &mut Vault, base_dir: &Path, id: &str) -> bool {
+    if !(id.starts_with("acct_") && id.ends_with("_browser-profile")) {
+        return false;
+    }
+    let Ok(Some(payload)) = open_browser_profile_payload(vault, id) else {
+        return false;
+    };
+    agent_browser_profiles::validate_profile_name(&payload.profile_name).is_ok()
+        && !base_dir.join(&payload.profile_name).join("metadata.json").exists()
 }
 
 /// Materialize a pulled [`BrowserProfileVaultPayload`] into `base_dir/<profile_name>/`.

@@ -762,3 +762,114 @@ fn test_in_vm_libvirt_reaches_real_vm_lifecycle_instead_of_hardcoded_refusal() {
         junit.display(),
     );
 }
+
+/// The safety-prompt test options (layer-1 nonce, extra guest closures,
+/// artifact collection) reach the validated plan and are shown by a dry run.
+// The Nix store exists only on the Unix hosts that run the dev shell.
+#[cfg(unix)]
+#[test]
+fn test_in_vm_dry_run_shows_safety_nonce_closures_and_artifacts() {
+    let ws = tempfile::tempdir().expect("workspace");
+    // Any existing store path will do: a dry run validates, never copies.
+    let store_path = fs::read_dir("/nix/store")
+        .ok()
+        .and_then(|mut entries| entries.find_map(|e| e.ok()))
+        .map(|e| e.path())
+        .expect("a /nix/store entry (tests run in the Nix dev shell)");
+    let nonce = "0123456789abcdef0123456789abcdef";
+    let output = run_harness([
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--dry-run"),
+        OsStr::new("--safety-nonce"),
+        OsStr::new(nonce),
+        OsStr::new("--guest-closure"),
+        store_path.as_os_str(),
+        OsStr::new("--collect-artifact"),
+        OsStr::new("target/safety-harness-evidence"),
+        OsStr::new("--collect-artifact"),
+        OsStr::new("/home/agent/screens"),
+        OsStr::new("--artifacts-dir"),
+        OsStr::new("/srv/artifacts"),
+        OsStr::new("ah-safety-harness"),
+    ]);
+    let log_path = write_command_log("dry-run-safety-options", &output);
+
+    assert_status(&output, 0, &log_path);
+    let out = stdout(&output);
+    for expected in [
+        "safety-nonce: 01234567...".to_string(),
+        format!("guest-closure: {}", store_path.display()),
+        "collect-artifact: /home/agent/agent-harbor/target/safety-harness-evidence -> /srv/artifacts/"
+            .to_string(),
+        "collect-artifact: /home/agent/screens -> /srv/artifacts/".to_string(),
+    ] {
+        assert!(
+            out.contains(&expected),
+            "dry run must show {expected:?}; full command log: {}",
+            log_path.display()
+        );
+    }
+    assert!(
+        !out.contains(nonce),
+        "the dry run must not print the whole nonce; full command log: {}",
+        log_path.display()
+    );
+}
+
+/// Invalid safety options are rejected at validation, before any VM work.
+#[test]
+fn test_in_vm_rejects_invalid_safety_and_artifact_options() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let cases: [(&str, &[&str], &str); 5] = [
+        (
+            "short-nonce",
+            &["--safety-nonce", "abc"],
+            "invalid safety nonce",
+        ),
+        (
+            "uppercase-nonce",
+            &["--safety-nonce", "0123456789ABCDEF0123456789ABCDEF"],
+            "invalid safety nonce",
+        ),
+        (
+            "closure-outside-store",
+            &["--guest-closure", "/usr/bin/env"],
+            "expected a normalized /nix/store/<hash>-<name> path",
+        ),
+        (
+            "artifact-parent-escape",
+            &["--collect-artifact", "target/../../etc"],
+            "expected a normalized path without `.` or `..`",
+        ),
+        (
+            "artifact-name-collision",
+            &[
+                "--collect-artifact",
+                "a/screens",
+                "--collect-artifact",
+                "b/screens",
+            ],
+            "share a file name",
+        ),
+    ];
+    for (label, flags, message) in cases {
+        let mut args = vec![
+            OsStr::new("test-in-vm").to_os_string(),
+            OsStr::new("--workspace").to_os_string(),
+            ws.path().as_os_str().to_os_string(),
+            OsStr::new("--dry-run").to_os_string(),
+        ];
+        args.extend(flags.iter().map(|f| OsStr::new(f).to_os_string()));
+        args.push(OsStr::new("ah-safety-harness").to_os_string());
+        let output = run_harness(&args);
+        let log_path = write_command_log(&format!("invalid-safety-option-{label}"), &output);
+        assert_status(&output, 3, &log_path);
+        assert!(
+            stderr(&output).contains(message),
+            "{label}: expected {message:?}; full command log: {}",
+            log_path.display()
+        );
+    }
+}
