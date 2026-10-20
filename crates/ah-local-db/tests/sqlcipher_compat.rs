@@ -148,7 +148,7 @@ fn history_options(db: &Path, key: Option<&SymmetricKey>) -> SqliteConnectOption
         .busy_timeout(Duration::from_secs(60))
         .pragma("wal_autocheckpoint", "0");
     match key {
-        Some(key) => keyed_sqlite_connect_options(options, key),
+        Some(key) => keyed_sqlite_connect_options(options, key).expect("key the options"),
         None => options.disable_statement_logging(),
     }
 }
@@ -507,7 +507,8 @@ async fn create_migrated_keyed_database(db: &Path, key: &SymmetricKey) {
             .pragma("fullfsync", "ON")
             .pragma("wal_autocheckpoint", "100"),
         key,
-    );
+    )
+    .expect("key the migration options");
     let pool = single_connection_pool(options).await;
     let mut connection = pool.acquire().await.expect("acquire migration connection");
     run_sqlite_migrations(&mut connection, &SQLITE_MIGRATOR)
@@ -542,10 +543,10 @@ async fn test_sqlcipher_key_first_in_migration_pool_applies_daemon_migrations() 
     );
     assert!(!contains(&bytes, SCHEMA_MIGRATIONS_TABLE.as_bytes()));
 
-    let pool = single_connection_pool(keyed_sqlite_connect_options(
-        SqliteConnectOptions::new().filename(&db),
-        &key,
-    ))
+    let pool = single_connection_pool(
+        keyed_sqlite_connect_options(SqliteConnectOptions::new().filename(&db), &key)
+            .expect("key the options"),
+    )
     .await;
     let applied: i64 =
         sqlx::query_scalar(&format!("SELECT count(*) FROM {SCHEMA_MIGRATIONS_TABLE}"))
@@ -876,13 +877,16 @@ async fn test_sqlcipher_key_never_reaches_statement_logs() {
     // Migration-pool shape: `SqliteConnectOptions` keyed by the helper.
     let key = SymmetricKey::generate();
     let db = dir.path().join("history.sqlite");
-    let sqlite_pool = single_connection_pool(keyed_sqlite_connect_options(
-        SqliteConnectOptions::new()
-            .filename(&db)
-            .create_if_missing(true)
-            .log_statements(log::LevelFilter::Info),
-        &key,
-    ))
+    let sqlite_pool = single_connection_pool(
+        keyed_sqlite_connect_options(
+            SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .log_statements(log::LevelFilter::Info),
+            &key,
+        )
+        .expect("key the options"),
+    )
     .await;
     sqlite_pool
         .execute("CREATE TABLE probe(note TEXT NOT NULL)")

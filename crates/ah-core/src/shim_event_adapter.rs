@@ -160,6 +160,16 @@ impl ShimEventAdapter {
         self.workspace_root = Some(path);
     }
 
+    /// Record the version of the agent whose session is being observed
+    /// (`SessionMetadata::agent_version`).
+    ///
+    /// A fork of the recorded session is stamped with it, so it must be the
+    /// version of the agent that actually ran, never a placeholder
+    /// (`specs/Native-Session-Migration.md` R5).
+    pub fn set_agent_version(&mut self, version: impl Into<String>) {
+        self.timeline.session.agent_version = Some(version.into());
+    }
+
     /// Check if a path is within the workspace.
     ///
     /// Returns true if:
@@ -878,6 +888,17 @@ mod tests {
         assert_eq!(timeline.len(), 1);
         assert_eq!(timeline.agent_type, AgentType::MockAgent);
         assert_eq!(timeline.session.session_id, "test-session");
+    }
+
+    /// Test that the recorded agent version reaches the timeline's metadata.
+    #[test]
+    fn test_set_agent_version_is_recorded_in_the_timeline() {
+        let mut adapter = ShimEventAdapter::new(AgentType::Codex, test_metadata());
+        assert_eq!(adapter.get_timeline().session.agent_version, None);
+        adapter.set_agent_version("0.128.0");
+        let timeline = adapter.into_timeline();
+        assert_eq!(timeline.agent_type, AgentType::Codex);
+        assert_eq!(timeline.session.agent_version.as_deref(), Some("0.128.0"));
     }
 
     /// Test that CommandEnd without matching Start returns None.

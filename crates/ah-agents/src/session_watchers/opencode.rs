@@ -94,8 +94,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use async_trait::async_trait;
-use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::mpsc;
@@ -1199,8 +1199,10 @@ impl OpenCodeSessionWatcher {
         db_path: &Path,
     ) -> SessionWatcherResult<Option<OpenCodeSqliteSession>> {
         let sqlite_error = |e: rusqlite::Error| SessionWatcherError::Io(std::io::Error::other(e));
-        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(sqlite_error)?;
+        // OpenCode's store is a foreign file; a one-shot read gets the full
+        // untrusted-database hardening, `quick_check` included.
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new())
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
         let session_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
             .map_err(sqlite_error)?;
@@ -1234,7 +1236,10 @@ impl OpenCodeSessionWatcher {
         start_from_end: bool,
         event_index: &mut u64,
     ) -> SessionWatcherResult<SqliteScan> {
-        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        // Reopened on every poll: the untrusted-database hardening applies,
+        // without the whole-file `quick_check` an every-poll reopen cannot
+        // afford (`ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().polling())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
         let session_id = match pinned_session_id {
@@ -3171,6 +3176,75 @@ mod tests {
         assert_eq!(
             OpenCodeSessionWatcher::select_sqlite_session(&empty).expect("select"),
             None
+        );
+    }
+
+    /// SDS2: OpenCode's store is a foreign file. The one-shot session
+    /// selection opens it with the full untrusted-database hardening, so a
+    /// file that is not a database is refused by `quick_check`.
+    #[test]
+    fn test_sqlite_reads_refuse_non_database_store() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = temp_dir.path().join("opencode.db");
+        std::fs::write(&db_path, b"invented non-database bytes ".repeat(300)).expect("write");
+
+        let error = OpenCodeSessionWatcher::select_sqlite_session(&db_path)
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+    }
+
+    /// SDS2: the polling read skips `quick_check` but keeps the rest of the
+    /// hardening. A planted `session` view whose `id` calls
+    /// `sqlcipher_export()` (an engine function not marked innocuous; this
+    /// crate's tests link SQLCipher through `ah-local-db`) is refused under
+    /// `trusted_schema = OFF`. The unhardened control runs the same query and
+    /// gets past the function check, so the refusal is the hardening's. (A
+    /// non-database file cannot show this: the polling open accepts it and
+    /// the first query fails the same way with or without the hardening.)
+    #[test]
+    fn test_sqlite_polling_read_keeps_trusted_schema_off() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let db_path = temp_dir.path().join("opencode.db");
+        {
+            let conn = Connection::open(&db_path).expect("create planted store");
+            conn.execute_batch(
+                "CREATE TABLE real_session (id TEXT, time_created INTEGER, time_updated INTEGER);
+                 INSERT INTO real_session VALUES ('ses_invented', 1, 2);
+                 CREATE VIEW session AS
+                   SELECT sqlcipher_export('planted') || id AS id, time_created, time_updated
+                   FROM real_session;
+                 CREATE TABLE message (id TEXT, session_id TEXT, time_created INTEGER, data TEXT);",
+            )
+            .expect("plant a session view that calls sqlcipher_export");
+        }
+        let unsafe_function = "unsafe use of sqlcipher_export";
+
+        let control =
+            Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .expect("control: unhardened open");
+        let control_result = control.query_row(
+            &format!("SELECT id FROM session {SQLITE_SESSION_RECENCY_ORDER} LIMIT 1"),
+            [],
+            |row| row.get::<_, String>(0),
+        );
+        if let Err(control_error) = &control_result {
+            assert!(
+                !control_error.to_string().contains(unsafe_function),
+                "control: an unhardened connection must not refuse the view: {control_error}"
+            );
+        }
+        drop(control);
+
+        let mut seen = HashMap::new();
+        let mut index = 0;
+        let Err(scan_error) = OpenCodeSessionWatcher::read_latest_sqlite_events(
+            &db_path, None, &mut seen, false, &mut index,
+        ) else {
+            panic!("the polling read must refuse the planted view");
+        };
+        assert!(
+            scan_error.to_string().contains(unsafe_function),
+            "the polling read must be refused by trusted_schema = OFF: {scan_error}"
         );
     }
 

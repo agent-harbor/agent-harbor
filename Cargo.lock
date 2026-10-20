@@ -191,6 +191,7 @@ name = "agent-browser-profiles-utils"
 version = "0.6.14"
 dependencies = [
  "agent-browser-profiles",
+ "ah-foreign-sqlite",
  "browser-credentials-migration",
  "rusqlite",
  "tempfile",
@@ -821,6 +822,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-extensions",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
  "ah-ipc",
@@ -1163,6 +1165,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.14"
 dependencies = [
+ "ah-foreign-sqlite",
  "glob",
  "rookie",
  "rusqlite",
@@ -1220,6 +1223,7 @@ dependencies = [
  "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -1366,6 +1370,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "tokio-tungstenite 0.24.0",
  "tokio-util",
@@ -2162,6 +2167,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-foreign-sqlite"
+version = "0.6.14"
+dependencies = [
+ "libsqlite3-sys",
+ "rusqlite",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ah-fs-snapshots"
 version = "0.6.14"
 dependencies = [
@@ -2467,6 +2485,7 @@ dependencies = [
  "ah-credentials",
  "ah-db-migrations",
  "ah-domain-types",
+ "ah-foreign-sqlite",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-vault",
@@ -3575,6 +3594,7 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-foreign-sqlite",
  "fastembed",
  "libloading 0.9.0",
  "ort",
@@ -5913,6 +5933,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-foreign-sqlite",
  "cbc",
  "chrono",
  "ci-skip-tracker",

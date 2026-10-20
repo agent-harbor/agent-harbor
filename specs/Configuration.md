@@ -1671,6 +1671,45 @@ bridge is the process that runs and it has no system-prompt flag of its own.
 `rendezvous.url` (string) — base URL of the AH rendezvous directory server
 (`RendezvousConfig`, `crates/ah-config-types/src/rendezvous.rs`).
 
+### `[llm-proxy]` Section
+
+The remote LLM API proxy agent launches route through
+([Remote-LLM-Proxy.md § "Client side"](Remote-LLM-Proxy.md#client-side);
+`LlmProxyConfig`, `crates/ah-config-types/src/llm_proxy.rs`; `deny_unknown_fields`).
+Any configuration layer may set it.
+
+| Key                   | Type   | Purpose                                                                                                                                                                                             | Default                        |
+| --------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+| `llm-proxy.url`       | string | The proxy's `https://` origin (`llm-api-proxy serve-remote`): scheme `https`, a host, an optional port, nothing else (no user info, path, query or fragment). Setting it turns remote mode on.      | none (remote mode off)         |
+| `llm-proxy.server`    | string | The Agent Harbor server that issues this device's proxy token and reports the proxy's CA fingerprint: a `[servers.<name>]` catalog name or a server URL, resolved like `--server` on REST commands. | the server `ah login` resolves |
+| `llm-proxy.ca-sha256` | string | Optional pin: the 64 hex digits of the SHA-256 of the proxy CA's DER certificate (case-insensitive, stored lowercase). It must agree with the server's report; it never replaces it.                | none                           |
+
+```toml
+[llm-proxy]
+url = "https://proxy.example.com:18443"
+server = "home"
+# ca-sha256 = "…"
+```
+
+- Remote mode is active when `llm-proxy.url` is set, or when `--llm-api-proxy-url` is given
+  while the section sets `llm-proxy.url`, `llm-proxy.server` or `llm-proxy.ca-sha256`. The
+  flag's URL then overrides `llm-proxy.url`, and must itself be an `https://` origin (anything
+  else fails the launch); the server and the pin always come from this section. A bare
+  `--llm-api-proxy-url`, with none of these keys configured, keeps its `/prepare-session`
+  managed-proxy behaviour. The section has no command-line flags of its own.
+- Before a remote-mode launch, the device reads the fingerprint report from the server
+  over its authenticated session, fetches the CA certificate from the proxy
+  (`/.well-known/agent-harbor/proxy-ca.pem`, never with a token), and requires the served
+  certificate's fingerprint to equal the report and the CA to be name-constrained. A
+  configured pin that disagrees with the report fails the launch, as does every other
+  mismatch, an unreachable proxy or server, or a refused token. There is no fallback to
+  direct provider access.
+- The verified certificate and the device proxy token are cached under
+  `$XDG_STATE_HOME/agent-harbor/llm-proxy/` (default `~/.local/state/agent-harbor/llm-proxy/`),
+  one owner-only (`0700`) directory per vouching server: `proxy-ca.pem` is fetched again when
+  the report's fingerprint changes, and `device-token.json` (mode `0600`) is issued once and
+  reused until it expires or the proxy refuses it (then exactly one new token is issued).
+
 ### `[experimental]` Section
 
 `experimental.plugins` (boolean, off) — master gate for the Plugin Framework

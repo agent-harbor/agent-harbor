@@ -241,8 +241,12 @@ impl AgentExecutor for AntiGravityAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
-        let output =
-            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+        let output = Command::new(&self.binary_path)
+            .arg("--version")
+            .kill_on_drop(true)
+            .output()
+            .await
+            .map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     AgentError::AgentNotFound(self.binary_path.clone())
                 } else {

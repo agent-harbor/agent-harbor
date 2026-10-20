@@ -273,6 +273,12 @@ pub enum CookieError {
     #[error("database error: {0}")]
     Database(#[from] rusqlite::Error),
 
+    /// A source cookie store was refused by the untrusted-database hardening
+    /// (`ah-foreign-sqlite`): it failed `quick_check`, or a setting did not
+    /// take effect.
+    #[error("foreign database error: {0}")]
+    ForeignDatabase(#[from] ah_foreign_sqlite::ForeignSqliteError),
+
     /// Filesystem I/O error.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

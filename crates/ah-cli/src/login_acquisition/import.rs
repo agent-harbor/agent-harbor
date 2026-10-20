@@ -7,13 +7,13 @@ use ah_browser_detect::{
     BrowserFamily as SurveyBrowserFamily, BrowserId, BrowserProfileSurvey, BrowserSurvey,
     CookieStoreScheme, ImportBlocker,
 };
+use ah_foreign_sqlite::{ForeignOpenOptions, PrivateSnapshot, open_foreign_sqlite};
 use anyhow::{Context, Result, anyhow, bail};
 use browser_credentials_migration::{
     Cookie, CookieExpiry, CookieReader, CookieValue, CookieWriter, chromium::ChromiumCookieStore,
     firefox::FirefoxCookieStore, migrate_cookies, migrate_cookies_decrypted,
 };
 use rookie::config::get_browser_config;
-use rusqlite::{Connection, OpenFlags};
 use std::cmp::Ordering;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -328,11 +328,25 @@ impl CookieBackend for RookieCookieBackend {
             }
         }
 
+        // `rookie` opens the store itself (`file:…?mode=ro&immutable=1`, with
+        // none of the untrusted-database settings) and cannot be handed a
+        // hardened connection. It therefore reads a private copy that has
+        // passed the hardened open and `quick_check`, and whose `cookies`
+        // table can be read under `trusted_schema = OFF`; a writer of the
+        // original cannot swap the file between that validation and rookie's
+        // read. The copy is deleted when `snapshot` drops.
+        let snapshot =
+            PrivateSnapshot::validated_copy(cookie_store_path, "cookies").with_context(|| {
+                format!(
+                    "validate Chromium cookie store {} before decryption",
+                    cookie_store_path.display()
+                )
+            })?;
         let rookie_name = rookie_name_for_browser(browser_id);
         let config = get_browser_config(rookie_name);
         let cookies = rookie::chromium_based(
             config,
-            cookie_store_path.to_path_buf(),
+            snapshot.path().to_path_buf(),
             Some(domains.iter().map(|domain| (*domain).to_string()).collect()),
         )
         .map_err(|error| anyhow::anyhow!("{error}"))
@@ -587,7 +601,10 @@ fn validate_cookie_store_format(path: &Path, scheme: &CookieStoreScheme) -> Resu
 }
 
 fn validate_sqlite_cookie_store(path: &Path, table_name: &str, label: &str) -> Result<()> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    // A browser's store is a foreign file: open it with the untrusted-database
+    // hardening, whose `quick_check` rejects a malformed file before the
+    // importer reads anything from it (see `ah-foreign-sqlite`).
+    let connection = open_foreign_sqlite(path, ForeignOpenOptions::new())
         .with_context(|| format!("failed to open {label} cookie store {}", path.display()))?;
     let exists: i64 = connection
         .query_row(
@@ -1672,5 +1689,43 @@ mod tests {
                 }],
             }
         }
+    }
+
+    /// SDS2: the source-store validation opens the store with the
+    /// untrusted-database hardening, so a file that is not a database is
+    /// refused by `quick_check`, before any reader touches it.
+    #[test]
+    fn source_store_validation_refuses_non_database_through_hardened_open() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = temp.path().join("Cookies");
+        std::fs::write(&store, b"invented non-database bytes ".repeat(300)).expect("write");
+
+        let error = validate_sqlite_cookie_store(&store, "cookies", "Chromium")
+            .expect_err("a non-database store must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("quick_check"),
+            "unexpected error: {message}"
+        );
+    }
+
+    /// SDS2: `rookie` opens its file without any of the untrusted-database
+    /// settings, so it is only ever handed a validated private copy. A store
+    /// that fails validation never reaches rookie: the error is the
+    /// snapshot's, not rookie's.
+    #[test]
+    fn rookie_backend_validates_store_before_rookie_reads_it() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = temp.path().join("Cookies");
+        std::fs::write(&store, b"invented non-database bytes ".repeat(300)).expect("write");
+
+        let error = RookieCookieBackend
+            .read_chromium_cookies(BrowserId::Chromium, &store, &[".example.test"])
+            .expect_err("an invalid store must be refused");
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("before decryption") && message.contains("quick_check"),
+            "unexpected error: {message}"
+        );
     }
 }

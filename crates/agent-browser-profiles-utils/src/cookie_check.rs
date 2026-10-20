@@ -9,7 +9,8 @@
 
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags};
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+use rusqlite::Connection;
 use tracing::debug;
 
 /// Result of verifying cookies for a single service.
@@ -204,11 +205,10 @@ pub fn verify_profile_cookies(
             .collect();
     }
 
-    // Open read-only to avoid interfering with a running browser
-    let conn = match Connection::open_with_flags(
-        &cookie_db_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
+    // The store is written by Chromium, not by Agent Harbor, so it is opened
+    // with the untrusted-database hardening (read-only, so a running browser is
+    // not disturbed, plus quick_check and the rest; see `ah-foreign-sqlite`).
+    let conn = match open_foreign_sqlite(&cookie_db_path, ForeignOpenOptions::new()) {
         Ok(c) => c,
         Err(e) => {
             let err = CookieVerification::CookieDbError(e.to_string());
@@ -276,6 +276,31 @@ mod tests {
         let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, CookieVerification::NoCookieDb);
+    }
+
+    /// SDS2: the store goes through the hardened foreign open, whose
+    /// `quick_check` rejects a file that is not a database before any query.
+    #[test]
+    fn test_non_database_cookie_store_is_rejected_by_hardened_open() {
+        let dir = TempDir::new().unwrap();
+        let db_dir = dir.path().join("browsers/chromium/Default");
+        std::fs::create_dir_all(&db_dir).unwrap();
+        std::fs::write(
+            db_dir.join("Cookies"),
+            b"invented non-database bytes ".repeat(300),
+        )
+        .unwrap();
+
+        let results = verify_profile_cookies(dir.path(), &["ChatGPT"]);
+        match &results[0].1 {
+            CookieVerification::CookieDbError(message) => {
+                assert!(
+                    message.contains("quick_check"),
+                    "unexpected error: {message}"
+                )
+            }
+            other => panic!("expected a hardened-open rejection, got {other:?}"),
+        }
     }
 
     #[test]

@@ -391,6 +391,9 @@ ah-extensions = { workspace = true }
 ah-file-ref = { workspace = true }
 ah-fleetctl = { workspace = true }
 ah-followerd = { workspace = true }
+# SDS2: the cookie importer opens browser stores with the untrusted-database
+# hardening and hands `rookie` only a validated private copy.
+ah-foreign-sqlite = { workspace = true }
 ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 # `ah agent evidence show` reads the Anti-Halting Monitor's persisted
@@ -684,6 +687,10 @@ syn = { workspace = true, features = ["visit"] }
 tempdir = "0.3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+# Remote LLM proxy M4 (`tests/remote_proxy_client.rs`): the TLS-terminating
+# recording relay in front of the real `serve-remote` and the hostile CA
+# stand-in. Same version as llm-api-proxy, so no new lockfile entry.
+tokio-rustls = "0.26"
 tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 toml = { workspace = true }

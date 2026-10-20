@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-foreign-sqlite"
+description = "Hardened read-only opens of SQLite databases Agent Harbor did not create (browser cookie stores, third-party agent session stores)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+# Deliberately small: the cookie readers (`agent-browser-profiles-utils`,
+# `browser-credentials-migration`, `ah-browser-detect`) depend on this crate,
+# and must not pull in `ah-local-db` (SQLx, the vault, the OS key store) just to
+# open a file safely. Keeping the foreign-database reader out of the crate that
+# keys the history database is also the dependency shape of the isolation rule
+# in `src/isolation.rs`. See specs/Encrypted-Chat-History-Database.md, "SDS2
+# spike results", the security note on the engine downgrade.
+[dependencies]
+rusqlite = { workspace = true }
+# A private, validated copy of a foreign database lives in a fresh 0700
+# temporary directory that is removed on drop (`PrivateSnapshot`).
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# Immutable opens address the file through a `file:` URI with `immutable=1`;
+# `Url::from_file_path` percent-encodes the path correctly on every platform.
+url = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }
+
+# The tests run on the engine production links. Every binary that opens a
+# foreign database also links `ah-local-db`, whose `libsqlite3-sys` features
+# swap the engine for SQLCipher 4.5.3 (SQLite 3.39.4); a `cargo -p` test build of
+# this crate alone would otherwise get rusqlite's plain bundled SQLite 3.45.0.
+# The features match `crates/ah-local-db/Cargo.toml` exactly. They are
+# dev-dependencies, so they do not change the engine of any other build.
+[target.'cfg(not(target_os = "macos"))'.dev-dependencies]
+libsqlite3-sys = { version = "0.28", features = [
+  "bundled-sqlcipher-vendored-openssl",
+] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libsqlite3-sys = { version = "0.28", features = ["bundled-sqlcipher"] }

@@ -152,7 +152,7 @@ fn segment(value: &str) -> String {
 
 /// This host's device id (`ah_device_id`, under the enrollment state
 /// directory, as executor self-enrollment derives it).
-fn this_device_id(config: &ConfigResult) -> Result<String> {
+pub fn this_device_id(config: &ConfigResult) -> Result<String> {
     let paths =
         crate::enroll::paths::EnrollmentPaths::resolve_for_host(&config.resolved_json, None, None)
             .context("resolve the enrollment state directory")?;

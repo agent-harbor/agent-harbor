@@ -46,8 +46,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use async_trait::async_trait;
-use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::fs::File;
@@ -508,7 +508,11 @@ impl GooseSessionWatcher {
         start_from_end: bool,
         event_index: &mut u64,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
-        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        // Goose's store is a foreign file, reopened on every poll: the
+        // untrusted-database hardening applies, without the whole-file
+        // `quick_check` an every-poll reopen cannot afford (see
+        // `ah_foreign_sqlite::IntegrityScan::PerPageChecksOnly`).
+        let conn = open_foreign_sqlite(db_path, ForeignOpenOptions::new().polling())
             .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
 
         let session_id = match selected_session_id.as_ref() {
@@ -952,6 +956,7 @@ impl SessionFileWatcher for GooseSessionWatcher {
 mod tests {
     use super::*;
     use anyhow::Context as _;
+    use rusqlite::Connection;
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::io::AsyncWriteExt;

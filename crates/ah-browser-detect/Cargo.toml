@@ -11,6 +11,10 @@ authors.workspace = true
 repository.workspace = true
 
 [dependencies]
+# SDS2: every browser cookie store is opened with the untrusted-database
+# hardening (read-only, trusted_schema off, cell_size_check, defensive,
+# quick_check).
+ah-foreign-sqlite = { workspace = true }
 glob = { workspace = true }
 rookie = { workspace = true }
 rusqlite = { workspace = true }

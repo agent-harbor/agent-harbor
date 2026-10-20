@@ -12,6 +12,10 @@ repository.workspace = true
 
 [dependencies]
 agent-browser-profiles = { workspace = true }
+# SDS2: every browser cookie store is opened with the untrusted-database
+# hardening (read-only, trusted_schema off, cell_size_check, defensive,
+# quick_check).
+ah-foreign-sqlite = { workspace = true }
 browser-credentials-migration = { workspace = true }
 rusqlite = { workspace = true }
 thiserror = { workspace = true }
