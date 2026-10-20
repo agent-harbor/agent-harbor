@@ -11,6 +11,7 @@
 #   ./run.sh --input-wav q.wav [--input-wav q2.wav] [--output-wav out.wav] [--barge-in-after 1.5]
 #   ./run.sh --list-devices | --help
 #   ./run.sh pytest [-k ...]                  unit tests
+#   ./run.sh --fake-ga ...                    the fake in OpenAI's GA dialect, through --talker openai
 # Venv and models live in ~/.cache/agent-harbor/voice-poc/conductor/. The
 # environment comes from ../flake.nix via direnv (../.envrc).
 set -euo pipefail
@@ -31,7 +32,9 @@ if [[ "${1:-}" == pytest ]]; then
   exec "$PY" -m pytest "$@"
 fi
 
-FAKE=0 TEST=0 FAKE_ARGS=() ARGS=()
+# FAKE_TALKER_ARGS: extra fake_talker.py flags, e.g. "--hear http://gpu-server-002.local:8771 --hear-model ..."
+FAKE=0 TEST=0 ARGS=()
+read -r -a FAKE_ARGS <<<"${FAKE_TALKER_ARGS:-}"
 for a in "$@"; do
   case "$a" in
   --fake-talker) FAKE=1 ;;
@@ -51,7 +54,7 @@ if [[ "$FAKE" == 1 ]]; then
   "$PY" "$HERE/fake_talker.py" --port 0 --port-file "$PORT_FILE" ${FAKE_ARGS[@]+"${FAKE_ARGS[@]}"} \
     2>"$CACHE/fake-talker.log" &
   PIDS+=($!)
-  for _ in $(seq 600); do
+  for _ in $(seq 1800); do
     [[ -s "$PORT_FILE" ]] && break
     kill -0 "${PIDS[0]}" 2>/dev/null || {
       cat "$CACHE/fake-talker.log" >&2

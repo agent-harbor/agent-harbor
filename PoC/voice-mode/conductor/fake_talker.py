@@ -222,24 +222,38 @@ class Session:
         try:
             started = time.time()
             text = await self.reply_text()
-            pcm = await asyncio.get_running_loop().run_in_executor(None, synthesize, text)
-            await asyncio.sleep(max(0.0, self.args.first_audio_delay - (time.time() - started)))
-            await self.send({"type": "response.output_item.added", "response_id": rid, "output_index": 0,
-                             "item": {"id": item_id, "type": "message", "role": "assistant"}})
-            words = text.split()
-            chunk = RATE // 10 * 2  # 100 ms of audio per delta
-            chunks = max(1, (len(pcm) + chunk - 1) // chunk)
-            for i in range(chunks):
-                await self.send({"type": self.names.audio_delta, "response_id": rid, "item_id": item_id,
-                                 "output_index": 0, "content_index": 0,
-                                 "delta": base64.b64encode(pcm[i * chunk:(i + 1) * chunk]).decode()})
-                upto = round(len(words) * (i + 1) / chunks)
-                if upto > len(said):
-                    delta = (" " if said else "") + " ".join(words[len(said):upto])
-                    said += words[len(said):upto]
-                    await self.send({"type": self.names.transcript_delta, "response_id": rid, "item_id": item_id,
-                                     "output_index": 0, "content_index": 0, "delta": delta})
-                await asyncio.sleep(0.1 / self.args.speed)
+            # Sentence by sentence, like a streaming TTS: the first audio does
+            # not wait for the whole reply to be synthesized.
+            sentences = [x for x in re.split(r"(?<=[.!?])\s+", text) if x] or [text]
+            loop = asyncio.get_running_loop()
+            next_pcm = loop.run_in_executor(None, synthesize, sentences[0])
+            first = True
+            for n, sentence in enumerate(sentences):
+                pcm = await next_pcm
+                if n + 1 < len(sentences):
+                    next_pcm = loop.run_in_executor(None, synthesize, sentences[n + 1])
+                if first:
+                    await asyncio.sleep(max(0.0, self.args.first_audio_delay - (time.time() - started)))
+                    await self.send({"type": "response.output_item.added", "response_id": rid, "output_index": 0,
+                                     "item": {"id": item_id, "type": "message", "role": "assistant"}})
+                    first = False
+                words = sentence.split()
+                spoken = []
+                chunk = RATE // 10 * 2  # 100 ms of audio per delta
+                chunks = max(1, (len(pcm) + chunk - 1) // chunk)
+                for i in range(chunks):
+                    await self.send({"type": self.names.audio_delta, "response_id": rid, "item_id": item_id,
+                                     "output_index": 0, "content_index": 0,
+                                     "delta": base64.b64encode(pcm[i * chunk:(i + 1) * chunk]).decode()})
+                    upto = round(len(words) * (i + 1) / chunks)
+                    if upto > len(spoken):
+                        delta = (" " if said or spoken else "") + " ".join(words[len(spoken):upto])
+                        spoken += words[len(spoken):upto]
+                        await self.send({"type": self.names.transcript_delta, "response_id": rid,
+                                         "item_id": item_id, "output_index": 0, "content_index": 0,
+                                         "delta": delta})
+                    await asyncio.sleep(0.1 / self.args.speed)
+                said += spoken
             await self.send({"type": self.names.audio_done, "response_id": rid, "item_id": item_id})
             await self.send({"type": self.names.transcript_done, "response_id": rid, "item_id": item_id,
                              "transcript": text})
@@ -263,7 +277,7 @@ async def serve(args):
         sys.path.insert(0, str(Path(__file__).parent))
         from stt import make_stt
 
-        stt = make_stt(args.hear)
+        stt = make_stt(args.hear, args.hear_model)
         await stt.warm()
         log(f"hearing with {stt.name}")
 
@@ -289,6 +303,7 @@ def main():
     ap.add_argument("--dialect", choices=["subset", "ga"], default="subset")
     ap.add_argument("--hear", default="local:tiny",
                     help="how the fake hears committed audio: local[:model], an STT URL, or none (default %(default)s)")
+    ap.add_argument("--hear-model", help="model field for an STT URL (or local model name)")
     ap.add_argument("--canned", default="Let me check that for you.", help="the reply when --hear none")
     ap.add_argument("--speed", type=float, default=4.0, help="audio streamed this many times faster than real time")
     ap.add_argument("--first-audio-delay", type=float, default=0.3, help="simulated model latency, seconds")

@@ -223,8 +223,12 @@ class Conductor:
                 self._brain_event({"type": "talker_interrupted", "turn": resp["turn"],
                                    "heard": heard_part(resp["text"], played / total)})
             what = "the note" if resp["kind"] == "note" else "its reply"
-            self.tl.event(f"interrupted: talker stops ({played:.1f}s of {what} was heard)", now)
-            self.cur["barge_in"] = now
+            if played == 0 and resp["kind"] == "reply" and resp["turn"] == self.turn_no - 1:
+                self.tl.event("the user went on before the talker spoke: its reply is cancelled, "
+                              "it will answer both parts", now)
+            else:
+                self.tl.event(f"interrupted: talker stops ({played:.1f}s of {what} was heard)", now)
+                self.cur["barge_in"] = now
         elif self.requests:
             self.tl.event("interrupted: the talker's pending response will be cancelled", now)
         self.quiet_since = now
@@ -311,7 +315,10 @@ class Conductor:
         resp["done"] = now
         cut = rid in self.cancelled or status == "cancelled"
         text = resp["text"].strip()
-        if cut:
+        if cut and not text:
+            heard = ""
+            self.tl.event("talker's response cancelled before it said anything")
+        elif cut:
             total = resp["audio_bytes"] / 2 / 24000 or 1
             heard = heard_part(text, resp.get("heard_secs", 0.0) / total)
             self.tl.event(f"talker was cut off; it had generated {short(text)!r}, the user heard ~{heard!r}")
@@ -362,10 +369,21 @@ class Conductor:
         while True:
             await self.brain_trigger.wait()
             self.brain_trigger.clear()
-            n = max((e["turn"] for e in self.brain_events if e["type"] == "user"), default=self.turn_no)
-            deadline = time.time() + self.args.brain_wait_talker
-            while time.time() < deadline and not self._reply_done(n):
+            # Let the user finish (a turn split by a pause is one request), then
+            # give the talker's reply a moment so the brain knows what it said.
+            deadline = None
+            while True:
+                if self.detector.turn_open or self.stt_running:
+                    deadline = None
+                else:
+                    n = max((e["turn"] for e in self.brain_events if e["type"] == "user"), default=self.turn_no)
+                    deadline = deadline or time.time() + self.args.brain_wait_talker
+                    if self._reply_done(n) or time.time() >= deadline:
+                        break
                 await asyncio.sleep(0.05)
+            self.brain_trigger.clear()
+            if not any(e["type"] == "user" for e in self.brain_events):
+                continue  # already sent with the previous request
             order = {"user": 0, "talker": 1, "talker_interrupted": 2, "note": 3}
             events = sorted(self.brain_events, key=lambda e: (e.get("turn", 0), order.get(e["type"], 9)))
             self.brain_events = []
