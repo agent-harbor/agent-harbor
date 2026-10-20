@@ -56,6 +56,9 @@ pub const GOOGLE_SENDER: &str = "google.com";
 /// Yahoo's (provisional) forwarding-verification sender domain (the
 /// `yahoo-forwarding-confirmation` profile, M23 part B).
 pub const YAHOO_SENDER: &str = "yahoo.com";
+/// Proton's (provisional) forwarding-invitation sender domain (the
+/// `proton-forwarding-confirmation` profile, M23 part C).
+pub const PROTON_SENDER: &str = "proton.me";
 /// The subject of the fixture login mail.
 pub const LOGIN_SUBJECT: &str = "Your fixture sign-in link";
 /// The deployment's login mail key, shared by the replicas.
@@ -225,6 +228,7 @@ impl Replica {
             ACCEPTANCE_SENDER,
             GOOGLE_SENDER,
             YAHOO_SENDER,
+            PROTON_SENDER,
         ] {
             dns.publish(
                 &format!("{DKIM_SELECTOR}._domainkey.{sender}"),

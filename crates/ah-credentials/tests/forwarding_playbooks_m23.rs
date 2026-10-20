@@ -1,10 +1,10 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Credential-Automation M23 (CM5 parts A and B): the Tier-1
+//! Credential-Automation M23 (CM5 parts A, B and C): the Tier-1
 //! forwarding-playbook framework (`specs/Email-Login-Link-Forwarding.md` § 4
 //! "Tier-1 Playbook Contract"), and the part B Outlook / Microsoft 365 and
-//! Yahoo Mail playbooks.
+//! Yahoo Mail playbooks, and the part C Fastmail and Proton Mail playbooks.
 //!
 //! The real `PlaybookRunner`, `GmailUiPlaybook`, `GmailApiPlaybook`,
 //! `ForwardingSetupSession`, `ConfirmationFollower` and scope gate run against
@@ -46,6 +46,12 @@
 //!   only, and a production target refuses the hidden `FormBrowser` (as it
 //!   must); this wrapper lets that decision run against the mock's real
 //!   filter editor. It reads nothing the `FormBrowser` would not.
+//! * **Part C providers** are the Fastmail-like and Proton-like mocks of
+//!   `ah-cred-test-server`, for the same reasons: no real Fastmail or Proton
+//!   account may be used, and the mocks script what a test needs (Fastmail's
+//!   re-authentication before saving, Proton's free plan, an editor without
+//!   a sender condition, Proton's password prompt and its invitation to the
+//!   destination).
 //! * **The delivery probe** of the tenant-policy test asks the mock to
 //!   deliver a message from the login sender and waits for the relay to hand
 //!   it to the login mailbox: the production probe (a harmless Claude
@@ -1481,18 +1487,18 @@ mod part_b {
     };
     use tokio::sync::mpsc;
 
-    const LOGIN_SENDER: &str = "no-reply@mail.anthropic.com";
+    pub(super) const LOGIN_SENDER: &str = "no-reply@mail.anthropic.com";
 
     /// The relay of a part B mock's outbox into an in-memory login mailbox
     /// (as the internet would deliver it), and a record of everything sent.
-    struct Relay {
-        channel: Arc<InMemoryChannel>,
-        sent: Arc<Mutex<Vec<OutboundMail>>>,
+    pub(super) struct Relay {
+        pub(super) channel: Arc<InMemoryChannel>,
+        pub(super) sent: Arc<Mutex<Vec<OutboundMail>>>,
         _task: tokio::task::JoinHandle<()>,
     }
 
     impl Relay {
-        fn start(mut outbox: mpsc::UnboundedReceiver<OutboundMail>) -> Self {
+        pub(super) fn start(mut outbox: mpsc::UnboundedReceiver<OutboundMail>) -> Self {
             let channel = Arc::new(InMemoryChannel::default());
             let sent: Arc<Mutex<Vec<OutboundMail>>> = Arc::default();
             let task = {
@@ -1513,7 +1519,7 @@ mod part_b {
             }
         }
 
-        fn sent_of(&self, kind: OutboundKind) -> Vec<OutboundMail> {
+        pub(super) fn sent_of(&self, kind: OutboundKind) -> Vec<OutboundMail> {
             self.sent.lock().unwrap().iter().filter(|m| m.kind == kind).cloned().collect()
         }
     }
@@ -1538,7 +1544,7 @@ mod part_b {
         (mock, relay)
     }
 
-    fn request(base: &str) -> SetupRequest {
+    pub(super) fn request(base: &str) -> SetupRequest {
         SetupRequest {
             inbound: INBOUND.to_string(),
             sender_domains: claude_domains(),
@@ -1560,7 +1566,7 @@ mod part_b {
         GraphApiPlaybook::new(rules, account)
     }
 
-    async fn run(
+    pub(super) async fn run(
         playbook: &dyn Playbook,
         channel: &InMemoryChannel,
         browser: Option<&dyn SetupBrowser>,
@@ -2014,15 +2020,14 @@ mod part_b {
             ),
             Err(vec![ScopeViolation::InboundNotConfirmed])
         );
-        assert_eq!(
-            MailProvider::OutlookM365.forwarding_model(),
-            ForwardingModel::RuleOnly
-        );
+        // Part C: Fastmail rules confirm no destination either.
+        for provider in [MailProvider::OutlookM365, MailProvider::Fastmail] {
+            assert_eq!(provider.forwarding_model(), ForwardingModel::RuleOnly);
+        }
         for provider in [
             MailProvider::ConsumerGmail,
             MailProvider::GoogleWorkspace,
             MailProvider::YahooMail,
-            MailProvider::Fastmail,
             MailProvider::ProtonMail,
         ] {
             assert_eq!(
@@ -2692,5 +2697,738 @@ mod part_b {
             "{:?}",
             outcomes(&failure.transcript)
         );
+    }
+}
+
+/// Credential-Automation M23 CM5 part C: the Fastmail and Proton Mail
+/// playbooks (`specs/Email-Login-Link-Forwarding.md` § 4, "Fastmail playbook
+/// (part C)" and "Proton Mail playbook (part C)"), against the Fastmail-like
+/// and Proton-like mocks of `ah-cred-test-server` (header: Fakes).
+mod part_c {
+    use super::*;
+
+    use super::part_b::{LOGIN_SENDER, Relay, request, run};
+    use ah_cred_test_server::webmail::fastmail::{
+        FastmailCondition, FastmailHandle, FastmailRule, FastmailStepUp, serve_fastmail,
+    };
+    use ah_cred_test_server::webmail::proton::{
+        ProtonCondition, ProtonConfig, ProtonHandle, ProtonRule, ProtonRuleStatus, ProtonStepUp,
+        serve_proton,
+    };
+    use ah_credentials::forwarding_setup::fastmail::FASTMAIL_FORWARDING_NOTE;
+    use ah_credentials::forwarding_setup::proton::PROTON_ENCRYPTION_NOTE;
+    use ah_credentials::forwarding_setup::{
+        Fallback, FastmailUiPlaybook, ProtonUiPlaybook, UnavailableReason,
+    };
+    use ah_credentials::login_sender_profiles::PROTON_FORWARDING_CONFIRMATION_PROFILE;
+
+    const OPENAI_SENDER: &str = "tm.openai.com";
+
+    async fn fastmail() -> (Arc<FastmailHandle>, Relay) {
+        let mock = Arc::new(
+            serve_fastmail(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .expect("mock fastmail"),
+        );
+        let relay = Relay::start(mock.take_outbox());
+        (mock, relay)
+    }
+
+    async fn proton(config: ProtonConfig) -> (Arc<ProtonHandle>, Relay) {
+        let mock = Arc::new(
+            serve_proton(SocketAddr::from(([127, 0, 0, 1], 0)), config)
+                .await
+                .expect("mock proton"),
+        );
+        let relay = Relay::start(mock.take_outbox());
+        (mock, relay)
+    }
+
+    fn fastmail_operator(mock: &Arc<FastmailHandle>) -> ScriptedPrompter {
+        let mock = Arc::clone(mock);
+        ScriptedPrompter::new(OnStepUp::CompleteWith(Arc::new(move |kind| match kind {
+            StepUpKind::SignIn => mock.complete_sign_in(),
+            _ => mock.complete_step_up(),
+        })))
+    }
+
+    fn proton_operator(mock: &Arc<ProtonHandle>) -> ScriptedPrompter {
+        let mock = Arc::clone(mock);
+        ScriptedPrompter::new(OnStepUp::CompleteWith(Arc::new(move |kind| match kind {
+            StepUpKind::SignIn => mock.complete_sign_in(),
+            _ => mock.complete_step_up(),
+        })))
+    }
+
+    fn newsletters_rule() -> FastmailRule {
+        FastmailRule {
+            name: "Newsletters".into(),
+            conditions: vec![FastmailCondition::new("Subject", "contains", "weekly")],
+            match_any: false,
+            copy_to: Vec::new(),
+            other_actions: vec!["Move to Newsletters".into()],
+        }
+    }
+
+    fn copy_rule(conditions: Vec<FastmailCondition>, match_any: bool) -> FastmailRule {
+        FastmailRule {
+            name: "Mine".into(),
+            conditions,
+            match_any,
+            copy_to: vec![INBOUND.to_string()],
+            other_actions: Vec::new(),
+        }
+    }
+
+    /// CM5 part C (spec § 4, "Fastmail playbook"): against the Fastmail-like
+    /// mock, the playbook signs in, passes the re-authentication Fastmail asks
+    /// for before saving, and creates one "Send a copy to" rule per profile
+    /// domain ("From contains @<domain>"); it needs no confirmation (no
+    /// ForwardingSetupSession), leaves the operator's rules alone, passes the
+    /// rule-only gate with mailbox forwarding reported unchecked, and a
+    /// re-run is already satisfied; a second profile adds only its own rule.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_fastmail_playbook_creates_sender_scoped_redirect() {
+        let log = TestLog::new("test_fastmail_playbook_creates_sender_scoped_redirect");
+        let (mock, relay) = fastmail().await;
+        mock.sign_out();
+        mock.set_step_up(FastmailStepUp::OnSaveRule);
+        mock.seed_rule(newsletters_rule());
+        let browser = FormBrowser::new().unwrap();
+        let prompter = fastmail_operator(&mock);
+        let report = run(
+            &FastmailUiPlaybook::new(),
+            &relay.channel,
+            Some(&browser),
+            None,
+            &prompter,
+            &request(&mock.base),
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}; {:?}", f.summary(), outcomes(&f.transcript)));
+        let transcript = outcomes(&report.transcript);
+        log.append(format!("fastmail: {transcript:?}; {:?}", prompter.events()));
+        assert_eq!(
+            transcript,
+            [
+                "observe:step-up:step-up-cleared:sign-in",
+                "create-copy-rule:step-up:step-up-cleared:password",
+                "create-copy-rule:browser:done",
+                "verify-scope:verify:done",
+            ]
+        );
+        assert_eq!(report.applied, [AppliedChange::RedirectRuleCreated]);
+        assert!(!report.scope.global_forwarding_checked);
+        assert_eq!(report.scope.scoped_filters, 1);
+        assert_eq!(report.notes, [FASTMAIL_FORWARDING_NOTE]);
+        assert!(mock.step_up_pages_served() >= 1);
+        let rules = mock.rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(
+            rules[0],
+            newsletters_rule(),
+            "the operator's rule is untouched"
+        );
+        assert_eq!(rules[1].name, "Agent Harbor login mail");
+        assert_eq!(
+            rules[1].conditions,
+            [FastmailCondition::new(
+                "From",
+                "contains",
+                "@mail.anthropic.com"
+            )]
+        );
+        assert_eq!(rules[1].copy_to, [INBOUND]);
+        assert!(
+            relay.channel.opened_profiles().is_empty(),
+            "Fastmail rules need no confirmation"
+        );
+        assert_eq!(
+            mock.simulate_incoming(LOGIN_SENDER, "Sign in", "x"),
+            [INBOUND]
+        );
+        assert!(mock.simulate_incoming("friend@example.org", "Hi", "x").is_empty());
+        assert!(
+            mock.simulate_incoming("x@notmail.anthropic.com", "Hi", "x").is_empty(),
+            "the leading @ keeps look-alike domains out"
+        );
+
+        // A re-run changes nothing.
+        let again = run(
+            &FastmailUiPlaybook::new(),
+            &relay.channel,
+            Some(&browser),
+            None,
+            &prompter,
+            &request(&mock.base),
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.summary()));
+        assert_eq!(
+            outcomes(&again.transcript),
+            [
+                "create-copy-rule:browser:already-satisfied",
+                "verify-scope:verify:done"
+            ]
+        );
+        assert!(again.applied.is_empty());
+
+        // A second profile domain adds its own rule only.
+        let mut two = request(&mock.base);
+        two.sender_domains.push(OPENAI_SENDER.to_string());
+        let wider = run(
+            &FastmailUiPlaybook::new(),
+            &relay.channel,
+            Some(&browser),
+            None,
+            &prompter,
+            &two,
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.summary()));
+        assert_eq!(wider.applied, [AppliedChange::RedirectRuleCreated]);
+        assert_eq!(wider.scope.scoped_filters, 2);
+        let rules = mock.rules();
+        assert_eq!(rules.len(), 3);
+        assert_eq!(
+            rules[2].conditions,
+            [FastmailCondition::new("From", "contains", "@tm.openai.com")]
+        );
+        assert!(!format!("{report:?}").contains(INBOUND));
+    }
+
+    /// CM5 part C (spec § 4, "Scope gate (Fastmail and Proton)"): a rule
+    /// that sends a copy to the login address without being sender-scoped
+    /// fails the gate and is left in place; the reader fails closed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_fastmail_scope_gate_and_reader_fail_closed() {
+        let log = TestLog::new("test_fastmail_scope_gate_and_reader_fail_closed");
+        let sender = || FastmailCondition::new("From", "contains", "@mail.anthropic.com");
+        for (case, rule) in [
+            (
+                "all messages",
+                copy_rule(vec![FastmailCondition::all_messages()], false),
+            ),
+            (
+                "any with a subject",
+                copy_rule(
+                    vec![
+                        sender(),
+                        FastmailCondition::new("Subject", "contains", "code"),
+                    ],
+                    true,
+                ),
+            ),
+            (
+                "bare domain",
+                copy_rule(
+                    vec![FastmailCondition::new(
+                        "From",
+                        "contains",
+                        "mail.anthropic.com",
+                    )],
+                    false,
+                ),
+            ),
+            (
+                "negated",
+                copy_rule(
+                    vec![FastmailCondition::new(
+                        "From",
+                        "contains",
+                        "NOT @mail.anthropic.com",
+                    )],
+                    false,
+                ),
+            ),
+        ] {
+            let (mock, relay) = fastmail().await;
+            mock.seed_rule(rule.clone());
+            let failure = run(
+                &FastmailUiPlaybook::new(),
+                &relay.channel,
+                Some(&FormBrowser::new().unwrap()),
+                None,
+                &ScriptedPrompter::new(OnStepUp::Ignore),
+                &request(&mock.base),
+            )
+            .await
+            .expect_err(case);
+            log.append(format!("{case}: {}", failure.summary()));
+            let PlaybookError::ScopeViolations(violations) = &failure.error else {
+                panic!("{case}: {:?}", failure.error);
+            };
+            assert!(
+                violations
+                    .iter()
+                    .all(|v| matches!(v, ScopeViolation::FilterNotSenderScoped { .. })),
+                "{case}: {violations:?}"
+            );
+            assert_eq!(failure.error.code(), "scope-violation");
+            // The scoped rule was still created; the operator's rule stays.
+            assert_eq!(failure.applied, [AppliedChange::RedirectRuleCreated]);
+            assert_eq!(mock.rules()[0], rule, "{case}");
+            assert!(!failure.summary().contains(INBOUND), "{case}");
+        }
+        // "all" with a subject only narrows: the gate passes.
+        let (mock, relay) = fastmail().await;
+        mock.seed_rule(copy_rule(
+            vec![
+                sender(),
+                FastmailCondition::new("Subject", "contains", "code"),
+            ],
+            false,
+        ));
+        let report = run(
+            &FastmailUiPlaybook::new(),
+            &relay.channel,
+            Some(&FormBrowser::new().unwrap()),
+            None,
+            &ScriptedPrompter::new(OnStepUp::Ignore),
+            &request(&mock.base),
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.summary()));
+        assert!(
+            report.applied.is_empty(),
+            "the narrowed rule already scopes"
+        );
+        assert_eq!(report.scope.scoped_filters, 1);
+
+        // The reader refuses what it cannot vouch for.
+        for (case, rule) in [
+            (
+                "unknown condition",
+                copy_rule(
+                    vec![FastmailCondition::new("Header X-Test", "is", "1")],
+                    false,
+                ),
+            ),
+            (
+                "the address in a condition",
+                FastmailRule {
+                    copy_to: vec!["backup@example.org".into()],
+                    ..copy_rule(
+                        vec![FastmailCondition::new("To/Cc/Bcc", "is", INBOUND)],
+                        false,
+                    )
+                },
+            ),
+            // Review regression: a row cut before its recipients could hide
+            // an "All messages" copy to the login address past the cut.
+            (
+                "a row cut before its recipients",
+                FastmailRule {
+                    name: "Long ".repeat(500),
+                    ..copy_rule(vec![FastmailCondition::all_messages()], false)
+                },
+            ),
+        ] {
+            let (mock, relay) = fastmail().await;
+            mock.seed_rule(rule);
+            let failure = run(
+                &FastmailUiPlaybook::new(),
+                &relay.channel,
+                Some(&FormBrowser::new().unwrap()),
+                None,
+                &ScriptedPrompter::new(OnStepUp::Ignore),
+                &request(&mock.base),
+            )
+            .await
+            .expect_err(case);
+            log.append(format!("{case}: {}", failure.summary()));
+            assert_eq!(failure.error.code(), "unexpected-page", "{case}");
+            assert!(failure.applied.is_empty(), "{case}");
+            assert_eq!(mock.rules().len(), 1, "{case}: nothing created");
+        }
+    }
+
+    fn sender_condition(domain: &str) -> ProtonCondition {
+        ProtonCondition::new("the sender", "contains", &format!("@{domain}"))
+    }
+
+    fn backup_rule() -> ProtonRule {
+        ProtonRule {
+            to: "backup@example.org".into(),
+            conditions: vec![ProtonCondition::new("the subject", "contains", "invoice")],
+            match_any: false,
+            status: ProtonRuleStatus::Active,
+        }
+    }
+
+    /// CM5 part C (spec § 4, "Proton Mail playbook"): the forwarding rule
+    /// with sender conditions, accepted through the ForwardingSetupSession,
+    /// and the refusals before any change.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_proton_playbook_forwards_sender_only_or_refuses() {
+        let log = TestLog::new("test_proton_playbook_forwards_sender_only_or_refuses");
+
+        // Paid plan: sign-in, the password prompt before saving, the rule,
+        // the invitation taken and accepted, the gate.
+        let (mock, relay) = proton(ProtonConfig::default()).await;
+        mock.sign_out();
+        mock.set_step_up(ProtonStepUp::OnSave);
+        mock.seed_rule(backup_rule());
+        let browser = FormBrowser::new().unwrap();
+        let prompter = proton_operator(&mock);
+        let report = run(
+            &ProtonUiPlaybook::new(),
+            &relay.channel,
+            Some(&browser),
+            None,
+            &prompter,
+            &request(&mock.base),
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}; {:?}", f.summary(), outcomes(&f.transcript)));
+        let transcript = outcomes(&report.transcript);
+        log.append(format!("proton: {transcript:?}; {:?}", prompter.events()));
+        assert_eq!(
+            transcript,
+            [
+                "observe:step-up:step-up-cleared:sign-in",
+                "check-forwarding:browser:done",
+                "create-forwarding-rule:step-up:step-up-cleared:password",
+                "create-forwarding-rule:browser:done",
+                "await-confirmation:await-confirmation:done",
+                "verify-scope:verify:done",
+            ]
+        );
+        assert_eq!(
+            report.applied,
+            [
+                AppliedChange::SenderFilterCreated,
+                AppliedChange::ForwardingAddressConfirmed
+            ]
+        );
+        assert!(report.scope.global_forwarding_checked);
+        assert_eq!(report.notes, [PROTON_ENCRYPTION_NOTE]);
+        let rules = mock.rules();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0], backup_rule(), "the operator's rule is untouched");
+        assert_eq!(rules[1].to, INBOUND);
+        assert_eq!(rules[1].conditions, [sender_condition(CLAUDE_SENDER)]);
+        assert_eq!(rules[1].status, ProtonRuleStatus::Active);
+        assert_eq!(mock.invitations_sent(), 1);
+        assert_eq!(
+            relay.channel.opened_profiles(),
+            [PROTON_FORWARDING_CONFIRMATION_PROFILE]
+        );
+        assert!(!relay.channel.any_open());
+        assert_eq!(
+            mock.simulate_incoming(LOGIN_SENDER, "Sign in", "x"),
+            [INBOUND]
+        );
+        assert!(
+            mock.simulate_incoming("friend@example.org", "invoice", "x")
+                .iter()
+                .all(|d| d != INBOUND)
+        );
+
+        // A re-run is satisfied by the accepted rule.
+        let again = run(
+            &ProtonUiPlaybook::new(),
+            &relay.channel,
+            Some(&browser),
+            None,
+            &prompter,
+            &request(&mock.base),
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.summary()));
+        assert!(again.applied.is_empty());
+        assert_eq!(mock.rules().len(), 2);
+
+        // Two profile domains: one rule, two conditions, "any".
+        let (mock, relay) = proton(ProtonConfig::default()).await;
+        let mut two = request(&mock.base);
+        two.sender_domains.push(OPENAI_SENDER.to_string());
+        let report = run(
+            &ProtonUiPlaybook::new(),
+            &relay.channel,
+            Some(&FormBrowser::new().unwrap()),
+            None,
+            &ScriptedPrompter::new(OnStepUp::Ignore),
+            &two,
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.summary()));
+        assert_eq!(report.scope.scoped_filters, 1);
+        let rules = mock.rules();
+        assert_eq!(
+            rules[0].conditions,
+            [
+                sender_condition(CLAUDE_SENDER),
+                sender_condition(OPENAI_SENDER)
+            ]
+        );
+        assert!(rules[0].match_any);
+        assert_eq!(
+            mock.simulate_incoming("code@tm.openai.com", "x", "x"),
+            [INBOUND]
+        );
+
+        // A free plan: refused before any change.
+        let (mock, relay) = proton(ProtonConfig {
+            paid: false,
+            ..ProtonConfig::default()
+        })
+        .await;
+        let failure = run(
+            &ProtonUiPlaybook::new(),
+            &relay.channel,
+            Some(&FormBrowser::new().unwrap()),
+            None,
+            &ScriptedPrompter::new(OnStepUp::Ignore),
+            &request(&mock.base),
+        )
+        .await
+        .expect_err("free plan");
+        log.append(failure.summary());
+        assert_eq!(
+            failure.error,
+            PlaybookError::SenderScopedForwardingUnavailable {
+                reason: UnavailableReason::ForwardingNeedsPaidPlan
+            }
+        );
+        assert!(failure.error.to_string().contains("forwarding-needs-paid-plan"));
+        assert!(failure.applied.is_empty() && mock.rules().is_empty());
+        assert_eq!(failure.fallbacks, Fallback::ALL);
+        assert_eq!(mock.editor_opened(), 0);
+        assert!(relay.channel.opened_profiles().is_empty());
+
+        // No sender condition: the editor is cancelled, nothing saved, the
+        // confirmation login closed.
+        let (mock, relay) = proton(ProtonConfig {
+            sender_condition: false,
+            ..ProtonConfig::default()
+        })
+        .await;
+        let failure = run(
+            &ProtonUiPlaybook::new(),
+            &relay.channel,
+            Some(&FormBrowser::new().unwrap()),
+            None,
+            &ScriptedPrompter::new(OnStepUp::Ignore),
+            &request(&mock.base),
+        )
+        .await
+        .expect_err("no sender condition");
+        log.append(failure.summary());
+        assert_eq!(
+            failure.error,
+            PlaybookError::SenderScopedForwardingUnavailable {
+                reason: UnavailableReason::NoPerSenderForward
+            }
+        );
+        assert!(failure.applied.is_empty() && mock.rules().is_empty());
+        assert_eq!(mock.invitations_sent(), 0);
+        assert_eq!(failure.fallbacks, Fallback::ALL);
+        assert!(failure.confirmation_login_closed);
+        assert!(!relay.channel.any_open());
+
+        // A pending or declined rule to the login address is neither
+        // duplicated nor edited.
+        for status in [ProtonRuleStatus::Pending, ProtonRuleStatus::Declined] {
+            let (mock, relay) = proton(ProtonConfig::default()).await;
+            let unaccepted = ProtonRule {
+                to: INBOUND.into(),
+                conditions: vec![sender_condition(CLAUDE_SENDER)],
+                match_any: false,
+                status,
+            };
+            mock.seed_rule(unaccepted.clone());
+            let failure = run(
+                &ProtonUiPlaybook::new(),
+                &relay.channel,
+                Some(&FormBrowser::new().unwrap()),
+                None,
+                &ScriptedPrompter::new(OnStepUp::Ignore),
+                &request(&mock.base),
+            )
+            .await
+            .expect_err("unaccepted rule");
+            log.append(failure.summary());
+            assert_eq!(failure.error.code(), "unexpected-page", "{status:?}");
+            assert!(failure.applied.is_empty(), "{status:?}");
+            assert_eq!(mock.rules(), [unaccepted], "{status:?}");
+            assert_eq!(mock.editor_opened(), 0, "{status:?}");
+            assert!(!relay.channel.any_open());
+        }
+
+        // The confirmation profile is never a login sender, and a setup
+        // session takes it.
+        assert!(is_forwarding_confirmation_profile(
+            PROTON_FORWARDING_CONFIRMATION_PROFILE
+        ));
+        let channel = InMemoryChannel::default();
+        let mut session = ForwardingSetupSession::open(&channel, MailProvider::ProtonMail, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.opened_profiles(),
+            [PROTON_FORWARDING_CONFIRMATION_PROFILE]
+        );
+        assert!(session.close().await);
+        assert!(
+            ForwardingSetupSession::open(&channel, MailProvider::Fastmail, None)
+                .await
+                .is_err(),
+            "Fastmail has no confirmation profile"
+        );
+    }
+
+    /// CM5 part C (spec § 4, "Scope gate (Fastmail and Proton)"): Proton
+    /// rules to the login address that the gate refuses, and the reader's
+    /// refusals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_proton_scope_gate_and_reader_fail_closed() {
+        let log = TestLog::new("test_proton_scope_gate_and_reader_fail_closed");
+        let rule = |conditions: Vec<ProtonCondition>, match_any, status| ProtonRule {
+            to: INBOUND.into(),
+            conditions,
+            match_any,
+            status,
+        };
+        let subject = || ProtonCondition::new("the subject", "contains", "code");
+        for (case, seeded, violation) in [
+            (
+                "no conditions",
+                rule(Vec::new(), false, ProtonRuleStatus::Active),
+                "filter-not-sender-scoped",
+            ),
+            (
+                "any with a subject",
+                rule(
+                    vec![sender_condition(CLAUDE_SENDER), subject()],
+                    true,
+                    ProtonRuleStatus::Active,
+                ),
+                "filter-not-sender-scoped",
+            ),
+            (
+                "ends with",
+                rule(
+                    vec![ProtonCondition::new(
+                        "the sender",
+                        "ends with",
+                        "@mail.anthropic.com",
+                    )],
+                    false,
+                    ProtonRuleStatus::Active,
+                ),
+                "filter-not-sender-scoped",
+            ),
+            (
+                "paused",
+                rule(
+                    vec![sender_condition(CLAUDE_SENDER)],
+                    false,
+                    ProtonRuleStatus::Paused,
+                ),
+                "no-filter-forwards-to-inbound",
+            ),
+        ] {
+            let (mock, relay) = proton(ProtonConfig::default()).await;
+            mock.seed_rule(seeded.clone());
+            let failure = run(
+                &ProtonUiPlaybook::new(),
+                &relay.channel,
+                Some(&FormBrowser::new().unwrap()),
+                None,
+                &ScriptedPrompter::new(OnStepUp::Ignore),
+                &request(&mock.base),
+            )
+            .await
+            .expect_err(case);
+            log.append(format!("{case}: {}", failure.summary()));
+            let PlaybookError::ScopeViolations(violations) = &failure.error else {
+                panic!("{case}: {:?}", failure.error);
+            };
+            assert_eq!(
+                violations.iter().map(ScopeViolation::code).collect::<Vec<_>>(),
+                [violation],
+                "{case}"
+            );
+            assert!(
+                failure.applied.is_empty(),
+                "{case}: an accepted rule is never edited"
+            );
+            assert_eq!(mock.rules(), [seeded], "{case}");
+            assert_eq!(mock.editor_opened(), 0, "{case}");
+        }
+
+        // "all" with a subject narrows: the gate passes.
+        let (mock, relay) = proton(ProtonConfig::default()).await;
+        mock.seed_rule(rule(
+            vec![sender_condition(CLAUDE_SENDER), subject()],
+            false,
+            ProtonRuleStatus::Active,
+        ));
+        let mut two = request(&mock.base);
+        two.sender_domains.push(OPENAI_SENDER.to_string());
+        let report = run(
+            &ProtonUiPlaybook::new(),
+            &relay.channel,
+            Some(&FormBrowser::new().unwrap()),
+            None,
+            &ScriptedPrompter::new(OnStepUp::Ignore),
+            &two,
+        )
+        .await
+        .unwrap_or_else(|f| panic!("{}", f.summary()));
+        assert!(report.applied.is_empty());
+        assert_eq!(report.notes.len(), 2, "{:?}", report.notes);
+        assert!(report.notes[1].contains(OPENAI_SENDER));
+
+        // Two rules to the login address cannot be told apart: refused.
+        let (mock, relay) = proton(ProtonConfig::default()).await;
+        for _ in 0..2 {
+            mock.seed_rule(rule(
+                vec![sender_condition(CLAUDE_SENDER)],
+                false,
+                ProtonRuleStatus::Active,
+            ));
+        }
+        let failure = run(
+            &ProtonUiPlaybook::new(),
+            &relay.channel,
+            Some(&FormBrowser::new().unwrap()),
+            None,
+            &ScriptedPrompter::new(OnStepUp::Ignore),
+            &request(&mock.base),
+        )
+        .await
+        .expect_err("two rules");
+        log.append(failure.summary());
+        assert_eq!(failure.error.code(), "unexpected-page");
+        assert!(!failure.summary().contains(INBOUND));
+    }
+
+    /// CM5 part C: the Fastmail and Proton mocks render no mock-only state
+    /// attributes either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_part_c_mocks_render_no_mock_only_attributes() {
+        let (fast, _relay) = fastmail().await;
+        fast.seed_rule(newsletters_rule());
+        let (prot, _relay2) = proton(ProtonConfig::default()).await;
+        prot.seed_rule(backup_rule());
+        let client = reqwest::Client::new();
+        for url in [
+            format!("{}/fastmail/settings/filters", fast.base),
+            format!("{}/fastmail/settings/filters/new", fast.base),
+            format!("{}/fastmail/settings/filters/edit?field=From", fast.base),
+            format!(
+                "{}/fastmail/settings/filters/edit?field=All+messages",
+                fast.base
+            ),
+            format!("{}/proton/u/0/mail/auto-reply", prot.base),
+            format!("{}/proton/u/0/mail/auto-reply?menu=0", prot.base),
+            format!("{}/proton/u/0/mail/auto-reply/forwarding/new", prot.base),
+            format!("{}/proton/u/0/mail/auto-reply/forwarding/0/edit", prot.base),
+        ] {
+            let html = client.get(&url).send().await.unwrap().text().await.unwrap();
+            assert!(!html.contains("data-"), "{url}");
+        }
     }
 }

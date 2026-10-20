@@ -361,6 +361,7 @@ ah credentials email-forwarding setup <ACCOUNT> --mode playbook --provider <PROV
     [--gmail-access-token-file <FILE>] [--service-account-key <FILE> --workspace-user <EMAIL>]
     [--microsoft-account <personal|work>]
     [--graph-access-token-file <FILE> | --graph-device-code --graph-client-id <ID>]
+    [--proton-accept-e2ee-off]
     [--step-up-timeout-seconds <N>] [--slug <SLUG>] [--server <NAME|URL>] [--json]
 ah credentials email-forwarding status [<ACCOUNT>] [--server <NAME|URL>]
 ah credentials email-forwarding rotate <ACCOUNT> [--server <NAME|URL>]
@@ -384,7 +385,7 @@ DESCRIPTION
            Playbook Contract"). `--mode auto` and `--mode agent-interactive` exit non-zero with
            "not implemented yet (CM5)".
            --via api      The provider's settings API (Gmail API; Workspace delegation;
-                          Microsoft Graph). Yahoo has none.
+                          Microsoft Graph). Yahoo, Fastmail and Proton Mail have none.
            --via browser  The default. The settings UI in a visible browser window: a headed
                           Chromium-family browser (Google Chrome preferred) on the operator's
                           display, which the operator watches and in which they complete
@@ -433,13 +434,37 @@ DESCRIPTION
            screen, and a browser that a wrapper made headless (window-not-visible), and
            makes `yahoo-forwarding-confirmation` a forwarding-confirmation profile that
            --sender-profile refuses, as it refuses `google-forwarding-confirmation`.
+           Part C (M23, implemented 2026-10-20 against hermetic mocks; Email-Login-Link-Forwarding.md
+           § 4, "Fastmail playbook" and "Proton Mail playbook"):
+           --provider fastmail
+                          --via browser only (Fastmail's API tokens reach no rules or Sieve
+                          scripts). Drives Settings → Filters & Rules and creates, per profile
+                          domain, a rule "From contains @<domain>" → "Send a copy to" the login
+                          address. Fastmail documents no confirmation of the destination, so no
+                          confirmation mail is awaited. The report notes that the forwarding
+                          targets of the account's own addresses (Settings → My email addresses)
+                          were not read (`scope.globalForwardingChecked` false).
+           --provider proton
+                          --via browser only (Proton publishes no settings API), and requires
+                          --proton-accept-e2ee-off: Proton turns off end-to-end encryption for
+                          mail to and from the forwarded address while a rule forwards it outside
+                          Proton. Without the flag, setup refuses before anything is created; the
+                          flag is refused with any other provider. With it, the consequence is
+                          printed on stderr before the window opens. Drives Settings → Forward and
+                          auto-reply → Forward emails: one forwarding rule to the login address
+                          whose conditions are "the sender contains @<domain>" (match any), then
+                          "Send confirmation email"; the invitation Proton mails to the login
+                          address is taken and accepted through the login mailbox
+                          (`proton-forwarding-confirmation`, refused by --sender-profile). A free
+                          plan (no forwarding) ends with sender-scoped-forwarding-unavailable
+                          (reason forwarding-needs-paid-plan) and the fallbacks, nothing changed.
   status   Metadata only (slug, registered and rotated times, the open pending login).
   rotate   Registers a fresh address, unregisters the old one and closes any open pending login;
            prints the new address once.
   revoke   Unregisters the address, closes the pending login and deletes the mailbox.
   receive  Opens a pending login with a sender profile (`claude`, `openai`, `cursor`,
-           `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`, or one the server
-           defines), prints its nonce and
+           `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`,
+           `proton-forwarding-confirmation`, or one the server defines), prints its nonce and
            expiry, polls every 2 seconds and closes the login on timeout (default: its window) or
            Ctrl-C. On success prints `consumed` with the sender domain and nonce; the link or code
            only with `--reveal`, and only to stdout. This is the operator path and the manual

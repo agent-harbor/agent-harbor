@@ -423,6 +423,130 @@ mod tests {
         }
     }
 
+    /// Part C: Fastmail's and Proton's challenges; Proton's settings live on
+    /// its sign-in host, so only the sign-in paths of that host are a
+    /// step-up, never the settings pages.
+    #[test]
+    fn fastmail_and_proton_challenges_are_detected() {
+        let production = PlaybookTarget::Production;
+        for (provider, url, heading, kind) in [
+            (
+                MailProvider::Fastmail,
+                "https://app.fastmail.com/login/?next=x",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::Fastmail,
+                "https://app.fastmail.com/settings/filters",
+                "Enter your password to continue",
+                Some(StepUpKind::Password),
+            ),
+            (
+                MailProvider::Fastmail,
+                "https://app.fastmail.com/settings/filters",
+                "Filters & Rules",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/login",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/switch?product=mail",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://mail.proton.me/login",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Enter your password",
+                Some(StepUpKind::Password),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/login",
+                "Unlock your mailbox",
+                Some(StepUpKind::Password),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/login",
+                "Two-factor authentication",
+                Some(StepUpKind::Unknown),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Unlock your mailbox",
+                Some(StepUpKind::Password),
+            ),
+            // Proton's other settings pages are not prompts either.
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/account-password",
+                "Account and password",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Forward and auto-reply",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "https://account.proton.me/u/0/mail/auto-reply",
+                "Two-factor authentication",
+                Some(StepUpKind::Unknown),
+            ),
+        ] {
+            assert_eq!(
+                detect_step_up(provider, &page(url, heading), &production),
+                kind,
+                "{url} {heading}"
+            );
+        }
+        let hermetic = PlaybookTarget::hermetic("http://127.0.0.1:5").unwrap();
+        for (provider, url, kind) in [
+            (
+                MailProvider::Fastmail,
+                "http://127.0.0.1:5/app.fastmail.com/login/?done=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::Fastmail,
+                "http://127.0.0.1:5/fastmail/settings/filters",
+                None,
+            ),
+            (
+                MailProvider::ProtonMail,
+                "http://127.0.0.1:5/account.proton.me/login?done=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                MailProvider::ProtonMail,
+                "http://127.0.0.1:5/proton/u/0/mail/auto-reply",
+                None,
+            ),
+        ] {
+            assert_eq!(
+                detect_step_up(provider, &page(url, ""), &hermetic),
+                kind,
+                "{url}"
+            );
+        }
+    }
+
     #[test]
     fn prompts_name_the_window_and_no_secret() {
         let prompt = StepUpPrompt::new(

@@ -43,21 +43,21 @@ alternative** and its **automated multi-provider setup**:
 
 ## Implementation Status
 
-| Component                                                                                                                         | Status | Notes                                                                                                                                                                                                                                                     |
-| --------------------------------------------------------------------------------------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard                                         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                   |
-| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                   |
-| IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                                                                     |
-| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4)                                                  |
-| Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                                                            |
-| Login addresses registered and pending logins opened by the running credential broker                                             | ✓      | The owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding` and the `LoginMailChannel` driver seam ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point); Inbound Email M3B, M23 / CM5 broker wiring) |
-| Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                                                      |
-| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ✓      | [`crates/ah-credentials/src/forwarding_setup/session.rs`](../crates/ah-credentials/src/forwarding_setup/session.rs) (M23 / CM5 part A; the Gmail confirmation profile)                                                                                    |
-| Tier-1 playbook framework: step model, step-up pause and resume, visible-window enforcement, scope gate                           | ✓      | [`crates/ah-credentials/src/forwarding_setup/`](../crates/ah-credentials/src/forwarding_setup/) ([§ 4](#4-tier-1-playbook-contract-cm5); M23 / CM5 part A)                                                                                                |
-| Tier-1 playbooks: Consumer Gmail, Google Workspace                                                                                | ◐      | UI (visible-window browser backend) and API paths implemented and tested against hermetic mocks; not yet run against a real account (M23 / CM5)                                                                                                           |
-| Tier-1 playbooks: Outlook/M365, Yahoo Mail                                                                                        | ◐      | Outlook (Outlook on the web and Microsoft Graph) and Yahoo Mail (mostly the refusal with the fallbacks) implemented and tested against hermetic mocks, with the visible-window hardening; not yet run against a real account (M23 / CM5 part B)           |
-| Tier-1 playbooks: Fastmail, Proton Mail                                                                                           | ☐      | Specified in [§ 4](#provider-playbooks); planned (M23 / CM5 part C)                                                                                                                                                                                       |
-| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
+| Component                                                                                                                         | Status | Notes                                                                                                                                                                                                                                                                                              |
+| --------------------------------------------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `InboundAddress` minting/rotation, `PendingLinkStore` nonce correlation, single-use guard                                         | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                                                            |
+| `EmailLinkAuthenticator` + `PlusEmail` autonomy gating + secret-free audit events                                                 | ✓      | [`crates/ah-credentials/src/email_link.rs`](../crates/ah-credentials/src/email_link.rs)                                                                                                                                                                                                            |
+| IMAP catch-all source (provider-neutral half: recipient header, parsing; server polling in `ah_rest_server::inbound_email::imap`) | ✓      | [`crates/ah-credentials/src/email_imap_source.rs`](../crates/ah-credentials/src/email_imap_source.rs)                                                                                                                                                                                              |
+| Inbound bridge: inbound message API, DKIM/DMARC verification, purpose dispatch to `email_link`                                    | ✓      | [`crates/ah-credentials/src/login_mailboxes.rs`](../crates/ah-credentials/src/login_mailboxes.rs), [`crates/ah-rest-server/src/inbound_email/`](../crates/ah-rest-server/src/inbound_email/) (M23 / CM4)                                                                                           |
+| Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                                                                                                     |
+| Login addresses registered and pending logins opened by the running credential broker                                             | ✓      | The owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding` and the `LoginMailChannel` driver seam ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point); Inbound Email M3B, M23 / CM5 broker wiring)                                          |
+| Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                                                                                               |
+| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ✓      | [`crates/ah-credentials/src/forwarding_setup/session.rs`](../crates/ah-credentials/src/forwarding_setup/session.rs) (M23 / CM5 part A; the Gmail confirmation profile)                                                                                                                             |
+| Tier-1 playbook framework: step model, step-up pause and resume, visible-window enforcement, scope gate                           | ✓      | [`crates/ah-credentials/src/forwarding_setup/`](../crates/ah-credentials/src/forwarding_setup/) ([§ 4](#4-tier-1-playbook-contract-cm5); M23 / CM5 part A)                                                                                                                                         |
+| Tier-1 playbooks: Consumer Gmail, Google Workspace                                                                                | ◐      | UI (visible-window browser backend) and API paths implemented and tested against hermetic mocks; not yet run against a real account (M23 / CM5)                                                                                                                                                    |
+| Tier-1 playbooks: Outlook/M365, Yahoo Mail                                                                                        | ◐      | Outlook (Outlook on the web and Microsoft Graph) and Yahoo Mail (mostly the refusal with the fallbacks) implemented and tested against hermetic mocks, with the visible-window hardening; not yet run against a real account (M23 / CM5 part B)                                                    |
+| Tier-1 playbooks: Fastmail, Proton Mail                                                                                           | ◐      | Fastmail (a "Send a copy to" rule per sender domain, Settings → Filters & Rules) and Proton Mail (a forwarding rule with sender conditions, accepted through the login mailbox) implemented and tested against hermetic mocks, browser only; not yet run against a real account (M23 / CM5 part C) |
+| Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                                                                |
 
 ## Runtime Login-Link Flow
 
@@ -136,15 +136,15 @@ For the most common email providers, Agent Harbor ships ready-to-use, tested aut
 that combine provider APIs (where available) with profile-bound `ah browser` scripts
 ([Browser-Command.md](Browser-Automation/Browser-Command.md)):
 
-| Email Provider       | Primary Automation Mechanism                                                                                                                                                                                                                                                                                                                                                                          | Step-Up / Re-Auth Handling                                                                                         |
-| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| **Gmail (Consumer)** | `ah browser` drives Gmail Forwarding and POP/IMAP settings (`mail.google.com`) to register `<inbound>`, auto-confirms via `ForwardingSetupSession`, keeps global forwarding **disabled**, and creates the `from:mail.anthropic.com` filter via `#settings/filters` or `gmail.settings.basic`                                                                                                          | Surfaces `LocalDesktop` / `RemoteView` window if Google prompts for a brief "Verify it's you" passkey/password tap |
-| **Google Workspace** | Domain-wide delegated service account (`forwardingAddresses.create` + `filters.create`) when admin credentials are provided; otherwise uses the Consumer Gmail `ah browser` playbook                                                                                                                                                                                                                  | Zero-touch with service account; same step-up surface as consumer Gmail otherwise                                  |
-| **Outlook / M365**   | Microsoft Graph `POST /me/mailFolders/inbox/messageRules` (`MailboxSettings.ReadWrite`) when the operator signs in to Graph, or `ah browser` playbook driving Outlook on the web Settings → Mail → Rules: sender address includes `@mail.anthropic.com` → **Redirect to** `<inbound>` (redirect, not forward, so the original signed message arrives; [§ 4](#outlook--microsoft-365-playbook-part-b)) | Surfaces browser window only if Microsoft requests step-up MFA                                                     |
-| **Fastmail**         | Fastmail `FilterRule` / `SieveScript` API when an API token is provided, or `ah browser` playbook driving `app.fastmail.com/settings/rules` + `ForwardingSetupSession` auto-confirm                                                                                                                                                                                                                   | Prompts or surfaces window if Fastmail requests sudo password                                                      |
-| **Proton Mail**      | `ah browser` playbook driving `mail.proton.me` Settings → Filters → Add Sieve/Custom filter (`if address :domain :is "from" "mail.anthropic.com" { redirect "<inbound>"; keep; }`) + `ForwardingSetupSession` auto-confirm                                                                                                                                                                            | Surfaces window if Proton prompts for password/2FA confirmation when adding the external forwarding address        |
-| **Yahoo Mail**       | `ah browser` playbook: configures forwarding only when the account's filter editor offers a per-sender forward action whose destination can be verified without turning on mailbox-wide forwarding (`ForwardingSetupSession` auto-confirm); mailbox-wide forwarding (Yahoo Mail Plus only) is never enabled. Otherwise it stops and offers the fallbacks ([§ 4](#yahoo-mail-playbook-part-b))         | Surfaces window on Yahoo's re-auth (account key or password) prompt                                                |
-| **Zoho / iCloud**    | Curated `ah browser` playbooks driving the provider's Settings → Forwarding & Filter rules with `ForwardingSetupSession` auto-confirm (beyond the M23 Tier-1 set)                                                                                                                                                                                                                                     | Surfaces window on provider re-auth prompt                                                                         |
+| Email Provider       | Primary Automation Mechanism                                                                                                                                                                                                                                                                                                                                                                                                       | Step-Up / Re-Auth Handling                                                                                         |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **Gmail (Consumer)** | `ah browser` drives Gmail Forwarding and POP/IMAP settings (`mail.google.com`) to register `<inbound>`, auto-confirms via `ForwardingSetupSession`, keeps global forwarding **disabled**, and creates the `from:mail.anthropic.com` filter via `#settings/filters` or `gmail.settings.basic`                                                                                                                                       | Surfaces `LocalDesktop` / `RemoteView` window if Google prompts for a brief "Verify it's you" passkey/password tap |
+| **Google Workspace** | Domain-wide delegated service account (`forwardingAddresses.create` + `filters.create`) when admin credentials are provided; otherwise uses the Consumer Gmail `ah browser` playbook                                                                                                                                                                                                                                               | Zero-touch with service account; same step-up surface as consumer Gmail otherwise                                  |
+| **Outlook / M365**   | Microsoft Graph `POST /me/mailFolders/inbox/messageRules` (`MailboxSettings.ReadWrite`) when the operator signs in to Graph, or `ah browser` playbook driving Outlook on the web Settings → Mail → Rules: sender address includes `@mail.anthropic.com` → **Redirect to** `<inbound>` (redirect, not forward, so the original signed message arrives; [§ 4](#outlook--microsoft-365-playbook-part-b))                              | Surfaces browser window only if Microsoft requests step-up MFA                                                     |
+| **Fastmail**         | `ah browser` playbook driving Settings → Filters & Rules: a rule "From contains `@mail.anthropic.com`" → **Send a copy to** `<inbound>` (the original message; Fastmail confirms no destination). Fastmail's API tokens reach no rules or Sieve scripts, so there is no API path ([§ 4](#fastmail-playbook-part-c))                                                                                                                | Surfaces window if Fastmail asks for the password again                                                            |
+| **Proton Mail**      | `ah browser` playbook driving Settings → Forward and auto-reply → Forward emails: a forwarding rule to `<inbound>` with the condition "the sender contains `@mail.anthropic.com`" (paid plans; Proton's Sieve has no `redirect`), accepted by `ForwardingSetupSession` auto-confirm; the operator accepts that forwarding outside Proton turns off its end-to-end encryption for the address ([§ 4](#proton-mail-playbook-part-c)) | Surfaces window if Proton prompts for password/2FA confirmation                                                    |
+| **Yahoo Mail**       | `ah browser` playbook: configures forwarding only when the account's filter editor offers a per-sender forward action whose destination can be verified without turning on mailbox-wide forwarding (`ForwardingSetupSession` auto-confirm); mailbox-wide forwarding (Yahoo Mail Plus only) is never enabled. Otherwise it stops and offers the fallbacks ([§ 4](#yahoo-mail-playbook-part-b))                                      | Surfaces window on Yahoo's re-auth (account key or password) prompt                                                |
+| **Zoho / iCloud**    | Curated `ah browser` playbooks driving the provider's Settings → Forwarding & Filter rules with `ForwardingSetupSession` auto-confirm (beyond the M23 Tier-1 set)                                                                                                                                                                                                                                                                  | Surfaces window on provider re-auth prompt                                                                         |
 
 > [!IMPORTANT]
 > **Why Consumer Gmail uses `ah browser` for address registration:** Google restricts the REST API
@@ -198,18 +198,18 @@ The exact checks, and how a playbook reports a failed gate, are defined in
 
 ### 4. Tier-1 Playbook Contract (CM5)
 
-> **Status:** ◐ Partially implemented (Credential-Automation M23, parts A, A2 and B,
+> **Status:** ◐ Partially implemented (Credential-Automation M23, parts A, A2, B and C,
 > 2026-10-20). The framework (step model, step-up pause and resume, visible-window enforcement,
 > `ForwardingSetupSession`, the verification step), the Consumer Gmail and Google Workspace
 > playbooks (Gmail settings UI and Gmail API paths), the Outlook / Microsoft 365 and Yahoo Mail
-> playbooks (part B), and the production visible-window browser backend that drives the settings
-> UI ([Visible-window browser backend](#visible-window-browser-backend)) are implemented and tested
+> playbooks (part B), the Fastmail and Proton Mail playbooks (part C), and the production
+> visible-window browser backend that drives the settings UI
+> ([Visible-window browser backend](#visible-window-browser-backend)) are implemented and tested
 > against hermetic mocks; the CLI runs both `--via browser` (the default) and `--via api` (see
-> [Playbook CLI](#playbook-cli)). The Fastmail and Proton Mail playbooks are specified here and
-> implemented in part C. No playbook has been run against a real account yet: the locators follow
-> the labels of each provider's settings pages as documented, and the interactive live
-> verification of M23 confirms them and corrects `GmailUiLocators`, `OutlookUiLocators` and
-> `YahooUiLocators`.
+> [Playbook CLI](#playbook-cli)). No playbook has been run against a real account yet: the
+> locators follow the labels of each provider's settings pages as documented, and the interactive
+> live verification of M23 confirms them and corrects `GmailUiLocators`, `OutlookUiLocators`,
+> `YahooUiLocators`, `FastmailUiLocators` and `ProtonUiLocators`.
 >
 > **Part A2 (implemented 2026-10-20):** the production browser backend `ElectronSetupBrowser`,
 > reading the forwarding state by accessible role, name and text
@@ -228,6 +228,17 @@ The exact checks, and how a playbook reports a failed gate, are defined in
 > adds are marked "part B" in [Playbook CLI](#playbook-cli). [Part B implementation
 > notes](#part-b-implementation-notes) lists where the implementation settles details these
 > sections left open, and the operator decisions taken on their open questions.
+>
+> **Part C (implemented 2026-10-20, hermetic):** the Fastmail and Proton Mail playbooks
+> ([Fastmail playbook](#fastmail-playbook-part-c) and
+> [Proton Mail playbook](#proton-mail-playbook-part-c)), both browser only: Fastmail exposes no
+> rules or Sieve to API tokens, and Proton publishes no settings API. They correct the part A
+> sketch in [Provider playbooks](#provider-playbooks): Fastmail has no JMAP Sieve path and
+> confirms no destination (a `RuleOnly` provider), and Proton's Sieve has no `redirect`, so Proton
+> uses its forwarding rules with sender conditions. The CLI options that part C adds are marked
+> "part C" in [Playbook CLI](#playbook-cli); [Part C implementation
+> notes](#part-c-implementation-notes) lists where the implementation settles details. With part C
+> every Tier-1 provider has a shipped playbook; none has run against a real account.
 
 Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9.
 
@@ -268,6 +279,9 @@ OPTIONS:
   --graph-client-id <ID>             --graph-device-code (part B, required): the application
                                      (client) id of an Entra app registration that allows public
                                      client flows
+  --proton-accept-e2ee-off           --provider proton (part C, required): accept that Proton
+                                     turns off end-to-end encryption for mail to and from the
+                                     forwarded address while a rule forwards it outside Proton
   --step-up-timeout-seconds <N>      How long to wait for the operator at a step-up prompt
                                      (default 600, range 30-3600)
   --slug <SLUG>                      As for --mode manual
@@ -299,6 +313,11 @@ OPTIONS:
   `--graph-client-id` is refused without `--graph-device-code`. The Graph options are refused
   with any other provider, as the Gmail options are with Outlook. `--provider yahoo --via api` is
   refused before anything is created, because Yahoo publishes no mail-settings API.
+- **Part C.** `--provider fastmail --via api` and `--provider proton --via api` are refused before
+  anything is created: Fastmail's API tokens reach no rules or Sieve scripts, and Proton publishes
+  no settings API. `--provider proton` without `--proton-accept-e2ee-off` is refused before
+  anything is created, and the flag is refused with any other provider. With the flag, the CLI prints
+  the consequence on stderr before the window opens.
 - `--mode auto` (pick a Tier-1 playbook, otherwise Tier 2) and `--mode agent-interactive` stay
   planned.
 
@@ -310,7 +329,7 @@ order and records each outcome in a transcript.
 | Step kind           | What it does                                                                                                                                                                                                                                         |
 | ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `Browser`           | Drives the provider's settings UI in the visible window: navigate, fill, select and click by `Locator`.                                                                                                                                              |
-| `Api`               | Calls the provider's settings API (Gmail API, Microsoft Graph, Fastmail JMAP).                                                                                                                                                                       |
+| `Api`               | Calls the provider's settings API (Gmail API, Microsoft Graph).                                                                                                                                                                                      |
 | `AwaitConfirmation` | Waits on the `ForwardingSetupSession` for the provider's forwarding-confirmation mail, then confirms the destination (see [ForwardingSetupSession](#forwardingsetupsession-contract)).                                                               |
 | `StepUp`            | Pauses for a human step-up challenge and resumes after it clears ([below](#pause-for-human-step-up-and-resume)). A playbook places explicit `StepUp` checkpoints where its provider is known to challenge; the runner also inserts one on detection. |
 | `Verify`            | The scope and delivery verification step that ends every playbook ([below](#scope-and-delivery-verification-step)).                                                                                                                                  |
@@ -695,8 +714,9 @@ attributes, and a test asserts that, so no reader can depend on markup only the 
   unread). A failure gains `fallbacks` (`["manual-relay", "change-login-address", "imap-read"]`
   for `sender-scoped-forwarding-unavailable` and a failed delivery probe, `[]` otherwise) and,
   for `sender-scoped-forwarding-unavailable`, `reason` (`no-per-sender-forward`,
-  `verification-enables-forward-all` or `forward-path-unconfirmed`). The error message on stderr
-  lists each fallback with the command or setting it needs.
+  `verification-enables-forward-all`, `forward-path-unconfirmed` or, part C,
+  `forwarding-needs-paid-plan`). The error message on stderr lists each fallback with the command
+  or setting it needs.
 - A refusal before the mailbox exists prints no JSON document; the error goes to stderr, as for
   every refusal today.
 - Progress lines, step-up prompts and the stay-open notice go to stderr, so stdout holds the one
@@ -755,10 +775,10 @@ Where the implementation settles details the sections above leave open:
 
 - It opens a pending login on the account's mailbox through `LoginMailChannel`, with the
   provider's **forwarding-confirmation sender profile** (`google-forwarding-confirmation` for
-  Gmail and Workspace, `yahoo-forwarding-confirmation` for Yahoo Mail (part B); Fastmail's and
-  Proton's are added with their playbooks in part C; Outlook needs none, because Outlook rules
-  need no destination confirmation). It refuses
-  every other profile, so it can never take a login magic-link.
+  Gmail and Workspace, `yahoo-forwarding-confirmation` for Yahoo Mail (part B),
+  `proton-forwarding-confirmation` for Proton Mail (part C); Outlook and Fastmail need none,
+  because their rules need no destination confirmation). It refuses every other profile, so it
+  can never take a login magic-link.
 - It opens **before** the step that makes the provider send the confirmation mail. Mail that
   arrives before then is dropped as unsolicited.
 - It takes the confirmation through the existing take path (DKIM and DMARC verified, correlated,
@@ -794,15 +814,17 @@ hold:
 
 **Part B: providers without registered forwarding addresses.** Outlook rules forward to any
 address without registering or confirming it. Each provider therefore declares a
-`ForwardingModel`: `RegisteredAddress` (Gmail, Google Workspace, Yahoo Mail, Fastmail, Proton
-Mail), for which rule 1 applies as written, or `RuleOnly` (Outlook / Microsoft 365), for which
+`ForwardingModel`: `RegisteredAddress` (Gmail, Google Workspace, Yahoo Mail, Proton Mail), for
+which rule 1 applies as written, or `RuleOnly` (Outlook / Microsoft 365, and Fastmail since part
+C), for which
 rule 1 becomes "at least one **enabled** rule sends to the inbound address in a way that keeps the
 original message" (for Outlook, a redirect; see
 [Outlook / Microsoft 365 playbook](#outlook--microsoft-365-playbook-part-b)). Rule 3 counts every
 rule that sends to the inbound address, enabled or not, because a disabled unscoped rule can be
 turned on later. A provider whose mailbox-wide forwarding cannot be read on the chosen path
 reports rule 2 as unchecked (`"globalForwardingChecked": false` in the JSON) instead of passing it
-silently; only the Outlook API path does this, and its section says why that is acceptable.
+silently; the Outlook API path and the Fastmail playbook (part C) do this, and their sections say
+why that is acceptable.
 
 **Decision: forward-all to another address.** Global forwarding to an address that is **not** the
 inbound address is the operator's own configuration. It forwards nothing to Agent Harbor, so the
@@ -816,18 +838,18 @@ account's email channel is not marked `Verified`.
 
 #### Provider playbooks
 
-| Provider                    | Confirmation profile                                  | Playbook (part)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| --------------------------- | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Consumer Gmail**          | `google-forwarding-confirmation`                      | (A, implemented; part A2 drives it in the visible window and reads the state as in [Reading the settings pages](#reading-the-settings-pages).) **UI:** `#settings/fwdandpop`: "Add a forwarding address", enter the inbound address, "Next", "Proceed"; `AwaitConfirmation`; reload until the address shows as confirmed; leave "Disable forwarding" selected; `#settings/filters`: "Create a new filter", From = the profile domains, "Create filter", "Forward it to" the inbound address, "Create filter"; `Verify`. **API** (`--via api`): the operator adds the address in Gmail's settings, because consumer clients cannot call `forwardingAddresses.create`; the playbook waits for it to appear (`forwardingAddresses.get`), confirms it, creates the filter with `users.settings.filters.create` (`gmail.settings.basic`), and verifies with `forwardingAddresses.list`, `autoForwarding.get` and `filters.list`. |
-| **Google Workspace**        | `google-forwarding-confirmation`                      | (A, implemented.) **API with domain-wide delegation:** a service-account JWT (RFC 7523) for `--workspace-user` with `gmail.settings.basic` and `gmail.settings.sharing`; `forwardingAddresses.create` (pending when Google requires confirmation; otherwise already accepted); `AwaitConfirmation` when pending; `filters.create`; `autoForwarding.update` to disable it only when it targets the inbound address; `Verify`. **Without delegation:** the Consumer Gmail UI playbook, unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                             |
-| **Outlook / Microsoft 365** | none (rules need no confirmation)                     | (B, specified.) **UI** (default): Outlook on the web, Settings → Mail → Rules: "Add new rule", condition "Sender address includes" `@<domain>` for each profile domain, action "Redirect to" the inbound address, "Save". **API** (`--via api`): Microsoft Graph `POST /me/mailFolders/inbox/messageRules` with `conditions.senderContains` and `actions.redirectTo` (`MailboxSettings.ReadWrite`). Steps, locators, step-up detectors, the scope rules and Microsoft 365 tenant policies are in [Outlook / Microsoft 365 playbook](#outlook--microsoft-365-playbook-part-b).                                                                                                                                                                                                                                                                                                                                               |
-| **Yahoo Mail**              | `yahoo-forwarding-confirmation` (part B, provisional) | (B, specified.) **UI only.** Yahoo's documented forwarding forwards **all** mail and is never turned on. The playbook reads the filter editor and configures a per-sender forward only when the editor offers one whose destination can be verified without turning on mailbox-wide forwarding; otherwise it stops with `sender-scoped-forwarding-unavailable` and offers the fallbacks below. See [Yahoo Mail playbook](#yahoo-mail-playbook-part-b).                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| **Fastmail**                | Added in part C                                       | **API:** JMAP `SieveScript/set` (RFC 9661) with an API token, adding `if address :domain :is "from" [<domains>] { redirect :copy "<inbound>"; }`; Fastmail confirms forwarding targets of rules by mail, which `ForwardingSetupSession` consumes. **UI:** `app.fastmail.com/settings/rules` with the sudo-password step-up.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **Proton Mail**             | Added in part C                                       | **UI only** (no public settings API): Settings → Filters → Add Sieve filter with `if address :domain :is "from" [<domains>] { redirect "<inbound>"; keep; }`. On plans without external forwarding, Settings → "Forward emails" with a sender condition. Proton confirms an external forwarding address by mail (`ForwardingSetupSession`) and challenges with password and 2FA (`StepUp`). Proton's end-to-end encryption means forwarded mail reaches Agent Harbor as Proton re-sends it; the delivery probe confirms that DKIM still verifies.                                                                                                                                                                                                                                                                                                                                                                           |
+| Provider                    | Confirmation profile                                   | Playbook (part)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| --------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Consumer Gmail**          | `google-forwarding-confirmation`                       | (A, implemented; part A2 drives it in the visible window and reads the state as in [Reading the settings pages](#reading-the-settings-pages).) **UI:** `#settings/fwdandpop`: "Add a forwarding address", enter the inbound address, "Next", "Proceed"; `AwaitConfirmation`; reload until the address shows as confirmed; leave "Disable forwarding" selected; `#settings/filters`: "Create a new filter", From = the profile domains, "Create filter", "Forward it to" the inbound address, "Create filter"; `Verify`. **API** (`--via api`): the operator adds the address in Gmail's settings, because consumer clients cannot call `forwardingAddresses.create`; the playbook waits for it to appear (`forwardingAddresses.get`), confirms it, creates the filter with `users.settings.filters.create` (`gmail.settings.basic`), and verifies with `forwardingAddresses.list`, `autoForwarding.get` and `filters.list`. |
+| **Google Workspace**        | `google-forwarding-confirmation`                       | (A, implemented.) **API with domain-wide delegation:** a service-account JWT (RFC 7523) for `--workspace-user` with `gmail.settings.basic` and `gmail.settings.sharing`; `forwardingAddresses.create` (pending when Google requires confirmation; otherwise already accepted); `AwaitConfirmation` when pending; `filters.create`; `autoForwarding.update` to disable it only when it targets the inbound address; `Verify`. **Without delegation:** the Consumer Gmail UI playbook, unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| **Outlook / Microsoft 365** | none (rules need no confirmation)                      | (B, specified.) **UI** (default): Outlook on the web, Settings → Mail → Rules: "Add new rule", condition "Sender address includes" `@<domain>` for each profile domain, action "Redirect to" the inbound address, "Save". **API** (`--via api`): Microsoft Graph `POST /me/mailFolders/inbox/messageRules` with `conditions.senderContains` and `actions.redirectTo` (`MailboxSettings.ReadWrite`). Steps, locators, step-up detectors, the scope rules and Microsoft 365 tenant policies are in [Outlook / Microsoft 365 playbook](#outlook--microsoft-365-playbook-part-b).                                                                                                                                                                                                                                                                                                                                               |
+| **Yahoo Mail**              | `yahoo-forwarding-confirmation` (part B, provisional)  | (B, specified.) **UI only.** Yahoo's documented forwarding forwards **all** mail and is never turned on. The playbook reads the filter editor and configures a per-sender forward only when the editor offers one whose destination can be verified without turning on mailbox-wide forwarding; otherwise it stops with `sender-scoped-forwarding-unavailable` and offers the fallbacks below. See [Yahoo Mail playbook](#yahoo-mail-playbook-part-b).                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| **Fastmail**                | none (rules need no confirmation)                      | (C, implemented.) **UI only:** Fastmail's API tokens reach no rules or Sieve scripts (the part A sketch's JMAP `SieveScript/set` is not offered). Settings → Filters & Rules: per profile domain, "Create rule", condition "From" "contains" `@<domain>`, action "Send a copy to" the login address (the original message), "Save"; `RuleOnly` gate. See [Fastmail playbook](#fastmail-playbook-part-c).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| **Proton Mail**             | `proton-forwarding-confirmation` (part C, provisional) | (C, implemented.) **UI only** (no settings API; Proton's Sieve has no `redirect`, and Bridge configures nothing). Settings → Forward and auto-reply → Forward emails: "Add forwarding rule" to the login address with conditions "the sender contains `@<domain>`" (match any), "Send confirmation email"; the invitation is accepted through `ForwardingSetupSession`. Paid plans only; the operator accepts that Proton turns off end-to-end encryption for the forwarded address (`--proton-accept-e2ee-off`). See [Proton Mail playbook](#proton-mail-playbook-part-c).                                                                                                                                                                                                                                                                                                                                                 |
 
 **Fallbacks when sender-scoped forwarding is impossible** (Yahoo without a forward action on its
-filters, a Microsoft 365 tenant that blocks external forwarding, or any other provider that
-cannot scope by sender):
+filters, a Microsoft 365 tenant that blocks external forwarding, a Proton Mail account on a free
+plan, or any other provider that cannot scope by sender):
 
 1. **Manual relay** (least privilege, not unattended): at login time the operator runs
    `ah credentials email-forwarding receive <ACCOUNT> --profile claude --reveal` after forwarding
@@ -1282,6 +1304,255 @@ Where the implementation settles details the part B sections leave open:
 - **Notes and hints.** `Playbook::notes` and `Playbook::delivery_failure_hint` carry the
   Microsoft notes and the probe hint; the tenant note names the login address's domain.
 
+#### Fastmail playbook (part C)
+
+> **Status:** ◐ Implemented 2026-10-20 (M23 part C) and tested against the hermetic Fastmail-like
+> mock (`crates/ah-credentials/src/forwarding_setup/fastmail.rs`); not run against a real account.
+> Every label and URL below comes from Fastmail's help pages and is confirmed or corrected by the
+> M23 interactive live verification, as the Gmail labels are.
+
+**What Fastmail supports** (researched 2026-10-20):
+
+| Fact                                                                                                                                                                                                                                            | Source                                                                            | Confidence                                                           |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| Forwarding is a rule: Settings → Filters & Rules → "Create rule", a condition, the action **"Send a copy to"** and the destination, "Save". Conditions narrow which messages are forwarded                                                      | <https://www.fastmail.help/hc/en-us/articles/360058753434-Email-forwarding>       | Confirmed (documentation)                                            |
+| Rule conditions are "From", "To/Cc/Bcc", "Subject", "Body", "Anywhere" (and "All messages"); several conditions match "all" or "any"; a value prefixed with `NOT` excludes; at most 1,000 rules                                                 | <https://www.fastmail.help/hc/en-us/articles/1500000278122-Organizing-your-inbox> | Confirmed (documentation); the comparison labels are provisional     |
+| "Send a copy" sends "the exact same message"; only delivery headers are added                                                                                                                                                                   | <https://fastmail.help/hc/en-us/articles/1500000278182-Send-a-copy>               | Confirmed (documentation of the manual action the rule action names) |
+| Rules do not forward mail filed as spam or discarded; a per-address forwarding target (Settings → My email addresses) forwards all mail to that address without the spam filter                                                                 | The email-forwarding page above                                                   | Confirmed (documentation)                                            |
+| Fastmail rewrites the envelope sender of forwarded mail (SRS) so SPF passes; DMARC then rests on the original DKIM signature surviving                                                                                                          | The email-forwarding page above ("enable forwarding with SRS rewriting")          | Documented; DKIM survival is **uncertain** until the delivery probe  |
+| No confirmation of a forwarding destination is documented                                                                                                                                                                                       | The pages above document none                                                     | Documented by absence; confirmed live                                |
+| The developer page lists the JMAP scopes an app or token is granted: `core`, `mail`, `submission`, `vacationresponse`, `contacts` and Fastmail's masked email. None covers rules, and `urn:ietf:params:jmap:sieve` (RFC 9661) is not among them | <https://www.fastmail.com/dev/>                                                   | Confirmed (documentation)                                            |
+| The web app lives on `app.fastmail.com`; sign-in is under `/login`; sensitive settings ask for the password again                                                                                                                               | Observed URLs; the re-authentication heading is not documented                    | **Provisional**: the live verification confirms them                 |
+
+**Decision: browser only.** The part A sketch named JMAP `SieveScript/set` (RFC 9661). Fastmail
+exposes neither Sieve nor rules to API tokens, so `--provider fastmail --via api` is refused before
+anything is created, with the reason and `--via browser` as the hint.
+
+**Decision: a rule-only provider.** "Send a copy to" is a redirect (the original message, its
+sender and its signature), and Fastmail confirms no destination. Fastmail's `ForwardingModel` is
+therefore `RuleOnly`, like Outlook's: there is no `AwaitConfirmation` step and no
+`ForwardingSetupSession`, and the gate's rule 1 asks for an enabled redirect to the login
+address. If the live verification finds that Fastmail mails the destination a confirmation after
+all, that mail arrives with no open setup login, is dropped as unsolicited and audited, and the
+playbook gains a confirmation profile then.
+
+##### Steps
+
+| Step               | Kind      | What it does                                                                                                                                                                                                                                                                                                              |
+| ------------------ | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `create-copy-rule` | `Browser` | For each profile domain without a rule: `goto` `https://app.fastmail.com/settings/filters`, "Create rule", "Condition" = "From", "Continue", "Rule name" = `Agent Harbor login mail`, "Comparison" = "contains", "Condition value" = `@<domain>`, "Action" = "Send a copy to", "Action value" = the login address, "Save" |
+| `verify-scope`     | `Verify`  | Re-read the rules, then the gate and the delivery probe                                                                                                                                                                                                                                                                   |
+
+The state read (the runner's `observe`) covers the spec's `open-rules` and `read-state`. The editor works in the two stages Fastmail's help documents (choose the condition, "Continue", then the action; the email-forwarding page above). One rule
+per domain keeps each rule at one condition, so Fastmail's "all" / "any" choice never matters for
+the rules the playbook writes. A throw-away profile meets the `sign-in` step-up first. Saving a
+rule may meet the password prompt; a save it interrupts is not applied, and the step re-runs
+after it clears.
+
+**Idempotency.** An enabled redirect rule to the login address whose sender condition contains
+`@<domain>` and passes the gate makes the step `already-satisfied` for that domain. A second
+profile domain adds its own rule and leaves the first.
+
+##### Reading the rules
+
+Each row of the "Rules" region reads `<name> If <condition>[ and|or <condition>…] then
+<action>[; <action>…]`. A condition is `All messages` or `<field> <comparison> <value>`
+(comparisons "contains", "is", "begins with", "ends with"). The reader maps a row to one
+`ForwardingFilter` (action `redirect`) per "Send a copy to" recipient:
+
+- `From contains <v>` is a sender substring (`SenderCondition::Contains`, scoped only as
+  `@<domain>`); `From is <v>` an address; any other `From` comparison, or a value prefixed with
+  `NOT`, is an unscoped member (`SenderCondition::Unscoped`).
+- Joined by `and` ("all"), a condition on something other than the sender narrows the rule and is
+  ignored. Joined by `or` ("any"), it admits mail on its own, so it is an unscoped member. "All
+  messages" alone leaves the rule without a sender condition. A row mixing `and` and `or` does not
+  parse.
+- **Fail closed** (`unexpected-page`): a row that mentions the login address and does not parse,
+  or that mentions it other than once as a "Send a copy to" recipient (in a condition, say); any
+  row that was truncated (the recipients come last, so a cut row could hide the login address); more rules than a query may read; a missing or duplicated "Rules" region.
+
+Fastmail has no mailbox-wide forwarding switch: forwarding everything is a rule with "All
+messages", which the reader sees and rule 3 refuses. The forwarding targets of the account's own
+addresses (Settings → My email addresses) are not read: Fastmail's help names the page but not its
+labels, so a reader written now would rest on a guess, and reading it is a follow-up of the M23
+live verification (the milestone's per-address forwarding item). The state therefore reports mailbox
+forwarding as `Unreadable`, the gate reports rule 2 unchecked (`"globalForwardingChecked": false`),
+and every report carries a note saying so. That is acceptable for the reasons given for the
+Outlook API path: the login address is a secret only this run and the operator know, and the
+playbook never writes it on that page.
+
+##### Locators and step-up detectors (Fastmail)
+
+- **Locators** (`FastmailUiLocators`): region "Rules", its rows, button "Create rule"; in the
+  editor, combobox "Condition" and button "Continue", then textbox "Rule name", comboboxes
+  "Comparison" and "Action", textboxes
+  "Condition value" and "Action value", button "Save". Provisional.
+- **Step-up detectors** (provisional): the headings "Enter your password to continue"
+  (`password`) and "Two-step verification" (`unknown`); `app.fastmail.com` and `www.fastmail.com`
+  with the path prefix `/login` (`sign-in`).
+- **Settings origin:** `https://app.fastmail.com`. No confirmation origins, no dialog origins.
+
+##### Scope gate, failure codes and fallbacks (Fastmail)
+
+`RuleOnly` gate: an enabled rule redirects to the login address; every rule that sends to it is
+sender-scoped (an "any" rule with a subject condition, an "All messages" rule, a bare-domain or
+negated `From` all fail with `filter-not-sender-scoped`, and the operator's rule is left in place);
+rule 2 unchecked. Failure codes: `unexpected-page`, `scope-violation`, `delivery-probe-failed`
+(its hint: Fastmail does not apply rules to mail it files as spam, and the rule must be listed),
+`step-up-timed-out`, `cancelled`, `window-closed`. A failed delivery probe offers the fallbacks.
+`sender-scoped-forwarding-unavailable` applies only if the live verification shows that a copy
+fails DKIM at the inbound bridge; then Fastmail becomes that refusal, as Outlook would.
+
+#### Proton Mail playbook (part C)
+
+> **Status:** ◐ Implemented 2026-10-20 (M23 part C) and tested against the hermetic Proton-like
+> mock (`crates/ah-credentials/src/forwarding_setup/proton.rs`); not run against a real account.
+> Every label, URL, the invitation sender and the acceptance page are provisional until the M23
+> interactive live verification.
+
+**What Proton supports** (researched 2026-10-20):
+
+| Fact                                                                                                                                                                                                                          | Source                                                                                                                                                                                                 | Confidence                                                      |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| Forwarding: Settings → All settings → Forward and auto-reply → Forward emails → "Add forwarding rule", "Forward to", optional conditions ("Add condition", "If" …, a keyword), "Save", then "Send confirmation email"         | <https://proton.me/support/email-forwarding>                                                                                                                                                           | Confirmed (documentation); the condition labels are provisional |
+| Conditions can be on the subject, the **sender** or attachments                                                                                                                                                               | <https://proton.me/blog/email-forwarding>                                                                                                                                                              | Documented (blog); the exact "the sender" label is provisional  |
+| Forwarding needs a paid Proton Mail plan                                                                                                                                                                                      | Both pages above                                                                                                                                                                                       | Confirmed (documentation)                                       |
+| The destination must accept: a non-Proton address gets an invitation and clicks "Accept forwarding"; until then the rule does not forward. A rule can be paused, edited ("Edit conditions") and deleted from its actions menu | <https://proton.me/support/email-forwarding>                                                                                                                                                           | Confirmed (documentation)                                       |
+| Forwarding to a non-Proton address turns off end-to-end encryption for mail to and from the forwarded address; forwarded mail cannot be forwarded again                                                                       | <https://proton.me/support/email-forwarding>                                                                                                                                                           | Confirmed (documentation)                                       |
+| Proton's Sieve filters support `fileinto`, `keep`, `discard`, `reject`, `vacation`, `expire` and others, but not `redirect`                                                                                                   | <https://proton.me/support/sieve-advanced-custom-filters>                                                                                                                                              | Confirmed by absence from the supported-action list             |
+| Who sends the invitation, its DKIM domain and where "Accept forwarding" points                                                                                                                                                | Not documented                                                                                                                                                                                         | **Unknown**: the live verification samples it                   |
+| Whether forwarded mail keeps the original sender's DKIM signature valid                                                                                                                                                       | Not documented; Proton re-sends from its own servers, and an ARC header from a Proton server reporting a broken DKIM signature has been reported (<https://forum.directadmin.com/goto/post?id=395709>) | **Uncertain**: the delivery probe decides                       |
+| Proton publishes no settings API; Proton Mail Bridge serves IMAP and SMTP to local mail clients; its page documents nothing about forwarding                                                                                  | <https://proton.me/mail/bridge>                                                                                                                                                                        | Confirmed (documentation)                                       |
+
+**Decision: a forwarding rule, not a Sieve filter, and no Bridge.** The part A sketch named a Sieve
+filter with `redirect`, which Proton does not support. The playbook uses Proton's forwarding rules
+with sender conditions instead. Bridge is irrelevant: it serves mail to local clients and cannot
+configure forwarding. Proton has no API path, so `--via api` is refused before anything is created.
+
+**Decision: the operator accepts the encryption change.** Forwarding outside Proton turns off
+end-to-end encryption for mail to and from the forwarded address. `--provider proton` therefore
+requires `--proton-accept-e2ee-off`, checked with the other options before anything is created;
+once the options are valid, the CLI prints the consequence on stderr before the window opens.
+Every report carries the note, and deleting the rule restores the encryption. (Operator decision
+2026-10-21: keep the required flag rather than refuse Proton outright.)
+
+**Decision: a registered-address provider.** Proton confirms each rule's destination, so its
+`ForwardingModel` is `RegisteredAddress`. The rule doubles as the registration: its destination is
+confirmed when every rule to it is "Active" or "Paused", and the rule is enabled only when
+"Active".
+
+##### Steps
+
+| Step                     | Kind                              | What it does                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ------------------------ | --------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `check-forwarding`       | `Browser`                         | Read only. `goto` `https://account.proton.me/u/0/mail/auto-reply`; the "Forward emails" region offers "Add forwarding rule". An "Upgrade" link instead (a free plan) stops the run with `sender-scoped-forwarding-unavailable` (reason `forwarding-needs-paid-plan`), nothing changed                                                                                                                                                                       |
+| `create-forwarding-rule` | `Browser` (triggers confirmation) | "Add forwarding rule"; "Forward to" = the login address; per profile domain "Add condition" and, in its group "Condition <n>", "Condition type" = "the sender", "Comparator" = "contains", "Keyword" = `@<domain>`; with several domains "Match" = "any"; "Save"; "Send confirmation email". A condition type list without "the sender" is cancelled and the run stops with `sender-scoped-forwarding-unavailable` (`no-per-sender-forward`), nothing saved |
+| `await-confirmation`     | `AwaitConfirmation`               | The `ForwardingSetupSession` takes the invitation with `proton-forwarding-confirmation`; the cookie-less `ConfirmationFollower` opens the link on Proton's confirmation origins and submits its single "Accept forwarding" form; the runner reads the list until the rule is "Active"                                                                                                                                                                       |
+| `verify-scope`           | `Verify`                          | Re-read, then the gate and the delivery probe                                                                                                                                                                                                                                                                                                                                                                                                               |
+
+- **Idempotency.** A rule to the login address that Proton shows accepted satisfies
+  `check-forwarding` and `create-forwarding-rule`: whether it is scoped is the gate's decision,
+  and an accepted rule is never edited. If it lacks a profile domain (the operator asked for more
+  profiles than when it was made), the report notes the missing domains and the remedy (delete the
+  rule, run setup again). **Decision (2026-10-21, operator):** Agent Harbor never widens an accepted
+  rule itself; it reports the gap. A rule to the login address that is still "Pending" or was "Declined"
+  stops the run with `unexpected-page` and the same remedy, rather than being duplicated.
+- **Ordering.** The rule exists before its destination accepts it, as Proton imposes; it forwards
+  nothing until then, and it is sender-scoped from the start, so rule 3 of the step model holds.
+- **Acceptance without a session.** As for Gmail and Yahoo, accepting proves control of the login
+  address and does not act on the Proton account, so the follower uses plain HTTP. If the live
+  verification finds that Proton's acceptance page needs JavaScript (no form a plain HTTP client
+  can submit), the follower's GET leaves the rule pending and the run ends with
+  `confirmation-not-accepted`; the live verification then decides between opening the link in the
+  setup window (the confirmation origins become dialog origins) and the manual relay
+  (`ah credentials email-forwarding receive --profile proton-forwarding-confirmation --reveal`).
+
+##### Reading the forwarding rules
+
+- Each row of the "Forward emails" region reads `<from> <to> <status>` (status "Active",
+  "Pending", "Paused" or "Declined"; what follows, such as the actions button, is ignored). The
+  header row does not parse and is skipped.
+- For each rule to the login address, the reader opens the row's actions button ("More actions
+  for <to>"), then "Edit conditions", reads every group "Condition <n>" ("Condition type",
+  "Comparator", "Keyword") and "Match", and leaves with "Cancel". Rules to other addresses are not
+  opened: they send nothing to Agent Harbor.
+- Conditions map as Fastmail's do: "the sender contains <v>" is a substring (scoped only as
+  `@<domain>`), "the sender is exactly <v>" an address, "begins with" / "ends with" unscoped
+  members; a condition on the subject, the recipient or attachments narrows the rule under "all"
+  and is an unscoped member under "any". Without a "Match" choice (one condition or none) the
+  reader assumes "any", the reading that never passes a broader rule. A rule without conditions
+  forwards everything and fails rule 3.
+- Proton has no mailbox-wide forwarding apart from these rules, so mailbox forwarding reads as off
+  and rule 2 counts as checked.
+- **Fail closed** (`unexpected-page`): a row that mentions the login address and does not parse or
+  names it other than as the destination; an unknown status, condition type or comparator; a
+  condition without a keyword; two rules to the login address (their actions buttons share a
+  name); a missing or duplicated region.
+
+##### Locators, step-up detectors and the confirmation profile (Proton)
+
+- **Locators** (`ProtonUiLocators`): region "Forward emails", its rows and links, buttons "Add
+  forwarding rule", "More actions for <to>", "Edit conditions", "Add condition", "Save", "Cancel"
+  and "Send confirmation email"; textbox "Forward to"; groups "Condition <n>" with the comboboxes
+  "Condition type" and "Comparator" and the textbox "Keyword"; combobox "Match". Provisional.
+- **Step-up detectors** (provisional): the headings "Enter your password" (`password`, Proton's
+  prompt before sensitive changes), "Two-factor authentication" (`unknown`) and "Unlock your
+  mailbox" (`password`, the second password of two-password mode); `account.proton.me` and
+  `mail.proton.me` with the path prefix `/login`, and the account chooser `account.proton.me/switch`
+  (`sign-in`). Not the whole of
+  `account.proton.me`: the settings live there too. (Part A's sketch had a host-wide detector
+  there, which would have paused on every settings page.)
+- **Origins:** settings `https://account.proton.me` and `https://mail.proton.me`; confirmation
+  origins the same two (provisional).
+- **Confirmation profile** `proton-forwarding-confirmation`, a built-in profile refused as a login
+  sender like the Google and Yahoo ones. Its sender domains are **provisional**: `proton.me`,
+  `protonmail.com` and `protonmail.ch` (exact DKIM-domain match). The live verification samples the
+  invitation and narrows the list. It is safe while provisional for the reason Yahoo's is: a
+  `ForwardingSetupSession` accepts it only while a Proton setup run waits for its invitation.
+
+##### Failure codes and fallbacks (Proton)
+
+`sender-scoped-forwarding-unavailable` with `forwarding-needs-paid-plan` or
+`no-per-sender-forward` (nothing changed; the fallbacks listed); `unexpected-page`;
+`confirmation-timed-out`; `confirmation-not-accepted`; `untrusted-confirmation-link`;
+`scope-violation`; `delivery-probe-failed`, whose hint says that Proton re-sends forwarded mail
+from its own servers and that DKIM survival is not confirmed. **Decision (2026-10-20):** if the
+live verification shows that Proton's forwarded mail fails DKIM at the inbound bridge, Proton
+becomes `sender-scoped-forwarding-unavailable` with the fallbacks, as Outlook would, rather than
+the inbound bridge accepting unsigned mail.
+
+#### Part C implementation notes
+
+> **Status:** ✓ Implemented (M23 part C, 2026-10-20), hermetic.
+
+- **Code.** `crates/ah-credentials/src/forwarding_setup/fastmail.rs` (`FastmailUiPlaybook`,
+  `FastmailUiLocators`, `parse_fastmail_rule`) and `proton.rs` (`ProtonUiPlaybook`,
+  `ProtonUiLocators`, `parse_proton_row`, `proton_sender_condition`); `scope.rs`
+  (`SenderCondition::Unscoped`); `mod.rs` (`UnavailableReason::ForwardingNeedsPaidPlan`);
+  `provider.rs` (models, origins, detectors, the confirmation profile); `runner.rs` (the
+  provider-specific undo hints); `login_sender_profiles.rs` (`proton-forwarding-confirmation`);
+  `crates/ah-cli/src/credentials/email_forwarding_playbook.rs` and `email_forwarding.rs` (the
+  options and refusals); the mocks `crates/ah-cred-test-server/src/webmail/{fastmail,proton}.rs`.
+- **Applied changes.** Fastmail records `redirect-rule-created` per rule, whose undo names Settings
+  → Filters & Rules. Proton records `sender-filter-created` for the rule and
+  `forwarding-address-confirmed` when it is accepted; the undo is deleting the rule (its actions
+  menu), which also restores end-to-end encryption.
+- **Mocks.** The Fastmail-like mock renders the rule list and a one-condition, one-action editor
+  in Fastmail's two documented stages (the condition, "Continue", then the rest); the Proton-like
+  mock renders the rule list, the actions menu, the editor whose "Add condition" re-renders the
+  dialog from the submitted form (a person's typed values survive, as in Proton's editor), the
+  "Send confirmation email" step and the acceptance page. Both refuse an incomplete rule as the
+  real editors do, challenge a save on request and render no `data-*` attributes.
+- **Review (2026-10-21).** Both readers refuse any truncated row, not only one that shows the
+  login address, because a row cut before its recipients could hide a rule to it; the Fastmail
+  playbook follows the documented "Continue" stage; Proton's account chooser (`/switch`) is a
+  sign-in step-up; the CLI prints Proton's encryption consequence before setup proceeds. Operator
+  decisions on the part C questions: (a) keep `--proton-accept-e2ee-off`; (b) never widen an
+  accepted Proton rule, report the gap; (c) Fastmail's per-address forwarding targets are not read
+  yet, because Fastmail documents the page but not its labels, and a hermetic reader would model a
+  guess; the read is an explicit follow-up item of the milestone, after the live verification
+  samples the page.
+
 ## Threat Model and Security Invariants
 
 Serves: CRED-AREQ4, CRED-AREQ8.
@@ -1477,7 +1748,9 @@ convention of [REST-Service/API.md](REST-Service/API.md). Every response carries
   `cursor.com`), and `google-forwarding-confirmation` (`google.com`, Decision 1). They carry no
   subject hint until live samples confirm one. M23 part B adds `yahoo-forwarding-confirmation`
   (provisional `yahoo.com`, `yahoo-inc.com`; see
-  [Yahoo Mail playbook](#yahoo-mail-playbook-part-b)). A deployment may add
+  [Yahoo Mail playbook](#yahoo-mail-playbook-part-b)), and M23 part C
+  `proton-forwarding-confirmation` (provisional `proton.me`, `protonmail.com`, `protonmail.ch`;
+  see [Proton Mail playbook](#proton-mail-playbook-part-c)). A deployment may add
   profiles in configuration: `[[inbound-email.login-sender-profiles]]` with `name`,
   `sender-domains` and an optional `subject-contains`. Built-in names cannot be redefined, and the
   list is empty by default. M7 uses a deployment-defined `acceptance` profile for its DKIM-signed

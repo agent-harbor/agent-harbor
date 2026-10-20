@@ -89,6 +89,11 @@ pub enum SenderCondition {
     Contains(String),
     /// An exact sender address (Graph `fromAddresses`, Outlook "From").
     Address(String),
+    /// Part C: a condition that admits mail whatever its sender, joined to a
+    /// rule's sender condition by "any of" (Fastmail's and Proton's "match
+    /// any"), or a sender operator that is no scope (a negation, "begins
+    /// with", …). Never scoped; the text describes it for the report.
+    Unscoped(String),
 }
 
 impl SenderCondition {
@@ -113,6 +118,7 @@ impl SenderCondition {
                     None => false,
                 }
             }
+            Self::Unscoped(_) => false,
         }
     }
 }
@@ -186,6 +192,16 @@ impl ForwardingFilter {
                         SenderCondition::Address(v) | SenderCondition::Criterion(v) => {
                             Some(v.as_str())
                         }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "or",
+                self.sender
+                    .iter()
+                    .filter_map(|c| match c {
+                        SenderCondition::Unscoped(v) => Some(v.as_str()),
                         _ => None,
                     })
                     .collect::<Vec<_>>(),

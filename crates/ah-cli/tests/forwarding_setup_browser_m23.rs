@@ -3,11 +3,12 @@
 
 #![cfg(target_os = "linux")]
 
-//! Credential-Automation M23 (CM5 parts A2 and B): the production
+//! Credential-Automation M23 (CM5 parts A2, B and C): the production
 //! visible-window browser backend, end to end
 //! (`specs/Email-Login-Link-Forwarding.md` § 4, "Visible-window browser
-//! backend", "Testing the browser backend" and, for part B, the Outlook and
-//! Yahoo playbooks and "Visible-window hardening").
+//! backend", "Testing the browser backend", for part B the Outlook and Yahoo
+//! playbooks and "Visible-window hardening", and for part C the Fastmail and
+//! Proton Mail playbooks).
 //!
 //! The real `ElectronSetupBrowser` — the Electron automation host launching
 //! a headed real Chromium over Playwright's debugging pipe, with a
@@ -45,6 +46,9 @@
 //!   seam (a person would drag it there or unplug a monitor), and a browser
 //!   made headless by its wrapper is a `google-chrome` script first on `PATH`
 //!   that appends `--headless=new`, as a distribution wrapper's flags would.
+//! * **Part C**: the Fastmail-like and Proton-like mocks stand in for Fastmail
+//!   and Proton for the same reasons; Proton's invitation goes through the
+//!   same signed inbound message API as Gmail's confirmation.
 //!
 //! When the browser stack (the built Electron automation host or a
 //! Chromium-family browser) is missing, the test reports a skip through the
@@ -1145,4 +1149,270 @@ fn test_real_browser_backend_repairs_offscreen_and_refuses_headless() {
     );
     assert!(message.contains("runs headless"), "{message}");
     drop(mock);
+}
+
+// ===========================================================================
+// CM5 part C
+// ===========================================================================
+
+use ah_cred_test_server::webmail::fastmail::{FastmailCondition, FastmailStepUp, serve_fastmail};
+use ah_cred_test_server::webmail::proton::{
+    ProtonCondition, ProtonConfig, ProtonRuleStatus, ProtonStepUp, serve_proton,
+};
+use ah_credentials::forwarding_setup::{FastmailUiPlaybook, ProtonUiPlaybook};
+
+/// The person at the window, for a part C mock: sign in, or pass the
+/// password prompt.
+fn completer<M: Send + Sync + 'static>(
+    mock: &Arc<M>,
+    sign_in: fn(&M),
+    step_up: fn(&M),
+) -> Complete {
+    let mock = Arc::clone(mock);
+    Arc::new(move |kind| match kind {
+        StepUpKind::SignIn => sign_in(&mock),
+        _ => step_up(&mock),
+    })
+}
+
+/// CM5 part C verification: the Fastmail playbook in the real window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_real_browser_backend_drives_mock_fastmail_end_to_end() -> anyhow::Result<()> {
+    if let Some(reason) = missing_browser_stack() {
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new("forwarding-setup-browser-fastmail-m23");
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "fastmail-setup-user")],
+        )))
+        .await,
+    );
+    let account = "fastmail-in-a-window";
+    let address = server.api_key(KEY).setup_address(account).await;
+    let mock = Arc::new(
+        serve_fastmail(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("mock fastmail"),
+    );
+    mock.sign_out();
+    mock.set_step_up(FastmailStepUp::OnSaveRule);
+    let browser = open_window_at(
+        MailProvider::Fastmail,
+        &mock.base,
+        FastmailUiPlaybook::rules_url,
+    )
+    .await;
+    assert!(browser.evidence().is_visible(), "{:?}", browser.evidence());
+    let client =
+        LoginMailboxClient::new(&server.base, ServerAuth::ApiKey(KEY.to_string())).expect("client");
+    let channel = RestLoginMailChannel::new(client, account);
+    let (outcome, events) = run_in_window(
+        &FastmailUiPlaybook::new(),
+        &browser,
+        &channel,
+        completer(&mock, |m| m.complete_sign_in(), |m| m.complete_step_up()),
+        &address,
+        &mock.base,
+    )
+    .await;
+    let report = outcome.unwrap_or_else(|failure| {
+        panic!(
+            "{}; transcript {:?}; events {events:?}",
+            failure.summary(),
+            transcript(&failure.transcript)
+        )
+    });
+    let steps = transcript(&report.transcript);
+    log.record(format!("fastmail: {steps:?}; events {events:?}"));
+    assert_eq!(
+        steps,
+        [
+            "observe:step-up:step-up-cleared:sign-in",
+            "create-copy-rule:step-up:step-up-cleared:password",
+            "create-copy-rule:browser:done",
+            "verify-scope:verify:done",
+        ]
+    );
+    assert_eq!(report.applied, [AppliedChange::RedirectRuleCreated]);
+    assert!(!report.scope.global_forwarding_checked);
+    let rules = mock.rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].name, "Agent Harbor login mail");
+    assert_eq!(
+        rules[0].conditions,
+        [FastmailCondition::new(
+            "From",
+            "contains",
+            "@mail.anthropic.com"
+        )]
+    );
+    assert_eq!(rules[0].copy_to, [address.to_ascii_lowercase()]);
+    let closed = browser.close().await;
+    assert!(
+        closed.cleanup_warning.is_none(),
+        "{:?}",
+        closed.cleanup_warning
+    );
+    Ok(())
+}
+
+/// CM5 part C verification: the Proton Mail playbook in the real window, a
+/// free plan (the refusal) and a paid one (the rule, its invitation through
+/// the real inbound message API, the gate).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_real_browser_backend_drives_mock_proton_end_to_end() -> anyhow::Result<()> {
+    if let Some(reason) = missing_browser_stack() {
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new("forwarding-setup-browser-proton-m23");
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "proton-setup-user")],
+        )))
+        .await,
+    );
+    let client = || {
+        LoginMailboxClient::new(&server.base, ServerAuth::ApiKey(KEY.to_string())).expect("client")
+    };
+
+    // --- Leg 1: a free plan: the refusal, nothing changed.
+    let account = "proton-free";
+    let address = server.api_key(KEY).setup_address(account).await;
+    let mock = Arc::new(
+        serve_proton(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            ProtonConfig {
+                paid: false,
+                ..ProtonConfig::default()
+            },
+        )
+        .await
+        .expect("mock proton"),
+    );
+    let browser = open_window_at(
+        MailProvider::ProtonMail,
+        &mock.base,
+        ProtonUiPlaybook::forwarding_url,
+    )
+    .await;
+    let channel = RestLoginMailChannel::new(client(), account);
+    let (outcome, events) = run_in_window(
+        &ProtonUiPlaybook::new(),
+        &browser,
+        &channel,
+        completer(&mock, |m| m.complete_sign_in(), |m| m.complete_step_up()),
+        &address,
+        &mock.base,
+    )
+    .await;
+    let failure = outcome.expect_err("free plan");
+    log.record(format!(
+        "proton leg 1: {}; {:?}; events {events:?}",
+        failure.summary(),
+        transcript(&failure.transcript)
+    ));
+    assert_eq!(
+        failure.error,
+        PlaybookError::SenderScopedForwardingUnavailable {
+            reason: UnavailableReason::ForwardingNeedsPaidPlan
+        }
+    );
+    assert!(failure.applied.is_empty() && mock.rules().is_empty());
+    assert_eq!(failure.fallbacks, Fallback::ALL);
+    let _ = browser.close().await;
+
+    // --- Leg 2: a paid plan: sign-in, the password prompt before saving,
+    // the rule, the invitation through the real inbound message API.
+    let account = "proton-paid";
+    let address = server.api_key(KEY).setup_address(account).await;
+    let mock = Arc::new(
+        serve_proton(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            ProtonConfig::default(),
+        )
+        .await
+        .expect("mock proton"),
+    );
+    mock.sign_out();
+    mock.set_step_up(ProtonStepUp::OnSave);
+    let (relayed, _relay) = relay_outbox(mock.take_outbox(), Arc::clone(&server), address.clone());
+    let browser = open_window_at(
+        MailProvider::ProtonMail,
+        &mock.base,
+        ProtonUiPlaybook::forwarding_url,
+    )
+    .await;
+    assert!(browser.evidence().is_visible(), "{:?}", browser.evidence());
+    let channel = RestLoginMailChannel::new(client(), account);
+    let (outcome, events) = run_in_window(
+        &ProtonUiPlaybook::new(),
+        &browser,
+        &channel,
+        completer(&mock, |m| m.complete_sign_in(), |m| m.complete_step_up()),
+        &address,
+        &mock.base,
+    )
+    .await;
+    let report = outcome.unwrap_or_else(|failure| {
+        panic!(
+            "{}; transcript {:?}; events {events:?}",
+            failure.summary(),
+            transcript(&failure.transcript)
+        )
+    });
+    let steps = transcript(&report.transcript);
+    log.record(format!(
+        "proton leg 2: {steps:?}; relayed {:?}; events {events:?}",
+        relayed.lock().unwrap()
+    ));
+    assert_eq!(
+        steps,
+        [
+            "observe:step-up:step-up-cleared:sign-in",
+            "check-forwarding:browser:done",
+            "create-forwarding-rule:step-up:step-up-cleared:password",
+            "create-forwarding-rule:browser:done",
+            "await-confirmation:await-confirmation:done",
+            "verify-scope:verify:done",
+        ]
+    );
+    assert_eq!(
+        report.applied,
+        [
+            AppliedChange::SenderFilterCreated,
+            AppliedChange::ForwardingAddressConfirmed
+        ]
+    );
+    let rules = mock.rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].to, address.to_ascii_lowercase());
+    assert_eq!(
+        rules[0].conditions,
+        [ProtonCondition::new(
+            "the sender",
+            "contains",
+            "@mail.anthropic.com"
+        )]
+    );
+    assert_eq!(rules[0].status, ProtonRuleStatus::Active);
+    assert_eq!(
+        relayed.lock().unwrap().first().cloned(),
+        Some((
+            OutboundKind::ForwardingConfirmation,
+            "delivered".to_string()
+        )),
+        "the invitation went through the real inbound message API"
+    );
+    let closed = browser.close().await;
+    assert!(
+        closed.cleanup_warning.is_none(),
+        "{:?}",
+        closed.cleanup_warning
+    );
+    Ok(())
 }

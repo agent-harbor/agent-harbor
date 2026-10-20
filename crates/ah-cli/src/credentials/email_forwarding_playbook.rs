@@ -8,7 +8,11 @@
 //! Part B adds `--provider outlook` (`--microsoft-account personal|work`;
 //! Outlook on the web, or Microsoft Graph with `--graph-access-token-file` or
 //! `--graph-device-code --graph-client-id`) and `--provider yahoo` (browser
-//! only; mostly the refusal with the fallbacks).
+//! only; mostly the refusal with the fallbacks). Part C adds `--provider
+//! fastmail` and `--provider proton` (browser only: neither publishes a
+//! settings API that reaches rules; Proton needs `--proton-accept-e2ee-off`,
+//! because forwarding outside Proton turns off its end-to-end encryption for
+//! the forwarded address).
 //!
 //! [`plan_playbook`] validates every option **before** the login mailbox is
 //! created, so a request that cannot run leaves nothing behind. For
@@ -33,11 +37,11 @@ use std::time::Duration;
 use ah_credentials::LoginMailChannel;
 use ah_credentials::forwarding_setup::gmail_api::{SCOPE_SETTINGS_BASIC, SCOPE_SETTINGS_SHARING};
 use ah_credentials::forwarding_setup::{
-    DeviceCodeSignIn, GmailApi, GmailApiPlaybook, GmailUiPlaybook, GraphApiPlaybook, GraphRules,
-    GraphToken, MailProvider, MicrosoftAccount, OperatorPrompter, OutlookUiPlaybook, Playbook,
-    PlaybookError, PlaybookRunner, PlaybookTarget, RunnerConfig, ServiceAccountKey, SetupBrowser,
-    SetupCancel, SetupFailure, SetupReport, SetupRequest, StepOutcome, StepUpPrompt,
-    VisibilityEvidence, YahooUiPlaybook,
+    DeviceCodeSignIn, FastmailUiPlaybook, GmailApi, GmailApiPlaybook, GmailUiPlaybook,
+    GraphApiPlaybook, GraphRules, GraphToken, MailProvider, MicrosoftAccount, OperatorPrompter,
+    OutlookUiPlaybook, Playbook, PlaybookError, PlaybookRunner, PlaybookTarget, ProtonUiPlaybook,
+    RunnerConfig, ServiceAccountKey, SetupBrowser, SetupCancel, SetupFailure, SetupReport,
+    SetupRequest, StepOutcome, StepUpPrompt, VisibilityEvidence, YahooUiPlaybook,
 };
 use ah_credentials::login_sender_profiles::{
     LoginSenderProfiles, is_forwarding_confirmation_profile,
@@ -135,6 +139,9 @@ pub struct PlaybookOptions {
     pub graph_device_code: bool,
     /// `--graph-client-id` (part B).
     pub graph_client_id: Option<String>,
+    /// `--proton-accept-e2ee-off` (part C): the operator accepts that Proton
+    /// turns off end-to-end encryption for the forwarded address.
+    pub proton_accept_e2ee_off: bool,
     /// `--step-up-timeout-seconds`.
     pub step_up_timeout_seconds: Option<u64>,
 }
@@ -148,6 +155,7 @@ impl PlaybookOptions {
             || self.browser_profile.is_some()
             || self.api_options_given()
             || self.microsoft_account.is_some()
+            || self.proton_accept_e2ee_off
             || self.step_up_timeout_seconds.is_some()
     }
 
@@ -228,7 +236,21 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
         .ok_or_else(|| anyhow!("--mode playbook needs --provider"))?
         .provider();
     if !provider.playbook_implemented() {
-        bail!("the playbook for {provider} is not implemented yet (CM5 part C); use --mode manual");
+        bail!("the playbook for {provider} is not implemented yet; use --mode manual");
+    }
+    // Part C: forwarding a Proton address outside Proton turns off its
+    // end-to-end encryption (spec § 4, "Proton Mail playbook"); the operator
+    // accepts that explicitly, and no other provider takes the flag.
+    match (provider, options.proton_accept_e2ee_off) {
+        (MailProvider::ProtonMail, false) => bail!(
+            "--provider proton needs --proton-accept-e2ee-off: Proton turns off end-to-end \
+             encryption for mail to and from the address it forwards from while a rule forwards \
+             it outside Proton (https://proton.me/support/email-forwarding)"
+        ),
+        (_, true) if provider != MailProvider::ProtonMail => {
+            bail!("--proton-accept-e2ee-off applies to --provider proton only")
+        }
+        _ => {}
     }
     // Part B: the Microsoft account kind belongs to Outlook, and Outlook
     // needs it; the Graph options belong to Outlook, the Gmail ones to
@@ -298,7 +320,15 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
                     "--provider yahoo has no --via api: Yahoo publishes no mail-settings API; use \
                      --via browser"
                 ),
-                other => bail!("the playbook for {other} is not implemented yet"),
+                MailProvider::Fastmail => bail!(
+                    "--provider fastmail has no --via api: Fastmail's API tokens reach JMAP mail, \
+                     submission, contacts, vacation responses and masked email, but no rules or \
+                     Sieve scripts (https://www.fastmail.com/dev/); use --via browser"
+                ),
+                MailProvider::ProtonMail => bail!(
+                    "--provider proton has no --via api: Proton publishes no settings API; use \
+                     --via browser"
+                ),
             })
         }
     };
@@ -371,6 +401,22 @@ fn graph_credentials(options: &PlaybookOptions) -> Result<ApiCredentials> {
     }
 }
 
+/// What the operator is told on stderr before setup changes anything, once
+/// the options are valid: for Proton, the consequence the operator accepted
+/// with `--proton-accept-e2ee-off` (spec § 4, "Proton Mail playbook (part
+/// C)", "Decision: the operator accepts the encryption change"). `None` for
+/// every other provider.
+pub fn pre_setup_notice(plan: &PlaybookPlan) -> Option<String> {
+    (plan.provider == MailProvider::ProtonMail).then(|| {
+        format!(
+            "With --proton-accept-e2ee-off you accept this before anything changes: {} Setup \
+             now creates a forwarding rule that sends only the sender profiles' login mail \
+             to the Agent Harbor login address.",
+            ah_credentials::forwarding_setup::proton::PROTON_ENCRYPTION_NOTE
+        )
+    })
+}
+
 /// The page the setup window opens on for `plan` under `target`.
 pub fn start_url(plan: &PlaybookPlan, target: &PlaybookTarget) -> String {
     match plan.provider {
@@ -379,7 +425,11 @@ pub fn start_url(plan: &PlaybookPlan, target: &PlaybookTarget) -> String {
             plan.microsoft_account.unwrap_or(MicrosoftAccount::Personal),
         ),
         MailProvider::YahooMail => YahooUiPlaybook::start_url(target),
-        _ => GmailUiPlaybook::fwdandpop_url(target),
+        MailProvider::Fastmail => FastmailUiPlaybook::rules_url(target),
+        MailProvider::ProtonMail => ProtonUiPlaybook::forwarding_url(target),
+        MailProvider::ConsumerGmail | MailProvider::GoogleWorkspace => {
+            GmailUiPlaybook::fwdandpop_url(target)
+        }
     }
 }
 
@@ -502,6 +552,8 @@ pub async fn run_playbook(
                     plan.microsoft_account.unwrap_or(MicrosoftAccount::Personal),
                 )),
                 MailProvider::YahooMail => Box::new(YahooUiPlaybook::new()),
+                MailProvider::Fastmail => Box::new(FastmailUiPlaybook::new()),
+                MailProvider::ProtonMail => Box::new(ProtonUiPlaybook::new()),
                 other => match GmailUiPlaybook::new(other) {
                     Ok(playbook) => Box::new(playbook),
                     Err(error) => return failed_before_start(error.into()),
@@ -935,10 +987,6 @@ mod tests {
 
     #[test]
     fn requests_that_cannot_run_are_refused_before_anything_is_created() {
-        for provider in [ProviderArg::Fastmail, ProviderArg::Proton] {
-            let error = plan_playbook(&options(provider, ViaArg::Api)).unwrap_err().to_string();
-            assert!(error.contains("not implemented yet"), "{error}");
-        }
         // The settings-UI path is planned (part A2), in a throw-away profile
         // unless --browser-profile names one.
         let plan = plan_playbook(&options(ProviderArg::Gmail, ViaArg::Browser)).expect("browser");
@@ -985,6 +1033,7 @@ mod tests {
         for confirmation in [
             "google-forwarding-confirmation",
             "yahoo-forwarding-confirmation",
+            "proton-forwarding-confirmation",
         ] {
             gmail.sender_profiles = vec![confirmation.into()];
             let error = plan_playbook(&gmail).unwrap_err().to_string();
@@ -1138,6 +1187,101 @@ mod tests {
             },
             "--via browser only",
         );
+    }
+
+    /// CM5 part C (spec § 4, "Playbook CLI"): the Fastmail and Proton
+    /// refusals, all before anything is created, and the plans that run.
+    #[test]
+    fn part_c_options_are_refused_before_anything_is_created() {
+        let refused = |options: PlaybookOptions, needle: &str| {
+            let error = plan_playbook(&options).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains(needle), "{needle:?} in {error}");
+        };
+        let proton = |via: ViaArg| PlaybookOptions {
+            proton_accept_e2ee_off: true,
+            ..options(ProviderArg::Proton, via)
+        };
+        // Neither provider has an API path that reaches rules.
+        refused(
+            options(ProviderArg::Fastmail, ViaArg::Api),
+            "no rules or Sieve",
+        );
+        refused(proton(ViaArg::Api), "no settings API");
+        // Proton needs the encryption acknowledgement, which nothing else
+        // takes.
+        refused(
+            options(ProviderArg::Proton, ViaArg::Browser),
+            "--proton-accept-e2ee-off",
+        );
+        for other in [
+            ProviderArg::Fastmail,
+            ProviderArg::Gmail,
+            ProviderArg::Yahoo,
+        ] {
+            refused(
+                PlaybookOptions {
+                    proton_accept_e2ee_off: true,
+                    ..options(other, ViaArg::Browser)
+                },
+                "--provider proton only",
+            );
+        }
+        assert!(
+            PlaybookOptions {
+                proton_accept_e2ee_off: true,
+                ..PlaybookOptions::default()
+            }
+            .any(),
+            "the flag needs --mode playbook"
+        );
+        // The Graph and Gmail options stay with their providers.
+        refused(
+            PlaybookOptions {
+                graph_device_code: true,
+                ..options(ProviderArg::Fastmail, ViaArg::Browser)
+            },
+            "--provider outlook only",
+        );
+        refused(
+            PlaybookOptions {
+                microsoft_account: Some(MicrosoftAccountArg::Personal),
+                ..proton(ViaArg::Browser)
+            },
+            "--provider outlook only",
+        );
+        refused(
+            PlaybookOptions {
+                gmail_access_token_file: Some(PathBuf::from("/nonexistent/token")),
+                ..proton(ViaArg::Browser)
+            },
+            "--via api",
+        );
+        // The browser plans open on each provider's settings page.
+        let fastmail = plan_playbook(&options(ProviderArg::Fastmail, ViaArg::Browser))
+            .expect("fastmail browser");
+        assert_eq!(fastmail.provider, MailProvider::Fastmail);
+        assert_eq!(
+            start_url(&fastmail, &PlaybookTarget::Production),
+            "https://app.fastmail.com/settings/filters"
+        );
+        let proton_plan = plan_playbook(&proton(ViaArg::Browser)).expect("proton browser");
+        assert_eq!(
+            start_url(&proton_plan, &PlaybookTarget::Production),
+            "https://account.proton.me/u/0/mail/auto-reply"
+        );
+        assert!(matches!(
+            proton_plan.access,
+            PlaybookAccess::Browser { profile: None }
+        ));
+        // Review decision 1: the CLI explains the encryption consequence
+        // before anything changes, for Proton only.
+        let notice = pre_setup_notice(&proton_plan).expect("a Proton notice");
+        assert!(
+            notice.contains("turns off end-to-end encryption")
+                && notice.contains("turns it back on"),
+            "{notice}"
+        );
+        assert!(pre_setup_notice(&fastmail).is_none());
     }
 
     /// The login mailbox stand-in (module header).

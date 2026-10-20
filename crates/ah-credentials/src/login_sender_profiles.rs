@@ -9,15 +9,16 @@
 //! cannot widen what a login mailbox accepts. The built-in profiles come from
 //! the spec's "Per-Provider Login Email Survey":
 //!
-//! | Profile                          | Authenticated sender domains |
-//! | -------------------------------- | ---------------------------- |
-//! | `claude`                         | `mail.anthropic.com`         |
-//! | `openai`                         | `tm.openai.com`, `openai.com`|
-//! | `cursor`                         | `cursor.sh`, `cursor.com`    |
-//! | `google-forwarding-confirmation` | `google.com`                 |
-//! | `yahoo-forwarding-confirmation`  | `yahoo.com`, `yahoo-inc.com` |
+//! | Profile                          | Authenticated sender domains                   |
+//! | -------------------------------- | ---------------------------------------------- |
+//! | `claude`                         | `mail.anthropic.com`                           |
+//! | `openai`                         | `tm.openai.com`, `openai.com`                  |
+//! | `cursor`                         | `cursor.sh`, `cursor.com`                      |
+//! | `google-forwarding-confirmation` | `google.com`                                   |
+//! | `yahoo-forwarding-confirmation`  | `yahoo.com`, `yahoo-inc.com`                   |
+//! | `proton-forwarding-confirmation` | `proton.me`, `protonmail.com`, `protonmail.ch` |
 //!
-//! None carries a subject hint until live samples confirm one. The last two
+//! None carries a subject hint until live samples confirm one. The last three
 //! are **forwarding-confirmation** profiles
 //! ([`is_forwarding_confirmation_profile`]): the mail a provider sends to a new
 //! forwarding destination before anything is forwarded there. Gmail's (the
@@ -29,6 +30,11 @@
 //! mail and narrows it. It is safe while provisional, because a
 //! `ForwardingSetupSession` only accepts it while a Yahoo setup run waits for
 //! its confirmation, and the CLI refuses it as a login sender.
+//! Proton Mail's (M23 part C) is provisional for the same reason: Proton
+//! documents that the destination of a forwarding rule is mailed an invitation
+//! to accept (<https://proton.me/support/email-forwarding>), but not who sends
+//! it or with which DKIM domain, so the list names Proton's own mail domains
+//! until the live verification samples it.
 //!
 //! A deployment may add profiles (`[[inbound-email.login-sender-profiles]]`).
 //! [`LoginSenderProfiles::with_deployment_profiles`] validates them: a name is
@@ -52,12 +58,13 @@ pub struct LoginSenderProfile {
 }
 
 /// The built-in profile names, in the order they are listed.
-pub const BUILT_IN_PROFILE_NAMES: [&str; 5] = [
+pub const BUILT_IN_PROFILE_NAMES: [&str; 6] = [
     "claude",
     "openai",
     "cursor",
     GOOGLE_FORWARDING_CONFIRMATION_PROFILE,
     YAHOO_FORWARDING_CONFIRMATION_PROFILE,
+    PROTON_FORWARDING_CONFIRMATION_PROFILE,
 ];
 
 /// The built-in profile for Gmail's forwarding confirmation.
@@ -67,11 +74,16 @@ pub const GOOGLE_FORWARDING_CONFIRMATION_PROFILE: &str = "google-forwarding-conf
 /// provisional sender domains, module documentation).
 pub const YAHOO_FORWARDING_CONFIRMATION_PROFILE: &str = "yahoo-forwarding-confirmation";
 
+/// The built-in profile for Proton Mail's forwarding invitation (M23 part C;
+/// provisional sender domains, module documentation).
+pub const PROTON_FORWARDING_CONFIRMATION_PROFILE: &str = "proton-forwarding-confirmation";
+
 /// The forwarding-confirmation profiles: what a `ForwardingSetupSession` may
 /// open with, and what is never a login sender.
-pub const FORWARDING_CONFIRMATION_PROFILE_NAMES: [&str; 2] = [
+pub const FORWARDING_CONFIRMATION_PROFILE_NAMES: [&str; 3] = [
     GOOGLE_FORWARDING_CONFIRMATION_PROFILE,
     YAHOO_FORWARDING_CONFIRMATION_PROFILE,
+    PROTON_FORWARDING_CONFIRMATION_PROFILE,
 ];
 
 /// Whether `name` is a forwarding-confirmation profile (never a login
@@ -110,6 +122,12 @@ pub fn built_in_profiles() -> Vec<LoginSenderProfile> {
         built_in(
             YAHOO_FORWARDING_CONFIRMATION_PROFILE,
             &["yahoo.com", "yahoo-inc.com"],
+        ),
+        // Provisional (module documentation): narrowed by the live
+        // verification of M23 part C.
+        built_in(
+            PROTON_FORWARDING_CONFIRMATION_PROFILE,
+            &["proton.me", "protonmail.com", "protonmail.ch"],
         ),
     ]
 }
@@ -302,6 +320,16 @@ mod tests {
                 .get(YAHOO_FORWARDING_CONFIRMATION_PROFILE)
                 .map(|p| p.sender_domains.clone()),
             Some(vec!["yahoo.com".to_string(), "yahoo-inc.com".to_string()])
+        );
+        assert_eq!(
+            profiles
+                .get(PROTON_FORWARDING_CONFIRMATION_PROFILE)
+                .map(|p| p.sender_domains.clone()),
+            Some(vec![
+                "proton.me".to_string(),
+                "protonmail.com".to_string(),
+                "protonmail.ch".to_string()
+            ])
         );
         assert!(profiles.iter().all(|p| p.built_in && p.subject_contains.is_none()));
         assert_eq!(profiles.iter().count(), BUILT_IN_PROFILE_NAMES.len());

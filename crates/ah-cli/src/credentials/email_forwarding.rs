@@ -50,7 +50,7 @@ use uuid::Uuid;
 
 use super::email_forwarding_playbook::{
     MicrosoftAccountArg, PlaybookOptions, ProviderArg, ViaArg, finish_setup_window,
-    open_setup_window, plan_playbook, run_playbook, setup_document,
+    open_setup_window, plan_playbook, pre_setup_notice, run_playbook, setup_document,
 };
 use crate::config::ConfigResult;
 use crate::login::session::SessionStore;
@@ -505,6 +505,11 @@ pub enum EmailForwardingCommands {
         /// your Entra app registration that allows public client flows.
         #[arg(long)]
         graph_client_id: Option<String>,
+        /// `--provider proton` (required): accept that Proton turns off
+        /// end-to-end encryption for mail to and from the forwarded address
+        /// while it forwards outside Proton.
+        #[arg(long)]
+        proton_accept_e2ee_off: bool,
         /// How long to wait for you at a step-up prompt (30-3600 seconds).
         #[arg(long)]
         step_up_timeout_seconds: Option<u64>,
@@ -545,8 +550,8 @@ pub enum EmailForwardingCommands {
         /// Account name.
         account: String,
         /// The sender profile (`claude`, `openai`, `cursor`,
-        /// `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`, or
-        /// one the server defines).
+        /// `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`,
+        /// `proton-forwarding-confirmation`, or one the server defines).
         #[arg(long)]
         profile: String,
         /// How long to wait (default: the pending login's window).
@@ -672,6 +677,7 @@ pub async fn run_email_forwarding(
             graph_access_token_file,
             graph_device_code,
             graph_client_id,
+            proton_accept_e2ee_off,
             step_up_timeout_seconds,
             slug,
             server,
@@ -688,6 +694,7 @@ pub async fn run_email_forwarding(
                 graph_access_token_file,
                 graph_device_code,
                 graph_client_id,
+                proton_accept_e2ee_off,
                 step_up_timeout_seconds,
             };
             // Validate everything before the mailbox exists, so a request
@@ -703,6 +710,11 @@ pub async fn run_email_forwarding(
                     other.to_possible_value().map(|v| v.get_name().to_string()).unwrap_or_default()
                 ),
             };
+            // The consequence the operator accepted (Proton's encryption),
+            // on stderr before the window opens or anything is created.
+            if let Some(notice) = plan.as_ref().and_then(pre_setup_notice) {
+                eprintln!("{notice}");
+            }
             let (registry, local) = local_account(credentials_config, &account).await?;
             let client = resolve_client(server.as_deref(), config, credentials_config)?;
             // `--via browser`: the browser preflight and the visible setup

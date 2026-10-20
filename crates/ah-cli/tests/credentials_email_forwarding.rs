@@ -286,13 +286,15 @@ async fn test_email_forwarding_cli_setup_receive_revoke() {
         .await;
     assert!(!auto.status.success());
     assert!(stderr(&auto).contains("not implemented yet (CM5)"));
-    // M23 CM5 parts A, A2 and B: a playbook request that cannot run is refused
-    // before the mailbox exists (the `setup` below would otherwise get 409): a
-    // provider of part C, Outlook without --microsoft-account, and the
-    // settings-UI path (`--via browser`, the default) without a display the
-    // operator can see, which its preflight refuses before any window opens.
+    // M23 CM5 parts A, A2, B and C: a playbook request that cannot run is
+    // refused before the mailbox exists (the `setup` below would otherwise get
+    // 409): Proton without --proton-accept-e2ee-off (part C), Outlook without
+    // --microsoft-account, and the settings-UI path (`--via browser`, the
+    // default) without a display the operator can see, which its preflight
+    // refuses before any window opens (Fastmail, part C, as the others).
     for (provider, expected) in [
-        ("fastmail", "not implemented yet"),
+        ("proton", "--proton-accept-e2ee-off"),
+        ("fastmail", "no display the operator can see"),
         ("outlook", "--microsoft-account"),
         ("yahoo", "no display the operator can see"),
         ("gmail", "no display the operator can see"),

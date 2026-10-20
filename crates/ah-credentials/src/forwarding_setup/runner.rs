@@ -124,7 +124,8 @@ pub enum AppliedChange {
     GlobalForwardingDisabled,
     /// The sender-scoped filter was created.
     SenderFilterCreated,
-    /// Part B: the sender-scoped redirect rule was created (Outlook).
+    /// Part B: the sender-scoped redirect rule was created (Outlook; part C:
+    /// a Fastmail "Send a copy to" rule).
     RedirectRuleCreated,
 }
 
@@ -151,8 +152,20 @@ impl AppliedChange {
                 "nothing to undo: global forwarding in {provider} pointed at the Agent Harbor \
                  address and is now off"
             ),
+            // Part C: Proton's filter is a forwarding rule, whose Delete also
+            // removes the registered destination.
+            Self::SenderFilterCreated if provider == MailProvider::ProtonMail => format!(
+                "delete the forwarding rule to the Agent Harbor login address in {provider} \
+                 (Settings → All settings → Forward and auto-reply → Forward emails; the rule's \
+                 actions → Delete)"
+            ),
             Self::SenderFilterCreated => format!(
                 "delete the filter that forwards to the Agent Harbor login address in {provider}"
+            ),
+            // Part C: Fastmail's "Send a copy to" rules are redirects too.
+            Self::RedirectRuleCreated if provider == MailProvider::Fastmail => format!(
+                "delete each rule \"Agent Harbor login mail\" in {provider} (Settings → Filters & \
+                 Rules)"
             ),
             Self::RedirectRuleCreated => format!(
                 "delete the rule \"Agent Harbor login mail\" in {provider} (Settings → Mail → \

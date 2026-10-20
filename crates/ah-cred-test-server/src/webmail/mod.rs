@@ -59,9 +59,12 @@
 //! The part B providers have their own mocks in the submodules, built from
 //! the same page helpers: [`outlook`] (Outlook on the web, Microsoft Graph
 //! and the device-code sign-in) and [`yahoo`] (Yahoo Mail's settings and
-//! filter editor).
+//! filter editor); the part C providers too: [`fastmail`] (Fastmail's Filters
+//! & Rules) and [`proton`] (Proton Mail's Forward and auto-reply settings).
 
+pub mod fastmail;
 pub mod outlook;
+pub mod proton;
 pub mod yahoo;
 
 use std::net::SocketAddr;

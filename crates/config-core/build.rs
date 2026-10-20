@@ -386,8 +386,9 @@ mod schema {
         /// A dedicated catch-all mailbox the server polls over IMAP (self-hosted).
         pub imap: Option<InboundEmailImap>,
         /// Deployment-defined login sender profiles, added to the built-in
-        /// `claude`, `openai`, `cursor`, `google-forwarding-confirmation` and
-        /// `yahoo-forwarding-confirmation` (which cannot be redefined);
+        /// `claude`, `openai`, `cursor`, `google-forwarding-confirmation`,
+        /// `yahoo-forwarding-confirmation` and `proton-forwarding-confirmation`
+        /// (which cannot be redefined);
         /// default none.
         pub login_sender_profiles: Option<Vec<InboundEmailLoginSenderProfile>>,
         /// How many login mailboxes one user may set up (1 to 1000); default 50.

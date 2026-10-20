@@ -26,18 +26,24 @@
 //!   playbooks (settings UI and Gmail API);
 //! * [`outlook`] and [`graph_api`] — the Outlook / Microsoft 365 playbooks
 //!   (Outlook on the web and Microsoft Graph; part B);
-//! * [`yahoo`] — the Yahoo Mail playbook, mostly the honest refusal (part B).
+//! * [`yahoo`] — the Yahoo Mail playbook, mostly the honest refusal (part B);
+//! * [`fastmail`] — the Fastmail playbook (a "Send a copy to" rule per sender
+//!   domain; part C);
+//! * [`proton`] — the Proton Mail playbook (a forwarding rule with sender
+//!   conditions, confirmed by the destination; part C).
 //!
 //! Nothing here logs the inbound address, a confirmation link or code, or a
 //! token.
 
 pub mod browser;
 pub mod dom;
+pub mod fastmail;
 pub mod gmail;
 pub mod gmail_api;
 pub mod graph_api;
 pub mod html;
 pub mod outlook;
+pub mod proton;
 pub mod provider;
 pub mod runner;
 pub mod scope;
@@ -50,6 +56,7 @@ pub use browser::{
     BrowserError, ElementInfo, ElementOption, MAX_QUERY_ELEMENTS, PageSnapshot, SetupBrowser,
     VisibilityEvidence, WindowBounds, WindowPlacement,
 };
+pub use fastmail::{FastmailUiLocators, FastmailUiPlaybook, parse_fastmail_rule};
 pub use gmail::{GmailUiLocators, GmailUiPlaybook, parse_gmail_filter_row};
 pub use gmail_api::{GmailApi, GmailApiPlaybook, ServiceAccountKey};
 pub use graph_api::{
@@ -57,6 +64,7 @@ pub use graph_api::{
 };
 pub use html::Locator;
 pub use outlook::{OutlookUiLocators, OutlookUiPlaybook, parse_outlook_rule};
+pub use proton::{ProtonUiLocators, ProtonUiPlaybook, parse_proton_row};
 pub use provider::MailProvider;
 pub use runner::{
     AppliedChange, DeliveryProbe, Fallback, Playbook, PlaybookRunner, RunContext, RunnerConfig,
@@ -89,6 +97,10 @@ pub enum UnavailableReason {
     /// live verification has not confirmed those controls for a production
     /// run yet (`YahooUiLocators::FORWARD_PATH_CONFIRMED`).
     ForwardPathUnconfirmed,
+    /// Part C: the provider forwards only on a paid plan, and this account's
+    /// plan has none (Proton Mail's "Add forwarding rule" is replaced by an
+    /// upgrade offer).
+    ForwardingNeedsPaidPlan,
 }
 
 impl UnavailableReason {
@@ -98,6 +110,7 @@ impl UnavailableReason {
             Self::NoPerSenderForward => "no-per-sender-forward",
             Self::VerificationEnablesForwardAll => "verification-enables-forward-all",
             Self::ForwardPathUnconfirmed => "forward-path-unconfirmed",
+            Self::ForwardingNeedsPaidPlan => "forwarding-needs-paid-plan",
         }
     }
 
@@ -114,6 +127,10 @@ impl UnavailableReason {
                 "its filter editor offers a forward action that has not been confirmed against \
                  the real provider yet; please report the editor's controls to the Agent Harbor \
                  maintainers"
+            }
+            Self::ForwardingNeedsPaidPlan => {
+                "it forwards mail only on a paid plan, and this account's plan offers an upgrade \
+                 instead"
             }
         }
     }

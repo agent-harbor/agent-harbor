@@ -262,7 +262,8 @@ impl InboundEmailImapConfig {
 /// Login-Mailbox Entry Point", "Sender profiles"). A pending login on a login
 /// mailbox names a profile, never raw sender domains. The built-in profiles
 /// (`claude`, `openai`, `cursor`, `google-forwarding-confirmation`,
-/// `yahoo-forwarding-confirmation`) cannot be redefined;
+/// `yahoo-forwarding-confirmation`, `proton-forwarding-confirmation`) cannot
+/// be redefined;
 /// `ah_credentials::login_sender_profiles` validates the entries.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

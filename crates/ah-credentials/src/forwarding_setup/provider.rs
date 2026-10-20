@@ -6,7 +6,8 @@
 //! playbooks").
 
 use crate::login_sender_profiles::{
-    GOOGLE_FORWARDING_CONFIRMATION_PROFILE, YAHOO_FORWARDING_CONFIRMATION_PROFILE,
+    GOOGLE_FORWARDING_CONFIRMATION_PROFILE, PROTON_FORWARDING_CONFIRMATION_PROFILE,
+    YAHOO_FORWARDING_CONFIRMATION_PROFILE,
 };
 
 use super::scope::ForwardingModel;
@@ -69,43 +70,51 @@ impl MailProvider {
         }
     }
 
-    /// Whether the provider's playbook ships (parts A and B). Fastmail and
-    /// Proton Mail are specified and land in part C.
+    /// Whether the provider's playbook ships. Every provider of the Tier-1
+    /// set has one since part C (Fastmail and Proton Mail).
     pub fn playbook_implemented(self) -> bool {
         matches!(
             self,
-            Self::ConsumerGmail | Self::GoogleWorkspace | Self::OutlookM365 | Self::YahooMail
+            Self::ConsumerGmail
+                | Self::GoogleWorkspace
+                | Self::OutlookM365
+                | Self::YahooMail
+                | Self::Fastmail
+                | Self::ProtonMail
         )
     }
 
     /// How the provider sends mail elsewhere (spec § 4, "Scope and delivery
     /// verification step", part B): Outlook rules need no registered
-    /// destination; every other provider confirms the destination first.
+    /// destination, and neither do Fastmail rules (part C: Fastmail documents
+    /// no confirmation for "Send a copy to"); every other provider confirms
+    /// the destination first.
     pub fn forwarding_model(self) -> ForwardingModel {
         match self {
-            Self::OutlookM365 => ForwardingModel::RuleOnly,
+            Self::OutlookM365 | Self::Fastmail => ForwardingModel::RuleOnly,
             _ => ForwardingModel::RegisteredAddress,
         }
     }
 
     /// The login sender profile of the provider's forwarding-confirmation
-    /// mail, which a `ForwardingSetupSession` opens with. `None` for Outlook,
-    /// whose rules need no destination confirmation, and for the part C
-    /// providers until their playbooks define one.
+    /// mail, which a `ForwardingSetupSession` opens with. `None` for Outlook
+    /// and Fastmail, whose rules need no destination confirmation.
     pub fn confirmation_profile(self) -> Option<&'static str> {
         match self {
             Self::ConsumerGmail | Self::GoogleWorkspace => {
                 Some(GOOGLE_FORWARDING_CONFIRMATION_PROFILE)
             }
             Self::YahooMail => Some(YAHOO_FORWARDING_CONFIRMATION_PROFILE),
-            _ => None,
+            Self::ProtonMail => Some(PROTON_FORWARDING_CONFIRMATION_PROFILE),
+            Self::OutlookM365 | Self::Fastmail => None,
         }
     }
 
     /// The `https` origins a forwarding-confirmation link may point at.
     /// Yahoo's are provisional (spec § 4, "Yahoo Mail playbook"): Yahoo's own
     /// mail and sign-in origins, until the live verification samples the
-    /// verification mail.
+    /// verification mail. Proton's are provisional likewise (part C): its
+    /// account and mail origins.
     pub fn confirmation_origins(self) -> &'static [&'static str] {
         match self {
             Self::ConsumerGmail | Self::GoogleWorkspace => &[
@@ -113,7 +122,8 @@ impl MailProvider {
                 "https://mail.google.com",
             ],
             Self::YahooMail => &["https://mail.yahoo.com", "https://login.yahoo.com"],
-            _ => &[],
+            Self::ProtonMail => &["https://account.proton.me", "https://mail.proton.me"],
+            Self::OutlookM365 | Self::Fastmail => &[],
         }
     }
 
@@ -123,7 +133,9 @@ impl MailProvider {
     /// lives on `outlook.live.com` (personal accounts) and
     /// `outlook.office.com`, which with `outlook.office365.com` now
     /// redirects to `outlook.cloud.microsoft` (Microsoft 365 message center
-    /// MC1188995).
+    /// MC1188995). Fastmail's settings live on `app.fastmail.com`; Proton
+    /// Mail's on `account.proton.me`, beside the mail on `mail.proton.me`
+    /// (both provisional until the live verification, part C).
     pub fn settings_origins(self) -> &'static [&'static str] {
         match self {
             Self::ConsumerGmail | Self::GoogleWorkspace => &["https://mail.google.com"],
@@ -134,7 +146,8 @@ impl MailProvider {
                 "https://outlook.cloud.microsoft",
             ],
             Self::YahooMail => &["https://mail.yahoo.com"],
-            _ => &[],
+            Self::Fastmail => &["https://app.fastmail.com"],
+            Self::ProtonMail => &["https://account.proton.me", "https://mail.proton.me"],
         }
     }
 
@@ -227,17 +240,31 @@ impl MailProvider {
                     StepUpDetector::path(YAHOO, "/", StepUpKind::SignIn),
                 ]
             }
-            Self::Fastmail => vec![StepUpDetector::marker(
-                "Enter your password to continue",
-                StepUpKind::Password,
-            )],
-            Self::ProtonMail => {
-                vec![StepUpDetector::path(
-                    "account.proton.me",
-                    "/",
-                    StepUpKind::Unknown,
-                )]
-            }
+            // Spec § 4, "Fastmail playbook (part C)": the re-authentication
+            // prompt and the two-step verification headings, then the sign-in
+            // pages. Provisional until the live verification.
+            Self::Fastmail => vec![
+                StepUpDetector::marker("Enter your password to continue", StepUpKind::Password),
+                StepUpDetector::marker("Two-step verification", StepUpKind::Unknown),
+                StepUpDetector::path("app.fastmail.com", "/login", StepUpKind::SignIn),
+                StepUpDetector::path("www.fastmail.com", "/login", StepUpKind::SignIn),
+            ],
+            // Spec § 4, "Proton Mail playbook (part C)": the password prompt
+            // Proton shows before sensitive changes, two-factor
+            // authentication, the second password of two-password mode, then
+            // the sign-in pages. Not the whole of `account.proton.me`: the
+            // settings live there too. Provisional until the live
+            // verification.
+            Self::ProtonMail => vec![
+                StepUpDetector::marker("Enter your password", StepUpKind::Password),
+                StepUpDetector::marker("Two-factor authentication", StepUpKind::Unknown),
+                StepUpDetector::marker("Unlock your mailbox", StepUpKind::Password),
+                StepUpDetector::path("account.proton.me", "/login", StepUpKind::SignIn),
+                // The account chooser a signed-out browser with remembered
+                // sessions is sent to: the operator picks the account.
+                StepUpDetector::path("account.proton.me", "/switch", StepUpKind::SignIn),
+                StepUpDetector::path("mail.proton.me", "/login", StepUpKind::SignIn),
+            ],
         }
     }
 }
