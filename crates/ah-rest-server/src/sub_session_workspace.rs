@@ -524,6 +524,11 @@ pub struct SubSessionLaunchPlan {
     pub args: Vec<String>,
     /// The supervisor channel, exactly `SubSessionSupervisor::launcher_env`.
     pub env: Vec<(String, String)>,
+    /// Whether the launched agent's binary runs on this host, exactly
+    /// [`SubSessionLaunchEnvelope::runs_agent_on_launching_host`]. When it does
+    /// not (a container or VM sandbox, a cloud variant), nothing this host
+    /// resolves or probes describes the binary that runs.
+    pub agent_runs_on_this_host: bool,
 }
 
 /// The launch a session of a task gets from the task's envelope.
@@ -563,7 +568,11 @@ pub fn launch_plan(
         .as_ref()
         .map(ah_rest_api_contract::SubSessionSupervisor::launcher_env)
         .unwrap_or_default();
-    Ok(Some(SubSessionLaunchPlan { args, env }))
+    Ok(Some(SubSessionLaunchPlan {
+        args,
+        env,
+        agent_runs_on_this_host: envelope.runs_agent_on_launching_host(),
+    }))
 }
 
 /// Read a task's stored launch envelope.
@@ -984,6 +993,18 @@ pub(crate) mod tests {
         assert!(plan.args.windows(2).any(|pair| pair == ["--account", "work"]));
         assert!(plan.args.contains(&"__enable_sandbox".to_string()));
         assert!(!plan.args.iter().any(|arg| arg == "--no-sandbox"));
+        assert!(
+            plan.agent_runs_on_this_host,
+            "the host-local sandbox runs this host's agent binary"
+        );
+        let in_a_vm = envelope(serde_json::json!({ "sandbox": true, "sandboxType": "vm" }));
+        assert!(
+            !launch_plan(Some(&in_a_vm), &HashMap::new())
+                .expect("a valid envelope")
+                .expect("a plan")
+                .agent_runs_on_this_host,
+            "a VM sandbox runs the agent inside the VM"
+        );
 
         let undeclared = HashMap::from([(LAUNCH_SLOT_LABEL.to_string(), "other".to_string())]);
         assert!(launch_plan(Some(&declared), &undeclared).is_err());

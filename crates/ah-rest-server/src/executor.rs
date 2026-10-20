@@ -5008,7 +5008,10 @@ impl TaskExecutor {
         // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
         // SessionEvents to SSE clients.
         if self.enable_command_tracing {
-            match self.start_command_trace_bridge(session_id, &env_vars).await {
+            match self
+                .start_command_trace_bridge(session_id, &env_vars, launch_context.plan.as_ref())
+                .await
+            {
                 Ok(socket_path) => {
                     info!(
                         session_id = %session_id,
@@ -5768,13 +5771,15 @@ impl TaskExecutor {
     /// `AH_CMDTRACE_SOCKET` environment variable.
     ///
     /// `child_env` is the environment the launch hands the agent's process on
-    /// top of this server's: the recording's agent version is probed only
-    /// when it does not redirect the agent binary (see
+    /// top of this server's, and `plan` the launch envelope it runs under: the
+    /// recording's agent version is probed only when neither moves the agent
+    /// binary away from the one this server resolves (see
     /// [`recorded_agent_version`]).
     async fn start_command_trace_bridge(
         &self,
         session_id: &str,
         child_env: &[(String, String)],
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
     ) -> Result<PathBuf> {
         // Create a unique socket path for this session's command trace.
         // Keep the path short to satisfy Unix socket path length limits (108 bytes on Linux).
@@ -5820,9 +5825,12 @@ impl TaskExecutor {
             let adapters = Arc::clone(&self.shim_event_adapters);
             let session_store = Arc::clone(&self.session_store);
             let probe_session_id = session_id.to_string();
-            let child_env = child_env.to_vec();
+            let launch = RecordedAgentLaunch {
+                child_env: child_env.to_vec(),
+                runs_on_this_host: plan.is_none_or(|plan| plan.agent_runs_on_this_host),
+            };
             let probe = tokio::spawn(async move {
-                let Some(version) = recorded_agent_version(&agent, &child_env).await else {
+                let Some(version) = recorded_agent_version(&agent, &launch).await else {
                     return;
                 };
                 let mut adapters = adapters.lock().await;
@@ -9731,6 +9739,19 @@ fn task_prompt_to_user_input_event(prompt: &str) -> SessionEvent {
 /// binary. Past it the recording records no version.
 const RECORDED_AGENT_VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Where a recorded launch runs its agent's binary, as far as the executor
+/// knows it when the launch starts ([`recorded_agent_version`]).
+#[derive(Clone, Debug)]
+struct RecordedAgentLaunch {
+    /// What the launch adds to this server's environment for the agent's
+    /// process.
+    child_env: Vec<(String, String)>,
+    /// Whether the agent runs on this host at all, from the launch plan
+    /// ([`crate::sub_session_workspace::SubSessionLaunchPlan::agent_runs_on_this_host`]);
+    /// `true` for a launch without one.
+    runs_on_this_host: bool,
+}
+
 /// The agent type an executor recording of a session running `agent` is
 /// labelled with: the session's own agent (the spelling `ah agent start`
 /// launches it by, mapped as a dormant resume maps it).
@@ -9749,22 +9770,27 @@ fn recorded_agent_type(agent: &ah_domain_types::AgentChoice) -> AgentType {
 /// source recorded (`specs/Native-Session-Migration.md` R5).
 ///
 /// `None` — never a placeholder — when the agent is launched through an ACP
-/// command (the binary that runs is that command, not the agent's), when
-/// `child_env` (what the launch adds to this server's environment for the
-/// agent's process) redirects the agent binary, so the binary resolved here
-/// would not be the one that runs, when no branch can fork into the agent
-/// (its version is never stamped, and some such adapters report a fallback
-/// rather than a probed version), or when the agent does not report a
-/// version in time.
+/// command (the binary that runs is that command, not the agent's), when the
+/// launch runs the agent somewhere other than this host (a container or VM
+/// sandbox, a cloud variant: `launch.runs_on_this_host`), when the launch's
+/// environment (`launch.child_env`) redirects the agent binary, so the binary
+/// resolved here would not be the one that runs, when no branch can fork into
+/// the agent (its version is never stamped, and some such adapters report a
+/// fallback rather than a probed version), or when the agent does not report
+/// a version in time.
 async fn recorded_agent_version(
     agent: &ah_domain_types::AgentChoice,
-    child_env: &[(String, String)],
+    launch: &RecordedAgentLaunch,
 ) -> Option<String> {
     if agent.acp_stdio_launch_command.is_some() {
         return None;
     }
     crate::handlers::sessions::native_fork_agent_type(agent)?;
-    if let Some((name, _)) = child_env_redirecting_agent_binary(child_env) {
+    if !launch.runs_on_this_host {
+        debug!("the launch runs its agent off this host; its recording records no version");
+        return None;
+    }
+    if let Some((name, _)) = child_env_redirecting_agent_binary(&launch.child_env) {
         debug!(
             variable = %name,
             "the agent's environment redirects its binary; its recording records no version"
@@ -12160,6 +12186,7 @@ mod tests {
         let plan = crate::sub_session_workspace::SubSessionLaunchPlan {
             args: vec!["__enable_sandbox".to_string()],
             env: Vec::new(),
+            agent_runs_on_this_host: true,
         };
         assert_eq!(
             envelope_launch(None, AgentSoftware::Gemini.cli_arg(), &mut configured),
@@ -17575,7 +17602,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge manually (simulating what start_task would do)
-        let socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // On Unix the IPC endpoint is a filesystem socket; on Windows it is
         // a named pipe that does not appear on the filesystem, so we only
@@ -17803,7 +17830,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify both the bridge and adapter were created
         {
@@ -18040,7 +18067,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Manually add an event to the adapter's timeline
         {
@@ -18102,6 +18129,7 @@ mod tests {
         binary_env: &'static str,
         version_output: &str,
         bin_dir: &Path,
+        plan: Option<&crate::sub_session_workspace::SubSessionLaunchPlan>,
     ) -> anyhow::Result<(
         ah_core::observed_events::ObservedEventTimeline,
         InternalSession,
@@ -18128,7 +18156,7 @@ mod tests {
         let ids = session_store.create_session(&request).await?;
         let session_id = ids.first().cloned().expect("session id");
 
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], plan).await?;
         {
             let mut adapters = executor.shim_event_adapters.lock().await;
             let adapter = adapters.get_mut(&session_id).expect("the session's adapter");
@@ -18186,7 +18214,7 @@ mod tests {
         let bin_dir = tempfile::tempdir()?;
 
         let (timeline, mut parent) =
-            record_with_stand_in_agent(software, binary_env, version_output, bin_dir.path())
+            record_with_stand_in_agent(software, binary_env, version_output, bin_dir.path(), None)
                 .await?;
         assert_eq!(
             timeline.agent_type, expected_type,
@@ -18284,7 +18312,10 @@ mod tests {
                 .map_err(anyhow::Error::msg)?,
         );
         assert_eq!(recorded_agent_type(&agent), AgentType::Codex);
-        assert_eq!(recorded_agent_version(&agent, &[]).await, None);
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&[])).await,
+            None
+        );
         Ok(())
     }
 
@@ -18301,10 +18332,72 @@ mod tests {
             child_env_redirecting_agent_binary(&child_env).map(|(name, _)| name.as_str()),
             Some("AH_CODEX_BINARY")
         );
-        assert_eq!(recorded_agent_version(&agent, &child_env).await, None);
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&child_env)).await,
+            None
+        );
         // Variables that do not resolve the binary redirect nothing.
         let unrelated = vec![("AH_SOCKET_DIR".to_string(), "/tmp/elsewhere".to_string())];
         assert_eq!(child_env_redirecting_agent_binary(&unrelated), None);
+    }
+
+    /// A launch on this host whose environment adds `child_env`.
+    fn on_this_host(child_env: &[(String, String)]) -> RecordedAgentLaunch {
+        RecordedAgentLaunch {
+            child_env: child_env.to_vec(),
+            runs_on_this_host: true,
+        }
+    }
+
+    /// The launch plan a task envelope with `sandbox_type` renders.
+    fn sandboxed_launch_plan(
+        sandbox_type: &str,
+    ) -> crate::sub_session_workspace::SubSessionLaunchPlan {
+        let envelope = ah_rest_api_contract::SubSessionLaunchEnvelope {
+            sandbox: true,
+            sandbox_type: Some(sandbox_type.to_string()),
+            ..Default::default()
+        };
+        crate::sub_session_workspace::launch_plan(Some(&envelope), &HashMap::new())
+            .expect("a valid envelope")
+            .expect("an envelope yields a plan")
+    }
+
+    /// A launch whose envelope runs the agent in a container or a VM runs the
+    /// binary inside that image, not the one this server resolves, so its
+    /// recording records no version — even though this host has an agent
+    /// that answers `--version`. The host-local sandbox runs this host's
+    /// binary, and its recording carries that binary's version.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_launch_that_runs_its_agent_in_a_container_or_vm_records_no_version()
+    -> anyhow::Result<()> {
+        let socket_dir = tempfile::tempdir()?;
+        let _socket_dir = EnvVarGuard::set("AH_SOCKET_DIR", socket_dir.path());
+        for (sandbox_type, expected) in [
+            ("vm", None),
+            ("devcontainer", None),
+            ("local", Some("0.128.7")),
+        ] {
+            let plan = sandboxed_launch_plan(sandbox_type);
+            assert_eq!(plan.agent_runs_on_this_host, expected.is_some());
+            let bin_dir = tempfile::tempdir()?;
+            let (timeline, _) = record_with_stand_in_agent(
+                AgentSoftware::Codex,
+                "AH_CODEX_BINARY",
+                "codex-cli 0.128.7",
+                bin_dir.path(),
+                Some(&plan),
+            )
+            .await?;
+            assert_eq!(timeline.agent_type, AgentType::Codex);
+            assert_eq!(
+                timeline.session.agent_version.as_deref(),
+                expected,
+                "--sandbox-type {sandbox_type}"
+            );
+        }
+        Ok(())
     }
 
     /// Verifies FilteredSnapshotPolicy is instantiated when both command tracing
@@ -18341,7 +18434,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge - this should also create the policy
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify the policy was created for this session
         {
@@ -18406,7 +18499,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Verify NO policy was created for this session
         {
@@ -18453,7 +18546,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge - this creates the policy
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -18515,7 +18608,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event for write_file
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
@@ -18601,7 +18694,7 @@ mod tests {
         let session_id = ids.first().cloned().expect("session id");
 
         // Start the command trace bridge
-        let _socket_path = executor.start_command_trace_bridge(&session_id, &[]).await?;
+        let _socket_path = executor.start_command_trace_bridge(&session_id, &[], None).await?;
 
         // Add an expected event for a specific file
         use ah_core::expected_events::{ApiFormat, ExpectedEvent};
