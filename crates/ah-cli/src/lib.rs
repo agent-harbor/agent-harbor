@@ -30,6 +30,7 @@ pub mod browser_guest;
 pub mod browser_profiles;
 pub mod bundle;
 pub mod chat_history_cmd;
+pub mod chat_history_staleness;
 pub mod cloud_coding;
 pub mod code;
 pub mod common_agent_flags;
@@ -635,6 +636,38 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::issue::IssueCommands,
     },
+    /// Show the current screen of a backgrounded command.
+    ///
+    /// A command Agent Harbor took over because it stopped making progress
+    /// (`auto_background`, `specs/Agent-Anti-Halting.md` § "Interactive
+    /// Process Background Management") keeps running, detached from the tool
+    /// call that started it. This prints what it would be showing if it were
+    /// still in the foreground — typically the prompt it is waiting at.
+    ///
+    /// The id is the one the `[AH-ANTI-HALT]` block printed as `COMMAND ID`,
+    /// or any unique prefix of it. The answer comes from the recorder that
+    /// owns the process, not from this process.
+    #[cfg(unix)]
+    PtySnapshot(agent::background::AgentPtySnapshotArgs),
+    /// Type into a backgrounded command.
+    ///
+    /// Writes keystrokes to the standard input (or terminal) of a command
+    /// Agent Harbor took over, so the agent can answer the prompt that
+    /// stopped it: `ah agent send-keys <id> "y" --enter`. Interacting with a
+    /// process also resets its auto-termination timer.
+    #[cfg(unix)]
+    SendKeys(agent::background::AgentSendKeysArgs),
+    /// Terminate a backgrounded command and its whole process tree.
+    #[cfg(unix)]
+    Kill(agent::background::AgentKillArgs),
+    /// List the backgrounded commands of a session.
+    ///
+    /// What each one is, how long it has been running, how long until it is
+    /// auto-terminated, and the id every other command here takes — so an
+    /// agent whose context no longer holds the `[AH-ANTI-HALT]` block can
+    /// find its process again.
+    #[cfg(unix)]
+    ListBackground(agent::background::AgentListBackgroundArgs),
     /// Read the evidence behind a concluded stall.
     ///
     /// A `stall.concluded` notification carries a reference to the

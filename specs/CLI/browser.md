@@ -145,6 +145,12 @@ DESCRIPTION
   Safari entirely and does not implement the fail-closed Full Disk Access handling
   from the managed macOS workflow.
 
+  Every import records its source as `sourceBrowserProfile` (browser, source
+  profile name and directory, browser family, this device's host name, import
+  time) in the target profile's metadata.json, so `ah chat-history backfill`
+  can tell a stale copy from a signed-out account and print the command that
+  refreshes it (Encrypted-Chat-History-Database.md §6.5).
+
 OPTIONS
   --profile <NAME>             Target agent profile (default: "default")
   --from <BROWSER:PROFILE>     Source browser and profile (e.g. "Chrome:Default")

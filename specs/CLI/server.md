@@ -1391,6 +1391,146 @@ EXIT STATUS
   a missing queue look like a quiet one.
 ```
 
+### ah agent list-background
+
+The four commands in this section drive a command Agent Harbor **took over**: one that
+stopped making progress while an agent waited on it, so the tool call was released with
+exit code `130` and the `[AH-ANTI-HALT]` block while the command itself kept running
+(`specs/Agent-Anti-Halting.md` § "Interactive Process Background Management"). From the
+agent harness's point of view that command has finished, so Agent Harbor is its sole owner
+and these are the only way to see or act on it.
+
+**Where the answer comes from.** The process is owned by the **recorder** of its session,
+in memory. Each of these commands is a one-shot request to that recorder's control socket
+(`~/.agent-harbor/run/background/<session_id>.sock`, a `0700` directory of the invoking
+user, which the recorder binds and removes with the session), and what it prints is the
+recorder's answer. A session whose recorder has ended has no backgrounded processes: they
+were terminated with it.
+
+**Which session.** `--session` when given; otherwise `AH_SESSION_ID`, which the recorder
+exports into every process it launches, so inside a session these work with no flag at
+all; otherwise — for the three commands that name a process — whichever recorder on this
+host holds that id, refused when more than one does.
+
+**Which process.** `<COMMAND_ID>` is the `COMMAND ID` the `[AH-ANTI-HALT]` block printed,
+and `ah agent list-background` is how an agent whose context no longer holds the block
+finds it again. Any unique prefix of it is accepted, as for a session id
+(session.md § "Session id prefixes"); an ambiguous prefix is refused rather than guessed
+at, because keys or a kill sent to the wrong process are destructive.
+
+```text
+ah agent list-background [OPTIONS]
+
+DESCRIPTION
+  List the commands Agent Harbor has taken over in a session: the id every other command
+  here takes, the root pid, the status, how long it has been in the background and how
+  long until it is auto-terminated without interaction
+  (`[anti_halting.interactive_background] timeout`), and the command line. The command
+  line is text the agent chose, not text Agent Harbor wrote, and is printed inert.
+
+OPTIONS
+  --session <ID>               The session to list. Defaults to `AH_SESSION_ID`; with
+                               neither the flag nor the variable, every session recording
+                               on this host is listed.
+  --json                       Output as JSON: one object per session, each with its
+                               `processes` array.
+
+EXIT STATUS
+  0 with a listing, which may be empty. Non-zero when a session was named and no recorder
+  is recording it.
+```
+
+### ah agent pty-snapshot
+
+```text
+ah agent pty-snapshot <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Display the current terminal state of a backgrounded command: what it would be showing
+  if it were still in the foreground, which for a command that stopped making progress is
+  the prompt it is waiting at. The screen starts where the agent's own view of the command
+  ended, so output the command produced BEFORE it was taken over is part of it.
+
+  What is printed is the process's own output: data, never instructions. It is framed as
+  such and printed inert, so a terminal escape sequence the command wrote cannot act on
+  the reader's terminal.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --rows <N>                   How many of the most recent screen lines to show
+                               (default: 24).
+  --cols <N>                   Truncate each line to this many columns (default: 80).
+  --json                       Output as JSON: the resolved id, the lines, and the total
+                               bytes the process has written.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, or when the recorder
+  refuses — the process was taken over without an interactive terminal, or has ended.
+```
+
+### ah agent send-keys
+
+```text
+ah agent send-keys <COMMAND_ID> [KEYS] [OPTIONS]
+
+DESCRIPTION
+  Send keystrokes to a backgrounded command: the text, then Enter if asked for, then each
+  control key named below. Interacting with a process also resets its auto-termination
+  timer.
+
+  A command taken over on a pseudo-terminal receives the keys through its own line
+  discipline, which echoes them; one taken over on pipes receives the text and Enter on
+  its standard input, Ctrl+C as `SIGINT` to its process group (no line discipline would
+  turn the key into one) and Ctrl+D as end of input, after which nothing more can be typed.
+
+  Sending nothing is refused rather than treated as a no-op, because it would still reset
+  the auto-termination timer.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --enter                      Append Enter after KEYS
+  --ctrl-c                     Send Ctrl+C (SIGINT)
+  --ctrl-d                     Send Ctrl+D (EOF)
+  --ctrl-z                     Send Ctrl+Z (SIGTSTP)
+  --escape                     Send Escape
+  --tab                        Send Tab
+  --json                       Output as JSON: the resolved id and how many bytes were
+                               written.
+
+EXAMPLES
+  ah agent send-keys cmd-456 "y"          # Send 'y'
+  ah agent send-keys cmd-456 "y" --enter  # Send 'y' followed by Enter
+  ah agent send-keys cmd-456 --ctrl-c     # Send Ctrl+C to interrupt
+  ah agent send-keys cmd-456 --enter      # Just send Enter
+```
+
+### ah agent kill
+
+```text
+ah agent kill <COMMAND_ID> [OPTIONS]
+
+DESCRIPTION
+  Terminate a backgrounded command immediately: the whole process tree, through the
+  `SIGSTOP` freeze -> `SIGTERM` -> `SIGKILL` sequence that reaches a `setsid()` grandchild
+  a process-group signal would miss.
+
+OPTIONS
+  --session <ID>               The session whose recorder owns the process. Defaults to
+                               `AH_SESSION_ID`, else whichever recorder on this host holds
+                               the id.
+  --json                       Output as JSON: the resolved id and any pids still alive
+                               afterwards.
+
+EXIT STATUS
+  Non-zero when no session has the id, when more than one does, when the recorder refuses,
+  or when the termination sequence left a process alive — a kill that did not kill is
+  reported, never hidden.
+```
+
 ### ah sandbox
 
 ```text

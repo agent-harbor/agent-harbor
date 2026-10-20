@@ -5,8 +5,8 @@
 #![allow(clippy::disallowed_methods)] // CLI is allowed to print to stdout/stderr
 
 use agent_browser_profiles::{
-    AuthMethod, AuthenticatedOrigin, LoginExpectation, ProfileMetadata, load_profile,
-    resolve_base_dir, resolve_profile_dir, validate_profile_name,
+    AuthMethod, AuthenticatedOrigin, LoginExpectation, ProfileMetadata, SourceBrowserProfile,
+    load_profile, resolve_base_dir, resolve_profile_dir, validate_profile_name,
 };
 use agent_browser_profiles_utils::cookie_check::{self, CookieVerification};
 use anyhow::{Context, Result};
@@ -763,6 +763,8 @@ fn import_from_browser_spec(
         source_path: &source_profile.path,
         source_family: installation.family,
         source_label: &format!("{}/{}", installation.name, source_profile.name),
+        source_browser: &installation.name,
+        source_profile_name: &source_profile.name,
         target_profile_dir,
         target_name,
         services,
@@ -787,7 +789,7 @@ fn import_interactive(
     let domain_refs: Vec<&str> = domains.iter().map(|s| s.as_str()).collect();
 
     // Collect browser profiles that have AI service cookies
-    let mut candidates: Vec<(String, PathBuf, BrowserFamily, Vec<String>)> = Vec::new();
+    let mut candidates: Vec<ImportCandidate> = Vec::new();
 
     for install in &browsers {
         for profile_info in &install.profiles {
@@ -799,13 +801,14 @@ fn import_interactive(
 
             if let Ok(cookies) = reader.read_cookies(&domain_refs) {
                 if !cookies.is_empty() {
-                    let active_services = detect_services_from_cookies(&cookies);
-                    candidates.push((
-                        format!("{} / {}", install.name, profile_info.name),
-                        profile_info.path.clone(),
-                        install.family,
-                        active_services,
-                    ));
+                    candidates.push(ImportCandidate {
+                        label: format!("{} / {}", install.name, profile_info.name),
+                        browser: install.name.clone(),
+                        profile_name: profile_info.name.clone(),
+                        path: profile_info.path.clone(),
+                        family: install.family,
+                        services: detect_services_from_cookies(&cookies),
+                    });
                 }
             }
         }
@@ -821,8 +824,13 @@ fn import_interactive(
     }
 
     println!("SOURCE BROWSERS WITH AI SERVICE COOKIES:");
-    for (i, (label, _, _, services)) in candidates.iter().enumerate() {
-        println!("  [{}] {:<30} — {}", i + 1, label, services.join(", "));
+    for (i, candidate) in candidates.iter().enumerate() {
+        println!(
+            "  [{}] {:<30} — {}",
+            i + 1,
+            candidate.label,
+            candidate.services.join(", ")
+        );
     }
     println!();
 
@@ -836,12 +844,14 @@ fn import_interactive(
         anyhow::bail!("Invalid selection");
     }
 
-    let (label, path, family, _) = &candidates[selection - 1];
+    let candidate = &candidates[selection - 1];
 
     perform_import(&ImportParams {
-        source_path: path,
-        source_family: *family,
-        source_label: label,
+        source_path: &candidate.path,
+        source_family: candidate.family,
+        source_label: &candidate.label,
+        source_browser: &candidate.browser,
+        source_profile_name: &candidate.profile_name,
         target_profile_dir,
         target_name,
         services,
@@ -850,11 +860,27 @@ fn import_interactive(
     })
 }
 
+/// A browser profile the interactive import offers.
+struct ImportCandidate {
+    label: String,
+    /// The installation's display name (`Google Chrome`).
+    browser: String,
+    /// The profile's name within the browser (`Default`).
+    profile_name: String,
+    path: PathBuf,
+    family: BrowserFamily,
+    services: Vec<String>,
+}
+
 /// Parameters for a cookie import operation.
 struct ImportParams<'a> {
     source_path: &'a std::path::Path,
     source_family: BrowserFamily,
     source_label: &'a str,
+    /// The source installation's display name, recorded as `browserId`.
+    source_browser: &'a str,
+    /// The source profile's name, recorded as `displayName`.
+    source_profile_name: &'a str,
     target_profile_dir: &'a std::path::Path,
     target_name: &'a str,
     services: Option<&'a [String]>,
@@ -916,6 +942,7 @@ fn perform_import(params: &ImportParams<'_>) -> Result<()> {
         params.target_name,
         Some(format!("Imported from {}", params.source_label)),
     );
+    record_source_browser_profile(params);
 
     if params.json_output {
         println!(
@@ -943,6 +970,40 @@ fn perform_import(params: &ImportParams<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Record where the cookies came from as `sourceBrowserProfile` in the target
+/// profile's `metadata.json`, so `ah chat-history backfill` can tell a stale copy
+/// from a signed-out account and name the import that refreshes it
+/// (`specs/Agent-Browsers/Agent-Browser-Profiles.md`). Best effort, like the
+/// metadata sync it follows: a profile whose metadata cannot be read keeps its
+/// cookies and gets a warning.
+fn record_source_browser_profile(params: &ImportParams<'_>) {
+    let metadata_path = params.target_profile_dir.join("metadata.json");
+    let mut metadata = match load_profile(params.target_profile_dir) {
+        Ok(profile) => profile.metadata,
+        Err(e) => {
+            eprintln!("  Warning: cannot record the import source in metadata.json: {e}");
+            return;
+        }
+    };
+    let family = match params.source_family {
+        BrowserFamily::Chromium => "chromium",
+        BrowserFamily::Firefox => "firefox",
+        BrowserFamily::Safari => "safari",
+    };
+    let device = gethostname::gethostname().to_string_lossy().trim().to_string();
+    metadata.set_source_browser_profile(&SourceBrowserProfile {
+        browser_id: params.source_browser.to_string(),
+        display_name: params.source_profile_name.to_string(),
+        profile_dir: params.source_path.to_string_lossy().into_owned(),
+        browser_family: Some(family.to_string()),
+        device: (!device.is_empty()).then_some(device),
+        imported_at: Some(Utc::now()),
+    });
+    if let Err(e) = metadata.write_to(&metadata_path) {
+        eprintln!("  Warning: cannot record the import source in metadata.json: {e}");
+    }
 }
 
 /// Update `<profile>/metadata.json` (`login_expectations` and `authenticated_origins`)

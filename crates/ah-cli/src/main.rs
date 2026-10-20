@@ -475,6 +475,17 @@ async fn run() -> Result<()> {
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;
 
+    // Reap what a crashed Agent Harbor left running, before this command does
+    // anything of its own (`specs/Agent-Anti-Halting.md` § "Cleanup Safety
+    // Guarantees" item 3). Bounded, because every `ah` invocation runs it: in
+    // the ordinary case — nothing crashed — it is one read of an empty
+    // directory, and a sweep that cannot finish in its budget leaves the rest
+    // for the next one rather than delaying the command the user typed.
+    #[cfg(unix)]
+    ah_cli::live_anti_halting::reap_orphaned_processes(
+        ah_cli::live_anti_halting::CLI_STARTUP_REAP_BUDGET,
+    );
+
     // Helper function to get TUI dependencies for record/replay commands
     async fn get_record_tui_dependencies(
         cli: &Cli,
@@ -767,6 +778,14 @@ async fn run() -> Result<()> {
                 ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Show(args) => args.clone().run(),
             },
+            #[cfg(unix)]
+            AgentCommands::PtySnapshot(ref args) => args.run(cli.json),
+            #[cfg(unix)]
+            AgentCommands::SendKeys(ref args) => args.run(cli.json),
+            #[cfg(unix)]
+            AgentCommands::Kill(ref args) => args.run(cli.json),
+            #[cfg(unix)]
+            AgentCommands::ListBackground(ref args) => args.run(cli.json),
             AgentCommands::Evidence { ref subcommand } => match subcommand {
                 ah_cli::agent::evidence::EvidenceCommands::Show(args) => args.run(cli.json),
             },
@@ -783,8 +802,8 @@ async fn run() -> Result<()> {
             }
             args.run(&config_result.config).await
         }
-        Some(Commands::Threads(args)) => args.run().await,
-        Some(Commands::ChatHistory(args)) => args.run(cli.json).await,
+        Some(Commands::Threads(args)) => args.run(&config_result).await,
+        Some(Commands::ChatHistory(args)) => args.run(cli.json, &config_result).await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Spec(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,
         Some(Commands::Plan(args)) => args.run(&config_result.config, &ah_lib, cli.json).await,

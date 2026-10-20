@@ -676,11 +676,7 @@ async fn seed_native_session_for_branch(
             agent_type,
         )
         .await
-        .map_err(|err| {
-            ServerError::Internal(format!(
-                "failed to seed native session files for branched session: {err}"
-            ))
-        })?;
+        .map_err(branch_seed_error)?;
 
     if forked.restore_method == ah_core::RestoreMethod::Resume
         && child_agent.acp_stdio_launch_command.is_some()
@@ -713,6 +709,29 @@ async fn seed_native_session_for_branch(
         restore_method: forked.restore_method,
         restore_warning: forked.restore_warning,
     }))
+}
+
+/// The response for a branch whose native session could not be seeded.
+///
+/// A fork writer that has no agent version to stamp (the parent recorded
+/// none, and the child's agent is not installed or does not report one:
+/// `ah_core::Error::AgentVersionUnknown`) is a predictable condition of this
+/// server, cleared by installing the agent, so it is a 503 that says so
+/// rather than an opaque internal error. The REST executor's own recordings
+/// carry no agent version, so on a server without the child's agent every
+/// Codex or Claude Code branch ends here.
+fn branch_seed_error(err: ah_core::ForkError) -> ServerError {
+    match err {
+        ah_core::ForkError::SessionWriter(ah_core::Error::AgentVersionUnknown { message }) => {
+            ServerError::ServiceUnavailable(format!(
+                "cannot branch this session on this server: {message}. Install the agent on \
+                 the server and retry."
+            ))
+        }
+        err => ServerError::Internal(format!(
+            "failed to seed native session files for branched session: {err}"
+        )),
+    }
 }
 
 fn seek_workspace_path(

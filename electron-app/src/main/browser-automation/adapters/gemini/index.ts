@@ -35,7 +35,8 @@
 import type { Frame } from 'playwright';
 import { extractGeminiDomTurns, normalizeGeminiDomTurns } from '../../chat-history/gemini-dom.js';
 import type { NormalizedTurn } from '../../chat-history/markdown.js';
-import { listGeminiConversations, mergeGeminiConversationTimes } from './history-rpc.js';
+import { listGeminiConversationsWithStatus, mergeGeminiConversationTimes } from './history-rpc.js';
+import { classifyGeminiLoginHost, classifyGeminiLoginPage } from './login-check.js';
 import { ChatServiceAdapter, MessageRole, ChatSession } from '../base-adapter.js';
 import type { Selector, SelectorBuilder } from '../selector.js';
 import {
@@ -276,27 +277,31 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
 
   /**
    * Verify the login status for Gemini.
-   * Checks for Google Account indicators (avatar, account button) or
-   * logged-out indicators (sign-in links, login button).
+   *
+   * Only `accounts.google.com` is signed out by its URL; another Google host
+   * (a consent interstitial) is `unknown`. A Gemini page, or a page on any
+   * non-Google host serving it, is read in-page by
+   * {@link classifyGeminiLoginPage}: signed out when it shows a sign-in
+   * control, signed in only when the account control names the account.
+   * Frames that cannot evaluate scripts fall back to the selector lists in
+   * `geminiAuthSelectors`. See `specs/Encrypted-Chat-History-Database.md` §6.5.
    *
    * @param frame - The Playwright Frame containing the Gemini UI
    * @returns Login status indicating authenticated, not_authenticated, or unknown
    */
   async verifyLogin(frame: Frame): Promise<LoginStatus> {
     const currentUrl = typeof frame.url === 'function' ? frame.url() : '';
+    const onGemini = currentUrl.includes('gemini.google.com');
 
-    // Never report authenticated when the frame has been redirected away from
-    // gemini.google.com (e.g. to accounts.google.com/v3/signin/accountchooser).
-    if (currentUrl && !currentUrl.includes('gemini.google.com')) {
-      if (currentUrl.includes('accounts.google.com')) {
-        return { status: 'not_authenticated' };
-      }
-      return { status: 'unknown' };
+    if (currentUrl) {
+      const host = classifyGeminiLoginHost(currentUrl);
+      if (host === 'sign-in-flow') return { status: 'not_authenticated' };
+      if (host === 'other-google') return { status: 'unknown' };
     }
 
     // Dismiss inline Google cookie consent modal ("Before you continue to Google")
     // if rendered directly on gemini.google.com.
-    if (currentUrl.includes('gemini.google.com') && typeof frame.evaluate === 'function') {
+    if (onGemini && typeof frame.evaluate === 'function') {
       const dismissedConsent = await frame
         .evaluate(() => {
           const buttons = Array.from(document.querySelectorAll('button'));
@@ -316,31 +321,29 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
       }
     }
 
-    // Check for logged-out indicators FIRST — "Sign in" button is a strong
-    // negative signal and avoids false positives from Google infrastructure
-    // elements that exist on the page regardless of login state.
+    if (typeof frame.evaluate === 'function') {
+      const page = await frame.evaluate(classifyGeminiLoginPage).catch(() => undefined);
+      if (page) {
+        switch (page.state) {
+          case 'signed-out':
+            return this.signedOutUnlessPassiveSso(frame);
+          case 'signed-in':
+            return { status: 'authenticated', username: page.account };
+          case 'indeterminate':
+            return { status: 'unknown' };
+        }
+      }
+    }
+
+    // Selector fallback for frames without script evaluation. Logged-out
+    // indicators FIRST: a "Sign in" control is a strong negative signal and
+    // avoids false positives from Google infrastructure elements that exist on
+    // the page regardless of login state.
     for (const selector of geminiAuthSelectors.loggedOut) {
       try {
         const element = await frame.$(selector);
         if (element) {
-          // If the profile has active .google.com / accounts.google.com session
-          // cookies (imported from Chrome) but gemini.google.com has not yet
-          // minted its subdomain OSID cookie, trigger a one-shot passive SSO
-          // handshake through accounts.google.com.
-          if (
-            !this.attemptedPassiveSsoFrames.has(frame) &&
-            typeof frame.url === 'function' &&
-            frame.url().includes('gemini.google.com') &&
-            typeof frame.goto === 'function' &&
-            typeof frame.page === 'function'
-          ) {
-            this.attemptedPassiveSsoFrames.add(frame);
-            const ssoSucceeded = await this.tryPassiveGoogleSso(frame);
-            if (ssoSucceeded) {
-              return this.verifyLogin(frame);
-            }
-          }
-          return { status: 'not_authenticated' };
+          return this.signedOutUnlessPassiveSso(frame);
         }
       } catch {
         // Selector might fail, continue checking
@@ -365,6 +368,31 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
 
     // Neither logged-in nor logged-out indicators found
     return { status: 'unknown' };
+  }
+
+  /**
+   * The verdict for a page that shows a sign-in control.
+   *
+   * If the profile has active `.google.com` / `accounts.google.com` session
+   * cookies (imported from Chrome) but gemini.google.com has not yet minted its
+   * subdomain OSID cookie, trigger a one-shot passive SSO handshake through
+   * accounts.google.com and check again; otherwise the page is signed out.
+   */
+  private async signedOutUnlessPassiveSso(frame: Frame): Promise<LoginStatus> {
+    if (
+      !this.attemptedPassiveSsoFrames.has(frame) &&
+      typeof frame.url === 'function' &&
+      frame.url().includes('gemini.google.com') &&
+      typeof frame.goto === 'function' &&
+      typeof frame.page === 'function'
+    ) {
+      this.attemptedPassiveSsoFrames.add(frame);
+      const ssoSucceeded = await this.tryPassiveGoogleSso(frame);
+      if (ssoSucceeded) {
+        return this.verifyLogin(frame);
+      }
+    }
+    return { status: 'not_authenticated' };
   }
 
   private async tryPassiveGoogleSso(frame: Frame): Promise<boolean> {
@@ -441,8 +469,9 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    */
   private async extractUsername(frame: Frame): Promise<string | undefined> {
     try {
-      // Try to find username in Google Account button or avatar area
-      const accountButton = await frame.$('button[aria-label*="Google Account"]');
+      // The account control carries the "Google Account: <name>" label on
+      // whichever element the current UI uses (an <a> today, a <button> before).
+      const accountButton = await frame.$('[aria-label*="Google Account"]');
       if (accountButton) {
         const label = await accountButton.getAttribute('aria-label');
         if (label) {
@@ -1213,8 +1242,10 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
    * base anchor-scraping `listChats` finds nothing; instead each item is a
    * `.conversation` / `[data-test-id="conversation"]` element whose conversation
    * id (`c_…`) is embedded in a `jslog` / `data-*` attribute. This scrapes those
-   * items directly. On an empty result it raises a diagnostic error listing
-   * candidate sidebar elements rather than silently returning `[]`.
+   * items directly. It returns `[]` only when the sidebar is empty and the
+   * `MaZiqc` listing RPC answered with no rows; when neither yields anything
+   * it raises a diagnostic error listing candidate sidebar elements rather
+   * than silently returning `[]`.
    *
    * @param frame - The Playwright Frame containing the Gemini UI
    * @param options - Optional listing options (`limit`)
@@ -1345,10 +1376,22 @@ export class GeminiAdapter extends ChatServiceAdapter implements GeminiService {
 
     // The sidebar shows no dates; the web app's own listing RPC has each
     // conversation's last-activity time (see ./history-rpc.ts).
-    const rpcListed = await listGeminiConversations(frame, targetLimit).catch(() => []);
+    const rpc = await listGeminiConversationsWithStatus(frame, targetLimit).catch(() => ({
+      answered: false,
+      items: [],
+    }));
+    const rpcListed = rpc.items;
 
     if (scraped.length === 0 && rpcListed.length > 0) {
       return mergeGeminiConversationTimes([], rpcListed, options?.limit);
+    }
+
+    // The listing RPC answered "no conversations". That is an empty account
+    // only on a signed-in page: Gemini serves signed-out visitors the same
+    // empty sidebar, so callers that act on an empty list (the backfill)
+    // re-check the login before reporting it (chat-history/backfill.ts).
+    if (scraped.length === 0 && rpc.answered) {
+      return [];
     }
 
     if (scraped.length === 0) {

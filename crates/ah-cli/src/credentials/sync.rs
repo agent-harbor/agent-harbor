@@ -84,27 +84,7 @@ pub async fn run_sync_command(
         );
     }
 
-    // Resolve the sync target. A `[servers.<name>]` catalog entry wins: an OSS
-    // `api_key` entry authenticates with `Authorization: ApiKey <key>` (no
-    // `ah login` session needed); otherwise fall back to the platform JWT that
-    // `ah login` stored in the SessionStore.
-    let (server, api_key) = resolve_sync_target(args.server.as_deref(), config)?;
-    let transport = match &api_key {
-        Some(key) => VaultSyncTransport::from_url_api_key(&server, key.clone())
-            .with_context(|| format!("invalid server url: {server}"))?,
-        None => {
-            let session_path = SessionStore::path_in(&credentials_dir);
-            let store = SessionStore::load(&session_path)?;
-            let entry = store.get(&server).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no session for {server}; run `ah login --server {server}` first, or \
-                     register an OSS server with `ah servers add <name> <url> --api-key <key>`"
-                )
-            })?;
-            VaultSyncTransport::from_url(&server, entry.access_token.clone())
-                .with_context(|| format!("invalid platform server url: {server}"))?
-        }
-    };
+    let (server, transport) = sync_transport(args.server.as_deref(), config, &credentials_dir)?;
     let client = VaultSyncClient::new(transport);
 
     // --status: read-only report against the current local/remote versions.
@@ -246,6 +226,40 @@ fn ensure_no_skipped_profiles(skipped_profiles: &[String]) -> Result<()> {
         skipped_profiles.len(),
         skipped_profiles.join("\n  ")
     )
+}
+
+/// Resolve the vault relay to talk to and authenticate a transport for it,
+/// returning `(base_url, transport)`.
+///
+/// A `[servers.<name>]` catalog entry wins: an OSS `api_key` entry
+/// authenticates with `Authorization: ApiKey <key>` (no `ah login` session
+/// needed); otherwise fall back to the platform JWT that `ah login` stored in
+/// the SessionStore under `credentials_dir`. Shared by `ah credentials sync`
+/// and the backfill's stale-session check
+/// ([`crate::chat_history_staleness`]).
+pub(crate) fn sync_transport(
+    server_arg: Option<&str>,
+    config: &ConfigResult,
+    credentials_dir: &std::path::Path,
+) -> Result<(String, VaultSyncTransport)> {
+    let (server, api_key) = resolve_sync_target(server_arg, config)?;
+    let transport = match &api_key {
+        Some(key) => VaultSyncTransport::from_url_api_key(&server, key.clone())
+            .with_context(|| format!("invalid server url: {server}"))?,
+        None => {
+            let session_path = SessionStore::path_in(credentials_dir);
+            let store = SessionStore::load(&session_path)?;
+            let entry = store.get(&server).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no session for {server}; run `ah login --server {server}` first, or \
+                     register an OSS server with `ah servers add <name> <url> --api-key <key>`"
+                )
+            })?;
+            VaultSyncTransport::from_url(&server, entry.access_token.clone())
+                .with_context(|| format!("invalid platform server url: {server}"))?
+        }
+    };
+    Ok((server, transport))
 }
 
 /// Resolve the sync target to `(base_url, api_key)`.
