@@ -510,10 +510,13 @@ impl NotificationDrainScope {
             (DrainReader::Monitor, Some(DrainOp::Withdraw), None, None, None) => {
                 return self.monitor_withdraw().await.unwrap_or_else(&refuse);
             }
+            (DrainReader::Monitor, Some(DrainOp::Read), None, None, Some(through)) => {
+                return self.monitor_read(through).await.unwrap_or_else(&refuse);
+            }
             (DrainReader::Monitor, ..) => {
                 return refuse(
-                    "the monitor's endpoint admits a heartbeat or a delivery record naming the \
-                     position it is through, or a withdrawal"
+                    "the monitor's endpoint admits a heartbeat, a delivery record or a read \
+                     naming the position it is through, or a withdrawal"
                         .to_string(),
                 );
             }
@@ -797,6 +800,32 @@ impl NotificationDrainScope {
             "recorded the session's own monitor's delivery"
         );
         Ok(DrainResponse::MonitorRecorded { note_position })
+    }
+
+    /// The session's events after `through`, for its own monitor, which
+    /// cannot read the daemon database from inside its sandbox
+    /// (`ah_notification_routing::drain_endpoint`, "The monitor's stream").
+    ///
+    /// The session record — and with it the lifecycle — is read before the
+    /// events, as the monitor's database route reads them, so `ended` with
+    /// nothing remaining means every event appended before the end is in the
+    /// answer. Nothing is consumed or recorded: the monitor records each
+    /// delivery separately, before it writes it out.
+    async fn monitor_read(&self, through: u64) -> Result<DrainResponse, String> {
+        use ah_notification_routing::drain_endpoint::MAX_EVENTS_PER_MONITOR_READ;
+        let (queue, target, _) = self.queue().await?;
+        let mut events = queue
+            .read_from(&target.org_id, &target.session_id, through)
+            .await
+            .map_err(|error| format!("the session queue cannot be read: {error}"))?;
+        let remaining = events.len().saturating_sub(MAX_EVENTS_PER_MONITOR_READ);
+        events.truncate(MAX_EVENTS_PER_MONITOR_READ);
+        Ok(DrainResponse::MonitorEvents {
+            session_id: target.session_id,
+            ended: target.lifecycle.has_ended(),
+            events,
+            remaining,
+        })
     }
 
     /// Withdraw the session's own monitor's presence, when it exits.

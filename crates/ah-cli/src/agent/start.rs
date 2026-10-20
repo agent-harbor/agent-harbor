@@ -7151,25 +7151,36 @@ impl AgentStartArgs {
         // agent's environment. A session whose monitor would have neither
         // that route nor the database write gets no note: delivering it would
         // duplicate every event the monitor streams.
+        //
+        // Every sandbox also hides the daemon database from the agent
+        // (`specs/Sensitive-Data-Sources.md` § "The sandbox removes every other
+        // path"), so the session's own monitor inside this arm's Linux local
+        // sandbox reads its queue through the same endpoint too: the arm binds
+        // one for every session it sandboxes, not only for one with a note.
         #[cfg(target_os = "linux")]
         let mut monitor_drain_endpoint = None;
-        let monitor_socket =
-            if self.proxy_note.is_some() || self.monitor_bootstrap.is_some() || tui_inject_armed {
-                match inherited_monitor_socket.clone() {
-                    Some(socket) => Some(socket),
-                    #[cfg(target_os = "linux")]
-                    None if self.sandbox && self.sandbox_type == "local" => {
-                        monitor_drain_endpoint =
-                            session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
-                        monitor_drain_endpoint
-                            .as_ref()
-                            .map(|endpoint| endpoint.socket_path().to_path_buf())
-                    }
-                    None => None,
+        let own_monitor_is_sandboxed =
+            cfg!(target_os = "linux") && self.sandbox && self.sandbox_type == "local";
+        let monitor_socket = if self.proxy_note.is_some()
+            || self.monitor_bootstrap.is_some()
+            || tui_inject_armed
+            || own_monitor_is_sandboxed
+        {
+            match inherited_monitor_socket.clone() {
+                Some(socket) => Some(socket),
+                #[cfg(target_os = "linux")]
+                None if self.sandbox && self.sandbox_type == "local" => {
+                    monitor_drain_endpoint =
+                        session_binding.as_ref().and_then(bind_monitor_drain_endpoint);
+                    monitor_drain_endpoint
+                        .as_ref()
+                        .map(|endpoint| endpoint.socket_path().to_path_buf())
                 }
-            } else {
-                None
-            };
+                None => None,
+            }
+        } else {
+            None
+        };
         match (monitor_socket.as_ref(), session_binding.as_ref()) {
             (Some(socket), Some(binding)) => {
                 config = config

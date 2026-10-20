@@ -1760,8 +1760,8 @@ when its launch hands it one (§ "The drain endpoint"), and the endpoint runs th
 same heartbeat, delivery record (writes first, then the note's position, in one
 write transaction) and withdrawal on the trusted side:
 
-- `ah agent start`'s Linux local-sandbox arm binds one for a session with a note
-  or a monitor bootstrap, carries its directory in read-only, and sets it on the
+- `ah agent start`'s Linux local-sandbox arm binds one for every session it
+  sandboxes, carries its directory in read-only, and sets it on the
   agent as `AH_NOTIFICATION_MONITOR_SOCKET` with
   `AH_NOTIFICATION_DRAIN_SESSION_ID`;
 - `ah sandbox --session-id` hosts one beside the hook's and the note's, and the
@@ -1998,7 +1998,17 @@ The session's own monitor has an endpoint of its own, under reader `monitor`
   monitor writes events through `P`, that it is about to, and answers
   `{"result":"monitor_recorded","note_position":N}` with the note's position
   read in the same write transaction; the monitor writes only events past `N`;
-- `{"protocol":1,"op":"withdraw"}` withdraws its presence when it exits.
+- `{"protocol":1,"op":"withdraw"}` withdraws its presence when it exits;
+- `{"protocol":1,"op":"read","through":P}` answers
+  `{"result":"monitor_events","session_id":S,"ended":E,"events":[…],"remaining":R}`:
+  the session's events after `P` in the § "Event shape", at most 256 per
+  answer with `R` more waiting, and whether the session had ended, read before
+  the events. It consumes nothing. Every sandbox hides the daemon database
+  ([Sensitive-Data-Sources.md](Sensitive-Data-Sources.md) § "The sandbox
+  removes every other path"), so the own monitor in one reads its queue this
+  way, and closes its stream only on an answer with `E` true and `R` zero.
+  `ah agent start`'s Linux local-sandbox arm therefore binds a monitor
+  endpoint for every session it sandboxes, not only one with a note.
 
 `P` is bounded by the session's newest event, so a holder cannot mark events
 delivered that are not queued yet. A holder can mark its own session's monitor
