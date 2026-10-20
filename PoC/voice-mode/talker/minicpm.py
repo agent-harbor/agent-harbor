@@ -24,6 +24,10 @@ from scipy.signal import resample_poly
 
 log = logging.getLogger("talker.minicpm")
 
+class _Cancelled(Exception):
+    """Raised from a forward pre-hook to abort generation mid-chunk."""
+
+
 VOICE_PREFIX = "Clone the voice in the provided audio prompt."
 STYLE = "Please chat with the user in a highly human-like and oral style. "
 
@@ -52,8 +56,22 @@ class MiniCpmTalker:
             init_tts=True,
         )
         model.eval().cuda()
-        model.init_tts()
+        # Token2wav (flow matching + HiFT vocoder) settings: fp16 and fewer
+        # flow steps trade a little audio quality for decoding speed.
+        model.init_tts(enable_float16=os.environ.get("TALKER_TTS_FP16", "1") == "1",
+                       n_timesteps=int(os.environ.get("TALKER_FLOW_STEPS", "10")))
         self.model = model
+        # Barge-in: the generator only yields once per second of audio, so a
+        # cancel is checked before every LLM and TTS forward step instead.
+        self._cancelled: Callable[[], bool] = lambda: False
+
+        def check(_module, _args):
+            if self._cancelled():
+                raise _Cancelled()
+
+        model.llm.register_forward_pre_hook(check)
+        model.tts.model.register_forward_pre_hook(check)
+        self.profile = _Profile(model) if os.environ.get("TALKER_PROFILE") == "1" else None
         self.max_new_tokens = max_new_tokens
         voice_ref = voice_ref or os.path.join(path, "assets", "HT_ref_audio.wav")
         self.ref_audio, _ = librosa.load(voice_ref, sr=16000, mono=True)
@@ -130,6 +148,9 @@ class MiniCpmTalker:
 
     def generate(self, cancelled: Callable[[], bool]) -> Iterator[tuple[str, object]]:
         self.user_turn_open = False
+        self._cancelled = cancelled
+        if self.profile:
+            self.profile.reset()
         it = self.model.streaming_generate(
             session_id=self.session_id,
             generate_audio=True,
@@ -150,8 +171,13 @@ class MiniCpmTalker:
                         a = wav.reshape(-1).float().cpu().numpy() if torch.is_tensor(wav) else np.asarray(wav).reshape(-1)
                         if a.size:
                             yield "audio", a.astype(np.float32)
+        except _Cancelled:
+            pass
         finally:
+            self._cancelled = lambda: False
             it.close()
+            if self.profile:
+                self.profile.report()
 
     def warmup(self) -> None:
         t0 = time.monotonic()
@@ -160,3 +186,62 @@ class MiniCpmTalker:
         for _ in self.generate(lambda: False):
             pass
         log.info("warm-up %.1fs", time.monotonic() - t0)
+
+
+class _Profile:
+    """TALKER_PROFILE=1: where a reply's time goes (CUDA-synchronized)."""
+
+    def __init__(self, model):
+        import importlib
+
+        self.t: dict[str, float] = {}
+        self.n: dict[str, int] = {}
+        utils = importlib.import_module(type(model).__module__.rsplit(".", 1)[0] + ".utils")
+        self._wrap(utils.ChunkPrefillChunkGenerate, "chunk_generate", "llm")
+        self._wrap_gen(utils.TTSStreamingGenerator, "generate_with_buffer", "tts")
+        tok = model.tts.audio_tokenizer
+        self._wrap(type(tok), "stream", "token2wav")
+
+    def _wrap(self, cls, name, label):
+        orig = getattr(cls, name)
+        prof = self
+
+        def wrapped(*a, **k):
+            t0 = time.monotonic()
+            try:
+                return orig(*a, **k)
+            finally:
+                torch.cuda.synchronize()
+                prof.add(label, time.monotonic() - t0)
+
+        setattr(cls, name, wrapped)
+
+    def _wrap_gen(self, cls, name, label):
+        orig = getattr(cls, name)
+        prof = self
+
+        def wrapped(*a, **k):
+            g = orig(*a, **k)
+            while True:
+                t0 = time.monotonic()
+                try:
+                    v = next(g)
+                except StopIteration:
+                    prof.add(label, time.monotonic() - t0)
+                    return
+                torch.cuda.synchronize()
+                prof.add(label, time.monotonic() - t0)
+                yield v
+
+        setattr(cls, name, wrapped)
+
+    def add(self, label, dt):
+        self.t[label] = self.t.get(label, 0.0) + dt
+        self.n[label] = self.n.get(label, 0) + 1
+
+    def reset(self):
+        self.t.clear()
+        self.n.clear()
+
+    def report(self):
+        log.info("profile: %s", ", ".join(f"{k} {v:.2f}s/{self.n[k]}" for k, v in self.t.items()))
