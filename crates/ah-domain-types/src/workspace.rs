@@ -30,9 +30,11 @@
 //! - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
 //! - `AH_HOME`: Override the base directory for local state/databases
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -52,7 +54,52 @@ pub fn is_dev_mode() -> bool {
 ///
 /// Returns the absolute path to the git worktree root directory,
 /// or `None` if not in a git repository.
+///
+/// # Why this is memoized
+///
+/// The answer costs a `git rev-parse --show-toplevel` — a process spawn and
+/// roughly 15 ms. In dev mode it is on the path of *every* state path Agent
+/// Harbor resolves ([`ah_state_base_dir`] appends the worktree suffix), which
+/// includes the crash-recovery sweep at the start of every `ah` invocation,
+/// so an uncached call shows up as startup latency in a tool a user runs
+/// hundreds of times a day.
+///
+/// The result is cached per working directory, because that is the only
+/// input `git rev-parse` has: two directories can be in different worktrees,
+/// but one directory's worktree root does not change inside a process's
+/// lifetime in any way Agent Harbor supports (a `git init` under a path a
+/// long-lived process has already resolved would need that process restarted
+/// anyway). The cache is per process and is never persisted.
 pub fn detect_workspace_root() -> Option<PathBuf> {
+    // Without a working directory there is no cache key, so the question is
+    // asked every time — and `git rev-parse` would be answering about a
+    // directory we cannot name either.
+    let Some(cwd) = std::env::current_dir().ok() else {
+        return git_toplevel();
+    };
+    let cache = WORKTREE_ROOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    // A poisoned lock means another thread panicked mid-insert; the map is
+    // still a valid memo, so it is recovered rather than giving up the cache.
+    if let Some(cached) =
+        cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&cwd).cloned()
+    {
+        return cached;
+    }
+    let root = git_toplevel();
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(cwd, root.clone());
+    root
+}
+
+/// The memo [`detect_workspace_root`] keeps, keyed by the working directory
+/// the answer was read for.
+static WORKTREE_ROOTS: OnceLock<Mutex<HashMap<PathBuf, Option<PathBuf>>>> = OnceLock::new();
+
+/// Ask git for the current worktree root. The uncached half of
+/// [`detect_workspace_root`].
+fn git_toplevel() -> Option<PathBuf> {
     std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .output()
@@ -469,6 +516,38 @@ pub fn get_default_log_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `detect_workspace_root` asks git once per working directory and
+    /// serves every later call for that directory from its memo.
+    ///
+    /// In dev mode this is on the path of every state path Agent Harbor
+    /// resolves — including the crash-recovery sweep that runs at the start
+    /// of every `ah` invocation — so an uncached call is ~15 ms of startup
+    /// latency per resolution. The memo is proved by planting an answer
+    /// `git rev-parse` could never give and seeing it come back.
+    #[test]
+    fn test_detect_workspace_root_is_memoized_per_directory() {
+        let cwd = std::env::current_dir().expect("a working directory");
+        let real = detect_workspace_root();
+        let cache = WORKTREE_ROOTS.get().expect("the memo exists after the first call");
+        assert_eq!(
+            cache.lock().expect("memo").get(&cwd).cloned(),
+            Some(real.clone()),
+            "the answer is memoized under the directory it was read for"
+        );
+
+        let planted = PathBuf::from("/planted/by/the/test");
+        cache.lock().expect("memo").insert(cwd.clone(), Some(planted.clone()));
+        assert_eq!(
+            detect_workspace_root(),
+            Some(planted),
+            "a second call for the same directory is served from the memo, not from a new \
+             `git rev-parse`"
+        );
+
+        // Leave the real answer behind: other tests in this process read it.
+        cache.lock().expect("memo").insert(cwd, real);
+    }
 
     #[test]
     fn test_path_hash_deterministic() {
