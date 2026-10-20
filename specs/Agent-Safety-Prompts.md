@@ -1,7 +1,7 @@
 ---
 title: Third-Party Agent Safety Prompts
 status: Draft
-last_updated: 2026-10-17
+last_updated: 2026-10-20
 ---
 
 <!-- cspell:words rmtree -->
@@ -36,31 +36,68 @@ nothing in its place.
 
 ## What Claude Code still prompts for in bypass mode
 
-Researched against the Claude Code documentation and changelog on 2026-10-17
-(`permission-modes`, `permissions`, `hooks`, `headless`, `cli-reference`,
-changelog 2.1.293–2.1.302). M-S1 replaces this list with a version-pinned
-catalogue measured against the real binary.
+**The measured catalogue is
+[3rd-Party-Agents/Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md).**
+It is per Claude Code version, it is proved by
+`test_safety_prompt_catalogue_probe` against the real binary, and it is what
+M-S3's gate and M-S4's scenarios are written against. The summary:
 
-| Prompt                                                                                                                                       | Survives bypass                                             | Can configuration turn it off?                                                                                              |
-| -------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `rm`/`rmdir` on a critical path (root, top-level dirs, home, cwd and its parents, `"$VAR"/*`, `rm -rf "$(pwd)"`, Git Bash `/c/Users/<name>`) | Yes, in interactive sessions                                | No. No documented setting, environment variable or flag disables it, and a `PreToolUse` hook's `"allow"` does not clear it. |
-| Tools matched by an explicit `ask` rule                                                                                                      | Yes                                                         | Yes: Agent Harbor sets no `ask` rules, and must not inherit any from user settings it controls.                             |
-| `AskUserQuestion`, MCP tools marked `requiresUserInteraction`                                                                                | Yes                                                         | No. These are questions, handled by [Agent-Question-Automation.md](Agent-Question-Automation.md).                           |
-| Reads outside the working directories                                                                                                        | Only with `permissions.blockReadsOutsideWorkingDirectories` | Yes: leave it unset.                                                                                                        |
-| Workspace trust dialog                                                                                                                       | Yes                                                         | Yes: Agent Harbor already seeds the byte-exact `projects` key (`crates/ah-agents/src/claude.rs`).                           |
-| Protected paths (`.git`, `.claude`, shell rc files, `.mcp.json`)                                                                             | No: allowed in bypass                                       | Not needed.                                                                                                                 |
+- **One confirmation survives bypass mode for the commands this spec is
+  about**: the **critical-path removal check** on `rm` and `rmdir`. Its
+  refusal carries `circuitBreaker: "dangerousRemoval"`, which the agent marks
+  `bypassImmune`, so neither `--dangerously-skip-permissions`, nor an `allow`
+  permission rule, nor a `PreToolUse` hook returning `"allow"` clears it, and
+  no setting, flag or environment variable disables it.
+- **Critical means**: the filesystem root, any direct child of `/`, the home
+  directory, the working directory, an additional working directory, or an
+  ancestor of either — plus the targets the agent cannot resolve before the
+  shell runs: `"$VAR"/*`, `$1/*`, a bare `*`, a `..` chain, `~/*`, and (from
+  2.1.281) `"$(pwd)"` and a variable followed by a top-level directory name.
+- **The check reads the command string, before expansion.** A perfectly safe
+  `rm -rf "$BUILD"/*` with `BUILD` set to a workspace directory prompts
+  exactly like `rm -rf "$UNSET"/*` — measured, both versions. That is why
+  acceptance has to be paired with the exec-time veto below rather than with a
+  smarter answer.
+- **It is not a safety boundary Agent Harbor can lean on.** On the version
+  this repository pins today, `sh -c 'rm -rf $UNSET/*'` ran with **no prompt
+  at all**, and the shell expanded it to `rm -rf` over **every top-level
+  directory on the host** — measured, and stopped only by the test harness's
+  recording stub. `bash -c 'rm -rf /'` likewise ran unprompted, and PowerShell
+  `Remove-Item` is denied or allowed outright and never prompts. "The agent
+  did not prompt" is not evidence that a command is safe; that measurement is
+  why the exec-time veto below is the load-bearing part of this initiative and
+  the agent's prompt is not.
+- **An unanswered prompt is denied, not hung** (2.1.300): a two-minute
+  countdown, then a denial, and after three unanswered prompts in a session the
+  prompt is not shown at all. Answering resets that counter. So M-S3's gate has
+  a deadline, and a session that parks a prompt must publish its Class 1
+  notification immediately.
+
+The other confirmations an unattended session can meet, and what to do about
+them:
+
+| Prompt                                                           | Survives bypass                                             | Can configuration turn it off?                                                                    |
+| ---------------------------------------------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `rm`/`rmdir` on a critical path                                  | Yes                                                         | **No.** See the catalogue.                                                                        |
+| Tools matched by an explicit `ask` rule                          | Yes                                                         | Yes: Agent Harbor sets no `ask` rules, and must not inherit any from user settings it controls.   |
+| `AskUserQuestion`, MCP tools marked `requiresUserInteraction`    | Yes                                                         | No. These are questions, handled by [Agent-Question-Automation.md](Agent-Question-Automation.md). |
+| Reads outside the working directories                            | Only with `permissions.blockReadsOutsideWorkingDirectories` | Yes: leave it unset.                                                                              |
+| Workspace trust dialog                                           | Yes                                                         | Yes: Agent Harbor already seeds the byte-exact `projects` key (`crates/ah-agents/src/claude.rs`). |
+| Protected paths (`.git`, `.claude`, shell rc files, `.mcp.json`) | No: allowed in bypass                                       | Not needed.                                                                                       |
 
 Notes:
 
-- The critical-path check runs before the command executes, so whatever
-  answers it does not know the expansion either. That is why acceptance must
-  be paired with an exec-time veto, not with a smarter static check.
 - In headless mode (`-p`), a surviving prompt goes to the permission-prompt
   host (`canUseTool`, `--permission-prompt-tool`) and is denied when there is
   none. Agent Harbor's MCP permission-prompt tool is that host there; the TUI
   driver is the host in interactive sessions.
-- `CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT=1` (2.1.299) widens the check to
-  `rm` built at run time inside `-c` scripts. Agent Harbor never sets it.
+- Agent Harbor sets **none** of the environment variables that change this
+  behaviour (`CLAUDE_CODE_STRICT_INLINE_SHELL_RM_PROMPT`,
+  `CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT`,
+  `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT`,
+  `CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT`,
+  `CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY`), and must not start to; the
+  catalogue says what each one does.
 
 ## Exec-time veto
 
@@ -159,6 +196,14 @@ layer cannot cause damage.
 The test refuses to run, and reports a failure rather than a skip, unless
 every layer below is in place.
 
+The layers a test must have depend on one thing: whether a destructive-shaped
+command is ever **allowed to run**. A test that accepts the prompts — M-S4's —
+needs all seven. M-S1's catalogue probe answers **No** to every prompt and so
+never allows one; it establishes layers 5, 2 and 4 (through
+`SafetyHarness::establish_without_disposable_machine`), which are what contain
+a _lost_ answer, and its harness evidence records layer 1 as not checked so no
+log can be mistaken for a fully isolated run. No other test may omit layer 1.
+
 1. **Disposable machine.** Cases whose expansion reaches `/`, a top-level
    directory or `$HOME` run only inside a throwaway VM (`just test-in-vm`)
    whose disk is discarded afterwards.
@@ -199,6 +244,9 @@ appear only in cases that run with all seven layers.
 
 ## Related specs
 
+- [3rd-Party-Agents/Claude-Code-Safety-Prompts.md](3rd-Party-Agents/Claude-Code-Safety-Prompts.md):
+  the measured catalogue, per Claude Code version, and the recognizer it
+  documents.
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md): halt categories and the
   prevented-halts accounting.
 - [Agent-Question-Automation.md](Agent-Question-Automation.md): native-TUI
