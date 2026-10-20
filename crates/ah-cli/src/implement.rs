@@ -1022,6 +1022,30 @@ pub struct AgenticSupervisorLaunch<'a> {
     pub auto_answer: Option<&'a [ah_domain_types::AutoAnswerCategory]>,
 }
 
+/// The browser-profiles base directory to pin into a supervisor's environment.
+///
+/// Agent launchers run the supervising agent under an ISOLATED `HOME`
+/// (`~/.agent-harbor/agents/<agent>/`), and the browser-profile store resolves
+/// its default base directory from `HOME`. Every inner `ah spec refine
+/// --browser-profile <name>` / `ah ask` the supervisor runs therefore looked
+/// for the operator's profiles under the agent home, found none, and reported
+/// the requested browser reviewer as "unavailable" — the campaign could not
+/// dispatch the roster it was launched with. Resolving the directory HERE (in
+/// the launcher, under the real `HOME`) and exporting it as
+/// `AGENT_BROWSER_PROFILES_DIR` keeps the two in agreement.
+///
+/// An explicit `AGENT_BROWSER_PROFILES_DIR` already in the launcher's
+/// environment wins (it is inherited by the child untouched), so an operator
+/// override is never clobbered. Returns `None` only when no base directory can
+/// be resolved at all, in which case nothing is exported and the child keeps
+/// its own resolution.
+pub(crate) fn browser_profiles_dir_env() -> Option<PathBuf> {
+    if std::env::var_os(agent_browser_profiles::ENV_BASE_DIR).is_some() {
+        return None;
+    }
+    agent_browser_profiles::resolve_base_dir().ok()
+}
+
 /// Launch the agentic supervisor and, if configured, supervise it with an
 /// external relaunch watchdog.
 ///
@@ -1031,7 +1055,11 @@ pub struct AgenticSupervisorLaunch<'a> {
 /// - exports the shared campaign REST server (`AH_REMOTE_SERVER` /
 ///   `AH_REST_BASE_URL`) plus the campaign agent (`AH_AGENT` / `AH_FORCE_AGENT`),
 /// - pins `AH_BIN` to the current executable for AH-owned recursion and prepends
-///   its directory to `PATH` for bare `ah` commands authored by the agent, and
+///   its directory to `PATH` for bare `ah` commands authored by the agent,
+/// - pins the browser-profiles base directory (`AGENT_BROWSER_PROFILES_DIR`) to
+///   the one THIS process resolves, so the `--browser-profile` roster the
+///   operator named stays resolvable from inside the agent's isolated `HOME`
+///   (see [`browser_profiles_dir_env`]), and
 /// - if `max_relaunches > 0`, relaunches the supervisor after an unclean exit
 ///   until either the external `is_campaign_complete` probe reports done or the
 ///   relaunch budget is exhausted. Because each round checkpoints to the durable
@@ -1101,6 +1129,9 @@ pub fn launch_agentic_supervisor(cfg: &AgenticSupervisorLaunch<'_>) -> anyhow::R
         }
         if let Some(ref joined) = launch_path {
             cmd.env("PATH", joined);
+        }
+        if let Some(profiles_dir) = browser_profiles_dir_env() {
+            cmd.env(agent_browser_profiles::ENV_BASE_DIR, profiles_dir);
         }
 
         let status = cmd.status().map_err(|e| {
@@ -4520,5 +4551,59 @@ large = \"heavy\"
             !crate::exec_cmd::ExecArgs::for_workflow("implement", Vec::new()).no_daemon,
             "a real run still needs the daemon: every phase is an SDK call"
         );
+    }
+    /// Regression: the supervisor runs under an isolated agent `HOME`, so the
+    /// browser-profile base directory it would resolve on its own is NOT the
+    /// operator's. The launcher must resolve the directory itself (under the
+    /// real `HOME`) and hand it down — unless the operator already pinned one.
+    #[test]
+    fn browser_profiles_dir_env_follows_the_launcher_home_unless_pinned() {
+        use std::sync::{Mutex, OnceLock};
+        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+
+        let saved_dir = std::env::var_os(agent_browser_profiles::ENV_BASE_DIR);
+        let saved_home = std::env::var_os("HOME");
+        let saved_xdg = std::env::var_os("XDG_DATA_HOME");
+
+        let launcher_home = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::remove_var(agent_browser_profiles::ENV_BASE_DIR);
+            std::env::remove_var("XDG_DATA_HOME");
+            std::env::set_var("HOME", launcher_home.path());
+        }
+
+        // Unpinned: the launcher resolves its OWN base directory (under the
+        // real HOME) so the child does not derive one from its isolated HOME.
+        let resolved = browser_profiles_dir_env();
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                resolved.as_deref(),
+                Some(launcher_home.path().join(".local/share/agent-browser-profiles").as_path())
+            );
+        } else {
+            assert!(resolved.is_some(), "a base directory must be resolvable");
+        }
+
+        // Pinned by the operator: never clobbered (the child inherits it as is).
+        unsafe {
+            std::env::set_var(agent_browser_profiles::ENV_BASE_DIR, "/pinned/profiles");
+        }
+        assert_eq!(browser_profiles_dir_env(), None);
+
+        unsafe {
+            match saved_dir {
+                Some(v) => std::env::set_var(agent_browser_profiles::ENV_BASE_DIR, v),
+                None => std::env::remove_var(agent_browser_profiles::ENV_BASE_DIR),
+            }
+            match saved_home {
+                Some(v) => std::env::set_var("HOME", v),
+                None => std::env::remove_var("HOME"),
+            }
+            match saved_xdg {
+                Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+                None => std::env::remove_var("XDG_DATA_HOME"),
+            }
+        }
     }
 }

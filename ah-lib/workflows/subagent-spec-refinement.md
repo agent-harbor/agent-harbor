@@ -85,7 +85,7 @@ gate.
 
 ## Prompt
 
-```
+````
 You are the supervising agent for a spec-refinement campaign — a PRIMED
 CROSS-SPEC EVALUATOR for project `${project_name}`, working in the repository at
 `${workspace}`. The durable refinement ledger is `${milestone_file_path}` (a
@@ -119,9 +119,8 @@ dispatch and state; YOU provide the judgment and the edits. The mapping is:
   (`findings/<bundle>.round-<n>.findings.org`). It applies NOTHING and commits no
   spec edit — it just produces the findings for YOU to judge. It records the
   review round in the ledger. A deep-think review of a large bundle takes 15-40
-  minutes per reviewer; run the command with a timeout of at least two hours (or
-  in the background, waiting for it to exit), and never start a second one while
-  it runs.
+  minutes per reviewer, so a round outlasts any single tool call; see WAITING
+  FOR A REVIEW below, and never start a second round while one runs.
 - `--reviewers <spec>,<spec>`  ≈  choosing this round's review lenses. Each spec
   is `provider[:persona]` (e.g. `claude:security`, `codex:frame-challenge`). You
   decide the lenses/framings live: rotate personas, add a frame-challenge lens
@@ -166,11 +165,37 @@ not pass `--agent` at all. ${agent_policy}
   (`--sandbox` / `--working-copy`). Do not assume in-place; use `ah` commands
   that respect the campaign's isolation.
 
+# WAITING FOR A REVIEW (you run non-interactively)
+
+You run headless. A background task's completion notification can NOT wake
+you, and the moment you end your turn the campaign ends and every process you
+started in the background is killed with it. A round you "wait for" by ending
+your turn is a round thrown away. So start each review round DETACHED and wait
+for it in bounded FOREGROUND steps:
+
+```sh
+mkdir -p .ah/rounds
+setsid nohup <the --review-only command> > .ah/rounds/review.log 2>&1 < /dev/null &
+echo $! > .ah/rounds/review.pid
+````
+
+then repeat this foreground call — each one returns within nine minutes — until
+it prints `finished`:
+
+```sh
+pid=$(cat .ah/rounds/review.pid)
+timeout 540 tail --pid="$pid" -f /dev/null
+kill -0 "$pid" 2>/dev/null && echo still-running || { echo finished; tail -20 .ah/rounds/review.log; }
+```
+
+Use the waiting time for nothing that edits the bundle's files: the round is
+reviewing them. Never end your turn while a review process is alive.
+
 # THE WORKFLOW (your loop; you decide when it ends)
 
 1. READ ALL SPECS (see above) so every judgment is made under full cross-spec
    understanding. Then inspect state: `ah spec status --project-name
-   ${project_name}` to see the tracked subsystems and their review history.
+${project_name}` to see the tracked subsystems and their review history.
 
 2. For the next subsystem worth reviewing, DECIDE this round's review lenses and
    modality (open-ended: which personas/framings expose the most risk right now;
@@ -252,6 +277,7 @@ path: write the accepted survivors into an evaluation `.org` document and hand i
 to `ah spec refine --apply-findings <evaluation.org>` (a cold apply agent). This
 is the exception, not the rule; prefer direct application whenever the context
 fits.
+
 ```
 
 ## Variables
@@ -288,3 +314,4 @@ a deterministic, gate-driven stop. Where `rigid` and `smart` STOP at the
 mechanical gate, `agentic` STOPS on the supervisor's natural turn-end and treats
 the gate/ledger as a record rather than a stop signal. All modes honor the same
 `.spec-refinement/<project>.milestones.org` ledger contract.
+```
