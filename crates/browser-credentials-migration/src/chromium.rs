@@ -12,6 +12,7 @@ use super::{
     BrowserFamily, BrowserInstallation, BrowserProfileInfo, Cookie, CookieError, CookieExpiry,
     CookieReader, CookieValue, CookieWriter, SameSite,
 };
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 use rusqlite::{Connection, OpenFlags, params};
 use std::{
     fs,
@@ -237,17 +238,17 @@ impl ChromiumCookieStore {
         self.profile_dir.join("Cookies")
     }
 
-    /// Open the Cookies database in read-only mode.
+    /// Open the Cookies database read-only, with the untrusted-database
+    /// hardening (`ah-foreign-sqlite`): a source store is written by a
+    /// browser, not by Agent Harbor. Reads of a managed import target go
+    /// through the same path; the hardening costs them nothing but the
+    /// `quick_check` of a small file.
     fn open_readonly(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
         if !db_path.exists() {
             return Err(CookieError::DatabaseNotFound(db_path));
         }
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        Ok(conn)
+        Ok(open_foreign_sqlite(&db_path, ForeignOpenOptions::new())?)
     }
 
     /// Open the Cookies database in read-write mode, creating it if needed.
@@ -980,6 +981,29 @@ mod tests {
 
         drop(conn);
         store
+    }
+
+    /// SDS2: a source store goes through the hardened foreign open, whose
+    /// `quick_check` refuses a file that is not a database before any query.
+    #[test]
+    fn test_read_cookies_refuses_non_database_store() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("Cookies"),
+            b"invented non-database bytes ".repeat(300),
+        )
+        .unwrap();
+        let store = ChromiumCookieStore::new(dir.path());
+        let error = store.read_cookies(&[".example.test"]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CookieError::ForeignDatabase(
+                    ah_foreign_sqlite::ForeignSqliteError::IntegrityCheckFailed { .. }
+                )
+            ),
+            "{error}"
+        );
     }
 
     #[test]

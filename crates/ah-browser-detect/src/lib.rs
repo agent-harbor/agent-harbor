@@ -105,6 +105,11 @@ pub enum DetectError {
     Io(#[from] std::io::Error),
     #[error("database error: {0}")]
     Sql(#[from] rusqlite::Error),
+    /// A cookie store was refused by the untrusted-database hardening
+    /// (`ah-foreign-sqlite`): it failed `quick_check`, or a setting did not
+    /// take effect.
+    #[error("foreign database error: {0}")]
+    ForeignDb(#[from] ah_foreign_sqlite::ForeignSqliteError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
     #[error("browser config error: {0}")]

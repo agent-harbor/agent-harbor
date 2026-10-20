@@ -17,7 +17,8 @@ use super::{
     BrowserFamily, BrowserInstallation, BrowserProfileInfo, Cookie, CookieError, CookieExpiry,
     CookieReader, CookieValue, SameSite,
 };
-use rusqlite::{Connection, OpenFlags};
+use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
@@ -47,17 +48,14 @@ impl FirefoxCookieStore {
         self.profile_dir.join("cookies.sqlite")
     }
 
-    /// Open the database in read-only mode.
+    /// Open the database read-only, with the untrusted-database hardening
+    /// (`ah-foreign-sqlite`): Firefox writes this file, not Agent Harbor.
     fn open_readonly(&self) -> Result<Connection, CookieError> {
         let db_path = self.cookie_db_path();
         if !db_path.exists() {
             return Err(CookieError::DatabaseNotFound(db_path));
         }
-        let conn = Connection::open_with_flags(
-            &db_path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        Ok(conn)
+        Ok(open_foreign_sqlite(&db_path, ForeignOpenOptions::new())?)
     }
 
     /// Expand domain filters to match Firefox's `host` column conventions.
@@ -373,6 +371,29 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    /// SDS2: the store goes through the hardened foreign open, whose
+    /// `quick_check` refuses a file that is not a database before any query.
+    #[test]
+    fn test_read_firefox_cookies_refuses_non_database_store() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("cookies.sqlite"),
+            b"invented non-database bytes ".repeat(300),
+        )
+        .unwrap();
+        let store = FirefoxCookieStore::new(dir.path());
+        let error = store.read_cookies(&[".example.test"]).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                CookieError::ForeignDatabase(
+                    ah_foreign_sqlite::ForeignSqliteError::IntegrityCheckFailed { .. }
+                )
+            ),
+            "{error}"
+        );
     }
 
     #[test]

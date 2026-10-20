@@ -191,6 +191,7 @@ name = "agent-browser-profiles-utils"
 version = "0.6.14"
 dependencies = [
  "agent-browser-profiles",
+ "ah-foreign-sqlite",
  "browser-credentials-migration",
  "rusqlite",
  "tempfile",
@@ -1163,6 +1164,7 @@ dependencies = [
 name = "ah-browser-detect"
 version = "0.6.14"
 dependencies = [
+ "ah-foreign-sqlite",
  "glob",
  "rookie",
  "rusqlite",
@@ -1220,6 +1222,7 @@ dependencies = [
  "ah-file-ref",
  "ah-fleetctl",
  "ah-followerd",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots",
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
@@ -5923,6 +5926,7 @@ dependencies = [
  "ah-authenticator",
  "ah-cred-test-server",
  "ah-credentials",
+ "ah-foreign-sqlite",
  "cbc",
  "chrono",
  "ci-skip-tracker",
