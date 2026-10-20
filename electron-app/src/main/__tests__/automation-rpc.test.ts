@@ -186,6 +186,8 @@ interface AutomationRpcTestState {
   launchPersistentContextCalls: unknown[][];
   // When set, the Playwright mock launches this fake browser (forwarding-setup tests).
   setupLaunch?: (...args: unknown[]) => Promise<unknown>;
+  // The work areas the Electron `screen` mock reports (forwarding-setup tests).
+  displays?: Array<{ x: number; y: number; width: number; height: number }>;
   consoleMessages: string[];
 }
 
@@ -282,6 +284,14 @@ const state = () => {
 export const app = {
   getPath: name => '/tmp/automation-rpc-test-user-data',
   quit: () => undefined,
+};
+
+const workAreas = () =>
+  state().displays ?? [{ x: 0, y: 0, width: 1920, height: 1080 }];
+
+export const screen = {
+  getAllDisplays: () => workAreas().map(workArea => ({ workArea })),
+  getPrimaryDisplay: () => ({ workArea: workAreas()[0] }),
 };
 
 export const session = {
@@ -5511,6 +5521,11 @@ interface FakeSetupBrowser {
   cdpCalls: Array<{ method: string; params?: unknown }>;
   windowState: string;
   visibilityState: string;
+  bounds: { left: number; top: number; width: number; height: number };
+  product: string;
+  userAgent: string;
+  /** How many elements a locator matches (the query truncation check). */
+  matchCount: number;
   closePage: () => void;
   context: Record<string, unknown>;
 }
@@ -5523,6 +5538,11 @@ function createFakeSetupBrowser(): FakeSetupBrowser {
     cdpCalls: [],
     windowState: 'normal',
     visibilityState: 'visible',
+    bounds: { left: 100, top: 60, width: 1280, height: 900 },
+    product: 'Chrome/141.0.7390.54',
+    userAgent:
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36',
+    matchCount: 1,
     closePage: () => undefined,
     context: {},
   };
@@ -5551,10 +5571,23 @@ function createFakeSetupBrowser(): FakeSetupBrowser {
       fake.calls.push(
         `evaluate:${String(fn).includes('visibilityState') ? 'visibility' : 'other'}`,
       );
-      return fake.visibilityState;
+      return {
+        visibilityState: fake.visibilityState,
+        availLeft: 0,
+        availTop: 0,
+        availWidth: 1920,
+        availHeight: 1080,
+      };
     },
     locator: () => ({ allTextContents: async () => ['Settings'] }),
-    getByRole: () => ({ count: async () => 1, click: async () => undefined }),
+    getByRole: () => ({
+      count: async () => fake.matchCount,
+      click: async () => undefined,
+      press: async (key: string) => {
+        fake.calls.push(`press:${key}`);
+      },
+      evaluateAll: async () => [],
+    }),
     getByLabel: () => ({ count: async () => 1 }),
     waitForLoadState: async () => undefined,
     opener: async () => null,
@@ -5581,8 +5614,22 @@ function createFakeSetupBrowser(): FakeSetupBrowser {
         if (method === 'Browser.getWindowForTarget') {
           return {
             windowId: 7,
-            bounds: { windowState: fake.windowState, width: 1280, height: 900 },
+            bounds: { windowState: fake.windowState, ...fake.bounds },
           };
+        }
+        if (method === 'Browser.getVersion') {
+          return { product: fake.product, userAgent: fake.userAgent };
+        }
+        if (method === 'Browser.setWindowBounds') {
+          const bounds = (params as { bounds: Record<string, number> }).bounds;
+          if (typeof bounds.left === 'number') {
+            fake.bounds = {
+              left: bounds.left,
+              top: bounds.top,
+              width: bounds.width,
+              height: bounds.height,
+            };
+          }
         }
         return {};
       },
@@ -5662,6 +5709,15 @@ test.describe('forwarding-setup window', () => {
           height: 900,
           visibilityState: 'visible',
           restoreAttempted: false,
+          bounds: { left: 100, top: 60, width: 1280, height: 900 },
+          workAreas: [{ left: 0, top: 0, width: 1920, height: 1080 }],
+          pageScreen: { left: 0, top: 0, width: 1920, height: 1080 },
+          placement:
+            process.platform === 'linux' && process.env.WAYLAND_DISPLAY ? 'compositor' : 'global',
+          moved: false,
+          onScreen: true,
+          product: 'Chrome/141.0.7390.54',
+          userAgent: fake.userAgent,
         });
         expect(state.launchPersistentContextCalls).toHaveLength(1);
         const [launchedDir, launchOptions] = state.launchPersistentContextCalls[0] as [
@@ -5679,7 +5735,10 @@ test.describe('forwarding-setup window', () => {
         expect(fake.initScripts).toHaveLength(1);
         expect(fake.initScripts[0]).toContain('webdriver');
         expect(fake.initScripts[0]).not.toContain('visibilityState');
-        expect(fake.cdpCalls.map(call => call.method)).toEqual(['Browser.getWindowForTarget']);
+        expect(fake.cdpCalls.map(call => call.method)).toEqual([
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+        ]);
 
         // The action set is closed: no cookie, storage, screenshot, network
         // or script request is answered.
@@ -5787,10 +5846,12 @@ test.describe('forwarding-setup window', () => {
         expect(evidence.windowState).toBe('minimized');
         expect(minimized.cdpCalls.map(call => call.method)).toEqual([
           'Browser.getWindowForTarget',
+          'Browser.getVersion',
           'Browser.setWindowBounds',
           'Browser.getWindowForTarget',
+          'Browser.getVersion',
         ]);
-        expect(minimized.cdpCalls[1].params).toEqual({
+        expect(minimized.cdpCalls[2].params).toEqual({
           windowId: 7,
           bounds: { windowState: 'normal' },
         });
@@ -5813,6 +5874,178 @@ test.describe('forwarding-setup window', () => {
         expect((gone.error as { code: number }).code).toBe(JsonRpcErrorCode.SessionNotFound);
         await shutdownServer(server);
       } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  test('test_setup_browser_refuses_offscreen_window', async () => {
+    await withAutomationRpcModule(async (module, state) => {
+      const dir = await mkdtemp(join(tmpdir(), 'setup-browser-offscreen-test-'));
+      const savedFlags = process.env.CHROMIUM_FLAGS;
+      const savedWayland = process.env.WAYLAND_DISPLAY;
+      // The on-screen check applies to a globally placed window (X11 here).
+      delete process.env.WAYLAND_DISPLAY;
+      try {
+        const executablePath = join(dir, 'chromium');
+        await writeFile(executablePath, '#!/bin/sh\n');
+        const userDataDir = join(dir, 'profile');
+        await mkdir(userDataDir);
+        const server = new module.AutomationRpcServer();
+        const production = {
+          executablePath,
+          userDataDir,
+          settingsOrigins: ['https://mail.google.com'],
+          dialogOrigins: [],
+          startUrl: 'https://mail.google.com/mail/u/0/#settings/fwdandpop',
+        };
+        const hermetic = {
+          ...production,
+          settingsOrigins: ['http://127.0.0.1:4567'],
+          startUrl: 'http://127.0.0.1:4567/owa/mail/options/mail/rules',
+        };
+        let id = 1;
+        const call = async (method: string, params: Record<string, unknown>) => {
+          const response = rpcResponse(await invokeRpc(server, method, params, id), id);
+          id += 1;
+          return response;
+        };
+
+        // A window placed off every screen is moved back once: state normal,
+        // then bounds centred on the primary work area.
+        state.displays = [{ x: 0, y: 0, width: 1920, height: 1080 }];
+        const offscreen = createFakeSetupBrowser();
+        offscreen.bounds = { left: -5000, top: -5000, width: 1280, height: 900 };
+        state.setupLaunch = async () => offscreen.context;
+        const opened = await call('setupBrowserOpen', production);
+        const evidence = (opened.result as { evidence: Record<string, unknown> }).evidence;
+        expect(evidence.restoreAttempted).toBe(true);
+        expect(evidence.moved).toBe(true);
+        expect(evidence.onScreen).toBe(true);
+        expect(evidence.bounds).toEqual({ left: 320, top: 90, width: 1280, height: 900 });
+        expect(offscreen.cdpCalls.map(c => c.method)).toEqual([
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+          'Browser.setWindowBounds',
+          'Browser.setWindowBounds',
+          'Browser.getWindowForTarget',
+          'Browser.getVersion',
+        ]);
+        expect(offscreen.cdpCalls[2].params).toEqual({
+          windowId: 7,
+          bounds: { windowState: 'normal' },
+        });
+        expect(offscreen.cdpCalls[3].params).toEqual({
+          windowId: 7,
+          bounds: { left: 320, top: 90, width: 1280, height: 900 },
+        });
+        const productionId = (opened.result as { sessionId: string }).sessionId;
+
+        // placeWindow is a hermetic-only seam: a production session refuses it.
+        const before = offscreen.cdpCalls.length;
+        const refused = await call('setupBrowserAct', {
+          sessionId: productionId,
+          action: 'placeWindow',
+          bounds: { left: -4000, top: 0, width: 800, height: 600 },
+        });
+        expect((refused.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'refused',
+        );
+        expect(offscreen.cdpCalls).toHaveLength(before);
+        await call('setupBrowserClose', { sessionId: productionId });
+
+        // A loopback session accepts it, and it only moves the window.
+        const seam = createFakeSetupBrowser();
+        state.setupLaunch = async () => seam.context;
+        const hermeticOpen = await call('setupBrowserOpen', hermetic);
+        const hermeticId = (hermeticOpen.result as { sessionId: string }).sessionId;
+        const placed = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'placeWindow',
+          bounds: { left: -4000, top: 0, width: 800, height: 600 },
+        });
+        expect(placed.result).toEqual({});
+        expect(seam.bounds).toEqual({ left: -4000, top: 0, width: 800, height: 600 });
+        // Bounds outside the grammar are refused before the browser sees them.
+        const malformed = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'placeWindow',
+          bounds: { left: 'x', top: 0, width: 800, height: 600 },
+        });
+        expect((malformed.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+        // A query whose matches exceed the cap says it was truncated.
+        seam.matchCount = 201;
+        const truncated = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'query',
+          locator: { role: 'row' },
+        });
+        expect(truncated.result).toEqual({ elements: [], truncated: true });
+        seam.matchCount = 1;
+        // press sends Enter (Outlook's pickers add a value with it) and
+        // nothing else; a key on any other action is refused.
+        const pressed = await call('setupBrowserAct', {
+          sessionId: hermeticId,
+          action: 'press',
+          locator: { role: 'textbox', name: 'Condition value' },
+          key: 'Enter',
+        });
+        expect(pressed.error).toBeUndefined();
+        expect(seam.calls).toContain('press:Enter');
+        for (const params of [
+          { action: 'press', locator: { role: 'textbox' }, key: 'Tab' },
+          { action: 'press', locator: { role: 'textbox' }, key: 'Control+V' },
+          { action: 'press', locator: { role: 'textbox' } },
+          { action: 'click', locator: { role: 'button' }, key: 'Enter' },
+        ]) {
+          const refusedKey = await call('setupBrowserAct', { sessionId: hermeticId, ...params });
+          expect((refusedKey.error as { code: number }).code).toBe(JsonRpcErrorCode.InvalidParams);
+        }
+        expect(seam.calls.filter(c => c.startsWith('press:'))).toEqual(['press:Enter']);
+        await call('setupBrowserClose', { sessionId: hermeticId });
+
+        // A headless browser (its own version string) is never repaired.
+        const headless = createFakeSetupBrowser();
+        headless.product = 'HeadlessChrome/141.0.7390.54';
+        state.setupLaunch = async () => headless.context;
+        const headlessOpen = await call('setupBrowserOpen', production);
+        const headlessEvidence = (headlessOpen.result as { evidence: Record<string, unknown> })
+          .evidence;
+        expect(headlessEvidence.headed).toBe(false);
+        expect(headlessEvidence.restoreAttempted).toBe(false);
+        expect(headless.cdpCalls.some(c => c.method === 'Browser.setWindowBounds')).toBe(false);
+        await call('setupBrowserClose', {
+          sessionId: (headlessOpen.result as { sessionId: string }).sessionId,
+        });
+
+        // Before launch: --headless in any inherited variable is refused,
+        // naming the variable and not echoing its value; so is a debugging
+        // port, and a headless-only executable.
+        const launchesBefore = state.launchPersistentContextCalls.length;
+        process.env.CHROMIUM_FLAGS = '--disable-gpu --HEADLESS=new-fixture';
+        const flagged = await call('setupBrowserOpen', production);
+        const flaggedError = flagged.error as { message: string; data?: { browserError?: string } };
+        expect(flaggedError.data?.browserError).toBe('window-not-visible');
+        expect(flaggedError.message).toContain('CHROMIUM_FLAGS');
+        expect(flaggedError.message).not.toContain('new-fixture');
+        process.env.CHROMIUM_FLAGS = '--remote-debugging-port=9222';
+        const port = await call('setupBrowserOpen', production);
+        expect((port.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'refused',
+        );
+        delete process.env.CHROMIUM_FLAGS;
+        const shellPath = join(dir, 'chrome-headless-shell');
+        await writeFile(shellPath, '#!/bin/sh\n');
+        const shell = await call('setupBrowserOpen', { ...production, executablePath: shellPath });
+        expect((shell.error as { data?: { browserError?: string } }).data?.browserError).toBe(
+          'window-not-visible',
+        );
+        expect(state.launchPersistentContextCalls.length).toBe(launchesBefore);
+        await shutdownServer(server);
+      } finally {
+        if (savedFlags === undefined) delete process.env.CHROMIUM_FLAGS;
+        else process.env.CHROMIUM_FLAGS = savedFlags;
+        if (savedWayland !== undefined) process.env.WAYLAND_DISPLAY = savedWayland;
         await rm(dir, { recursive: true, force: true });
       }
     });

@@ -53,6 +53,9 @@ pub const ACCEPTANCE_SENDER: &str = "acceptance.example.org";
 /// Gmail's forwarding-confirmation sender (the built-in
 /// `google-forwarding-confirmation` profile).
 pub const GOOGLE_SENDER: &str = "google.com";
+/// Yahoo's (provisional) forwarding-verification sender domain (the
+/// `yahoo-forwarding-confirmation` profile, M23 part B).
+pub const YAHOO_SENDER: &str = "yahoo.com";
 /// The subject of the fixture login mail.
 pub const LOGIN_SUBJECT: &str = "Your fixture sign-in link";
 /// The deployment's login mail key, shared by the replicas.
@@ -217,7 +220,12 @@ impl Replica {
     pub async fn start(setup: &ServerSetup) -> Self {
         let config = setup.config();
         let dns = Arc::new(FixtureDns::default());
-        for sender in [CLAUDE_SENDER, ACCEPTANCE_SENDER, GOOGLE_SENDER] {
+        for sender in [
+            CLAUDE_SENDER,
+            ACCEPTANCE_SENDER,
+            GOOGLE_SENDER,
+            YAHOO_SENDER,
+        ] {
             dns.publish(
                 &format!("{DKIM_SELECTOR}._domainkey.{sender}"),
                 &dkim_key_record(),

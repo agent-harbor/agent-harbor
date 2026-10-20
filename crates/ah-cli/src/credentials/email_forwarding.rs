@@ -49,8 +49,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::email_forwarding_playbook::{
-    PlaybookOptions, ProviderArg, ViaArg, finish_setup_window, open_setup_window, plan_playbook,
-    run_playbook, setup_document,
+    MicrosoftAccountArg, PlaybookOptions, ProviderArg, ViaArg, finish_setup_window,
+    open_setup_window, plan_playbook, run_playbook, setup_document,
 };
 use crate::config::ConfigResult;
 use crate::login::session::SessionStore;
@@ -489,6 +489,22 @@ pub enum EmailForwardingCommands {
         /// Google Workspace API path: the mailbox the service account acts as.
         #[arg(long)]
         workspace_user: Option<String>,
+        /// `--provider outlook` (required): an Outlook.com personal account or
+        /// a Microsoft 365 work or school account.
+        #[arg(long, value_enum)]
+        microsoft_account: Option<MicrosoftAccountArg>,
+        /// Outlook API path: a file holding a Microsoft Graph access token
+        /// granted MailboxSettings.ReadWrite (never echoed).
+        #[arg(long)]
+        graph_access_token_file: Option<std::path::PathBuf>,
+        /// Outlook API path: sign in to Microsoft Graph with the device
+        /// authorization grant instead of a token file.
+        #[arg(long)]
+        graph_device_code: bool,
+        /// `--graph-device-code` (required): the application (client) id of
+        /// your Entra app registration that allows public client flows.
+        #[arg(long)]
+        graph_client_id: Option<String>,
         /// How long to wait for you at a step-up prompt (30-3600 seconds).
         #[arg(long)]
         step_up_timeout_seconds: Option<u64>,
@@ -529,7 +545,8 @@ pub enum EmailForwardingCommands {
         /// Account name.
         account: String,
         /// The sender profile (`claude`, `openai`, `cursor`,
-        /// `google-forwarding-confirmation`, or one the server defines).
+        /// `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`, or
+        /// one the server defines).
         #[arg(long)]
         profile: String,
         /// How long to wait (default: the pending login's window).
@@ -651,6 +668,10 @@ pub async fn run_email_forwarding(
             gmail_access_token_file,
             service_account_key,
             workspace_user,
+            microsoft_account,
+            graph_access_token_file,
+            graph_device_code,
+            graph_client_id,
             step_up_timeout_seconds,
             slug,
             server,
@@ -663,6 +684,10 @@ pub async fn run_email_forwarding(
                 gmail_access_token_file,
                 service_account_key,
                 workspace_user,
+                microsoft_account,
+                graph_access_token_file,
+                graph_device_code,
+                graph_client_id,
                 step_up_timeout_seconds,
             };
             // Validate everything before the mailbox exists, so a request

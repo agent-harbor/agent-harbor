@@ -43,10 +43,12 @@ pub const MAX_LOCATOR_DEPTH: usize = 4;
 
 /// The ARIA roles a production locator may name: the implicit roles of the
 /// controls, landmarks and table parts the settings pages use
-/// (<https://www.w3.org/TR/html-aam-1.0/#html-element-role-mappings>).
+/// (<https://www.w3.org/TR/html-aam-1.0/#html-element-role-mappings>), plus
+/// `switch` (Outlook's rule toggles, <https://www.w3.org/TR/wai-aria-1.2/#switch>)
+/// and `list` (a rule's conditions and actions) for part B.
 pub const LOCATOR_ROLES: &[&str] = &[
     "button", "link", "textbox", "radio", "checkbox", "combobox", "option", "region", "heading",
-    "dialog", "row", "cell", "listitem", "group",
+    "dialog", "row", "cell", "listitem", "group", "switch", "list",
 ];
 
 /// An element address (module documentation).
@@ -562,6 +564,24 @@ pub fn form_submission(
     })
 }
 
+/// The default button of the form `field` (an element of `html`) belongs to:
+/// the first submit button of that form in tree order, which pressing Enter
+/// in a text field activates ("implicit submission",
+/// <https://html.spec.whatwg.org/#implicit-submission>). `None` when `field`
+/// is in no form or the form has no submit button (the spec's form without a
+/// default button is not modelled: nothing here needs it).
+pub fn default_button(html: &str, field: &Element) -> Option<Element> {
+    let (form, end) = form_ranges(html)
+        .into_iter()
+        .filter(|(form, end)| form.offset < field.offset && field.offset < *end)
+        .max_by_key(|(form, _)| form.offset)?;
+    elements(&html[..end])
+        .into_iter()
+        .filter(|e| e.offset > form.offset)
+        .find(is_submitter)
+        .filter(|button| !button.has_attr("disabled"))
+}
+
 /// Whether `element` submits its form when clicked.
 pub fn is_submitter(element: &Element) -> bool {
     match element.tag.as_str() {
@@ -680,5 +700,27 @@ mod tests {
         let link = &find(PAGE, &Locator::attr("a", "aria-label", "Next page"))[0];
         assert!(form_submission(PAGE, &url, link, &edits).is_none());
         assert!(!format!("{edited:?}").contains("x@example.org"));
+    }
+
+    #[test]
+    fn enter_activates_the_first_submit_button_of_the_form() {
+        let address = &find(PAGE, &Locator::attr("input", "name", "address"))[0];
+        let save = default_button(PAGE, address).expect("the form's default button");
+        assert_eq!(save.attr("value"), Some("save"));
+        // The first submit button wins, even when a later one is the
+        // visible "Save"; a disabled one blocks implicit submission.
+        let two = r#"<form method="post"><input name="v" aria-label="Value">
+<button name="op" value="add" hidden>Add</button><button name="op" value="save">Save</button></form>
+<form><input name="w" aria-label="Other"><button disabled>Go</button></form>
+<input name="loose" aria-label="Loose">"#;
+        let value = &find(two, &Locator::attr("input", "name", "v"))[0];
+        assert_eq!(
+            default_button(two, value).unwrap().attr("value"),
+            Some("add")
+        );
+        let other = &find(two, &Locator::attr("input", "name", "w"))[0];
+        assert!(default_button(two, other).is_none());
+        let loose = &find(two, &Locator::attr("input", "name", "loose"))[0];
+        assert!(default_button(two, loose).is_none());
     }
 }

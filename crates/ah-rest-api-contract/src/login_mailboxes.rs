@@ -95,8 +95,8 @@ pub struct LoginMailboxView {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenPendingLoginRequest {
     /// A built-in (`claude`, `openai`, `cursor`,
-    /// `google-forwarding-confirmation`) or deployment-defined sender
-    /// profile.
+    /// `google-forwarding-confirmation`, `yahoo-forwarding-confirmation`) or
+    /// deployment-defined sender profile.
     pub profile: String,
     /// The login's window in seconds, 60 to 900; default 300.
     #[serde(default, skip_serializing_if = "Option::is_none")]

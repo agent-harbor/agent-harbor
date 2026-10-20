@@ -55,6 +55,14 @@
 //!   and its `sub`, `aud` and scopes.
 //!
 //! Every account, address and key is invented; nothing leaves loopback.
+//!
+//! The part B providers have their own mocks in the submodules, built from
+//! the same page helpers: [`outlook`] (Outlook on the web, Microsoft Graph
+//! and the device-code sign-in) and [`yahoo`] (Yahoo Mail's settings and
+//! filter editor).
+
+pub mod outlook;
+pub mod yahoo;
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -72,10 +80,10 @@ use tokio::sync::mpsc;
 
 /// The fixture service-account private key (PKCS #8), invented for tests.
 pub const SERVICE_ACCOUNT_TEST_PRIVATE_KEY_PEM: &str =
-    include_str!("../fixtures/webmail-service-account-test-key.pem");
+    include_str!("../../fixtures/webmail-service-account-test-key.pem");
 /// Its public key, which the mock token endpoint verifies assertions with.
 pub const SERVICE_ACCOUNT_TEST_PUBLIC_KEY_PEM: &str =
-    include_str!("../fixtures/webmail-service-account-test-key.pub.pem");
+    include_str!("../../fixtures/webmail-service-account-test-key.pub.pem");
 /// The sender of Gmail's forwarding confirmation.
 pub const CONFIRMATION_SENDER: &str = "forwarding-noreply@google.com";
 
@@ -134,10 +142,13 @@ pub enum SettingsTab {
 /// Why a message is in the outbox.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboundKind {
-    /// Gmail's forwarding confirmation to a new forwarding address.
+    /// A provider's forwarding confirmation to a new forwarding address.
     ForwardingConfirmation,
     /// A copy of incoming mail forwarded by a filter or forward-all.
     Forwarded,
+    /// A non-delivery report to the mailbox owner (part B: a Microsoft 365
+    /// tenant that blocks external forwarding).
+    Bounce,
 }
 
 /// A message the mock "sends".

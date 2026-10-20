@@ -33,6 +33,14 @@
 //! * **One window for the run.** It stays open across step-up pauses and is
 //!   brought to the front before each prompt; the operator closing it ends the
 //!   run ([`BrowserError::WindowClosed`]).
+//! * **On a screen, and headed (part B).** The evidence carries the window's
+//!   bounds, every display's work area and the browser's own `product` and
+//!   user agent; `VisibilityEvidence::is_visible` recomputes the on-screen
+//!   rule and the `HeadlessChrome` check from them, so a window placed off
+//!   every screen (after the host's one repair) or a browser a wrapper made
+//!   headless is refused (`window-not-visible`). The host also refuses to
+//!   launch when the environment the browser would inherit asks for
+//!   `--headless`; that refusal arrives here as `window-not-visible` too.
 //!
 //! The RPC transport sits behind [`SetupBrowserTransport`] so the refusal and
 //! wire-format rules can be tested without a browser.
@@ -44,7 +52,7 @@ use std::time::Duration;
 
 use ah_credentials::forwarding_setup::{
     BrowserError, ElementInfo, Locator, MailProvider, PageSnapshot, PlaybookError, PlaybookTarget,
-    SetupBrowser, VisibilityEvidence, WindowMode,
+    SetupBrowser, VisibilityEvidence, WindowBounds, WindowMode, WindowPlacement,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -311,6 +319,29 @@ pub(crate) fn setup_display(
     }
 }
 
+/// The `WAYLAND_DISPLAY` that `display` gives the automation host, if any.
+fn display_wayland_socket(display: &DisplaySession) -> Option<String> {
+    display
+        .env_overrides()
+        .into_iter()
+        .find(|(key, _)| *key == "WAYLAND_DISPLAY")
+        .and_then(|(_, value)| value)
+}
+
+/// Whether the automation host can have launched the browser under a Wayland
+/// compositor, where a client cannot position its window (spec § 4,
+/// "Visible-window hardening", "Wayland"): only on Linux, and only when the
+/// host's environment names a Wayland socket, either the display session's
+/// (`session_socket`) or the one this process inherited. Everywhere else the
+/// window has global coordinates and the on-screen rule applies.
+pub(crate) fn compositor_placement_possible(
+    session_socket: Option<&str>,
+    inherited: Option<&str>,
+) -> bool {
+    cfg!(target_os = "linux")
+        && session_socket.or(inherited).is_some_and(|socket| !socket.trim().is_empty())
+}
+
 /// The `setupBrowserOpen` request. It has no headless, offscreen or
 /// browser-argument field: the host's window is always headed.
 pub(crate) fn open_request(
@@ -348,6 +379,7 @@ fn browser_error(error: &anyhow::Error, locator: Option<&Locator>) -> BrowserErr
         "ambiguous" => BrowserError::Ambiguous(what),
         "wrong-element" => BrowserError::WrongElement(what),
         "refused" => BrowserError::Refused(what, rpc.message.clone()),
+        "too-many" => BrowserError::TooMany(what),
         "window-closed" | "session-not-found" => BrowserError::WindowClosed,
         _ => BrowserError::Navigation(rpc.message.clone()),
     }
@@ -441,6 +473,14 @@ impl ElectronSetupBrowser {
             Ok(reply) => reply,
             Err(error) => {
                 transport.shutdown();
+                // The host refused a launch that would not be headed (part
+                // B, "Headed check"): the operator's error, with its code.
+                if let Some(rpc) = automation_rpc_error(&error) {
+                    let kind = rpc.data.as_ref().and_then(|d| d.get("browserError"));
+                    if kind.and_then(Value::as_str) == Some("window-not-visible") {
+                        return Err(PlaybookError::WindowNotVisible(rpc.message.clone()).into());
+                    }
+                }
                 return Err(error.context("open the setup window"));
             }
         };
@@ -464,6 +504,37 @@ impl ElectronSetupBrowser {
             closed: Arc::new(AtomicBool::new(false)),
             profile: Mutex::new(profile),
         };
+        // A headless browser is never this backend's window, whatever the
+        // target: the backend claims a visible window, and a wrapper that
+        // made the browser headless broke that claim (part B, "Headed
+        // check"). It is closed and refused before anything is created.
+        if !browser.evidence.runs_headed() {
+            browser.close_blocking();
+            return Err(PlaybookError::WindowNotVisible(
+                browser.evidence.failure().unwrap_or_else(|| "the browser runs headless".into()),
+            )
+            .into());
+        }
+        // `compositor` placement switches the on-screen rule off, so it is
+        // not taken on the host's word: it holds only where the host runs
+        // under Wayland, which this process decided (part B, "Wayland").
+        if browser.evidence.placement == WindowPlacement::Compositor {
+            let session_socket = browser
+                .inner
+                .lock()
+                .ok()
+                .and_then(|inner| inner.display.as_ref().and_then(display_wayland_socket));
+            let inherited = std::env::var("WAYLAND_DISPLAY").ok();
+            if !compositor_placement_possible(session_socket.as_deref(), inherited.as_deref()) {
+                browser.close_blocking();
+                return Err(PlaybookError::WindowNotVisible(
+                    "the automation host reports a compositor-placed window, but the browser \
+                     does not run under Wayland, so the window's position must be checked"
+                        .to_string(),
+                )
+                .into());
+            }
+        }
         // A production window that cannot prove it is visible is closed and
         // refused before anything is created.
         if let Err(error) = ah_credentials::forwarding_setup::enforce_window_policy(
@@ -480,6 +551,22 @@ impl ElectronSetupBrowser {
     /// What the window proved when it opened.
     pub fn evidence(&self) -> &VisibilityEvidence {
         &self.evidence
+    }
+
+    /// Test seam (spec § 4, "Visible-window hardening", "Test seam"): move
+    /// the window to `bounds`. The host accepts it only for a session whose
+    /// settings origins are all loopback (a hermetic target) and refuses it
+    /// for a production session; it moves the window and reads nothing.
+    pub async fn place_window(&self, bounds: WindowBounds) -> Result<(), BrowserError> {
+        let fields = json!({
+            "bounds": {
+                "left": bounds.left,
+                "top": bounds.top,
+                "width": bounds.width,
+                "height": bounds.height,
+            }
+        });
+        self.act("placeWindow", fields, ACTION_TIMEOUT, None).await.map(|_| ())
     }
 
     /// Whether the operator closed the window (or the browser exited).
@@ -633,6 +720,12 @@ impl SetupBrowser for ElectronSetupBrowser {
         Self::parse(value, "page snapshot")
     }
 
+    async fn press_enter(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError> {
+        let fields = json!({ "locator": Self::wire(locator)?, "key": "Enter" });
+        let value = self.act("press", fields, ACTION_TIMEOUT, Some(locator)).await?;
+        Self::parse(value, "page snapshot")
+    }
+
     async fn snapshot(&self) -> Result<PageSnapshot, BrowserError> {
         let value = self.act("snapshot", json!({}), ACTION_TIMEOUT, None).await?;
         Self::parse(value, "page snapshot")
@@ -648,6 +741,11 @@ impl SetupBrowser for ElectronSetupBrowser {
     async fn query(&self, locator: &Locator) -> Result<Vec<ElementInfo>, BrowserError> {
         let fields = json!({ "locator": Self::wire(locator)? });
         let value = self.act("query", fields, ACTION_TIMEOUT, Some(locator)).await?;
+        // More matches than one query reports: the reader must not see a
+        // part of the list as the whole of it.
+        if value.get("truncated").and_then(Value::as_bool) == Some(true) {
+            return Err(BrowserError::TooMany(locator.to_string()));
+        }
         Self::parse(
             value.get("elements").cloned().unwrap_or(Value::Null),
             "query result",
@@ -735,6 +833,11 @@ mod tests {
             "height": 800,
             "visibilityState": visibility,
             "restoreAttempted": restored,
+            "bounds": { "left": 40, "top": 30, "width": width, "height": 800 },
+            "workAreas": [{ "left": 0, "top": 0, "width": 1920, "height": 1050 }],
+            "placement": "global",
+            "product": "Chrome/141.0.7390.54",
+            "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36",
         })
     }
 
@@ -888,6 +991,245 @@ mod tests {
         ));
         let outcome = browser.close().await;
         assert!(outcome.cleanup_warning.is_none());
+        std::fs::write(&log_path, test_log).expect("write the test log");
+    }
+
+    /// The automation host refusing to launch (its pre-launch headed check),
+    /// for `test_setup_browser_refuses_offscreen_window`.
+    struct RefusingTransport {
+        shutdowns: Arc<AtomicBool>,
+    }
+
+    impl SetupBrowserTransport for RefusingTransport {
+        fn call(
+            &mut self,
+            _method: &str,
+            _params: Value,
+            _timeout: Duration,
+        ) -> Result<SetupRpcReply> {
+            Err(anyhow::Error::new(
+                crate::cloud_coding::AutomationRpcError {
+                    code: -32001,
+                    message: "the environment variable CHROMIUM_FLAGS asks for a headless browser"
+                        .to_string(),
+                    data: Some(json!({ "browserError": "window-not-visible" })),
+                },
+            ))
+        }
+
+        fn shutdown(&mut self) {
+            self.shutdowns.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// CM5 part B (spec § 4, "Visible-window hardening"): the CLI recomputes
+    /// the on-screen rule and the headless check from the host's raw
+    /// numbers and strings, whatever the host concluded, and refuses a
+    /// production window that fails them before anything is created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_setup_browser_refuses_offscreen_window() {
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-cli-test_setup_browser_refuses_offscreen_window-{}.log",
+            std::process::id()
+        ));
+        let mut test_log = String::new();
+        let production = PlaybookTarget::Production;
+        let with = |changes: Value| {
+            let mut value = evidence("normal", 1280, "visible", true);
+            for (key, field) in changes.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            value
+        };
+        let off_screen = json!({
+            "bounds": { "left": -6000, "top": -6000, "width": 1280, "height": 800 },
+            "moved": true,
+            "onScreen": true,
+        });
+
+        // The rule itself: an overlap of 400 x 300 with one work area.
+        let parse = |value: Value| serde_json::from_value::<VisibilityEvidence>(value).unwrap();
+        assert!(parse(evidence("normal", 1280, "visible", false)).is_visible());
+        for (bounds, visible) in [
+            (
+                json!({ "left": 1520, "top": 750, "width": 1280, "height": 800 }),
+                true,
+            ),
+            (
+                json!({ "left": 1521, "top": 750, "width": 1280, "height": 800 }),
+                false,
+            ),
+            (
+                json!({ "left": 1520, "top": 751, "width": 1280, "height": 800 }),
+                false,
+            ),
+            (
+                json!({ "left": -880, "top": 0, "width": 1280, "height": 800 }),
+                true,
+            ),
+            (
+                json!({ "left": 2000, "top": 0, "width": 1280, "height": 800 }),
+                false,
+            ),
+        ] {
+            let evidence = parse(with(json!({ "bounds": bounds })));
+            assert_eq!(evidence.is_visible(), visible, "{bounds}");
+        }
+        // The page's screen is the fallback when the host reports no display.
+        let fallback = parse(with(json!({
+            "workAreas": [],
+            "pageScreen": { "left": 0, "top": 0, "width": 1920, "height": 1080 },
+        })));
+        assert!(fallback.is_visible());
+        let no_screen = parse(with(json!({ "workAreas": [] })));
+        assert!(!no_screen.is_visible());
+        // A host that omits the new fields fails closed.
+        let old_host = json!({
+            "headed": true, "windowState": "normal", "width": 1280, "height": 800,
+            "visibilityState": "visible", "restoreAttempted": false,
+        });
+        assert!(!parse(old_host).is_visible());
+
+        // Off every screen after the host's repair (and whatever the host
+        // concluded): refused, the window closed, the host stopped.
+        let mut cases = vec![
+            (with(off_screen.clone()), "outside every screen"),
+            (
+                with(json!({ "product": "HeadlessChrome/141.0.7390.54" })),
+                "runs headless",
+            ),
+            (
+                with(json!({
+                    "userAgent": "Mozilla/5.0 (X11; Linux x86_64) HeadlessChrome/141.0.0.0 Safari/537.36"
+                })),
+                "runs headless",
+            ),
+        ];
+        cases.push((
+            with(json!({ "product": null })),
+            "did not report its version",
+        ));
+        for (bad, expected) in cases {
+            let (fake, log, shutdowns) = transport(vec![bad]);
+            let error = ElectronSetupBrowser::open_with(fake, request(), &production, None, None)
+                .map(|_| ())
+                .expect_err(expected);
+            let message = format!("{error:#}");
+            test_log.push_str(&format!("{expected}: {message}\n"));
+            assert_eq!(
+                error.downcast_ref::<PlaybookError>().map(PlaybookError::code),
+                Some("window-not-visible"),
+                "{message}"
+            );
+            assert!(message.contains(expected), "{message}");
+            let calls: Vec<String> = log.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+            assert_eq!(calls, ["setupBrowserOpen", "setupBrowserClose"]);
+            assert!(shutdowns.load(Ordering::SeqCst));
+        }
+        // The message names coordinates and screen sizes (not secret).
+        let off = parse(with(off_screen.clone()));
+        let why = off.failure().unwrap();
+        assert!(why.contains("-6000") && why.contains("1920x1050"), "{why}");
+
+        // A compositor-placed window (Wayland) is not subject to the rule.
+        let compositor = with(json!({
+            "placement": "compositor",
+            "bounds": { "left": -6000, "top": -6000, "width": 1280, "height": 800 },
+        }));
+        // ... but only where the host runs under Wayland: the CLI does not
+        // take the placement on the host's word.
+        assert!(!compositor_placement_possible(None, None));
+        assert!(!compositor_placement_possible(None, Some("  ")));
+        assert_eq!(
+            compositor_placement_possible(Some("wayland-1"), None),
+            cfg!(target_os = "linux")
+        );
+        assert_eq!(
+            compositor_placement_possible(None, Some("wayland-0")),
+            cfg!(target_os = "linux")
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let (fake, _, _) = transport(vec![compositor.clone()]);
+            let browser = ElectronSetupBrowser::open_with(
+                fake,
+                request(),
+                &production,
+                Some(DisplaySession::for_test_wayland("wayland-ah-test")),
+                None,
+            )
+            .expect("compositor placement passes the on-screen rule under Wayland");
+            assert!(browser.close().await.cleanup_warning.is_none());
+        }
+        // Without a Wayland socket in the host's environment the claim is
+        // refused. (The inherited variable is the developer's own session;
+        // the decision itself is asserted above, unconditionally.)
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            let (fake, log, _) = transport(vec![compositor]);
+            let error = ElectronSetupBrowser::open_with(fake, request(), &production, None, None)
+                .map(|_| ())
+                .expect_err("compositor placement without Wayland");
+            test_log.push_str(&format!("compositor without wayland: {error:#}\n"));
+            assert_eq!(
+                error.downcast_ref::<PlaybookError>().map(PlaybookError::code),
+                Some("window-not-visible")
+            );
+            let calls: Vec<String> = log.lock().unwrap().iter().map(|(m, _)| m.clone()).collect();
+            assert_eq!(calls, ["setupBrowserOpen", "setupBrowserClose"]);
+        }
+
+        // The host's pre-launch refusal keeps its code.
+        let shutdowns = Arc::new(AtomicBool::new(false));
+        let error = ElectronSetupBrowser::open_with(
+            Box::new(RefusingTransport {
+                shutdowns: Arc::clone(&shutdowns),
+            }),
+            request(),
+            &production,
+            None,
+            None,
+        )
+        .map(|_| ())
+        .expect_err("refused before launch");
+        test_log.push_str(&format!("pre-launch: {error:#}\n"));
+        assert_eq!(
+            error.downcast_ref::<PlaybookError>().map(PlaybookError::code),
+            Some("window-not-visible")
+        );
+        assert!(format!("{error:#}").contains("CHROMIUM_FLAGS"));
+        assert!(shutdowns.load(Ordering::SeqCst));
+
+        // A query the host truncated is never read as the whole list.
+        struct Truncating;
+        impl SetupBrowserTransport for Truncating {
+            fn call(&mut self, method: &str, _: Value, _: Duration) -> Result<SetupRpcReply> {
+                let result = match method {
+                    "setupBrowserOpen" => json!({
+                        "sessionId": "s",
+                        "evidence": evidence("normal", 1280, "visible", false),
+                    }),
+                    _ => json!({ "elements": [], "truncated": true }),
+                };
+                Ok(SetupRpcReply {
+                    result,
+                    closed_sessions: Vec::new(),
+                })
+            }
+            fn shutdown(&mut self) {}
+        }
+        let browser = ElectronSetupBrowser::open_with(
+            Box::new(Truncating),
+            request(),
+            &production,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            browser.query(&Locator::role_any("row")).await,
+            Err(BrowserError::TooMany(_))
+        ));
+        let _ = browser.close().await;
         std::fs::write(&log_path, test_log).expect("write the test log");
     }
 

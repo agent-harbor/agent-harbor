@@ -218,7 +218,7 @@ pub fn parse_gmail_filter_row(text: &str) -> Option<ForwardingFilter> {
             forward_to = Some(address.to_ascii_lowercase());
         }
     }
-    Some(ForwardingFilter { from, forward_to })
+    Some(ForwardingFilter::gmail(from, forward_to))
 }
 
 /// Every address-looking word of `text`, lowercased.
@@ -646,25 +646,34 @@ mod tests {
             "Matches: from:(mail.anthropic.com) Do this: Forward to A@Example.org edit delete",
         )
         .unwrap();
-        assert_eq!(row.from.as_deref(), Some("mail.anthropic.com"));
+        assert_eq!(
+            row.sender_description().as_deref(),
+            Some("mail.anthropic.com")
+        );
         assert_eq!(row.forward_to.as_deref(), Some("a@example.org"));
         let multi = parse_gmail_filter_row(
             "Matches: from:(a.example OR b.example) Do this: Skip Inbox, Forward to x@example.org",
         )
         .unwrap();
-        assert_eq!(multi.from.as_deref(), Some("a.example OR b.example"));
+        assert_eq!(
+            multi.sender_description().as_deref(),
+            Some("a.example OR b.example")
+        );
         assert_eq!(multi.forward_to.as_deref(), Some("x@example.org"));
         // Extra criteria keep the whole line, which the gate refuses.
         let extra = parse_gmail_filter_row(
             "Matches: from:(a.example) subject:(x) Do this: Forward to x@example.org",
         )
         .unwrap();
-        assert_eq!(extra.from.as_deref(), Some("from:(a.example) subject:(x)"));
+        assert_eq!(
+            extra.sender_description().as_deref(),
+            Some("from:(a.example) subject:(x)")
+        );
         // No sender criterion.
         let none =
             parse_gmail_filter_row("Matches: has:attachment Do this: Forward to x@example.org")
                 .unwrap();
-        assert_eq!(none.from, None);
+        assert_eq!(none.sender_description(), None);
         // A non-forwarding filter.
         let label =
             parse_gmail_filter_row("Matches: from:(a.example) Do this: Apply label \"x\"").unwrap();

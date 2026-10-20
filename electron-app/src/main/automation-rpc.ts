@@ -16,6 +16,7 @@
 import {
   app,
   BrowserWindow,
+  screen as electronScreen,
   session as electronSession,
   type NativeImage,
   type Rectangle,
@@ -696,6 +697,9 @@ export class AutomationRpcServer {
     this.shutdownDeadlineMs = options.shutdownDeadlineMs ?? DEFAULT_SHUTDOWN_DEADLINE_MS;
     this.setupBrowsers = new SetupBrowserSessions({
       notify: (method, params) => this.sendNotification(method, params),
+      // The displays' work areas for the on-screen check (read at action
+      // time, after the app is ready).
+      screen: electronScreen,
     });
 
     // Register all RPC methods

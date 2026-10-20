@@ -3,7 +3,12 @@
 
 //! `ah credentials email-forwarding setup --mode playbook`
 //! (`specs/Email-Login-Link-Forwarding.md` § 4 "Tier-1 Playbook Contract",
-//! "CLI" and "JSON output"; Credential-Automation M23, CM5 parts A and A2).
+//! "CLI" and "JSON output"; Credential-Automation M23, CM5 parts A, A2 and B).
+//!
+//! Part B adds `--provider outlook` (`--microsoft-account personal|work`;
+//! Outlook on the web, or Microsoft Graph with `--graph-access-token-file` or
+//! `--graph-device-code --graph-client-id`) and `--provider yahoo` (browser
+//! only; mostly the refusal with the fallbacks).
 //!
 //! [`plan_playbook`] validates every option **before** the login mailbox is
 //! created, so a request that cannot run leaves nothing behind. For
@@ -28,12 +33,14 @@ use std::time::Duration;
 use ah_credentials::LoginMailChannel;
 use ah_credentials::forwarding_setup::gmail_api::{SCOPE_SETTINGS_BASIC, SCOPE_SETTINGS_SHARING};
 use ah_credentials::forwarding_setup::{
-    GmailApi, GmailApiPlaybook, GmailUiPlaybook, MailProvider, OperatorPrompter, Playbook,
-    PlaybookRunner, PlaybookTarget, RunnerConfig, ServiceAccountKey, SetupBrowser, SetupCancel,
-    SetupReport, SetupRequest, StepOutcome, StepUpPrompt, VisibilityEvidence,
+    DeviceCodeSignIn, GmailApi, GmailApiPlaybook, GmailUiPlaybook, GraphApiPlaybook, GraphRules,
+    GraphToken, MailProvider, MicrosoftAccount, OperatorPrompter, OutlookUiPlaybook, Playbook,
+    PlaybookError, PlaybookRunner, PlaybookTarget, RunnerConfig, ServiceAccountKey, SetupBrowser,
+    SetupCancel, SetupFailure, SetupReport, SetupRequest, StepOutcome, StepUpPrompt,
+    VisibilityEvidence, YahooUiPlaybook,
 };
 use ah_credentials::login_sender_profiles::{
-    GOOGLE_FORWARDING_CONFIRMATION_PROFILE, LoginSenderProfiles,
+    LoginSenderProfiles, is_forwarding_confirmation_profile,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -74,6 +81,25 @@ impl ProviderArg {
     }
 }
 
+/// The `--microsoft-account` values (part B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum MicrosoftAccountArg {
+    /// An Outlook.com personal account.
+    Personal,
+    /// A Microsoft 365 work or school account.
+    Work,
+}
+
+impl MicrosoftAccountArg {
+    /// The library's account kind.
+    pub fn account(self) -> MicrosoftAccount {
+        match self {
+            Self::Personal => MicrosoftAccount::Personal,
+            Self::Work => MicrosoftAccount::Work,
+        }
+    }
+}
+
 /// The `--via` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
 pub enum ViaArg {
@@ -101,6 +127,14 @@ pub struct PlaybookOptions {
     pub service_account_key: Option<PathBuf>,
     /// `--workspace-user`.
     pub workspace_user: Option<String>,
+    /// `--microsoft-account` (part B).
+    pub microsoft_account: Option<MicrosoftAccountArg>,
+    /// `--graph-access-token-file` (part B).
+    pub graph_access_token_file: Option<PathBuf>,
+    /// `--graph-device-code` (part B).
+    pub graph_device_code: bool,
+    /// `--graph-client-id` (part B).
+    pub graph_client_id: Option<String>,
     /// `--step-up-timeout-seconds`.
     pub step_up_timeout_seconds: Option<u64>,
 }
@@ -113,13 +147,24 @@ impl PlaybookOptions {
             || !self.sender_profiles.is_empty()
             || self.browser_profile.is_some()
             || self.api_options_given()
+            || self.microsoft_account.is_some()
             || self.step_up_timeout_seconds.is_some()
     }
 
     fn api_options_given(&self) -> bool {
+        self.gmail_options_given() || self.graph_options_given()
+    }
+
+    fn gmail_options_given(&self) -> bool {
         self.gmail_access_token_file.is_some()
             || self.service_account_key.is_some()
             || self.workspace_user.is_some()
+    }
+
+    fn graph_options_given(&self) -> bool {
+        self.graph_access_token_file.is_some()
+            || self.graph_device_code
+            || self.graph_client_id.is_some()
     }
 }
 
@@ -137,6 +182,14 @@ pub enum ApiCredentials {
         key: PathBuf,
         /// The mailbox.
         user: String,
+    },
+    /// Part B: a Microsoft Graph access token file
+    /// (`MailboxSettings.ReadWrite`).
+    GraphAccessToken(PathBuf),
+    /// Part B: the device-code sign-in with the operator's Entra app.
+    GraphDeviceCode {
+        /// The application (client) id.
+        client_id: String,
     },
 }
 
@@ -164,6 +217,8 @@ pub struct PlaybookPlan {
     pub sender_domains: Vec<String>,
     /// The step-up timeout.
     pub step_up_timeout: Duration,
+    /// Part B: the Microsoft account kind (`--provider outlook` only).
+    pub microsoft_account: Option<MicrosoftAccount>,
 }
 
 /// Validate `options` (module documentation). Nothing is created here.
@@ -173,26 +228,43 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
         .ok_or_else(|| anyhow!("--mode playbook needs --provider"))?
         .provider();
     if !provider.playbook_implemented() {
+        bail!("the playbook for {provider} is not implemented yet (CM5 part C); use --mode manual");
+    }
+    // Part B: the Microsoft account kind belongs to Outlook, and Outlook
+    // needs it; the Graph options belong to Outlook, the Gmail ones to
+    // Google (spec § 4, "Playbook CLI").
+    let microsoft_account = match (provider, options.microsoft_account) {
+        (MailProvider::OutlookM365, Some(account)) => Some(account.account()),
+        (MailProvider::OutlookM365, None) => bail!(
+            "--provider outlook needs --microsoft-account personal (Outlook.com) or work \
+             (Microsoft 365)"
+        ),
+        (_, Some(_)) => bail!("--microsoft-account applies to --provider outlook only"),
+        (_, None) => None,
+    };
+    if provider != MailProvider::OutlookM365 && options.graph_options_given() {
         bail!(
-            "the playbook for {provider} is not implemented yet (CM5 parts B and C); use --mode \
-             manual"
+            "--graph-access-token-file, --graph-device-code and --graph-client-id apply to \
+             --provider outlook only"
+        );
+    }
+    if provider == MailProvider::OutlookM365 && options.gmail_options_given() {
+        bail!(
+            "--gmail-access-token-file, --service-account-key and --workspace-user apply to the \
+             Google providers only"
         );
     }
     let access = match options.via {
         ViaArg::Browser => {
             if options.api_options_given() {
                 bail!(
-                    "--gmail-access-token-file, --service-account-key and --workspace-user belong \
-                     to --via api; the settings-UI playbook (--via browser) needs none of them"
+                    "--gmail-access-token-file, --service-account-key, --workspace-user and the \
+                     --graph-* options belong to --via api; the settings-UI playbook (--via \
+                     browser) needs none of them"
                 );
             }
-            match provider {
-                MailProvider::ConsumerGmail | MailProvider::GoogleWorkspace => {
-                    PlaybookAccess::Browser {
-                        profile: options.browser_profile.clone(),
-                    }
-                }
-                other => bail!("the settings-UI playbook for {other} is not implemented yet"),
+            PlaybookAccess::Browser {
+                profile: options.browser_profile.clone(),
             }
         }
         ViaArg::Api => {
@@ -221,6 +293,11 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
                         },
                     )?,
                 },
+                MailProvider::OutlookM365 => graph_credentials(options)?,
+                MailProvider::YahooMail => bail!(
+                    "--provider yahoo has no --via api: Yahoo publishes no mail-settings API; use \
+                     --via browser"
+                ),
                 other => bail!("the playbook for {other} is not implemented yet"),
             })
         }
@@ -233,7 +310,7 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
     let profiles = LoginSenderProfiles::built_in();
     let mut sender_domains = Vec::new();
     for name in &names {
-        if name == GOOGLE_FORWARDING_CONFIRMATION_PROFILE {
+        if is_forwarding_confirmation_profile(name) {
             bail!("{name} is a forwarding-confirmation profile, not a login sender");
         }
         let profile =
@@ -253,7 +330,57 @@ pub fn plan_playbook(options: &PlaybookOptions) -> Result<PlaybookPlan> {
         access,
         sender_domains,
         step_up_timeout: Duration::from_secs(seconds),
+        microsoft_account,
     })
+}
+
+/// The Graph credentials of `--provider outlook --via api` (spec § 4,
+/// "Graph sign-in for the API variant"): exactly one of a token file and the
+/// device-code sign-in, which needs the operator's own client id (Agent
+/// Harbor ships no Entra app registration).
+fn graph_credentials(options: &PlaybookOptions) -> Result<ApiCredentials> {
+    match (
+        &options.graph_access_token_file,
+        options.graph_device_code,
+        &options.graph_client_id,
+    ) {
+        (Some(_), true, _) => {
+            bail!("use either --graph-access-token-file or --graph-device-code, not both")
+        }
+        (Some(_), false, Some(_)) => {
+            bail!("--graph-client-id applies to --graph-device-code only")
+        }
+        (Some(path), false, None) => Ok(ApiCredentials::GraphAccessToken(path.clone())),
+        (None, true, Some(client_id)) => Ok(ApiCredentials::GraphDeviceCode {
+            client_id: client_id.trim().to_string(),
+        }),
+        (None, true, None) => bail!(
+            "--graph-device-code needs --graph-client-id <ID>: Agent Harbor ships no Microsoft \
+             Entra app registration, so register one (multi-tenant and personal accounts, \
+             \"Allow public client flows\" on, delegated MailboxSettings.ReadWrite) and pass its \
+             application (client) id, or use --graph-access-token-file"
+        ),
+        (None, false, Some(_)) => {
+            bail!("--graph-client-id applies to --graph-device-code only")
+        }
+        (None, false, None) => bail!(
+            "--provider outlook --via api needs --graph-access-token-file <FILE> (a Microsoft \
+             Graph token granted MailboxSettings.ReadWrite) or --graph-device-code \
+             --graph-client-id <ID>"
+        ),
+    }
+}
+
+/// The page the setup window opens on for `plan` under `target`.
+pub fn start_url(plan: &PlaybookPlan, target: &PlaybookTarget) -> String {
+    match plan.provider {
+        MailProvider::OutlookM365 => OutlookUiPlaybook::rules_url(
+            target,
+            plan.microsoft_account.unwrap_or(MicrosoftAccount::Personal),
+        ),
+        MailProvider::YahooMail => YahooUiPlaybook::start_url(target),
+        _ => GmailUiPlaybook::fwdandpop_url(target),
+    }
 }
 
 /// The warning `--browser-profile` prints once (spec § 4, "Profile").
@@ -279,7 +406,7 @@ pub async fn open_setup_window(plan: &PlaybookPlan) -> Result<Option<ElectronSet
     let target = PlaybookTarget::Production;
     let browser = ElectronSetupBrowser::open(SetupBrowserOptions {
         provider: plan.provider,
-        start_url: GmailUiPlaybook::fwdandpop_url(&target),
+        start_url: start_url(plan, &target),
         target,
         profile: profile.clone().map_or(SetupProfile::Throwaway, SetupProfile::Managed),
         display: SetupDisplay::Operator,
@@ -370,12 +497,18 @@ pub async fn run_playbook(
             let Some(browser) = browser else {
                 return failed_before_start(anyhow!("the setup window is not open"));
             };
-            let playbook = match GmailUiPlaybook::new(plan.provider) {
-                Ok(playbook) => playbook,
-                Err(error) => return failed_before_start(error.into()),
+            let playbook: Box<dyn Playbook> = match plan.provider {
+                MailProvider::OutlookM365 => Box::new(OutlookUiPlaybook::new(
+                    plan.microsoft_account.unwrap_or(MicrosoftAccount::Personal),
+                )),
+                MailProvider::YahooMail => Box::new(YahooUiPlaybook::new()),
+                other => match GmailUiPlaybook::new(other) {
+                    Ok(playbook) => Box::new(playbook),
+                    Err(error) => return failed_before_start(error.into()),
+                },
             };
             drive_playbook(
-                &playbook,
+                playbook.as_ref(),
                 &channel,
                 Some(browser as &dyn SetupBrowser),
                 Some(browser.evidence()),
@@ -388,26 +521,91 @@ pub async fn run_playbook(
             .await
         }
         PlaybookAccess::Api(credentials) => {
-            let playbook = match api_playbook(credentials, &target).await {
+            let playbook = match api_playbook(credentials, plan, &target).await {
                 Ok(playbook) => playbook,
-                Err(error) => return failed_before_start(error),
+                Err(error) => {
+                    // A Graph sign-in that failed keeps its own code.
+                    let code = error
+                        .downcast_ref::<PlaybookError>()
+                        .map_or("invalid-request", PlaybookError::code);
+                    let mut outcome = failed_before_start(error);
+                    outcome.value["error"] = json!(code);
+                    return outcome;
+                }
             };
             drive_playbook(
-                &playbook, &channel, None, None, plan, address, target, json, out,
+                playbook.as_ref(),
+                &channel,
+                None,
+                None,
+                plan,
+                address,
+                target,
+                json,
+                out,
             )
             .await
         }
     }
 }
 
+/// Sign in to Microsoft Graph with the device authorization grant: the
+/// verification URL and the code go to stderr; Ctrl-C cancels.
+async fn graph_device_code_token(
+    client_id: &str,
+    account: MicrosoftAccount,
+    target: &PlaybookTarget,
+) -> Result<GraphToken> {
+    let sign_in = DeviceCodeSignIn::new(target, account, client_id)?;
+    let grant = sign_in.start().await?;
+    eprintln!(
+        "ACTION NEEDED: to let Agent Harbor create the Outlook rule, open {} in any browser and \
+         enter the code {} (it asks only for permission to manage mailbox settings; nothing is \
+         stored after this run).",
+        grant.verification_uri, grant.user_code
+    );
+    let cancel = SetupCancel::new();
+    let on_interrupt = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                cancel.cancel();
+            }
+        })
+    };
+    let token = sign_in.poll(&grant, &cancel).await;
+    on_interrupt.abort();
+    let token = token?;
+    eprintln!("Signed in to Microsoft Graph.");
+    Ok(token)
+}
+
 async fn api_playbook(
     credentials: &ApiCredentials,
+    plan: &PlaybookPlan,
     target: &PlaybookTarget,
-) -> Result<GmailApiPlaybook> {
+) -> Result<Box<dyn Playbook>> {
+    let microsoft_account = plan.microsoft_account.unwrap_or(MicrosoftAccount::Personal);
     Ok(match credentials {
+        ApiCredentials::GraphAccessToken(path) => {
+            let token = GraphToken::new(read_secret(path, "Microsoft Graph access token file")?)?;
+            Box::new(GraphApiPlaybook::new(
+                GraphRules::new(target, token)?,
+                microsoft_account,
+            ))
+        }
+        ApiCredentials::GraphDeviceCode { client_id } => {
+            let token = graph_device_code_token(client_id, microsoft_account, target).await?;
+            Box::new(GraphApiPlaybook::new(
+                GraphRules::new(target, token)?,
+                microsoft_account,
+            ))
+        }
         ApiCredentials::GmailAccessToken(path) => {
             let token = read_secret(path, "Gmail access token file")?;
-            GmailApiPlaybook::consumer(GmailApi::new(target, "me", token)?)
+            Box::new(GmailApiPlaybook::consumer(GmailApi::new(
+                target, "me", token,
+            )?))
         }
         ApiCredentials::WorkspaceServiceAccount { key, user } => {
             let text = read_secret(key, "service-account key file")?;
@@ -419,7 +617,9 @@ async fn api_playbook(
                     target,
                 )
                 .await?;
-            GmailApiPlaybook::workspace(GmailApi::new(target, user, token)?)
+            Box::new(GmailApiPlaybook::workspace(GmailApi::new(
+                target, user, token,
+            )?))
         }
     })
 }
@@ -501,13 +701,7 @@ pub(crate) async fn drive_playbook(
             PlaybookOutcome { value, error: None }
         }
         Err(failure) => {
-            let mut value = json!({
-                "action": "playbook-failed",
-                "provider": failure.provider.id(),
-                "error": failure.error.code(),
-                "message": failure.error.to_string(),
-                "applied": failure.applied.iter().map(|c| c.code()).collect::<Vec<_>>(),
-            });
+            let mut value = failure_value(&failure);
             if let Some(evidence) = evidence {
                 value["window"] = window_value(evidence);
             }
@@ -547,9 +741,29 @@ fn report_value(report: &SetupReport) -> Value {
         "scope": {
             "scopedFilters": report.scope.scoped_filters,
             "globalForwardingElsewhere": report.scope.global_forwarding_elsewhere,
+            "globalForwardingChecked": report.scope.global_forwarding_checked,
             "deliveryProbed": report.scope.delivery_probed,
         },
+        "notes": report.notes,
     })
+}
+
+/// The `playbook` object of a failed run (spec § 4, "JSON output"; part B
+/// adds `reason`, `fallbacks` and `notes`).
+fn failure_value(failure: &SetupFailure) -> Value {
+    let mut value = json!({
+        "action": "playbook-failed",
+        "provider": failure.provider.id(),
+        "error": failure.error.code(),
+        "message": failure.error.to_string(),
+        "applied": failure.applied.iter().map(|c| c.code()).collect::<Vec<_>>(),
+        "fallbacks": failure.fallbacks.iter().map(|f| f.code()).collect::<Vec<_>>(),
+        "notes": failure.notes,
+    });
+    if let PlaybookError::SenderScopedForwardingUnavailable { reason } = &failure.error {
+        value["reason"] = json!(reason.code());
+    }
+    value
 }
 
 fn write_report_human(report: &SetupReport, out: &mut dyn Write) {
@@ -559,9 +773,17 @@ fn write_report_human(report: &SetupReport, out: &mut dyn Write) {
     let _ = writeln!(
         out,
         "Verified: {} sender-scoped filter(s) forward to the login address; global forwarding \
-         does not.",
-        report.scope.scoped_filters
+         {}.",
+        report.scope.scoped_filters,
+        if report.scope.global_forwarding_checked {
+            "does not"
+        } else {
+            "could not be read on this path"
+        }
     );
+    for note in &report.notes {
+        let _ = writeln!(out, "Note: {note}");
+    }
     if report.scope.global_forwarding_elsewhere {
         let _ = writeln!(
             out,
@@ -713,12 +935,7 @@ mod tests {
 
     #[test]
     fn requests_that_cannot_run_are_refused_before_anything_is_created() {
-        for provider in [
-            ProviderArg::Outlook,
-            ProviderArg::Yahoo,
-            ProviderArg::Fastmail,
-            ProviderArg::Proton,
-        ] {
+        for provider in [ProviderArg::Fastmail, ProviderArg::Proton] {
             let error = plan_playbook(&options(provider, ViaArg::Api)).unwrap_err().to_string();
             assert!(error.contains("not implemented yet"), "{error}");
         }
@@ -765,8 +982,14 @@ mod tests {
             plan_playbook(&gmail).unwrap().sender_domains,
             ["mail.anthropic.com", "tm.openai.com", "openai.com"]
         );
-        gmail.sender_profiles = vec![GOOGLE_FORWARDING_CONFIRMATION_PROFILE.into()];
-        assert!(plan_playbook(&gmail).is_err());
+        for confirmation in [
+            "google-forwarding-confirmation",
+            "yahoo-forwarding-confirmation",
+        ] {
+            gmail.sender_profiles = vec![confirmation.into()];
+            let error = plan_playbook(&gmail).unwrap_err().to_string();
+            assert!(error.contains("not a login sender"), "{error}");
+        }
         gmail.sender_profiles = vec!["no-such-profile".into()];
         assert!(plan_playbook(&gmail).is_err());
         gmail.sender_profiles.clear();
@@ -781,6 +1004,140 @@ mod tests {
             MailProvider::GoogleWorkspace
         );
         assert!(browser_profile_warning("work-mail").contains("ah credentials push"));
+    }
+
+    /// CM5 part B (spec § 4, "Playbook CLI"): the Outlook and Yahoo
+    /// refusals, all before anything is created.
+    #[test]
+    fn part_b_options_are_refused_before_anything_is_created() {
+        let token = || Some(PathBuf::from("/nonexistent/graph-token"));
+        let outlook = |via: ViaArg, account: Option<MicrosoftAccountArg>| PlaybookOptions {
+            microsoft_account: account,
+            ..options(ProviderArg::Outlook, via)
+        };
+        let personal = Some(MicrosoftAccountArg::Personal);
+        let refused = |options: PlaybookOptions, needle: &str| {
+            let error = plan_playbook(&options).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains(needle), "{needle:?} in {error}");
+        };
+        // --provider outlook needs --microsoft-account, which nothing else takes.
+        refused(outlook(ViaArg::Browser, None), "--microsoft-account");
+        refused(
+            PlaybookOptions {
+                microsoft_account: personal,
+                ..options(ProviderArg::Gmail, ViaArg::Browser)
+            },
+            "--provider outlook only",
+        );
+        // The browser path: planned for both providers, with no API option.
+        let plan = plan_playbook(&outlook(ViaArg::Browser, personal)).expect("outlook browser");
+        assert_eq!(plan.microsoft_account, Some(MicrosoftAccount::Personal));
+        assert!(matches!(
+            plan.access,
+            PlaybookAccess::Browser { profile: None }
+        ));
+        assert!(
+            start_url(&plan, &PlaybookTarget::Production)
+                .starts_with("https://outlook.live.com/mail/0/options/mail/rules")
+        );
+        let work =
+            plan_playbook(&outlook(ViaArg::Browser, Some(MicrosoftAccountArg::Work))).unwrap();
+        assert!(
+            start_url(&work, &PlaybookTarget::Production)
+                .starts_with("https://outlook.office.com/mail/options/mail/rules")
+        );
+        let yahoo = plan_playbook(&options(ProviderArg::Yahoo, ViaArg::Browser)).expect("yahoo");
+        assert_eq!(
+            start_url(&yahoo, &PlaybookTarget::Production),
+            "https://mail.yahoo.com/"
+        );
+        refused(
+            PlaybookOptions {
+                graph_access_token_file: token(),
+                ..outlook(ViaArg::Browser, personal)
+            },
+            "--via api",
+        );
+        // The API path: exactly one sign-in.
+        refused(
+            outlook(ViaArg::Api, personal),
+            "--graph-access-token-file <FILE>",
+        );
+        let plan = plan_playbook(&PlaybookOptions {
+            graph_access_token_file: token(),
+            ..outlook(ViaArg::Api, personal)
+        })
+        .expect("token file");
+        assert!(matches!(
+            plan.access,
+            PlaybookAccess::Api(ApiCredentials::GraphAccessToken(_))
+        ));
+        let plan = plan_playbook(&PlaybookOptions {
+            graph_device_code: true,
+            graph_client_id: Some("00000000-0000-4000-8000-00000000c1d0".into()),
+            ..outlook(ViaArg::Api, Some(MicrosoftAccountArg::Work))
+        })
+        .expect("device code");
+        assert!(matches!(
+            plan.access,
+            PlaybookAccess::Api(ApiCredentials::GraphDeviceCode { .. })
+        ));
+        refused(
+            PlaybookOptions {
+                graph_device_code: true,
+                ..outlook(ViaArg::Api, personal)
+            },
+            "ships no Microsoft Entra app registration",
+        );
+        refused(
+            PlaybookOptions {
+                graph_access_token_file: token(),
+                graph_device_code: true,
+                graph_client_id: Some("x".into()),
+                ..outlook(ViaArg::Api, personal)
+            },
+            "not both",
+        );
+        refused(
+            PlaybookOptions {
+                graph_client_id: Some("x".into()),
+                ..outlook(ViaArg::Api, personal)
+            },
+            "--graph-device-code only",
+        );
+        refused(
+            PlaybookOptions {
+                graph_access_token_file: token(),
+                graph_client_id: Some("x".into()),
+                ..outlook(ViaArg::Api, personal)
+            },
+            "--graph-device-code only",
+        );
+        // The Graph options belong to Outlook, the Gmail ones to Google.
+        refused(
+            PlaybookOptions {
+                graph_access_token_file: token(),
+                ..options(ProviderArg::Gmail, ViaArg::Api)
+            },
+            "--provider outlook only",
+        );
+        refused(
+            PlaybookOptions {
+                gmail_access_token_file: token(),
+                ..outlook(ViaArg::Api, personal)
+            },
+            "Google providers only",
+        );
+        // Yahoo publishes no settings API.
+        refused(options(ProviderArg::Yahoo, ViaArg::Api), "no --via api");
+        refused(
+            PlaybookOptions {
+                browser_profile: Some("mail".into()),
+                graph_access_token_file: token(),
+                ..outlook(ViaArg::Api, personal)
+            },
+            "--via browser only",
+        );
     }
 
     /// The login mailbox stand-in (module header).
@@ -834,10 +1191,10 @@ mod tests {
         ) -> std::result::Result<ForwardingState, PlaybookError> {
             let mut filters = Vec::new();
             if self.filter_created.load(std::sync::atomic::Ordering::SeqCst) {
-                filters.push(ForwardingFilter {
-                    from: Some("mail.anthropic.com".into()),
-                    forward_to: Some(INBOUND.into()),
-                });
+                filters.push(ForwardingFilter::gmail(
+                    Some("mail.anthropic.com".into()),
+                    Some(INBOUND.into()),
+                ));
             }
             Ok(ForwardingState {
                 addresses: vec![ForwardingAddress {
@@ -875,6 +1232,7 @@ mod tests {
             ))),
             sender_domains: vec!["mail.anthropic.com".into()],
             step_up_timeout: Duration::from_secs(30),
+            microsoft_account: None,
         }
     }
 
@@ -984,7 +1342,20 @@ mod tests {
             width: 1280,
             height: 900,
             visibility_state: "visible".into(),
-            restore_attempted: false,
+            bounds: Some(ah_credentials::forwarding_setup::WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1280,
+                height: 900,
+            }),
+            work_areas: vec![ah_credentials::forwarding_setup::WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            }],
+            product: Some("Chrome/141.0.0.0".into()),
+            ..VisibilityEvidence::hidden()
         };
         assert_eq!(
             window_value(&evidence),
@@ -1002,6 +1373,67 @@ mod tests {
         let docs = documents(&stdout);
         assert_eq!(docs.len(), 1);
         assert!(docs[0].get("playbook").is_none());
+
+        // CM5 part B: a Yahoo account whose filters only move mail. The real
+        // playbook runs against the Yahoo-like mock (in the hidden hermetic
+        // browser); `setup --json` still prints one document, now with the
+        // refusal's reason and the fallbacks, and exits non-zero.
+        let mock = ah_cred_test_server::webmail::yahoo::serve_yahoo(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+            ah_cred_test_server::webmail::yahoo::YahooConfig::default(),
+        )
+        .await
+        .expect("mock yahoo");
+        let browser =
+            ah_credentials::forwarding_setup::browser::FormBrowser::new().expect("browser");
+        let yahoo_plan = PlaybookPlan {
+            provider: MailProvider::YahooMail,
+            access: PlaybookAccess::Browser { profile: None },
+            ..plan()
+        };
+        let mut human = Vec::new();
+        let outcome = drive_playbook(
+            &YahooUiPlaybook::new(),
+            &NoMailbox,
+            Some(&browser),
+            None,
+            &yahoo_plan,
+            INBOUND,
+            PlaybookTarget::hermetic(&mock.base).unwrap(),
+            true,
+            &mut human,
+        )
+        .await;
+        assert!(human.is_empty());
+        let error = outcome.error.as_ref().expect("a refusal exits non-zero").to_string();
+        test_log.push_str(&format!("yahoo: {error}\n"));
+        for needle in [
+            "manual-relay",
+            "change-login-address",
+            "imap-read",
+            "Nothing was changed",
+        ] {
+            assert!(error.contains(needle), "{needle} in {error}");
+        }
+        let mut stdout = Vec::new();
+        writeln!(
+            stdout,
+            "{}",
+            serde_json::to_string_pretty(&setup_document(address(), Some(outcome.value))).unwrap()
+        )
+        .unwrap();
+        let docs = documents(&stdout);
+        assert_eq!(docs.len(), 1);
+        let playbook = &docs[0]["playbook"];
+        assert_eq!(playbook["action"], "playbook-failed");
+        assert_eq!(playbook["error"], "sender-scoped-forwarding-unavailable");
+        assert_eq!(playbook["reason"], "no-per-sender-forward");
+        assert_eq!(
+            playbook["fallbacks"],
+            json!(["manual-relay", "change-login-address", "imap-read"])
+        );
+        assert_eq!(playbook["applied"], json!([]));
+        assert!(mock.filters().is_empty() && mock.mailbox_writes() == 0);
         std::fs::write(&log_path, test_log).expect("write the test log");
     }
 }
@@ -1043,6 +1475,7 @@ mod window_tests {
                     "evidence": {
                         "headed": true, "windowState": "normal", "width": 1280,
                         "height": 900, "visibilityState": "visible", "restoreAttempted": false,
+                        "product": "Chrome/141.0.7390.54",
                     },
                 }),
                 ("setupBrowserAct", "snapshot") => {

@@ -175,6 +175,7 @@ pub fn enforce_window_policy(
 
 #[cfg(test)]
 mod tests {
+    use super::super::browser::WindowBounds;
     use super::*;
 
     #[test]
@@ -207,7 +208,20 @@ mod tests {
             width: 1280,
             height: 900,
             visibility_state: "visible".into(),
-            restore_attempted: false,
+            bounds: Some(WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1280,
+                height: 900,
+            }),
+            work_areas: vec![WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1280,
+                height: 1000,
+            }],
+            product: Some("Chrome/141.0.0.0".into()),
+            ..VisibilityEvidence::hidden()
         };
         assert!(enforce_window_policy(WindowMode::Hidden, None, &hermetic).is_ok());
         assert!(matches!(

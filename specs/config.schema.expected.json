@@ -568,7 +568,7 @@
           ]
         },
         "login-sender-profiles": {
-          "description": "Deployment-defined login sender profiles, added to the built-in `claude`, `openai`, `cursor` and `google-forwarding-confirmation` (which cannot be redefined); default none.",
+          "description": "Deployment-defined login sender profiles, added to the built-in `claude`, `openai`, `cursor`, `google-forwarding-confirmation` and `yahoo-forwarding-confirmation` (which cannot be redefined); default none.",
           "items": {
             "additionalProperties": false,
             "description": "A deployment-defined login sender profile for schema generation (mirrors `ah_config_types::inbound_email::LoginSenderProfileConfig`).",

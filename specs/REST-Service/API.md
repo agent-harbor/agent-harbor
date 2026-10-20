@@ -5097,7 +5097,8 @@ not a marketplace-specific RPC.
   The address appears only in the setup and rotate answers (the server keeps only its token's
   SHA-256); the link or code only in the take answer, which consumes the login. Setup is capped
   per user (`inbound-email.max-login-mailboxes-per-user`, default 50). A pending login names a
-  sender profile — built-in `claude`, `openai`, `cursor`, `google-forwarding-confirmation`, or a
+  sender profile — built-in `claude`, `openai`, `cursor`, `google-forwarding-confirmation`,
+  `yahoo-forwarding-confirmation` (M23 part B), or a
   deployment-defined `[[inbound-email.login-sender-profiles]]` entry — never raw sender domains;
   opening one supersedes the mailbox's previous login. Rotate and revoke close the open login and
   delete its held mail in the same transaction. Contract:

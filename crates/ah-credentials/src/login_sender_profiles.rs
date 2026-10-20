@@ -15,13 +15,20 @@
 //! | `openai`                         | `tm.openai.com`, `openai.com`|
 //! | `cursor`                         | `cursor.sh`, `cursor.com`    |
 //! | `google-forwarding-confirmation` | `google.com`                 |
+//! | `yahoo-forwarding-confirmation`  | `yahoo.com`, `yahoo-inc.com` |
 //!
-//! None carries a subject hint until live samples confirm one. The last one is
-//! the Gmail forwarding confirmation Gmail sends to a new forwarding address
-//! before its filter forwards anything (the spec's Decision 1): the owner opens
-//! a login with it and relays the confirmation link or code
-//! (`ah credentials email-forwarding receive --profile
-//! google-forwarding-confirmation --reveal`).
+//! None carries a subject hint until live samples confirm one. The last two
+//! are **forwarding-confirmation** profiles
+//! ([`is_forwarding_confirmation_profile`]): the mail a provider sends to a new
+//! forwarding destination before anything is forwarded there. Gmail's (the
+//! spec's Decision 1) the owner can also relay by hand (`ah credentials
+//! email-forwarding receive --profile google-forwarding-confirmation
+//! --reveal`). Yahoo's (M23 part B) is **provisional**: Yahoo does not document
+//! who sends its forwarding verification or with which DKIM domain, so the
+//! list names Yahoo's own domains until the live verification samples the
+//! mail and narrows it. It is safe while provisional, because a
+//! `ForwardingSetupSession` only accepts it while a Yahoo setup run waits for
+//! its confirmation, and the CLI refuses it as a login sender.
 //!
 //! A deployment may add profiles (`[[inbound-email.login-sender-profiles]]`).
 //! [`LoginSenderProfiles::with_deployment_profiles`] validates them: a name is
@@ -45,15 +52,33 @@ pub struct LoginSenderProfile {
 }
 
 /// The built-in profile names, in the order they are listed.
-pub const BUILT_IN_PROFILE_NAMES: [&str; 4] = [
+pub const BUILT_IN_PROFILE_NAMES: [&str; 5] = [
     "claude",
     "openai",
     "cursor",
-    "google-forwarding-confirmation",
+    GOOGLE_FORWARDING_CONFIRMATION_PROFILE,
+    YAHOO_FORWARDING_CONFIRMATION_PROFILE,
 ];
 
 /// The built-in profile for Gmail's forwarding confirmation.
 pub const GOOGLE_FORWARDING_CONFIRMATION_PROFILE: &str = "google-forwarding-confirmation";
+
+/// The built-in profile for Yahoo Mail's forwarding verification (M23 part B;
+/// provisional sender domains, module documentation).
+pub const YAHOO_FORWARDING_CONFIRMATION_PROFILE: &str = "yahoo-forwarding-confirmation";
+
+/// The forwarding-confirmation profiles: what a `ForwardingSetupSession` may
+/// open with, and what is never a login sender.
+pub const FORWARDING_CONFIRMATION_PROFILE_NAMES: [&str; 2] = [
+    GOOGLE_FORWARDING_CONFIRMATION_PROFILE,
+    YAHOO_FORWARDING_CONFIRMATION_PROFILE,
+];
+
+/// Whether `name` is a forwarding-confirmation profile (never a login
+/// sender: it carries a provider's confirmation, not a login link).
+pub fn is_forwarding_confirmation_profile(name: &str) -> bool {
+    FORWARDING_CONFIRMATION_PROFILE_NAMES.contains(&name)
+}
 
 /// The longest profile name accepted.
 const MAX_PROFILE_NAME_LEN: usize = 64;
@@ -80,6 +105,12 @@ pub fn built_in_profiles() -> Vec<LoginSenderProfile> {
         built_in("openai", &["tm.openai.com", "openai.com"]),
         built_in("cursor", &["cursor.sh", "cursor.com"]),
         built_in(GOOGLE_FORWARDING_CONFIRMATION_PROFILE, &["google.com"]),
+        // Provisional (module documentation): narrowed by the live
+        // verification of M23 part B.
+        built_in(
+            YAHOO_FORWARDING_CONFIRMATION_PROFILE,
+            &["yahoo.com", "yahoo-inc.com"],
+        ),
     ]
 }
 
@@ -266,7 +297,22 @@ mod tests {
                 .map(|p| p.sender_domains.clone()),
             Some(vec!["google.com".to_string()])
         );
+        assert_eq!(
+            profiles
+                .get(YAHOO_FORWARDING_CONFIRMATION_PROFILE)
+                .map(|p| p.sender_domains.clone()),
+            Some(vec!["yahoo.com".to_string(), "yahoo-inc.com".to_string()])
+        );
         assert!(profiles.iter().all(|p| p.built_in && p.subject_contains.is_none()));
+        assert_eq!(profiles.iter().count(), BUILT_IN_PROFILE_NAMES.len());
+        for name in BUILT_IN_PROFILE_NAMES {
+            assert!(profiles.get(name).is_some(), "{name}");
+            assert_eq!(
+                is_forwarding_confirmation_profile(name),
+                name.ends_with("-forwarding-confirmation"),
+                "{name}"
+            );
+        }
         for name in BUILT_IN_PROFILE_NAMES {
             assert_eq!(
                 LoginSenderProfiles::with_deployment_profiles([definition(name, &["example.org"])]),

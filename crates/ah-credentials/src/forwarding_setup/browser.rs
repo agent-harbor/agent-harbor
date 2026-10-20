@@ -36,6 +36,9 @@ pub const MAX_ELEMENT_TEXT: usize = 2048;
 pub const MIN_VISIBLE_WIDTH: u32 = 400;
 /// See [`MIN_VISIBLE_WIDTH`].
 pub const MIN_VISIBLE_HEIGHT: u32 = 300;
+/// The most elements one [`SetupBrowser::query`] reports; more is
+/// [`BrowserError::TooMany`] (the automation host's `MAX_QUERY_ELEMENTS`).
+pub const MAX_QUERY_ELEMENTS: usize = 200;
 
 /// The active page as the playbook may see it: its URL and the text of its
 /// headings (elements with the `heading` role), which step-up page markers
@@ -119,11 +122,60 @@ impl std::fmt::Debug for ElementInfo {
     }
 }
 
-/// What the browser proved about its window (spec, "Visibility evidence").
+/// A rectangle in device-independent pixels: a window's outer bounds or a
+/// display's work area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WindowBounds {
+    /// The left edge (may be negative on a multi-monitor desktop).
+    pub left: i64,
+    /// The top edge.
+    pub top: i64,
+    /// The width.
+    pub width: i64,
+    /// The height.
+    pub height: i64,
+}
+
+impl WindowBounds {
+    /// The width and height of the intersection of `self` and `other` (zero
+    /// when they do not intersect).
+    pub fn overlap(&self, other: &WindowBounds) -> (i64, i64) {
+        let width =
+            (self.left + self.width).min(other.left + other.width) - self.left.max(other.left);
+        let height =
+            (self.top + self.height).min(other.top + other.height) - self.top.max(other.top);
+        (width.max(0), height.max(0))
+    }
+}
+
+/// How the window's position is decided (spec, "Visible-window hardening",
+/// "Wayland").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowPlacement {
+    /// The browser positions its window in global desktop coordinates (X11,
+    /// including Xvfb, macOS, Windows): the on-screen check applies. The
+    /// default, so evidence that does not say is checked.
+    #[default]
+    Global,
+    /// A Wayland compositor places the window (xdg-shell has no position
+    /// request, <https://wayland.app/protocols/xdg-shell>): the on-screen
+    /// check does not apply.
+    Compositor,
+}
+
+/// What the browser proved about its window (spec, "Visibility evidence"
+/// and, for part B, "Visible-window hardening").
+///
+/// Every field the host reports is raw data; [`Self::is_visible`] decides on
+/// the numbers and strings alone, so a host bug that reports a verdict (such
+/// as [`Self::on_screen`]) cannot pass a production run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VisibilityEvidence {
-    /// The browser was launched headed.
+    /// The browser was launched headed, and neither [`Self::product`] nor
+    /// [`Self::user_agent`] reports headless mode (the host's verdict;
+    /// [`Self::is_visible`] checks the strings again).
     pub headed: bool,
     /// The window state CDP `Browser.getWindowForTarget` reported:
     /// `normal`, `maximized`, `fullscreen` or `minimized`.
@@ -138,7 +190,47 @@ pub struct VisibilityEvidence {
     /// Whether the backend restored the window once before this evidence.
     #[serde(default)]
     pub restore_attempted: bool,
+    /// Part B: the window's outer bounds (`left`, `top`, `width`, `height`
+    /// of CDP `Browser.getWindowForTarget`). `None` fails the on-screen check
+    /// for [`WindowPlacement::Global`].
+    #[serde(default)]
+    pub bounds: Option<WindowBounds>,
+    /// Part B: the work area of every connected display (Electron
+    /// `screen.getAllDisplays()`,
+    /// <https://www.electronjs.org/docs/latest/api/screen#screengetalldisplays>).
+    #[serde(default)]
+    pub work_areas: Vec<WindowBounds>,
+    /// Part B: the page's `screen.availLeft`, `availTop`, `availWidth` and
+    /// `availHeight` (<https://drafts.csswg.org/cssom-view/#the-screen-interface>):
+    /// the fallback screen when the host reports no display.
+    #[serde(default)]
+    pub page_screen: Option<WindowBounds>,
+    /// Part B: whether the window's position is the browser's to decide.
+    #[serde(default)]
+    pub placement: WindowPlacement,
+    /// Part B: whether the host moved the window back on-screen before this
+    /// evidence (the second `Browser.setWindowBounds` call of the repair).
+    #[serde(default)]
+    pub moved: bool,
+    /// Part B: the host's own on-screen verdict, reported for the operator
+    /// and never trusted: [`Self::is_visible`] recomputes it.
+    #[serde(default)]
+    pub on_screen: Option<bool>,
+    /// Part B: CDP `Browser.getVersion` `product` (`Chrome/…`, or
+    /// `HeadlessChrome/…` in headless mode,
+    /// <https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion>).
+    /// Read at the browser level, so no page script can change it. `None`
+    /// is not visible: the headed check needs it.
+    #[serde(default)]
+    pub product: Option<String>,
+    /// Part B: CDP `Browser.getVersion` `userAgent`.
+    #[serde(default)]
+    pub user_agent: Option<String>,
 }
+
+/// The marker Chromium's headless mode puts in `Browser.getVersion`'s
+/// `product` and `userAgent`.
+const HEADLESS_MARKER: &str = "HeadlessChrome";
 
 impl VisibilityEvidence {
     /// The evidence of a browser with no window at all.
@@ -150,13 +242,61 @@ impl VisibilityEvidence {
             height: 0,
             visibility_state: "hidden".to_string(),
             restore_attempted: false,
+            bounds: None,
+            work_areas: Vec::new(),
+            page_screen: None,
+            placement: WindowPlacement::Global,
+            moved: false,
+            on_screen: None,
+            product: None,
+            user_agent: None,
         }
     }
 
-    /// Whether every check of the spec holds: launched headed, not
-    /// minimized, at least 400 × 300, and the page reports `visible`.
-    pub fn is_visible(&self) -> bool {
+    /// Whether the browser runs headed: the host says so, it reported its
+    /// product, and neither the product nor the user agent names Chromium's
+    /// headless mode.
+    pub fn runs_headed(&self) -> bool {
         self.headed
+            && self.product.as_deref().is_some_and(|p| !p.trim().is_empty())
+            && ![self.product.as_deref(), self.user_agent.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|s| s.contains(HEADLESS_MARKER))
+    }
+
+    /// The screens the window must overlap: the host's work areas, or the
+    /// page's screen when the host reported no display.
+    fn screens(&self) -> Vec<WindowBounds> {
+        if self.work_areas.is_empty() {
+            self.page_screen.into_iter().collect()
+        } else {
+            self.work_areas.clone()
+        }
+    }
+
+    /// The on-screen rule (spec, "On-screen check"): for a
+    /// [`WindowPlacement::Global`] window, its bounds must overlap one screen
+    /// by at least [`MIN_VISIBLE_WIDTH`] × [`MIN_VISIBLE_HEIGHT`]. Missing
+    /// bounds or screens fail. A [`WindowPlacement::Compositor`] window passes.
+    pub fn is_on_screen(&self) -> bool {
+        if self.placement == WindowPlacement::Compositor {
+            return true;
+        }
+        let Some(bounds) = self.bounds else {
+            return false;
+        };
+        self.screens().iter().any(|screen| {
+            let (width, height) = bounds.overlap(screen);
+            width >= i64::from(MIN_VISIBLE_WIDTH) && height >= i64::from(MIN_VISIBLE_HEIGHT)
+        })
+    }
+
+    /// Whether every check of the spec holds: launched headed (and not
+    /// headless by its own report), not minimized, at least 400 × 300, the
+    /// page reports `visible`, and the window lies on a screen.
+    pub fn is_visible(&self) -> bool {
+        self.runs_headed()
             && matches!(
                 self.window_state.as_str(),
                 "normal" | "maximized" | "fullscreen"
@@ -164,16 +304,23 @@ impl VisibilityEvidence {
             && self.width >= MIN_VISIBLE_WIDTH
             && self.height >= MIN_VISIBLE_HEIGHT
             && self.visibility_state == "visible"
+            && self.is_on_screen()
     }
 
-    /// Why the evidence fails, for the operator (no secret in it).
+    /// Why the evidence fails, for the operator (no secret in it: window
+    /// coordinates and screen sizes are not secret).
     pub fn failure(&self) -> Option<String> {
         if self.is_visible() {
             return None;
         }
         let mut reasons = Vec::new();
-        if !self.headed {
-            reasons.push("the browser is not headed".to_string());
+        if !self.runs_headed() {
+            reasons.push(if self.headed && self.product.is_none() {
+                "the browser did not report its version, so it cannot be shown to run headed"
+                    .to_string()
+            } else {
+                "the browser runs headless".to_string()
+            });
         }
         if !matches!(
             self.window_state.as_str(),
@@ -189,6 +336,28 @@ impl VisibilityEvidence {
         }
         if self.visibility_state != "visible" {
             reasons.push(format!("the page reports {}", self.visibility_state));
+        }
+        if !self.is_on_screen() {
+            let screens = self
+                .screens()
+                .iter()
+                .map(|s| format!("{}x{} at ({}, {})", s.width, s.height, s.left, s.top))
+                .collect::<Vec<_>>();
+            reasons.push(match self.bounds {
+                None => "the window's position was not reported".to_string(),
+                Some(b) if screens.is_empty() => format!(
+                    "the window ({}x{} at ({}, {})) cannot be placed: no screen was reported",
+                    b.width, b.height, b.left, b.top
+                ),
+                Some(b) => format!(
+                    "the window lies outside every screen (window {}x{} at ({}, {}); screens {})",
+                    b.width,
+                    b.height,
+                    b.left,
+                    b.top,
+                    screens.join(", ")
+                ),
+            });
         }
         Some(reasons.join("; "))
     }
@@ -217,6 +386,11 @@ pub enum BrowserError {
     /// The operator closed the setup window (or the browser exited).
     #[error("the setup window was closed")]
     WindowClosed,
+    /// More elements match than one query may report
+    /// ([`MAX_QUERY_ELEMENTS`]): a reader that must see every match (a rule
+    /// list) refuses rather than read part of it.
+    #[error("more than {MAX_QUERY_ELEMENTS} elements match {0}")]
+    TooMany(String),
 }
 
 /// The browser a settings-UI playbook drives (module documentation).
@@ -242,6 +416,13 @@ pub trait SetupBrowser: Send + Sync {
     /// click opened).
     async fn click(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError>;
 
+    /// Press Enter in the one text input `locator` addresses (pickers such
+    /// as Outlook on the web's rule conditions add the typed value that
+    /// way), wait for the page to settle, and return the page that results.
+    /// Enter is the only key: nothing the playbooks need takes another, and
+    /// a narrower action is easier to audit.
+    async fn press_enter(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError>;
+
     /// The active page as it is now (a step-up wait polls this).
     async fn snapshot(&self) -> Result<PageSnapshot, BrowserError>;
 
@@ -249,7 +430,8 @@ pub trait SetupBrowser: Send + Sync {
     /// within `timeout`.
     async fn wait_for(&self, locator: &Locator, timeout: Duration) -> Result<bool, BrowserError>;
 
-    /// What every element `locator` matches on the active page reports.
+    /// What every element `locator` matches on the active page reports;
+    /// [`BrowserError::TooMany`] when more than [`MAX_QUERY_ELEMENTS`] match.
     async fn query(&self, locator: &Locator) -> Result<Vec<ElementInfo>, BrowserError>;
 
     /// Bring the window to the front (before a step-up prompt).
@@ -271,11 +453,12 @@ mod form_browser {
 
     use super::super::dom::Document;
     use super::super::html::{
-        Element, FormEdits, FormMethod, Locator, form_submission, is_submitter,
+        Element, FormEdits, FormMethod, Locator, default_button, form_submission, is_submitter,
     };
     use super::super::target::is_loopback_url;
     use super::{
-        BrowserError, ElementInfo, PageSnapshot, SetupBrowser, VisibilityEvidence, WindowMode,
+        BrowserError, ElementInfo, MAX_QUERY_ELEMENTS, PageSnapshot, SetupBrowser,
+        VisibilityEvidence, WindowMode,
     };
 
     /// The hermetic test browser (module documentation of
@@ -388,6 +571,33 @@ mod form_browser {
                 _ => Err(BrowserError::Ambiguous(locator.to_string())),
             }
         }
+
+        /// Submit `submitter`'s form with the edits made so far and load
+        /// the answer (a click on it, or Enter in one of its fields).
+        async fn submit(
+            &self,
+            page: &Loaded,
+            page_url: &Url,
+            submitter: &Element,
+            locator: &Locator,
+        ) -> Result<PageSnapshot, BrowserError> {
+            let edits = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .edits
+                .clone();
+            // A form with a `target` opens a new window in a real browser;
+            // this browser follows it in place.
+            let submission = form_submission(&page.html, page_url, submitter, &edits)
+                .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
+            let target = checked_url(submission.url.as_str())?;
+            let request = match submission.method {
+                FormMethod::Get => self.client.get(target).query(&submission.fields),
+                FormMethod::Post => self.client.post(target).form(&submission.fields),
+            };
+            self.load(request).await
+        }
     }
 
     #[async_trait::async_trait]
@@ -458,22 +668,29 @@ mod form_browser {
             if !is_submitter(&element) {
                 return Err(BrowserError::WrongElement(locator.to_string()));
             }
-            let edits = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .edits
-                .clone();
-            // A form with a `target` opens a new window in a real browser;
-            // this browser follows it in place.
-            let submission = form_submission(&page.html, &page_url, &element, &edits)
+            self.submit(&page, &page_url, &element, locator).await
+        }
+
+        async fn press_enter(&self, locator: &Locator) -> Result<PageSnapshot, BrowserError> {
+            // Enter in a text input of a server-rendered page is the form's
+            // implicit submission through its default button
+            // (<https://html.spec.whatwg.org/#implicit-submission>); a page
+            // that models an "add with Enter" picker without JavaScript
+            // reacts to that submission.
+            let (page, element) = self.single(locator)?;
+            let kind = element.attr("type").unwrap_or("text").to_ascii_lowercase();
+            if element.tag != "input"
+                || !matches!(
+                    kind.as_str(),
+                    "text" | "email" | "search" | "url" | "tel" | "password"
+                )
+            {
+                return Err(BrowserError::WrongElement(locator.to_string()));
+            }
+            let page_url = checked_url(&page.url)?;
+            let button = default_button(&page.html, &element)
                 .ok_or_else(|| BrowserError::WrongElement(locator.to_string()))?;
-            let target = checked_url(submission.url.as_str())?;
-            let request = match submission.method {
-                FormMethod::Get => self.client.get(target).query(&submission.fields),
-                FormMethod::Post => self.client.post(target).form(&submission.fields),
-            };
-            self.load(request).await
+            self.submit(&page, &page_url, &button, locator).await
         }
 
         async fn snapshot(&self) -> Result<PageSnapshot, BrowserError> {
@@ -495,7 +712,11 @@ mod form_browser {
 
         async fn query(&self, locator: &Locator) -> Result<Vec<ElementInfo>, BrowserError> {
             let page = self.current()?;
-            Ok(page.doc.resolve(locator).into_iter().map(|id| page.doc.info(id)).collect())
+            let matches = page.doc.resolve(locator);
+            if matches.len() > MAX_QUERY_ELEMENTS {
+                return Err(BrowserError::TooMany(locator.to_string()));
+            }
+            Ok(matches.into_iter().map(|id| page.doc.info(id)).collect())
         }
 
         async fn bring_to_front(&self) -> Result<(), BrowserError> {
@@ -530,16 +751,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn visibility_evidence_follows_the_spec() {
-        let visible = VisibilityEvidence {
+    /// Visible evidence of a 1280 x 900 window on a 1920 x 1080 screen.
+    fn visible_evidence() -> VisibilityEvidence {
+        VisibilityEvidence {
             headed: true,
             window_state: "normal".into(),
             width: 1280,
             height: 900,
             visibility_state: "visible".into(),
             restore_attempted: false,
-        };
+            bounds: Some(WindowBounds {
+                left: 100,
+                top: 50,
+                width: 1280,
+                height: 900,
+            }),
+            work_areas: vec![WindowBounds {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+            }],
+            page_screen: None,
+            placement: WindowPlacement::Global,
+            moved: false,
+            on_screen: Some(true),
+            product: Some("Chrome/141.0.0.0".into()),
+            user_agent: Some(
+                "Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0.0.0 Safari/537.36".into(),
+            ),
+        }
+    }
+
+    #[test]
+    fn visibility_evidence_follows_the_spec() {
+        let visible = visible_evidence();
         assert!(visible.is_visible() && visible.failure().is_none());
         for broken in [
             VisibilityEvidence {
@@ -562,6 +808,14 @@ mod tests {
                 visibility_state: "hidden".into(),
                 ..visible.clone()
             },
+            VisibilityEvidence {
+                product: None,
+                ..visible.clone()
+            },
+            VisibilityEvidence {
+                bounds: None,
+                ..visible.clone()
+            },
         ] {
             assert!(!broken.is_visible());
             assert!(broken.failure().is_some());
@@ -571,5 +825,36 @@ mod tests {
             ..ElementInfo::default()
         };
         assert!(!format!("{info:?}").contains("secret"));
+    }
+
+    #[test]
+    fn rectangles_overlap_like_rectangles() {
+        let screen = WindowBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let inside = WindowBounds {
+            left: 10,
+            top: 10,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(inside.overlap(&screen), (800, 600));
+        let half_off = WindowBounds {
+            left: 1700,
+            top: 900,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(half_off.overlap(&screen), (220, 180));
+        let far = WindowBounds {
+            left: -5000,
+            top: -5000,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(far.overlap(&screen), (0, 0));
     }
 }

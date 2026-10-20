@@ -35,6 +35,20 @@
  * - **No secrets in logs.** Parameters (the inbound address travels in
  *   `fill` / `select`) are never logged, and failures carry fixed messages,
  *   never Playwright's, which can quote a typed value.
+ * - **On a screen, and really headed (M23 part B, "Visible-window
+ *   hardening").** The evidence carries the window's bounds, every display's
+ *   work area (Electron `screen.getAllDisplays()`), the page's screen, the
+ *   placement (`compositor` under Wayland, where a client cannot position its
+ *   window), and CDP `Browser.getVersion`'s `product` and `userAgent`. A
+ *   window off every screen is moved back once (state `normal`, then bounds
+ *   centred on the primary work area); a headless browser is never repaired.
+ *   Before launch the host refuses an inherited environment variable whose
+ *   value asks for `--headless` (or `--remote-debugging-port`), naming the
+ *   variable and never its value, and a headless-only executable. The CLI
+ *   recomputes every verdict from the raw numbers and strings.
+ * - **One test seam.** `placeWindow` moves the window, and only on a session
+ *   whose settings origins are all loopback (a hermetic mock); a production
+ *   session refuses it.
  *
  * The sessions live in their own table, which the other RPC methods (notably
  * `sessionEvalScript`) never see.
@@ -43,8 +57,8 @@
  */
 
 import { randomUUID } from 'crypto';
-import { statSync } from 'fs';
-import { isAbsolute } from 'path';
+import { readdirSync, readFileSync, statSync } from 'fs';
+import { basename, isAbsolute } from 'path';
 import type { BrowserContext, Locator, Page } from 'playwright';
 import {
   launchRealChromiumContext,
@@ -75,6 +89,15 @@ const POLL_MS = 200;
 /** The smallest window that counts as visible. */
 const MIN_VISIBLE_WIDTH = 400;
 const MIN_VISIBLE_HEIGHT = 300;
+/** The largest coordinate or size `placeWindow` accepts. */
+const MAX_PLACE_COORDINATE = 100_000;
+/**
+ * Executables that only ever run headless (Chrome for Testing's headless shell
+ * and Chromium's old `headless_shell`).
+ */
+const HEADLESS_ONLY_EXECUTABLES = ['chrome-headless-shell', 'headless_shell'];
+/** The marker Chromium's headless mode puts in its product and user agent. */
+const HEADLESS_MARKER = 'HeadlessChrome';
 
 /**
  * The ARIA roles a locator may name (mirrors `LOCATOR_ROLES` in
@@ -95,6 +118,8 @@ export const SETUP_LOCATOR_ROLES = [
   'cell',
   'listitem',
   'group',
+  'switch',
+  'list',
 ] as const;
 type SetupRole = (typeof SETUP_LOCATOR_ROLES)[number];
 
@@ -105,11 +130,13 @@ export const SETUP_ACTIONS = [
   'check',
   'select',
   'click',
+  'press',
   'waitFor',
   'query',
   'snapshot',
   'bringToFront',
   'verifyVisible',
+  'placeWindow',
 ] as const;
 export type SetupAction = (typeof SETUP_ACTIONS)[number];
 
@@ -123,7 +150,22 @@ const OPEN_KEYS = new Set([
 ]);
 /** Fields a hidden or argument-injected launch would need; named in the refusal. */
 const HIDING_KEYS = new Set(['headless', 'headed', 'offscreen', 'args', 'ignoreDefaultArgs']);
-const ACT_KEYS = new Set(['sessionId', 'action', 'url', 'locator', 'value', 'timeoutMs']);
+const ACT_KEYS = new Set([
+  'sessionId',
+  'action',
+  'url',
+  'locator',
+  'value',
+  'key',
+  'bounds',
+  'timeoutMs',
+]);
+/**
+ * The keys `press` sends. Enter alone: Outlook on the web's rule pickers add
+ * a typed value with it, and nothing else the playbooks do needs a key.
+ */
+export const SETUP_PRESS_KEYS = ['Enter'] as const;
+export type SetupPressKey = (typeof SETUP_PRESS_KEYS)[number];
 
 /** Why a setup call failed; the host maps it to a JSON-RPC error. */
 export type SetupBrowserErrorKind =
@@ -134,7 +176,9 @@ export type SetupBrowserErrorKind =
   | 'wrong-element'
   | 'refused'
   | 'navigation'
-  | 'window-closed';
+  | 'window-closed'
+  | 'too-many'
+  | 'window-not-visible';
 
 /** A failed setup call. Its message is fixed text: never a parameter value. */
 export class SetupBrowserFailure extends Error {
@@ -156,7 +200,15 @@ export interface WireLocator {
   within?: WireLocator;
 }
 
-/** What a setup window proved about itself. */
+/** A rectangle in device-independent pixels. */
+export interface WindowRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** What a setup window proved about itself (raw data; the CLI decides). */
 export interface VisibilityEvidence {
   headed: boolean;
   windowState: string;
@@ -164,6 +216,20 @@ export interface VisibilityEvidence {
   height: number;
   visibilityState: string;
   restoreAttempted: boolean;
+  bounds: WindowRect | null;
+  workAreas: WindowRect[];
+  pageScreen: WindowRect | null;
+  placement: 'global' | 'compositor';
+  moved: boolean;
+  onScreen: boolean;
+  product: string | null;
+  userAgent: string | null;
+}
+
+/** The displays, as Electron's `screen` module reports them. */
+export interface ScreenSource {
+  getAllDisplays(): Array<{ workArea: { x: number; y: number; width: number; height: number } }>;
+  getPrimaryDisplay(): { workArea: { x: number; y: number; width: number; height: number } };
 }
 
 /** The active page as the CLI may see it. */
@@ -208,6 +274,8 @@ export interface SetupActRequest {
   url?: string;
   locator?: WireLocator;
   value?: string;
+  key?: SetupPressKey;
+  bounds?: WindowRect;
   timeoutMs: number;
 }
 
@@ -399,7 +467,7 @@ export function validateSetupAct(params: unknown): SetupActRequest {
     }
     request.url = obj.url;
   }
-  if (['fill', 'check', 'select', 'click', 'waitFor', 'query'].includes(action)) {
+  if (['fill', 'check', 'select', 'click', 'press', 'waitFor', 'query'].includes(action)) {
     request.locator = parseWireLocator(obj.locator);
   }
   if (action === 'fill' || action === 'select') {
@@ -408,7 +476,73 @@ export function validateSetupAct(params: unknown): SetupActRequest {
     }
     request.value = obj.value;
   }
+  if (action === 'press') {
+    if (typeof obj.key !== 'string' || !(SETUP_PRESS_KEYS as readonly string[]).includes(obj.key)) {
+      throw invalid('press sends Enter only');
+    }
+    request.key = obj.key as SetupPressKey;
+  } else if (obj.key !== undefined) {
+    throw invalid('only press takes a key');
+  }
+  if (action === 'placeWindow') {
+    const bounds = asRecord(obj.bounds, 'placeWindow bounds');
+    const coordinate = (field: unknown, min: number): number => {
+      if (
+        typeof field !== 'number' ||
+        !Number.isInteger(field) ||
+        field < min ||
+        field > MAX_PLACE_COORDINATE
+      ) {
+        throw invalid('placeWindow needs integer bounds');
+      }
+      return field;
+    };
+    for (const key of Object.keys(bounds)) {
+      if (!['left', 'top', 'width', 'height'].includes(key)) {
+        throw invalid(`placeWindow bounds do not take "${key}"`);
+      }
+    }
+    request.bounds = {
+      left: coordinate(bounds.left, -MAX_PLACE_COORDINATE),
+      top: coordinate(bounds.top, -MAX_PLACE_COORDINATE),
+      width: coordinate(bounds.width, 100),
+      height: coordinate(bounds.height, 100),
+    };
+  }
   return request;
+}
+
+/** The width and height of the intersection of `a` and `b`. */
+function overlap(a: WindowRect, b: WindowRect): { width: number; height: number } {
+  const width = Math.min(a.left + a.width, b.left + b.width) - Math.max(a.left, b.left);
+  const height = Math.min(a.top + a.height, b.top + b.height) - Math.max(a.top, b.top);
+  return { width: Math.max(0, width), height: Math.max(0, height) };
+}
+
+/** The screens the window must overlap: the work areas, else the page's screen. */
+function screensOf(evidence: VisibilityEvidence): WindowRect[] {
+  if (evidence.workAreas.length > 0) {
+    return evidence.workAreas;
+  }
+  return evidence.pageScreen ? [evidence.pageScreen] : [];
+}
+
+/**
+ * The on-screen rule: a globally placed window overlaps one screen by at least
+ * 400 x 300; a compositor-placed one passes.
+ */
+export function isOnScreen(evidence: VisibilityEvidence): boolean {
+  if (evidence.placement === 'compositor') {
+    return true;
+  }
+  const bounds = evidence.bounds;
+  if (!bounds) {
+    return false;
+  }
+  return screensOf(evidence).some(screen => {
+    const { width, height } = overlap(bounds, screen);
+    return width >= MIN_VISIBLE_WIDTH && height >= MIN_VISIBLE_HEIGHT;
+  });
 }
 
 /** Whether `evidence` passes every check of the spec. */
@@ -418,8 +552,76 @@ export function isVisibleEvidence(evidence: VisibilityEvidence): boolean {
     ['normal', 'maximized', 'fullscreen'].includes(evidence.windowState) &&
     evidence.width >= MIN_VISIBLE_WIDTH &&
     evidence.height >= MIN_VISIBLE_HEIGHT &&
-    evidence.visibilityState === 'visible'
+    evidence.visibilityState === 'visible' &&
+    isOnScreen(evidence)
   );
+}
+
+/**
+ * The pre-launch headed check: the first variable of `env` whose value asks
+ * for a headless browser or a debugging port, or a headless-only
+ * executable. The refusal names the variable, never its value.
+ */
+export function prelaunchRefusal(
+  env: NodeJS.ProcessEnv,
+  executablePath: string,
+): SetupBrowserFailure | null {
+  const executable = basename(executablePath)
+    .toLowerCase()
+    .replace(/\.exe$/, '');
+  if (HEADLESS_ONLY_EXECUTABLES.includes(executable)) {
+    return new SetupBrowserFailure(
+      'window-not-visible',
+      'the browser executable is a headless-only build; install a desktop Chromium-family browser',
+    );
+  }
+  for (const name of Object.keys(env).sort()) {
+    const value = (env[name] ?? '').toLowerCase();
+    if (value.includes('--headless')) {
+      return new SetupBrowserFailure(
+        'window-not-visible',
+        `the environment variable ${name} asks for a headless browser; unset it to set up forwarding in a window you can see`,
+      );
+    }
+    if (value.includes('--remote-debugging-port') || value.includes('--remote-debugging-address')) {
+      return new SetupBrowserFailure(
+        'refused',
+        `the environment variable ${name} asks for a remote-debugging port, which a setup window never opens`,
+      );
+    }
+  }
+  return null;
+}
+
+/**
+ * The command line of the browser process using `userDataDir` on Linux (the
+ * main process: no `--type=`), read from /proc, or `null` when it cannot be
+ * found. Playwright does not report a persistent context's process id.
+ */
+export function findBrowserCmdline(userDataDir: string): string[] | null {
+  if (process.platform !== 'linux') {
+    return null;
+  }
+  let entries: string[];
+  try {
+    entries = readdirSync('/proc');
+  } catch {
+    return null;
+  }
+  const needle = `--user-data-dir=${userDataDir}`;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    let args: string[];
+    try {
+      args = readFileSync(`/proc/${entry}/cmdline`, 'utf8').split('\0');
+    } catch {
+      continue;
+    }
+    if (args.includes(needle) && !args.some(arg => arg.startsWith('--type='))) {
+      return args;
+    }
+  }
+  return null;
 }
 
 /**
@@ -460,6 +662,7 @@ const ELEMENT_INFO_SCRIPT = (
     if (tag === 'select') return 'combobox';
     if (tag === 'option') return 'option';
     if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'ul' || tag === 'ol') return 'list';
     if (tag === 'section') return 'region';
     if (tag === 'dialog') return 'dialog';
     if (tag === 'tr') return 'row';
@@ -530,6 +733,10 @@ interface SetupSession {
   pendingPopups: Set<Promise<void>>;
   settingsOrigins: Set<string>;
   actionOrigins: Set<string>;
+  /** Every settings origin is loopback: a hermetic mock (the test seam's gate). */
+  hermetic: boolean;
+  userDataDir: string;
+  placement: 'global' | 'compositor';
   closed: boolean;
 }
 
@@ -541,6 +748,12 @@ export interface SetupBrowserDeps {
   launch?: (options: RealChromiumLaunch) => Promise<BrowserContext>;
   /** Session ids. */
   newId?: () => string;
+  /** The displays (Electron's `screen`); none reported without it. */
+  screen?: ScreenSource;
+  /** The environment the browser inherits (default: this process's). */
+  env?: () => NodeJS.ProcessEnv;
+  /** The browser's command line (default: read from /proc on Linux). */
+  browserCmdline?: (userDataDir: string) => string[] | null;
 }
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
@@ -551,11 +764,17 @@ export class SetupBrowserSessions {
   private readonly notify: SetupBrowserDeps['notify'];
   private readonly launch: NonNullable<SetupBrowserDeps['launch']>;
   private readonly newId: NonNullable<SetupBrowserDeps['newId']>;
+  private readonly screen: ScreenSource | undefined;
+  private readonly env: NonNullable<SetupBrowserDeps['env']>;
+  private readonly browserCmdline: NonNullable<SetupBrowserDeps['browserCmdline']>;
 
   constructor(deps: SetupBrowserDeps) {
     this.notify = deps.notify;
     this.launch = deps.launch ?? launchRealChromiumContext;
     this.newId = deps.newId ?? (() => `setup-${randomUUID()}`);
+    this.screen = deps.screen;
+    this.env = deps.env ?? (() => process.env);
+    this.browserCmdline = deps.browserCmdline ?? findBrowserCmdline;
   }
 
   /** Whether `id` names a setup session (other methods refuse such ids). */
@@ -566,6 +785,11 @@ export class SetupBrowserSessions {
   /** Launch the window, open `startUrl`, and prove the window is visible. */
   async open(params: unknown): Promise<{ sessionId: string; evidence: VisibilityEvidence }> {
     const request = validateSetupOpen(params);
+    const env = this.env();
+    const refusal = prelaunchRefusal(env, request.executablePath);
+    if (refusal) {
+      throw refusal;
+    }
     let context: BrowserContext;
     try {
       context = await this.launch({
@@ -574,6 +798,7 @@ export class SetupBrowserSessions {
         headless: SETUP_HEADLESS,
         timeoutMs: request.timeoutMs,
         viewport: null,
+        env,
       });
     } catch {
       throw new SetupBrowserFailure('navigation', 'the browser could not be started');
@@ -591,6 +816,14 @@ export class SetupBrowserSessions {
         pendingPopups: new Set(),
         settingsOrigins: new Set(request.settingsOrigins),
         actionOrigins: new Set([...request.settingsOrigins, ...request.dialogOrigins]),
+        hermetic: request.settingsOrigins.every(origin => {
+          const url = new URL(origin);
+          return url.protocol === 'http:' && isLoopbackHost(url.hostname);
+        }),
+        userDataDir: request.userDataDir,
+        // The launch adds the Wayland Ozone platform exactly when this holds
+        // (`realChromiumArgs`); the compositor then places the window.
+        placement: process.platform === 'linux' && env.WAYLAND_DISPLAY ? 'compositor' : 'global',
         closed: false,
       };
       context.on('page', page => this.trackPopup(session, page));
@@ -809,6 +1042,16 @@ export class SetupBrowserSessions {
         await this.settle(session, timeout);
         return this.snapshot(session);
       }
+      case 'press': {
+        // Enter in a picker adds its value; on a server-rendered page it
+        // submits the form, so the page settles as after a click.
+        const locator = await this.single(this.actionPage(session), request.locator!);
+        await locator.press(request.key!, { timeout }).catch(() => {
+          throw new SetupBrowserFailure('wrong-element', 'the key could not be pressed there');
+        });
+        await this.settle(session, timeout);
+        return this.snapshot(session);
+      }
       case 'waitFor': {
         const deadline = Date.now() + timeout;
         for (;;) {
@@ -830,11 +1073,15 @@ export class SetupBrowserSessions {
       }
       case 'query': {
         const page = this.actionPage(session);
-        const elements = await this.toPlaywright(page, request.locator!).evaluateAll(
-          ELEMENT_INFO_SCRIPT,
-          { maxBytes: MAX_ELEMENT_TEXT_BYTES, maxElements: MAX_QUERY_ELEMENTS },
-        );
-        return { elements };
+        const locator = this.toPlaywright(page, request.locator!);
+        const count = await locator.count();
+        const elements = await locator.evaluateAll(ELEMENT_INFO_SCRIPT, {
+          maxBytes: MAX_ELEMENT_TEXT_BYTES,
+          maxElements: MAX_QUERY_ELEMENTS,
+        });
+        // More matches than one query reports: the CLI refuses rather than
+        // read part of a list as the whole of it.
+        return { elements, truncated: count > MAX_QUERY_ELEMENTS };
       }
       case 'snapshot':
         return this.snapshot(session);
@@ -843,10 +1090,63 @@ export class SetupBrowserSessions {
         return {};
       case 'verifyVisible':
         return this.evidence(session, true);
+      case 'placeWindow': {
+        if (!session.hermetic) {
+          throw new SetupBrowserFailure(
+            'refused',
+            'placeWindow is a test seam for hermetic (loopback) sessions only',
+          );
+        }
+        const cdp = await session.context.newCDPSession(session.mainPage);
+        try {
+          const { windowId } = (await cdp.send('Browser.getWindowForTarget')) as {
+            windowId: number;
+          };
+          await cdp.send('Browser.setWindowBounds', {
+            windowId,
+            bounds: { windowState: 'normal' },
+          });
+          await cdp.send('Browser.setWindowBounds', { windowId, bounds: request.bounds! });
+        } finally {
+          await cdp.detach().catch(() => undefined);
+        }
+        return {};
+      }
     }
   }
 
-  /** Read the window's visibility evidence; restore once if it fails. */
+  /** Every display's work area, as rectangles. */
+  private workAreas(): WindowRect[] {
+    try {
+      return (this.screen?.getAllDisplays() ?? []).map(display => ({
+        left: display.workArea.x,
+        top: display.workArea.y,
+        width: display.workArea.width,
+        height: display.workArea.height,
+      }));
+    } catch {
+      return [];
+    }
+  }
+
+  /** The primary display's work area, else the page's screen. */
+  private primaryArea(evidence: VisibilityEvidence): WindowRect | null {
+    try {
+      const area = this.screen?.getPrimaryDisplay().workArea;
+      if (area) {
+        return { left: area.x, top: area.y, width: area.width, height: area.height };
+      }
+    } catch {
+      // Fall back to the page's screen.
+    }
+    return evidence.pageScreen;
+  }
+
+  /**
+   * Read the window's visibility evidence; repair once if it fails (state
+   * `normal`, then bounds centred on the primary work area when the window is
+   * off every screen). A headless browser is never repaired.
+   */
   private async evidence(
     session: SetupSession,
     allowRestore: boolean,
@@ -854,6 +1154,7 @@ export class SetupBrowserSessions {
     const page = session.mainPage;
     const read = async (
       restoreAttempted: boolean,
+      moved: boolean,
     ): Promise<{ windowId: number; evidence: VisibilityEvidence }> => {
       await page.bringToFront();
       const cdp = await session.context.newCDPSession(page);
@@ -861,40 +1162,119 @@ export class SetupBrowserSessions {
         // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getWindowForTarget
         const { windowId, bounds } = (await cdp.send('Browser.getWindowForTarget')) as {
           windowId: number;
-          bounds: { width?: number; height?: number; windowState?: string };
+          bounds: {
+            left?: number;
+            top?: number;
+            width?: number;
+            height?: number;
+            windowState?: string;
+          };
         };
-        const visibilityState = await page.evaluate(() => document.visibilityState);
-        return {
-          windowId,
-          evidence: {
-            headed: !SETUP_HEADLESS,
-            windowState: bounds.windowState ?? 'normal',
-            width: bounds.width ?? 0,
-            height: bounds.height ?? 0,
-            visibilityState: String(visibilityState),
-            restoreAttempted,
-          },
+        // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-getVersion
+        // Browser level: no page script can change it.
+        const version = (await cdp.send('Browser.getVersion').catch(() => ({}))) as {
+          product?: string;
+          userAgent?: string;
         };
+        const pageState = (await page.evaluate(() => ({
+          visibilityState: document.visibilityState,
+          availLeft: (screen as unknown as { availLeft?: number }).availLeft ?? 0,
+          availTop: (screen as unknown as { availTop?: number }).availTop ?? 0,
+          availWidth: screen.availWidth,
+          availHeight: screen.availHeight,
+        }))) as {
+          visibilityState: string;
+          availLeft: number;
+          availTop: number;
+          availWidth: number;
+          availHeight: number;
+        };
+        const product = typeof version.product === 'string' ? version.product : null;
+        const userAgent = typeof version.userAgent === 'string' ? version.userAgent : null;
+        const cmdline = this.browserCmdline(session.userDataDir);
+        const headless =
+          SETUP_HEADLESS ||
+          [product, userAgent].some(value => value?.includes(HEADLESS_MARKER) ?? false) ||
+          (cmdline?.some(arg => arg.startsWith('--headless')) ?? false);
+        const rect =
+          typeof bounds.left === 'number' && typeof bounds.top === 'number'
+            ? {
+                left: bounds.left,
+                top: bounds.top,
+                width: bounds.width ?? 0,
+                height: bounds.height ?? 0,
+              }
+            : null;
+        const pageScreen =
+          typeof pageState.availWidth === 'number' && typeof pageState.availHeight === 'number'
+            ? {
+                left: pageState.availLeft,
+                top: pageState.availTop,
+                width: pageState.availWidth,
+                height: pageState.availHeight,
+              }
+            : null;
+        const evidence: VisibilityEvidence = {
+          headed: !headless,
+          windowState: bounds.windowState ?? 'normal',
+          width: bounds.width ?? 0,
+          height: bounds.height ?? 0,
+          visibilityState: String(pageState.visibilityState),
+          restoreAttempted,
+          bounds: rect,
+          workAreas: this.workAreas(),
+          pageScreen,
+          placement: session.placement,
+          moved,
+          onScreen: false,
+          product,
+          userAgent,
+        };
+        evidence.onScreen = isOnScreen(evidence);
+        return { windowId, evidence };
       } finally {
         await cdp.detach().catch(() => undefined);
       }
     };
-    const first = await read(false);
-    if (isVisibleEvidence(first.evidence) || !allowRestore) {
+    const first = await read(false, false);
+    if (isVisibleEvidence(first.evidence) || !allowRestore || !first.evidence.headed) {
       return first.evidence;
     }
+    let moved = false;
     const cdp = await session.context.newCDPSession(page);
     try {
       // https://chromedevtools.github.io/devtools-protocol/tot/Browser/#method-setWindowBounds
+      // CDP does not combine a state with a position: two calls.
       await cdp.send('Browser.setWindowBounds', {
         windowId: first.windowId,
         bounds: { windowState: 'normal' },
       });
+      const area = this.primaryArea(first.evidence);
+      if (!first.evidence.onScreen && area) {
+        const width = Math.max(
+          MIN_VISIBLE_WIDTH,
+          Math.min(first.evidence.width || area.width, area.width),
+        );
+        const height = Math.max(
+          MIN_VISIBLE_HEIGHT,
+          Math.min(first.evidence.height || area.height, area.height),
+        );
+        await cdp.send('Browser.setWindowBounds', {
+          windowId: first.windowId,
+          bounds: {
+            left: area.left + Math.floor((area.width - width) / 2),
+            top: area.top + Math.floor((area.height - height) / 2),
+            width,
+            height,
+          },
+        });
+        moved = true;
+      }
     } catch {
       // The second read reports what the window is.
     } finally {
       await cdp.detach().catch(() => undefined);
     }
-    return (await read(true)).evidence;
+    return (await read(true, moved)).evidence;
   }
 }

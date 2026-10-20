@@ -69,8 +69,10 @@ impl StepUpKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepUpDetector {
     /// The page URL is on `host` (for a production target) and its path starts
-    /// with `path_prefix`. For a hermetic target, the host is the mock's and
-    /// only the path is compared.
+    /// with `path_prefix`. For a hermetic target the host is the mock's, which
+    /// serves `host`'s pages either under `/<host>` + `path_prefix` or, when the
+    /// prefix is more than `/`, at `path_prefix` itself (a bare `/` would match
+    /// every page of the mock).
     UrlPath {
         /// The production host.
         host: &'static str,
@@ -114,11 +116,17 @@ impl StepUpDetector {
                 kind,
             } => {
                 let url = Url::parse(&page.url).ok()?;
-                let host_ok = match target {
-                    PlaybookTarget::Production => url.host_str() == Some(host),
-                    PlaybookTarget::Hermetic(_) => true,
+                let path = url.path();
+                let matched = match target {
+                    PlaybookTarget::Production => {
+                        url.host_str() == Some(host) && path.starts_with(path_prefix)
+                    }
+                    PlaybookTarget::Hermetic(_) => {
+                        path.starts_with(&format!("/{host}{path_prefix}"))
+                            || (path_prefix.len() > 1 && path.starts_with(path_prefix))
+                    }
                 };
-                (host_ok && url.path().starts_with(path_prefix)).then_some(*kind)
+                matched.then_some(*kind)
             }
             Self::Marker { marker, kind } => {
                 page.headings.iter().any(|h| h.contains(marker)).then_some(*kind)
@@ -312,6 +320,107 @@ mod tests {
         let sign_in = StepUpPrompt::new(gmail, StepUpKind::SignIn, "observe");
         assert!(sign_in.instructions.contains("browser window"));
         assert!(sign_in.instructions.contains("sign in"));
+    }
+
+    #[test]
+    fn microsoft_and_yahoo_challenges_are_detected() {
+        let production = PlaybookTarget::Production;
+        let outlook = MailProvider::OutlookM365;
+        for (url, heading, kind) in [
+            (
+                "https://login.live.com/login.srf?wa=wsignin1.0",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                "https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize",
+                "",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                "https://account.live.com/proofs/Verify?mkt=en-US",
+                "",
+                Some(StepUpKind::Unknown),
+            ),
+            // Markers come first: a password prompt on the sign-in host.
+            (
+                "https://login.live.com/login.srf",
+                "Enter password",
+                Some(StepUpKind::Password),
+            ),
+            (
+                "https://outlook.live.com/mail/0/",
+                "Approve sign in request",
+                Some(StepUpKind::DevicePrompt),
+            ),
+            (
+                "https://outlook.live.com/mail/0/options/mail/rules",
+                "Rules",
+                None,
+            ),
+            ("https://login.live.com.example/login.srf", "", None),
+        ] {
+            assert_eq!(
+                detect_step_up(outlook, &page(url, heading), &production),
+                kind,
+                "{url}"
+            );
+        }
+        let yahoo = MailProvider::YahooMail;
+        for (url, kind) in [
+            (
+                "https://login.yahoo.com/account/challenge/password?x=1",
+                Some(StepUpKind::Password),
+            ),
+            (
+                "https://login.yahoo.com/account/challenge/push",
+                Some(StepUpKind::DevicePrompt),
+            ),
+            (
+                "https://login.yahoo.com/account/challenge/recaptcha",
+                Some(StepUpKind::Unknown),
+            ),
+            ("https://login.yahoo.com/", Some(StepUpKind::SignIn)),
+            ("https://mail.yahoo.com/d/settings/1", None),
+        ] {
+            assert_eq!(
+                detect_step_up(yahoo, &page(url, ""), &production),
+                kind,
+                "{url}"
+            );
+        }
+        // On a hermetic mock, a host-wide detector matches only the mock's
+        // `/<host>/…` pages, never every page.
+        let hermetic = PlaybookTarget::hermetic("http://127.0.0.1:5").unwrap();
+        for (provider, url, kind) in [
+            (
+                outlook,
+                "http://127.0.0.1:5/login.microsoftonline.com/common/login",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                outlook,
+                "http://127.0.0.1:5/login.srf?continue=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (
+                outlook,
+                "http://127.0.0.1:5/owa/mail/options/mail/rules",
+                None,
+            ),
+            (
+                yahoo,
+                "http://127.0.0.1:5/login.yahoo.com/?done=/x",
+                Some(StepUpKind::SignIn),
+            ),
+            (yahoo, "http://127.0.0.1:5/yahoo/mail/settings", None),
+        ] {
+            assert_eq!(
+                detect_step_up(provider, &page(url, ""), &hermetic),
+                kind,
+                "{url}"
+            );
+        }
     }
 
     #[test]

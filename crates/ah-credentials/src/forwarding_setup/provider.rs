@@ -5,8 +5,11 @@
 //! know about each (`specs/Email-Login-Link-Forwarding.md` § 4, "Provider
 //! playbooks").
 
-use crate::login_sender_profiles::GOOGLE_FORWARDING_CONFIRMATION_PROFILE;
+use crate::login_sender_profiles::{
+    GOOGLE_FORWARDING_CONFIRMATION_PROFILE, YAHOO_FORWARDING_CONFIRMATION_PROFILE,
+};
 
+use super::scope::ForwardingModel;
 use super::step_up::{StepUpDetector, StepUpKind};
 
 /// A mail provider with a Tier-1 playbook (implemented or specified).
@@ -66,42 +69,71 @@ impl MailProvider {
         }
     }
 
-    /// Whether this part ships the provider's playbook. The others are
-    /// specified and land in parts B and C.
+    /// Whether the provider's playbook ships (parts A and B). Fastmail and
+    /// Proton Mail are specified and land in part C.
     pub fn playbook_implemented(self) -> bool {
-        matches!(self, Self::ConsumerGmail | Self::GoogleWorkspace)
+        matches!(
+            self,
+            Self::ConsumerGmail | Self::GoogleWorkspace | Self::OutlookM365 | Self::YahooMail
+        )
+    }
+
+    /// How the provider sends mail elsewhere (spec § 4, "Scope and delivery
+    /// verification step", part B): Outlook rules need no registered
+    /// destination; every other provider confirms the destination first.
+    pub fn forwarding_model(self) -> ForwardingModel {
+        match self {
+            Self::OutlookM365 => ForwardingModel::RuleOnly,
+            _ => ForwardingModel::RegisteredAddress,
+        }
     }
 
     /// The login sender profile of the provider's forwarding-confirmation
-    /// mail, which a `ForwardingSetupSession` opens with. `None` until the
-    /// provider's playbook defines one (Microsoft Graph rules need no
-    /// confirmation at all).
+    /// mail, which a `ForwardingSetupSession` opens with. `None` for Outlook,
+    /// whose rules need no destination confirmation, and for the part C
+    /// providers until their playbooks define one.
     pub fn confirmation_profile(self) -> Option<&'static str> {
         match self {
             Self::ConsumerGmail | Self::GoogleWorkspace => {
                 Some(GOOGLE_FORWARDING_CONFIRMATION_PROFILE)
             }
+            Self::YahooMail => Some(YAHOO_FORWARDING_CONFIRMATION_PROFILE),
             _ => None,
         }
     }
 
     /// The `https` origins a forwarding-confirmation link may point at.
+    /// Yahoo's are provisional (spec § 4, "Yahoo Mail playbook"): Yahoo's own
+    /// mail and sign-in origins, until the live verification samples the
+    /// verification mail.
     pub fn confirmation_origins(self) -> &'static [&'static str] {
         match self {
             Self::ConsumerGmail | Self::GoogleWorkspace => &[
                 "https://mail-settings.google.com",
                 "https://mail.google.com",
             ],
+            Self::YahooMail => &["https://mail.yahoo.com", "https://login.yahoo.com"],
             _ => &[],
         }
     }
 
     /// The `https` origins of the provider's settings pages: the only
     /// origins the setup browser's `goto` loads for a production target
-    /// (spec § 4, "Navigation and the active page").
+    /// (spec § 4, "Navigation and the active page"). Outlook on the web
+    /// lives on `outlook.live.com` (personal accounts) and
+    /// `outlook.office.com`, which with `outlook.office365.com` now
+    /// redirects to `outlook.cloud.microsoft` (Microsoft 365 message center
+    /// MC1188995).
     pub fn settings_origins(self) -> &'static [&'static str] {
         match self {
             Self::ConsumerGmail | Self::GoogleWorkspace => &["https://mail.google.com"],
+            Self::OutlookM365 => &[
+                "https://outlook.live.com",
+                "https://outlook.office.com",
+                "https://outlook.office365.com",
+                "https://outlook.cloud.microsoft",
+            ],
+            Self::YahooMail => &["https://mail.yahoo.com"],
             _ => &[],
         }
     }
@@ -152,17 +184,48 @@ impl MailProvider {
                     StepUpDetector::marker("Verify it\u{2019}s you", StepUpKind::Unknown),
                 ]
             }
-            Self::OutlookM365 => vec![StepUpDetector::path(
-                "login.microsoftonline.com",
-                "/",
-                StepUpKind::Unknown,
-            )],
+            // Spec § 4, "Step-up detectors (Microsoft)": markers first, then
+            // URL paths, then the host-wide sign-in hosts. Provisional until
+            // the live verification confirms them.
+            Self::OutlookM365 => vec![
+                StepUpDetector::marker("Approve sign in request", StepUpKind::DevicePrompt),
+                StepUpDetector::marker("Enter code", StepUpKind::EmailedCode),
+                StepUpDetector::marker("Enter password", StepUpKind::Password),
+                StepUpDetector::marker("Verify your identity", StepUpKind::Unknown),
+                StepUpDetector::path("account.live.com", "/proofs/", StepUpKind::Unknown),
+                StepUpDetector::path("account.live.com", "/identity/confirm", StepUpKind::Unknown),
+                StepUpDetector::path("login.live.com", "/login.srf", StepUpKind::SignIn),
+                StepUpDetector::path(
+                    "login.live.com",
+                    "/oauth20_authorize.srf",
+                    StepUpKind::SignIn,
+                ),
+                StepUpDetector::path("login.live.com", "/ppsecure/", StepUpKind::SignIn),
+                StepUpDetector::path("login.microsoftonline.com", "/", StepUpKind::SignIn),
+                StepUpDetector::path("login.microsoft.com", "/", StepUpKind::SignIn),
+            ],
+            // Spec § 4, "Yahoo Mail playbook", "Locators, step-up detectors":
+            // the headings, then the challenge paths, then any other page of
+            // Yahoo's sign-in host (checked last). Provisional.
             Self::YahooMail => {
-                vec![StepUpDetector::path(
-                    "login.yahoo.com",
-                    "/",
-                    StepUpKind::Unknown,
-                )]
+                const YAHOO: &str = "login.yahoo.com";
+                vec![
+                    StepUpDetector::marker("Verify it's you", StepUpKind::Unknown),
+                    StepUpDetector::marker("Verify it\u{2019}s you", StepUpKind::Unknown),
+                    StepUpDetector::marker("Enter password", StepUpKind::Password),
+                    StepUpDetector::path(
+                        YAHOO,
+                        "/account/challenge/password",
+                        StepUpKind::Password,
+                    ),
+                    StepUpDetector::path(
+                        YAHOO,
+                        "/account/challenge/push",
+                        StepUpKind::DevicePrompt,
+                    ),
+                    StepUpDetector::path(YAHOO, "/account/challenge/", StepUpKind::Unknown),
+                    StepUpDetector::path(YAHOO, "/", StepUpKind::SignIn),
+                ]
             }
             Self::Fastmail => vec![StepUpDetector::marker(
                 "Enter your password to continue",

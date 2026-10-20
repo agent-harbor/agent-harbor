@@ -3,9 +3,11 @@
 
 #![cfg(target_os = "linux")]
 
-//! Credential-Automation M23 (CM5 part A2): the production visible-window
-//! browser backend, end to end (`specs/Email-Login-Link-Forwarding.md` § 4,
-//! "Visible-window browser backend" and "Testing the browser backend").
+//! Credential-Automation M23 (CM5 parts A2 and B): the production
+//! visible-window browser backend, end to end
+//! (`specs/Email-Login-Link-Forwarding.md` § 4, "Visible-window browser
+//! backend", "Testing the browser backend" and, for part B, the Outlook and
+//! Yahoo playbooks and "Visible-window hardening").
 //!
 //! The real `ElectronSetupBrowser` — the Electron automation host launching
 //! a headed real Chromium over Playwright's debugging pipe, with a
@@ -37,6 +39,12 @@
 //!   DKIM signatures are real.
 //! * **The internet between Gmail and Agent Harbor** is the relay task, as in
 //!   `ah-rest-server/tests/email_forwarding_playbooks.rs`.
+//! * **Part B**: the Outlook-on-the-web-like and Yahoo-like mocks stand in for
+//!   Microsoft and Yahoo for the same reasons as the Gmail mock. The window
+//!   is placed off-screen through the host's loopback-only `placeWindow` test
+//!   seam (a person would drag it there or unplug a monitor), and a browser
+//!   made headless by its wrapper is a `google-chrome` script first on `PATH`
+//!   that appends `--headless=new`, as a distribution wrapper's flags would.
 //!
 //! When the browser stack (the built Electron automation host or a
 //! Chromium-family browser) is missing, the test reports a skip through the
@@ -57,7 +65,7 @@ use ah_cli::credentials::setup_browser::{
     ElectronSetupBrowser, SetupBrowserOptions, SetupDisplay, SetupProfile,
 };
 use ah_cred_test_server::webmail::{
-    OutboundKind, StepUpTrigger, WebmailConfig, WebmailHandle, serve_webmail,
+    OutboundKind, OutboundMail, StepUpTrigger, WebmailConfig, WebmailHandle, serve_webmail,
 };
 use ah_credentials::forwarding_setup::{
     AppliedChange, GmailUiPlaybook, MailProvider, OperatorPrompter, PlaybookError, PlaybookRunner,
@@ -101,8 +109,16 @@ fn relay(
     server: Arc<Replica>,
     address: String,
 ) -> (Relayed, tokio::task::JoinHandle<()>) {
+    relay_outbox(mock.take_outbox(), server, address)
+}
+
+/// [`relay`] for any mock's outbox.
+fn relay_outbox(
+    mut outbox: tokio::sync::mpsc::UnboundedReceiver<OutboundMail>,
+    server: Arc<Replica>,
+    address: String,
+) -> (Relayed, tokio::task::JoinHandle<()>) {
     let relayed: Relayed = Arc::default();
-    let mut outbox = mock.take_outbox();
     let record = Arc::clone(&relayed);
     let task = tokio::spawn(async move {
         while let Some(mail) = outbox.recv().await {
@@ -128,9 +144,22 @@ enum AtTheWindow {
     CloseWindowAt(&'static str),
 }
 
+/// Completes a step-up of the given kind at the mock, as the person at the
+/// window would.
+type Complete = Arc<dyn Fn(StepUpKind) + Send + Sync>;
+
+/// The Gmail mock's completion: sign in, or pass "Verify it's you".
+fn at_gmail(mock: &Arc<WebmailHandle>) -> Complete {
+    let mock = Arc::clone(mock);
+    Arc::new(move |kind| match kind {
+        StepUpKind::SignIn => mock.complete_sign_in(),
+        _ => mock.complete_step_up(),
+    })
+}
+
 /// The operator (header: Fakes).
 struct Operator {
-    mock: Arc<WebmailHandle>,
+    complete: Complete,
     behaviour: AtTheWindow,
     user_data_dir: PathBuf,
     events: Mutex<Vec<String>>,
@@ -150,14 +179,11 @@ impl OperatorPrompter for Operator {
                 close_browser_window(&self.user_data_dir);
             }
             _ => {
-                let mock = Arc::clone(&self.mock);
+                let complete = Arc::clone(&self.complete);
                 let kind = prompt.kind;
                 tokio::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                    match kind {
-                        StepUpKind::SignIn => mock.complete_sign_in(),
-                        _ => mock.complete_step_up(),
-                    }
+                    complete(kind);
                 });
             }
         }
@@ -296,7 +322,7 @@ async fn test_real_browser_backend_drives_mock_gmail_end_to_end() -> anyhow::Res
     let throwaway_root = profile_dir.parent().expect("profile root").to_path_buf();
 
     let operator = Operator {
-        mock: Arc::clone(&mock),
+        complete: at_gmail(&mock),
         behaviour: AtTheWindow::Complete,
         user_data_dir: profile_dir.clone(),
         events: Mutex::default(),
@@ -407,7 +433,7 @@ async fn test_real_browser_backend_drives_mock_gmail_end_to_end() -> anyhow::Res
     let profile_dir = browser.user_data_dir().expect("a throw-away profile");
     let throwaway_root = profile_dir.parent().expect("profile root").to_path_buf();
     let operator = Operator {
-        mock: Arc::clone(&mock),
+        complete: at_gmail(&mock),
         behaviour: AtTheWindow::CloseWindowAt("create-sender-filter"),
         user_data_dir: profile_dir,
         events: Mutex::default(),
@@ -586,7 +612,7 @@ async fn browser_profile_run(profiles_dir: &Path) {
     let address = server.api_key(KEY).setup_address(account).await;
     let (relayed, _relay) = relay(&mock, Arc::clone(&server), address.clone());
     let operator = Operator {
-        mock: Arc::clone(&mock),
+        complete: at_gmail(&mock),
         behaviour: AtTheWindow::Complete,
         user_data_dir: chromium_dir.clone(),
         events: Mutex::default(),
@@ -644,4 +670,479 @@ async fn browser_profile_run(profiles_dir: &Path) {
     );
     assert!(profile_dir.join("metadata.json").is_file());
     assert!(!lock_path.exists(), "the lock is released");
+}
+
+// ===========================================================================
+// CM5 part B
+// ===========================================================================
+
+use ah_cred_test_server::webmail::outlook::{
+    MockRuleAction, OutlookConfig, OutlookStepUp, serve_outlook,
+};
+use ah_cred_test_server::webmail::yahoo::{
+    YahooAction, YahooConfig, YahooEditor, YahooFilter, serve_yahoo,
+};
+use ah_credentials::forwarding_setup::{
+    Fallback, MicrosoftAccount, OutlookUiPlaybook, Playbook, UnavailableReason, WindowBounds,
+    WindowPlacement, YahooUiPlaybook,
+};
+
+/// Open the real setup window for `provider` at `start_url` on the mock at
+/// `base` (a throw-away profile).
+async fn open_window_at(
+    provider: MailProvider,
+    base: &str,
+    start_url: impl Fn(&PlaybookTarget) -> String,
+) -> ElectronSetupBrowser {
+    let target = PlaybookTarget::hermetic(base).expect("loopback");
+    ElectronSetupBrowser::open(SetupBrowserOptions {
+        provider,
+        start_url: start_url(&target),
+        target,
+        profile: SetupProfile::Throwaway,
+        display: SetupDisplay::Hermetic,
+    })
+    .await
+    .expect("the setup window opens")
+}
+
+async fn run_in_window(
+    playbook: &dyn Playbook,
+    browser: &ElectronSetupBrowser,
+    channel: &RestLoginMailChannel,
+    complete: Complete,
+    address: &str,
+    base: &str,
+) -> (
+    Result<
+        ah_credentials::forwarding_setup::SetupReport,
+        Box<ah_credentials::forwarding_setup::SetupFailure>,
+    >,
+    Vec<String>,
+) {
+    let operator = Operator {
+        complete,
+        behaviour: AtTheWindow::Complete,
+        user_data_dir: browser.user_data_dir().expect("profile"),
+        events: Mutex::default(),
+    };
+    let request = SetupRequest {
+        inbound: address.to_string(),
+        sender_domains: vec![CLAUDE_SENDER.to_string()],
+        target: PlaybookTarget::hermetic(base).expect("loopback"),
+    };
+    let outcome = PlaybookRunner::new(channel, &operator)
+        .expect("runner")
+        .with_browser(browser)
+        .with_config(config(Duration::from_secs(60)))
+        .run(playbook, &request)
+        .await;
+    let events = operator.events.lock().unwrap().clone();
+    (outcome, events)
+}
+
+/// CM5 part B verification: the Outlook browser playbook in the real window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_real_browser_backend_drives_mock_owa_end_to_end() -> anyhow::Result<()> {
+    if let Some(reason) = missing_browser_stack() {
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new("forwarding-setup-browser-owa-m23");
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "owa-setup-user")],
+        )))
+        .await,
+    );
+    let account = "outlook-in-a-window";
+    let address = server.api_key(KEY).setup_address(account).await;
+    let mock = Arc::new(
+        serve_outlook(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            OutlookConfig::default(),
+        )
+        .await
+        .expect("mock outlook"),
+    );
+    mock.sign_out();
+    mock.set_step_up(OutlookStepUp::OnForwardingPage);
+    let browser = open_window_at(MailProvider::OutlookM365, &mock.base, |target| {
+        OutlookUiPlaybook::rules_url(target, MicrosoftAccount::Personal)
+    })
+    .await;
+    assert!(browser.evidence().is_visible(), "{:?}", browser.evidence());
+    let complete: Complete = {
+        let mock = Arc::clone(&mock);
+        Arc::new(move |kind| match kind {
+            StepUpKind::SignIn => mock.complete_sign_in(),
+            _ => mock.complete_step_up(),
+        })
+    };
+    let client =
+        LoginMailboxClient::new(&server.base, ServerAuth::ApiKey(KEY.to_string())).expect("client");
+    let channel = RestLoginMailChannel::new(client, account);
+    let playbook = OutlookUiPlaybook::new(MicrosoftAccount::Personal);
+    let (outcome, events) = run_in_window(
+        &playbook, &browser, &channel, complete, &address, &mock.base,
+    )
+    .await;
+    let report = outcome.unwrap_or_else(|failure| {
+        panic!(
+            "{}; transcript {:?}; events {events:?}",
+            failure.summary(),
+            transcript(&failure.transcript)
+        )
+    });
+    let steps = transcript(&report.transcript);
+    log.record(format!("owa: {steps:?}; events {events:?}"));
+    assert_eq!(
+        steps,
+        [
+            "observe:step-up:step-up-cleared:sign-in",
+            "observe:step-up:step-up-cleared:unknown",
+            "create-redirect-rule:browser:done",
+            "verify-scope:verify:done",
+        ]
+    );
+    assert_eq!(report.applied, [AppliedChange::RedirectRuleCreated]);
+    assert!(report.scope.global_forwarding_checked);
+    let rules = mock.rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].name, "Agent Harbor login mail");
+    assert_eq!(rules[0].sender_contains, ["@mail.anthropic.com"]);
+    assert_eq!(rules[0].action, Some(MockRuleAction::Redirect));
+    assert_eq!(rules[0].to, [address.to_ascii_lowercase()]);
+    assert!(rules[0].enabled && !rules[0].stop_processing);
+    let closed = browser.close().await;
+    assert!(
+        closed.cleanup_warning.is_none(),
+        "{:?}",
+        closed.cleanup_warning
+    );
+    Ok(())
+}
+
+/// CM5 part B verification: the Yahoo playbook in the real window, against
+/// both editor variants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_real_browser_backend_drives_mock_yahoo_end_to_end() -> anyhow::Result<()> {
+    if let Some(reason) = missing_browser_stack() {
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new("forwarding-setup-browser-yahoo-m23");
+    let shared = SharedDatabase::sqlite();
+    let server = Arc::new(
+        Box::pin(Replica::start(&ServerSetup::single_user(
+            &shared.database_path,
+            &[(KEY, "yahoo-setup-user")],
+        )))
+        .await,
+    );
+    let client = || {
+        LoginMailboxClient::new(&server.base, ServerAuth::ApiKey(KEY.to_string())).expect("client")
+    };
+    let completer = |mock: &Arc<ah_cred_test_server::webmail::yahoo::YahooHandle>| -> Complete {
+        let mock = Arc::clone(mock);
+        Arc::new(move |kind| match kind {
+            StepUpKind::SignIn => mock.complete_sign_in(),
+            _ => mock.complete_step_up(),
+        })
+    };
+
+    // --- Leg 1: folder moves only: the refusal, nothing changed.
+    let account = "yahoo-folders-only";
+    let address = server.api_key(KEY).setup_address(account).await;
+    let mock = Arc::new(
+        serve_yahoo(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            YahooConfig::default(),
+        )
+        .await
+        .expect("mock yahoo"),
+    );
+    let mine = YahooFilter {
+        name: "Receipts".into(),
+        from: Some(("contains".into(), "@shop.example".into())),
+        subject: None,
+        action: YahooAction::Folder("Archive".into()),
+    };
+    mock.seed_filter(mine.clone());
+    let browser = open_window_at(
+        MailProvider::YahooMail,
+        &mock.base,
+        YahooUiPlaybook::start_url,
+    )
+    .await;
+    let channel = RestLoginMailChannel::new(client(), account);
+    let (outcome, events) = run_in_window(
+        &YahooUiPlaybook::new(),
+        &browser,
+        &channel,
+        completer(&mock),
+        &address,
+        &mock.base,
+    )
+    .await;
+    let failure = outcome.expect_err("folder moves only");
+    log.record(format!(
+        "yahoo leg 1: {}; {:?}; events {events:?}",
+        failure.summary(),
+        transcript(&failure.transcript)
+    ));
+    assert_eq!(
+        failure.error,
+        PlaybookError::SenderScopedForwardingUnavailable {
+            reason: UnavailableReason::NoPerSenderForward
+        }
+    );
+    assert!(failure.applied.is_empty());
+    assert_eq!(failure.fallbacks, Fallback::ALL);
+    assert_eq!(mock.filters(), [mine]);
+    assert_eq!(mock.editor_opened(), 1);
+    assert_eq!(mock.mailbox_writes(), 0);
+    let _ = browser.close().await;
+
+    // --- Leg 2: forward-verifies-itself (hermetic target): the scoped
+    // filter, the verification through the real inbound message API.
+    let account = "yahoo-forward";
+    let address = server.api_key(KEY).setup_address(account).await;
+    let mock = Arc::new(
+        serve_yahoo(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            YahooConfig {
+                editor: YahooEditor::ForwardVerifiesItself,
+                mail_plus: true,
+                ..YahooConfig::default()
+            },
+        )
+        .await
+        .expect("mock yahoo"),
+    );
+    mock.sign_out();
+    let (relayed, _relay) = relay_outbox(mock.take_outbox(), Arc::clone(&server), address.clone());
+    let browser = open_window_at(
+        MailProvider::YahooMail,
+        &mock.base,
+        YahooUiPlaybook::start_url,
+    )
+    .await;
+    let channel = RestLoginMailChannel::new(client(), account);
+    let (outcome, events) = run_in_window(
+        &YahooUiPlaybook::new(),
+        &browser,
+        &channel,
+        completer(&mock),
+        &address,
+        &mock.base,
+    )
+    .await;
+    let report = outcome.unwrap_or_else(|failure| {
+        panic!(
+            "{}; transcript {:?}; events {events:?}",
+            failure.summary(),
+            transcript(&failure.transcript)
+        )
+    });
+    let steps = transcript(&report.transcript);
+    log.record(format!(
+        "yahoo leg 2: {steps:?}; relayed {:?}",
+        relayed.lock().unwrap()
+    ));
+    assert_eq!(
+        steps,
+        [
+            "observe:step-up:step-up-cleared:sign-in",
+            "probe-filter-editor:browser:done",
+            "create-forward-filter:browser:done",
+            "await-confirmation:await-confirmation:done",
+            "verify-scope:verify:done",
+        ]
+    );
+    assert_eq!(
+        report.applied,
+        [
+            AppliedChange::SenderFilterCreated,
+            AppliedChange::ForwardingAddressConfirmed
+        ]
+    );
+    let filters = mock.filters();
+    assert_eq!(filters.len(), 1);
+    assert_eq!(
+        filters[0].from,
+        Some(("contains".to_string(), "@mail.anthropic.com".to_string()))
+    );
+    assert_eq!(
+        filters[0].action,
+        YahooAction::Forward(address.to_ascii_lowercase())
+    );
+    assert!(mock.verified().contains(&address.to_ascii_lowercase()));
+    assert_eq!(mock.mailbox_writes(), 0);
+    assert_eq!(
+        relayed.lock().unwrap().first().cloned(),
+        Some((
+            OutboundKind::ForwardingConfirmation,
+            "delivered".to_string()
+        )),
+        "the verification went through the real inbound message API"
+    );
+    let closed = browser.close().await;
+    assert!(
+        closed.cleanup_warning.is_none(),
+        "{:?}",
+        closed.cleanup_warning
+    );
+    Ok(())
+}
+
+/// The real Chromium-family browser a wrapper script would exec.
+fn real_browser() -> PathBuf {
+    [
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium-browser",
+        "chromium",
+        "brave-browser",
+    ]
+    .iter()
+    .find_map(|b| which::which(b).ok())
+    .expect("a Chromium-family browser")
+}
+
+/// CM5 part B verification (spec § 4, "Visible-window hardening"). A plain
+/// `#[test]` that builds its runtime: the headed checks need `PATH` and
+/// `CHROMIUM_FLAGS` changed for the automation host the CLI spawns, which is
+/// done between `block_on` calls, while no task runs (nextest runs each test
+/// in its own process).
+#[test]
+fn test_real_browser_backend_repairs_offscreen_and_refuses_headless() {
+    if let Some(reason) = missing_browser_stack() {
+        ci_skip_tracker::skip_void!(reason.as_str());
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let mut log = TestLog::new("forwarding-setup-browser-hardening-m23");
+    let mock = runtime.block_on(async {
+        serve_webmail(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            WebmailConfig::default(),
+        )
+        .await
+        .expect("mock gmail")
+    });
+    let base = mock.base.clone();
+    let open = |runtime: &tokio::runtime::Runtime| {
+        let base = base.clone();
+        runtime.block_on(async move {
+            let target = PlaybookTarget::hermetic(&base).expect("loopback");
+            ElectronSetupBrowser::open(SetupBrowserOptions {
+                provider: MailProvider::ConsumerGmail,
+                start_url: GmailUiPlaybook::fwdandpop_url(&target),
+                target,
+                profile: SetupProfile::Throwaway,
+                display: SetupDisplay::Hermetic,
+            })
+            .await
+        })
+    };
+
+    // --- Leg 1: a window placed outside every screen is moved back.
+    let browser = open(&runtime).expect("the setup window opens");
+    let opened = browser.evidence().clone();
+    log.record(format!("opened: {opened:?}"));
+    assert!(opened.is_visible(), "{opened:?}");
+    assert!(opened.runs_headed());
+    if opened.placement == WindowPlacement::Compositor {
+        let _ = runtime.block_on(browser.close());
+        ci_skip_tracker::skip_void!(
+            "the window is placed by a Wayland compositor here; the off-screen repair needs an \
+             X11 display (run under ./scripts/xvfb-run-test.sh)"
+        );
+    }
+    assert!(
+        !opened.work_areas.is_empty(),
+        "Electron reported the displays"
+    );
+    let repaired = runtime.block_on(async {
+        browser
+            .place_window(WindowBounds {
+                left: -6000,
+                top: -6000,
+                width: 900,
+                height: 700,
+            })
+            .await
+            .expect("placeWindow on a hermetic session");
+        browser.verify_visible().await.expect("evidence")
+    });
+    log.record(format!("after placeWindow and verifyVisible: {repaired:?}"));
+    assert!(repaired.restore_attempted && repaired.moved, "{repaired:?}");
+    assert!(repaired.is_visible(), "moved back on-screen: {repaired:?}");
+    assert!(repaired.is_on_screen());
+    let _ = runtime.block_on(browser.close());
+
+    // --- Leg 2: CHROMIUM_FLAGS asking for --headless is refused before
+    // launch, naming the variable.
+    std::env::set_var("CHROMIUM_FLAGS", "--headless=new");
+    let refused = open(&runtime).map(|_| ()).expect_err("CHROMIUM_FLAGS");
+    std::env::remove_var("CHROMIUM_FLAGS");
+    let message = format!("{refused:#}");
+    log.record(format!("CHROMIUM_FLAGS: {message}"));
+    assert_eq!(
+        refused.downcast_ref::<PlaybookError>().map(PlaybookError::code),
+        Some("window-not-visible"),
+        "{message}"
+    );
+    assert!(message.contains("CHROMIUM_FLAGS"), "{message}");
+
+    // --- Leg 3: a google-chrome wrapper first on PATH that makes the browser
+    // headless: refused after launch, the browser closed.
+    let wrapper_dir = tempfile::tempdir().expect("wrapper dir");
+    let wrapper = wrapper_dir.path().join("google-chrome");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec '{}' \"$@\" --headless=new\n",
+            real_browser().display()
+        ),
+    )
+    .expect("write the wrapper");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod the wrapper");
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![wrapper_dir.path().to_path_buf()];
+    paths.extend(std::env::split_paths(&path));
+    std::env::set_var("PATH", std::env::join_paths(paths).expect("PATH"));
+    let resolved = which::which("google-chrome").ok();
+    let opened = open(&runtime);
+    std::env::set_var("PATH", path);
+    assert_eq!(
+        resolved.as_deref(),
+        Some(wrapper.as_path()),
+        "the wrapper is first on PATH"
+    );
+    let refused = match opened {
+        Ok(browser) => {
+            let evidence = browser.evidence().clone();
+            let _ = runtime.block_on(browser.close());
+            panic!("a headless wrapper opened a window that passed: {evidence:?}");
+        }
+        Err(error) => error,
+    };
+    let message = format!("{refused:#}");
+    log.record(format!("headless wrapper: {message}"));
+    assert_eq!(
+        refused.downcast_ref::<PlaybookError>().map(PlaybookError::code),
+        Some("window-not-visible"),
+        "{message}"
+    );
+    assert!(message.contains("runs headless"), "{message}");
+    drop(mock);
 }
