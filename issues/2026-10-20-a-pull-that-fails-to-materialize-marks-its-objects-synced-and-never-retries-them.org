@@ -1,0 +1,175 @@
+#+TITLE: A pull that fails to materialize its objects still marks them synced, and later pulls never retry them
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: ah 0.6.14-dev on a macOS development host (operator report); code reading at agent-harbor @ 1467bc6259
+  :area: crates/ah-cli/src/credentials/sync.rs (=run_sync_command=), crates/ah-cli/src/credentials/vault_bridge.rs (=materialize_into_registry=, =write_registry_entry=), crates/ah-vault-sync-client/src/client.rs (=VaultSyncClient::pull=, =install=), crates/ah-vault/src/vault.rs (=write_sealed_object=, =create_dir_private=), crates/ah-credentials/src/storage.rs (=create_dir_with_permissions=, =ensure_credentials_dirs=)
+  :END:
+
+* Observed
+
+  The operator reported this; it was not reproduced for this record.
+
+  On a macOS development host running =ah= 0.6.14-dev, the credentials directory was a
+  symlink to another directory. =ah credentials pull= failed with:
+
+  #+begin_example
+  write materialized credential: Permission denied
+  #+end_example
+
+  After that:
+
+  - the failed pull had already recorded every object it downloaded in the vault sync
+    state (=vault/sync-state.toml=) at the server's version;
+  - every later =ah credentials pull= reported all objects as unchanged and did not try
+    to add them to the registry again;
+  - =ah credentials list= stayed empty until the sync state was deleted by hand.
+
+  The operator's dotfiles no longer use the symlinked layout. That avoids the failure
+  but does not fix it.
+
+  What the code does:
+
+  1. *The sync state advances before materialization.* =run_sync_command= calls
+     =client.sync_once=, which runs =VaultSyncClient::pull=. For each listed object
+     newer than the local version, =pull= calls =install=, which calls
+     =Vault::write_sealed_object=. That writes =vault/objects/<id>.json= and then
+     stores the server version in the sync state (=SyncState::set_version=,
+     =write_sync_state=). =materialize_into_registry= runs only after =sync_once= has
+     returned, so by then every object is recorded as synced.
+  2. *One failure aborts the whole materialization.* =materialize_one= calls
+     =write_registry_entry= with =?=. =write_registry_entry= wraps
+     =write_account_credentials= in the context ="write materialized credential"=, and
+     =materialize_into_registry= also uses =?=. The first failing object therefore
+     ends the loop. The command exits with that error before =print_report=, and the
+     remaining objects are never tried.
+  3. *Later pulls only materialize what they download.* On the next pull, each object's
+     server version equals its recorded local version, so =pull= puts it in
+     =report.unchanged= and never in =report.pulled=. =run_sync_command= builds
+     =to_materialize= from =report.pulled=. It adds unchanged objects only for browser
+     profiles, through =browser_profile_missing_locally=. No equivalent check exists for
+     =acct_…= registry objects, so an object that never reached the registry is never
+     tried again.
+  4. *The symlink is refused deliberately, and the message does not say so.*
+     =write_account_credentials= takes =lock_account_credentials=, which calls
+     =ensure_credentials_dirs=. That calls =create_dir_with_permissions= on the storage
+     directory, =keys/= and =temp/=. =create_dir_with_permissions= reads the path with
+     =symlink_metadata= and returns =Error::PermissionDenied(path)= when the path is a
+     symlink. This is not an OS =EACCES=: no open or rename runs, so the error comes
+     from the policy check itself. The policy is intentional. It was added in
+     =a0f7b780ca= ("harden review prompts and credential boundaries"), and
+     =test_write_credential_file_rejects_symlinked_keys_dir= in
+     =crates/ah-credentials/tests/storage_integration.rs= covers it for =keys/=. The
+     Display of =Error::PermissionDenied= is ="Permission denied: {path}"=, so it names
+     the path but not the symlink or the reason. =save_registry= also calls
+     =ensure_credentials_dirs=, so =add= and =import= would fail the same way on this
+     layout (inferred, not observed).
+  5. *The vault follows the same symlink.* =Vault::open= is given the same
+     =storage_dir()=. The vault's =create_dir_private= checks with =Path::exists= and
+     =fs::metadata=, both of which follow links. So the vault writes through the
+     symlinked directory, and the sync state advances, while the registry refuses the
+     same directory. That mismatch is why the failure leaves the two stores out of step.
+
+  Inference: the operator's credentials directory was the configured storage directory
+  itself (=storage_dir()=: =AH_HOME/credentials=, or
+  =~/Library/Application Support/agent-harbor/credentials= on macOS), and step 4
+  rejected it before any key file was opened. That fits the quoted message, but it was
+  inferred from the code. The full error chain was not captured, so it is not
+  confirmed that the reported text ended with that path.
+
+* Expected
+
+  - [[file:../specs/CLI/credentials.md][CLI/credentials.md]] §"ah credentials sync /
+    push / pull": "=pull= downloads, verifies, and materializes personal envelopes
+    into the local credential registry."
+    [[file:../specs/Credential-Minting-and-Sync.md][Credential-Minting-and-Sync.md]]
+    §"The Registry ⇄ Vault Envelope" (*Pull materialization*) says the same about
+    =materialize_into_registry=. A pull that leaves objects permanently out of the
+    registry does not meet either statement.
+  - [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]] §3.6 "Credentials on
+    every executor": an executor-local device "pulls the sealed object itself" and
+    "background sync materializes pulled accounts".
+  - [[file:../specs/Platform-Login-and-Credential-Sync.md][Platform-Login-and-Credential-Sync.md]]
+    §"Storage Layout and Configuration" describes =sync-state.toml= only as "object
+    versions, epochs, last-sync cursor". No spec says whether that version means
+    "downloaded into the vault" or "materialized into the registry".
+
+  Not specified. Proposed:
+
+  - A failed registry or materialization write must not leave an object that later
+    pulls skip. Either do not advance its sync-state version until it is
+    materialized, or have every pull also materialize =acct_…= objects that are in
+    the vault but missing from the registry.
+  - One failing object must not stop the others. Report it as skipped with its reason,
+    and exit non-zero after the report has been printed.
+  - A symlinked credentials directory should either work or fail with a message that
+    names the path, says that it is a symlink, and gives its target.
+    [[file:../specs/Credentials-Management.md][Credentials-Management.md]]
+    §"Storage Structure" places the tree under the configuration directory but says
+    nothing about symlinks. The refusal described in Observed (4) appears in no spec.
+    Whatever rule is chosen should be written there, and the vault and the registry
+    should follow the same rule.
+
+* Evidence
+
+  Code reading at =1467bc6259=, following =run_sync_command= →
+  =VaultSyncClient::sync_once= → =pull= → =install= → =Vault::write_sealed_object=
+  (sync state written) → =materialize_into_registry= → =materialize_one= →
+  =write_registry_entry= → =write_account_credentials= → =lock_account_credentials= →
+  =ensure_credentials_dirs= → =create_dir_with_permissions= (=Error::PermissionDenied=
+  on a symlink). Nothing was built or run for this record. The symptoms in Observed come
+  from the operator, and steps 1-5 come from the code.
+
+  A minimized reproduction for the fix: create a credentials directory as a symlink to
+  a real directory, and run an =ah-cred-test-server= with an object pushed by a second
+  in-process device. Pull, and expect it to fail. Replace the symlink with the real
+  directory and pull again. Today the second pull materializes nothing.
+
+* Suggested direction
+
+  - *Sync state.* Option A: =pull= installs the ciphertext but leaves the version
+    advance to the caller, which records it after materialization succeeds. That keeps
+    the version meaning "in the registry", but it changes the =ah-vault-sync-client=
+    contract, which other callers such as the daemon sync rely on. Option B: on every
+    pull, also materialize =acct_…= objects from =report.unchanged= that have no
+    registry entry, following the =browser_profile_missing_locally= pattern. That
+    heals on its own and is local to =run_sync_command=. Its cost: =ah credentials
+    remove= leaves the vault object in place (see Related), so B would bring a removed
+    account back on every pull. B therefore needs the tombstone, or =remove= deleting
+    the local object, first.
+  - *Symlinks.* Option A: follow a symlink at the configured storage root only.
+    Canonicalize =storage_dir()= once, apply the =0700= and ownership checks to the
+    target, and keep refusing symlinks below it (=keys/=, =keys/<account>/=, the key
+    files). That keeps the protection against a link swapped in under a trusted
+    directory, which is what the hardening and its test cover. It also supports the
+    dotfiles layout that the comment on =load_registry= already accepts for
+    =accounts.toml=. Option B: keep refusing, but return a dedicated error ("credentials
+    directory <path> is a symlink to <target>; Agent Harbor requires a real
+    directory"), and have the vault refuse it too, before anything is written.
+
+* Related
+
+  - [[file:2026-10-18-a-removed-account-keeps-its-vault-object-and-the-next-push-re-uploads-it.org]]:
+    the same ledger, from the push side. A re-materialize-on-pull fix (Option B above)
+    interacts with it, as described there and in Suggested direction.
+  - [[file:2026-10-04-team-members-cannot-pull-a-shared-vault-object-from-the-platform.org]]:
+    another pull path that ends without the credential reaching the registry, for
+    shared objects.
+  - milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org HL10 ("Credential
+    materialization for synced vault objects and .enc accounts"). This issue is a
+    precondition for its =e2e_pulled_account_launches_with_host_home= verification:
+    a pulled account that never reaches the registry cannot launch.
+  - The operator's dotfiles milestone for fleet credentials, FC3 ("Distribute to the
+    fleet and verify through ah launches"): its first deliverable, "=ah credentials
+    list= on each host shows the accounts", is what this failure blocked. FC1 in the same
+    file records a similar Windows case, where pulled credentials could not be
+    materialized through a directory junction ("Permission denied"). That it is the
+    same =symlink_metadata= check, with Rust reporting the junction as a symlink, is
+    inferred and was not verified.
+  - Archive search: =git log -i -S'write materialized credential' -- issues/= and
+    =git log -i -S'create_dir_with_permissions' -- issues/= find nothing;
+    =-S'sync-state'= and =-S'materialize_into_registry'= find only the 2026-10-18
+    credential issues (=3c36fde128=) and the muse provider issue, none of which covers
+    this.
