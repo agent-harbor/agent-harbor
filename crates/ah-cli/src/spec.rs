@@ -418,7 +418,8 @@ pub struct SpecRefineArgs {
 
     /// Manager consent boundary for the agentic campaign — the categories the
     /// Manager may auto-answer instead of escalating to a human
-    /// (`questions,permissions,feedback,product-decisions | all | none`).
+    /// (`questions,permissions,feedback,product-decisions | all | none`, plus
+    /// `safety-prompts`, which `all` does not cover and so must be named).
     /// Bridged to the supervisor (and every inner `ah implement` it spawns) via
     /// `AH_AUTO_ANSWER` so the boundary governs the whole campaign. Only the
     /// explicit set is propagated; unset lets each inner command resolve through

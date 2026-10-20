@@ -562,6 +562,13 @@ pub enum Commands {
     Implement(implement::ImplementArgs),
 }
 
+// Lint allowance, for the same reason as `Commands` above: these variants
+// are clap subcommand wrappers, exactly one is constructed per process, and
+// boxing the largest of them would trade a stack layout nobody measures for a
+// heap allocation on every invocation. `Record` is the largest because
+// `ah agent record` carries the recorder's whole surface, which M-S3 grew by
+// the session's safety machinery (`specs/Agent-Safety-Prompts.md`).
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub enum AgentCommands {
     /// Interactive branch management (create, enter, list, delete)

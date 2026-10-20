@@ -23,6 +23,11 @@ pub mod record;
 pub mod recorder_control_link;
 pub mod replay;
 pub mod scheduled_tasks;
+/// The recorded session's safety machinery: its removal policy, its
+/// enforcement self-test, and the gate the question pipe asks before it
+/// answers a destructive-command confirmation.
+/// @spec specs/Agent-Safety-Prompts.md
+pub mod session_safety;
 pub mod session_viewer_deps;
 pub mod settings;
 pub mod shell_completion;

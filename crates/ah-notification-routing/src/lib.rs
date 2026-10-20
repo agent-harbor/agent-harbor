@@ -37,6 +37,7 @@ pub mod agent_session_inbound;
 pub mod agent_session_presence;
 pub mod agent_session_producers;
 pub mod agent_session_records;
+pub mod agent_session_safety_prompt;
 pub mod agent_session_workflow;
 pub mod builtin;
 pub mod drain_endpoint;
@@ -106,6 +107,12 @@ pub use agent_session_producers::{
 pub use agent_session_records::{
     AgentSessionRecords, ResolvedAgentSession, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle,
     SessionRecordError, SqliteAgentSessionRecords, lifecycle_of_status,
+};
+pub use agent_session_safety_prompt::{
+    GateRefusal, ParkedSafetyPrompt, ProductionSafetyPromptNotifier, RecordingSafetyPromptNotifier,
+    SAFETY_PROMPT_PARKED, SafetyPromptNotifier, register_safety_prompt_producer,
+    safety_prompt_correlation_id, safety_prompt_parked_event, safety_prompt_parked_follow_up,
+    safety_prompt_parked_kind, safety_prompt_parked_summary,
 };
 pub use agent_session_workflow::{
     LandedMilestone, WORKFLOW_MILESTONE_LANDED, milestone_landed_event, milestone_status_command,

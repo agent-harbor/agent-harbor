@@ -1225,6 +1225,9 @@ mod session_metadata_tests {
             initial_input_delay_ms: 750,
             initial_input_submit_delay_ms: 500,
             native_tui_auto_answer: false,
+            session_state_dir: None,
+            auto_answer: None,
+            safety_prompt_notifier: None,
         }
     }
 
@@ -3499,6 +3502,50 @@ pub struct RecordArgs {
     )]
     pub remote_starting_point: Option<String>,
 
+    /// Where this session's safety measurements and decisions live: the
+    /// enforcement self-test's verdict, the filesystem-sandbox probe's
+    /// verdict, and the log of every safety-prompt decision
+    /// (`specs/Agent-Safety-Prompts.md`).
+    ///
+    /// The recorder exports it to the recorded child as
+    /// `AH_SESSION_STATE_DIR`, because the party that *builds* the sandbox is
+    /// the agent launcher one level down and it is the only one that can
+    /// measure the sandbox from inside it. Unset means the recorder picks a
+    /// directory under the session's recording.
+    #[arg(
+        long = "session-state-dir",
+        value_name = "DIR",
+        hide = true,
+        env = "AH_SESSION_STATE_DIR"
+    )]
+    pub session_state_dir: Option<String>,
+
+    /// The resolved `--auto-answer` category set for this session.
+    ///
+    /// The recorder needs the set, not only the native-TUI auto-answer
+    /// boolean, because `safety-prompts` is a category of its own that `all`
+    /// deliberately does not include: answering a third-party agent's
+    /// destructive-command confirmation is gated separately
+    /// (`specs/Agent-Safety-Prompts.md` § "Auto-accepting safety prompts").
+    #[arg(
+        long = "auto-answer",
+        value_enum,
+        value_delimiter = ',',
+        value_name = "SET",
+        hide = true,
+        env = "AH_AUTO_ANSWER"
+    )]
+    pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+
+    /// The Class 1 publisher a safety prompt the gate refused is announced
+    /// through, resolved by the launcher the way `anti_halting` is.
+    ///
+    /// `None` leaves such a halt visible only in the recorder's log and in
+    /// the session UI's Input-Required card — which is why the recorder warns
+    /// loudly when it parks one without a channel.
+    #[arg(skip)]
+    pub safety_prompt_notifier: Option<crate::session_safety::SafetyPromptNotifierHandle>,
+
     /// The remote LLM proxy the recorded launch routes through, as the JSON
     /// object [`RecordedLlmProxy`] (`{"url", "capture_session_id"}`), recorded
     /// as `session_metadata.llm_proxy` so the remote proxy's capture log can
@@ -4940,6 +4987,35 @@ fn scan_dir_for_shim_lib(dir: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// The `--auto-answer` set named in `AH_AUTO_ANSWER`, for a launcher that
+/// builds [`RecordArgs`] as a struct literal rather than through clap.
+///
+/// This is the **env layer only**, not the resolved value: the CLI flag folds
+/// into the merged configuration document rather than into the environment
+/// (`ah_cli::config`'s `reconcile_auto_answer_key`), so a caller that has its
+/// own flag must prefer it and fall back to this — which is what
+/// `ah_cli::agent_launchers` does, in that order, so the precedence chain
+/// (CLI > env) is preserved. An unparseable entry is dropped with a warning
+/// rather than failing the launch: a misspelled category must not be able to
+/// turn a recording into an error, and dropping it can only make Agent Harbor
+/// answer *less*.
+pub fn auto_answer_from_env() -> Option<Vec<ah_domain_types::AutoAnswerCategory>> {
+    let raw = env::var("AH_AUTO_ANSWER").ok()?;
+    let categories: Vec<ah_domain_types::AutoAnswerCategory> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter_map(|entry| match entry.parse() {
+            Ok(category) => Some(category),
+            Err(e) => {
+                warn!("ignoring an AH_AUTO_ANSWER entry: {e}");
+                None
+            }
+        })
+        .collect();
+    Some(categories)
 }
 
 /// Merge a shim path into an existing preload env variable, avoiding duplicates.
@@ -6878,6 +6954,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             })
             .unwrap_or(gemini_command && !gemini_headless_mode);
 
+    // The session's workspace: the removal policy's anchor (its root is
+    // critical, and so is every ancestor of it) and the only writable root
+    // the recorder can name without being told. Resolved here rather than
+    // where it was first needed because the policy is built before the
+    // bridge, which is before the agent can run a single command.
+    let workspace_root = args
+        .repo
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| path.canonicalize().ok());
+
     // ── Command Trace Bridge for shim-triggered snapshots ──────────────
     //
     // Start a CommandTraceServer so the interpose shim (LD_PRELOAD /
@@ -6913,7 +7001,24 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
             None => (None, None, None),
         };
+    // ── The session's exec-time veto (milestone S3) ────────────────────
+    //
+    // The bridge the shim reports to is also the authority the shim ASKS
+    // before it execs a destructive-class command, and it answers from this
+    // session's removal policy. Without a policy attached the server still
+    // answers an `ExecCheck` — with a denial — so arming the veto and
+    // attaching the policy have to happen together, which is why both are
+    // decided here, before the bridge starts and long before the agent can
+    // run anything. @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    let mut session_safety = crate::session_safety::SessionSafety::prepare(
+        &args,
+        workspace_root.as_deref(),
+        &cmdtrace_socket_path,
+    );
     let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone());
+    if let Some(policy) = session_safety.as_ref().map(|safety| safety.policy.clone()) {
+        cmdtrace_bridge_config = cmdtrace_bridge_config.with_exec_policy(policy);
+    }
     if let Some(setup) = anti_halting_setup {
         cmdtrace_bridge_config = cmdtrace_bridge_config.with_anti_halting(setup);
     }
@@ -7014,6 +7119,33 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             terminal_marker_snapshots = uses_terminal_marker_snapshots,
             "Command trace shim injection skipped; another snapshot mechanism is active"
         );
+    }
+
+    // ── The session's safety measurements (milestone S3) ───────────────
+    //
+    // The child environment is final here: the shim's preload, the bridge
+    // socket and the veto switch are all in it, and the agent has not been
+    // spawned yet. That is the one moment the enforcement self-test can
+    // measure what it has to measure — whether a destructive-class command
+    // leaving the agent's own shell is really refused — before the first
+    // safety prompt can arrive.
+    //
+    // A canary that is not refused leaves the session without a positive
+    // record, and the gate then parks every safety prompt. Nothing here can
+    // make answering *more* likely; it can only establish that it is
+    // defensible.
+    if let Some(safety) = session_safety.as_mut() {
+        if inject_command_trace_shim {
+            pty_config.env_vars.extend(safety.child_env());
+            safety.run_self_test(&pty_config.env_vars);
+        } else {
+            warn!(
+                session_id = ?args.session_id,
+                "this session asked for the exec-time veto, but the command-trace shim is not \
+                 injected into the recorded command, so the veto cannot see its execs; no \
+                 safety prompt will be answered"
+            );
+        }
     }
 
     // Forward CommandEnd events from the bridge to the main event loop via
@@ -7147,13 +7279,6 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // first IPC snapshot arrives from a hook.
     let hooks_active = Arc::new(std::sync::atomic::AtomicBool::new(args.hooks_available));
     let hooks_active_for_shim = hooks_active.clone();
-    let workspace_root = args
-        .repo
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .and_then(|path| path.canonicalize().ok());
-
     // ── Expected events from LLM proxy (for deterministic shim snapshots) ──
     //
     // When a notification socket is configured, the recorder connects to the
@@ -8073,7 +8198,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     auto_answer = args.native_tui_auto_answer,
                     "native-TUI question pipe enabled for recording"
                 );
-                crate::native_tui_question_pipe::RecorderQuestionPipe::new(
+                let pipe = crate::native_tui_question_pipe::RecorderQuestionPipe::new(
                     agent,
                     session.pty_writer.clone(),
                     args.native_tui_auto_answer,
@@ -8082,7 +8207,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     // screen-size-adaptive) — no fixed 80x24. Re-sized below on
                     // PtyEvent::Resize.
                     ah_agents::native_tui_question::ScreenSize::new(pty_cols, pty_rows),
-                )
+                );
+                // The agent's own destructive-command confirmation is a
+                // different surface with its own gate; a session that never
+                // armed the veto gets no gate, and the pipe then parks every
+                // safety prompt instead of answering one.
+                match session_safety.as_ref() {
+                    Some(safety) => pipe.with_safety_gate(
+                        safety.gate(),
+                        args.safety_prompt_notifier
+                            .as_ref()
+                            .map(crate::session_safety::SafetyPromptNotifierHandle::notifier),
+                    ),
+                    None => pipe,
+                }
             });
     // Whether a fresh settle boundary is pending (PTY output arrived and has not
     // yet been fed to the question pipe as a settled screen). Set on every

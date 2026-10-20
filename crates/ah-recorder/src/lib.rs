@@ -15,6 +15,11 @@ pub mod command_exec;
 /// @spec specs/Agent-Safety-Prompts.md § "Enforcement self-test"
 pub mod enforcement_self_test;
 pub mod event_fusion;
+/// Whether the session's agent really runs in a filesystem sandbox that keeps
+/// the host's root and home read-only, measured by a probe the sandbox itself
+/// launched and recorded on the session for the auto-accept gate to read.
+/// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+pub mod filesystem_sandbox;
 pub mod format;
 pub mod ipc;
 pub mod link_resolver;
@@ -28,6 +33,10 @@ pub mod pty_utils;
 pub mod pty_utils;
 // session_moments is a Unix-domain-socket IPC server (tokio UnixListener/
 // UnixStream), so it is Unix-only. Nothing references it on Windows.
+/// The gate that decides whether Agent Harbor may answer a third-party
+/// agent's own safety confirmation for a destructive command.
+/// @spec specs/Agent-Safety-Prompts.md § "Auto-accepting safety prompts"
+pub mod safety_prompt_gate;
 #[cfg(unix)]
 pub mod session_moments;
 pub mod snapshot_association;
@@ -43,6 +52,9 @@ pub use enforcement_self_test::{
     EnforcementSelfTest, SelfTestOutcome, session_is_veto_live, session_veto_status,
 };
 pub use event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
+pub use filesystem_sandbox::{
+    FilesystemSandboxProbe, SandboxProbeOutcome, session_is_sandboxed, session_sandbox_status,
+};
 pub use format::{
     AhrBlockHeader, REC_DATA, REC_RESIZE, REC_SNAPSHOT, REC_SNAPSHOT_BLOB, REC_SNAPSHOT_INDEX,
     REC_SNAPSHOT_MANIFEST, RecData, RecResize, RecSnapshot, RecSnapshotBlob, RecSnapshotIndex,
@@ -77,6 +89,10 @@ pub use pty_utils::{
 };
 #[cfg(unix)]
 pub use pty_utils::{PtySignalTarget, signal_pty_process, validated_pty_signal_target};
+pub use safety_prompt_gate::{
+    DecisionRecord, GateDecision, GateEvidence, GateRefusal, SafetyPromptFacts, SafetyPromptGate,
+    VetoEndpoint,
+};
 pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
 pub use snapshot_payload::{
     AhrSnapshotPayload, AhrSnapshotPayloadReader, SnapshotBlobPayload, SnapshotPayloadIndex,

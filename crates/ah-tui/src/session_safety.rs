@@ -1,0 +1,569 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The recorded session's safety machinery, assembled at session start.
+//!
+//! Spec: `specs/Agent-Safety-Prompts.md`. Milestone S3 owns the two
+//! integration points S2 deliberately left behind, and both of them live
+//! here, because `ah agent record` is the one place that holds everything
+//! they need at the right moment:
+//!
+//! 1. the session's **removal policy**, attached to the command-trace bridge
+//!    the shim asks before it execs a destructive-class command, with the
+//!    self-test's canary declared on it and the writable roots the session
+//!    really has;
+//! 2. the **enforcement self-test**, run through the agent's own shell and
+//!    environment before the agent starts, with its verdict recorded on the
+//!    session for the auto-accept gate to read.
+//!
+//! # Why this is opt-in per session
+//!
+//! Arming the veto is not free: the policy denies a removal outside the
+//! session's writable roots, so a session whose writable set is wrong has
+//! ordinary work refused rather than anything dangerous allowed. The shim is
+//! also preloaded into jobs that have nothing to do with safety, which is why
+//! `AH_SAFETY_EXEC_VETO` exists at all
+//! (`ah_command_trace_proto::exec_veto::EXEC_VETO_ENV`: "Fail-closed applies
+//! *inside a session that asked for the veto*").
+//!
+//! So a session gets all of this when it **asked** for it: either because it
+//! named `safety-prompts` in `--auto-answer`, which is a request to answer
+//! the agent's destructive-command confirmations and therefore a request for
+//! the check that makes answering defensible, or because an operator armed
+//! the veto in the recorder's own environment. Every other session records
+//! exactly as it did before.
+//!
+//! # What this module does not measure
+//!
+//! The *sandbox* half of the gate. The recorder runs outside the sandbox —
+//! it owns the PTY and the sockets the sandboxed agent connects back to — so
+//! it cannot launch a command inside one. The party that builds the sandbox
+//! is the agent launcher one level down, and it is handed this session's
+//! state directory in `AH_SESSION_STATE_DIR` so it can record its own probe
+//! there ([`ah_recorder::filesystem_sandbox`]). Until it does, the gate reads
+//! a session with no sandbox record and parks every safety prompt, which is
+//! the correct answer for a session nobody has proven anything about.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ah_command_trace_proto::exec_veto::{EXEC_VETO_ENV, veto_enabled_by};
+use ah_command_trace_server::exec_policy::{
+    RemovalPolicy, SessionPolicyInputs, session_writable_roots,
+};
+use ah_domain_types::safety_prompts_enabled;
+use ah_notification_routing::agent_session_safety_prompt::SafetyPromptNotifier;
+use ah_recorder::enforcement_self_test::{
+    DEFAULT_CANARY_TIMEOUT, EnforcementSelfTest, SelfTestOutcome,
+};
+use ah_recorder::safety_prompt_gate::{SafetyPromptGate, VetoEndpoint};
+use tracing::{info, warn};
+
+use crate::record::RecordArgs;
+
+/// The Class 1 publisher a parked safety prompt is announced through,
+/// wrapped so it can ride on `RecordArgs` beside the anti-halting setup.
+///
+/// The publisher itself is built by the launcher (`ah-cli`), which is the
+/// layer that knows the session's notification database and its tenant; the
+/// recorder only needs something it can call synchronously from its settle
+/// loop. The newtype exists because `RecordArgs` is `Debug`, and a trait
+/// object is not — there is nothing useful to print about a publisher
+/// anyway, so the `Debug` is deliberately opaque.
+#[derive(Clone)]
+pub struct SafetyPromptNotifierHandle(Arc<dyn SafetyPromptNotifier>);
+
+impl SafetyPromptNotifierHandle {
+    /// Wrap `notifier` for the trip through `RecordArgs`.
+    pub fn new(notifier: Arc<dyn SafetyPromptNotifier>) -> Self {
+        Self(notifier)
+    }
+
+    /// The publisher itself.
+    #[must_use]
+    pub fn notifier(&self) -> Arc<dyn SafetyPromptNotifier> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl std::fmt::Debug for SafetyPromptNotifierHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SafetyPromptNotifierHandle(..)")
+    }
+}
+
+/// The environment variable the recorder exports so the agent launcher one
+/// level down — the party that builds the sandbox — can record its own
+/// measurements on the same session the gate reads.
+pub const SESSION_STATE_DIR_ENV: &str = "AH_SESSION_STATE_DIR";
+
+/// Everything this session's safety machinery needs, prepared before the
+/// agent starts.
+pub struct SessionSafety {
+    /// The removal policy the bridge serves the exec-time veto from.
+    pub policy: RemovalPolicy,
+    /// Where the session's measurements and its decision log live.
+    pub state_dir: PathBuf,
+    /// The session this belongs to.
+    pub session_id: String,
+    /// Whether `--auto-answer safety-prompts` was named, which is what makes
+    /// accepting a safety prompt possible at all.
+    pub safety_prompts_enabled: bool,
+    /// The socket the veto is served on, so the gate can re-ask it.
+    socket: PathBuf,
+    /// The prepared canary, held so the self-test can run it once the child
+    /// environment is final.
+    self_test: EnforcementSelfTest,
+    /// The verdict this process measured, once it has. Handed to the gate
+    /// directly rather than read back from the session's record.
+    measured_veto: Option<SelfTestOutcome>,
+}
+
+impl SessionSafety {
+    /// Prepare the session's policy and canary, or `None` when this session
+    /// did not ask for the veto (see the module documentation).
+    ///
+    /// `workspace_root` is the policy's anchor; without one there is nothing
+    /// to anchor a removal policy to and the function declines rather than
+    /// inventing a workspace.
+    pub fn prepare(
+        args: &RecordArgs,
+        workspace_root: Option<&Path>,
+        socket: &Path,
+    ) -> Option<Self> {
+        let categories = args.auto_answer.clone().unwrap_or_default();
+        let wants_safety_prompts = safety_prompts_enabled(&categories);
+        let operator_armed = std::env::var(EXEC_VETO_ENV)
+            .map(|value| veto_enabled_by(&value))
+            .unwrap_or(false);
+        if !wants_safety_prompts && !operator_armed {
+            return None;
+        }
+        let Some(workspace_root) = workspace_root else {
+            warn!(
+                "this session asked for the exec-time veto but its workspace root could not be \
+                 resolved; the veto is not armed and no safety prompt will be answered"
+            );
+            return None;
+        };
+
+        let session_id = args.session_id.clone().unwrap_or_else(|| "record".to_string());
+        let state_dir = match resolve_state_dir(args, &session_id) {
+            Ok(dir) => dir,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not create this session's safety state directory; the veto is not \
+                     armed and no safety prompt will be answered"
+                );
+                return None;
+            }
+        };
+
+        // The agent's own shell: what `SHELL` names for the recorded child,
+        // falling back to `/bin/sh` the way the remote-bash hook does
+        // (`ah_agents::acp_session`). The canary has to travel the path the
+        // agent's Bash tool will, or it measures something else.
+        let shell = child_shell(&args.env_vars);
+        let self_test = match EnforcementSelfTest::prepare(&state_dir, &shell) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not prepare the enforcement self-test's canary; the veto is not \
+                     armed and no safety prompt will be answered"
+                );
+                return None;
+            }
+        };
+
+        let writable_roots = session_writable_roots(
+            workspace_root,
+            tmpdir_for_child(&args.env_vars).as_deref(),
+            &scratch_dirs(args, &state_dir),
+            &tool_caches(&args.env_vars),
+        );
+        let policy = RemovalPolicy::for_session(&SessionPolicyInputs {
+            workspace_root,
+            sandbox_home: child_home(&args.env_vars).as_deref(),
+            writable_roots: &writable_roots,
+            canary: Some(self_test.canary()),
+        });
+        info!(
+            workspace = %workspace_root.display(),
+            writable_roots = writable_roots.len(),
+            state_dir = %state_dir.display(),
+            canary = %self_test.canary().display(),
+            "armed this session's exec-time veto"
+        );
+        Some(Self {
+            policy,
+            state_dir,
+            session_id,
+            safety_prompts_enabled: wants_safety_prompts,
+            socket: socket.to_path_buf(),
+            self_test,
+            measured_veto: None,
+        })
+    }
+
+    /// The environment the recorded child needs: the veto switch, and the
+    /// state directory the sandbox-building launcher records its own probe
+    /// into.
+    ///
+    /// The switch is what makes the shim ask at all, so it has to be in the
+    /// agent's environment and not only in the recorder's.
+    pub fn child_env(&self) -> Vec<(String, String)> {
+        vec![
+            (EXEC_VETO_ENV.to_string(), "1".to_string()),
+            (
+                SESSION_STATE_DIR_ENV.to_string(),
+                self.state_dir.display().to_string(),
+            ),
+        ]
+    }
+
+    /// Run the canary through the agent's own shell and environment, and
+    /// record the verdict on the session.
+    ///
+    /// `child_env` must be the environment the agent itself will get — the
+    /// same `PATH`, the same preload, the same socket — because a veto that
+    /// is live for some other environment is not the measurement the gate
+    /// needs. Called once the child environment is final and before the agent
+    /// is spawned, so no prompt can arrive ahead of the verdict.
+    ///
+    /// Returns the outcome for logging; a failure to run or to record is
+    /// reported and leaves the session without a positive record, which the
+    /// gate reads as "not veto-live".
+    pub fn run_self_test(&mut self, child_env: &[(String, String)]) -> Option<SelfTestOutcome> {
+        let argv = match self.self_test.argv() {
+            Ok(argv) => argv,
+            Err(e) => {
+                warn!(error = %e, "the enforcement self-test's canary could not be spelled");
+                return None;
+            }
+        };
+        let mut command = std::process::Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        for (name, value) in child_env {
+            command.env(name, value);
+        }
+        let outcome = match self.self_test.run(command, DEFAULT_CANARY_TIMEOUT) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                warn!(error = %e, "the enforcement self-test could not be run");
+                return None;
+            }
+        };
+        if outcome.veto_live {
+            info!(summary = %outcome.summary(), "enforcement self-test");
+        } else {
+            // Not an error: a session whose veto is not live simply does not
+            // get to answer a safety prompt. It is logged at warn because it
+            // is also how a broken injection path announces itself.
+            warn!(summary = %outcome.summary(), "enforcement self-test");
+        }
+        // Held in memory as well as recorded, because this process measured
+        // it: the gate then never has to read its own measurement back off a
+        // directory something else might be able to write
+        // (`ah_recorder::safety_prompt_gate`, § "Who may write the
+        // evidence"). The record is still written, for the headless surface
+        // and for a reader after the fact.
+        self.measured_veto = Some(outcome.clone());
+        if let Err(e) = EnforcementSelfTest::record_on_session(&self.state_dir, &outcome) {
+            warn!(
+                error = %e,
+                "could not record the enforcement self-test on the session; the headless \
+                 permission-prompt surface will read it as not veto-live"
+            );
+        }
+        Some(outcome)
+    }
+
+    /// The gate the question pipe asks per safety prompt.
+    ///
+    /// It is given this session's veto endpoint, so an acceptance is
+    /// conditional on the server still refusing the canary *now* and not only
+    /// on the record the self-test left behind.
+    pub fn gate(&self) -> SafetyPromptGate {
+        let gate = SafetyPromptGate::new(
+            &self.state_dir,
+            &self.session_id,
+            self.safety_prompts_enabled,
+        )
+        .with_veto_endpoint(VetoEndpoint::new(&self.socket, &self.session_id));
+        match &self.measured_veto {
+            Some(outcome) => gate.with_measured_veto(outcome.clone()),
+            // No self-test was run — because the shim is not injected, or it
+            // could not be run at all — so there is nothing to hand over and
+            // the gate falls back to the record, which is absent. It parks.
+            None => gate,
+        }
+    }
+}
+
+/// The session's safety state directory: what the caller named, else a
+/// directory beside the recording, else one under the user's AH state base.
+///
+/// It must outlive nothing in particular — the gate only reads it while the
+/// session runs — but it must be the *same* directory the agent launcher
+/// writes its sandbox probe into, which is why it is exported rather than
+/// kept private.
+fn resolve_state_dir(args: &RecordArgs, session_id: &str) -> std::io::Result<PathBuf> {
+    let dir = match args.session_state_dir.as_deref() {
+        Some(named) => PathBuf::from(named),
+        None => {
+            let base = args
+                .out_file
+                .as_deref()
+                .and_then(|out| out.parent().map(Path::to_path_buf))
+                .or_else(|| ah_domain_types::ah_state_base_dir().map(|base| base.join("sessions")))
+                .unwrap_or_else(std::env::temp_dir);
+            base.join(format!("{session_id}.safety"))
+        }
+    };
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Read a variable out of the recorded child's `--env KEY=VALUE` list, the
+/// last occurrence winning (the way the child's own environment would).
+fn child_env_value(env_vars: &[String], key: &str) -> Option<String> {
+    env_vars
+        .iter()
+        .rev()
+        .filter_map(|entry| entry.split_once('='))
+        .find(|(name, _)| *name == key)
+        .map(|(_, value)| value.to_string())
+        .filter(|value| !value.trim().is_empty())
+}
+
+/// The shell the canary runs through: the first absolute one of the child's
+/// `SHELL`, the recorder's own, and `/bin/sh`.
+///
+/// Each candidate has to be absolute because the canary is launched as a
+/// program and not through a shell that would resolve a name on `PATH`. A
+/// relative `SHELL` therefore falls through to the next candidate rather than
+/// to the last one: the recorder's shell is a closer guess at the agent's than
+/// `/bin/sh` is.
+fn child_shell(env_vars: &[String]) -> PathBuf {
+    [
+        child_env_value(env_vars, "SHELL"),
+        std::env::var("SHELL").ok(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(PathBuf::from)
+    .find(|shell| shell.is_absolute())
+    .unwrap_or_else(|| PathBuf::from("/bin/sh"))
+}
+
+/// The home the session's agent is presented, as far as the recorder can
+/// tell: an explicit child `HOME`, else the recorder's own.
+///
+/// An agent launcher that provisions an isolated home of its own presents a
+/// different one, and the recorder cannot see it — which is the gap
+/// `RemovalPolicy::for_session`'s documentation names. Protecting the home we
+/// can see is strictly better than protecting none, and the launcher's own
+/// home is covered by the writable-root rule in either case: a removal
+/// outside every writable root is denied whether or not it is a home.
+fn child_home(env_vars: &[String]) -> Option<PathBuf> {
+    child_env_value(env_vars, "HOME")
+        .or_else(|| child_env_value(env_vars, "USERPROFILE"))
+        .or_else(|| std::env::var("HOME").ok())
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+}
+
+/// The child's temporary directory, when its environment names one.
+fn tmpdir_for_child(env_vars: &[String]) -> Option<PathBuf> {
+    child_env_value(env_vars, "TMPDIR")
+        .or_else(|| std::env::var("TMPDIR").ok())
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
+/// The session's own scratch areas: the recording's directory and the safety
+/// state directory. A session that cleans up after itself removes files in
+/// both, and a policy that refused that would refuse ordinary work.
+fn scratch_dirs(args: &RecordArgs, state_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![state_dir.to_path_buf()];
+    if let Some(parent) = args.out_file.as_deref().and_then(|out| out.parent()) {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs
+}
+
+/// The tool caches the session may write, taken from the sandbox layer's own
+/// table rather than a second copy of it
+/// (`sandbox_fs::policy::default_tool_cache_dirs`), so the veto and the
+/// sandbox cannot drift about which caches a session is granted.
+fn tool_caches(env_vars: &[String]) -> Vec<PathBuf> {
+    let Some(home) = child_home(env_vars) else {
+        return Vec::new();
+    };
+    let lookup = |key: &str| child_env_value(env_vars, key).or_else(|| std::env::var(key).ok());
+    let mut caches: Vec<PathBuf> = sandbox_fs::policy::default_tool_cache_dirs(&home, lookup);
+    // The toolchain directories an AH-managed home carries are granted too;
+    // `AH_HOME` is where an isolated launch puts them.
+    if let Some(ah_home) = lookup("AH_HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        caches.push(ah_home);
+    }
+    let seen: BTreeSet<PathBuf> = caches.iter().cloned().collect();
+    seen.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args_with(
+        env: &[&str],
+        auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
+    ) -> RecordArgs {
+        use clap::Parser as _;
+        let mut args = RecordArgs::parse_from(["ah-agent-record", "echo"]);
+        args.env_vars = env.iter().map(|entry| (*entry).to_string()).collect();
+        args.auto_answer = auto_answer;
+        args.session_state_dir = None;
+        args
+    }
+
+    /// A session that did not name `safety-prompts` and whose operator did
+    /// not arm the veto gets none of this: the recorder behaves exactly as it
+    /// did before, because arming the veto changes what ordinary commands are
+    /// allowed to do.
+    #[test]
+    fn a_session_that_did_not_ask_is_left_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let args = args_with(&[], None);
+        assert!(
+            SessionSafety::prepare(&args, Some(dir.path()), &dir.path().join("v.sock")).is_none()
+        );
+        // So is a session that asked for every *other* category: `all` does
+        // not include `safety-prompts`.
+        let args = args_with(&[], Some(vec![ah_domain_types::AutoAnswerCategory::All]));
+        assert!(
+            SessionSafety::prepare(&args, Some(dir.path()), &dir.path().join("v.sock")).is_none()
+        );
+    }
+
+    /// A session that named the category gets the policy, the canary and the
+    /// child environment that makes the shim ask.
+    #[test]
+    fn a_session_that_asked_gets_the_policy_and_the_canary() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        std::fs::create_dir_all(&home).expect("home");
+        let mut args = args_with(
+            &[],
+            Some(vec![ah_domain_types::AutoAnswerCategory::SafetyPrompts]),
+        );
+        // The child's own environment names its home, its temporary
+        // directory and its tool caches, which is the case production is
+        // built for: the launcher knows them and the server must not guess.
+        args.env_vars = vec![
+            format!("HOME={}", home.display()),
+            format!("TMPDIR={}", dir.path().join("tmp").display()),
+            format!("CARGO_HOME={}", home.join(".cargo").display()),
+        ];
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        args.session_id = Some("sess-asked".to_string());
+
+        let safety = SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock"))
+            .expect("the session asked for the veto");
+        assert!(safety.safety_prompts_enabled);
+        // The canary is declared on the policy, which is what gives the
+        // self-test something the policy promises to refuse.
+        assert!(
+            safety.policy.canaries.contains(
+                &ah_command_trace_server::exec_policy::canonicalize_best_effort(
+                    safety.self_test.canary()
+                )
+            ),
+            "{:?}",
+            safety.policy.canaries
+        );
+        // The home the child env names is the protected one.
+        assert_eq!(
+            safety.policy.home,
+            Some(ah_command_trace_server::exec_policy::canonicalize_best_effort(&home))
+        );
+        // The writable set covers the session's own scratch areas and the
+        // shared temporary directories a sandbox makes private, or ordinary
+        // work would be refused.
+        assert!(safety.policy.may_write(&workspace.join("build")));
+        assert!(safety.policy.may_write(Path::new("/tmp/anything")));
+        assert!(safety.policy.may_write(&safety.state_dir.join("scratch")));
+        assert!(
+            safety.policy.may_write(&home.join(".cargo/registry")),
+            "the tool caches the child's environment names are writable, or a toolchain \
+             pruning its own cache would be refused"
+        );
+
+        // The child environment arms the shim and names the state directory
+        // the sandbox-building launcher records its probe into.
+        let env = safety.child_env();
+        assert!(env.iter().any(|(k, v)| k == EXEC_VETO_ENV && veto_enabled_by(v)));
+        assert!(
+            env.iter()
+                .any(|(k, v)| k == SESSION_STATE_DIR_ENV
+                    && Path::new(v) == safety.state_dir.as_path())
+        );
+
+        // The gate exists but, with no measurements recorded yet, it parks.
+        let gate = safety.gate();
+        assert!(gate.category_enabled());
+        let decision = gate.evaluate(&ah_recorder::SafetyPromptFacts {
+            tool: "rm".to_string(),
+            has_accepting_option: true,
+            ..Default::default()
+        });
+        assert!(!decision.is_accept(), "{decision:?}");
+    }
+
+    /// An operator who armed the veto in the recorder's environment gets the
+    /// policy without naming the category — and still cannot answer a safety
+    /// prompt, because the gate's first condition is the category.
+    #[test]
+    fn an_operator_armed_veto_arms_the_policy_but_not_the_answering() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let workspace = dir.path().join("work");
+        std::fs::create_dir_all(&workspace).expect("workspace");
+        let mut args = args_with(&[], None);
+        args.session_state_dir = Some(dir.path().join("state").display().to_string());
+        // SAFETY: a process-global env var in a single-threaded unit test;
+        // the variable is removed again before the test returns.
+        unsafe { std::env::set_var(EXEC_VETO_ENV, "1") };
+        let safety = SessionSafety::prepare(&args, Some(&workspace), &dir.path().join("v.sock"));
+        unsafe { std::env::remove_var(EXEC_VETO_ENV) };
+        let safety = safety.expect("the operator armed the veto");
+        assert!(!safety.safety_prompts_enabled);
+        assert!(!safety.gate().category_enabled());
+    }
+
+    /// The shell the canary travels is the one the child is told to use, and
+    /// a child `SHELL` that is not a path falls through to the next
+    /// candidate rather than skipping straight to `/bin/sh`.
+    #[test]
+    fn the_canary_uses_the_childs_shell() {
+        assert_eq!(
+            child_shell(&["SHELL=/bin/bash".to_string()]),
+            PathBuf::from("/bin/bash")
+        );
+        // The last entry wins, the way the child's own environment would
+        // resolve it.
+        assert_eq!(
+            child_shell(&["SHELL=/bin/bash".to_string(), "SHELL=/bin/dash".to_string()]),
+            PathBuf::from("/bin/dash")
+        );
+        // A relative `SHELL` is not a path the canary can be launched with,
+        // so it is skipped — and with no absolute candidate anywhere the
+        // answer is the documented fallback.
+        assert_eq!(child_shell(&["SHELL=sh".to_string()]), child_shell(&[]));
+        assert!(child_shell(&[]).is_absolute());
+    }
+}
