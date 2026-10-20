@@ -2261,13 +2261,12 @@ fn declared_shared_sqlite_sessions(
 }
 
 fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
-    use rusqlite::{Connection, OpenFlags};
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    // A third-party agent's store is a foreign file. Discovery may re-read it
+    // while it waits for a new session, so the whole-file `quick_check` is
+    // skipped; every other untrusted-database setting applies.
+    let conn = open_foreign_sqlite(path, ForeignOpenOptions::new().polling()).ok()?;
     let mut statement = conn.prepare("SELECT id, directory, time_created FROM session").ok()?;
     let mut rows = statement.query([]).ok()?;
     let mut sessions = Vec::new();
@@ -2292,13 +2291,12 @@ fn declared_opencode_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFil
 }
 
 fn declared_goose_sqlite_sessions(path: &Path) -> Option<Vec<NativeSessionFileMetadata>> {
-    use rusqlite::{Connection, OpenFlags};
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
 
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
+    // A third-party agent's store is a foreign file. Discovery may re-read it
+    // while it waits for a new session, so the whole-file `quick_check` is
+    // skipped; every other untrusted-database setting applies.
+    let conn = open_foreign_sqlite(path, ForeignOpenOptions::new().polling()).ok()?;
     let mut statement = conn
         .prepare(
             "SELECT id, working_dir, \

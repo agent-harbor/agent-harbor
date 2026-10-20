@@ -70,7 +70,9 @@ pub enum AgyMetadataError {
     #[error("cannot open AntiGravity conversation database {}: {source}", .path.display())]
     Open {
         path: PathBuf,
-        source: rusqlite::Error,
+        // Boxed: the hardened-open error carries its own path and SQLite
+        // error, and would make every `Result` of this module large.
+        source: Box<ah_foreign_sqlite::ForeignSqliteError>,
     },
     #[error("cannot read {table} from AntiGravity conversation database {}: {source}", .path.display())]
     Query {
@@ -182,26 +184,23 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     Some(path.components().collect())
 }
 
+/// Open agy's store, a foreign file, with the untrusted-database hardening
+/// (`ah-foreign-sqlite`, `quick_check` included).
 fn open_read_only(database: &Path) -> Result<rusqlite::Connection, AgyMetadataError> {
-    use rusqlite::OpenFlags;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    match rusqlite::Connection::open_with_flags(database, flags) {
+    use ah_foreign_sqlite::{ForeignOpenOptions, open_foreign_sqlite};
+    match open_foreign_sqlite(database, ForeignOpenOptions::new()) {
         Ok(conn) => Ok(conn),
         Err(first) => {
             // `immutable=1` reads the file as a snapshot without the WAL
-            // shared-memory file (https://www.sqlite.org/uri.html).
-            let Ok(mut uri) = url::Url::from_file_path(database) else {
-                return Err(AgyMetadataError::Open {
+            // shared-memory file (https://www.sqlite.org/uri.html), for a
+            // store whose `-shm` file cannot be opened. The first error is
+            // the one reported.
+            open_foreign_sqlite(database, ForeignOpenOptions::new().immutable()).map_err(|_| {
+                AgyMetadataError::Open {
                     path: database.to_path_buf(),
-                    source: first,
-                });
-            };
-            uri.set_query(Some("mode=ro&immutable=1"));
-            rusqlite::Connection::open_with_flags(uri.as_str(), flags | OpenFlags::SQLITE_OPEN_URI)
-                .map_err(|_| AgyMetadataError::Open {
-                    path: database.to_path_buf(),
-                    source: first,
-                })
+                    source: Box::new(first),
+                }
+            })
         }
     }
 }

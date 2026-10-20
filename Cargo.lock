@@ -822,6 +822,7 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-extensions",
+ "ah-foreign-sqlite",
  "ah-fs-snapshots-traits",
  "ah-hang-diag",
  "ah-ipc",
@@ -3588,6 +3589,7 @@ dependencies = [
 name = "ah-semantic-index"
 version = "0.1.0"
 dependencies = [
+ "ah-foreign-sqlite",
  "fastembed",
  "libloading 0.9.0",
  "ort",
