@@ -10,6 +10,8 @@ already loaded. The session is exposed as:
 
 - POST /v1/chat/completions  (OpenAI shape; "stream": true for SSE chunks)
 - POST /v1/messages          (Anthropic shape, non-streaming)
+- POST /v1/brain/events      (the conductor's thinking partner: events in,
+                              an optional short note out; see think())
 
 Only the user messages after the last assistant reply are sent: the agent
 session already holds the conversation. A request that arrives while the agent is still
@@ -50,6 +52,22 @@ VOICE_INSTRUCTIONS = (
     "clarifying question. If something takes real work, say briefly what you "
     "will do, then do it, then summarise the outcome in a sentence or two. "
     "Reply to this message with just: Ready."
+)
+
+THINKER_INSTRUCTIONS = (
+    "From now on in this session you are not spoken to directly any more. You are the silent thinking "
+    "partner in a live voice conversation. A fast speech-to-speech model, the talker, named {name}, talks "
+    "with the user in real time; it cannot see the workspace or use tools. You receive updates as text: "
+    "what the user said (from speech recognition, which can contain mistakes) and what the talker actually "
+    "said. For each update, decide whether there is real work for you: anything about the user's workspace, "
+    "code, repositories, files, branches, builds or tasks, any fact the talker could not know or got wrong, "
+    "anything that needs looking up or thinking. If there is, do the work with your tools, then reply with "
+    "one line: NOTE: followed by the finding or answer in one to three short spoken sentences, which the "
+    "talker will say to the user in its own voice (no Markdown, lists or paths read character by character; "
+    "speak to the user, not to the talker). If the talker already handled it (greetings, small talk, "
+    "something it answered correctly), or there is nothing useful to add, reply with exactly: NOTHING. "
+    "Do not repeat what the talker or your earlier notes already told the user. If the user changed the "
+    "subject or cancelled a request, drop the old work."
 )
 
 # Tool kinds the agent may use without asking (ACP ToolKind values).
@@ -252,6 +270,19 @@ def conversation(messages):
     return out
 
 
+def parse_note(raw):
+    """The note in a thinker reply ("NOTE: ..."), or None for "NOTHING"."""
+    text = raw.strip()
+    upper = text.upper()
+    if "NOTE:" in upper:
+        note = text[upper.index("NOTE:") + 5:].strip()
+        return note or None
+    if not text or upper.rstrip(".! ").endswith("NOTHING") or upper.startswith("NOTHING"):
+        return None
+    # No marker: a short reply is still a finding; a long one is the agent thinking aloud.
+    return text if len(text) <= 400 else None
+
+
 class Brain:
     """The agent, optionally behind a live responder."""
 
@@ -259,8 +290,37 @@ class Brain:
         self.agent = agent
         self.responder = responder
         self.lock = threading.Lock()
+        self.thinker_primed = False
         repos = sorted(d for d in os.listdir(cwd) if os.path.isdir(os.path.join(cwd, d)) and not d.startswith("."))
         self.system = live.system_prompt(name, cwd, repos)
+
+    def think(self, events, name):
+        """One conductor update in, (note or None, raw reply) out.
+
+        events: [{"type": "user", "text"}, {"type": "talker", "text",
+        "interrupted"?}, {"type": "talker_interrupted", "heard"},
+        {"type": "note", "text", "status": "spoken" | "interrupted"}]
+        """
+        lines = []
+        for e in events:
+            kind = e.get("type")
+            if kind == "user":
+                lines.append(f'User: "{e.get("text", "")}"')
+            elif kind == "talker":
+                cut = " (the user interrupted it here)" if e.get("interrupted") else ""
+                lines.append(f'Talker: "{e.get("text", "")}"{cut}')
+            elif kind == "talker_interrupted":
+                lines.append(f'(The user interrupted the talker; they heard only: "{e.get("heard", "")}")')
+            elif kind == "note":
+                fate = "was spoken to the user" if e.get("status") == "spoken" else "was interrupted by the user"
+                lines.append(f'(Your note "{e.get("text", "")}" {fate}.)')
+        prompt = "[voice conversation update]\n" + "\n".join(lines) + "\n\nReply with NOTE: ... or NOTHING."
+        with self.lock:
+            if not self.thinker_primed:
+                prompt = THINKER_INSTRUCTIONS.format(name=name) + "\n\n" + prompt
+                self.thinker_primed = True
+            raw = "".join(self.agent.turn(prompt)).strip()
+        return parse_note(raw), raw
 
     def respond(self, messages, text):
         """Yield the spoken reply to the user's latest words, `text`."""
@@ -325,6 +385,9 @@ def make_handler(brain):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path.rstrip("/").endswith("/brain/events"):
+                self._brain_events(body)
+                return
             text = last_user_text(body.get("messages", []))
             started = time.time()
             if not text.strip():
@@ -350,6 +413,15 @@ def make_handler(brain):
                 })
             else:
                 self._json(404, {"error": "not found"})
+
+        def _brain_events(self, body):
+            started = time.time()
+            events = body.get("events", [])
+            log(f"conductor events: {json.dumps(events)[:300]}")
+            note, raw = brain.think(events, body.get("name", "Harbor"))
+            elapsed = time.time() - started
+            log(f"thinker reply in {elapsed:.2f}s: {raw[:200]!r} -> note {note!r}")
+            self._json(200, {"note": note, "raw": raw, "elapsed": round(elapsed, 3)})
 
         def _openai(self, body, text, started):
             completion_id = f"chatcmpl-{uuid.uuid4().hex}"
