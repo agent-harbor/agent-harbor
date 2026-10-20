@@ -584,6 +584,9 @@ jobs:
           name: test-logs-${{ matrix.name }}-${{ matrix.shard }}
           path: |
             target/test-logs/
+            target/ah-w6f/
+            target/ah-report/
+            target/sandbox-core-tests/
             target/nextest/single/junit.xml
             target/nextest/default/junit.xml
           if-no-files-found: ignore
@@ -851,6 +854,15 @@ jobs:
 
       # `test-sandbox-isolation` writes the default nextest profile's junit;
       # the sandboxed session suites run with `--profile single`.
+      # `target/test-logs/` is not the only place these suites write. Grepping
+      # the test sources for `../../target/<dir>` finds three log roots, not
+      # one: `ah-w6f` (`sandbox_repository_boundary`, `sandbox_external_git_dir`),
+      # `ah-report` (`sub_session_reporting`) and `sandbox-core-tests`. Those
+      # tests panic with ONLY that path -- "the worktree must be writable:
+      # .../target/ah-w6f/sandbox-git-provider-*.log" -- so collecting
+      # `test-logs` alone left every failure in them undiagnosable from CI,
+      # exactly the gap the shards' upload step above records having had. In run
+      # 39398329158 eleven failures in this job could not be read at all.
       - name: Upload isolation test logs
         if: failure()
         uses: actions/upload-artifact@v4
@@ -858,6 +870,9 @@ jobs:
           name: sandbox-isolation-logs
           path: |
             target/test-logs/
+            target/ah-w6f/
+            target/ah-report/
+            target/sandbox-core-tests/
             target/nextest/default/junit.xml
             target/nextest/single/junit.xml
           if-no-files-found: ignore
