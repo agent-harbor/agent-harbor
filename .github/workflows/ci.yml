@@ -823,6 +823,16 @@ jobs:
       - name: Run sandboxed session suites
         run: just test-sandboxed-session-suites-linux --locked --retries 0
 
+      # `ah-delegated-agent-session`'s native sandbox tests. They were in the
+      # unit shard, where `provision` succeeds and the first `run` fails with
+      # "Failed to establish the sandbox's private mount tree: Failed to mount
+      # /proc: EPERM" -- the shard's persistent runner cannot give the sandbox
+      # its own mount tree, and this job's ephemeral guest can. Excluded from
+      # `RUST_TEST_UNIT_FILTER` and listed here, exactly as the plugin-host
+      # namespace tests are above.
+      - name: Run delegated-session native sandbox tests
+        run: just test-delegated-session-native-sandbox --locked --retries 0
+
       # Five `sandbox_repository_boundary` tests drive `ah branch create
       # --fs-snapshots zfs` or AH_TEST_ZFS=1 and need a ZFS pool plus the
       # ah-fs-snapshots daemon, which this guest does not have. The step above
