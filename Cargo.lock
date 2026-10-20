@@ -3191,6 +3191,7 @@ dependencies = [
  "ah-config-types",
  "ah-domain-types",
  "chrono",
+ "ci-skip-tracker",
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "jsonschema 0.29.1",
