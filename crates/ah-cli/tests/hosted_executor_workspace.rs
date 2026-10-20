@@ -3160,3 +3160,109 @@ async fn a_hosted_branch_whose_placement_fails_leaves_no_fork_behind() {
     );
     cell.finish().await;
 }
+
+/// Batch E2: `GET /api/v1/tasks/{id}` and its `sessions` and `features` routes
+/// read a hosted task's loop state from the task's executor; the listing does
+/// not; another organization naming the same path reads its own; with the
+/// executor disconnected the projections are absent and the routes still
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_single_task_routes_read_the_loop_state_from_the_tasks_executor() {
+    let cell = Cell::new("projections").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("projections");
+    std::fs::create_dir_all(a.on_disk(&workspace)).unwrap();
+    std::fs::create_dir_all(b.on_disk(&workspace)).unwrap();
+    let (task_a, root_a) = cell.create_task(a, &workspace, json!({})).await;
+    let (task_b, _) = cell.create_task(b, &workspace, json!({})).await;
+    let loop_state = |phase: &str, summary: &str, iteration: u32, session: &str| {
+        json!({
+            "phase": phase,
+            "executiveSummary": summary,
+            "iteration": iteration,
+            "strategy": "milestone",
+            "sessionIds": [session],
+        })
+        .to_string()
+    };
+    put_file(
+        &a.on_disk(&workspace).join(".ah/loop-state/loop-state.json"),
+        &loop_state("implementing", "e2-secret summary of A", 7, &root_a),
+    );
+    put_file(
+        &a.on_disk(&workspace).join(".ah/loop-state/task-config.json"),
+        &json!({"parentSessionId": root_a}).to_string(),
+    );
+    put_file(
+        &a.on_disk(&workspace).join(".ah/loop-state/feature-catalog.json"),
+        &json!([{
+            "id": "f1", "name": "e2 feature", "description": "d", "status": "in_progress",
+            "priority": "high", "complexity": "small"
+        }])
+        .to_string(),
+    );
+    put_file(
+        &b.on_disk(&workspace).join(".ah/loop-state/loop-state.json"),
+        &loop_state("reviewing", "B's own summary", 2, "none"),
+    );
+
+    let task = cell.get(&format!("/api/v1/tasks/{task_a}"), Auth::Member(a)).await;
+    assert_eq!(task.status, StatusCode::OK, "{}", task.text);
+    assert_eq!(task.body["phase"], "implementing", "{}", task.text);
+    assert_eq!(
+        task.body["executive_summary"], "e2-secret summary of A",
+        "{}",
+        task.text
+    );
+    assert_eq!(task.body["iteration"], 7, "{}", task.text);
+    let sessions = cell.get(&format!("/api/v1/tasks/{task_a}/sessions"), Auth::Member(a)).await;
+    assert_eq!(sessions.status, StatusCode::OK, "{}", sessions.text);
+    let root = sessions.body["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .find(|session| session["id"] == root_a.as_str())
+        .cloned()
+        .unwrap_or_else(|| panic!("the root session is listed: {}", sessions.text));
+    assert_eq!(
+        root["role"], "startup",
+        "the loop driver's session: {}",
+        sessions.text
+    );
+    let features = cell.get(&format!("/api/v1/tasks/{task_a}/features"), Auth::Member(a)).await;
+    assert_eq!(features.status, StatusCode::OK, "{}", features.text);
+    assert_eq!(features.body["total"], 1, "{}", features.text);
+    assert_eq!(
+        features.body["by_status"]["in_progress"], 1,
+        "{}",
+        features.text
+    );
+
+    // The listing never asks an executor.
+    let listing = cell.get("/api/v1/tasks", Auth::Member(a)).await;
+    assert_eq!(listing.status, StatusCode::OK, "{}", listing.text);
+    assert!(
+        !listing.text.contains("e2-secret summary"),
+        "{}",
+        listing.text
+    );
+    // Organization B, naming the same path, reads its own executor.
+    let task = cell.get(&format!("/api/v1/tasks/{task_b}"), Auth::Member(b)).await;
+    assert_eq!(task.body["phase"], "reviewing", "{}", task.text);
+    assert!(!task.text.contains("e2-secret"), "{}", task.text);
+
+    cell.disconnect(a).await;
+    let task = cell.get(&format!("/api/v1/tasks/{task_a}"), Auth::Member(a)).await;
+    assert_eq!(
+        task.status,
+        StatusCode::OK,
+        "offline is not a failure: {}",
+        task.text
+    );
+    assert!(task.body["phase"].is_null(), "{}", task.text);
+    let features = cell.get(&format!("/api/v1/tasks/{task_a}/features"), Auth::Member(a)).await;
+    assert_eq!(features.status, StatusCode::OK, "{}", features.text);
+    assert_eq!(features.body["total"], 0, "{}", features.text);
+    cell.assert_server_disk_untouched(&[&workspace], "e2-secret");
+    cell.finish().await;
+}
