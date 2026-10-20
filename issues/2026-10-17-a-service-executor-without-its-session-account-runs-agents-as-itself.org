@@ -1,0 +1,56 @@
+#+TITLE: A service executor without its session account runs agents as itself
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ 584ce2d86 with Batch E1 applied
+  :area: crates/ah-cli/src/server/in_vm_local_services.rs (should_drop_to_agent, agent_privilege_wrapper_for, execute_agent, as_session_identity)
+  :severity: high on a host where it applies (an agent runs as root or as ah-enroll, which can read the SVID private key)
+  :END:
+
+* Observed
+
+  Read from the code during the second review of Batch E1; not measured on
+  a Unix executor.
+
+  =should_drop_to_agent= looks the target account up in the passwd database
+  (=agent-session-user=, else the built-in =agent=) and returns =None= when
+  it does not exist (=User::from_name(target_user).ok().flatten()?=). With
+  =agent-session-user= unset, =execute_agent= treats =None= as "no privilege
+  wrapper needed" and spawns the agent with the daemon's own identity; the
+  fail-closed check that follows (=unix_account_is_resolvable=) runs only for
+  a configured name. So a daemon running as =root= or as the =ah-enroll=
+  service account (=nix/nixos-modules/ah-enrollment-daemon.nix= creates
+  =ah-enroll= but not =agent=) on a host where no =agent= account exists
+  runs every agent as itself. Batch E1's hosted workspace operations follow
+  the same decision (=as_session_identity= returns =Ok(None)=, the operation
+  runs in the daemon), which is consistent with "never more privilege than
+  the agent" but inherits the gap.
+
+  As =ah-enroll= the agent can read =<state-dir>/<enrollment>/identity.key=
+  (Executor-Enrollment §2.3.1: "the only principal that can read identity
+  material"); as =root= it can read anything.
+
+* Expected
+
+  Executor-Enrollment §2.3.3: the daemon's own service account "is
+  deliberately *not* the identity an agent session runs as"; Configuration.md
+  §Agent session identity: a session whose identity cannot be established
+  fails closed rather than running as the service account.
+
+  Not specified for the Unix built-in-account case. Proposed: when the daemon
+  runs as uid 0 or as =ah-enroll= and no drop target resolves, refuse the
+  =ExecuteAgent= (and the workspace operation) with
+  =session_identity_refused=, naming the missing account. The trade-off: SC21
+  dev images where the image bake did not create =agent= and the daemon runs
+  as =ah-enroll= or =root= (=pick_in_vm_default_cwd= still supports their
+  =/var/lib/ah/agent-harbor= mirror) would stop running agents until the
+  account exists; a developer's own user-mode daemon is unaffected.
+
+* Related
+
+  =specs/Executor-Enrollment.md= §2.3.1, §2.3.3, §6.9 ("Identity");
+  =specs/Configuration.md= "Agent session identity". The configured-account
+  half (=agent-session-user= naming the daemon's own account) was fixed with
+  Batch E1 (=session_identity::refuse_daemon_equivalent_account=).

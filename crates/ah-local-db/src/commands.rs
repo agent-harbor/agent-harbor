@@ -592,6 +592,41 @@ impl<'a> CommandStore<'a> {
         Ok(None)
     }
 
+    /// Extend the claim `gateway_node` holds on an in-flight command to
+    /// `claim_ttl_secs` from now (DB time). Returns `false` when the gateway no
+    /// longer holds it (another node reclaimed it, or it finished).
+    ///
+    /// A long-running command (`ExecuteAgent` waits for the agent to exit) is
+    /// dispatched on a task of its own and outlives its initial claim; the
+    /// gateway renews the claim while the call is in flight, so a live gateway's
+    /// command is never reclaimed and redelivered by a peer, and a dead
+    /// gateway's claim still expires (§4).
+    pub async fn renew_claim(
+        &self,
+        command_id: &str,
+        gateway_node: &str,
+        claim_ttl_secs: i64,
+    ) -> CommandResult<bool> {
+        self.require_worker_scope("renew_claim")?;
+        let claim_deadline = db_now_plus(self.pool, claim_ttl_secs).await?;
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE commands SET claim_deadline = ?
+             WHERE command_id = ? AND claim_owner = ? AND state IN ('claimed', 'sent')
+            "#,
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(&claim_deadline)
+            .bind(command_id)
+            .bind(gateway_node)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
     /// Mark a claimed command `sent` (dispatched over the wire, awaiting result).
     /// Fenced on `claim_owner` so only the holder advances it. Returns `true`
     /// when it applied.

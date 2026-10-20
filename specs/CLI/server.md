@@ -1402,9 +1402,12 @@ and these are the only way to see or act on it.
 
 **Where the answer comes from.** The process is owned by the **recorder** of its session,
 in memory. Each of these commands is a one-shot request to that recorder's control socket
-(`~/.agent-harbor/run/background/<session_id>.sock`, a `0700` directory of the invoking
+(`<state base>/run/background/<session_id>.sock`, a `0700` directory of the invoking
 user, which the recorder binds and removes with the session), and what it prints is the
-recorder's answer. A session whose recorder has ended has no backgrounded processes: they
+recorder's answer. `<state base>` is Agent Harbor's per-user state root:
+`~/Library/Application Support/agent-harbor` on macOS,
+`${XDG_STATE_HOME:-~/.local/state}/agent-harbor` on Linux,
+`%LOCALAPPDATA%\agent-harbor` on Windows, or `AH_HOME` when it is set. A session whose recorder has ended has no backgrounded processes: they
 were terminated with it.
 
 **Which session.** `--session` when given; otherwise `AH_SESSION_ID`, which the recorder

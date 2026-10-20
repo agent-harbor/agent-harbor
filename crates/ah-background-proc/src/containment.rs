@@ -106,6 +106,23 @@ impl TreeContainment {
     pub fn terminate(&self, graceful: Duration, force: Duration) -> Vec<u32> {
         self.inner.terminate(graceful, force)
     }
+
+    /// The kernel-side container directory this handle created, if its tier
+    /// has one: the Linux cgroup v2 directory every member of the tree is
+    /// trapped in, whatever it forks into.
+    ///
+    /// This is what a crash-recovery lease records
+    /// ([`LeaseJournal::track_cgroup`](crate::LeaseJournal::track_cgroup)), so
+    /// that an `ah` started after the owner was `SIGKILL`ed can `cgroup.kill`
+    /// the whole cgroup instead of chasing pids. **No tier in this build
+    /// returns one**: macOS has no cgroups and the Linux tier here is the
+    /// identity-pinned PPID walk, with the cgroup v2 tier left to Agent
+    /// Notification Channel M13. The lease side is wired and tested, so M13
+    /// fills this in and the recording follows.
+    #[must_use]
+    pub fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
+        self.inner.cgroup_dir()
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -140,6 +157,11 @@ mod imp {
         pub(super) fn freeze(&self) {
             // A stopped process cannot fork past the next tree walk.
             let _ = self.0.signal_all(Signal::SIGSTOP);
+        }
+
+        /// macOS has no cgroups: the container is the PPID-walk snapshot.
+        pub(super) fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
+            None
         }
 
         pub(super) fn terminate(&self, graceful: Duration, force: Duration) -> Vec<u32> {
@@ -239,6 +261,13 @@ mod imp {
             });
         }
 
+        /// The cgroup v2 tier that would create one is Agent Notification
+        /// Channel M13; this tier contains the tree by identity-pinned PPID
+        /// walk and creates no directory.
+        pub(super) fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+
         pub(super) fn terminate(&self, graceful: Duration, force: Duration) -> Vec<u32> {
             self.with_state(|state| {
                 state.walker.remember(&mut state.guard);
@@ -294,6 +323,9 @@ mod imp {
             Vec::new()
         }
         pub(super) fn freeze(&self) {}
+        pub(super) fn cgroup_dir(&self) -> Option<std::path::PathBuf> {
+            None
+        }
         pub(super) fn terminate(&self, _graceful: Duration, _force: Duration) -> Vec<u32> {
             Vec::new()
         }

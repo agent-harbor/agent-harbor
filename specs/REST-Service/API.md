@@ -2606,7 +2606,7 @@ implementations.
 
 Implemented Editor-Support M29 AgentHarborFS sync endpoints:
 
-- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)).
+- `GET /api/v1/agentharborfs/blobs/{algorithm}/{hash}` — read exact CAS blob bytes. The initial implementation supports `algorithm=b3`; unsupported algorithms and invalid hashes return Problem+JSON errors. In a multi-tenant deployment a blob is served only when one of the caller's own snapshots or branches contains it, or one of its own imports holds it (carried in the upload, or fetched and verified from the import's source); otherwise `404`. A hash an import's manifest only names is not the importer's ([Cross-Machine-Branch-Sharing.md](../AgentHarborFS/Cross-Machine-Branch-Sharing.md#lazy-blob-fetch)). In a hosted deployment the blob of a hosted session's snapshot is read from the session's executor, which holds the content: the request names the snapshot (`?snapshot={id}`), and the executor releases the blob only if that snapshot contains it. `GET /api/v1/agentharborfs/snapshots/{id}/manifest` likewise serves such a snapshot's manifest from its executor.
 - `GET /api/v1/agentharborfs/branches/{id}/manifest` — return the branch head snapshot manifest. Supports `prefix`, `limit`, and `cursor`; `ETag` is the full canonical manifest hash.
 - `GET /api/v1/agentharborfs/snapshots/{id}/manifest` — return a snapshot manifest by local snapshot id or `ah1s:` content id, with the same pagination semantics.
 - `GET /api/v1/agentharborfs/branches/{id}/ahr` — export the branch head as `application/vnd.ah.ahr`, defaulting to `includeSnapshot=full` so the returned recording carries the manifest, blobs, and snapshot index needed for offline import.
@@ -2627,7 +2627,7 @@ Implemented M10 session branching endpoint:
 
 - `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentHarborFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. M12 adds the richer `POST /api/v1/sessions/{id}/session-branch` endpoint for branching by timeline timestamp, moment, or filesystem snapshot.
 
-  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The server never materializes a snapshot or runs a branch itself. The executor protocol cannot yet fork a workspace at a snapshot, so until it can, both branch routes answer `501 Not Implemented` for a hosted session. The refusal comes after the parent is authorized (another organization's session is still `404`) and before any side effect ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches-decided-placement-not-yet-implemented)).
+  **Hosted deployments.** A hosted branch runs on its parent's executor, which holds the parent's snapshot. The snapshot is resolved against the parent's timeline (the server's registry of the snapshots that executor holds); the executor then forks it into a new workspace beside the parent's (`<parent of the workspace>/.ah-session-branches/<child>`) with an AgentHarborFS branch of its own, and the child is placed on that executor, and only there, atomically with its row. `workspaceMount` and `branchId` are the executor's. The server never materializes a snapshot or runs a branch itself. Another organization's session is `404`; a parent whose executor is not connected is `503 {"code": "executor_unavailable"}`, before any session exists ([Hosted-Tenant-Isolation.md §Branches](../Hosted-Tenant-Isolation.md#branches)).
 
   Request:
 
@@ -2695,6 +2695,8 @@ Task-associated context files are files in (or near) a task's workspace that the
 The append endpoint backs the WebUI's [Manager-message popup](../WebUI-PRD.md#active-agents-row--manager-popup): the popup writes user follow-up to the task's `instructions` context file, which the Manager Agent reads on its next iteration.
 
 The API is **deliberately generic and abstract**. The daemon lists files by short stable names without hardcoding what each name means. Interpretation of edits is the manager agent's job; the daemon never parses file contents.
+
+**Hosted deployments.** A hosted task's context files are in its workspace on its executor, and every route below reads, writes and stats them there, with the same listing, ETags and preconditions. A registered path (`taskContextFiles`) is checked lexically at task creation against the task's `workspace_path` (absolute, below `<workspace>/.ah/`, no `.` or `..` component), never resolved on the server; the executor confines it below the workspace again. An executor that is not connected answers `503 {"code": "executor_unavailable"}`.
 
 - `GET /api/v1/tasks/{id}/context-files` → list registered + auto-discovered entries with filesystem metadata populated.
 
@@ -3338,10 +3340,13 @@ Every replica of a deployment signs them with the deployment's
   already runs on. Nothing qualifying is `409 no_matching_executor`, before any
   session exists. A fleet with nothing connected reports `executor.connected`
   in `unmet`. The sub-session's outcome never finalizes its task; the task is
-  final once all of its sessions are. The hosted task graph (and so
-  graph-node admission), loop state, memory and context files answer `501`:
-  they are task state the server kept at the task's workspace path, and a
-  hosted task's workspace is on its executor.
+  final once all of its sessions are. A hosted task's graph (and so
+  graph-node admission), loop state, memory, milestone append and context
+  files are task state in the task's workspace on its executor, and are read
+  and written there; a graph node is placed exactly like a sub-session. When
+  that executor is not connected they answer
+  `503 {"code": "executor_unavailable"}`, never the server's own disk
+  ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 - `GET /api/v1/tasks/{id}/loop-state` - read task loop state. The response body
   includes `stateJson` and `etag`, and the HTTP response carries the same ETag.
 - `PUT /api/v1/tasks/{id}/loop-state` - write task loop state. Requires
@@ -3665,7 +3670,7 @@ Endpoints for session history navigation, branching, and time-travel functionali
   }
   ```
 
-- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and `POST /api/v1/snapshots` answer `501 Not Implemented` (after authorization): a hosted session's workspace is on its executor, and the hosted server never reads or writes it. The same holds for the task diff, task milestones, `resolve-path`, the session file and diff routes' local git fallback, the `workspacePath` list filters, the editor stash and a sub-session's named worktree ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
+- `POST /api/v1/sessions/{id}/fs-snapshots` → Create a manual filesystem snapshot at current time. In a hosted deployment this route, `moments`, `checkpoint`, `seek` and the `sessionId` form of `POST /api/v1/snapshots` act on the session's executor: the snapshot is taken in the executor's own AgentHarborFS snapshot service, which holds it, the server records only its registry entry (`fs_snapshots`, provider `agentharborfs-executor`), and a seek view is materialized beside the workspace on the executor (`mountPath` is the executor's). The task diff, task milestones, `resolve-path`, the editor stash and a sub-session's named worktree run on the task's or session's executor the same way. Each answers `503 {"code": "executor_unavailable"}` when that executor is not connected, never the server's own disk, and `400` ("the executor refused the workspace path") when the workspace is not one the executor serves: outside the directories it serves session workspaces from, or one of the executor daemon's own directories, a directory inside one, or one containing one ([Executor-Enrollment.md §6.9](../Executor-Enrollment.md#69-hosted-workspace-operations)); and `400` ("the executor refused the session identity …") when the workspace's configuration names an `agent-session-user` equivalent to the executor daemon itself ([Executor-Enrollment.md §2.3.3](../Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)). A hosted task's or session's `workspace_path` is checked only lexically at creation (absolute as `/…` or `C:\…`, no `..` component, no control character; otherwise `400`), since the server does not know which directories the executor serves. The session file and diff routes' local git fallback (a session with no executor placement) and the `workspacePath` list filters still answer `501` ([Hosted-Tenant-Isolation.md §The server's own filesystem](../Hosted-Tenant-Isolation.md#the-servers-own-filesystem)).
 
   Request:
 

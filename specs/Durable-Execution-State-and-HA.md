@@ -989,6 +989,24 @@ SKIP LOCKED`, setting `claim_owner` + a DB-time `claim_deadline`. If a
   presence of the lease's own organization in a multi-tenant deployment.
 - **Ordering.** Per-executor ordering is preserved (claim/dispatch in
   `created_at`/`priority` order per `executor_id`); there is no global order.
+- **Long-running commands do not block the queue (Batch E1).** A command
+  whose RPC answers only when an agent run ends (`ExecuteAgent`,
+  `AwaitAgentResult`) is delivered on a task of its own by the gateway's worker
+  loop (`command_dispatch_worker::drain_once_concurrent`), and the gateway
+  renews its claim while the call is in flight (`CommandStore::renew_claim`,
+  every 20 s against the 60 s claim TTL). Before this the loop waited for each
+  delivery in turn, so one running agent held up every later command for every
+  executor the gateway served: a task's workspace operations, its
+  sub-sessions' launches, the manager harness's own SDK calls. A live
+  gateway's in-flight command is never reclaimed by a peer; a dead gateway's
+  renewal stops and its claim expires as before. Short commands are still
+  delivered in turn, so per-executor ordering holds for them.
+- **Hosted workspace writes are non-idempotent commands.** A hosted
+  workspace write, milestone append, snapshot or fork
+  ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations))
+  is enqueued `idempotent = false` and runs behind the executor's command
+  journal like `ExecuteAgent`, so a redelivery returns the first delivery's
+  result instead of appending twice or failing its own compare-and-set.
 - **Cancellation vs delivery.** Cancel is a state transition that races
   delivery: cancelling a `queued`/`claimed` command stops it; a command
   already `sent` is cancelled by a follow-up command, never by mutating the

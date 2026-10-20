@@ -488,9 +488,23 @@ mod tests {
         let port = listener.local_addr().expect("addr").port();
         std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept");
-            let mut request = [0u8; 1024];
-            let _ = socket.read(&mut request);
+            // Read the WHOLE request before answering. One `read` returns one
+            // segment, and closing a socket that still has unread data in its
+            // receive buffer makes the kernel send RST rather than FIN -- which
+            // the client reports as `Connection reset by peer` (os error 54 on
+            // macOS, 104 on Linux) instead of reading the response it was
+            // given. These requests are header-only, so the end of the headers
+            // is the end of the request.
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => request.extend_from_slice(&buf[..read]),
+                }
+            }
             let _ = socket.write_all(response.as_bytes());
+            let _ = socket.flush();
         });
         port
     }

@@ -1506,6 +1506,10 @@ pub(crate) struct BackfillFailure {
     pub(crate) status: u16,
     #[serde(default)]
     pub(crate) error: Option<String>,
+    /// ChatGPT only: the account context of the last read (an account id, or
+    /// `default`), `specs/Encrypted-Chat-History-Database.md` §6.6.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) account_context: Option<String>,
 }
 
 impl BackfillFailure {
@@ -1531,6 +1535,39 @@ pub(crate) struct BackfillThreadsResponse {
     /// Listed conversations this call could not read (absent from older hosts).
     #[serde(default)]
     pub(crate) failures: Vec<BackfillFailure>,
+    /// Set when the call stopped because the provider throttles the account
+    /// (§6.6); the CLI then asks for no further chunk.
+    #[serde(default)]
+    pub(crate) throttle_stop: Option<BackfillThrottleStop>,
+    /// Listed conversations (not skipped) the call left unread because it
+    /// stopped early, for a later run.
+    #[serde(default)]
+    pub(crate) deferred: Vec<String>,
+    /// `api`, or `page` when the listing endpoint failed and the page was
+    /// scraped instead (absent from older hosts).
+    #[serde(default)]
+    pub(crate) listing_source: Option<String>,
+}
+
+/// Why a `backfillThreads` call stopped reading the account (§6.6).
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackfillThrottleStop {
+    /// Status of the refused request: 429, or 403 after a 429.
+    pub(crate) status: u16,
+    /// The provider's `Retry-After`, when it sent one.
+    #[serde(default)]
+    pub(crate) retry_after_secs: Option<u64>,
+}
+
+/// How one `backfillThreads` call paces its requests (§6.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BackfillPacing {
+    /// Least time between the starts of two requests to the provider.
+    pub(crate) request_spacing_ms: u64,
+    /// An earlier chunk of the same sweep saw an HTTP 429, so a 403 stops
+    /// this one.
+    pub(crate) throttled_earlier: bool,
 }
 
 fn append_cdp_loopback_flags(cmd: &mut Command) {
@@ -1979,12 +2016,15 @@ impl ElectronRpcClient {
         profile_path: &std::path::Path,
         limit: Option<u64>,
         skip_session_ids: &[String],
+        pacing: BackfillPacing,
         timeout: Duration,
     ) -> Result<BackfillThreadsResponse> {
         let mut params = serde_json::json!({
             "provider": provider,
             "profilePath": profile_path.to_string_lossy(),
             "skipSessionIds": skip_session_ids,
+            "requestSpacingMs": pacing.request_spacing_ms,
+            "throttledEarlier": pacing.throttled_earlier,
             "timeout": timeout.as_secs(),
         });
         if let Some(limit) = limit {
@@ -2819,13 +2859,21 @@ pub(crate) fn backfill_threads(
     profile_path: &std::path::Path,
     limit: Option<u64>,
     skip_session_ids: &[String],
+    pacing: BackfillPacing,
     timeout_secs: u64,
     display_session: &crate::display_session::DisplaySession,
 ) -> Result<BackfillThreadsResponse> {
     let provider = service.to_provider_string();
     let timeout = Duration::from_secs(timeout_secs);
     with_ready_electron_client(profile_path, display_session, |client| {
-        client.call_backfill_threads(&provider, profile_path, limit, skip_session_ids, timeout)
+        client.call_backfill_threads(
+            &provider,
+            profile_path,
+            limit,
+            skip_session_ids,
+            pacing,
+            timeout,
+        )
     })
 }
 

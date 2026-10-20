@@ -211,6 +211,32 @@ impl CredentialKind {
         }
         shows_rotation(data, 0)
     }
+
+    /// [`CredentialKind::classify`] that also sees rotation state nested
+    /// inside the payload.
+    ///
+    /// `classify` reads only top-level keys, so it calls an agent login whose
+    /// refresh token sits one level down a static key. Examples are
+    /// AntiGravity's `token.refresh_token`, Grok's
+    /// `<issuer>::<client>.refresh_token` and Codex's `tokens.refresh_token`.
+    /// This helper uses the [`CredentialKind::rotates_on_use`] search, so it
+    /// shares that method's definition of rotation state. A payload that
+    /// `classify` already places in an executor-scoped kind keeps that kind.
+    /// A payload that `classify` would call shared, but that carries rotation
+    /// state anywhere in it, is a [`CredentialKind::RotatingToken`]. This is
+    /// the same conservative direction `rotates_on_use` takes.
+    ///
+    /// Callers that record a kind for a credential read from an agent's own
+    /// login (for example `ah credentials import`) use this, so the rotating
+    /// login is never treated as a shareable key.
+    pub fn classify_deep(agent: &AgentSoftware, data: &serde_json::Value) -> CredentialKind {
+        let shallow = Self::classify(agent, data);
+        if shallow.is_shared() && Self::rotates_on_use(None, data) {
+            CredentialKind::RotatingToken
+        } else {
+            shallow
+        }
+    }
 }
 
 /// A validated executor identifier — the third dimension of a per-executor
@@ -385,6 +411,79 @@ mod tests {
             CredentialKind::classify(&claude, &cookies),
             CredentialKind::BrowserSession
         );
+    }
+
+    /// Agent logins keep their refresh token below the top level, which
+    /// `classify` cannot see. `classify_deep` must call each of them rotating,
+    /// and must leave non-rotating payloads with the kind `classify` gives.
+    #[test]
+    fn classify_deep_sees_nested_rotating_logins() {
+        use serde_json::json;
+        let log = crate::test_utils::TestLog::new("kind_classify_deep_rotating");
+        let cases = [
+            (
+                "agy",
+                AgentSoftware::AntiGravity,
+                json!({"auth_method": "consumer", "token": {"access_token": "fixture-access",
+                       "refresh_token": "fixture-refresh", "expiry": "2099-01-01T00:00:00Z"}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "grok-login",
+                AgentSoftware::Grok,
+                json!({"https://auth.x.ai::fixture-client": {"key": "fixture-access",
+                       "auth_mode": "oidc", "refresh_token": "fixture-refresh"}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "codex-login",
+                AgentSoftware::Codex,
+                json!({"tokens": {"access_token": "fixture-access", "refresh_token": "fixture-refresh"}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "claude-login",
+                AgentSoftware::Claude,
+                json!({"claudeAiOauth": {"accessToken": "fixture-access",
+                       "refreshToken": "fixture-refresh", "expiresAt": 4_070_908_800_000_u64}}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "top-level-rotating",
+                AgentSoftware::Claude,
+                json!({"access_token": "a", "refresh_token": "r"}),
+                CredentialKind::RotatingToken,
+            ),
+            (
+                "api-key",
+                AgentSoftware::Grok,
+                json!({"api_key": "fixture-key", "credential_source": "XAI_API_KEY"}),
+                CredentialKind::StaticKey,
+            ),
+            (
+                "setup-token",
+                AgentSoftware::Claude,
+                json!({"CLAUDE_CODE_OAUTH_TOKEN": "fixture", "token_kind": "setup-token"}),
+                CredentialKind::LongLivedIssuedToken,
+            ),
+            (
+                "empty-nested-refresh",
+                AgentSoftware::AntiGravity,
+                json!({"auth_method": "consumer", "token": {"access_token": "a", "refresh_token": ""}}),
+                CredentialKind::StaticKey,
+            ),
+            (
+                "cookies",
+                AgentSoftware::Claude,
+                json!({"cookies": [{"name": "sess", "value": "x"}]}),
+                CredentialKind::BrowserSession,
+            ),
+        ];
+        for (name, agent, payload, expected) in cases {
+            let kind = CredentialKind::classify_deep(&agent, &payload);
+            log.append(format!("case={name} kind={}", kind.as_str()));
+            assert_eq!(kind, expected, "case {name}; log: {}", log.path().display());
+        }
     }
 
     #[test]

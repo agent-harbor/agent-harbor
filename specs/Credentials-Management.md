@@ -891,16 +891,18 @@ recommendation.
   commands still require `--accounts-strategy auto` or `accounts.toml` opt-in; `RoundRobin` and
   `HighestLimit` remain selectable indefinitely.
 
-## Repository-Scoped Provider and Account Routing & Restrictions ☐
+## Repository-Scoped Provider and Account Routing & Restrictions ✓
 
-> **Implementation Status:** ◐ In progress (`RAR1`–`RAR6` in
+> **Implementation Status:** ✓ Implemented (`RAR1`–`RAR6` in
 > [2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org](../milestones/2026-10-15-Repository-Account-Routing-and-Session-Affinity.milestones.org)).
 > `RAR1` (prompt-cache research), `RAR2` (configuration schema, policy floor and the
 > governed-repository intersection resolver) and `RAR3` (governed-repository extraction,
 > Manager manifest-only triage, contract admission and policy-constrained launch,
 > review and ask-expert account selection), durable session affinity (`RAR4`) and the
-> runtime wait-out/switch decision with policy-filtered switching (`RAR5`) are
-> implemented; surfacing (`RAR6`) is planned.
+> runtime wait-out/switch decision with policy-filtered switching (`RAR5`) and the
+> surfacing through `ah credentials resolve`, `ah session show`, the server-side preview,
+> publish and admission paths, REST `SessionView.accountAffinity`, the TUI session
+> indicators and the WebUI session card (`RAR6`) are implemented.
 
 Users of Agent Harbor commonly hold multiple LLM accounts across several providers while working on
 a mix of **open-source**, **personal private**, and **proprietary company-governed** projects.
@@ -1351,7 +1353,7 @@ As of 2026-05-22, credential selection has four runtime layers:
 1. **Session-start selection** chooses the initial stored account using explicit `--account`, config
    defaults, recency, round-robin, or highest-limit telemetry (filtered by the session's effective
    repository policy $\text{EffectiveProviders}(S) \cap \text{EffectiveAccounts}(S)$ and honoring
-   any inherited `associated_account` on fork, resume, or migration once `RAR3`–`RAR4` land).
+   any inherited `associated_account` on fork, resume, or migration; `RAR3`–`RAR4`).
 2. **Persistent-home refresh import** reconciles the selected account's native credential file from
    AH's managed agent home before launch and before proxy credential rotation.
 3. **Host refresh import** reconciles fresher native credentials from the user's real HOME into AH

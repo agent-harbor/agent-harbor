@@ -779,6 +779,7 @@ Examples:
 - `daemon.autostart`: boolean (default `true` after onboarding, `false` on a machine that never ran onboarding) — whether the per-user daemon starts when the computer starts. Records the user's **intent**; the platform supervisor's own registration is the source of truth for whether it is in effect, reported by `ah server autostart status`. The mechanism is a per-user LaunchAgent / `systemd --user` unit / logon task and never requires elevation. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Autostart_.
 - `daemon.accept-remote-tasks`: boolean (default `true` after onboarding) — the "Let me start tasks on this computer from anywhere" mode. When true and a platform session exists, the daemon keeps an automatic executor enrollment live so work can be placed on this machine. When false, the platform session, credential sync, and remote-fleet access (including attaching to sessions on other machines) all keep working; this machine simply contributes no capacity. It does not affect `ah enroll install` rows. Toggled with `ah server remote-tasks`. See [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_.
 - `enrollment.state-dir`: string (absolute path; default `$STATE/agent-harbor/enrollment-daemon`) — the host's enrollment state directory: `enrollments.toml`, the per-enrollment identity subdirectories, and the daemon's `config.toml`. Declared here rather than only as a `--state-dir` flag because two processes share that directory: the per-host enrollment daemon owns the `operator` rows in it and the per-user daemon owns the `auto` rows (see [Executor-Enrollment.md §2.2](Executor-Enrollment.md#22-multi-server-enrollment-per-executor-multiplexed-inside-one-daemon)), and a per-invocation flag leaves no record the other process can read. `ah enroll --state-dir` and `ah server enrollment-agent --state-dir` still override it for one invocation; an enrollment daemon started with a `--state-dir` that disagrees with this key logs a warning naming both paths, because the result is two registries rather than one. The value must be absolute: a relative path would resolve against each reading process's working directory, which is the divergence this key exists to prevent, so a relative value is logged and ignored.
+- `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the daemon's own home when sessions run as the daemon; nothing for a Windows service, whose sessions' identities are resolved per session) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
 - `editor`: string — editor command.
@@ -849,6 +850,10 @@ stream = true                # Enable streaming output
 thinking-level = "instant"   # instant | think | xthink | deep-think
 allow-login = false           # Permit managed login acquisition
 browser-profile = "default"  # Browser profile for auth
+backfill-history = false     # Opt in to background chat history backfill
+backfill-interval-secs = 900 # Seconds between background sweeps
+backfill-batch-limit = 50    # Conversations per background sweep
+backfill-request-spacing-ms = 2000  # Least ms between two backfill requests to a provider
 ```
 
 - `ask.service-preference`: Ordered list of chat services to try. First with an authenticated profile is used.
@@ -863,6 +868,14 @@ browser-profile = "default"  # Browser profile for auth
   survey, and best-effort session-import flow, but interactive login still
   fails closed until M9 lands (default: false).
 - `ask.browser-profile`: Browser profile name for authentication.
+- `ask.backfill-history`, `ask.backfill-interval-secs`, `ask.backfill-batch-limit`:
+  background chat history backfill, off by default
+  ([Encrypted-Chat-History-Database.md §6.1](Encrypted-Chat-History-Database.md#61-configuration-ask-in-configtoml)).
+- `ask.backfill-request-spacing-ms`: least time in milliseconds between the
+  starts of two requests a chat history backfill (`ah chat-history backfill`)
+  sends to a provider; `--request-spacing-ms` overrides it. `0` turns the
+  spacing off; values above 600000 are rejected. Default: 2000
+  ([Encrypted-Chat-History-Database.md §6.6](Encrypted-Chat-History-Database.md#66-paced-resumable-reads-and-reported-fallbacks)).
 
 ### `[history]` Section
 
@@ -2354,6 +2367,27 @@ can skip it — the identity resolver, the `run-as-user` wrapper, the
 `drop-privs-exec` wrapper, and the privilege-drop target used by the daemon's
 ancillary `git` invocations, which narrows to the built-in `agent` account
 rather than honouring a denied name.
+
+**An account equivalent to the executor daemon is refused too.** On an
+executor, a configured `agent-session-user` must not be the account the
+executor daemon itself runs as (`ah-enroll`, or the account a user-mode daemon
+runs as: on Unix the privilege drop would see "already running as the target"
+and drop nothing), nor an account that can read the daemon's identity key or
+bootstrap handoff or its enrollment registry, or connect to its control
+socket. An agent running as such an account could read the executor's SVID
+private key by absolute path from any workspace
+([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as)).
+The deny-list cannot know these accounts by name, so the operating system is
+asked: on Unix by uid (the daemon's, uid 0) and by the account's uid and groups
+against the owner, group and mode of each of those files and of every directory
+on the way to it (POSIX ACLs are not consulted); on Windows by SID (the daemon
+process's own account) and by opening each file while impersonating the
+account's logon token. A named administrator is therefore refused only when its
+logon token can actually read the daemon's identity (an unfiltered token); a
+UAC-filtered one passes, as above. The refusal is checked before an agent or a
+hosted workspace operation runs, answers `session_identity_refused` (terminal:
+a redelivery is refused the same way), and, like the deny-list, has no
+configuration switch.
 
 The deny-list bounds the damage; it does not replace the pin. A repo-scoped
 value naming another _ordinary_ account on the host is still a redirection, and

@@ -476,10 +476,10 @@ pub enum CredentialCommands {
     /// Before uploading, every registry account whose sealed object is missing
     /// or out of date is (re)sealed, so credentials minted, imported or
     /// refreshed since are included. Rotating OAuth accounts (refresh-token
-    /// based, e.g. an imported Claude/Codex login) are only re-sealed once
-    /// opted in — by `mint`/`add`/`import` on a device with a vault, or by
-    /// `--include-rotating` — because two machines refreshing one such token
-    /// can invalidate it.
+    /// based, e.g. an imported Claude/Codex/agy login) are only sealed once
+    /// opted in — by `mint`/`add` on a device with a vault, or by
+    /// `--include-rotating` (an imported rotating login always needs it) —
+    /// because two machines refreshing one such token can invalidate it.
     Push {
         /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s)
         /// URL); defaults to the same resolution `ah login` uses.
@@ -803,6 +803,7 @@ impl CredentialsArgs {
                         pass.as_deref(),
                         vault_passphrase,
                         &credentials_config,
+                        self.json,
                     )
                     .await
                 }
@@ -2219,6 +2220,7 @@ fn maybe_prompt_passphrase(
     Ok(Some(buf.trim_end().to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn add_account(
     agent: AgentKind,
     name: Option<String>,
@@ -2226,6 +2228,7 @@ async fn add_account(
     passphrase: Option<&str>,
     vault_passphrase: Option<String>,
     config: &CredentialsConfig,
+    json_output: bool,
 ) -> Result<()> {
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
@@ -2314,7 +2317,10 @@ async fn add_account(
         }
     };
 
-    print_add_output(&acquisition.account, &acquisition.credential_file, false);
+    // `add` seals whatever the kind: running a fresh login for Agent Harbor
+    // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
+    // (unlike `import`, which keeps a rotating login local). The account's
+    // `credential_kind` was recorded by `acquire_and_store`.
     let seal = vault_bridge::seal_after_store(
         config,
         &acquisition.account.name,
@@ -2323,7 +2329,42 @@ async fn add_account(
         passphrase,
     )
     .await;
-    eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+    let account = &acquisition.account;
+    if json_output {
+        let vault_object = match &seal {
+            vault_bridge::SealAfterStore::Sealed(id) => Some(id.clone()),
+            _ => None,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "added",
+                "account": account.name,
+                "agent": format!("{:?}", agent),
+                "encrypted": encrypted,
+                "credential_file": acquisition.credential_file.display().to_string(),
+                "credential_kind": account.credential_kind.map(|kind| kind.as_str()),
+                "vault_object": vault_object,
+            }))?
+        );
+    } else {
+        print_add_output(account, &acquisition.credential_file, false);
+        eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+    }
+    // A sealed rotating login is uploaded by the next plain `push`, which
+    // says nothing about it (its object is then unchanged), so warn here. The
+    // notice goes to stderr in both modes, so `--json` stdout stays a single
+    // JSON document.
+    if account.credential_kind.is_some() && matches!(seal, vault_bridge::SealAfterStore::Sealed(_))
+    {
+        eprintln!(
+            "  Note: {}",
+            vault_bridge::rotating_credential_warning(&vault_bridge::account_label(
+                &account.name,
+                &account.agent
+            ))
+        );
+    }
     Ok(())
 }
 
@@ -2468,11 +2509,13 @@ async fn import_account(
         }
         AgentKind::Agy | AgentKind::Antigravity => {
             let agent = AntiGravityAgent::new();
+            // The error lists every location checked (keyring entry and both
+            // token files) with the reason each was not used.
             let creds = agent.read_system_credentials().await.map_err(|e| {
                 anyhow::anyhow!(
                     "Failed to read AntiGravity credentials from system: {}\n\
-                     Hint: run `agy` once and sign in to populate \
-                     ~/.gemini/antigravity-cli/antigravity-oauth-token.",
+                     Hint: run `agy` once and sign in; agy keeps its login in the OS \
+                     keyring, or in a token file when the keyring is unavailable.",
                     e
                 )
             })?;
@@ -2485,6 +2528,11 @@ async fn import_account(
     account.encrypted = encrypted;
     account.status = AccountStatus::Active;
     account.last_used = Utc::now();
+    // Record a rotating login as executor-scoped; other payloads keep an
+    // unrecorded kind (see `recorded_login_kind`).
+    account.credential_kind =
+        crate::credentials::acquisition_service::recorded_login_kind(&agent_software, &credentials);
+    let executor_scoped = account.credential_kind.is_some();
 
     // Store in registry
     registry.add_account(account.clone()).await?;
@@ -2500,21 +2548,32 @@ async fn import_account(
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
 
-    // Seal the imported credential for sync when this device has a vault. An
-    // import is the user's explicit opt-in, so a rotating OAuth login imported
-    // here is included in later `push` reconciles.
-    let seal = vault_bridge::seal_after_store(
-        config,
-        &account.name,
-        &account.agent,
-        vault_passphrase,
-        passphrase,
-    )
-    .await;
+    // Seal the imported credential for sync when this device has a vault,
+    // unless it is executor-scoped (a rotating OAuth login). Sealing it here
+    // would opt it into every later `push` reconcile, which skips rotating
+    // accounts only while they have no vault object. Two machines refreshing
+    // one rotating token can invalidate it (refresh-token reuse detection), so
+    // it stays on this device until the user pushes it with
+    // `--include-rotating`.
+    let seal = if executor_scoped {
+        None
+    } else {
+        Some(
+            vault_bridge::seal_after_store(
+                config,
+                &account.name,
+                &account.agent,
+                vault_passphrase,
+                passphrase,
+            )
+            .await,
+        )
+    };
+    let label = vault_bridge::account_label(&account.name, &account.agent);
 
     if json_output {
         let vault_object = match &seal {
-            vault_bridge::SealAfterStore::Sealed(id) => Some(id.clone()),
+            Some(vault_bridge::SealAfterStore::Sealed(id)) => Some(id.clone()),
             _ => None,
         };
         println!(
@@ -2525,12 +2584,27 @@ async fn import_account(
                 "agent": format!("{:?}", agent),
                 "encrypted": encrypted,
                 "credential_file": credential_file.display().to_string(),
+                "credential_kind": account.credential_kind.map(|kind| kind.as_str()),
                 "vault_object": vault_object,
             }))?
         );
     } else {
         print_add_output(&account, &credential_file, true);
-        eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+        if let Some(seal) = &seal {
+            eprintln!("  {}", vault_bridge::seal_after_store_note(seal));
+        }
+    }
+    // The rotating notice goes to stderr in both modes, so `--json` stdout
+    // stays a single JSON document.
+    if seal.is_none() {
+        eprintln!(
+            "  Note: {}",
+            vault_bridge::rotating_credential_warning(&label)
+        );
+        eprintln!(
+            "  {}",
+            vault_bridge::rotating_import_kept_local_note(&label)
+        );
     }
 
     Ok(())

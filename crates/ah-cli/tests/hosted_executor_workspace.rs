@@ -1,0 +1,2330 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Hosted workspaces are served by the executor that holds them
+//! (`specs/Hosted-Tenant-Isolation.md` design rule 11, §"The server's own
+//! filesystem", Batch E1).
+//!
+//! Every test runs a served, real-hosted, BYO-gated server (forced-RLS
+//! PostgreSQL migrated by `ah-migrate`, the restricted request / maintenance /
+//! worker / gateway logins) for two organizations, each with its own executor
+//! connected over mTLS QUIC to an in-process executor gateway: the production
+//! access-point connection handler ([`handle_executor_connection`]) and the
+//! production command-dispatch pass ([`command_dispatch_worker::drain_once_concurrent`]).
+//! Each executor serves the pull-RPCs with the production
+//! [`InVmLocalServices`], whose hosted-workspace verb
+//! ([`ah_cli::server::executor_workspace`]) is what is under test.
+//!
+//! The two executors run in this process on one disk. Each is given a
+//! directory of its own that stands for its machine's filesystem: a workspace
+//! path the server names (`/e1/<run>/task`) is resolved below that directory,
+//! as it would be on that machine ([`MachineServices`]). So both organizations
+//! can name the SAME workspace path and still have two workspaces, exactly as
+//! two organizations' executors do. An agent run (`ExecuteAgent`) is recorded
+//! and held open, so every task's sessions are live while their state is read.
+//!
+//! What each test proves, for its route family:
+//!
+//! - it works against the workspace on the executor's disk;
+//! - the hosted server's own disk is never touched: the tenant-named path does
+//!   not exist on the server, and nothing the tests write reaches the server's
+//!   data directory;
+//! - another organization's resource answers exactly as a missing one;
+//! - organization B, naming the same workspace path as A, never reads A's
+//!   files;
+//! - an executor that is not connected answers `503 executor_unavailable`;
+//! - a path that escapes the workspace is refused on the executor.
+
+#![allow(clippy::too_many_lines)]
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ah_cli::agent::access_point::{
+    ExecutorConnectionContext, ExecutorRegistry, gateway_node_id, handle_executor_connection,
+};
+use ah_cli::agent::command_dispatch_worker;
+use ah_cli::server::executor_workspace::{
+    ExecutorWorkspaceState, IdentityMode, WorkspaceOpReply, WorkspaceOpRequest,
+    WorkspaceRootPolicy, serve,
+};
+use ah_cli::server::in_vm_local_services::InVmLocalServices;
+use ah_cli::server::pull_rpc_dispatcher::{
+    ExecuteAgentRequest, ExecutorEpochFence, LocalServices, serve_connection_fenced,
+};
+use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
+use ah_connectivity::install_default_crypto_provider;
+use ah_executor_control_proto::{
+    AgentExitPayload, BranchFilePayload, BranchFileWrittenPayload, PullRpcError, PullRpcRequest,
+    PullRpcResponse, SessionDiffPayload, WorkspaceOp, WorkspaceResult, WorkspaceScope,
+};
+use ah_identity_provider::PeerPolicy;
+use ah_local_db::{
+    AnyPool, CommandState, CommandStore, DEFAULT_CELL_ID, Database, EnqueueCommand,
+    ExecutorGatewayStore, PoolConfig, ServerNodeStore, shard_id_for,
+};
+use ah_migrate::{MigrationConfig, MigrationPhase, run_migration};
+use ah_platform_api::schema::PgNames;
+use ah_platform_api::test_support::{self, HostedFixture};
+use ah_rest_server::config::PlatformConfig;
+use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::executor_presence::{ExecutorPresenceRegistry, PresenceConfig};
+use ah_rest_server::executor_routing::StaticExecutorRouter;
+use ah_rest_server::git_invocation::NULL_DEVICE;
+use ah_rest_server::{DeploymentMode, Server, ServerConfig};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use quinn::{ClientConfig, Endpoint};
+use rcgen::{
+    BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
+};
+use reqwest::StatusCode;
+use rustls::RootCertStore;
+use rustls::SignatureScheme;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, DistinguishedName as RustlsDn, Error as RustlsError};
+use serde_json::{Value, json};
+use sqlx::any::{AnyPoolOptions, install_default_drivers};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// The directory on each executor's disk that stands for its daemon state
+/// (enrollment identity, SVID key): never served as a workspace.
+const DAEMON_STATE_DIR: &str = "daemon-state";
+const TRUST_DOMAIN: &str = "executors.agentharbor.test";
+const JWT_SECRET: &str = "hosted-executor-workspace-test-secret-long-enough-for-hmac";
+const JWT_ISSUER: &str = "https://platform.agentharbor.test";
+const JWT_AUDIENCE: &str = "agent-harbor-rest";
+const WORKER_PASSWORD: &str = "ah_e1_worker_pw";
+const GATEWAY_PASSWORD: &str = "ah_e1_gateway_pw";
+
+// ---------------------------------------------------------------------------
+// Logging (one log file per test; its path is printed only on failure)
+// ---------------------------------------------------------------------------
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/cli");
+        std::fs::create_dir_all(&directory).expect("create the test log directory");
+        let path = directory.join(format!(
+            "hosted-executor-workspace-{name}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        let file = File::create(&path).expect("create the test log");
+        Self { path, file }
+    }
+
+    fn record(&mut self, message: impl AsRef<str>) {
+        writeln!(self.file, "{}", message.as_ref()).expect("write the test log");
+        self.file.flush().expect("flush the test log");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({size} bytes)", self.path.display());
+        }
+    }
+}
+
+fn uniq() -> String {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    format!("{nanos}_{}", N.fetch_add(1, Ordering::Relaxed))
+}
+
+// ---------------------------------------------------------------------------
+// The executor CA, SVIDs and the mTLS QUIC configs
+// ---------------------------------------------------------------------------
+
+struct TestCa {
+    cert: Certificate,
+    key: KeyPair,
+}
+
+fn generate_test_ca() -> TestCa {
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, "AH E1 Workspace Test CA");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let key = KeyPair::generate().expect("CA key");
+    let cert = params.self_signed(&key).expect("self-sign CA");
+    TestCa { cert, key }
+}
+
+fn executor_spiffe_id(executor_id: &str) -> String {
+    format!("spiffe://{TRUST_DOMAIN}/ah/executor/{executor_id}")
+}
+
+struct Svid {
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    serial_hex: String,
+}
+
+fn issue_leaf(ca: &TestCa, spiffe_id: &str, dns_names: &[&str], client: bool) -> Svid {
+    let mut params =
+        CertificateParams::new(dns_names.iter().map(|d| d.to_string()).collect::<Vec<_>>())
+            .expect("leaf params");
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    params.extended_key_usages = vec![if client {
+        ExtendedKeyUsagePurpose::ClientAuth
+    } else {
+        ExtendedKeyUsagePurpose::ServerAuth
+    }];
+    params.subject_alt_names.push(SanType::URI(
+        spiffe_id.to_string().try_into().expect("SPIFFE URI SAN"),
+    ));
+    let mut serial = uuid::Uuid::new_v4().as_bytes().to_vec();
+    serial[0] = 0x10 | (serial[0] & 0x0f);
+    params.serial_number = Some(SerialNumber::from_slice(&serial));
+    let serial_hex = serial.iter().map(|byte| format!("{byte:02x}")).collect();
+    let key = KeyPair::generate().expect("leaf key");
+    let cert = params.signed_by(&key, &ca.cert, &ca.key).expect("sign leaf");
+    Svid {
+        cert_der: cert.der().to_vec(),
+        key_der: key.serialize_der(),
+        serial_hex,
+    }
+}
+
+#[derive(Debug)]
+struct ExecutorCertVerifier {
+    inner: Arc<dyn ClientCertVerifier>,
+    policy: PeerPolicy,
+}
+
+impl ClientCertVerifier for ExecutorCertVerifier {
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        true
+    }
+    fn root_hint_subjects(&self) -> &[RustlsDn] {
+        self.inner.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, RustlsError> {
+        self.inner.verify_client_cert(end_entity, intermediates, now)?;
+        self.policy
+            .validate_peer_cert(end_entity.as_ref())
+            .map_err(|err| RustlsError::General(err.to_string()))?;
+        Ok(ClientCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+fn gateway_server_config(ca: &TestCa) -> quinn::ServerConfig {
+    install_default_crypto_provider();
+    let server = issue_leaf(
+        ca,
+        &format!("spiffe://{TRUST_DOMAIN}/ah/access-point"),
+        &["localhost"],
+        false,
+    );
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("add CA to server roots");
+    let verifier = Arc::new(ExecutorCertVerifier {
+        inner: WebPkiClientVerifier::builder(Arc::new(roots)).build().expect("client verifier"),
+        policy: PeerPolicy::SanAllowlist {
+            allowed_dns: Vec::new(),
+            allowed_uris: vec![format!("spiffe://{TRUST_DOMAIN}/ah/executor/*")],
+        },
+    });
+    let mut crypto = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(server.cert_der)],
+            PrivateKeyDer::try_from(server.key_der).expect("server key"),
+        )
+        .expect("server TLS config");
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+    quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("QUIC server config"),
+    ))
+}
+
+fn executor_client_config(ca: &TestCa, svid: &Svid) -> ClientConfig {
+    install_default_crypto_provider();
+    let mut roots = RootCertStore::empty();
+    roots.add(ca.cert.der().clone()).expect("add CA to client roots");
+    let mut crypto = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![CertificateDer::from(svid.cert_der.clone())],
+            PrivateKeyDer::try_from(svid.key_der.clone()).expect("client key"),
+        )
+        .expect("client TLS config");
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+    ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("QUIC client config"),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// The executor's machine: the production in-VM services on a disk of its own
+// ---------------------------------------------------------------------------
+
+/// One recorded agent run.
+#[derive(Debug, Clone)]
+struct AgentRun {
+    session_id: String,
+    cwd: Option<String>,
+}
+
+/// The production [`InVmLocalServices`] on a directory that stands for this
+/// executor's machine: every workspace root the server names is resolved below
+/// `disk`, as that path would be on its own machine. An agent run is recorded
+/// and held open until the cell stops, so a task's sessions stay live.
+struct MachineServices {
+    inner: InVmLocalServices,
+    disk: PathBuf,
+    runs: Arc<Mutex<Vec<AgentRun>>>,
+}
+
+impl MachineServices {
+    fn on_disk(&self, root: &str) -> String {
+        if Path::new(root).starts_with(&self.disk) {
+            // Already a path on this machine (one the executor answered with,
+            // such as a fork it materialized).
+            return root.to_string();
+        }
+        self.disk
+            .join(root.trim_start_matches(['/', '\\']))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+#[async_trait::async_trait]
+impl LocalServices for MachineServices {
+    async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented(format!(
+            "diff of {session_id}"
+        )))
+    }
+
+    async fn read_branch_file(
+        &self,
+        _branch: &str,
+        _path: &str,
+    ) -> Result<BranchFilePayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("stub"))
+    }
+
+    async fn write_branch_file(
+        &self,
+        _branch: &str,
+        _path: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("stub"))
+    }
+
+    async fn execute_agent(
+        &self,
+        request: ExecuteAgentRequest<'_>,
+    ) -> Result<AgentExitPayload, PullRpcError> {
+        self.runs.lock().await.push(AgentRun {
+            session_id: request.session_id.unwrap_or_default().to_string(),
+            cwd: request.cwd.map(|cwd| self.on_disk(cwd)),
+        });
+        // The agent keeps running for the rest of the test.
+        std::future::pending::<()>().await;
+        unreachable!("a pending future never completes")
+    }
+
+    async fn workspace(
+        &self,
+        session_id: &str,
+        root: &str,
+        op: WorkspaceOp,
+    ) -> Result<WorkspaceResult, PullRpcError> {
+        self.inner.workspace(session_id, &self.on_disk(root), op).await
+    }
+}
+
+/// One organization: its owner (the bearer's subject), its active team, and
+/// its executor with the directory that is that executor's disk.
+struct Tenant {
+    label: &'static str,
+    org_id: String,
+    team_id: String,
+    executor_id: String,
+    bearer: String,
+    svid: Svid,
+    disk: tempfile::TempDir,
+    runs: Arc<Mutex<Vec<AgentRun>>>,
+}
+
+impl Tenant {
+    /// `path` (a workspace path the server names) on this executor's disk.
+    fn on_disk(&self, path: &str) -> PathBuf {
+        self.disk.path().join(path.trim_start_matches(['/', '\\']))
+    }
+}
+
+/// A connected executor: its QUIC connection and what serves it.
+struct ExecutorLink {
+    connection: quinn::Connection,
+    _endpoint: Endpoint,
+    _serving: tokio::task::JoinHandle<()>,
+}
+
+/// Who a request is sent as.
+enum Auth<'a> {
+    /// The tenant's user, with `X-AH-Tenant` / `X-AH-Team`.
+    Member(&'a Tenant),
+    /// A task-scoped SDK token.
+    Sdk(&'a str),
+}
+
+struct Response {
+    status: StatusCode,
+    body: Value,
+    text: String,
+    headers: reqwest::header::HeaderMap,
+}
+
+fn bearer(user_id: &str, email: &str, org_id: &str) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let claims = json!({
+        "sub": user_id,
+        "email": email,
+        "org_id": org_id,
+        "tenant_id": null,
+        "role": null,
+        "iss": JWT_ISSUER,
+        "aud": JWT_AUDIENCE,
+        "exp": now + 3_600,
+        "iat": now,
+    });
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(JWT_SECRET.as_bytes()),
+    )
+    .expect("sign a test access token");
+    format!("Bearer {token}")
+}
+
+fn postgres_url() -> String {
+    let url = std::env::var("DATABASE_URL").unwrap_or_default();
+    assert!(
+        url.starts_with("postgres:") || url.starts_with("postgresql:"),
+        "DATABASE_URL must name the real ephemeral PostgreSQL \
+         (scripts/with-ephemeral-postgres.sh); refusing a vacuous pass"
+    );
+    url
+}
+
+fn url_with_database(admin_url: &str, dbname: &str) -> String {
+    let (scheme, rest) = admin_url.split_once("://").expect("url has a scheme");
+    let (authority_and_path, query) = match rest.split_once('?') {
+        Some((head, query)) => (head, Some(query)),
+        None => (rest, None),
+    };
+    let authority = authority_and_path
+        .rsplit_once('/')
+        .map(|(authority, _)| authority)
+        .unwrap_or(authority_and_path);
+    match query {
+        Some(query) => format!("{scheme}://{authority}/{dbname}?{query}"),
+        None => format!("{scheme}://{authority}/{dbname}"),
+    }
+}
+
+fn url_with_login(url: &str, role: &str, password: &str) -> String {
+    let (scheme, rest) = url.split_once("://").expect("url has a scheme");
+    let host_and_db = rest.split_once('@').map_or(rest, |(_, tail)| tail);
+    format!("{scheme}://{role}:{password}@{host_and_db}")
+}
+
+async fn any_pool(url: &str) -> AnyPool {
+    install_default_drivers();
+    AnyPoolOptions::new()
+        .max_connections(5)
+        .connect(url)
+        .await
+        .unwrap_or_else(|error| panic!("connect to {url}: {error}"))
+}
+
+/// A served real-hosted BYO deployment, its gateway, and two organizations
+/// with one connected executor each.
+struct Cell {
+    log: std::sync::Mutex<TestLog>,
+    admin: AnyPool,
+    names: PgNames,
+    fixture: HostedFixture,
+    gateway_db: Arc<Database>,
+    ca: TestCa,
+    gateway_addr: std::net::SocketAddr,
+    presence: Arc<ExecutorPresenceRegistry>,
+    a: Tenant,
+    b: Tenant,
+    links: Mutex<HashMap<&'static str, ExecutorLink>>,
+    /// The delivery worker's login, which enqueues the raw commands.
+    worker_url: String,
+    base: String,
+    sdk_tokens: Arc<ah_rest_server::sdk_auth::SdkTokenIssuer>,
+    client: reqwest::Client,
+    /// The hosted server's own data directory (`recordings_dir`), which every
+    /// test proves stays free of tenant content.
+    server_dir: tempfile::TempDir,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    server: Option<tokio::task::JoinHandle<Result<(), ah_rest_server::error::ServerError>>>,
+    background: Vec<tokio::task::AbortHandle>,
+    _ca_files: tempfile::TempDir,
+}
+
+impl Cell {
+    async fn new(name: &str) -> Self {
+        let log = TestLog::new(name);
+        let ca = generate_test_ca();
+        let admin_url = postgres_url();
+        let dbname = format!("e1ws_{}", uniq());
+        let admin_server = any_pool(&admin_url).await;
+        sqlx::raw_sql(&format!("CREATE DATABASE {dbname}"))
+            .execute(&admin_server)
+            .await
+            .expect("create the fixture database");
+        admin_server.close().await;
+        let url = url_with_database(&admin_url, &dbname);
+        let mut names = PgNames::with_suffix(&uniq());
+        names.schema = "public".to_string();
+        let log_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-logs/cli");
+        let fixture = HostedFixture::with_database(&log_dir, &admin_url, &dbname, &names);
+        run_migration(MigrationConfig {
+            migration_database_url: url.clone(),
+            org_context_key: test_support::org_context_key_for_tests(),
+            hosted_migrator: test_support::hosted_migrator_for_tests(),
+            phase: MigrationPhase::FullCurrent,
+            platform_names: Some(names.clone()),
+        })
+        .await
+        .expect("migrate and converge the hosted catalog");
+        let admin = any_pool(&url).await;
+        let request_url = test_support::prepare_request_login(&admin, &url, &names).await;
+        let maintenance_url = test_support::prepare_maintenance_login(&admin, &url, &names).await;
+        let worker_role = ah_local_db::hosted_session_delivery_worker_role(&names.worker)
+            .expect("delivery worker role");
+        let gateway_role =
+            ah_local_db::hosted_executor_gateway_role(&names.worker).expect("gateway role");
+        sqlx::raw_sql(&format!(
+            "ALTER ROLE {worker_role} LOGIN PASSWORD '{WORKER_PASSWORD}'; \
+             ALTER ROLE {worker_role} SET search_path = public; \
+             ALTER ROLE {gateway_role} PASSWORD '{GATEWAY_PASSWORD}'; \
+             ALTER ROLE {gateway_role} SET search_path = public;"
+        ))
+        .execute(&admin)
+        .await
+        .expect("give the restricted logins credentials");
+        let worker_url = url_with_login(&url, &worker_role, WORKER_PASSWORD);
+        let raw_worker_url = worker_url.clone();
+        let gateway_db = Arc::new(
+            Database::connect_existing_postgres(
+                &url_with_login(&url, &gateway_role, GATEWAY_PASSWORD),
+                &PoolConfig::default(),
+            )
+            .await
+            .expect("connect as the executor-gateway login"),
+        );
+        ah_local_db::verify_executor_gateway_database(&gateway_db)
+            .await
+            .expect("the gateway login passes the gateway's startup probe");
+
+        let a = Self::seed_tenant(&admin, &ca, "a").await;
+        let b = Self::seed_tenant(&admin, &ca, "b").await;
+
+        // The gateway: the production connection handler behind one endpoint,
+        // and the production concurrent dispatch pass.
+        let endpoint = Endpoint::server(gateway_server_config(&ca), "127.0.0.1:0".parse().unwrap())
+            .expect("bind the gateway endpoint");
+        let gateway_addr = endpoint.local_addr().expect("gateway address");
+        ServerNodeStore::new(gateway_db.pool())
+            .register(
+                &gateway_node_id(),
+                env!("CARGO_PKG_VERSION"),
+                &gateway_addr.to_string(),
+            )
+            .await
+            .expect("register the gateway node");
+        let presence = Arc::new(ExecutorPresenceRegistry::new(PresenceConfig::production()));
+        let mut background = Vec::new();
+        {
+            let context = ExecutorConnectionContext {
+                registry: ExecutorRegistry::new(),
+                presence: Some(presence.clone()),
+                expected_tenant_id: "unused-on-postgres".to_string(),
+                database: Some(gateway_db.clone()),
+                executor_router: Some(Arc::new(StaticExecutorRouter::new())),
+                host_registry: None,
+                credential_key: None,
+                recording_upload_tokens: None,
+            };
+            background.push(
+                tokio::spawn(async move {
+                    while let Some(incoming) = endpoint.accept().await {
+                        let Ok(connection) = incoming.await else {
+                            continue;
+                        };
+                        let context = context.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_executor_connection(connection, context).await;
+                        });
+                    }
+                })
+                .abort_handle(),
+            );
+            let pool = gateway_db.pool().clone();
+            let presence = presence.clone();
+            background.push(
+                tokio::spawn(async move {
+                    loop {
+                        command_dispatch_worker::drain_once_concurrent(
+                            &pool,
+                            &presence,
+                            &gateway_node_id(),
+                            None,
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                })
+                .abort_handle(),
+            );
+        }
+
+        // The served hosted server.
+        let ca_files = tempfile::tempdir().expect("CA files");
+        let ca_cert = ca_files.path().join("executor-ca.pem");
+        let ca_key = ca_files.path().join("executor-ca-key.pem");
+        std::fs::write(&ca_cert, ca.cert.pem()).expect("write the executor CA");
+        std::fs::write(&ca_key, ca.key.serialize_pem()).expect("write the executor CA key");
+        let server_dir = tempfile::tempdir().expect("the server's data directory");
+        let config = ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: request_url.clone(),
+            deployment_mode: DeploymentMode::MultiTenant,
+            jwt_secret: Some(JWT_SECRET.to_string()),
+            jwt_issuers: Some(vec![JWT_ISSUER.to_string()]),
+            jwt_audiences: Some(vec![JWT_AUDIENCE.to_string()]),
+            recordings_dir: Some(server_dir.path().to_path_buf()),
+            platform: PlatformConfig {
+                enabled: true,
+                local_identity_fixtures_enabled: false,
+                billing_service_url: None,
+                serving_database_url: Some(request_url),
+                worker_database_url: Some(worker_url),
+                maintenance_database_url: Some(maintenance_url),
+                org_context_signer: Some(test_support::org_context_signer_for_tests()),
+                sso_secrets_kek: Some((vec![0x11u8; 32], "e1-test-kek".to_string())),
+                canonical_origin: None,
+                front_door_origin_hosts: Vec::new(),
+                marketing_root: None,
+                executor_svid_ca_cert_path: Some(ca_cert),
+                executor_svid_ca_key_path: Some(ca_key),
+                executor_trust_domain: Some(TRUST_DOMAIN.to_string()),
+                executor_gateway_url: Some("https://gateway.agentharbor.test".to_string()),
+                byo_executor_enabled: true,
+                managed_executor_enabled: false,
+                self_enroll_mints_per_minute: None,
+                sdk_token_key: ah_rest_server::sdk_auth::SdkTokenKey::from_bytes(&[0x5du8; 32]),
+                executor_credential_key: ah_local_db::ExecutorCredentialKey::from_bytes(
+                    &[0x6eu8; 32],
+                ),
+            },
+            hosted_pg_names: Some(names.clone()),
+            ..Default::default()
+        };
+        let dependencies = Box::pin(DefaultServerDependencies::new(config.clone()))
+            .await
+            .expect("hosted dependencies");
+        let (state, server_background) = dependencies.into_state_with_abort_handles();
+        background.extend(server_background);
+        let sdk_tokens = Arc::clone(&state.sdk_tokens);
+        let server = Box::pin(Server::with_state(config, state))
+            .await
+            .expect("the production hosted server accepts the restricted principals");
+        let bound = server.bind().await.expect("bind the hosted server");
+        let base = format!("http://{}", bound.local_addr());
+        let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            bound
+                .serve_with_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("HTTP client");
+
+        let cell = Self {
+            log: std::sync::Mutex::new(log),
+            admin,
+            names,
+            fixture,
+            gateway_db,
+            ca,
+            gateway_addr,
+            presence,
+            a,
+            b,
+            links: Mutex::new(HashMap::new()),
+            worker_url: raw_worker_url,
+            base,
+            sdk_tokens,
+            client,
+            server_dir,
+            shutdown: Some(shutdown),
+            server: Some(handle),
+            background,
+            _ca_files: ca_files,
+        };
+        cell.record(format!(
+            "org a={} executor={} | org b={} executor={}",
+            cell.a.org_id, cell.a.executor_id, cell.b.org_id, cell.b.executor_id
+        ));
+        cell.connect(&cell.a).await;
+        cell.connect(&cell.b).await;
+        cell
+    }
+
+    async fn seed_tenant(admin: &AnyPool, ca: &TestCa, label: &'static str) -> Tenant {
+        let email = format!("e1-{label}-{}@example.test", uniq());
+        let user_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO users (id, email, name, email_verified) VALUES ($1, $2, 'E1 user', 1)",
+        )
+        .bind(&user_id)
+        .bind(&email)
+        .execute(admin)
+        .await
+        .expect("seed a user");
+        let org_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status, plan) \
+             VALUES ($1::uuid, 'E1 Org', $2, 'active', 'team')",
+        )
+        .bind(&org_id)
+        .bind(format!("e1-{label}-{}", uniq()))
+        .execute(admin)
+        .await
+        .expect("seed an organization");
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ($1, $2::uuid, $3, 'owner')",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&org_id)
+        .bind(&user_id)
+        .execute(admin)
+        .await
+        .expect("make the user the organization's owner");
+        let team_id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) \
+             VALUES ($1, $2::uuid, 'E1 team', $3, 'active')",
+        )
+        .bind(&team_id)
+        .bind(&org_id)
+        .bind(format!("e1-{label}-team-{}", uniq()))
+        .execute(admin)
+        .await
+        .expect("seed a team");
+        sqlx::query(
+            "INSERT INTO team_members (id, team_id, org_id, user_id, role, status) \
+             VALUES ($1, $2, $3::uuid, $4, 'member', 'active')",
+        )
+        .bind(format!("membership-{}", uniq()))
+        .bind(&team_id)
+        .bind(&org_id)
+        .bind(&user_id)
+        .execute(admin)
+        .await
+        .expect("make the user a team member");
+        let executor_id = format!("e1-{label}-executor-{}", uniq());
+        let svid = issue_leaf(ca, &executor_spiffe_id(&executor_id), &[], true);
+        let now = chrono::Utc::now().timestamp();
+        ah_local_db::IssuedSvidStore::new(admin)
+            .record_issued(&ah_local_db::IssuedSvidRow {
+                serial_hex: svid.serial_hex.clone(),
+                tenant: org_id.clone(),
+                team_id: Some(team_id.clone()),
+                owner_user_id: None,
+                project: None,
+                vm_id: executor_id.clone(),
+                spiffe_id: executor_spiffe_id(&executor_id),
+                issued_at: now - 1,
+                expires_at: now + 3_600,
+                revoked_at: None,
+            })
+            .await
+            .expect("record the executor's SVID");
+        Tenant {
+            label,
+            bearer: bearer(&user_id, &email, &org_id),
+            org_id,
+            team_id,
+            executor_id,
+            svid,
+            disk: tempfile::tempdir().expect("the executor's disk"),
+            runs: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn record(&self, message: impl AsRef<str>) {
+        self.log.lock().unwrap_or_else(|poison| poison.into_inner()).record(message);
+    }
+
+    /// Connect `tenant`'s executor to the gateway and wait until its lease is
+    /// live, so placement and the workspace verb can reach it.
+    async fn connect(&self, tenant: &Tenant) {
+        let mut endpoint =
+            Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        endpoint.set_default_client_config(executor_client_config(&self.ca, &tenant.svid));
+        let connection = endpoint
+            .connect(self.gateway_addr, "localhost")
+            .expect("start the QUIC handshake")
+            .await
+            .expect("complete the mTLS handshake");
+        let (mut send, mut recv) = connection.open_bi().await.expect("open the control stream");
+        let hello = Hello::new(
+            &tenant.executor_id,
+            AuthzContext::new(tenant.org_id.clone()),
+        );
+        send.write_all(&serde_json::to_vec(&ControlMessage::Hello(hello)).unwrap())
+            .await
+            .expect("send Hello");
+        send.finish().expect("finish the Hello stream");
+        let ack = timeout(STEP_TIMEOUT, recv.read_to_end(1024 * 1024))
+            .await
+            .expect("HelloAck in time")
+            .expect("read HelloAck");
+        match serde_json::from_slice::<ControlMessage>(&ack).expect("decode HelloAck") {
+            ControlMessage::HelloAck(ack) if ack.authorized => {}
+            other => panic!("the {} executor was not admitted: {other:?}", tenant.label),
+        }
+        // The executor serves workspaces anywhere on its disk except its own
+        // directories: its snapshot store and its daemon state.
+        let disk = dunce::canonicalize(tenant.disk.path()).expect("canonical disk");
+        let policy = WorkspaceRootPolicy::new([disk.clone()], [disk.join(DAEMON_STATE_DIR)]);
+        let services: Arc<dyn LocalServices> = Arc::new(MachineServices {
+            inner: InVmLocalServices::new().with_workspace_state(Arc::new(
+                ExecutorWorkspaceState::new(policy)
+                    .with_snapshot_root(disk.join(".executor-snapshots")),
+            )),
+            disk,
+            runs: tenant.runs.clone(),
+        });
+        let fence_db = Database::open_in_memory().await.expect("executor-local epoch store");
+        let fence = ExecutorEpochFence::new(fence_db.pool().clone());
+        let serving_connection = connection.clone();
+        let serving = tokio::spawn(async move {
+            let _keep = fence_db;
+            serve_connection_fenced(serving_connection, services, fence).await;
+        });
+        self.links.lock().await.insert(
+            tenant.label,
+            ExecutorLink {
+                connection,
+                _endpoint: endpoint,
+                _serving: serving,
+            },
+        );
+        self.wait_lease(tenant, true).await;
+        self.record(format!("executor {} connected", tenant.label));
+    }
+
+    /// Disconnect `tenant`'s executor and wait until its lease is released.
+    async fn disconnect(&self, tenant: &Tenant) {
+        if let Some(link) = self.links.lock().await.remove(tenant.label) {
+            link.connection.close(0u32.into(), b"test disconnect");
+        }
+        self.wait_lease(tenant, false).await;
+        self.record(format!("executor {} disconnected", tenant.label));
+    }
+
+    async fn wait_lease(&self, tenant: &Tenant, live: bool) {
+        timeout(STEP_TIMEOUT, async {
+            loop {
+                let active = ExecutorGatewayStore::new(&self.admin)
+                    .active_for_tenant(
+                        DEFAULT_CELL_ID,
+                        &tenant.org_id,
+                        chrono::Utc::now().timestamp(),
+                        Some(&tenant.executor_id),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if active == live {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the {} executor's lease never became live={live}",
+                tenant.label
+            )
+        });
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        auth: Auth<'_>,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> Response {
+        let mut request = self
+            .client
+            .request(method.clone(), format!("{}{path}", self.base))
+            .header("host", "agent-harbor.com");
+        request = match auth {
+            Auth::Member(tenant) => request
+                .header(reqwest::header::AUTHORIZATION, &tenant.bearer)
+                .header("X-AH-Tenant", &tenant.org_id)
+                .header("X-AH-Team", &tenant.team_id),
+            Auth::Sdk(token) => request.header(
+                reqwest::header::AUTHORIZATION,
+                format!("AhSdkToken {token}"),
+            ),
+        };
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = timeout(STEP_TIMEOUT, request.send())
+            .await
+            .unwrap_or_else(|_| panic!("{method} {path} did not answer in time"))
+            .expect("send the hosted request");
+        let status = response.status();
+        let headers = response.headers().clone();
+        let text = response.text().await.expect("read the hosted response");
+        self.record(format!("{method} {path} -> {status} {text}"));
+        let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Response {
+            status,
+            body,
+            text,
+            headers,
+        }
+    }
+
+    async fn get(&self, path: &str, auth: Auth<'_>) -> Response {
+        self.send(reqwest::Method::GET, path, auth, None, &[]).await
+    }
+
+    async fn post(&self, path: &str, auth: Auth<'_>, body: Value) -> Response {
+        self.send(reqwest::Method::POST, path, auth, Some(body), &[]).await
+    }
+
+    async fn put(&self, path: &str, auth: Auth<'_>, body: Value) -> Response {
+        self.send(
+            reqwest::Method::PUT,
+            path,
+            auth,
+            Some(body),
+            &[("If-Match", "*")],
+        )
+        .await
+    }
+
+    fn sdk_token(&self, tenant: &Tenant, task_id: &str) -> String {
+        self.sdk_tokens
+            .mint_manager_token_for_tenant(task_id, Some(&tenant.org_id))
+            .expect("mint a task-scoped SDK token")
+    }
+
+    /// `POST /api/v1/tasks` for a native task pinned to `tenant`'s executor in
+    /// `workspace_path` on it; waits until the executor runs its session.
+    async fn create_task(
+        &self,
+        tenant: &Tenant,
+        workspace_path: &str,
+        extra: Value,
+    ) -> (String, String) {
+        let mut body = json!({
+            "prompt": "e1 hosted workspace task",
+            "repo": {"mode": "none"},
+            "runtime": {"type": "local"},
+            "workspace_path": workspace_path,
+            "working_copy_mode": "in_place",
+            "output": {"format": "text", "flavor": "native"},
+            "agents": [{
+                "agent": {"software": "Codex", "version": "latest"},
+                "model": "e1-model",
+                "count": 1,
+                "settings": {}
+            }],
+            "taskExecutor": {"engine": "native"},
+            "labels": {"agentHarbor.executorId": tenant.executor_id}
+        });
+        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                body.insert(key.clone(), value.clone());
+            }
+        }
+        let response = self.post("/api/v1/tasks", Auth::Member(tenant), body).await;
+        assert_eq!(
+            response.status,
+            StatusCode::CREATED,
+            "create the hosted task: {}",
+            response.text
+        );
+        let task_id = response.body["task_id"].as_str().expect("task id").to_string();
+        let session_id =
+            response.body["session_ids"][0].as_str().expect("root session").to_string();
+        self.wait_run(tenant, &session_id).await;
+        (task_id, session_id)
+    }
+
+    /// Wait until `tenant`'s executor runs `session_id`, and return the run.
+    async fn wait_run(&self, tenant: &Tenant, session_id: &str) -> AgentRun {
+        timeout(STEP_TIMEOUT, async {
+            loop {
+                if let Some(run) = tenant
+                    .runs
+                    .lock()
+                    .await
+                    .iter()
+                    .find(|run| run.session_id == session_id)
+                    .cloned()
+                {
+                    return run;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the {} executor never ran session {session_id}",
+                tenant.label
+            )
+        })
+    }
+
+    /// Whether any session ran on `tenant`'s executor.
+    async fn ran(&self, tenant: &Tenant, session_id: &str) -> bool {
+        tenant.runs.lock().await.iter().any(|run| run.session_id == session_id)
+    }
+
+    /// The executor that holds `session_id`'s placement.
+    async fn placement(&self, session_id: &str) -> Option<String> {
+        sqlx::query_scalar(
+            "SELECT executor_id FROM public.hosted_executor_assignments WHERE session_id = $1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.admin)
+        .await
+        .expect("read a placement")
+    }
+
+    /// Send one raw workspace request to `tenant`'s executor through the
+    /// durable command queue, as the hosted server does, and return its
+    /// result. Used to prove the EXECUTOR refuses what the server would never
+    /// send.
+    async fn raw_workspace(
+        &self,
+        tenant: &Tenant,
+        session_id: &str,
+        root: &str,
+        op: WorkspaceOp,
+    ) -> Result<WorkspaceResult, (String, String)> {
+        let command_id = uuid::Uuid::new_v4().to_string();
+        let request = PullRpcRequest::Workspace {
+            session_id: session_id.to_string(),
+            root: root.to_string(),
+            op,
+        };
+        let idempotent = request.is_idempotent();
+        let worker = any_pool(&self.worker_url).await;
+        CommandStore::new(&worker)
+            .enqueue(&EnqueueCommand {
+                command_id: command_id.clone(),
+                executor_id: tenant.executor_id.clone(),
+                cell_id: DEFAULT_CELL_ID.to_string(),
+                shard_id: shard_id_for(&tenant.org_id, "session", session_id),
+                org_id: tenant.org_id.clone(),
+                shard_epoch: 1,
+                verb: "workspace".to_string(),
+                payload: Some(json!({ "request": request }).to_string()),
+                idempotent,
+                priority: 0,
+                expires_in_secs: Some(120),
+            })
+            .await
+            .expect("enqueue a raw workspace command");
+        let store = CommandStore::new(&worker);
+        let outcome = timeout(STEP_TIMEOUT, async {
+            loop {
+                match store.state_of(&command_id).await.expect("command state") {
+                    Some(CommandState::Succeeded) => {
+                        let result = store.result_of(&command_id).await.unwrap().unwrap();
+                        return match serde_json::from_str::<PullRpcResponse>(&result).unwrap() {
+                            PullRpcResponse::Workspace { result } => Ok(result),
+                            PullRpcResponse::Error(error) => Err((error.code, error.message)),
+                            other => Err(("unexpected".to_string(), format!("{other:?}"))),
+                        };
+                    }
+                    Some(state) if state.is_terminal() => {
+                        let detail =
+                            store.result_of(&command_id).await.ok().flatten().unwrap_or_default();
+                        let parsed: Value = serde_json::from_str(&detail).unwrap_or(Value::Null);
+                        return Err((
+                            parsed["error"].as_str().unwrap_or(state.as_str()).to_string(),
+                            parsed["message"].as_str().unwrap_or(&detail).to_string(),
+                        ));
+                    }
+                    _ => tokio::time::sleep(Duration::from_millis(25)).await,
+                }
+            }
+        })
+        .await
+        .expect("the raw workspace command finishes");
+        worker.close().await;
+        self.record(format!("raw workspace {command_id} -> {outcome:?}"));
+        outcome
+    }
+
+    /// Assert the hosted server's own disk holds nothing of the tenants': the
+    /// workspace paths the tenants named do not exist on it, and no file in the
+    /// server's data directory carries `marker`.
+    fn assert_server_disk_untouched(&self, workspace_paths: &[&str], marker: &str) {
+        for path in workspace_paths {
+            assert!(
+                !Path::new(path).exists(),
+                "the hosted server created the tenant-named path {path} on its own disk"
+            );
+        }
+        let mut stack = vec![self.server_dir.path().to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    assert!(
+                        !String::from_utf8_lossy(&bytes).contains(marker),
+                        "the hosted server stored tenant content at {}",
+                        path.display()
+                    );
+                }
+            }
+        }
+        let snapshots = self.server_dir.path().join("agentharborfs-snapshots").join("stores");
+        let stores = std::fs::read_dir(&snapshots).map(|entries| entries.count()).unwrap_or(0);
+        assert_eq!(
+            stores, 0,
+            "the hosted server snapshotted a workspace itself"
+        );
+    }
+
+    async fn finish(mut self) {
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+        if let Some(server) = self.server.take() {
+            let _ = timeout(STEP_TIMEOUT, server).await;
+        }
+        for link in self.links.lock().await.drain() {
+            link.1.connection.close(0u32.into(), b"test done");
+        }
+        for handle in self.background.drain(..) {
+            handle.abort();
+        }
+        let _ = &self.presence;
+        self.gateway_db.pool().close().await;
+        sqlx::raw_sql(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE; DROP SCHEMA IF EXISTS {} CASCADE;",
+            self.names.schema, self.names.sec_schema
+        ))
+        .execute(&self.admin)
+        .await
+        .expect("drop the fixture schemas");
+        self.admin.close().await;
+        self.fixture.release().await;
+    }
+}
+
+/// A workspace path unique to one test run, which both organizations name.
+fn shared_workspace_path(name: &str) -> String {
+    format!("/e1-ws-{}/{name}", uniq())
+}
+
+fn assert_executor_unavailable(response: &Response, what: &str) {
+    assert_eq!(
+        response.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{what}: {}",
+        response.text
+    );
+    assert_eq!(
+        response.body["code"], "executor_unavailable",
+        "{what}: {}",
+        response.text
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Task state: loop state, memory, milestone append, context files
+// ---------------------------------------------------------------------------
+
+/// A hosted task's `.ah/` state is read and written in the task's workspace on
+/// its executor: the SDK loop state, memory (write, append, read, search), the
+/// milestone append, the context files (registered at creation, listed,
+/// read, written, appended) and a thinking report's persistence path through
+/// them. Organization B names the same workspace path and reads none of it;
+/// B's credentials on A's task answer exactly as a missing task; with A's
+/// executor disconnected every route answers `503 executor_unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_task_state_is_served_from_the_tasks_executor() {
+    let cell = Cell::new("task-state").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("task");
+    // A milestone file in A's workspace, which the milestone append extends.
+    let a_workspace = a.on_disk(&workspace);
+    std::fs::create_dir_all(&a_workspace).expect("A's workspace on its executor");
+    std::fs::write(
+        a_workspace.join("plan.milestones.org"),
+        "* Plan\n** M1: first\n   - [ ] do it\n",
+    )
+    .expect("a milestone file");
+    std::fs::create_dir_all(b.on_disk(&workspace)).expect("B's workspace on its executor");
+    let backlog = format!("{workspace}/.ah/backlog.md");
+    let (task_a, _) = cell
+        .create_task(
+            a,
+            &workspace,
+            json!({"taskContextFiles": [{
+                "name": "backlog",
+                "path": backlog,
+                "purpose": "the curated backlog",
+                "editable": true,
+                "appendOnly": false
+            }]}),
+        )
+        .await;
+    let (task_b, _) = cell.create_task(b, &workspace, json!({})).await;
+    let sdk_a = cell.sdk_token(a, &task_a);
+    let sdk_b = cell.sdk_token(b, &task_b);
+
+    // Loop state: written, read back, compare-and-set by ETag.
+    let written = cell
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/v1/tasks/{task_a}/loop-state"),
+            Auth::Sdk(&sdk_a),
+            Some(json!({"phase": "e1-secret-loop-phase", "iteration": 3})),
+            &[("If-Match", "*")],
+        )
+        .await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.text);
+    let etag = written.body["etag"].as_str().expect("loop-state etag").to_string();
+    let on_disk: Value = serde_json::from_slice(
+        &std::fs::read(a_workspace.join(".ah/loop-state/loop-state.json"))
+            .expect("the loop state is on A's executor"),
+    )
+    .unwrap();
+    assert_eq!(on_disk["phase"], "e1-secret-loop-phase");
+    let read = cell
+        .get(
+            &format!("/api/v1/tasks/{task_a}/loop-state"),
+            Auth::Sdk(&sdk_a),
+        )
+        .await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert_eq!(read.body["stateJson"]["iteration"], 3, "{}", read.text);
+    let stale = cell
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/v1/tasks/{task_a}/loop-state"),
+            Auth::Sdk(&sdk_a),
+            Some(json!({"phase": "lost update"})),
+            &[("If-Match", "\"not-the-current-etag\"")],
+        )
+        .await;
+    assert_eq!(
+        stale.status,
+        StatusCode::PRECONDITION_FAILED,
+        "{}",
+        stale.text
+    );
+    let current = cell
+        .send(
+            reqwest::Method::PUT,
+            &format!("/api/v1/tasks/{task_a}/loop-state"),
+            Auth::Sdk(&sdk_a),
+            Some(json!({"phase": "e1-secret-loop-phase", "iteration": 4})),
+            &[("If-Match", etag.as_str())],
+        )
+        .await;
+    assert_eq!(current.status, StatusCode::OK, "{}", current.text);
+
+    // Memory: write, append, read, search, on A's executor.
+    let memory = format!("/api/v1/tasks/{task_a}/memory/notes.md");
+    let wrote = cell
+        .put(
+            &memory,
+            Auth::Sdk(&sdk_a),
+            json!({"content": "e1-secret-memory\n"}),
+        )
+        .await;
+    assert_eq!(wrote.status, StatusCode::OK, "{}", wrote.text);
+    let appended = cell
+        .post(
+            &format!("{memory}/append"),
+            Auth::Sdk(&sdk_a),
+            json!({"entry": "second line\n"}),
+        )
+        .await;
+    assert_eq!(appended.status, StatusCode::OK, "{}", appended.text);
+    assert_eq!(
+        std::fs::read_to_string(a_workspace.join(".ah/memory/notes.md")).unwrap(),
+        "e1-secret-memory\nsecond line\n"
+    );
+    let read = cell.get(&memory, Auth::Sdk(&sdk_a)).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert_eq!(read.body["content"], "e1-secret-memory\nsecond line\n");
+    let found = cell
+        .post(
+            &format!("/api/v1/tasks/{task_a}/memory/search"),
+            Auth::Sdk(&sdk_a),
+            json!({"query": "SECOND"}),
+        )
+        .await;
+    assert_eq!(found.status, StatusCode::OK, "{}", found.text);
+    assert_eq!(
+        found.body["results"][0]["filename"], "notes.md",
+        "{}",
+        found.text
+    );
+
+    // The milestone append rewrites the milestone file on A's executor.
+    let milestone = cell
+        .post(
+            &format!("/api/v1/tasks/{task_a}/milestones/append"),
+            Auth::Sdk(&sdk_a),
+            json!({"milestoneId": "M1", "type": "manager_note", "payload": {"note": "e1"}}),
+        )
+        .await;
+    assert_eq!(milestone.status, StatusCode::OK, "{}", milestone.text);
+    assert_eq!(
+        milestone.body["file"], "plan.milestones.org",
+        "{}",
+        milestone.text
+    );
+    let plan = std::fs::read_to_string(a_workspace.join("plan.milestones.org")).unwrap();
+    assert!(plan.contains("*** SDK Entry"), "{plan}");
+
+    // Context files: the registered backlog and an auto-discovered file.
+    std::fs::write(a_workspace.join(".ah/observations.md"), "seen\n").unwrap();
+    let listed = cell
+        .get(
+            &format!("/api/v1/tasks/{task_a}/context-files"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.text);
+    let names: Vec<&str> = listed.body["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .filter_map(|file| file["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"backlog") && names.contains(&"observations"),
+        "{names:?}"
+    );
+    let put = cell
+        .client
+        .put(format!(
+            "{}/api/v1/tasks/{task_a}/context-files/backlog",
+            cell.base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(reqwest::header::AUTHORIZATION, &a.bearer)
+        .header("X-AH-Tenant", &a.org_id)
+        .header("X-AH-Team", &a.team_id)
+        .body("1. e1-secret-backlog\n")
+        .send()
+        .await
+        .expect("PUT the backlog");
+    assert_eq!(put.status(), StatusCode::OK);
+    let appended = cell
+        .post(
+            &format!("/api/v1/tasks/{task_a}/context-files/backlog/append"),
+            Auth::Member(a),
+            json!({"text": "2. appended\n"}),
+        )
+        .await;
+    assert_eq!(appended.status, StatusCode::OK, "{}", appended.text);
+    assert_eq!(
+        std::fs::read_to_string(a_workspace.join(".ah/backlog.md")).unwrap(),
+        "1. e1-secret-backlog\n2. appended\n"
+    );
+    let got = cell
+        .get(
+            &format!("/api/v1/tasks/{task_a}/context-files/backlog"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text);
+    assert_eq!(got.text, "1. e1-secret-backlog\n2. appended\n");
+    assert!(got.headers.contains_key("etag"));
+
+    // Org B names the same workspace path: its own workspace, without A's files.
+    let b_memory = cell
+        .get(
+            &format!("/api/v1/tasks/{task_b}/memory/notes.md"),
+            Auth::Sdk(&sdk_b),
+        )
+        .await;
+    assert_eq!(b_memory.status, StatusCode::NOT_FOUND, "{}", b_memory.text);
+    let b_state = cell
+        .get(
+            &format!("/api/v1/tasks/{task_b}/loop-state"),
+            Auth::Sdk(&sdk_b),
+        )
+        .await;
+    assert_eq!(b_state.status, StatusCode::OK, "{}", b_state.text);
+    assert_eq!(b_state.body["stateJson"], json!({}), "{}", b_state.text);
+    let b_files = cell
+        .get(
+            &format!("/api/v1/tasks/{task_b}/context-files"),
+            Auth::Member(b),
+        )
+        .await;
+    assert_eq!(b_files.status, StatusCode::OK, "{}", b_files.text);
+    assert_eq!(b_files.body["files"], json!([]), "{}", b_files.text);
+    assert!(!b.on_disk(&workspace).join(".ah/memory").exists());
+
+    // B's credentials on A's task answer exactly as a task that does not exist.
+    let missing = uuid::Uuid::new_v4().to_string();
+    for (path, of_a, of_missing) in [
+        (
+            "context-files",
+            format!("/api/v1/tasks/{task_a}/context-files"),
+            format!("/api/v1/tasks/{missing}/context-files"),
+        ),
+        (
+            "milestones",
+            format!("/api/v1/tasks/{task_a}/milestones"),
+            format!("/api/v1/tasks/{missing}/milestones"),
+        ),
+    ] {
+        let cross = cell.get(&of_a, Auth::Member(b)).await;
+        let absent = cell.get(&of_missing, Auth::Member(b)).await;
+        assert_eq!(
+            cross.status,
+            StatusCode::NOT_FOUND,
+            "{path}: {}",
+            cross.text
+        );
+        assert_eq!(
+            cross.text.replace(&task_a, "<task>"),
+            absent.text.replace(&missing, "<task>"),
+            "{path}: another organization's task answers as a missing one"
+        );
+    }
+    let cross_sdk = cell
+        .get(
+            &format!("/api/v1/tasks/{task_a}/memory/notes.md"),
+            Auth::Sdk(&sdk_b),
+        )
+        .await;
+    assert!(
+        matches!(
+            cross_sdk.status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "B's SDK token never reads A's task: {}",
+        cross_sdk.text
+    );
+    assert!(!cross_sdk.text.contains("e1-secret"), "{}", cross_sdk.text);
+
+    // With A's executor gone, A's task state answers 503, never the server's disk.
+    cell.disconnect(a).await;
+    for (route, response) in [
+        (
+            "loop-state",
+            cell.get(
+                &format!("/api/v1/tasks/{task_a}/loop-state"),
+                Auth::Sdk(&sdk_a),
+            )
+            .await,
+        ),
+        ("memory", cell.get(&memory, Auth::Sdk(&sdk_a)).await),
+        (
+            "context-files",
+            cell.get(
+                &format!("/api/v1/tasks/{task_a}/context-files"),
+                Auth::Member(a),
+            )
+            .await,
+        ),
+    ] {
+        assert_executor_unavailable(&response, route);
+    }
+
+    cell.assert_server_disk_untouched(&[&workspace], "e1-secret");
+    cell.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// The task graph: P1's graph-node flow through PUT /graph
+// ---------------------------------------------------------------------------
+
+/// `PUT /graph` on a hosted task stores the graph on the task's executor and
+/// admits its ready node as a sub-session placed on the task's fleet (the
+/// task's executor); `GET /graph` reads it back from there. The graph file is
+/// never on the server, and B's token on A's graph is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_task_graph_nodes_are_placed_and_the_graph_lives_on_the_executor() {
+    let cell = Cell::new("graph").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("graph");
+    std::fs::create_dir_all(a.on_disk(&workspace)).unwrap();
+    let (task_a, _) = cell.create_task(a, &workspace, json!({})).await;
+    let (task_b, _) = cell.create_task(b, &workspace, json!({})).await;
+    let sdk_a = cell.sdk_token(a, &task_a);
+    let sdk_b = cell.sdk_token(b, &task_b);
+    let graph = json!({
+        "nodes": [{
+            "id": "e1-secret-node",
+            "role": "implementation",
+            "prompt": "implement the e1 node",
+        }]
+    });
+    let put = cell
+        .put(
+            &format!("/api/v1/tasks/{task_a}/graph"),
+            Auth::Sdk(&sdk_a),
+            graph,
+        )
+        .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text);
+    let node = &put.body["nodes"][0];
+    assert_eq!(node["id"], "e1-secret-node", "{}", put.text);
+    let node_session = node["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the ready node was admitted as a session: {}", put.text))
+        .to_string();
+    assert_eq!(
+        cell.placement(&node_session).await.as_deref(),
+        Some(a.executor_id.as_str()),
+        "the node is placed on the task's executor"
+    );
+    cell.wait_run(a, &node_session).await;
+    assert!(!cell.ran(b, &node_session).await);
+    let stored = std::fs::read_to_string(a.on_disk(&workspace).join(".ah/graph/graph.json"))
+        .expect("the graph is stored on A's executor");
+    assert!(stored.contains("e1-secret-node"), "{stored}");
+    let read = cell.get(&format!("/api/v1/tasks/{task_a}/graph"), Auth::Sdk(&sdk_a)).await;
+    assert_eq!(read.status, StatusCode::OK, "{}", read.text);
+    assert_eq!(read.body["graph"]["nodes"][0]["id"], "e1-secret-node");
+    let b_graph = cell.get(&format!("/api/v1/tasks/{task_b}/graph"), Auth::Sdk(&sdk_b)).await;
+    assert_eq!(b_graph.status, StatusCode::OK, "{}", b_graph.text);
+    assert!(!b_graph.text.contains("e1-secret-node"), "{}", b_graph.text);
+    let cross = cell.get(&format!("/api/v1/tasks/{task_a}/graph"), Auth::Sdk(&sdk_b)).await;
+    assert!(
+        matches!(cross.status, StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        "{}",
+        cross.text
+    );
+    cell.disconnect(a).await;
+    let offline = cell.get(&format!("/api/v1/tasks/{task_a}/graph"), Auth::Sdk(&sdk_a)).await;
+    assert_executor_unavailable(&offline, "graph");
+    cell.assert_server_disk_untouched(&[&workspace], "e1-secret");
+    cell.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Workspace inspection: task diff, milestones, resolve-path, the editor stash
+// ---------------------------------------------------------------------------
+
+fn git(directory: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .args(args)
+        .current_dir(directory)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "E1")
+        .env("GIT_AUTHOR_EMAIL", "e1@example.test")
+        .env("GIT_COMMITTER_NAME", "E1")
+        .env("GIT_COMMITTER_EMAIL", "e1@example.test")
+        .output()
+        .expect("run git");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The workspace-reading routes run on the task's or session's executor: the
+/// task diff (git in the executor's workspace), the milestones, a path
+/// resolved against the session's workspace index, and the editor stash
+/// (stored below `.ah/` on the executor). Cross-organization requests answer
+/// as missing; an offline executor answers 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_workspace_inspection_runs_on_the_executor() {
+    let cell = Cell::new("inspection").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("inspect");
+    let a_workspace = a.on_disk(&workspace);
+    std::fs::create_dir_all(a_workspace.join("src")).unwrap();
+    git(&a_workspace, &["init", "-q"]);
+    std::fs::write(a_workspace.join("src/lib.rs"), "pub fn e1() {}\n").unwrap();
+    git(&a_workspace, &["add", "."]);
+    git(&a_workspace, &["commit", "-q", "-m", "base"]);
+    std::fs::write(
+        a_workspace.join("src/lib.rs"),
+        "pub fn e1() { /* e1-secret-edit */ }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        a_workspace.join("plan.milestones.org"),
+        "#+TITLE: E1 plan\n* Plan\n** M1: inspect\n   - [X] done\n",
+    )
+    .unwrap();
+    let (task_a, session_a) = cell.create_task(a, &workspace, json!({})).await;
+    let (task_b, _) = cell.create_task(b, &workspace, json!({})).await;
+
+    let diff = cell.get(&format!("/api/v1/tasks/{task_a}/diff"), Auth::Member(a)).await;
+    assert_eq!(diff.status, StatusCode::OK, "{}", diff.text);
+    assert!(diff.text.contains("e1-secret-edit"), "{}", diff.text);
+    let milestones = cell
+        .get(
+            &format!("/api/v1/tasks/{task_a}/milestones"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(milestones.status, StatusCode::OK, "{}", milestones.text);
+    assert!(
+        milestones.text.contains("plan.milestones.org"),
+        "{}",
+        milestones.text
+    );
+    let resolved = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/resolve-path"),
+            Auth::Member(a),
+            json!({"token": "lib.rs"}),
+        )
+        .await;
+    assert_eq!(resolved.status, StatusCode::OK, "{}", resolved.text);
+    assert!(resolved.text.contains("src/lib.rs"), "{}", resolved.text);
+    let stashed = cell
+        .client
+        .post(format!(
+            "{}/api/v1/sessions/{task_a}/stash?path=src/lib.rs&editor_pid=4242",
+            cell.base
+        ))
+        .header("host", "agent-harbor.com")
+        .header(reqwest::header::AUTHORIZATION, &a.bearer)
+        .header("X-AH-Tenant", &a.org_id)
+        .header("X-AH-Team", &a.team_id)
+        .body("e1-secret-dirty-buffer")
+        .send()
+        .await
+        .expect("stash a buffer");
+    let stash_status = stashed.status();
+    let stash_text = stashed.text().await.unwrap_or_default();
+    cell.record(format!("stash -> {stash_status} {stash_text}"));
+    assert_eq!(stash_status, StatusCode::CREATED, "{stash_text}");
+    let stash_file = a_workspace.join(format!(".ah/stash/{task_a}/lib.rs/4242.buf"));
+    assert_eq!(
+        std::fs::read_to_string(&stash_file).unwrap(),
+        "e1-secret-dirty-buffer"
+    );
+    let fetched = cell
+        .get(
+            &format!("/api/v1/sessions/{task_a}/stash?path=src/lib.rs&editor_pid=4242"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(fetched.status, StatusCode::OK, "{}", fetched.text);
+    assert_eq!(fetched.text, "e1-secret-dirty-buffer");
+
+    // B's own task names the same path: B's workspace is not a git checkout.
+    let b_diff = cell.get(&format!("/api/v1/tasks/{task_b}/diff"), Auth::Member(b)).await;
+    assert!(!b_diff.text.contains("e1-secret"), "{}", b_diff.text);
+    let missing = uuid::Uuid::new_v4().to_string();
+    let cross = cell.get(&format!("/api/v1/tasks/{task_a}/diff"), Auth::Member(b)).await;
+    let absent = cell.get(&format!("/api/v1/tasks/{missing}/diff"), Auth::Member(b)).await;
+    assert_eq!(cross.status, StatusCode::NOT_FOUND, "{}", cross.text);
+    assert_eq!(
+        cross.text.replace(&task_a, "<task>"),
+        absent.text.replace(&missing, "<task>")
+    );
+    let cross = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/resolve-path"),
+            Auth::Member(b),
+            json!({"token": "lib.rs"}),
+        )
+        .await;
+    assert_eq!(cross.status, StatusCode::NOT_FOUND, "{}", cross.text);
+
+    cell.disconnect(a).await;
+    assert_executor_unavailable(
+        &cell.get(&format!("/api/v1/tasks/{task_a}/diff"), Auth::Member(a)).await,
+        "task diff",
+    );
+    assert_executor_unavailable(
+        &cell
+            .get(
+                &format!("/api/v1/tasks/{task_a}/milestones"),
+                Auth::Member(a),
+            )
+            .await,
+        "milestones",
+    );
+    cell.assert_server_disk_untouched(&[&workspace], "e1-secret");
+    cell.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots, seek, and a branch on the parent's executor
+// ---------------------------------------------------------------------------
+
+/// A hosted session's snapshot, moment and checkpoint are taken on its
+/// executor, which holds them; the server keeps the registry entry. The
+/// timeline lists them, the manifest and a blob are served from the executor
+/// (a blob only from a snapshot that contains it), a seek view is
+/// materialized beside the workspace on the executor, and a branch forks the
+/// parent's workspace at the snapshot ON THE PARENT'S EXECUTOR and runs there.
+/// Another organization reads none of it; an offline executor answers 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn hosted_snapshots_seek_and_branches_run_on_the_parents_executor() {
+    let cell = Cell::new("snapshots").await;
+    let (a, b) = (&cell.a, &cell.b);
+    let workspace = shared_workspace_path("snap");
+    let a_workspace = a.on_disk(&workspace);
+    std::fs::create_dir_all(&a_workspace).unwrap();
+    std::fs::write(a_workspace.join("state.txt"), "e1-secret-at-snapshot\n").unwrap();
+    let (_task_a, session_a) = cell.create_task(a, &workspace, json!({})).await;
+    let (_task_b, session_b) = cell.create_task(b, &workspace, json!({})).await;
+
+    let snapshot = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "e1 snapshot"}),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+    let snapshot_id = snapshot.body["id"].as_str().expect("snapshot id").to_string();
+    let moment = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/moments"),
+            Auth::Member(a),
+            json!({"label": "e1 moment"}),
+        )
+        .await;
+    assert_eq!(moment.status, StatusCode::CREATED, "{}", moment.text);
+    let checkpoint = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/checkpoint"),
+            Auth::Member(a),
+            json!({"message": "e1 checkpoint"}),
+        )
+        .await;
+    assert_eq!(
+        checkpoint.status,
+        StatusCode::CREATED,
+        "{}",
+        checkpoint.text
+    );
+    // The workspace moves on after the snapshot.
+    std::fs::write(a_workspace.join("state.txt"), "after the snapshot\n").unwrap();
+
+    let timeline = cell
+        .get(
+            &format!("/api/v1/sessions/{session_a}/fs-snapshots"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(timeline.status, StatusCode::OK, "{}", timeline.text);
+    assert_eq!(timeline.body["total"], 3, "{}", timeline.text);
+    let registry: Vec<String> = sqlx::query_scalar(
+        "SELECT provider FROM public.fs_snapshots WHERE session_id = $1 ORDER BY id",
+    )
+    .bind(&session_a)
+    .fetch_all(&cell.admin)
+    .await
+    .unwrap();
+    assert_eq!(
+        registry,
+        vec!["agentharborfs-executor"; 3],
+        "registry entries only"
+    );
+    assert!(
+        a.disk.path().join(".executor-snapshots").exists(),
+        "the snapshot store is on A's executor"
+    );
+
+    let manifest = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{snapshot_id}/manifest"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(manifest.status, StatusCode::OK, "{}", manifest.text);
+    let entry = manifest.body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["path"] == "state.txt")
+        .cloned()
+        .unwrap_or_else(|| panic!("state.txt is in the manifest: {}", manifest.text));
+    let hash = entry["hash"].as_str().expect("blob hash").to_string();
+    let blob = cell
+        .get(
+            &format!(
+                "/api/v1/agentharborfs/blobs/{}/{hash}?snapshot={snapshot_id}",
+                manifest.body["algorithm"].as_str().unwrap_or("b3")
+            ),
+            Auth::Member(a),
+        )
+        .await;
+    assert_eq!(blob.status, StatusCode::OK, "{}", blob.text);
+    assert_eq!(blob.text, "e1-secret-at-snapshot\n");
+
+    let seek = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/seek"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id}),
+        )
+        .await;
+    assert_eq!(seek.status, StatusCode::OK, "{}", seek.text);
+    let mount = PathBuf::from(seek.body["mountPath"].as_str().expect("seek mount"));
+    assert!(
+        mount.starts_with(dunce::canonicalize(a.disk.path()).unwrap()),
+        "{mount:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mount.join("state.txt")).unwrap(),
+        "e1-secret-at-snapshot\n"
+    );
+
+    // A branch at the snapshot runs on A's executor, in a fork of the snapshot.
+    let branch = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id, "name": "e1-branch"}),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.text);
+    let child = branch.body["id"].as_str().expect("child session").to_string();
+    assert_eq!(
+        cell.placement(&child).await.as_deref(),
+        Some(a.executor_id.as_str()),
+        "the branch is placed on its parent's executor"
+    );
+    let run = cell.wait_run(a, &child).await;
+    assert!(!cell.ran(b, &child).await);
+    let fork = PathBuf::from(run.cwd.expect("the branch runs in its fork"));
+    assert_eq!(
+        std::fs::read_to_string(fork.join("state.txt")).unwrap(),
+        "e1-secret-at-snapshot\n",
+        "the fork holds the snapshot, not the parent's later workspace"
+    );
+    assert_eq!(branch.body["workspaceMount"], json!(fork.to_string_lossy()));
+
+    // Another organization: answered exactly as a missing snapshot / session.
+    let missing = format!("{snapshot_id}0");
+    let cross = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{snapshot_id}/manifest"),
+            Auth::Member(b),
+        )
+        .await;
+    let absent = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{missing}/manifest"),
+            Auth::Member(b),
+        )
+        .await;
+    assert_eq!(
+        cross.status, absent.status,
+        "{} | {}",
+        cross.text, absent.text
+    );
+    assert_eq!(
+        cross.text.replace(&snapshot_id, "<id>"),
+        absent.text.replace(&missing, "<id>")
+    );
+    assert!(!cross.text.contains("state.txt"));
+    let cross_blob = cell
+        .get(
+            &format!("/api/v1/agentharborfs/blobs/b3/{hash}?snapshot={snapshot_id}"),
+            Auth::Member(b),
+        )
+        .await;
+    assert!(
+        !cross_blob.text.contains("e1-secret"),
+        "{}",
+        cross_blob.text
+    );
+    assert_ne!(cross_blob.status, StatusCode::OK);
+    for route in ["seek", "branch"] {
+        let cross = cell
+            .post(
+                &format!("/api/v1/sessions/{session_a}/{route}"),
+                Auth::Member(b),
+                json!({"snapshotId": snapshot_id}),
+            )
+            .await;
+        assert_eq!(
+            cross.status,
+            StatusCode::NOT_FOUND,
+            "{route}: {}",
+            cross.text
+        );
+    }
+    let b_timeline = cell
+        .get(
+            &format!("/api/v1/sessions/{session_b}/fs-snapshots"),
+            Auth::Member(b),
+        )
+        .await;
+    assert_eq!(b_timeline.body["total"], 0, "{}", b_timeline.text);
+
+    cell.disconnect(a).await;
+    let offline = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "offline"}),
+        )
+        .await;
+    assert_executor_unavailable(&offline, "fs-snapshot");
+    let offline = cell
+        .get(
+            &format!("/api/v1/agentharborfs/snapshots/{snapshot_id}/manifest"),
+            Auth::Member(a),
+        )
+        .await;
+    assert_executor_unavailable(&offline, "manifest");
+    let offline = cell
+        .post(
+            &format!("/api/v1/sessions/{session_a}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id}),
+        )
+        .await;
+    assert_executor_unavailable(&offline, "branch");
+    cell.assert_server_disk_untouched(&[&workspace], "e1-secret");
+    cell.finish().await;
+}
+
+// ---------------------------------------------------------------------------
+// Confinement on the executor
+// ---------------------------------------------------------------------------
+
+/// The executor refuses a path that escapes the workspace, whatever the
+/// server sends: an absolute path, `..`, a drive prefix, a write outside
+/// `.ah/`, a relative root, and (where the platform lets a test make one) a
+/// link that leads out of the workspace. Sent raw through the durable command
+/// queue to the executor, as the server would send them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_executor_confines_every_workspace_path_below_the_workspace() {
+    let cell = Cell::new("confinement").await;
+    let a = &cell.a;
+    let workspace = shared_workspace_path("confine");
+    let a_workspace = a.on_disk(&workspace);
+    std::fs::create_dir_all(a_workspace.join(".ah")).unwrap();
+    let outside = a.on_disk(&workspace).parent().unwrap().join("outside.txt");
+    std::fs::write(&outside, "e1-outside").unwrap();
+    let (_task, session) = cell.create_task(a, &workspace, json!({})).await;
+    let write = |path: &str| WorkspaceOp::Write {
+        path: path.to_string(),
+        bytes_b64: B64.encode(b"escaped"),
+        append: false,
+        expect: None,
+        max_bytes: 1024,
+    };
+    let read = |path: &str| WorkspaceOp::Read {
+        scope: WorkspaceScope::Workspace,
+        path: path.to_string(),
+        max_bytes: 1024,
+    };
+    for path in [
+        "../outside.txt",
+        ".ah/../../outside.txt",
+        "/etc/passwd",
+        "C:/Windows/win.ini",
+        ".ah\\..\\..\\outside.txt",
+    ] {
+        let refused = cell.raw_workspace(a, &session, &workspace, read(path)).await;
+        assert_eq!(
+            refused.as_ref().err().map(|(code, _)| code.as_str()),
+            Some("path_refused"),
+            "{path}: {refused:?}"
+        );
+        let refused = cell.raw_workspace(a, &session, &workspace, write(path)).await;
+        assert_eq!(
+            refused.as_ref().err().map(|(code, _)| code.as_str()),
+            Some("path_refused"),
+            "{path}: {refused:?}"
+        );
+    }
+    let outside_state = cell.raw_workspace(a, &session, &workspace, write("src/x.rs")).await;
+    assert_eq!(
+        outside_state.as_ref().err().map(|(code, _)| code.as_str()),
+        Some("path_refused"),
+        "a write outside .ah/: {outside_state:?}"
+    );
+    let relative_root = cell.raw_workspace(a, &session, "relative/root", read("x")).await;
+    assert!(relative_root.is_err(), "{relative_root:?}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "e1-outside");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.parent().unwrap(), a_workspace.join(".ah/escape"))
+            .unwrap();
+        let refused = cell
+            .raw_workspace(a, &session, &workspace, write(".ah/escape/outside.txt"))
+            .await;
+        assert_eq!(
+            refused.as_ref().err().map(|(code, _)| code.as_str()),
+            Some("path_refused"),
+            "a write through a link out: {refused:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "e1-outside");
+    }
+    let allowed = cell.raw_workspace(a, &session, &workspace, write(".ah/inside.txt")).await;
+    assert!(allowed.is_ok(), "{allowed:?}");
+    assert_eq!(
+        std::fs::read_to_string(a_workspace.join(".ah/inside.txt")).unwrap(),
+        "escaped"
+    );
+    cell.finish().await;
+}
+
+/// Whether any file below `dir`, other than `except`, holds `needle`.
+fn bytes_copied_below(dir: &Path, needle: &[u8], except: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(file_type) if file_type.is_symlink() => false,
+            Ok(file_type) if file_type.is_dir() => bytes_copied_below(&path, needle, except),
+            Ok(_) => path != except && std::fs::read(&path).is_ok_and(|bytes| bytes == needle),
+            Err(_) => false,
+        }
+    })
+}
+
+/// The daemon-directory attack, end to end: a member creates a hosted task
+/// whose workspace is the executor daemon's own state directory (where its
+/// SVID private key is), or a directory containing it, and asks for a session
+/// snapshot, whose manifest and blobs would be every file in it. The executor
+/// refuses; the server answers the refusal; no snapshot is registered or
+/// stored, and the key is copied nowhere.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_executor_never_serves_its_own_directories_as_a_workspace() {
+    let cell = Cell::new("daemon-dirs").await;
+    let a = &cell.a;
+    let key = a.disk.path().join(DAEMON_STATE_DIR).join("enrollment").join("identity.key");
+    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+    std::fs::write(&key, "e1-svid-private-key").unwrap();
+    let daemon_root = format!("/{DAEMON_STATE_DIR}");
+    for root in [
+        daemon_root.clone(),
+        format!("{daemon_root}/enrollment"),
+        "/".to_string(),
+    ] {
+        let (_task, session) = cell.create_task(a, &root, json!({})).await;
+        let snapshot = cell
+            .post(
+                &format!("/api/v1/sessions/{session}/fs-snapshots"),
+                Auth::Member(a),
+                json!({"label": "e1 attack"}),
+            )
+            .await;
+        assert_eq!(
+            snapshot.status,
+            StatusCode::BAD_REQUEST,
+            "{root}: {}",
+            snapshot.text
+        );
+        assert!(
+            snapshot.text.contains("refused"),
+            "{root}: the refusal says so: {}",
+            snapshot.text
+        );
+        let read = cell
+            .raw_workspace(
+                a,
+                &session,
+                &root,
+                WorkspaceOp::Read {
+                    scope: WorkspaceScope::Workspace,
+                    path: "enrollment/identity.key".to_string(),
+                    max_bytes: 1024,
+                },
+            )
+            .await;
+        assert_eq!(
+            read.as_ref().err().map(|(code, _)| code.as_str()),
+            Some("path_refused"),
+            "{root}: {read:?}"
+        );
+        let registered: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM public.fs_snapshots WHERE session_id = $1")
+                .bind(&session)
+                .fetch_one(&cell.admin)
+                .await
+                .unwrap();
+        assert_eq!(registered, 0, "{root}: no snapshot is registered");
+    }
+    assert!(
+        !bytes_copied_below(a.disk.path(), b"e1-svid-private-key", &key),
+        "the SVID key was copied on the executor"
+    );
+    cell.finish().await;
+}
+
+/// Make `link` a directory link to `target`: a symbolic link on Unix, a
+/// junction (which needs no privilege) on Windows.
+fn link_directory(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("dir link");
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .expect("run mklink");
+        assert!(
+            made.status.success(),
+            "mklink /J: {}",
+            String::from_utf8_lossy(&made.stderr)
+        );
+    }
+}
+
+/// The production path that runs a workspace operation as the session
+/// identity: the real `ah server workspace-op` helper, here without an
+/// identity switch (that needs a second account). The operation runs in the
+/// helper, under the same rules: the daemon refuses its own directories (and a
+/// link to one) before the helper starts, the helper refuses a link to one
+/// when asked directly, and a seek through a planted link is refused there
+/// too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn workspace_operations_run_in_the_helper_under_the_same_rules() {
+    let outer = tempfile::tempdir().unwrap();
+    let base = dunce::canonicalize(outer.path()).unwrap();
+    let workspace = base.join("workspace");
+    let daemon = base.join(DAEMON_STATE_DIR);
+    std::fs::create_dir_all(workspace.join(".ah")).unwrap();
+    std::fs::create_dir_all(&daemon).unwrap();
+    std::fs::write(daemon.join("identity.key"), "e1-svid-private-key").unwrap();
+    let state =
+        ExecutorWorkspaceState::new(WorkspaceRootPolicy::new([base.clone()], [daemon.clone()]))
+            .with_identity(IdentityMode::Helper {
+                program: PathBuf::from(env!("CARGO_BIN_EXE_ah")),
+            })
+            .with_snapshot_root(base.join("snapshots"));
+    let root = workspace.to_string_lossy().into_owned();
+
+    serve(
+        &state,
+        "s",
+        &root,
+        WorkspaceOp::Write {
+            path: ".ah/notes.md".to_string(),
+            bytes_b64: B64.encode(b"through the helper"),
+            append: false,
+            expect: None,
+            max_bytes: 1024,
+        },
+    )
+    .await
+    .expect("a write through the helper");
+    assert_eq!(
+        std::fs::read(workspace.join(".ah/notes.md")).unwrap(),
+        b"through the helper"
+    );
+    let read = serve(
+        &state,
+        "s",
+        &root,
+        WorkspaceOp::Read {
+            scope: WorkspaceScope::TaskState,
+            path: ".ah/notes.md".to_string(),
+            max_bytes: 1024,
+        },
+    )
+    .await
+    .expect("a read through the helper");
+    let WorkspaceResult::File { bytes_b64, .. } = read else {
+        panic!("a read answers a file: {read:?}");
+    };
+    assert_eq!(B64.decode(bytes_b64).unwrap(), b"through the helper");
+    let WorkspaceResult::Json { body_json } = serve(
+        &state,
+        "s",
+        &root,
+        WorkspaceOp::SnapshotCreate { name: None },
+    )
+    .await
+    .expect("a snapshot through the helper") else {
+        panic!("a snapshot answers JSON");
+    };
+    let snapshot: Value = serde_json::from_str(&body_json).unwrap();
+    let snapshot_id = snapshot["id"].as_str().expect("snapshot id").to_string();
+    assert!(base.join("snapshots").exists(), "the helper's store");
+
+    let refused = serve(
+        &state,
+        "s",
+        &daemon.to_string_lossy(),
+        WorkspaceOp::SnapshotCreate { name: None },
+    )
+    .await
+    .expect_err("the daemon's directory is refused");
+    assert_eq!(refused.code, "path_refused", "{refused:?}");
+    let link = base.join("innocent-looking");
+    link_directory(&daemon, &link);
+    let read_key = WorkspaceOp::Read {
+        scope: WorkspaceScope::Workspace,
+        path: "identity.key".to_string(),
+        max_bytes: 1024,
+    };
+    let refused = serve(&state, "s", &link.to_string_lossy(), read_key.clone())
+        .await
+        .expect_err("a link to the daemon's directory is refused");
+    assert_eq!(refused.code, "path_refused", "{refused:?}");
+    // The helper checks the root itself, as the identity it runs as: asked
+    // directly (as if a link were swapped in after the daemon's check), it
+    // refuses the link too.
+    let request = WorkspaceOpRequest {
+        session_id: "s".to_string(),
+        root: link.to_string_lossy().into_owned(),
+        op: read_key,
+        policy: WorkspaceRootPolicy::new([base.clone()], [daemon.clone()]),
+        snapshot_root: Some(base.join("snapshots")),
+    };
+    let mut helper = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(["--log-file", NULL_DEVICE, "server", "workspace-op"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the helper");
+    helper
+        .stdin
+        .take()
+        .expect("helper stdin")
+        .write_all(&serde_json::to_vec(&request).unwrap())
+        .expect("send the request");
+    let output = helper.wait_with_output().expect("helper output");
+    let reply = String::from_utf8_lossy(&output.stdout);
+    let reply: WorkspaceOpReply = serde_json::from_str(
+        reply.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default(),
+    )
+    .unwrap_or_else(|err| {
+        panic!(
+            "the helper answers ({err}): {reply}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )
+    });
+    match reply {
+        WorkspaceOpReply::Err(err) => assert_eq!(err.code, "path_refused", "{err:?}"),
+        WorkspaceOpReply::Ok(result) => {
+            panic!("the helper followed a link to the daemon's directory: {result:?}")
+        }
+    }
+
+    let elsewhere = base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    link_directory(&elsewhere, &base.join(".ah-session-seek"));
+    let refused = serve(
+        &state,
+        "s",
+        &root,
+        WorkspaceOp::SnapshotMaterialize {
+            snapshot_id,
+            purpose: ah_executor_control_proto::MaterializePurpose::Seek,
+        },
+    )
+    .await
+    .expect_err("a seek through a planted link is refused in the helper");
+    assert_eq!(refused.code, "path_refused", "{refused:?}");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    assert!(
+        !bytes_copied_below(&base, b"e1-svid-private-key", &daemon.join("identity.key")),
+        "the key was copied"
+    );
+}

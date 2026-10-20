@@ -1,0 +1,68 @@
+#+TITLE: Neither cargo-target sweep reclaims the space the fleet keeps losing: the growth is active duplication, not stale artifacts
+
+* Issue
+  :PROPERTIES:
+  :status: open -- needs a decision, with numbers now attached
+  :recorded: 2026-10-20
+  :area: ~/.cache/ah/cargo-target on every host that runs these suites
+  :END:
+
+* The recurrence
+
+  Three disk incidents in two days, each needing a human to notice:
+
+  | host            | when      | state                    | action                         |
+  |-----------------+-----------+--------------------------+--------------------------------|
+  | m3              | 10-18 am  | 2 GiB free, 290 GiB cache | deleted a 216 GiB entry        |
+  | m3              | 10-18 pm  | 9 GiB free, 214 GiB cache | deleted a 184 GiB entry        |
+  | gpu-server-002  | 10-17     | 13 GiB free vs 20 GiB floor | the Rust leg never started   |
+  | m3              | 10-20     | 46 GiB free, 137 GiB cache | regrown again                  |
+
+  The gpu-server-002 one is why
+  =issues/2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org=
+  exists: a leg that dies on the disk floor reads like a test failure.
+
+* What I recommended, and why it was wrong
+
+  I proposed =just sweep-cargo-target --free-floor-gb=100= as the durable fix, more than once,
+  without measuring it. Measured on m3 with 137 GiB in the root:
+
+  #+begin_example
+  just sweep-cargo-target --dry-run --free-floor-gb=100
+    -> sweep-cargo-target: 23 path(s), 0GiB (536MiB) reclaimable
+
+  just sweep-cargo-deps                      # reports by default; --apply deletes
+    -> [INFO] Would clean: 218.00 KiB from .../cargo-target/f21964a9c0929bb8
+  #+end_example
+
+  *536 MiB and 218 KiB, against 137 GiB.* The first script's own header says as much --
+  "=--orphans --dry-run= reported 0 GB reclaimable while the root held 289 GB" -- and I had
+  read that line and still recommended the tool.
+
+* Why neither works, which is the actual finding
+
+  Both tools evict by AGE. =sweep-cargo-deps= defaults to =--days=14=, and
+  =sweep-cargo-target= prunes finalized incremental sessions. This cache was rebuilt within
+  HOURS, by several sessions and worktrees at once, so almost nothing is stale enough to
+  qualify. The space is not dead artifacts; it is live duplication -- the same crates built
+  repeatedly under different feature and path hashes, in one shared target root.
+  =sweep-cargo-deps='s own comment describes the mechanism exactly: "many worktrees share one
+  target dir and nothing evicts the artifacts of checkouts that are gone."
+
+  The corollary is that no scheduled sweep fixes this. A timer running either tool nightly
+  would reclaim megabytes and the host would still hit the floor.
+
+* The options, so a decision can be made on numbers
+
+  1. *A much shorter =--days=* (=--days=1=, say). Reclaims real space, at the cost of
+     recompiles for artifacts still in use -- which is precisely what the 14-day default was
+     chosen to avoid.
+  2. *Stop sharing one target root* across worktrees, or key it per checkout. Removes the
+     duplication at its source and costs more disk per worktree in exchange for less in total.
+  3. *More disk*, and accept the growth.
+  4. *Keep deleting by hand* when a host hits the floor, which is the status quo and has cost
+     three interventions in two days.
+
+  Also measured while looking: =nix= ran an auto-GC for ~91 GiB during this investigation, so
+  the Nix store is under the same pressure on this host, and a cargo-only remedy will not
+  settle it.

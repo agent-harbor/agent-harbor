@@ -5,7 +5,9 @@ use super::*;
 use crate::config::{BackstoreMode, CopyUpMode, InterposeConfig, OverlayConfig};
 
 mod object_tables;
-#[cfg(unix)]
+// Every platform: the persistent store is what the REST server's snapshot
+// service and an executor's hosted-workspace snapshots run on, Windows
+// included (`storage::open_blob_for_flush`).
 mod persistence;
 #[cfg(unix)]
 mod unix;

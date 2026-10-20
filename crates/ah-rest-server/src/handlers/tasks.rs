@@ -1247,18 +1247,23 @@ pub(crate) async fn create_task_from_body(
         ));
     }
 
-    // Validate workspace path if provided
-    if !hosted_byo_native {
-        if let Some(ref ws_path) = request.workspace_path {
-            validate_workspace_path(ws_path, &state.config.execution).map_err(|e| {
-                tracing::warn!(
-                    workspace_path = %ws_path,
-                    error = %e,
-                    "Workspace path validation failed - rejecting task creation"
-                );
-                ServerError::BadRequest(e)
-            })?;
-        }
+    // Validate workspace path if provided. A hosted task's workspace is a path
+    // on its executor: checked lexically here, and against the roots the
+    // executor serves there (`hosted_workspace::validate_executor_workspace_path`).
+    if let Some(ref ws_path) = request.workspace_path {
+        let checked = if hosted_byo_native {
+            crate::hosted_workspace::validate_executor_workspace_path(ws_path)
+        } else {
+            validate_workspace_path(ws_path, &state.config.execution)
+        };
+        checked.map_err(|e| {
+            tracing::warn!(
+                workspace_path = %ws_path,
+                error = %e,
+                "Workspace path validation failed - rejecting task creation"
+            );
+            ServerError::BadRequest(e)
+        })?;
     }
 
     // Validate task-associated context files before creating any database
@@ -1267,15 +1272,13 @@ pub(crate) async fn create_task_from_body(
     // directory at the request boundary.
     if let Some(ref entries) = request.task_context_files {
         // Registered context files are read and written in the task's
-        // workspace `.ah/` on THIS server. A hosted task's workspace is a path
-        // on its organization's executor, so a hosted deployment refuses them
-        // here, before any record exists.
-        crate::hosted_placement::refuse_server_filesystem(
-            &state.config,
-            "taskContextFiles (task context files)",
-        )?;
-        // The same reason on a single-user hub: a placed task's workspace is
-        // on the enrolled executor, not on this server.
+        // workspace `.ah/`. A hosted task's workspace is a path on its
+        // organization's executor, which this server never resolves: there the
+        // path is checked lexically against the workspace path, and the
+        // executor confines it again when it is read or written.
+        let hosted = crate::hosted_workspace::served_by_executors(&state);
+        // A single-user hub's placed task: its workspace is on the enrolled
+        // executor, which this deployment does not serve workspaces from.
         if single_user_placement {
             return Err(ServerError::NotImplemented(
                 "taskContextFiles (task context files) are not available for a task placed on \
@@ -1294,10 +1297,15 @@ pub(crate) async fn create_task_from_body(
                 tracing::warn!(error = %e, "taskContextFiles entry has invalid name");
                 ServerError::BadRequest(e)
             })?;
-            crate::handlers::context_files::validate_registered_context_file_path(
-                ws_path,
-                &entry.path,
-            )
+            if hosted {
+                crate::handlers::context_files::hosted_context_relative_path(ws_path, &entry.path)
+                    .map(|_| ())
+            } else {
+                crate::handlers::context_files::validate_registered_context_file_path(
+                    ws_path,
+                    &entry.path,
+                )
+            }
             .map_err(|e| {
                 tracing::warn!(
                     name = %entry.name,
@@ -4422,10 +4430,19 @@ pub async fn get_task_diff(
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
         .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
-    // The legacy diff runs git (including `git add -N`) in the task's workspace
-    // on THIS server. A hosted task's workspace is a tenant-chosen path on its
-    // executor, which a hosted server never reads or writes.
-    crate::hosted_placement::refuse_server_filesystem(&state.config, "A task workspace diff")?;
+    // The legacy diff runs git (including `git add -N`) in the task's workspace.
+    // A hosted task's workspace is on its executor, which runs the same diff
+    // there (`workspace_task_diff`); the hosted server never runs git itself.
+    if crate::hosted_workspace::served_by_executors(&state) {
+        let workspace =
+            crate::hosted_workspace::HostedWorkspace::for_task(&state, &tenant_ctx, &task).await?;
+        let diff: TaskDiffResponse = workspace
+            .inspect(ah_executor_control_proto::WorkspaceInspection::TaskDiff {
+                task_id: task_id.clone(),
+            })
+            .await?;
+        return Ok((task_diff_deprecation_headers(), Json(diff)));
+    }
 
     let workspace_path = task.workspace_path.ok_or_else(|| {
         ServerError::BadRequest(format!("Task {task_id} has no workspace path configured"))
@@ -4447,6 +4464,11 @@ pub async fn get_task_diff(
         legacy_workspace_task_diff(&task_id, &workspace_path).await?
     };
 
+    Ok((task_diff_deprecation_headers(), Json(diff)))
+}
+
+/// The deprecation headers of `GET /api/v1/tasks/{id}/diff`.
+fn task_diff_deprecation_headers() -> HeaderMap {
     let mut headers = HeaderMap::new();
     headers.insert("Deprecation", HeaderValue::from_static("true"));
     headers.insert(
@@ -4459,14 +4481,70 @@ pub async fn get_task_diff(
             "299 - \"GET /api/v1/tasks/{id}/diff is deprecated; use snapshot, branch, or session diff endpoints\"",
         ),
     );
+    headers
+}
 
-    Ok((headers, Json(diff)))
+/// The live-workspace `git diff` of a task whose workspace is at
+/// `workspace_path` on this machine: the legacy arm of [`get_task_diff`].
+///
+/// A hosted executor runs it on the task's workspace on its own disk
+/// ([`ah_executor_control_proto::WorkspaceInspection::TaskDiff`]), so the
+/// hosted server never runs git in a tenant-chosen path of its own.
+pub async fn workspace_task_diff(
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<TaskDiffResponse> {
+    workspace_task_diff_with(
+        &crate::git_invocation::GitInvocation::plain(),
+        task_id,
+        workspace_path,
+    )
+    .await
+}
+
+/// [`workspace_task_diff`] with `git` invoked as `git_invocation` says: the
+/// hardened invocation a hosted executor uses in a tenant's repository
+/// (`specs/Executor-Enrollment.md` §6.9 "Git").
+pub async fn workspace_task_diff_with(
+    git_invocation: &crate::git_invocation::GitInvocation,
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<TaskDiffResponse> {
+    if !FilePath::new(workspace_path).is_dir() {
+        return Err(ServerError::BadRequest(format!(
+            "Workspace path '{}' does not exist or is not a directory",
+            workspace_path
+        )));
+    }
+    legacy_workspace_task_diff_with(git_invocation, task_id, workspace_path).await
 }
 
 async fn legacy_workspace_task_diff(
     task_id: &str,
     workspace_path: &str,
 ) -> ServerResult<TaskDiffResponse> {
+    legacy_workspace_task_diff_with(
+        &crate::git_invocation::GitInvocation::plain(),
+        task_id,
+        workspace_path,
+    )
+    .await
+}
+
+async fn legacy_workspace_task_diff_with(
+    git: &crate::git_invocation::GitInvocation,
+    task_id: &str,
+    workspace_path: &str,
+) -> ServerResult<TaskDiffResponse> {
+    let cwd = FilePath::new(workspace_path);
+    // A hardened invocation stages the intent-to-add entries below into a
+    // private copy of the index, so the inspection never writes the
+    // repository's own; a plain one uses the repository's index, as a local
+    // server always has.
+    let (git, _private_index) = git.private_index(cwd).map_err(|e| {
+        ServerError::Internal(format!("Failed to prepare a private git index: {e}"))
+    })?;
+    let git = &git;
     // The agent-harbor control directory `.ah/` (loop-state, memory, stash,
     // process-observations, …) is internal bookkeeping the executor writes into
     // the live workspace. It is never user-authored content, so it must not
@@ -4478,16 +4556,18 @@ async fn legacy_workspace_task_diff(
     const EXCLUDE_AH: &str = ":(exclude).ah/**";
 
     // Get untracked files.
-    let untracked_output = tokio::process::Command::new("git")
-        .args([
-            "ls-files",
-            "--others",
-            "--exclude-standard",
-            "--",
-            ".",
-            EXCLUDE_AH,
-        ])
-        .current_dir(workspace_path)
+    let untracked_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&[
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "--",
+                ".",
+                EXCLUDE_AH,
+            ]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git ls-files: {e}")))?;
@@ -4502,17 +4582,15 @@ async fn legacy_workspace_task_diff(
     // `git add -N` (intent-to-add) so untracked files appear in diff without
     // actually staging their content.
     if !untracked_files.is_empty() {
-        let _ = tokio::process::Command::new("git")
-            .args(["add", "-N", "."])
-            .current_dir(workspace_path)
-            .output()
-            .await;
+        let _ = git.tokio_command(cwd, &git.diff_args(&["add", "-N", "."])).output().await;
     }
 
     // Run `git diff HEAD` for the full unified diff.
-    let diff_output = tokio::process::Command::new("git")
-        .args(["diff", "HEAD", "--", ".", EXCLUDE_AH])
-        .current_dir(workspace_path)
+    let diff_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&["diff", "HEAD", "--", ".", EXCLUDE_AH]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff: {e}")))?;
@@ -4520,9 +4598,11 @@ async fn legacy_workspace_task_diff(
     let diff = String::from_utf8_lossy(&diff_output.stdout).to_string();
 
     // Run `git diff --stat HEAD` for the summary.
-    let stat_output = tokio::process::Command::new("git")
-        .args(["diff", "--stat", "HEAD", "--", ".", EXCLUDE_AH])
-        .current_dir(workspace_path)
+    let stat_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&["diff", "--stat", "HEAD", "--", ".", EXCLUDE_AH]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff --stat: {e}")))?;
@@ -4530,9 +4610,11 @@ async fn legacy_workspace_task_diff(
     let stat = String::from_utf8_lossy(&stat_output.stdout).to_string();
 
     // Run `git diff --numstat HEAD` to get precise line counts.
-    let numstat_output = tokio::process::Command::new("git")
-        .args(["diff", "--numstat", "HEAD", "--", ".", EXCLUDE_AH])
-        .current_dir(workspace_path)
+    let numstat_output = git
+        .tokio_command(
+            cwd,
+            &git.diff_args(&["diff", "--numstat", "HEAD", "--", ".", EXCLUDE_AH]),
+        )
         .output()
         .await
         .map_err(|e| ServerError::Internal(format!("Failed to run git diff --numstat: {e}")))?;

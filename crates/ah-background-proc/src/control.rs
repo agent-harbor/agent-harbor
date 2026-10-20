@@ -23,10 +23,15 @@
 //! the session instead of generated:
 //!
 //! ```text
-//! ~/.agent-harbor/run/background/<session_id>.sock
+//! <state base>/run/background/<session_id>.sock
 //! ```
 //!
-//! and a client resolves the session from `AH_SESSION_ID` — which every
+//! where `<state base>` is [`ah_domain_types::ah_state_base_dir`]'s —
+//! `~/Library/Application Support/agent-harbor` on macOS,
+//! `${XDG_STATE_HOME:-~/.local/state}/agent-harbor` on Linux,
+//! `%LOCALAPPDATA%\agent-harbor` on Windows, or `AH_HOME` when it is set.
+//!
+//! A client resolves the session from `AH_SESSION_ID` — which every
 //! process of a session inherits — or, failing that, by asking each session
 //! in the directory whether it knows the id.
 //!
@@ -95,6 +100,10 @@ pub const MAX_CONNECTIONS: usize = 16;
 /// flag — so dropping the endpoint is noticed promptly without the loop
 /// spinning while nothing connects.
 const ACCEPT_POLL_TIMEOUT_MS: libc::c_int = 250;
+
+/// How long the accept loop waits after an error that says this process is
+/// out of a resource (descriptors, memory), rather than spinning on it.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(250);
 
 /// One operation on a session's background processes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -415,11 +424,65 @@ impl Drop for ControlEndpoint {
     }
 }
 
+/// What an `accept` error means for the accept loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptFailure {
+    /// Nothing is wrong with the listener: the peer went away between the
+    /// connection and the accept, or a signal interrupted the call.
+    Transient,
+    /// This process is out of a resource (descriptors, memory). Backing off
+    /// is better than spinning on a descriptor that cannot be allocated, and
+    /// the endpoint keeps serving once it clears.
+    Exhausted,
+    /// The listener itself is unusable (closed, not a socket, an invalid
+    /// argument). Retrying would spin for ever.
+    Unusable,
+}
+
+/// Classify an `accept` error. Pure, so the whole table — including the
+/// errnos this host cannot be made to produce on demand — is a unit test.
+fn classify_accept_error(error: &std::io::Error) -> AcceptFailure {
+    match error.raw_os_error().unwrap_or(0) {
+        libc::EINTR | libc::ECONNABORTED => AcceptFailure::Transient,
+        libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM => AcceptFailure::Exhausted,
+        _ => AcceptFailure::Unusable,
+    }
+}
+
+/// A test-only seam for the **kernel's** answer to the next `accept`.
+///
+/// The errors this loop exists to survive cannot be provoked from a test: a
+/// peer that connects and hangs up is still `accept`ed successfully here (the
+/// connection is already established, and the close is read as EOF), the
+/// listener is non-blocking so `accept` never returns `EINTR`, and
+/// exhausting the descriptor table would take the test harness down with the
+/// endpoint. So the test injects the errno and everything the loop then does
+/// — classify, log, back off, keep serving or stop — is the real code.
+#[cfg(test)]
+static NEXT_ACCEPT_ERRNO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// The injected error for this iteration, if a test armed one. Consumed, so
+/// one injection fails one `accept`.
+#[cfg(test)]
+fn injected_accept_error() -> Option<std::io::Error> {
+    let errno = NEXT_ACCEPT_ERRNO.swap(0, Ordering::SeqCst);
+    (errno != 0).then(|| std::io::Error::from_raw_os_error(errno))
+}
+
+#[cfg(not(test))]
+fn injected_accept_error() -> Option<std::io::Error> {
+    None
+}
+
 /// Accept and answer connections until the endpoint is dropped.
 fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn BackgroundControl>) {
     let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stopping.load(Ordering::SeqCst) {
-        match listener.accept() {
+        let accepted = match injected_accept_error() {
+            Some(error) => Err(error),
+            None => listener.accept(),
+        };
+        match accepted {
             Ok((stream, _)) => {
                 if in_flight.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
                     // At the cap, a peer is dropped rather than queued: these
@@ -459,7 +522,41 @@ fn serve(listener: &UnixListener, stopping: &AtomicBool, handler: &Arc<dyn Backg
                 // SAFETY: one live pollfd, owned by this thread's listener.
                 unsafe { libc::poll(&mut poll, 1, ACCEPT_POLL_TIMEOUT_MS) };
             }
-            Err(_) => return,
+            Err(error) => {
+                // An accept error must never end the endpoint silently: the
+                // recorder would keep a socket nobody answers, and every
+                // `ah agent …` of this session would hang until its deadline
+                // with no record of why.
+                match classify_accept_error(&error) {
+                    AcceptFailure::Transient => {
+                        tracing::debug!(
+                            component = "ah-background-proc",
+                            operation = "control_endpoint",
+                            "a control connection was aborted before it could be accepted \
+                             ({error}); still serving"
+                        );
+                    }
+                    AcceptFailure::Exhausted => {
+                        tracing::warn!(
+                            component = "ah-background-proc",
+                            operation = "control_endpoint",
+                            "cannot accept a control connection ({error}); retrying after a \
+                             short back-off"
+                        );
+                        std::thread::sleep(ACCEPT_BACKOFF);
+                    }
+                    AcceptFailure::Unusable => {
+                        tracing::error!(
+                            component = "ah-background-proc",
+                            operation = "control_endpoint",
+                            "the background control endpoint stopped serving ({error}); \
+                             `ah agent pty-snapshot|send-keys|kill|list-background` cannot \
+                             reach this session any more"
+                        );
+                        return;
+                    }
+                }
+            }
         }
     }
 }
@@ -614,6 +711,8 @@ fn is_private_directory(dir: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
     use crate::SpecialKey;
 
@@ -774,6 +873,140 @@ mod tests {
         drop(endpoint);
         assert!(!path.exists(), "a dropped endpoint leaves no socket behind");
         assert!(sessions_in(dir.path()).is_empty());
+    }
+
+    /// The accept loop survives connections that go away before they can be
+    /// served, and keeps answering afterwards.
+    ///
+    /// This is the shape that used to end the endpoint: `accept` can fail for
+    /// a reason that is not `WouldBlock` — a peer that closed between the
+    /// connection and the accept (`ECONNABORTED`), a signal (`EINTR`), a
+    /// momentary shortage of descriptors — and the loop returned on all of
+    /// them without a word, leaving the recorder with a socket nobody
+    /// answers and every `ah agent …` of the session hanging until its
+    /// deadline with no record of why.
+    #[test]
+    fn the_endpoint_keeps_serving_after_connections_that_go_away() {
+        let dir = tempfile::tempdir().expect("scratch");
+        let handler = Arc::new(Recorded {
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+        let endpoint = ControlEndpoint::bind_in(dir.path(), "ses_aborted", handler).expect("bind");
+        let socket = endpoint.socket_path().to_path_buf();
+
+        // Connect and hang up at once, many times over: whatever the kernel
+        // hands the accept loop for these, it must still be serving.
+        for _ in 0..64 {
+            match UnixStream::connect(&socket) {
+                Ok(stream) => {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    drop(stream);
+                }
+                // A connection refused here would itself be the bug.
+                Err(error) => panic!("the endpoint stopped accepting connections: {error}"),
+            }
+        }
+
+        // Polled rather than asked once: those 64 connections each cost a
+        // short-lived thread, and a request that arrives while
+        // `MAX_CONNECTIONS` of them are still in flight is deliberately
+        // refused at the door (a `BrokenPipe` for the client). That is the
+        // endpoint working as specified, not the regression under test — an
+        // endpoint whose loop has returned never answers at all, and the
+        // deadline is what distinguishes the two.
+        assert!(
+            serves(&socket),
+            "the endpoint still answers after the aborted connections"
+        );
+
+        // And the errors themselves, which this host will not produce on
+        // demand (see `NEXT_ACCEPT_ERRNO`): each is injected as the kernel's
+        // answer to one `accept`, and the endpoint must answer afterwards.
+        // `EMFILE` additionally costs the loop its `ACCEPT_BACKOFF`.
+        for errno in [libc::ECONNABORTED, libc::EINTR, libc::EMFILE, libc::ENOMEM] {
+            NEXT_ACCEPT_ERRNO.store(errno, Ordering::SeqCst);
+            // Wake the loop so it reaches the injected failure rather than
+            // sitting in its poll; this connection is the one that fails.
+            let _ = UnixStream::connect(&socket);
+            assert!(
+                serves(&socket),
+                "the endpoint still serves after an accept that failed with errno {errno}"
+            );
+        }
+
+        // The other direction: a listener that is genuinely unusable must
+        // stop the loop rather than spin on it for ever.
+        NEXT_ACCEPT_ERRNO.store(libc::EBADF, Ordering::SeqCst);
+        let _ = UnixStream::connect(&socket);
+        assert!(
+            stops_serving(&socket),
+            "an accept that fails with EBADF ends the accept loop instead of spinning"
+        );
+        // The loop has returned, so `Drop` must not wait on an answer.
+        drop(endpoint);
+    }
+
+    /// How long the two predicates below give the endpoint to settle.
+    const SETTLE: Duration = Duration::from_secs(10);
+
+    /// Whether the endpoint at `socket` answers a request right now.
+    fn answers(socket: &Path) -> bool {
+        matches!(
+            request(socket, ControlOp::ListBackground {}),
+            Ok(ControlAnswer::Background { .. })
+        )
+    }
+
+    /// Whether the endpoint answers within [`SETTLE`]. Polled rather than
+    /// asked once, so a request refused at `MAX_CONNECTIONS` — which is the
+    /// endpoint working as specified — is retried, while an accept loop that
+    /// has returned never answers and runs the deadline out.
+    fn serves(socket: &Path) -> bool {
+        poll_until(SETTLE, || answers(socket))
+    }
+
+    /// Whether the endpoint has stopped answering within [`SETTLE`].
+    fn stops_serving(socket: &Path) -> bool {
+        poll_until(SETTLE, || !answers(socket))
+    }
+
+    /// Poll `done` until it is true or `budget` is spent.
+    fn poll_until(budget: Duration, mut done: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            if done() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        done()
+    }
+
+    /// Which `accept` errors end the endpoint and which it must survive.
+    ///
+    /// The loop used to `return` on every error that was not `WouldBlock`,
+    /// which left the recorder holding a socket nobody answers and every
+    /// `ah agent …` of that session hanging until its deadline with no
+    /// record of why. Only an unusable listener may stop it.
+    #[test]
+    fn only_an_unusable_listener_ends_the_accept_loop() {
+        let classify =
+            |errno: libc::c_int| classify_accept_error(&std::io::Error::from_raw_os_error(errno));
+        for transient in [libc::EINTR, libc::ECONNABORTED] {
+            assert_eq!(classify(transient), AcceptFailure::Transient, "{transient}");
+        }
+        for exhausted in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert_eq!(classify(exhausted), AcceptFailure::Exhausted, "{exhausted}");
+        }
+        for unusable in [libc::EBADF, libc::ENOTSOCK, libc::EINVAL, libc::EFAULT] {
+            assert_eq!(classify(unusable), AcceptFailure::Unusable, "{unusable}");
+        }
+        // An error the OS did not number says nothing about the listener,
+        // and a loop that cannot tell must not keep spinning on it.
+        assert_eq!(
+            classify_accept_error(&std::io::Error::other("no errno")),
+            AcceptFailure::Unusable
+        );
     }
 
     #[test]
