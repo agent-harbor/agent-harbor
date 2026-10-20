@@ -1,0 +1,224 @@
+# Conductor
+
+<!-- cspell:ignore deepdml -->
+
+The program that runs the user's conversation with a speech-to-speech
+**talker** while the **brain** (an agent) thinks in parallel
+([../conductor-design.md](../conductor-design.md)). It owns the microphone
+and speaker, detects turns, fans each turn out to the talker and to STT,
+tells the brain what the user said and what the talker actually said, and
+inserts the brain's findings into the talker's conversation at the next
+natural pause. Everything it does is printed as a live timeline.
+
+```
+mic ─► Silero VAD + Smart Turn v3 ─┬─► talker (Realtime WS) ──────────────► speaker
+  16 kHz                           │    ▲ "[from the agent] …"  │ transcript deltas
+                                   │    │ (note scheduler)      ▼
+                                   └─► STT ─► brain /v1/brain/events ◄── what it said
+```
+
+## As built
+
+| File              | What it does                                                                                                                                                                        |
+| ----------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `conductor.py`    | CLI, the `Conductor` (state, fan-out, barge-in, brain loop, note delivery), file-mode driver, summary                                                                               |
+| `turns.py`        | Silero VAD + Smart Turn v3 (the ONNX models bundled in `pipecat-ai`, driven directly, CPU), pre-roll                                                                                |
+| `talkers.py`      | `RealtimeTalker` (our Realtime subset, and OpenAI's GA dialect), `GeminiTalker` (Gemini Live), one normalized event stream                                                          |
+| `stt.py`          | `POST /v1/audio/transcriptions` client, or MLX Whisper in-process                                                                                                                   |
+| `brain_client.py` | The brain protocol (below)                                                                                                                                                          |
+| `scheduler.py`    | When a note may be spoken (pure logic)                                                                                                                                              |
+| `audio_io.py`     | PortAudio mic/speaker (`sounddevice`), a droppable playback buffer, file-mode clock, stereo recorder                                                                                |
+| `timeline.py`     | The live timeline                                                                                                                                                                   |
+| `fake_talker.py`  | A Realtime-subset server with canned replies (`say -o` audio), honours text injection, cancel and truncate; `--dialect ga` speaks OpenAI's event names                              |
+| `tests/`          | Protocol handling (both dialects against the fake, Gemini against a mock exchange), note scheduling, conductor flow, brain prompts/parsing; live cloud tests (skipped without keys) |
+
+Per user turn:
+
+1. VAD reports speech: if the talker is answering or audio is playing, this
+   is a **barge-in**: playback is dropped at once, `response.cancel` goes to
+   the talker (plus `conversation.item.truncate` for OpenAI), and what the
+   user actually heard is estimated from the played audio. Then the turn's
+   audio (with 0.5 s pre-roll) streams to the talker as
+   `input_audio_buffer.append` (resampled to 24 kHz; Gemini gets 16 kHz).
+2. VAD pause → Smart Turn judges the audio so far; "incomplete" keeps the
+   turn open, "complete" (or 3 s of silence) ends it.
+3. Turn end, in parallel: `input_audio_buffer.commit` + `response.create`
+   to the talker, and the turn's 16 kHz audio to STT.
+4. STT text goes to the brain once the user has finished (a turn split by a
+   pause is one request) and the talker's reply to it is done, or after
+   `--brain-wait-talker` (2 s), so the brain knows whether the talker
+   already answered. One brain request at a time; anything that happens
+   meanwhile goes with the next one.
+5. A note from the brain waits in the scheduler until the user is not
+   speaking and has no turn open, the talker is idle (nothing requested,
+   generating or playing), and both have been quiet for `--note-grace`
+   (0.6 s). Then it is inserted as `conversation.item.create` (role
+   `system` by default, `--note-role user`), text
+   `[from the agent] <note>\n(Tell the user this now, briefly and in your own words.)`,
+   followed by `response.create`. Notes that pile up are spoken together.
+   The talker's instructions say such items are the agent's findings, to be
+   relayed in its own words.
+6. When the talker's response ends, its transcript (the side channel) goes
+   to the brain: what it said, or, if interrupted, roughly what was heard;
+   and for notes, whether they were spoken or interrupted.
+
+Robustness against real talkers: a `response.create` sent while a cancelled
+response is still winding down is deferred until that response ends (and
+retried if the talker refuses it); late audio of cancelled responses is
+dropped; playback stalls (a talker streaming slower than real time) are
+reported, not mistaken for the end of the reply.
+
+## The brain protocol
+
+A new endpoint on the brain (`../brain/brain.py`); the existing ones are
+unchanged:
+
+```
+POST http://127.0.0.1:8787/v1/brain/events
+{"name": "Harbor",
+ "events": [{"type": "conversation_start"},
+            {"type": "user", "text": "Which repositories are in this workspace?"},
+            {"type": "talker", "text": "Let me check that for you."},
+            {"type": "talker", "text": "Once upon a", "interrupted": true},
+            {"type": "talker_interrupted", "heard": "…"},
+            {"type": "note", "text": "…", "status": "spoken" | "interrupted"}]}
+→ {"note": "The workspace holds about a dozen checkouts, …" | null, "raw": "NOTE: …", "elapsed": 10.5}
+```
+
+Chosen over reusing `/v1/chat/completions` because the brain needs a
+different role than "the voice" and a structured "note or nothing" answer.
+The first request primes the agent session once: it is the silent thinking
+partner of a talker that cannot see the workspace; it gets the user's words
+(from STT) and what the talker said; if there is real work it does it and
+replies `NOTE: <one or two spoken sentences, ≤ ~40 words>`, otherwise
+exactly `NOTHING`; it must not repeat what the talker or its earlier notes
+said. Each request is one synchronous `session/prompt`; the conductor runs
+it in the background, so it never blocks the talker. `conversation_start`
+tells the agent that a new conversation began (the agent session outlives
+conductor runs and would otherwise skip questions it already answered).
+
+## Running
+
+The dev shell (`../flake.nix`, `direnv allow` in `PoC/voice-mode`) provides
+uv, Python and PortAudio; `run.sh` enters it itself. Venv and models live in
+`~/.cache/agent-harbor/voice-poc/conductor/`. Start the brain first
+(`../brain/run.sh --responder none`) unless you pass `--brain none`. Use
+headphones: there is no echo cancellation (`--half-duplex` mutes the mic
+while the talker plays).
+
+```bash
+./run.sh                                         # mic/speaker; talker ws://127.0.0.1:8770, STT auto, brain :8787
+./run.sh --list-devices                          # then --input-device N --output-device M
+./run.sh --config conductor.example.toml         # gpu-server-002 talker + STT (keys = flags)
+
+# Talker backends
+./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac
+./run.sh --talker ws://gpu-server-002.local:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
+./run.sh --talker openai                         # OpenAI Realtime, OPENAI_API_KEY (--talker-model, --voice)
+./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY (free tier works)
+./run.sh --fake-talker                           # fake_talker.py on a free port
+./run.sh --fake-ga                               # the fake in OpenAI's GA dialect, via --talker openai --openai-url
+
+# STT backends (the brain's copy of the user's words)
+--stt auto                                        # $VOICE_STT_URL, else http://127.0.0.1:8771 if up, else local
+--stt http://gpu-server-002.local:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
+--stt http://127.0.0.1:8771                       # ../speech on this Mac
+--stt local:small | local:turbo | openai | none
+
+# Brain
+--brain http://127.0.0.1:8787 | none             --name Bonny --persona "…"
+
+# File mode: no devices, nothing played aloud; real-time paced
+./run.sh --input-wav q1.wav [--input-wav q2.wav] [--barge-in-after 2] [--output-wav out.wav]
+./run.sh --fake-talker --test                    # the three scenarios below, with say-generated WAVs
+./run.sh --talker ws://gpu-server-002.local:8770 --test --stt http://gpu-server-002.local:8771 \
+  --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
+FAKE_TALKER_ARGS="--hear http://gpu-server-002.local:8771 --hear-model deepdml/faster-whisper-large-v3-turbo-ct2" \
+  ./run.sh --fake-talker --test --stt http://gpu-server-002.local:8771 --stt-model deepdml/faster-whisper-large-v3-turbo-ct2
+
+./run.sh pytest -q                               # unit tests (live cloud tests skip without keys)
+```
+
+File mode feeds each WAV in real time, waits for the talker's reply to
+finish (or, with `--barge-in-after S`, starts the next file S seconds into
+it), and after the last one waits until the talker, the brain and any note
+are done (`--max-wait`, 120 s). The recording is stereo: left the user's
+input, right what the talker actually played (cut where it was interrupted).
+
+## The timeline
+
+Each line: wall clock, seconds since the current turn's speech began,
+seconds since its end of speech, and the event:
+
+```
+  18:24:36.51   +0.20s         speech detected (VAD)
+  18:24:39.20   +2.90s  +0.66  pause (0.2s of silence): end-of-turn check
+  18:24:39.20   +2.90s  +0.66  turn complete (smart turn, p=0.99) -> talker + STT
+  18:24:39.88   +3.58s  +1.34  STT heard: 'Which repositories are in this workspace?' (0.68s)
+  18:24:40.93   +4.62s  +2.38  talker first audio (2.38s after end of speech)
+  18:24:41.91   +5.61s  +3.37  brain asked: 'Which repositories are in this workspace?'
+  18:24:44.37   +8.07s  +5.83  talker said: "Let me check. I'll look up which repositories are in this workspace."
+  18:24:45.96   +9.66s  +7.42  brain note after 4.0s: 'The workspace holds about a dozen checkouts. …'
+  18:24:46.02   +9.72s  +7.48  talker finished speaking (playback stalled 1x, 0.1s in all, waiting for the talker)
+  18:24:46.62  +10.32s  +8.08  note injected (0.66s after it arrived): 'The workspace holds about a dozen checkouts. …'
+  18:24:48.07  +11.76s  +9.52  talker speaking the note (1.44s after injection)
+  18:25:03.26  +26.95s +24.71  talker said: 'This workspace has about a dozen checkouts, including agent-harbor, …'
+```
+
+Other events: `speech again: same turn` (a pause Smart Turn judged
+incomplete), `interrupted: talker stops (1.5s of its reply was heard)`,
+`talker was cut off; it had generated …, the user heard ~…`, `the user went
+on before the talker spoke` (a turn that ended too early: the pending reply
+is cancelled and the talker answers both parts), `talker still stopping its
+cancelled reply`, `talker audio ran dry` / `resumes after a gap`, `brain:
+nothing to add`, `talker heard: …` (the talker's own input transcription,
+when it sends one), errors. A per-turn summary (ms from end of speech: turn
+end, talker first audio, STT, brain done, note injected), the note
+latencies, peak RSS and CPU follow at the end.
+
+## Measured (2026-10-20, M1 Pro under heavy load from other sessions, load average 20–30)
+
+File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
+
+| Scenario                                                                  | Fake talker (STT and fake's hearing on gpu-server-002)                                                                                    | gpu-server-002 talker (MiniCPM-o 4.5)                                                                                                                                                                |
+| ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1. "Hi there, how are you doing today?"                                   | split at the comma (Smart Turn p=0.97), reply to both parts; first audio 1.5 s after end of speech; brain: nothing to add (7.4 s)         | same split; first audio 3.2 s; "I'm doing great, thanks for asking! How about you?"; brain: nothing (6.2 s)                                                                                          |
+| 2. "Which repositories are in this workspace?"                            | "Let me check that for you." at 2.5 s; brain note at 13.5 s (10.5 s of agent work); injected 0.03 s after it arrived; spoken 0.65 s later | "Let me check. I'll look up …" at 2.4 s; note at 7.4 s (4.0 s: the session already knew); injected 0.66 s after it arrived (waited for the talker to finish + grace); spoken 1.44 s later, rephrased |
+| 3. Long story, interrupted 2 s in by "Never mind, tell me a joke please." | talker audio stops 0.20 s after the user starts (VAD start window; the flush itself is immediate); joke at 1.2 s                          | stops 0.21 s after; joke at 3.9 s (waited for the talker to finish cancelling)                                                                                                                       |
+
+- End of speech → turn complete: 0.25–0.95 s (VAD 0.2 s + Smart Turn).
+- STT (whole utterance, from turn end): gpu-server-002 faster-whisper
+  large-v3-turbo 0.4–1.1 s; MLX Whisper small in-process 37–86 s and the
+  local speech service 37 s, both because the Mac's GPU was saturated by
+  other work at the time (normally well under a second).
+- Brain: "nothing to add" 2.4–8.4 s; the repositories question 10.5–23.6 s
+  of agent work (it lists the directory; shell commands are refused in
+  read-only mode).
+- Conductor: ~100–120 MiB peak RSS, ~10 % of one core (with HTTP STT).
+
+## Limits and open issues
+
+- Live microphone/speaker mode is implemented (PortAudio via
+  `sounddevice`) but was not exercised here; everything above is file mode.
+- OpenAI Realtime and Gemini Live are untested live (no keys): the OpenAI
+  client is tested against the fake in the GA dialect (session shape, event
+  names, truncate), Gemini against a mock exchange. `tests/test_live_cloud.py`
+  runs when `OPENAI_API_KEY` / `GEMINI_API_KEY` are set. Model names
+  (`gpt-realtime`, `gemini-2.5-flash-native-audio-preview-09-2025`) may need
+  `--talker-model`.
+- gpu-server-002 talker: streams slower than real time (1 s audio chunks
+  with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s
+  to finish a `response.cancel`, and once began the reply after a cancel
+  mid-sentence ("You? How's your day going?").
+- Smart Turn ends "Hi there," as a complete turn; the conductor recovers
+  (cancels the pending reply; the talker answers both items) but the talker
+  pays an extra cancel.
+- Barge-in triggers on any VAD speech (a cough interrupts). No echo
+  cancellation: use headphones or `--half-duplex`.
+- The brain is one agent session: one conductor per brain, and after
+  `/v1/brain/events` has primed it as the thinker, restart it before using
+  it from the other prototypes' `/v1/chat/completions`. A user correction
+  made while the brain works reaches it only with the next request.
+- Notes are relayed by the talker in its own words; nothing checks that it
+  kept the facts. The fake talker's `say` synthesis can itself be slower
+  than real time on a loaded Mac (its "ran dry" lines).

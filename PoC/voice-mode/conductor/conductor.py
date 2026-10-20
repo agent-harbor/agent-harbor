@@ -545,8 +545,8 @@ class Conductor:
                   f" | STT {ms(eos, t.get('stt'))} | brain done {ms(eos, t.get('brain_done'))}"
                   f" | note injected {ms(eos, t.get('note_injected'))}", flush=True)
             if t.get("barge_in"):
-                print(f"          (this turn interrupted the talker {ms(t['speech_start'], t['barge_in']).strip()} ms "
-                      "after its speech was detected)", flush=True)
+                print(f"          (the talker stopped {ms(t["speech_start"], t["barge_in"]).strip()} ms after the user began "
+                      "speaking over it)", flush=True)
         for resp in self.responses.values():
             if resp["kind"] == "note" and resp.get("play_start"):
                 print(f"Note {resp['note'][:60]!r}...: injected -> talker speaking "
@@ -569,6 +569,7 @@ async def run(args):
     stt = make_stt(args.stt, args.stt_model)
     brain = None if args.brain == "none" else BrainClient(args.brain, args.name)
     if brain is not None and not await brain.check():
+        await brain.close()
         raise SystemExit(f"nothing answers at {args.brain}/v1/models: start ../brain/run.sh, or pass --brain none")
     detector = TurnDetector(vad_stop_secs=args.vad_stop_secs, smart_turn=not args.no_smart_turn)
     if stt is not None:
@@ -576,7 +577,13 @@ async def run(args):
         await stt.warm()
         tl.note(f"STT {stt.name} warm in {time.time() - t:.1f}s")
     t = time.time()
-    await talker.connect()
+    try:
+        await talker.connect()
+    except (OSError, RuntimeError, asyncio.TimeoutError) as e:
+        for part in (stt, brain):
+            if part is not None:
+                await part.close()
+        raise SystemExit(f"talker {talker.name}: {e or type(e).__name__}") from None
     tl.note(f"talker {talker.name} connected in {time.time() - t:.2f}s; brain {args.brain}; "
             f"STT {stt.name if stt else 'none'}")
 

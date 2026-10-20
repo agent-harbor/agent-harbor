@@ -1,0 +1,14 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Example configuration: ./run.sh --config conductor.example.toml
+# Keys are the command-line options (dashes or underscores); flags win.
+
+# The talker on gpu-server-002 (MiniCPM-o 4.5); "openai" or "gemini" for the cloud ones.
+talker = "ws://gpu-server-002.local:8770"
+# faster-whisper large-v3-turbo on gpu-server-002 (the speech service).
+stt = "http://gpu-server-002.local:8771"
+stt-model = "deepdml/faster-whisper-large-v3-turbo-ct2"
+brain = "http://127.0.0.1:8787"
+name = "Harbor"
+note-grace = 0.6
