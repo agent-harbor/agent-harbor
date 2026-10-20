@@ -21,6 +21,14 @@
 //! so no test reads the host's keyring. The keyring test points
 //! `DBUS_SESSION_BUS_ADDRESS` at a private bus that hosts a fake Secret Service
 //! (`common/fake_secret_service.rs`, which explains why that fake is needed).
+//!
+//! The `add` tests on a vault-enrolled device create a real vault and run the
+//! real `ah` binary. The `grok login` one replaces only the agent's login with
+//! a fake `grok` script (`common/fake_grok_login.rs`, selected with
+//! `AH_GROK_BINARY`): the real login is an interactive browser OAuth flow
+//! against xAI that a test cannot complete. Classification, the registry, the
+//! seal and the warning are the real code.
+//!
 //! Every token in these tests is an obviously fake fixture string.
 
 use ah_credentials::{
@@ -231,6 +239,164 @@ fn test_credentials_add_grok_imports_auth_json() -> Result<(), Box<dyn std::erro
     })?;
 
     Ok(())
+}
+
+// =============================================================================
+// `add` on a vault-enrolled device: rotating logins are recorded and warned
+// =============================================================================
+
+#[cfg(unix)]
+#[path = "common/fake_grok_login.rs"]
+mod fake_grok_login;
+
+/// The fixture vault passphrase for the `add` tests.
+const ADD_VAULT_PASSPHRASE: &str = "add-test-vault-passphrase";
+
+/// The phrase `rotating_credential_warning` always contains.
+const ROTATING_WARNING: &str = "is a rotating OAuth credential";
+
+/// `ah` isolated in `home`: the registry and vault under it, the OS keyring
+/// disabled, no inherited xAI key, and the vault unlocked by passphrase.
+fn add_cmd(home: &std::path::Path) -> Command {
+    let mut cmd = ah_bin();
+    cmd.env("AH_HOME", home)
+        .env("HOME", home)
+        .env("_AH_TEST_HOME", home)
+        .env("AH_DISABLE_KEYCHAIN_FALLBACK", "1")
+        .env("AH_VAULT_PASSPHRASE", ADD_VAULT_PASSPHRASE)
+        .env("AGENT_BROWSER_PROFILES_DIR", home.join("browser-profiles"))
+        .env_remove("DBUS_SESSION_BUS_ADDRESS")
+        .env_remove("XAI_API_KEY")
+        .env_remove("GROK_CODE_XAI_API_KEY")
+        .env_remove("AH_GROK_BINARY")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL");
+    cmd
+}
+
+/// Create the vault in `home`, so `add` seals what it stores.
+fn init_vault(home: &std::path::Path) {
+    let (output, log) = run_logged(
+        "credentials_add_init_vault",
+        add_cmd(home).args(["credentials", "init", "--device-name", "add-test-device"]),
+    );
+    let _failure_log = FailureLog(log);
+    assert!(output.status.success(), "credentials init must succeed");
+}
+
+/// Run `ah credentials --json add grok <name>` and return the parsed report,
+/// its stderr and the stored account.
+fn add_grok(
+    home: &TempDir,
+    test: &str,
+    name: &str,
+    cmd: &mut Command,
+) -> (serde_json::Value, String, Account, PathBuf) {
+    let (output, log) = run_logged(
+        test,
+        cmd.args(["credentials", "--json", "add", "grok", name]),
+    );
+    let failure_log = FailureLog(log.clone());
+    assert!(output.status.success(), "add must succeed");
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("add --json output is one JSON document");
+    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    let cfg = config_for(home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let account = rt.block_on(async {
+        load_registry(&cfg)
+            .await
+            .expect("load registry")
+            .find_account_by_name_and_agent(name, &AgentSoftware::Grok)
+            .cloned()
+            .expect("added Grok account should be registered")
+    });
+    drop(failure_log);
+    (report, stderr, account, log)
+}
+
+/// `ah credentials add grok` runs `grok login` and stores its OAuth login,
+/// which carries a refresh token. On a vault-enrolled device `add` seals it,
+/// which is the specified opt-in into sync, so it must record the account as
+/// `rotating-token` and print the concurrent-use warning
+/// (`specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential Tier").
+#[cfg(unix)]
+#[test]
+fn test_credentials_add_grok_login_records_rotating_kind_and_warns() {
+    let home = TempDir::new().expect("tempdir");
+    init_vault(home.path());
+    let fake_grok = fake_grok_login::write_fake_grok_login(&home.path().join("fake-bin"));
+
+    let mut cmd = add_cmd(home.path());
+    cmd.env(fake_grok_login::GROK_BINARY_ENV, &fake_grok);
+    let (report, stderr, account, log) = add_grok(
+        &home,
+        "credentials_add_grok_login_rotating",
+        "grok-login",
+        &mut cmd,
+    );
+    let _failure_log = FailureLog(log);
+
+    assert_eq!(report["action"], "added");
+    assert_eq!(report["credential_kind"], "rotating-token");
+    assert_eq!(
+        report["vault_object"],
+        ah_vault::object_id("grok-login", "grok").as_str(),
+        "add seals the login on a vault-enrolled device"
+    );
+    assert!(
+        stderr.contains(&format!("grok-login/grok {ROTATING_WARNING}")),
+        "a sealed rotating add must print rotating_credential_warning"
+    );
+    assert_eq!(
+        account.credential_kind,
+        Some(ah_credentials::CredentialKind::RotatingToken)
+    );
+
+    let cfg = config_for(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let stored = rt
+        .block_on(read_account_credentials(&cfg, &account, None))
+        .expect("read stored");
+    assert_eq!(
+        stored["https://auth.x.ai::fixture-client"]["refresh_token"],
+        "fixture-grok-refresh"
+    );
+}
+
+/// An xAI API key added with `ah credentials add grok` is not rotating: it is
+/// sealed as before, keeps an unrecorded `credential_kind` (as `import` leaves
+/// it), and prints no rotating warning.
+#[test]
+fn test_credentials_add_grok_api_key_keeps_kind_unset_and_does_not_warn() {
+    let home = TempDir::new().expect("tempdir");
+    init_vault(home.path());
+
+    let mut cmd = add_cmd(home.path());
+    cmd.env("XAI_API_KEY", "xai-fixture-not-a-real-key");
+    let (report, stderr, account, log) = add_grok(
+        &home,
+        "credentials_add_grok_api_key",
+        "metered-xai",
+        &mut cmd,
+    );
+    let _failure_log = FailureLog(log);
+
+    assert_eq!(report["action"], "added");
+    assert!(
+        report["credential_kind"].is_null(),
+        "an API key keeps an unrecorded kind"
+    );
+    assert_eq!(
+        report["vault_object"],
+        ah_vault::object_id("metered-xai", "grok").as_str(),
+        "a non-rotating add is sealed as before"
+    );
+    assert!(
+        !stderr.contains(ROTATING_WARNING),
+        "a non-rotating add must not print the rotating warning"
+    );
+    assert_eq!(account.credential_kind, None);
 }
 
 // =============================================================================

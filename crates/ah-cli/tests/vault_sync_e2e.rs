@@ -27,6 +27,12 @@
 //! Finally the test opens device B's installed object through the vault library
 //! and asserts it decrypts to **byte-identical** plaintext — a genuine
 //! end-to-end credential sync across two devices, no stubs or `#[ignore]`.
+//!
+//! The `add` test (`e2e_added_rotating_login_is_sealed_with_a_warning_and_pushed`)
+//! replaces only the agent's login with a fake `grok` script
+//! (`common/fake_grok_login.rs`, selected with `AH_GROK_BINARY`), because the
+//! real `grok login` is an interactive browser OAuth flow against xAI. The
+//! seal, the warning and the push through the mock relay are the real code.
 
 #![allow(clippy::disallowed_methods)] // Tests print diagnostics.
 
@@ -489,6 +495,16 @@ async fn e2e_minted_accounts_materialize_on_a_second_device() {
 /// `AH_DISABLE_KEYCHAIN_FALLBACK` and the cleared session bus keep the OS
 /// keyring out of reach.
 fn run_ah_isolated_logins(ah_home: &std::path::Path, args: &[&str]) -> (bool, String, String) {
+    run_ah_isolated_logins_with_env(ah_home, args, &[])
+}
+
+/// [`run_ah_isolated_logins`] with extra environment variables (for example
+/// the fake `grok` binary an `add` runs).
+fn run_ah_isolated_logins_with_env(
+    ah_home: &std::path::Path,
+    args: &[&str],
+    extra_env: &[(&str, &std::ffi::OsStr)],
+) -> (bool, String, String) {
     let output = Command::new(assert_cmd::cargo::cargo_bin("ah"))
         .args(args)
         .env("AH_HOME", ah_home)
@@ -507,6 +523,8 @@ fn run_ah_isolated_logins(ah_home: &std::path::Path, args: &[&str]) -> (bool, St
         .env_remove("AH_REMOTE_SERVER")
         .env_remove("AH_REST_BASE_URL")
         .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
+        .env_remove("AH_GROK_BINARY")
+        .envs(extra_env.iter().copied())
         .output()
         .expect("spawn ah");
     (
@@ -674,6 +692,102 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
     let mut expected = vec![agy_id.clone(), grok_id.clone()];
     expected.sort();
     assert_eq!(pushed, expected, "--include-rotating uploads both: {out}");
+
+    mock.stop().await;
+    let _ = std::fs::remove_file(&log);
+}
+
+#[cfg(unix)]
+#[path = "common/fake_grok_login.rs"]
+mod fake_grok_login;
+
+/// `ah credentials add grok` of a `grok login` (a rotating OAuth login) on a
+/// vault-enrolled device seals it at once: running a fresh login for Agent
+/// Harbor there is the specified opt-in into sync, unlike `import`. Because the
+/// following plain `push` uploads it without a word (its object is unchanged),
+/// `add` must record it as `rotating-token` and print the concurrent-use
+/// warning itself, and the uploaded envelope must carry that kind so a
+/// receiving device treats it as executor-scoped
+/// (`specs/Credential-Minting-and-Sync.md` §"Sync Policy by Credential Tier").
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_added_rotating_login_is_sealed_with_a_warning_and_pushed() {
+    let log = bridge_test_log();
+    let mock = start_mock().await;
+    let dev = tempdir().expect("tempdir");
+    let creds = credentials_dir(dev.path());
+    write_session(dev.path(), &mock.base_url);
+    let fake_grok = fake_grok_login::write_fake_grok_login(&dev.path().join("fake-bin"));
+    let grok_env = [(fake_grok_login::GROK_BINARY_ENV, fake_grok.as_os_str())];
+
+    let check = |what: &str, (ok, out, err): (bool, String, String)| -> (String, String) {
+        append_log(&log, &format!("== {what}\nstdout:\n{out}\nstderr:\n{err}"));
+        assert!(
+            ok,
+            "{what} failed; log: {} ({} bytes)",
+            log.display(),
+            std::fs::metadata(&log).map(|m| m.len()).unwrap_or(0)
+        );
+        (out, err)
+    };
+
+    check(
+        "init",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "init", "--device-name", "device-a"],
+        ),
+    );
+
+    let grok_id = ah_vault::object_id("grok-login", "grok");
+    let (out, err) = check(
+        "add grok",
+        run_ah_isolated_logins_with_env(
+            dev.path(),
+            &["credentials", "--json", "add", "grok", "grok-login"],
+            &grok_env,
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("add json");
+    assert_eq!(report["credential_kind"], "rotating-token", "{out}");
+    assert_eq!(report["vault_object"], grok_id.as_str(), "{out}");
+    assert!(
+        err.contains("grok-login/grok is a rotating OAuth credential"),
+        "add must warn that the sealed login rotates; log: {}",
+        log.display()
+    );
+
+    // The sealed envelope carries the kind, so a pulling device sees it too.
+    let mut vault = ah_vault::Vault::open(&creds);
+    vault.unlock(PASSPHRASE).expect("unlock vault");
+    let envelope: Value =
+        serde_json::from_slice(&vault.open_object(&grok_id).expect("open sealed add"))
+            .expect("envelope json");
+    assert_eq!(
+        envelope["account"]["credential_kind"], "rotating-token",
+        "the sealed envelope must record the rotating kind"
+    );
+
+    // A plain push uploads it: `add` opted it in.
+    let (out, _) = check(
+        "push",
+        run_ah_isolated_logins(
+            dev.path(),
+            &["credentials", "--json", "push", "--server", &mock.base_url],
+        ),
+    );
+    let report: Value = serde_json::from_str(out.trim()).expect("push json");
+    let pushed: Vec<&str> = report["pushed"]
+        .as_array()
+        .expect("pushed")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(
+        pushed,
+        vec![grok_id.as_str()],
+        "a plain push uploads the added rotating login: {out}"
+    );
 
     mock.stop().await;
     let _ = std::fs::remove_file(&log);

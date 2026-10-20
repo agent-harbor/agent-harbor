@@ -420,6 +420,11 @@ recognized `auth_method` (`consumer` or `gcp`) and a structured OAuth token:
 }
 ```
 
+This file is where older `agy` releases kept the login. Current releases keep
+it in the OS keyring and write this file, or
+`~/.gemini/jetski-standalone-oauth-token`, only when the keyring cannot be
+used; see [AntiGravity.md § Credentials](../../specs/3rd-Party-Agents/AntiGravity.md#credentials).
+
 There is no `auth.json`, and the binary exposes no `AGY_API_KEY` /
 `AGY_API_BASE_URL` env override — a `strings` sweep of `agy` 1.1.5 finds only
 `AGY_BUSINESS_PAYGO_TIER` among `AGY_*` names.

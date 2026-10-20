@@ -56,12 +56,32 @@ OPTIONS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
-  Launch agent-specific acquisition in an isolated temp HOME, extract credentials, write
-  registry entry, and mark status active/expired based on extraction metadata.
+  `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
+  writes a registry entry, and marks status active/expired based on extraction metadata.
+  On a device with a vault it then seals the entry for `push`/`sync`, whatever its kind:
+  adding a login for Agent Harbor is the opt-in into sync. A login whose payload carries a
+  refresh token anywhere is recorded with `credential_kind` `rotating-token`, as `import`
+  records it, and when it is sealed `add` prints the concurrent-use warning, because the
+  next plain `push` uploads it without one. Other payloads (an API key such as
+  `XAI_API_KEY`) keep an unrecorded kind and print no warning.
+
+  `import` copies the login the agent already holds on this host (home directory, OS
+  keyring) into a registry entry without re-authenticating. `antigravity` is an alias of
+  `agy`; `agy` is read from the OS keyring first, then from its two token files (see
+  [3rd-Party-Agents/AntiGravity.md](../3rd-Party-Agents/AntiGravity.md#ah-credentials-import-agy)),
+  and when nothing usable is found the error names every location checked.
+
+  An imported login whose payload carries a refresh token anywhere (an agy, `grok login`,
+  Codex or Claude OAuth login) is recorded with `credential_kind` `rotating-token`, is not
+  sealed into the vault, and prints the concurrent-use warning plus a note that only
+  `ah credentials push --include-rotating` uploads it. Other imported payloads are sealed
+  on a device with a vault, as `add` does. With `--json`, the output of both `add` and
+  `import` includes `credential_kind` and `vault_object` (null when not sealed); the notes
+  go to stderr.
 
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
@@ -302,8 +322,11 @@ DESCRIPTION
 
   Shareable soft credentials (`LongLivedIssuedToken`, `StaticKey`, `Migratable`
   `SessionBundle`) and enrolled hard factors sync by default. Rotating OAuth tokens
-  (`RotatingToken`) are sealed only when opted in (`mint`/`add`/`import` on a device
-  with a vault, or `--include-rotating`) and emit a concurrent-use warning.
+  (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
+  vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
+  `mint`, `add` or `push`. `import` never opts in: an imported login that carries a refresh
+  token is kept out of the vault until `push --include-rotating` (see
+  `ah credentials add / import`).
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL

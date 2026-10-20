@@ -803,6 +803,7 @@ impl CredentialsArgs {
                         pass.as_deref(),
                         vault_passphrase,
                         &credentials_config,
+                        self.json,
                     )
                     .await
                 }
@@ -2219,6 +2220,7 @@ fn maybe_prompt_passphrase(
     Ok(Some(buf.trim_end().to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn add_account(
     agent: AgentKind,
     name: Option<String>,
@@ -2226,6 +2228,7 @@ async fn add_account(
     passphrase: Option<&str>,
     vault_passphrase: Option<String>,
     config: &CredentialsConfig,
+    json_output: bool,
 ) -> Result<()> {
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
@@ -2314,7 +2317,10 @@ async fn add_account(
         }
     };
 
-    print_add_output(&acquisition.account, &acquisition.credential_file, false);
+    // `add` seals whatever the kind: running a fresh login for Agent Harbor
+    // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
+    // (unlike `import`, which keeps a rotating login local). The account's
+    // `credential_kind` was recorded by `acquire_and_store`.
     let seal = vault_bridge::seal_after_store(
         config,
         &acquisition.account.name,
@@ -2323,7 +2329,42 @@ async fn add_account(
         passphrase,
     )
     .await;
-    eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+    let account = &acquisition.account;
+    if json_output {
+        let vault_object = match &seal {
+            vault_bridge::SealAfterStore::Sealed(id) => Some(id.clone()),
+            _ => None,
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "action": "added",
+                "account": account.name,
+                "agent": format!("{:?}", agent),
+                "encrypted": encrypted,
+                "credential_file": acquisition.credential_file.display().to_string(),
+                "credential_kind": account.credential_kind.map(|kind| kind.as_str()),
+                "vault_object": vault_object,
+            }))?
+        );
+    } else {
+        print_add_output(account, &acquisition.credential_file, false);
+        eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
+    }
+    // A sealed rotating login is uploaded by the next plain `push`, which
+    // says nothing about it (its object is then unchanged), so warn here. The
+    // notice goes to stderr in both modes, so `--json` stdout stays a single
+    // JSON document.
+    if account.credential_kind.is_some() && matches!(seal, vault_bridge::SealAfterStore::Sealed(_))
+    {
+        eprintln!(
+            "  Note: {}",
+            vault_bridge::rotating_credential_warning(&vault_bridge::account_label(
+                &account.name,
+                &account.agent
+            ))
+        );
+    }
     Ok(())
 }
 
@@ -2487,17 +2528,11 @@ async fn import_account(
     account.encrypted = encrypted;
     account.status = AccountStatus::Active;
     account.last_used = Utc::now();
-    // An agent's own login usually carries a refresh token, often nested
-    // (agy `token.refresh_token`, Grok `<issuer>::<client>.refresh_token`,
-    // Codex `tokens.refresh_token`). Record it as executor-scoped so it is
-    // never treated as a shareable key. Other payloads keep an unrecorded
-    // kind, as before: recording a shared kind would change how a launch
-    // treats the account (see `credential_kind` in `agent/start.rs`).
-    let classified = ah_credentials::CredentialKind::classify_deep(&agent_software, &credentials);
-    let executor_scoped = classified.requires_executor_scope();
-    if executor_scoped {
-        account.credential_kind = Some(classified);
-    }
+    // Record a rotating login as executor-scoped; other payloads keep an
+    // unrecorded kind (see `recorded_login_kind`).
+    account.credential_kind =
+        crate::credentials::acquisition_service::recorded_login_kind(&agent_software, &credentials);
+    let executor_scoped = account.credential_kind.is_some();
 
     // Store in registry
     registry.add_account(account.clone()).await?;
