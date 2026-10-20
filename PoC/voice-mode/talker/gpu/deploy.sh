@@ -24,7 +24,7 @@ image=voice-talker:latest
 remote_dir='~/voice-poc/talker-src'
 # Model settings passed through to the container when set (see minicpm.py).
 envs=""
-for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TORCH_THREADS TALKER_NICE; do
+for v in TALKER_PROFILE TALKER_TTS_FP16 TALKER_FLOW_STEPS TALKER_TORCH_THREADS; do
   [[ -n "${!v:-}" ]] && envs+=" -e $v=${!v}"
 done
 
@@ -52,7 +52,7 @@ scp -q "$here/gpu/Dockerfile" "$here/gpu/requirements.txt" "$host:$remote_dir/gp
 ssh "$host" "cd $remote_dir && docker build -q -f gpu/Dockerfile -t $image . && \
   (docker rm -f $name >/dev/null 2>&1 || true) && \
   docker run -d --name $name --restart unless-stopped \
-    --device nvidia.com/gpu=$gpu --cap-add SYS_NICE -e TALKER_NICE=-10$envs \
+    --device nvidia.com/gpu=$gpu --cap-add SYS_NICE -e TALKER_NICE=${TALKER_NICE:--20}$envs \
     -v \$HOME/voice-poc/hf:/hf \
     -p 0.0.0.0:$port:8770 \
     $image"
