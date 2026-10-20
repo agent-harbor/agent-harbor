@@ -781,9 +781,13 @@ async fn run_job(state: AppState, tenant: TenantContext, job: HostedByoExecution
     {
         Ok(Some(session)) => crate::hosted_task_state_sync::not_started(&session.status),
         Ok(None) => false,
+        // Unknown is treated as not started, so a session never starts on
+        // state it was not given. That is safe for one whose agent did start:
+        // its replica already has a base (its copy-in wrote it), so the
+        // reconcile merges rather than copies.
         Err(err) => {
             tracing::error!(session_id, error = %err, "failed to read the hosted session");
-            false
+            true
         }
     };
     if not_started {

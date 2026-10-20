@@ -604,12 +604,23 @@ async fn task_route(
 /// The executor that holds `task_id`'s `.ah/` state (the executor its earliest
 /// placed session runs on, [`HostedWorkspace::for_task`]), without asking
 /// whether it is connected; `None` for a task with no placed session.
+///
+/// Each placement is read in `tenant`'s signed transaction, and a read that
+/// fails is an error, never "no placement": the task state sync decides from
+/// this whether a session runs on another executor than its task's, and
+/// skipping a placement it could not read would name a later session's
+/// executor as the task's and silently drop that session's sync.
 pub async fn task_executor_id(
     state: &AppState,
     tenant: &TenantContext,
     task_id: &str,
 ) -> ServerResult<Option<String>> {
-    Ok(task_route(state, tenant, task_id).await?.map(|(executor_id, _, _)| executor_id))
+    let mut sessions = crate::handlers::sdk::task_sessions(state, tenant, task_id).await?;
+    sessions.sort_by(|left, right| {
+        left.created_at.cmp(&right.created_at).then_with(|| left.id.cmp(&right.id))
+    });
+    let session_ids = sessions.into_iter().map(|session| session.id).collect::<Vec<_>>();
+    crate::hosted_placement::task_executor(state, tenant, &session_ids).await
 }
 
 /// The executor placement of `session_id`, read in `tenant`'s signed
