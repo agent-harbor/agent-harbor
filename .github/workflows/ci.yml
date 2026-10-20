@@ -488,12 +488,25 @@ jobs:
         if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
         run: just probe-account-cache-affinity
 
+      # `!cancelled()` rather than the implicit `success()`, on this step and the
+      # four it needs. A suite earlier in this job is an independent package, but
+      # with `success()` its failure SKIPS everything after it -- so in run
+      # 39416216194 one flaky `ah-extensions` test (a barrier-synchronised
+      # eight-thread race; see
+      # issues/2026-10-20-the-extensions-trust-anchor-reader-rejects-a-concurrently-replaced-file.org)
+      # skipped the library-unit shard entirely, and the promotion the shard
+      # exists to measure got no Linux result at all. That was the second Linux
+      # measurement lost in a row.
+      #
+      # The job still FAILS on the real failure -- nothing here suppresses an
+      # error. What changes is that the expensive, load-bearing measurement is no
+      # longer hidden behind a cheap one.
       - name: Build sandbox helper binary (Linux)
-        if: matrix.name == 'x86_64-linux'
+        if: ${{ !cancelled() && matrix.name == 'x86_64-linux' }}
         run: just build-sbx-helper-release
 
       - name: Build cgroup enforcement test binaries (Linux)
-        if: matrix.name == 'x86_64-linux'
+        if: ${{ !cancelled() && matrix.name == 'x86_64-linux' }}
         run: just build-cgroup-tests
 
       # TODO: Enable test filesystems and daemon for full E2E coverage.
@@ -526,12 +539,15 @@ jobs:
       #   run: just start-ah-fs-snapshots-daemon
 
       - name: Install Node.js dependencies
+        if: ${{ !cancelled() }}
         run: yarn install --frozen-lockfile
 
       - name: Clean CI skipped tests directory
+        if: ${{ !cancelled() }}
         run: just clean-ci-skipped-tests
 
       - name: Run library-unit tests (shard ${{ matrix.shard }}/${{ matrix.total }})
+        if: ${{ !cancelled() }}
         # The workspace-wide integration suite mixes real-agent, VM, remote-SSH,
         # editor, and host-service tests. Those belong in capability-specific
         # workflows; running them on a generic PR worker makes unavailable host
