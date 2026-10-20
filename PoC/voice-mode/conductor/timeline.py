@@ -18,7 +18,8 @@ class Timeline:
         self.out = out or sys.stdout
         self.speech_start = None  # current user turn: VAD speech start
         self.eos = None  # current user turn: end of speech (VAD stop minus its silence window)
-        self.lines = []  # every printed line, for tests and the summary
+        self.lines = []  # every printed line
+        self.events = []  # (time, what) of every line, for tests
 
     def new_turn(self, speech_start):
         self.speech_start = speech_start
@@ -33,6 +34,7 @@ class Timeline:
         clock = time.strftime("%H:%M:%S", time.localtime(now)) + f".{int(now * 100) % 100:02d}"
         line = f"  {clock}  {now - start:+6.2f}s {after}  {what}"
         self.lines.append(line)
+        self.events.append((now, what))
         if not self.quiet:
             print(line, file=self.out, flush=True)
         return line
