@@ -338,12 +338,13 @@ mod imp {
         pub(super) fn members(&self) -> Vec<u32> {
             self.with_state(|state| {
                 state.walker.remember(&mut state.guard);
-                // The guard remembers every member it ever proved; only the
-                // ones not proven exited (identity-checked) are the tree now.
-                state
-                    .guard
-                    .survivors()
+                // The guard remembers every member it ever proved below the
+                // root; only the ones not proven exited (identity-checked) are
+                // the tree now. The root is a member while it still names the
+                // adopted process, as on macOS and as `terminate` reports it.
+                self.live_root()
                     .into_iter()
+                    .chain(state.guard.survivors())
                     .filter_map(|pid| u32::try_from(pid).ok())
                     .collect()
             })
@@ -381,6 +382,12 @@ mod imp {
                     state.guard.survivors().is_empty() && self.live_root().is_none()
                 });
                 state.walker.kill_tree(&mut state.guard);
+                // `kill_tree` reaches what still descends from the root. A
+                // member whose parent exited during the grace period (a
+                // `setsid()` grandchild orphaned when its parent took the
+                // SIGTERM) no longer does, and was left stopped by the freeze;
+                // it is still a remembered member, identity-checked here.
+                let _ = state.guard.signal_members(libc::SIGKILL);
                 self.signal_root(libc::SIGKILL);
                 sleep_until(force, || {
                     state.walker.remember(&mut state.guard);

@@ -1736,7 +1736,8 @@ mod tests {
     #[test]
     fn an_identified_tree_is_terminated_and_a_recycled_pid_is_not() {
         let mut tree = ah_test_process_tree::ProcessTree::new("lease_identified_tree");
-        let mut command = std::process::Command::new("/bin/sleep");
+        // `sleep` from `PATH`: NixOS has no `/bin/sleep`.
+        let mut command = std::process::Command::new("sleep");
         command.arg("120");
         let child = tree.spawn(&mut command).expect("spawn a probe process");
         let pid = child.id();
