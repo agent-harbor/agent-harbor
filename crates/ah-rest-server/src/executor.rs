@@ -18400,6 +18400,24 @@ mod tests {
         Ok(())
     }
 
+    /// Copilot has no fork writer, so no branch stamps its version, and its
+    /// recording records none — by design, not because its adapter cannot be
+    /// found: `agent_by_name` resolves the REST spelling `copilot`.
+    #[tokio::test]
+    async fn a_copilot_recording_records_no_version_because_copilot_cannot_be_forked() {
+        let mut agent = make_request().agents.remove(0);
+        agent.agent.software = AgentSoftware::Copilot;
+        assert_eq!(
+            crate::handlers::sessions::native_fork_agent_type(&agent),
+            None
+        );
+        assert!(ah_agents::agent_by_name(AgentSoftware::Copilot.cli_arg()).is_some());
+        assert_eq!(
+            recorded_agent_version(&agent, &on_this_host(&[])).await,
+            None
+        );
+    }
+
     /// Verifies FilteredSnapshotPolicy is instantiated when both command tracing
     /// and filtered snapshot policy are enabled.
     #[tokio::test]

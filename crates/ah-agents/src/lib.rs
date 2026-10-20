@@ -479,8 +479,10 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
         #[cfg(feature = "cursor-cli")]
         "cursor-gui" => Some(Box::new(cursor::CursorGuiAgent::new())),
 
+        // `copilot` is the REST/launcher spelling (`AgentSoftware::Copilot`'s
+        // `cli_arg`); `copilot-cli` is the adapter's own name.
         #[cfg(feature = "copilot-cli")]
-        "copilot-cli" => Some(Box::new(copilot::CopilotAgent::new())),
+        "copilot" | "copilot-cli" => Some(Box::new(copilot::CopilotAgent::new())),
 
         #[cfg(feature = "gemini")]
         "gemini" => Some(Box::new(gemini::GeminiAgent::new())),
@@ -1014,6 +1016,52 @@ mod tests {
         let agent = agent_by_name("grok");
         assert!(agent.is_some());
         assert_eq!(agent.unwrap().name(), "grok");
+    }
+
+    /// The adapter a session of `software` is driven by, named as the adapter
+    /// names itself, when this build compiles one in. Exhaustive on purpose:
+    /// a new `AgentSoftware` variant does not compile until it is decided
+    /// here.
+    fn compiled_adapter_for(software: ah_domain_types::AgentSoftware) -> Option<&'static str> {
+        use ah_domain_types::AgentSoftware;
+        match software {
+            AgentSoftware::Claude => cfg!(feature = "claude").then_some("claude"),
+            AgentSoftware::Codex => cfg!(feature = "codex").then_some("codex"),
+            AgentSoftware::Copilot => cfg!(feature = "copilot-cli").then_some("copilot-cli"),
+            AgentSoftware::Gemini => cfg!(feature = "gemini").then_some("gemini"),
+            AgentSoftware::Opencode => cfg!(feature = "opencode").then_some("opencode"),
+            AgentSoftware::Qwen => cfg!(feature = "qwen").then_some("qwen"),
+            AgentSoftware::CursorCli => cfg!(feature = "cursor-cli").then_some("cursor-cli"),
+            AgentSoftware::Cursor => cfg!(feature = "cursor-cli").then_some("cursor-gui"),
+            AgentSoftware::Goose => cfg!(feature = "goose").then_some("goose"),
+            AgentSoftware::Grok => cfg!(feature = "grok-build").then_some("grok"),
+            AgentSoftware::Amp => cfg!(feature = "amp").then_some("amp"),
+            AgentSoftware::AntiGravity => Some("agy"),
+            AgentSoftware::Antigravity => Some("antigravity"),
+            AgentSoftware::Acp => cfg!(feature = "acp").then_some("acp"),
+            // Browser-automation agents: no CLI adapter drives them.
+            AgentSoftware::CloudCodex
+            | AgentSoftware::CloudCopilot
+            | AgentSoftware::CloudCursor
+            | AgentSoftware::CloudJules => None,
+        }
+    }
+
+    /// Every name a REST session carries (`AgentSoftware::cli_arg`) resolves
+    /// to that agent's adapter. Callers such as the REST executor's recording
+    /// version probe look the adapter up by that spelling, and a spelling the
+    /// registry does not know made them silently find none: `copilot` was
+    /// registered only as `copilot-cli`.
+    #[test]
+    fn every_rest_agent_name_resolves_to_its_adapter() {
+        for &software in ah_domain_types::AgentSoftware::all() {
+            assert_eq!(
+                agent_by_name(software.cli_arg()).map(|adapter| adapter.name()),
+                compiled_adapter_for(software),
+                "agent_by_name({:?}) for {software:?}",
+                software.cli_arg()
+            );
+        }
     }
 }
 
