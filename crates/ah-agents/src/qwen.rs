@@ -493,6 +493,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_qwen_prepare_launch_openai_noninteractive_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -533,6 +534,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn placeholder_api_key_preserves_operator_key_on_qwen_argv_and_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
@@ -565,6 +567,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_qwen_prepare_launch_openai_interactive_prompt_flags() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();

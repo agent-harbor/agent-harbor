@@ -1359,6 +1359,7 @@ mod tests {
     /// scrubbed environment, in the session's working directory.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial(env)]
     async fn claude_outcomes_are_told_apart_and_the_environment_is_scrubbed() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("work");

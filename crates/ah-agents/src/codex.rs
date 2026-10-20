@@ -3153,6 +3153,7 @@ mod tests {
 
     /// Verifies effort-suffixed model ids are stripped when using ChatGPT OAuth auth.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_strips_effort_suffix_for_chatgpt_oauth() {
         use tempfile::TempDir;
 
@@ -3216,6 +3217,7 @@ mod tests {
     /// Verifies effort-suffixed model ids are stripped when Codex auth.json uses the
     /// modern `tokens` format (used by ChatGPT OAuth-based Codex sessions).
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_strips_effort_suffix_for_chatgpt_tokens_format() {
         use tempfile::TempDir;
 
@@ -3278,6 +3280,7 @@ mod tests {
     /// Verifies AH does not invent a Codex model when the user did not provide one.
     /// In that case Codex should use `$CODEX_HOME/config.toml` and its native defaults.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_without_model_uses_codex_native_default() {
         use tempfile::TempDir;
 
@@ -3479,6 +3482,7 @@ mod tests {
     /// locally; with no API server Codex runs on its built-in OpenAI provider
     /// and compacts remotely.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_carries_compaction_and_its_provider() {
         use crate::agent_compaction::{CompactionLaunch, CompactionProvider};
         use tempfile::TempDir;
@@ -3539,6 +3543,7 @@ mod tests {
     /// Verifies custom API endpoints are passed via both legacy environment
     /// variables and Codex's current `openai_base_url` config override.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_sets_openai_base_url_config_override() {
         use tempfile::TempDir;
 
@@ -3595,6 +3600,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_uses_inline_tui_for_interactive_recording() {
         use tempfile::TempDir;
 
@@ -3814,6 +3820,7 @@ Options:
     /// fake (which colours like clap) sees `NO_COLOR=1` and no
     /// `CLICOLOR_FORCE`, and the launch still gets the flag.
     #[tokio::test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     async fn no_daemon_probe_asks_for_plain_help_under_clicolor_force() {
         use tempfile::TempDir;
@@ -3906,6 +3913,7 @@ Options:
     /// interactive command line carries `--no-daemon`. A Codex that lists the
     /// flag gets it, once, before the prompt; the probe runs once per binary.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn interactive_launch_passes_no_daemon_when_codex_supports_it() {
         use tempfile::TempDir;
@@ -3971,6 +3979,7 @@ Options:
     /// would refuse the unknown flag and the launch would fail instead.
     /// `codex exec` never receives it either, whatever the TUI supports.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn no_daemon_is_omitted_without_support_and_for_exec() {
         use tempfile::TempDir;
@@ -4037,6 +4046,7 @@ Options:
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prepare_launch_uses_stdin_file_for_exec_prompt() {
         use tempfile::TempDir;
@@ -4814,6 +4824,7 @@ exit 17
 
     /// Verifies MCP server TOML config generated with env vars and features.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_prepare_launch_with_mcp_servers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
