@@ -912,6 +912,16 @@ already captured.
   future is not started. It is reported `throttled` with `retryNotBefore`
   (the stored `throttled_until`) and the stored `deferredCount`, and no
   browser is started. `--ignore-throttle` starts it anyway.
+- **An unreadable sweep state fails closed.** If the `BackfillSweepState`
+  cannot be read, the window cannot be checked, and it is never taken to be
+  closed. The sweep is `error`, its `error` naming the failed read, and no
+  browser is started; the stored state stays as it is. `--ignore-throttle`
+  starts the sweep anyway, since the user has opted out of the window, and
+  prints a warning naming the failed read on stderr (in `--json` mode too).
+  Such a sweep does not overwrite the state with a guess: one that ends
+  `error` or `not-authenticated`, which would keep the old window, records
+  nothing; one that ends otherwise records its own state, which does not
+  depend on the old one.
 - **`--force`** sends an empty skip set, so every listed conversation is
   read again and its turns and source capture are replaced. It is still
   paced. It never stores a page-scraped copy over a captured row (§3.4), and
@@ -941,7 +951,11 @@ A sweep that stored any scraped conversation, or listed from the page, ends
 `not-authenticated`, `throttled`, `partial`, `ok`. The count of scraped
 conversations is reported. A scraped copy is never stored over a row that
 has a source capture (the existing guard). It is counted in
-`keptCapturedCount` and not in `syncedCount`.
+`keptCapturedCount` and not in `syncedCount`. The guard fails closed: if the
+store cannot tell whether the row has a capture, the scraped copy is not
+stored and the sweep ends `error`, as a failed store write does (§6.5), its
+`error` naming the session and the failed check. Chunks stored before it
+stay stored, and no further chunk is requested.
 
 #### ChatGPT account context
 

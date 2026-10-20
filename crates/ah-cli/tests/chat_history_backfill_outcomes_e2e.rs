@@ -42,6 +42,9 @@
 //! (`electron-app/src/main/browser-automation/adapters/__tests__/chat-history-paced-reads.test.ts`).
 //! The store, the key and the profiles are real; the tests read the store's
 //! rows directly (sealed blobs, never decrypted) to check what was stored.
+//! Two more tests make one store read fail and check that the sweep fails
+//! closed. The failures are not mocked: the tests alter the real SQLite file
+//! so that exactly that query raises a real SQLite or decode error.
 //!
 //! Fixtures use invented identities and conversation ids only
 //! (`dana.example@example.test`, `erin.example@example.test`, `conv-0001`…).
@@ -1305,4 +1308,269 @@ fn backfill_reports_page_scraped_fallback_as_partial() {
     assert_eq!(ok["scrapedCount"], 0, "{report}");
     assert_eq!(ok["keptCapturedCount"], 0, "{report}");
     assert_eq!(ok["listingSource"], "api", "{report}");
+}
+
+// ---------------------------------------------------------------------------
+// HBR3: a store read that fails never opens the way (§6.6 "Fails closed")
+// ---------------------------------------------------------------------------
+
+/// Run `sql` against the device's chat history store, writable. The tests
+/// below use it to make one store read fail with a real SQLite error.
+fn store_exec(device: &Device, sql: &str) {
+    rusqlite::Connection::open(device.home().join("daemon.sqlite"))
+        .expect("open the chat history store for writing")
+        .execute_batch(sql)
+        .expect("alter the chat history store");
+}
+
+/// Parse the `--json` report a failing single-sweep run still prints.
+fn failed_report(output: &Output, label: &str) -> Value {
+    assert!(
+        !output.status.success(),
+        "{label} must fail a single-sweep run (see the test log)"
+    );
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("{label}: stdout is not JSON ({e})"))
+}
+
+/// A failed check for a stored capture never lets a page-scraped copy
+/// replace the captured row: the sweep is `error`, naming the check, and the
+/// row's sealed blobs are unchanged.
+///
+/// The check fails for real. `encrypted_source_blob` is renamed and replaced
+/// by a virtual generated column of the same name whose value, while the row
+/// holds its captured `content_hash`, is `abs(i64::MIN)`: SQLite raises
+/// "integer overflow" whenever a query reads it then, as `has_session_source`
+/// does. The column is not computed for the old row when the session upsert
+/// replaces the payload (and so the hash), so a store that ignored the failed
+/// check would store the scraped copy. `--force` keeps the sweep from reading
+/// the captured ids first (that read fails on the same column and ends the
+/// sweep before any thread); it is also the run where this check is the only
+/// guard.
+#[test]
+fn backfill_keeps_captured_row_when_capture_check_fails() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "backfill_keeps_captured_row_when_capture_check_fails",
+    );
+    let device = Device::new();
+    device.write_profile(
+        "check-profile",
+        &google_session(Utc::now().timestamp() - 60),
+    );
+    let host = ScriptedHost::new(&device);
+    let args = [
+        "--service",
+        "chatgpt",
+        "--browser-profile",
+        "check-profile",
+        "--request-spacing-ms",
+        "0",
+        "--json",
+    ];
+
+    host.script(&[
+        backfill_result(
+            &["conv-0301"],
+            vec![backfill_thread(
+                "chatgpt",
+                "conv-0301",
+                "captured answer",
+                true,
+            )],
+        ),
+        backfill_result(&["conv-0301"], vec![]),
+    ]);
+    device.run_json_with_host(&mut log, "capture conv-0301", &host.path, &args);
+    let before = store_rows(
+        &device,
+        "SELECT encrypted_payload_blob, encrypted_source_blob, content_hash \
+         FROM chat_sessions WHERE provider_conversation_id = 'conv-0301'",
+    );
+    assert_eq!(before.len(), 1);
+    assert!(
+        before[0][1].is_some(),
+        "conv-0301 must have a source capture"
+    );
+
+    let captured_hash: String = before[0][2]
+        .as_deref()
+        .expect("content_hash")
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    store_exec(
+        &device,
+        &format!(
+            "ALTER TABLE chat_sessions RENAME COLUMN encrypted_source_blob TO saved_source_blob;
+             ALTER TABLE chat_sessions ADD COLUMN encrypted_source_blob BLOB GENERATED ALWAYS AS \
+               (CASE WHEN content_hash = X'{captured_hash}' \
+                THEN abs(-9223372036854775807 - 1) ELSE saved_source_blob END) VIRTUAL;"
+        ),
+    );
+
+    // The same conversation, page-scraped. The second chunk is scripted so
+    // that a sweep which stored the copy would go on and end `partial`.
+    host.script(&[
+        backfill_result(
+            &["conv-0301"],
+            vec![backfill_thread(
+                "chatgpt",
+                "conv-0301",
+                "scraped over a capture",
+                false,
+            )],
+        ),
+        backfill_result(&["conv-0301"], vec![]),
+    ]);
+    let mut forced = args.to_vec();
+    forced.push("--force");
+    let output = device.backfill(&mut log, "scraped sweep, check fails", &host.path, &forced);
+    let report = failed_report(&output, "scraped sweep, check fails");
+    let swept = sweep(&report, "check-profile");
+    assert_eq!(swept["outcome"], "error", "{report}");
+    assert_eq!(swept["syncedCount"], 0, "{report}");
+    assert_eq!(swept["scrapedCount"], 0, "{report}");
+    assert_eq!(swept["keptCapturedCount"], 0, "{report}");
+    let error = swept["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("chatgpt:check-profile:conv-0301 has a source capture")
+            && error.contains("integer overflow"),
+        "the error must name the failed check and its cause: {report}"
+    );
+    assert_eq!(
+        host.requests().len(),
+        1,
+        "no chunk may follow the failed check"
+    );
+
+    // Byte for byte: an overwrite would reseal the payload under a fresh nonce.
+    let after = store_rows(
+        &device,
+        "SELECT encrypted_payload_blob, saved_source_blob, content_hash \
+         FROM chat_sessions WHERE provider_conversation_id = 'conv-0301'",
+    );
+    assert_eq!(after, before, "the captured row must be untouched");
+}
+
+/// A sweep state that cannot be read never lets a sweep skip its throttle
+/// window: the sweep is `error`, naming the read, and no host is started.
+/// `--ignore-throttle` sweeps anyway, with a warning, and a sweep that then
+/// fails does not overwrite the unread state.
+///
+/// The read fails for real: the cursor row holds an open window and a
+/// `deferred_count` that is text, not an integer, which SQLite keeps as text
+/// (no numeric affinity applies) and the store cannot decode. The store's
+/// other reads and writes of the row are unaffected.
+#[test]
+fn backfill_does_not_skip_unreadable_throttle_window() {
+    let mut log = FailureLog::new(SUITE, "backfill_does_not_skip_unreadable_throttle_window");
+    let device = Device::new();
+    device.write_profile(
+        "window-profile",
+        &google_session(Utc::now().timestamp() - 60),
+    );
+    let host = ScriptedHost::new(&device);
+    let args = |extra: &[&'static str]| {
+        let mut all = vec![
+            "--service",
+            "chatgpt",
+            "--browser-profile",
+            "window-profile",
+            "--request-spacing-ms",
+            "0",
+            "--json",
+        ];
+        all.extend_from_slice(extra);
+        all
+    };
+    let listed = || backfill_result(&["conv-0401"], vec![]);
+
+    // A first sweep records the cursor row; it is then given an open window
+    // and an undecodable deferred count.
+    host.script(&[listed()]);
+    device.run_json_with_host(&mut log, "first sweep", &host.path, &args(&[]));
+    let window =
+        (Utc::now() + chrono::Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    store_exec(
+        &device,
+        &format!(
+            "UPDATE chat_backfill_cursors SET throttled_until = '{window}', \
+             last_outcome = 'throttled', deferred_count = 'invented-not-a-count' \
+             WHERE provider = 'chatgpt' AND profile_name = 'window-profile'"
+        ),
+    );
+    let state_sql = "SELECT throttled_until, last_outcome, deferred_count \
+                     FROM chat_backfill_cursors \
+                     WHERE provider = 'chatgpt' AND profile_name = 'window-profile'";
+    let stored = store_rows(&device, state_sql);
+
+    // Scripted so that a sweep which skipped the window would end `ok`.
+    host.script(&[listed()]);
+    let starts = host.starts();
+    let output = device.backfill(&mut log, "unreadable state", &host.path, &args(&[]));
+    let report = failed_report(&output, "unreadable state");
+    let swept = sweep(&report, "window-profile");
+    assert_eq!(swept["outcome"], "error", "{report}");
+    let error = swept["error"].as_str().unwrap_or_default();
+    assert!(
+        error.contains("Failed to read the backfill sweep state")
+            && error.contains("--ignore-throttle"),
+        "the error must name the failed read and the way past it: {report}"
+    );
+    assert_eq!(
+        host.starts(),
+        starts,
+        "no host may start while the window is unknown"
+    );
+    assert_eq!(
+        store_rows(&device, state_sql),
+        stored,
+        "a sweep not started records nothing"
+    );
+
+    // --ignore-throttle sweeps, warning; a failing sweep (the host answers no
+    // chunk) leaves the unread state as it was.
+    host.script(&[]);
+    let output = device.backfill(
+        &mut log,
+        "ignore-throttle, host fails",
+        &host.path,
+        &args(&["--ignore-throttle"]),
+    );
+    let report = failed_report(&output, "ignore-throttle, host fails");
+    assert_eq!(
+        sweep(&report, "window-profile")["outcome"],
+        "error",
+        "{report}"
+    );
+    assert_eq!(
+        host.starts(),
+        starts + 1,
+        "--ignore-throttle must start the host"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Failed to read the backfill sweep state"),
+        "--ignore-throttle must warn that the state is unreadable (see the test log)"
+    );
+    assert_eq!(
+        store_rows(&device, state_sql),
+        stored,
+        "a failed sweep must not overwrite a window it could not read"
+    );
+
+    // An `ok` sweep's state does not depend on the old one, so it replaces it.
+    host.script(&[listed()]);
+    let report = device.run_json_with_host(
+        &mut log,
+        "ignore-throttle, ok",
+        &host.path,
+        &args(&["--ignore-throttle"]),
+    );
+    assert_eq!(
+        sweep(&report, "window-profile")["outcome"],
+        "ok",
+        "{report}"
+    );
+    assert_eq!(throttled_until(&device, "chatgpt", "window-profile"), None);
 }

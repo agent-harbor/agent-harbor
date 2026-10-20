@@ -1089,14 +1089,41 @@ pub async fn execute_backfill(
             // A sweep whose last throttle window is still open is not
             // started: no browser, and the stored state stays as it is
             // (§6.6 "Throttle window").
-            let previous_state = store
-                .get_backfill_sweep_state(&provider, profile_name)
-                .await
-                .unwrap_or_default();
-            let open_window = if args.ignore_throttle {
-                None
-            } else {
-                open_throttle_window(&previous_state, Utc::now())
+            //
+            // The state is `None` when it could not be read. That never
+            // falls back to "nothing recorded", which would skip an open
+            // window: without `--ignore-throttle` the sweep is `error` and
+            // not started; with it the sweep runs, and the unread state is
+            // never overwritten with a guess (see where it is recorded).
+            let previous_state = match store.get_backfill_sweep_state(&provider, profile_name).await
+            {
+                Ok(state) => Some(state),
+                Err(err) => {
+                    let reason = format!("Failed to read the backfill sweep state: {err:#}");
+                    if !args.ignore_throttle {
+                        let mut report = ProfileSweepReport::not_started(
+                            &provider,
+                            profile_name,
+                            metadata_email,
+                            SweepOutcome::Error,
+                        );
+                        report.error = Some(format!(
+                            "{reason} (its throttle window cannot be checked; --ignore-throttle sweeps anyway)"
+                        ));
+                        reports.push(report);
+                        continue;
+                    }
+                    // Printed in `--json` mode too: stderr is not the report
+                    // channel, and the user must learn the state is unreadable.
+                    eprintln!(
+                        "[chat-history] Warning: provider={provider} profile={profile_name}: {reason}; sweeping anyway (--ignore-throttle)"
+                    );
+                    None
+                }
+            };
+            let open_window = match &previous_state {
+                Some(state) if !args.ignore_throttle => open_throttle_window(state, Utc::now()),
+                _ => None,
             };
             if let Some(until) = open_window {
                 if !args.json {
@@ -1110,8 +1137,8 @@ pub async fn execute_backfill(
                     metadata_email,
                     SweepOutcome::Throttled,
                 );
-                report.deferred_count =
-                    usize::try_from(previous_state.deferred_count).unwrap_or(usize::MAX);
+                let deferred = previous_state.as_ref().map_or(0, |state| state.deferred_count);
+                report.deferred_count = usize::try_from(deferred).unwrap_or(usize::MAX);
                 report.retry_not_before = Some(until);
                 reports.push(report);
                 continue;
@@ -1249,12 +1276,28 @@ pub async fn execute_backfill(
                             // its provider endpoint failed, e.g. while
                             // rate-limited) never replaces one read through the
                             // endpoint, which carries citations and the raw
-                            // payload.
-                            if extracted.source.is_none()
-                                && store.has_session_source(&session_id).await.unwrap_or(false)
-                            {
-                                sweep.kept_captured += 1;
-                                continue;
+                            // payload. A failed check fails closed: nothing is
+                            // stored over the row, and the sweep ends as
+                            // `error`, as a failed store write does.
+                            if extracted.source.is_none() {
+                                match store.has_session_source(&session_id).await {
+                                    Ok(false) => {}
+                                    Ok(true) => {
+                                        sweep.kept_captured += 1;
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        sweep.synced += synced_in_batch;
+                                        sweep.failure = Some(SweepFailure {
+                                            outcome: SweepOutcome::Error,
+                                            message: format!(
+                                                "Failed to check whether session {session_id} has a source capture, so its page-scraped copy was not stored: {err:#}"
+                                            ),
+                                            code: None,
+                                        });
+                                        break 'chunks;
+                                    }
+                                }
                             }
                             let req = UpsertChatSessionRequest {
                                 session_id,
@@ -1442,22 +1485,27 @@ pub async fn execute_backfill(
             }
             // The sweep ran, so its state replaces the previous one: a throttle
             // stop opens a window, `ok` and `partial` close it, and a sweep that
-            // failed for another reason leaves the window as it was.
+            // failed for another reason leaves the window as it was. When the
+            // previous state could not be read (`--ignore-throttle` only),
+            // that window is unknown, so such a sweep records nothing rather
+            // than erase it; the other outcomes do not depend on it.
             let throttled_until = match outcome {
                 SweepOutcome::Error | SweepOutcome::NotAuthenticated => {
-                    previous_state.throttled_until.clone()
+                    previous_state.as_ref().map(|state| state.throttled_until.clone())
                 }
-                _ => retry_not_before.map(rfc3339_secs),
+                _ => Some(retry_not_before.map(rfc3339_secs)),
             };
-            let sweep_state = ah_local_db::chat_history::BackfillSweepState {
-                throttled_until,
-                last_outcome: Some(outcome.as_str().to_string()),
-                deferred_count: deferred_count as u64,
-            };
-            if let Err(err) =
-                store.record_backfill_sweep_outcome(&provider, profile_name, &sweep_state).await
-            {
-                tracing::warn!(error = %err, provider = %provider, profile = %profile_name, "could not record the backfill sweep outcome");
+            if let Some(throttled_until) = throttled_until {
+                let sweep_state = ah_local_db::chat_history::BackfillSweepState {
+                    throttled_until,
+                    last_outcome: Some(outcome.as_str().to_string()),
+                    deferred_count: deferred_count as u64,
+                };
+                if let Err(err) =
+                    store.record_backfill_sweep_outcome(&provider, profile_name, &sweep_state).await
+                {
+                    tracing::warn!(error = %err, provider = %provider, profile = %profile_name, "could not record the backfill sweep outcome");
+                }
             }
             let staleness = if outcome == SweepOutcome::NotAuthenticated {
                 let staleness = staleness_probe.assess(profile_name, profile_path, &provider).await;
