@@ -1,0 +1,182 @@
+#+TITLE: The shell worktree identifier does not match the Rust one, and the Rust one is not stable across toolchains
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ 4e62aac2e (`agents`); measured with the shell helper at that commit and with the `ah-fs-snapshots-daemonctl` release build of this worktree's dev shell
+  :area: `scripts/test-filesystems-config.sh` (`ah_path_hash`, `ah_workspace_identifier`, `ah_get_worktree_suffix`, `ah_get_daemon_socket_path`, `ah_get_fuse_mount_point`); `crates/ah-domain-types/src/workspace.rs` (`path_hash`, `workspace_identifier`, `get_worktree_suffix`)
+  :END:
+
+* Observed
+
+  The shell helper says it mirrors Rust:
+
+  #+begin_example
+  # These functions mirror the logic in ah-domain-types::workspace for consistency.
+  ...
+  # Generate a short hash from a path (mirrors Rust's path_hash)
+  ah_path_hash() {
+    local path="$1"
+    # Use cksum for a simple portable hash, take first 8 hex chars
+    printf '%s' "$path" | cksum | awk '{printf "%08x", $1}'
+  }
+  #+end_example
+
+  It does not. =cksum= is the POSIX CRC-32 of the path bytes. Rust's
+  =path_hash()= feeds the =Path= through its =Hash= impl into
+  =std::collections::hash_map::DefaultHasher= (SipHash today) and keeps the
+  low 32 bits (=hash as u32=). The two give different identifiers for the
+  same worktree:
+
+  #+begin_example
+  $ cd /home/zahary/ah/history-filters/agent-harbor
+  $ bash -c 'source scripts/test-filesystems-config.sh; AH_DEV_MODE=1 ah_get_worktree_suffix'
+  agent-harbor-68b1d7f4
+  $ bash -c 'source scripts/test-filesystems-config.sh; unset AH_FS_SNAPSHOTS_DAEMON_SOCKET; AH_DEV_MODE=1 ah_get_daemon_socket_path'
+  /run/user/1004/agentharborfsd/agent-harbor-68b1d7f4/ah-fs-snapshots-daemon
+  $ env -u AH_FS_SNAPSHOTS_DAEMON_SOCKET AH_DEV_MODE=1 \
+      ~/.cache/ah/cargo-target/7d94a69b2d4bbdc4/release/ah-fs-snapshots-daemonctl print-socket-path
+  /run/user/1004/agentharborfsd/agent-harbor-0077eb28/ah-fs-snapshots-daemon
+  #+end_example
+
+  The Rust answer is the real one. This worktree's running daemon was
+  started as =ah-fs-snapshots-daemon --socket-path
+  /run/user/1004/agentharborfsd/agent-harbor-0077eb28/ah-fs-snapshots-daemon=,
+  and =/run/user/1004/agentharborfsd/agent-harbor-68b1d7f4= does not exist.
+
+  The Rust identifier is also not a stable value. The =DefaultHasher= docs
+  say: "The internal algorithm is not specified, and so it and its hashes
+  should not be relied upon over releases." The identifier is used as an
+  on-disk and on-system name, so a toolchain bump that changes the
+  algorithm, or how =Path= feeds it, renames every dev-mode path at once.
+
+** Shell callers and what each one gets wrong
+
+   Every caller of the shell helpers, by =git grep= at 4e62aac2e:
+
+   - =scripts/kill-worktree-ah-fs-snapshots-daemons.sh=, run by
+     =just clean-restart-ah-fs-snapshots-daemon=. It asks
+     =$TARGET_ROOT/release/ah-fs-snapshots-daemonctl print-socket-path=,
+     and only when that binary is missing does it fall back to
+     =ah_get_daemon_socket_path=. =TARGET_ROOT= is
+     =${CARGO_TARGET_DIR:-$REPO_ROOT/target}=. The dev shell sets
+     =CARGO_TARGET_DIR= to =~/.cache/ah/cargo-target/<id>= (=nix/devshell.nix=),
+     so the fallback runs when the release =daemonctl= has not been built
+     yet, has been swept or cleaned, or when the script runs outside the dev
+     shell. In this worktree =target/release/ah-fs-snapshots-daemonctl= does
+     not exist. In the fallback the script builds the pattern
+     =--socket-path .../agent-harbor-68b1d7f4/ah-fs-snapshots-daemon= and the
+     FUSE runtime dir next to it. Neither matches the running daemon, so the
+     sweep finds nothing and prints "No leftover daemon processes for this
+     worktree." while that worktree's daemon and FUSE host keep running.
+     =create-test-filesystems= and =start-ah-fs-snapshots-daemon= then run
+     against them. Inferred from the code and the measured identifiers
+     above; the sweep was not run.
+   - =ah_get_fuse_mount_point= (shell) has no caller. If one were added it
+     would give =/run/user/<uid>/agentharborfs-agent-harbor-68b1d7f4=, while
+     Rust's =DaemonPaths::mount_point()= (=daemonctl print-mount-point=)
+     gives =/run/user/1004/agentharborfs-agent-harbor-0077eb28=. The
+     test-filesystem variables in the same file (=FUSE_MOUNT_POINT=,
+     the FSKit pointers) are not built from the suffix and are unaffected.
+
+   These scripts use the Rust CLI and agree with Rust today. Only the
+   toolchain-stability half of the defect affects them:
+
+   - =scripts/manage-agent-iteration-sudoers.sh= names the drop-in
+     =/etc/sudoers.d/ah-agent-iteration-<identifier>= and builds its
+     =Cmnd_Alias= from the identifier it gets from =daemonctl
+     print-socket-path=. It does not use the shell hash. After a toolchain
+     bump that changes =DefaultHasher=, the installed drop-in names the old
+     identifier. The daemon then binds at the new path, the old drop-in's
+     rules no longer match it and stay behind in =/etc/sudoers.d=, and the
+     drop-in has to be installed again (with the operator's sudo).
+   - =scripts/start-ah-fs-snapshots-daemon.sh= takes its socket path from
+     =daemonctl print-socket-path= and its mount point from
+     =daemonctl print-mount-point=. After such a bump, a daemon started by
+     the old build is at a path the new clients do not look at.
+   - Rust consumers of =get_worktree_suffix()= move with it: the dev-mode
+     local database directory (=ah-local-db=, =connection.rs=), the
+     =ah-server= paths and the session report files. A bump leaves the old
+     dev state where nothing reads it.
+
+   These do not call the helper, but they share its "agree without asking"
+   problem: =scripts/stop-ah-fs-snapshots-daemon.sh= and
+   =scripts/test-agentharborfs-sandbox.sh= fall back to the *unsuffixed*
+   =.../agentharborfsd/ah-fs-snapshots-daemon= when =daemonctl= is missing.
+   That is wrong in dev mode for any hash.
+
+* Expected
+
+  =specs/Test-Filesystem.md= §"Worktree Isolation" makes the suffix a single
+  shared value: "The suffix is computed by `workspace_identifier()` (Rust)
+  and `ah_workspace_identifier()` (shell), which hash the worktree path with
+  `cksum` and take the first 8 hex characters." Each worktree then gets its
+  own daemon socket and FUSE mount point, which "prevents conflicts when
+  different worktrees contain incompatible daemon modifications." The spec
+  is wrong about Rust, which does not use =cksum=. But its requirement is
+  clear: shell and Rust must compute the same identifier for the same
+  worktree. Today they do not.
+
+  The spec does not say whether the identifier must stay the same across
+  Rust toolchain versions. Not specified. Proposed: it must. It names
+  sockets, mount points, dev databases and a file in =/etc/sudoers.d=, and
+  =DefaultHasher= does not promise that.
+
+* Evidence
+
+  - Commands and output under §Observed, run in the main checkout at
+    4e62aac2e. The release =daemonctl= used is the one this worktree's dev
+    shell built (=~/.cache/ah/cargo-target/7d94a69b2d4bbdc4/release/=). The
+    running daemon's command line came from =ps= for the pid in
+    =/run/user/1004/agentharborfsd/agent-harbor-0077eb28/ah-fs-snapshots-daemon.pid=.
+  - =printf '%s' /home/zahary/ah/history-filters/agent-harbor | cksum=
+    prints =1756485620 44=, and =printf '%x' 1756485620= is =68b1d7f4=. This
+    confirms the shell value is the CRC.
+  - The callers come from
+    =git grep -n "ah_workspace_identifier\|ah_get_worktree_suffix\|ah_path_hash\|ah_get_daemon_socket_path\|ah_get_fuse_mount_point"=.
+    The only call outside the config file is the fallback in
+    =kill-worktree-ah-fs-snapshots-daemons.sh=.
+  - The helper was added in 3029f89bb ("refactor(scripts): centralize
+    daemon path logic in bash config"), whose message says it was written
+    to mirror =ah-domain-types::workspace=. No test compares the two.
+    =path_hash='s own unit tests (=test_path_hash_deterministic=,
+    =test_path_hash_different_paths=) only check that it is stable within
+    one build.
+
+* Suggested direction
+
+  Two options, which can be combined:
+
+  1. *Specify a stable hash and implement it in both languages.* For
+     example, the first 8 hex characters of the SHA-256 of the canonical
+     worktree path's bytes. That is =sha256sum | cut -c1-8= in shell, and
+     =sha2= is already a dependency of =ah-domain-types=
+     (=zfs_clone_mount_component= uses it). The dev shell's cargo-target id
+     already uses this form (=sha256sum | cut -c1-16= in
+     =nix/devshell.nix=). Add a test that runs the shell helper and checks
+     it against =workspace_identifier()= for the same path. Trade-off: the
+     change renames every existing dev-mode path once. Running daemons must
+     be restarted, the sudoers drop-in reinstalled, and old dev databases
+     moved or abandoned. Hashing raw bytes instead of the =Path= =Hash= impl
+     also changes how non-UTF-8 paths are handled.
+  2. *Let shell callers ask the Rust CLI and stop computing the value.*
+     Remove =ah_path_hash= and its siblings, or make them call =daemonctl
+     print-socket-path= / =print-mount-point=. When =daemonctl= is missing,
+     fail with a message instead of guessing. This also fixes the stop and
+     sandbox-test fallbacks. Trade-off: every script needs a built
+     =daemonctl=, and this alone does not make the Rust value survive a
+     toolchain bump.
+
+  Either way, correct the sentence in =specs/Test-Filesystem.md=
+  §"Worktree Isolation" so that it names the hash that is actually used.
+
+* Related
+
+  - =specs/Test-Filesystem.md= §"Worktree Isolation".
+  - =issues/2026-10-20-webui-e2e-start-servers-kills-every-checkouts-dev-server.org=
+    is another case of one worktree's test tooling reaching another
+    worktree's resources.
+  - The =clean-restart-ah-fs-snapshots-daemon= recipe in the =Justfile=
+    (its "Sweep only THIS worktree's leftovers" comment) depends on the
+    kill script resolving the correct socket path.

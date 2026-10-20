@@ -52,8 +52,10 @@ alternative** and its **automated multi-provider setup**:
 | Hosted adapter: Amazon SES receipt rule + Lambda adapter on `mail.agent-harbor.com`                                               | ☐      | Planned (Inbound Email M6, M7)                                                                                                                                                                                                                            |
 | Login addresses registered and pending logins opened by the running credential broker                                             | ✓      | The owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding` and the `LoginMailChannel` driver seam ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point); Inbound Email M3B, M23 / CM5 broker wiring) |
 | Login registry and pending logins shared by every server replica                                                                  | ✓      | In the server database, held mail encrypted: [`crates/ah-local-db/src/inbound_login_mailboxes.rs`](../crates/ah-local-db/src/inbound_login_mailboxes.rs) (Inbound Email M3, gap (b))                                                                      |
-| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
-| Tier-1 deterministic forwarding playbooks (Gmail, Outlook/M365, Fastmail, Proton Mail)                                            | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
+| `ForwardingSetupSession` inbound auto-confirmation for mail-provider verification emails                                          | ✓      | [`crates/ah-credentials/src/forwarding_setup/session.rs`](../crates/ah-credentials/src/forwarding_setup/session.rs) (M23 / CM5 part A; the Gmail confirmation profile)                                                                                    |
+| Tier-1 playbook framework: step model, step-up pause and resume, visible-window enforcement, scope gate                           | ✓      | [`crates/ah-credentials/src/forwarding_setup/`](../crates/ah-credentials/src/forwarding_setup/) ([§ 4](#4-tier-1-playbook-contract-cm5); M23 / CM5 part A)                                                                                                |
+| Tier-1 playbooks: Consumer Gmail, Google Workspace                                                                                | ◐      | UI and API paths tested against hermetic mocks; the CLI runs the API paths; the production visible-window browser backend is planned (M23 / CM5)                                                                                                          |
+| Tier-1 playbooks: Outlook/M365, Yahoo Mail, Fastmail, Proton Mail                                                                 | ☐      | Specified in [§ 4](#provider-playbooks); planned (M23 / CM5 parts B and C)                                                                                                                                                                                |
 | Tier-2 interactive agent-driven forwarding setup (`ah browser` / `ah desktop`)                                                    | ☐      | Planned (M23 / CM5)                                                                                                                                                                                                                                       |
 
 ## Runtime Login-Link Flow
@@ -133,14 +135,15 @@ For the most common email providers, Agent Harbor ships ready-to-use, tested aut
 that combine provider APIs (where available) with profile-bound `ah browser` scripts
 ([Browser-Command.md](Browser-Automation/Browser-Command.md)):
 
-| Email Provider            | Primary Automation Mechanism                                                                                                                                                                                                                                                                 | Step-Up / Re-Auth Handling                                                                                         |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| **Gmail (Consumer)**      | `ah browser` drives Gmail Forwarding and POP/IMAP settings (`mail.google.com`) to register `<inbound>`, auto-confirms via `ForwardingSetupSession`, keeps global forwarding **disabled**, and creates the `from:mail.anthropic.com` filter via `#settings/filters` or `gmail.settings.basic` | Surfaces `LocalDesktop` / `RemoteView` window if Google prompts for a brief "Verify it's you" passkey/password tap |
-| **Google Workspace**      | Domain-wide delegated service account (`forwardingAddresses.create` + `filters.create`) when admin credentials are provided; otherwise uses the Consumer Gmail `ah browser` playbook                                                                                                         | Zero-touch with service account; same step-up surface as consumer Gmail otherwise                                  |
-| **Outlook / M365**        | Microsoft Graph `mailFolders('inbox')/messageRules` API when OAuth is granted, or `ah browser` playbook driving `outlook.office.com/mail/options/mail/rules` (`From` contains `mail.anthropic.com` → `Forward to <inbound>`)                                                                 | Surfaces browser window only if Microsoft requests step-up MFA                                                     |
-| **Fastmail**              | Fastmail `FilterRule` / `SieveScript` API when an API token is provided, or `ah browser` playbook driving `app.fastmail.com/settings/rules` + `ForwardingSetupSession` auto-confirm                                                                                                          | Prompts or surfaces window if Fastmail requests sudo password                                                      |
-| **Proton Mail**           | `ah browser` playbook driving `mail.proton.me` Settings → Filters → Add Sieve/Custom filter (`if address :domain :is "from" "mail.anthropic.com" { redirect "<inbound>"; keep; }`) + `ForwardingSetupSession` auto-confirm                                                                   | Surfaces window if Proton prompts for password/2FA confirmation when adding the external forwarding address        |
-| **Yahoo / Zoho / iCloud** | Curated `ah browser` playbooks driving the provider's Settings → Forwarding & Filter rules with `ForwardingSetupSession` auto-confirm                                                                                                                                                        | Surfaces window on provider re-auth prompt                                                                         |
+| Email Provider       | Primary Automation Mechanism                                                                                                                                                                                                                                                                                                                                                                             | Step-Up / Re-Auth Handling                                                                                         |
+| -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| **Gmail (Consumer)** | `ah browser` drives Gmail Forwarding and POP/IMAP settings (`mail.google.com`) to register `<inbound>`, auto-confirms via `ForwardingSetupSession`, keeps global forwarding **disabled**, and creates the `from:mail.anthropic.com` filter via `#settings/filters` or `gmail.settings.basic`                                                                                                             | Surfaces `LocalDesktop` / `RemoteView` window if Google prompts for a brief "Verify it's you" passkey/password tap |
+| **Google Workspace** | Domain-wide delegated service account (`forwardingAddresses.create` + `filters.create`) when admin credentials are provided; otherwise uses the Consumer Gmail `ah browser` playbook                                                                                                                                                                                                                     | Zero-touch with service account; same step-up surface as consumer Gmail otherwise                                  |
+| **Outlook / M365**   | Microsoft Graph `mailFolders('inbox')/messageRules` API when OAuth is granted, or `ah browser` playbook driving `outlook.office.com/mail/options/mail/rules` (`From` contains `mail.anthropic.com` → `Forward to <inbound>`)                                                                                                                                                                             | Surfaces browser window only if Microsoft requests step-up MFA                                                     |
+| **Fastmail**         | Fastmail `FilterRule` / `SieveScript` API when an API token is provided, or `ah browser` playbook driving `app.fastmail.com/settings/rules` + `ForwardingSetupSession` auto-confirm                                                                                                                                                                                                                      | Prompts or surfaces window if Fastmail requests sudo password                                                      |
+| **Proton Mail**      | `ah browser` playbook driving `mail.proton.me` Settings → Filters → Add Sieve/Custom filter (`if address :domain :is "from" "mail.anthropic.com" { redirect "<inbound>"; keep; }`) + `ForwardingSetupSession` auto-confirm                                                                                                                                                                               | Surfaces window if Proton prompts for password/2FA confirmation when adding the external forwarding address        |
+| **Yahoo Mail**       | `ah browser` playbook: registers and verifies `<inbound>` under Settings → More Settings → Mailboxes → Forwarding (`ForwardingSetupSession` auto-confirm) only when the account's filter editor offers a per-sender forward action; mailbox-wide forwarding (Yahoo Mail Plus only) is never enabled. Without a per-sender forward action it stops and offers the fallbacks of [§ 4](#provider-playbooks) | Surfaces window on Yahoo's re-auth (account key or password) prompt                                                |
+| **Zoho / iCloud**    | Curated `ah browser` playbooks driving the provider's Settings → Forwarding & Filter rules with `ForwardingSetupSession` auto-confirm (beyond the M23 Tier-1 set)                                                                                                                                                                                                                                        | Surfaces window on provider re-auth prompt                                                                         |
 
 > [!IMPORTANT]
 > **Why Consumer Gmail uses `ah browser` for address registration:** Google restricts the REST API
@@ -188,6 +191,232 @@ Before Agent Harbor marks an account's `InboundAddress` hard credential as `Veri
 2. **End-to-end probe:** Agent Harbor dispatches a synthetic verification probe (or triggers a
    harmless login-code request against the provider) and confirms that the forwarded message arrives
    at the `InboundAddress` within the correlation window.
+
+The exact checks, and how a playbook reports a failed gate, are defined in
+[§ 4 "Scope and delivery verification step"](#scope-and-delivery-verification-step).
+
+### 4. Tier-1 Playbook Contract (CM5)
+
+> **Status:** ◐ Partially implemented (Credential-Automation M23, part A, 2026-10-20). The
+> framework (step model, step-up pause and resume, visible-window enforcement,
+> `ForwardingSetupSession`, the verification step) and the Consumer Gmail and Google Workspace
+> playbooks (Gmail settings UI and Gmail API paths) are implemented and tested against hermetic
+> mocks. The production visible-window browser backend that drives the Gmail settings UI in the
+> operator's browser is not implemented yet, so the CLI runs the API paths only (see
+> [Playbook CLI](#playbook-cli)). The Outlook / Microsoft 365, Yahoo Mail, Fastmail and Proton
+> Mail playbooks are specified here and implemented in parts B and C. No playbook has been run
+> against a real account yet: the Gmail playbook's locators follow the labels of Gmail's settings
+> pages, and the interactive live verification of M23 confirms them. The settings-UI playbook
+> reads the forwarding state from attributes only the hermetic mock renders, so it runs only
+> against the mock until the visible-window backend reads Gmail's real settings pages. Consumer
+> Gmail setup through the settings UI therefore does not work end to end in production yet.
+
+Serves: CRED-AREQ4, CRED-AREQ8, CRED-AREQ9.
+
+This section is the contract every Tier-1 playbook implements. It lives in
+`ah_credentials::forwarding_setup` (library-first: the CLI is one caller).
+
+#### Playbook CLI
+
+```text
+ah credentials email-forwarding setup <ACCOUNT> --mode playbook --provider <PROVIDER>
+
+DESCRIPTION: Set up the account's login mailbox, then configure a sender-scoped forwarding rule
+             in the account's mail provider with a shipped playbook.
+
+OPTIONS:
+  --provider <PROVIDER>              gmail | google-workspace | outlook | yahoo | fastmail | proton
+  --via <browser|api>                The settings UI in a visible browser window (default), or the
+                                     provider API
+  --sender-profile <NAME>            The sender profile(s) whose domains the rule forwards
+                                     (repeatable; default: claude)
+  --browser-profile <NAME>           The Agent Browser Profile in which the web-mail is signed in
+  --gmail-access-token-file <FILE>   Consumer Gmail API path: an OAuth access token granted
+                                     gmail.settings.basic (read from the file, never echoed)
+  --service-account-key <FILE>       Google Workspace API path: a service-account key with
+                                     domain-wide delegation
+  --workspace-user <EMAIL>           Google Workspace API path: the mailbox the service account
+                                     acts as
+  --step-up-timeout-seconds <N>      How long to wait for the operator at a step-up prompt
+                                     (default 600, range 30-3600)
+  --slug <SLUG>                      As for --mode manual
+  --server <NAME|URL>                As for --mode manual
+```
+
+- `setup` validates every playbook option first, then creates the login mailbox exactly as
+  `--mode manual` does (and prints the address once). It then runs the playbook with that address
+  and prints the playbook's report. A playbook that fails after the mailbox exists leaves the
+  mailbox in place and reports the changes it made at the provider.
+- There is **no option that hides the browser window**. See
+  [Visible-window requirement](#visible-window-requirement).
+- A request that cannot run exits non-zero **before** the mailbox is created, so it leaves
+  nothing behind: a provider whose playbook is not implemented yet ("the playbook for
+  `<provider>` is not implemented yet"), a missing API credential, an unknown sender profile, or
+  a step-up timeout out of range. Until the visible-window browser backend exists, `--via browser`
+  (the default) is refused the same way ("needs the visible-window browser backend"), so part A
+  runs only `--via api`.
+- `--mode auto` (pick a Tier-1 playbook, otherwise Tier 2) and `--mode agent-interactive` stay
+  planned.
+
+#### Step model
+
+A playbook is an ordered list of **typed steps**. The runner (`PlaybookRunner`) executes them in
+order and records each outcome in a transcript.
+
+| Step kind           | What it does                                                                                                                                                                                                                                         |
+| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Browser`           | Drives the provider's settings UI in the visible window: navigate, fill, select and click by `Locator`.                                                                                                                                              |
+| `Api`               | Calls the provider's settings API (Gmail API, Microsoft Graph, Fastmail JMAP).                                                                                                                                                                       |
+| `AwaitConfirmation` | Waits on the `ForwardingSetupSession` for the provider's forwarding-confirmation mail, then confirms the destination (see [ForwardingSetupSession](#forwardingsetupsession-contract)).                                                               |
+| `StepUp`            | Pauses for a human step-up challenge and resumes after it clears ([below](#pause-for-human-step-up-and-resume)). A playbook places explicit `StepUp` checkpoints where its provider is known to challenge; the runner also inserts one on detection. |
+| `Verify`            | The scope and delivery verification step that ends every playbook ([below](#scope-and-delivery-verification-step)).                                                                                                                                  |
+
+Rules every step follows:
+
+1. **Idempotent.** Before a step changes anything, the runner reads the provider's current
+   forwarding state (`ForwardingState`: forwarding addresses and their verification, global
+   forwarding, and the filters that forward). A step whose effect is already present is recorded
+   as `already-satisfied` and skipped. Re-running a playbook after a failure or a step-up
+   therefore never adds a second address or a second filter.
+2. **Least change.** A step changes only what the rule needs: it registers the inbound address,
+   creates one sender-scoped filter, and turns global forwarding off only when it targets the
+   inbound address. It never edits or deletes other filters or other forwarding addresses.
+3. **Ordered for safety.** The address is registered and confirmed before the filter exists, and
+   the filter is created last. Until the filter exists nothing is forwarded, so a playbook that
+   stops early leaves no mail flowing to Agent Harbor.
+4. **Reported.** Each change a step makes is recorded as an applied change
+   (`forwarding-address-registered`, `forwarding-address-confirmed`,
+   `global-forwarding-disabled`, `sender-filter-created`). A failed or cancelled run reports
+   exactly the applied changes, and how to undo each one. Its pending confirmation login is
+   always closed.
+
+Sender domains come from the login sender profiles
+([Sender profiles](#rest-api)), never from a hard-coded domain: `--sender-profile claude`
+resolves to `mail.anthropic.com`. A profile the client does not know is refused.
+
+#### Pause for human step-up and resume
+
+Providers re-authenticate the owner before sensitive settings changes: Google's "Verify it's you"
+(password, passkey, or a phone prompt), Microsoft's MFA prompt, Fastmail's sudo password, Yahoo's
+account key, and Proton's password and 2FA confirmation. A playbook never answers these. It hands
+the window to the operator:
+
+1. **Detection.** Each provider declares `StepUpDetector`s. A detector matches the current page by
+   URL (host and path prefix, for example `accounts.google.com` + `/v3/signin/challenge`, or
+   `login.microsoftonline.com`) or by a page marker (a heading such as "Verify it's you"). The
+   runner checks the detectors after every `Browser` action and at every explicit `StepUp`
+   checkpoint.
+2. **Prompt.** On detection, the runner records a `StepUp` step and calls the
+   `OperatorPrompter` with a `StepUpPrompt`: the provider, the challenge kind (`password`,
+   `passkey`, `device-prompt`, `emailed-code`, `unknown`), and plain instructions ("Google is
+   asking you to confirm it's you in the browser window. Complete the prompt there; setup
+   continues by itself."). The prompt never contains a secret, and Agent Harbor never reads or
+   types the factor.
+3. **Wait.** The runner polls the page every second until no detector matches. It stops waiting
+   when the step-up timeout elapses (`step-up-timed-out`) or when the operator cancels
+   (`cancelled`, Ctrl-C in the CLI).
+4. **Resume.** After the challenge clears, the runner reads the forwarding state again and
+   re-runs **the step that was interrupted** from its start. Because steps are idempotent, a
+   change the provider applied before it challenged is detected as `already-satisfied`, and one it
+   did not apply is made now. One step may be interrupted at most three times; the fourth
+   detection fails the run (`step-up-loop`).
+5. **Failure.** A timed-out or cancelled step-up ends the run as in rule 4 of the step model: the
+   pending confirmation login is closed, and the report lists the applied changes.
+
+#### Visible-window requirement
+
+Setup must run where the operator can see it and complete step-up prompts: the operator's own
+browser profile (`WindowMode::OperatorBrowser`) or a visible managed window
+(`WindowMode::VisibleManaged`). A hidden or headless window (`WindowMode::Hidden`) is allowed only
+in hermetic tests against the mock web-mail UIs. The code enforces this in two places, so that
+choosing hidden mode for a real provider is impossible rather than discouraged:
+
+- **Target typing.** A playbook runs against a `PlaybookTarget`. `PlaybookTarget::production` has
+  the provider's fixed origins. `PlaybookTarget::hermetic` can be built only from a loopback URL
+  (`127.0.0.0/8`, `::1`, `localhost`). Before any step, the runner refuses a `Hidden` window
+  with a production target (`hidden-window-refused`).
+- **Browser typing.** The only `Hidden` browser is the hermetic test browser (feature
+  `test-support`). It refuses to load any non-loopback URL.
+
+The CLI offers no option to hide the window.
+
+#### ForwardingSetupSession contract
+
+`ForwardingSetupSession` is the setup-time consumer of the login mailbox
+([Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point)):
+
+- It opens a pending login on the account's mailbox through `LoginMailChannel`, with the
+  provider's **forwarding-confirmation sender profile** (`google-forwarding-confirmation` for
+  Gmail and Workspace; the other providers' profiles are added with their playbooks). It refuses
+  every other profile, so it can never take a login magic-link.
+- It opens **before** the step that makes the provider send the confirmation mail. Mail that
+  arrives before then is dropped as unsolicited.
+- It takes the confirmation through the existing take path (DKIM and DMARC verified, correlated,
+  single use), and returns a `ForwardingConfirmation` (a link, a code or both; `Debug` redacts
+  both).
+- It accepts a confirmation link only on the provider's confirmation origins (Gmail:
+  `https://mail-settings.google.com` and `https://mail.google.com`; for a hermetic target, the
+  mock's loopback origin). A link elsewhere is refused (`untrusted-confirmation-link`) and never
+  opened.
+- **Confirming the destination needs no account session.** The confirmation proves control of
+  the inbound address, which Agent Harbor owns; it does not act on the mail account. The
+  `ConfirmationFollower` therefore opens the link over HTTP without cookies and submits the
+  provider's confirmation form. No browser window is involved. A provider that confirms by code
+  in its settings UI gets the code typed by a `Browser` step instead.
+- It closes its pending login when the run ends without consuming it.
+
+#### Scope and delivery verification step
+
+The `Verify` step reads the forwarding state one last time and passes only when all of these
+hold:
+
+1. The inbound address is a **confirmed** forwarding address.
+2. Global forwarding does **not** target the inbound address.
+3. At least one filter forwards to the inbound address, and **every** filter that forwards to it is
+   sender-scoped: its sender criterion lists only domains of the requested sender profiles
+   (exact domain, `@domain` or `*@domain`; an `OR` or `{…}` list is accepted only if every member
+   is such a domain). A filter that forwards to the inbound address without a sender criterion,
+   or with a sender outside the profiles, fails the gate (`filter-not-sender-scoped`). Extra
+   criteria, such as a subject, only narrow a filter and are accepted.
+4. When a delivery probe is supplied, a probe message from the profile's sender reaches the
+   login mailbox within its window. The hermetic tests supply one. The production probe (a
+   harmless Claude login-code request) belongs to the interactive live verification of M23.
+
+**Decision: forward-all to another address.** Global forwarding to an address that is **not** the
+inbound address is the operator's own configuration. It forwards nothing to Agent Harbor, so the
+playbook does not change it and the gate passes. The report notes it. Global forwarding to the
+inbound address is the least-privilege violation the gate exists for: the playbook turns it off,
+and the gate fails if it is still on.
+
+A failed gate is reported with the violations. The playbook does not delete what it created,
+because a human must decide whether an existing filter is theirs. The failed gate means the
+account's email channel is not marked `Verified`.
+
+#### Provider playbooks
+
+| Provider                    | Confirmation profile             | Playbook (part)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Consumer Gmail**          | `google-forwarding-confirmation` | (A, implemented.) **UI:** `#settings/fwdandpop`: "Add a forwarding address", enter the inbound address, "Next", "Proceed"; `AwaitConfirmation`; reload until the address shows as confirmed; leave "Disable forwarding" selected; `#settings/filters`: "Create a new filter", From = the profile domains, "Create filter", "Forward it to" the inbound address, "Create filter"; `Verify`. **API** (`--via api`): the operator adds the address in Gmail's settings, because consumer clients cannot call `forwardingAddresses.create`; the playbook waits for it to appear (`forwardingAddresses.get`), confirms it, creates the filter with `users.settings.filters.create` (`gmail.settings.basic`), and verifies with `forwardingAddresses.list`, `autoForwarding.get` and `filters.list`.                                                                                                                                                                                                                             |
+| **Google Workspace**        | `google-forwarding-confirmation` | (A, implemented.) **API with domain-wide delegation:** a service-account JWT (RFC 7523) for `--workspace-user` with `gmail.settings.basic` and `gmail.settings.sharing`; `forwardingAddresses.create` (pending when Google requires confirmation; otherwise already accepted); `AwaitConfirmation` when pending; `filters.create`; `autoForwarding.update` to disable it only when it targets the inbound address; `Verify`. **Without delegation:** the Consumer Gmail UI playbook, unchanged.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| **Outlook / Microsoft 365** | Added in part B                  | **API:** Microsoft Graph `POST /me/mailFolders('inbox')/messageRules` with `conditions.senderContains` = the profile domains and `actions.forwardTo` = the inbound address (`MailboxSettings.ReadWrite`); Graph needs no destination confirmation. **UI:** `outlook.office.com/mail/options/mail/rules`: "Add new rule", condition "From" contains the domains, action "Forward to". Tenants that block external auto-forwarding (Exchange Online outbound spam policy) make the rule inert; the delivery probe detects this, and the report names the policy.                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| **Yahoo Mail**              | Added in part B                  | Yahoo's documented forwarding (Settings → More Settings → Mailboxes → primary mailbox → Forwarding, then "Verify", which mails a link to the forwarding address) forwards **all** mail. It requires Yahoo Mail Plus (or Access + Forwarding) and is not offered in every locale. Yahoo's filters (Settings → More Settings → Filters) document a "move to folder" action; some third-party guides describe a per-sender "Forward to" action, which we have not confirmed. The playbook therefore probes the filter editor: **if** it offers a forward action, the playbook registers and confirms the address (`ForwardingSetupSession`), creates a `From` contains filter with that action, leaves mailbox-wide forwarding off, and runs `Verify`. **If not**, sender-scoped forwarding is impossible on that account. The playbook never turns on mailbox-wide forwarding, because that would send the whole inbox to Agent Harbor. It stops with `sender-scoped-forwarding-unavailable` and offers the fallbacks below. |
+| **Fastmail**                | Added in part C                  | **API:** JMAP `SieveScript/set` (RFC 9661) with an API token, adding `if address :domain :is "from" [<domains>] { redirect :copy "<inbound>"; }`; Fastmail confirms forwarding targets of rules by mail, which `ForwardingSetupSession` consumes. **UI:** `app.fastmail.com/settings/rules` with the sudo-password step-up.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| **Proton Mail**             | Added in part C                  | **UI only** (no public settings API): Settings → Filters → Add Sieve filter with `if address :domain :is "from" [<domains>] { redirect "<inbound>"; keep; }`. On plans without external forwarding, Settings → "Forward emails" with a sender condition. Proton confirms an external forwarding address by mail (`ForwardingSetupSession`) and challenges with password and 2FA (`StepUp`). Proton's end-to-end encryption means forwarded mail reaches Agent Harbor as Proton re-sends it; the delivery probe confirms that DKIM still verifies.                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+
+**Fallbacks when sender-scoped forwarding is impossible** (Yahoo without a forward action on its
+filters, a Microsoft 365 tenant that blocks external forwarding, or any other provider that
+cannot scope by sender):
+
+1. **Manual relay** (least privilege, not unattended): at login time the operator runs
+   `ah credentials email-forwarding receive <ACCOUNT> --profile claude --reveal` after forwarding
+   the single login mail by hand, or reads the code and enters it at the `LoginRequest` prompt.
+2. **Change the login address** of the LLM account to an address on a provider that can scope
+   forwarding, for example a Gmail or Fastmail address, or a domain address with Cloudflare Email
+   Routing rules.
+3. **Opt-in IMAP read** (`ImapEmailSource`, with a Yahoo app password): explicit and
+   non-default. It warns that it grants whole-mailbox read access.
+
+Mailbox-wide forwarding to the inbound address is never offered as a fallback.
 
 ## Threat Model and Security Invariants
 
@@ -427,8 +656,9 @@ ah credentials email-forwarding receive <ACCOUNT> --profile <NAME> [--timeout-se
 - `setup` requires `<ACCOUNT>` to exist in the local credential registry. It records the server in
   the account's metadata (`login-mailbox-server`, which is not secret) so that removal can find the
   server later. It prints the address once, followed by the filter to create (`from:` the profile's
-  sender domains); `--json` includes the address. Any `--mode` other than `manual` exits non-zero
-  with "not implemented yet (CM5)".
+  sender domains); `--json` includes the address. `--mode playbook` (CM5) is specified in
+  [§ 4 Tier-1 Playbook Contract](#4-tier-1-playbook-contract-cm5). `--mode auto` and
+  `--mode agent-interactive` exit non-zero with "not implemented yet (CM5)".
 - `status` prints metadata only. The address is not stored anywhere after `setup` prints it: the
   server keeps only the hash. An owner who loses the address rotates.
 - `receive` opens a pending login, prints its nonce and expiry, polls `take` every 2 seconds, and
@@ -491,8 +721,8 @@ or the code. Dispatch audit (`inbound_email_dispatch`) is unchanged.
 
 ### Verification
 
-They run on a SQLite file and on PostgreSQL where noted. Every SQLite run passes (reviewed
-2026-10-20); the PostgreSQL legs are still to be run (Inbound Email M3B). The
+They run on a SQLite file and on PostgreSQL where noted. Every run passes on both (reviewed
+2026-10-20, Inbound Email M3B). The
 only fakes are DNS and the mock provider, as in the existing inbound tests.
 
 - `crates/ah-rest-server/tests/login_mailboxes_api.rs`:
@@ -581,10 +811,14 @@ Tracked in
   owner-scoped `/api/v1/login-mailboxes` routes, `ah credentials email-forwarding
 setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revocation on account
   removal ([§ Production Login-Mailbox Entry Point](#production-login-mailbox-entry-point)).
-- ☐ **M23 (CM5)**: `ForwardingSetupSession` auto-confirmation handler, Tier-1 deterministic
-  forwarding playbooks (Gmail consumer browser-UI + `gmail.settings.basic` API, Google Workspace
-  service-account API, Outlook/M365, Fastmail, Proton Mail), and Tier-2 interactive agent-driven
-  `ah browser` / `ah desktop` setup workflow.
+- ◐ **M23 (CM5) part A (2026-10-20)**: `ForwardingSetupSession`, the Tier-1 playbook framework
+  (step model, step-up pause and resume, visible-window enforcement, scope and delivery
+  verification step) and the Consumer Gmail (settings UI + `gmail.settings.basic` API) and Google
+  Workspace (delegated service-account API) playbooks, tested against hermetic mocks
+  ([§ 4](#4-tier-1-playbook-contract-cm5)). Still planned: the production visible-window browser
+  backend for the UI paths.
+- ☐ **M23 (CM5) parts B and C**: the Outlook/M365, Yahoo Mail, Fastmail and Proton Mail playbooks,
+  and the Tier-2 interactive agent-driven `ah browser` / `ah desktop` setup workflow.
 
 ---
 
@@ -621,6 +855,13 @@ setup|status|rotate|revoke|receive`, the `LoginMailChannel` driver seam and revo
 remove` runs first.
 - [`crates/ah-credentials/src/two_factor.rs`](../crates/ah-credentials/src/two_factor.rs):
   `AutonomyLevel::PlusEmail` policy gating and `LoginRequest` escalation fallback.
+- [`crates/ah-credentials/src/forwarding_setup/`](../crates/ah-credentials/src/forwarding_setup/):
+  the Tier-1 playbook framework (`PlaybookRunner`, step model, `StepUpDetector` and
+  `OperatorPrompter`, `WindowMode` and `PlaybookTarget`, `ForwardingSetupSession`,
+  `ConfirmationFollower`, `verify_scope`) and the Gmail settings-UI and Gmail API playbooks
+  (`gmail.rs`, `gmail_api.rs`).
+- [`crates/ah-cred-test-server/src/webmail.rs`](../crates/ah-cred-test-server/src/webmail.rs): the
+  hermetic mock Gmail settings UI, Gmail API and service-account token endpoint.
 
 ## Key Integration Tests
 
@@ -645,3 +886,17 @@ remove` runs first.
   and [`credentials_email_forwarding.rs`](../crates/ah-cli/tests/credentials_email_forwarding.rs).
 - [`crates/ah-local-db/tests/inbound_login_mailboxes.rs`](../crates/ah-local-db/tests/inbound_login_mailboxes.rs):
   the store on SQLite and PostgreSQL — sealed at rest, racing holds and takes, pruning.
+- [`crates/ah-rest-server/tests/email_forwarding_playbooks.rs`](../crates/ah-rest-server/tests/email_forwarding_playbooks.rs)
+  (Tier-1 playbooks through the real inbound message API and login mailboxes):
+  `test_gmail_forwarding_rule_forwards_only_provider_mail` and
+  `test_browser_automated_email_forwarding_confirms_and_creates_scoped_filter`.
+- [`crates/ah-credentials/tests/forwarding_playbooks_m23.rs`](../crates/ah-credentials/tests/forwarding_playbooks_m23.rs)
+  (the framework against the mock web-mail and the in-memory correlation engine):
+  `test_forwarding_playbook_step_up_pause_resumes`,
+  `test_forwarding_playbook_step_up_timeout_reports_residue`,
+  `test_forwarding_playbook_cancel_reports_residue`,
+  `test_forwarding_playbook_hidden_window_refused_for_real_provider`,
+  `test_forwarding_scope_gate_rejects_unscoped_rule_and_global_forwarding`,
+  `test_workspace_api_playbook_creates_address_and_scoped_filter`,
+  `test_forwarding_setup_session_refuses_login_profiles_and_foreign_links`, and
+  `test_confirmation_follower_stays_on_provider_origins`.

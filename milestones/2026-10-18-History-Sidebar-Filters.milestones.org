@@ -2,11 +2,11 @@
 
 * Document
 :PROPERTIES:
-:status: in_progress
-:last_updated: 2026-10-18
-:current_milestone: HSF2
-:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser done; it narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
-:next_steps: Execute HSF2 (REST filters and facets), mapping parameters as historyQueryToRestParams in webui/shared/src/lib/history-query.ts emits them (after/before as RFC 3339 UTC, origin=agent_ask for ask); then HSF3 (search box, panel, toggle removal).
+:status: completed
+:last_updated: 2026-10-20
+:current_milestone: HSF3 (HSF1-HSF3 completed)
+:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser, HSF2 REST filters and facets, and HSF3 sidebar search box, completion, advanced-search panel and toggle removal are all done (2026-10-20). HSF1 narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
+:next_steps: None for this campaign. The six pre-existing ah-rest-server failures seen in HSF2's full-suite run are tracked in issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org. Deploying the WebUI change to the operator's macOS Electron app is the operator's step.
 :END:
 
 * Introduction
@@ -69,66 +69,87 @@ the operator's step, not part of this campaign.
 
 ** HSF2: Structured REST filters and the facets endpoint
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: HSF1
 :complexity: medium
 :END:
 
 *** Deliverables
 
-- [ ] =GET /api/v1/chat-history/sessions= accepts the structured parameters of the spec (=kind=, =provider=, =not_provider=, =account=, =profile=, =origin=, =model=, =after=, =before=, =has=) alongside =q= and =limit=. =kind=all= stays accepted.
-- [ ] Filters on plaintext routing columns are SQL predicates applied before decryption. =model= and =has= are evaluated after decryption, only on rows surviving the other filters.
-- [ ] =GET /api/v1/chat-history/facets= returns providers, accounts, profiles and models with counts. Models are cached in daemon memory and the cache is invalidated on session writes. The response carries no titles or content.
-- [ ] Invalid parameter values return 400 with the parameter named.
-- [ ] Update =specs/Encrypted-Chat-History-Database.md= §7.1 to document the parameters and the endpoint.
+- [x] =GET /api/v1/chat-history/sessions= accepts the structured parameters of the spec (=kind=, =provider=, =not_provider=, =account=, =profile=, =origin=, =model=, =after=, =before=, =has=) alongside =q= and =limit=. =kind=all= stays accepted.
+- [x] Filters on plaintext routing columns are SQL predicates applied before decryption. =model= and =has= are evaluated after decryption, only on rows surviving the other filters.
+- [x] =GET /api/v1/chat-history/facets= returns providers, accounts, profiles and models with counts. Models are cached in daemon memory and the cache is invalidated on session writes. The response carries no titles or content.
+- [x] Invalid parameter values return 400 with the parameter named.
+- [x] Update =specs/Encrypted-Chat-History-Database.md= §7.1 to document the parameters and the endpoint.
+
+Decisions, recorded in the spec (§7.1 and the server notes under "Filter language and advanced search in the history sidebar"): =kind=chat= without =origin= still lists human chats only (backward compatibility), so the query =kind:chat= hides agent consultations unless =origin:= is given; =origin= now applies to coding sessions too (they are =human=); case-insensitive matching folds ASCII only, and =model= prefixes are case-insensitive; =has:attachments= means an =*Attachment: …*= line or a =file= citation; the profile facet counts chat sessions only (coding sessions carry the synthetic profile =coding=); unknown enumerated values return 400 where an unknown =kind= used to mean =all=. No OpenAPI document or generated client enumerates the chat-history endpoints, so none needed updating.
+
+Full package suites (2026-10-20, arch, HEAD =907060221=, inside the dev shell, with this worktree's AgentHarborFS snapshot daemon and an ephemeral Postgres): =just test-rust-package ah-local-db= ran 595, passed 595, skipped 0. =just test-rust-package ah-rest-server= ran 2588, passed 2582, failed 6, skipped 9 (the nine are =#[ignore]= tests outside chat history), and the five HSF2 tests below passed in it. The six failures (four =session_diff_executor_routing= 404-versus-503 tests, =external_grant_redacts_diff_files_and_content= and the live devcontainer =..._real_ah_target= launch) predate this campaign: each fails the same way with the Rust sources reset to =origin/agents= =84a8406d0=, from which this HEAD differs only in chat-history files. They are recorded in =issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org=. =ah-cli= neither changed nor uses the changed APIs, so its package suite was not required.
 
 *** Verification
 
 - test_name: chat_history_sessions_structured_filters
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: Against a real store with invented fixtures, each parameter alone and in combination returns exactly the expected sessions, including =not_provider= and comma alternatives.
-  status: pending
+  status: passing 2026-10-20
 - test_name: chat_history_post_decryption_filters_only_touch_survivors
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: =model= and =has= are applied after the SQL filters; a counting decryptor shows rows excluded by SQL are never decrypted.
-  status: pending
-  falsifying_mutation: Applying =model= before the SQL predicates decrypts every row and fails the count.
+  status: passing 2026-10-20
+  falsifying_mutation: Applying =model= before the SQL predicates decrypts every row and fails the count. Checked 2026-10-18 and again 2026-10-20: a pre-pass in =list_sessions_structured_with= that decrypts every row and applies =model= first (results unchanged) fails this test on the decrypted-set assertion (all 6 sessions instead of the 2 claude rows) and only this test.
 - test_name: chat_history_facets_have_no_content
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: Facet counts match the store, and the serialized response contains no title, snippet or turn text of any fixture.
-  status: pending
+  status: passing 2026-10-20
+  falsifying_mutation: Counting coding sessions in the profile facet offers the synthetic profile =coding=. Checked 2026-10-20: dropping =WHERE session_kind = 'chat'= from the profile query fails this test on the profile counts (an extra =("coding", "claude-code")=) and only this test.
 - test_name: chat_history_facets_cache_invalidated_on_write
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
   description: A new session with a new model appears in the facets after it is written.
-  status: pending
+  status: passing 2026-10-20
+- test_name: chat_history_sessions_rejects_invalid_values_naming_parameter
+  file: crates/ah-rest-server/src/handlers/chat_history/filters.rs
+  description: Invalid values of every parameter return 400 whose problem-details body names the parameter; empty parameters do not filter.
+  status: passing 2026-10-20
 
 ** HSF3: Search box completion, advanced-search panel, and toggle removal
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: HSF1 HSF2
 :complexity: high
 :END:
 
 *** Deliverables
 
-- [ ] The sidebar search becomes its own component (out of =webui/app/src/routes/(app)/tasks/[id].tsx=). It renders recognized filters as token chips and underlines invalid terms.
-- [ ] A completion popup for keys and for values: enumerations, plus facet values ordered by count, narrowed by the typed prefix and by any =provider:= filter already present. Keyboard: arrow keys, Enter or Tab to accept, Esc to close; accepting never submits.
-- [ ] An Advanced search toggle button at the end of the search box opens a panel below it, with one control per key. The panel and the text edit the same query in both directions. Clear removes filter terms and keeps the free text.
-- [ ] Clicking a provider or account tag on a sidebar item adds the corresponding filter.
-- [ ] The query is reflected in the URL (=?q==) and restored on reload.
-- [ ] The All/Coding/Chat toggle is removed; the default view shows all sessions.
-- [ ] Mark the spec section ✓ with an Implementation Status note, and update §7.2.
+- [x] The sidebar search becomes its own component (out of =webui/app/src/routes/(app)/tasks/[id].tsx=). It renders recognized filters as token chips and underlines invalid terms.
+- [x] A completion popup for keys and for values: enumerations, plus facet values ordered by count, narrowed by the typed prefix and by any =provider:= filter already present. Keyboard: arrow keys, Enter or Tab to accept, Esc to close; accepting never submits.
+- [x] An Advanced search toggle button at the end of the search box opens a panel below it, with one control per key. The panel and the text edit the same query in both directions. Clear removes filter terms and keeps the free text.
+- [x] Clicking a provider or account tag on a sidebar item adds the corresponding filter.
+- [x] The query is reflected in the URL (=?q==) and restored on reload.
+- [x] The All/Coding/Chat toggle is removed; the default view shows all sessions.
+- [x] Mark the spec section ✓ with an Implementation Status note, and update §7.2.
 
 *** Verification
 
 - test_name: history_search_completion_keyboard
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: In a real browser against a WebUI served with fixture data, typing a key prefix completes the key and then its values with the keyboard, narrowed by an existing =provider:= filter.
-  status: pending
+  status: passing 2026-10-20
+  falsifying_mutation: Removing both the popup's =stopPropagation= and the task page's =defaultPrevented= check lets Esc in the popup also fire the page's "back to the dashboard" shortcut, and this test fails (either guard alone suffices). Disabling the =provider:= narrowing of account completion in =history-completion.ts= fails it too (two accounts offered instead of one), as it does the unit test of that narrowing. Both checked 2026-10-20.
 - test_name: history_advanced_panel_two_way_sync
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: Changing panel controls rewrites the query text, and editing the text updates the controls, including negation and comma alternatives.
-  status: pending
+  status: passing 2026-10-20
+  falsifying_mutation: Sending =not_provider= under another name in =historyQueryToRestParams= fails this test, and only this one, on its exact assertion of the sessions request parameters. Checked 2026-10-20.
 - test_name: history_tag_click_adds_filter
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: Clicking an account tag on a sidebar item adds =account:<value>= and narrows the list to that account.
-  status: pending
+  status: passing 2026-10-20
 - test_name: history_query_url_round_trip
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: A filtered view survives a reload through the URL.
-  status: pending
+  status: passing 2026-10-20
+  falsifying_mutation: Never writing the settled query to =?q== fails this test and history_query_url_follows_continued_typing. Checked 2026-10-20.
 - test_name: history_sidebar_has_no_kind_toggle
+  file: webui/e2e-tests/tests/history-sidebar-filters.spec.ts
   description: The kind toggle is absent and the default list contains both coding and chat sessions.
-  status: pending
+  status: passing 2026-10-20

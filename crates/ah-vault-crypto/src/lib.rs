@@ -18,7 +18,8 @@
 //!   under its DEK, wrap/unwrap a DEK under a KEK (UMK or Team Key).
 //! - [`wrap`] — X25519 sealed-box-style recipient wrapping of keys/DEKs.
 //! - [`sign`] — Ed25519 provenance signatures over
-//!   `(secret-id, version, ciphertext, timestamp)`.
+//!   `(secret-id, version, ciphertext, timestamp)`, plus the domain-separated
+//!   Extra publish and chat history bundle signatures.
 //! - [`kdf`] — Argon2id Two-Secret Key Derivation producing the Root Unlock Key,
 //!   with all Argon2id parameters serialized for forward cost-raising.
 //! - [`hkdf_util`] — HKDF-SHA-256 with mandatory domain-separation labels.

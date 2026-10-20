@@ -61,7 +61,28 @@ fn test_macos_thread_state() {
 fn test_macos_socket_connecting() {
     let mut log = TestLog::new("test_macos_socket_connecting");
     let connecting = fixture("hang_network_connect", FixtureStdin::Null);
-    let classification = MacosClassifier::new().classify_quick(connecting.pid()).expect("classify");
+    // This fixture calls `signal_ready()` BEFORE `TcpStream::connect`, so its
+    // "ready" means "about to try" rather than the "stuck" that `fixture()`
+    // documents. There is a window in which the process exists with no socket
+    // yet, and a single snapshot taken inside it classifies `Unknown` with no
+    // `SYN_SENT` evidence -- which is what the darwin leg of run 39246155416
+    // reported, and what does not reproduce on a quiet host.
+    //
+    // So wait for the socket this test is about, bounded, and assert exactly
+    // the same things about whatever the last classification was: a fixture
+    // that never reaches `SYN_SENT` still fails, on the assertion rather than
+    // on the race.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let classification = loop {
+        let classification =
+            MacosClassifier::new().classify_quick(connecting.pid()).expect("classify");
+        if classification.category == BlockedCategory::Network
+            || std::time::Instant::now() >= deadline
+        {
+            break classification;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
     log.line(format!("{classification:#?}"));
     assert_eq!(classification.category, BlockedCategory::Network, "{log}");
     assert!(classification.confidence >= 0.85, "{log}");

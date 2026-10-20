@@ -45,6 +45,13 @@ use crate::display_session::DisplaySession;
 
     # Inspect database statistics and per-(provider, profile) sync cursors
     ah chat-history status
+
+    # Seal this device's chat history for another device of the same vault
+    ah chat-history export --to-device workstation --output history.ahh
+
+    # Verify a bundle on the receiving device, then import it
+    ah chat-history import history.ahh --dry-run
+    ah chat-history import history.ahh
 "#
 )]
 pub struct ChatHistoryArgs {
@@ -66,6 +73,11 @@ pub enum ChatHistoryCommands {
     Show(ChatHistoryShowArgs),
     /// Show encrypted chat history store statistics and backfill cursor status.
     Status(ChatHistoryStatusArgs),
+    /// Write chat sessions to an `AHH1` bundle sealed to this vault's identity
+    /// key, for import on another device of the same vault.
+    Export(crate::chat_history_bundle_cmd::ChatHistoryExportArgs),
+    /// Verify an `AHH1` bundle of this vault and import its sessions.
+    Import(crate::chat_history_bundle_cmd::ChatHistoryImportArgs),
 }
 
 /// Arguments for `ah chat-history backfill` (and `ah threads backfill`).
@@ -592,6 +604,18 @@ impl ChatHistoryArgs {
                 }
                 execute_status(args).await
             }
+            ChatHistoryCommands::Export(mut args) => {
+                if global_json {
+                    args.json = true;
+                }
+                crate::chat_history_bundle_cmd::execute_export(args, config).await
+            }
+            ChatHistoryCommands::Import(mut args) => {
+                if global_json {
+                    args.json = true;
+                }
+                crate::chat_history_bundle_cmd::execute_import(args, config).await
+            }
         }
     }
 }
@@ -608,7 +632,7 @@ fn parse_origin_filter(raw: &str) -> Result<ChatOriginFilter> {
     }
 }
 
-fn resolve_services(raw: &str) -> Result<Vec<ChatService>> {
+pub(crate) fn resolve_services(raw: &str) -> Result<Vec<ChatService>> {
     let trimmed = raw.trim().to_ascii_lowercase();
     if trimmed == "all" || trimmed == "*" {
         return Ok(vec![

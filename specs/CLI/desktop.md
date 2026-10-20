@@ -1,3 +1,5 @@
+<!-- cspell:words guiassert -->
+
 # AH CLI: Desktop Automation and Accessibility
 
 [← Back to CLI Overview](README.md)
@@ -8,7 +10,7 @@
 
 CLI subcommands for inspecting host desktop UI accessibility trees, window matching, OCR captures, synthetic input injection for GUI-class agent sessions, and interactive agent browser login sessions.
 
-Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For OS accessibility backend integration, display virtualization, and computer-use sandboxing, see the domain specification: [Computer-Use/Computer-Use.md](../Computer-Use/Computer-Use.md).
+Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For OS accessibility backend integration, display virtualization, and computer-use sandboxing, see the domain specification: [Computer-Use/Computer-Use.md](../Computer-Use/Computer-Use.md). For the planned (☐) opt-in GuiAssert desktop substrate (`--substrate guiassert`, `AH_DESKTOP_SUBSTRATE`) and how each subcommand maps onto it, see [Computer-Use/GuiAssert-Substrate.md](../Computer-Use/GuiAssert-Substrate.md).
 
 ### ah desktop
 

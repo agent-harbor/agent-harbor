@@ -362,6 +362,9 @@ ah-core = { workspace = true, features = ["test-support"] }
 # the M0 hermetic mock credential-provider (login pages + token mint), no browser
 # and no live secrets.
 ah-cred-test-server = { path = "../ah-cred-test-server" }
+# Credential-Automation M23 (CM5): the forwarding-playbook tests drive the
+# hermetic `FormBrowser`, which is test support only.
+ah-credentials = { workspace = true, features = ["test-support"] }
 ah-domain-types = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }

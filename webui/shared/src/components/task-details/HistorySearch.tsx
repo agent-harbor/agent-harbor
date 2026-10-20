@@ -1,0 +1,346 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * HistorySearch — the history sidebar's search box.
+ *
+ * Implements "Search box" and "Advanced search panel" of
+ * `specs/Encrypted-Chat-History-Database.md`, section "Filter language and
+ * advanced search in the history sidebar":
+ *
+ * - The text is the query of the filter language (`lib/history-query.ts`).
+ *   Recognized filters render as token chips and invalid terms are
+ *   underlined. The chips are drawn by a mirror layer *behind* a plain text
+ *   input whose own glyphs are transparent, so keyboard editing stays plain
+ *   text and the box never fights the cursor. Chips are styled with rings
+ *   (box shadows) and backgrounds only, never padding or borders, so the
+ *   mirror's glyphs stay aligned with the input's caret.
+ * - A completion popup (`lib/history-completion.ts`) offers keys and values:
+ *   ↑/↓ move, Enter or Tab accept, Esc closes. Accepting only edits the
+ *   text; there is no form, so nothing is ever submitted.
+ * - A toggle at the end of the box opens the advanced-search panel, which
+ *   edits the same text.
+ *
+ * The component is controlled: the owner holds the text and decides what to
+ * do with it (debouncing, the URL, the REST request).
+ */
+
+import { For, Show, createMemo, createSignal, createUniqueId, type JSX } from 'solid-js';
+
+import {
+  applyHistoryCompletion,
+  computeHistoryCompletions,
+  type HistoryCompletionItem,
+  type HistoryFacets,
+} from '../../lib/history-completion.js';
+import {
+  parseHistoryQuery,
+  type HistoryQueryParseOptions,
+  type HistoryQueryTerm,
+} from '../../lib/history-query.js';
+import { HistoryAdvancedSearchPanel } from './HistoryAdvancedSearchPanel.js';
+
+export interface HistorySearchProps {
+  /** The query text. */
+  value: string;
+  /** Called with the new query text on every edit. */
+  onChange: (value: string) => void;
+  /** Completion and panel values (`GET /api/v1/chat-history/facets`). */
+  facets: HistoryFacets;
+  /** Time zone and clock for dates; defaults to the runtime's. */
+  parseOptions?: HistoryQueryParseOptions;
+  placeholder?: string;
+}
+
+/** A run of query text, either between terms or one term. */
+type MirrorSegment = { text: string; term?: HistoryQueryTerm };
+
+function mirrorSegments(text: string, terms: readonly HistoryQueryTerm[]): MirrorSegment[] {
+  const segments: MirrorSegment[] = [];
+  let at = 0;
+  for (const term of terms) {
+    if (term.start > at) segments.push({ text: text.slice(at, term.start) });
+    segments.push({ text: text.slice(term.start, term.end), term });
+    at = term.end;
+  }
+  if (at < text.length) segments.push({ text: text.slice(at) });
+  return segments;
+}
+
+export function HistorySearch(props: HistorySearchProps): JSX.Element {
+  let inputRef: HTMLInputElement | undefined;
+  const listboxId = createUniqueId();
+  const panelId = createUniqueId();
+  const [cursor, setCursor] = createSignal(props.value.length);
+  const [focused, setFocused] = createSignal(false);
+  const [popupWanted, setPopupWanted] = createSignal(false);
+  const [activeIndex, setActiveIndex] = createSignal(0);
+  const [scrollLeft, setScrollLeft] = createSignal(0);
+  const [panelOpen, setPanelOpen] = createSignal(false);
+
+  const options = () => props.parseOptions ?? {};
+  const parsed = createMemo(() => parseHistoryQuery(props.value, options()));
+  const completion = createMemo(() =>
+    computeHistoryCompletions(
+      props.value,
+      Math.min(cursor(), props.value.length),
+      props.facets,
+      options(),
+    ),
+  );
+  // A term still being typed (`provider:` with nothing after it yet) is not
+  // an error worth shouting about while values are on offer.
+  const shownError = createMemo(() => {
+    const { error, items } = completion();
+    if (!error) return null;
+    if (error.code === 'missing_value' && items.length > 0) return null;
+    return error;
+  });
+  const popupOpen = () =>
+    focused() && popupWanted() && (completion().items.length > 0 || shownError() !== null);
+  const activeItem = () => completion().items[activeIndex()];
+
+  /** Re-reads caret and scroll position from the input. */
+  const syncFromInput = () => {
+    if (!inputRef) return;
+    setCursor(inputRef.selectionStart ?? inputRef.value.length);
+    setScrollLeft(inputRef.scrollLeft);
+  };
+
+  const accept = (item: HistoryCompletionItem) => {
+    const next = applyHistoryCompletion(props.value, item);
+    if (inputRef) {
+      inputRef.value = next.text;
+      inputRef.focus();
+      inputRef.setSelectionRange(next.cursor, next.cursor);
+    }
+    props.onChange(next.text);
+    setCursor(next.cursor);
+    setActiveIndex(0);
+    // After a key, its values follow; after a value the term is complete.
+    setPopupWanted(item.kind === 'key');
+    queueMicrotask(syncFromInput);
+  };
+
+  const onKeyDown: JSX.EventHandler<HTMLInputElement, KeyboardEvent> = event => {
+    const count = completion().items.length;
+    switch (event.key) {
+      case 'ArrowDown':
+      case 'ArrowUp': {
+        if (count === 0) return;
+        event.preventDefault();
+        if (!popupOpen()) {
+          setPopupWanted(true);
+          setActiveIndex(0);
+          return;
+        }
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        setActiveIndex(i => (i + step + count) % count);
+        return;
+      }
+      case 'Enter':
+      case 'Tab': {
+        const item = activeItem();
+        if (!popupOpen() || !item) return;
+        event.preventDefault();
+        accept(item);
+        return;
+      }
+      case 'Escape':
+        if (popupOpen()) {
+          // Esc belongs to the popup: page-level Esc shortcuts (the task
+          // page's "back to the dashboard") must not also fire.
+          event.preventDefault();
+          event.stopPropagation();
+          setPopupWanted(false);
+        }
+        return;
+      default:
+        return;
+    }
+  };
+
+  const termIsUnderlined = (term: HistoryQueryTerm) => {
+    if (term.type !== 'invalid') return false;
+    // `key:` still being typed at the caret: not (yet) an error.
+    return !(
+      term.error.code === 'missing_value' &&
+      focused() &&
+      cursor() === term.end &&
+      (term.text.endsWith(':') || term.text.endsWith(','))
+    );
+  };
+
+  return (
+    <div class="space-y-2" data-testid="history-search">
+      <div class="relative">
+        <div class="relative rounded-lg border border-bdr-subtle bg-surface-page focus-within:border-brand/50">
+          {/* Mirror layer: draws the chips and underlines under the input's caret. */}
+          <div
+            aria-hidden="true"
+            class="pointer-events-none absolute inset-0 overflow-hidden border border-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 whitespace-pre text-primary"
+            data-history-search-mirror
+          >
+            <span class="inline-block" style={{ transform: `translateX(${-scrollLeft()}px)` }}>
+              <For each={mirrorSegments(props.value, parsed().terms)}>
+                {segment => {
+                  const term = segment.term;
+                  if (!term || term.type === 'text') return <span>{segment.text}</span>;
+                  if (term.type === 'filter') {
+                    return (
+                      <span
+                        class="rounded-sm bg-brand/15 text-brand ring-1 ring-brand/30"
+                        data-history-chip
+                        data-key={term.key}
+                        data-negated={term.negated ? 'true' : 'false'}
+                      >
+                        {segment.text}
+                      </span>
+                    );
+                  }
+                  return (
+                    <span
+                      class={
+                        termIsUnderlined(term)
+                          ? 'text-status-error underline decoration-status-error decoration-wavy underline-offset-2'
+                          : ''
+                      }
+                      data-history-invalid={termIsUnderlined(term) ? 'true' : 'false'}
+                      title={term.error.message}
+                    >
+                      {segment.text}
+                    </span>
+                  );
+                }}
+              </For>
+            </span>
+          </div>
+          <input
+            ref={el => (inputRef = el)}
+            type="text"
+            role="combobox"
+            aria-autocomplete="list"
+            aria-expanded={popupOpen()}
+            aria-controls={listboxId}
+            aria-activedescendant={
+              popupOpen() && activeItem() ? `${listboxId}-${activeIndex()}` : undefined
+            }
+            aria-label="Search coding and chat history"
+            autocomplete="off"
+            spellcheck={false}
+            value={props.value}
+            placeholder={props.placeholder ?? 'Search, or filter: provider: account: kind: …'}
+            data-testid="sidebar-session-search-input"
+            class="relative w-full rounded-lg border border-transparent bg-transparent py-1.5 pr-8 pl-2.5 font-mono text-xs leading-5 text-transparent caret-brand placeholder:text-muted focus:outline-none"
+            onInput={event => {
+              props.onChange(event.currentTarget.value);
+              setPopupWanted(true);
+              setActiveIndex(0);
+              syncFromInput();
+            }}
+            onKeyDown={onKeyDown}
+            onKeyUp={syncFromInput}
+            onClick={syncFromInput}
+            onSelect={syncFromInput}
+            onScroll={syncFromInput}
+            onFocus={() => {
+              setFocused(true);
+              syncFromInput();
+            }}
+            onBlur={() => {
+              setFocused(false);
+              setPopupWanted(false);
+            }}
+          />
+          <button
+            type="button"
+            class={`absolute top-1/2 right-1 -translate-y-1/2 rounded-md p-1 transition-colors ${
+              panelOpen() ? 'bg-brand/15 text-brand' : 'text-muted hover:text-primary'
+            }`}
+            aria-label="Advanced search"
+            title="Advanced search"
+            aria-expanded={panelOpen()}
+            aria-controls={panelId}
+            data-testid="history-advanced-toggle"
+            onClick={() => setPanelOpen(open => !open)}
+          >
+            <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M4 6h16M7 12h10M10 18h4"
+              />
+            </svg>
+          </button>
+        </div>
+        <Show when={popupOpen()}>
+          <div
+            class="absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden rounded-lg border border-bdr bg-surface-elevated shadow-lg"
+            data-testid="history-completion-popup"
+          >
+            <Show when={shownError()}>
+              {error => (
+                <div
+                  class="border-b border-bdr-subtle px-2.5 py-1.5 text-[11px] text-status-error"
+                  data-testid="history-completion-error"
+                >
+                  {error().message}
+                </div>
+              )}
+            </Show>
+            <ul
+              id={listboxId}
+              role="listbox"
+              aria-label="Completions"
+              class="max-h-60 overflow-y-auto py-1"
+            >
+              <For each={completion().items}>
+                {(item, index) => (
+                  <li
+                    id={`${listboxId}-${index()}`}
+                    role="option"
+                    aria-selected={index() === activeIndex()}
+                    data-testid="history-completion-option"
+                    data-kind={item.kind}
+                    data-value={item.label}
+                    class={`flex cursor-pointer items-center gap-2 px-2.5 py-1 text-xs ${
+                      index() === activeIndex() ? 'bg-brand/15 text-primary' : 'text-secondary'
+                    }`}
+                    // mousedown, not click: the input must keep focus.
+                    onMouseDown={event => {
+                      event.preventDefault();
+                      accept(item);
+                    }}
+                    onMouseEnter={() => setActiveIndex(index())}
+                  >
+                    <span class="truncate font-mono">{item.label}</span>
+                    <Show when={item.detail}>
+                      <span class="truncate text-[10px] text-muted">{item.detail}</span>
+                    </Show>
+                    <Show when={item.count !== undefined && item.count > 0}>
+                      <span class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted">
+                        {item.count}
+                      </span>
+                    </Show>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </div>
+        </Show>
+      </div>
+      <Show when={panelOpen()}>
+        <HistoryAdvancedSearchPanel
+          id={panelId}
+          value={props.value}
+          onChange={props.onChange}
+          facets={props.facets}
+          parseOptions={options()}
+        />
+      </Show>
+    </div>
+  );
+}
+
+export default HistorySearch;

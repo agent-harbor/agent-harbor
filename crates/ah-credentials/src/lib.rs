@@ -17,6 +17,7 @@ pub mod email_imap_source;
 pub mod email_link;
 pub mod enrollment;
 pub mod error;
+pub mod forwarding_setup;
 pub mod health;
 pub mod inbound_address;
 pub mod kind;

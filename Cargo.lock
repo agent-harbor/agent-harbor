@@ -1399,6 +1399,7 @@ dependencies = [
  "windows-sys 0.60.2",
  "x509-parser 0.16.0",
  "zbus 3.15.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1766,6 +1767,7 @@ dependencies = [
  "data-encoding",
  "dirs 5.0.1",
  "hmac",
+ "jsonwebtoken 10.4.0",
  "p256",
  "rand_core 0.6.4",
  "reqwest 0.12.28",
@@ -1815,6 +1817,7 @@ dependencies = [
  "dirs 5.0.1",
  "fs2",
  "jsonschema 0.17.1",
+ "jsonwebtoken 10.4.0",
  "libc",
  "mail-parser",
  "password-hash",
@@ -1829,6 +1832,7 @@ dependencies = [
  "tokio",
  "toml 0.8.2",
  "tracing",
+ "url",
  "uuid",
  "wiremock",
  "zeroize",
@@ -3621,6 +3625,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-passthrough-protocol",
+ "ah-proc-inspect",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",

@@ -1810,14 +1810,28 @@ fn test_parse_bool() {
 
 #[test]
 fn monitoring_capabilities_json_documents_enabled_and_disabled_modes() {
-    let enabled: serde_json::Value = serde_json::from_str(&monitoring_capabilities_json(true))
-        .expect("enabled capabilities JSON");
-    assert_eq!(enabled["enabled"], true);
-    assert_eq!(enabled["llm_request_capture"], true);
-    assert_eq!(enabled["event_fusion"], "full");
+    let captured: serde_json::Value =
+        serde_json::from_str(&monitoring_capabilities_json(MonitoringProfile::Captured))
+            .expect("captured capabilities JSON");
+    assert_eq!(captured["enabled"], true);
+    assert_eq!(captured["llm_request_capture"], true);
+    assert_eq!(captured["event_fusion"], "full");
 
-    let disabled: serde_json::Value = serde_json::from_str(&monitoring_capabilities_json(false))
-        .expect("disabled capabilities JSON");
+    // HL3: monitoring without a capture wrapper claims no request capture.
+    let uncaptured: serde_json::Value =
+        serde_json::from_str(&monitoring_capabilities_json(MonitoringProfile::Uncaptured))
+            .expect("uncaptured capabilities JSON");
+    assert_eq!(uncaptured["enabled"], true);
+    assert_eq!(uncaptured["llm_request_capture"], false);
+    assert_eq!(
+        uncaptured["token_usage_source"],
+        "session-file-if-available"
+    );
+    assert_eq!(uncaptured["event_fusion"], "degraded");
+
+    let disabled: serde_json::Value =
+        serde_json::from_str(&monitoring_capabilities_json(MonitoringProfile::Disabled))
+            .expect("disabled capabilities JSON");
     assert_eq!(disabled["enabled"], false);
     assert_eq!(disabled["llm_request_capture"], false);
     assert_eq!(disabled["snapshot_indicators"], false);
@@ -2908,6 +2922,396 @@ async fn home_isolation_host_uses_real_home_without_copying_credentials() {
         !config.copy_credentials,
         "host-home mode must not copy credentials into the real HOME"
     );
+}
+
+/// A fake ChatGPT-login `auth.json` (no real token anywhere in it).
+const FAKE_CODEX_CHATGPT_AUTH: &str = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null,"tokens":{"access_token":"fake-access-token-for-tests","id_token":"fake-id-token-for-tests","refresh_token":"fake-refresh-token-for-tests","account_id":"fake-account-for-tests"}}"#;
+/// A fake API-key `auth.json`.
+const FAKE_CODEX_API_KEY_AUTH: &str =
+    r#"{"auth_mode":"apikey","OPENAI_API_KEY":"fake-openai-key-for-tests"}"#;
+/// An `auth.json` holding only a known placeholder, which is no credential.
+const PLACEHOLDER_ONLY_CODEX_AUTH: &str = r#"{"OPENAI_API_KEY":"ah-mock-api-key"}"#;
+
+/// How a captured Codex launch must authenticate in one
+/// `codex_capture_preserves_native_auth_and_codex_home` case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpectedCodexCaptureAuth {
+    /// The caller's credential and Codex home are kept.
+    Native,
+    /// The hermetic placeholder route (fresh home, non-secret key).
+    Placeholder,
+}
+
+/// One case of `codex_capture_preserves_native_auth_and_codex_home`.
+struct CodexCaptureCase {
+    name: &'static str,
+    home_isolation: &'static str,
+    /// `auth.json` written to `$HOME/.codex`.
+    home_auth: Option<&'static str>,
+    /// `auth.json` written to a directory exported as `CODEX_HOME`.
+    explicit_codex_home_auth: Option<&'static str>,
+    exported_api_key: Option<&'static str>,
+    scenario_api_key: Option<&'static str>,
+    expected: ExpectedCodexCaptureAuth,
+}
+
+/// HL3 (G3): transparent request capture keeps Codex's own authentication.
+///
+/// Each case runs the real `build_agent_config` and the real
+/// `prepare_agent_command_with_optional_request_capture` with the real Codex
+/// adapter, and inspects the capture wrapper command they build. Stand-ins:
+/// the Codex binary is a shell script that only answers `--version` (the
+/// command is built, never run, so no real Codex is needed), and the proxy
+/// and redirect shim are existing placeholder files, because the wrapper
+/// command only names them. Homes are temporary directories and every
+/// credential is fake.
+///
+/// With a native credential (a ChatGPT login or a key in `auth.json`, in
+/// `$HOME/.codex` or an exported `CODEX_HOME`, or an exported key), the agent's
+/// effective `CODEX_HOME` and key are the caller's, the wrapper routes Codex
+/// only through `HTTPS_PROXY`, and `auth.json` is untouched. Before the fix
+/// every case got a fresh, empty `CODEX_HOME` and the `ah-mock-api-key`
+/// placeholder, which is what made a real captured Codex run fail with
+/// `401 Unauthorized`. The negative controls keep the placeholder route when
+/// there is nothing to keep, or when a test chose a scenario key.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::serial(env)]
+async fn codex_capture_preserves_native_auth_and_codex_home() {
+    use ExpectedCodexCaptureAuth::{Native, Placeholder};
+
+    let log_path = create_test_log("codex-capture-preserves-native-auth");
+    let _failure_log = FailureLog(log_path.clone());
+    let cases = [
+        CodexCaptureCase {
+            name: "host-home ChatGPT login",
+            home_isolation: "host",
+            home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "host-home API key in auth.json",
+            home_isolation: "host",
+            home_auth: Some(FAKE_CODEX_API_KEY_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "explicit CODEX_HOME with a ChatGPT login",
+            home_isolation: "host",
+            home_auth: None,
+            explicit_codex_home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "exported API key, no auth.json",
+            home_isolation: "host",
+            home_auth: None,
+            explicit_codex_home_auth: None,
+            exported_api_key: Some("fake-exported-openai-key-for-tests"),
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "isolated home seeded from the host login",
+            home_isolation: "isolated",
+            home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Native,
+        },
+        CodexCaptureCase {
+            name: "negative control: no credential at all",
+            home_isolation: "host",
+            home_auth: None,
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: None,
+            expected: Placeholder,
+        },
+        CodexCaptureCase {
+            name: "negative control: placeholder-only auth.json",
+            home_isolation: "host",
+            home_auth: Some(PLACEHOLDER_ONLY_CODEX_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: Some("ah-mock-api-key"),
+            scenario_api_key: None,
+            expected: Placeholder,
+        },
+        CodexCaptureCase {
+            name: "negative control: a test chose a scenario key",
+            home_isolation: "host",
+            home_auth: Some(FAKE_CODEX_CHATGPT_AUTH),
+            explicit_codex_home_auth: None,
+            exported_api_key: None,
+            scenario_api_key: Some("test-key-main_agent"),
+            expected: Placeholder,
+        },
+    ];
+    for case in &cases {
+        run_codex_capture_case(case, &log_path).await;
+    }
+}
+
+#[cfg(unix)]
+async fn run_codex_capture_case(case: &CodexCaptureCase, log_path: &Path) {
+    use super::super::account_resolution::ResolvedCredentials;
+    use crate::agent_launchers::request_capture_codex_api_key;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let name = case.name;
+    let root = tempfile::tempdir().expect("temp root");
+    let home = root.path().join("home");
+    let ah_home = root.path().join("ah-home");
+    let workspace = root.path().join("workspace");
+    let explicit_codex_home = root.path().join("explicit-codex-home");
+    let bin = root.path().join("bin");
+    for dir in [&home, &ah_home, &workspace, &bin] {
+        std::fs::create_dir_all(dir).expect("create case directory");
+    }
+    let codex = bin.join("codex");
+    std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.0.0'\n").expect("write codex stand-in");
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755))
+        .expect("make codex stand-in executable");
+    let placeholder_file = bin.join("named-only");
+    std::fs::write(&placeholder_file, "").expect("write proxy/shim placeholder");
+
+    let auth_files: Vec<PathBuf> = [
+        (case.home_auth, home.join(".codex")),
+        (case.explicit_codex_home_auth, explicit_codex_home.clone()),
+    ]
+    .into_iter()
+    .filter_map(|(contents, dir)| {
+        let contents = contents?;
+        std::fs::create_dir_all(&dir).expect("create Codex home");
+        let path = dir.join("auth.json");
+        std::fs::write(&path, contents).expect("write fake auth.json");
+        Some(path)
+    })
+    .collect();
+
+    let _home = EnvVarGuard::set_path("HOME", &home);
+    let _test_home = EnvVarGuard::set_path("_AH_TEST_HOME", &home);
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", &ah_home);
+    let _codex_bin = EnvVarGuard::set_path("AH_CODEX_BINARY", &codex);
+    let _proxy = EnvVarGuard::set_path("AH_LLM_API_PROXY_BIN", &placeholder_file);
+    let _legacy_proxy = EnvVarGuard::remove("LLM_API_PROXY");
+    let _shim = EnvVarGuard::set_path("AH_CMDTRACE_SHIM_PATH", &placeholder_file);
+    let _capture = EnvVarGuard::set("AH_REQUEST_CAPTURE", "1");
+    let _active = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ACTIVE");
+    let _origins = EnvVarGuard::set("AH_REQUEST_CAPTURE_ORIGINS", "127.0.0.1:9");
+    let _routes = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ROUTES");
+    let _route = EnvVarGuard::remove("AH_REQUEST_CAPTURE_ROUTE");
+    let _backend = EnvVarGuard::remove("AH_REQUEST_CAPTURE_BACKEND");
+    let _out_dir = EnvVarGuard::set_path("AH_REQUEST_CAPTURE_OUT_DIR", &root.path().join("out"));
+    let _socket = EnvVarGuard::set_path("AH_NOTIFICATION_SOCKET", &root.path().join("n.sock"));
+    let _session = EnvVarGuard::remove("AH_SESSION_ID");
+    let _scenario = match case.scenario_api_key {
+        Some(key) => EnvVarGuard::set("AH_REQUEST_CAPTURE_CODEX_API_KEY", key),
+        None => EnvVarGuard::remove("AH_REQUEST_CAPTURE_CODEX_API_KEY"),
+    };
+    let _explicit_codex_home = match case.explicit_codex_home_auth {
+        Some(_) => EnvVarGuard::set_path("CODEX_HOME", &explicit_codex_home),
+        None => EnvVarGuard::remove("CODEX_HOME"),
+    };
+    let _openai_key = match case.exported_api_key {
+        Some(key) => EnvVarGuard::set("OPENAI_API_KEY", key),
+        None => EnvVarGuard::remove("OPENAI_API_KEY"),
+    };
+    // Restored after the case: the placeholder route still exports these into
+    // this process, which must not leak into the next case.
+    let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+    let _openai_base = EnvVarGuard::remove("OPENAI_BASE_URL");
+    let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+    let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+
+    let auth_before: Vec<Vec<u8>> = auth_files
+        .iter()
+        .map(|path| std::fs::read(path).expect("read auth.json"))
+        .collect();
+    let session_id = format!("hl3-codex-capture-{}", uuid::Uuid::new_v4());
+    let wrapper = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--home-isolation",
+        case.home_isolation,
+        "--working-copy",
+        "in-place",
+        "--cwd",
+        workspace.to_str().expect("utf-8 workspace"),
+        "--session-id",
+        &session_id,
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ]);
+    let config = wrapper
+        .args
+        .build_agent_config(
+            AgentSoftware::Codex,
+            &ResolvedCredentials::EnvironmentFallback,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{name}: config builds: {error:#}"));
+    let agent = ah_agents::codex();
+    let (cmd, wrapped) = wrapper
+        .args
+        .prepare_agent_command_with_optional_request_capture(&agent, AgentSoftware::Codex, config)
+        .await
+        .unwrap_or_else(|error| panic!("{name}: captured launch prepares: {error:#}"));
+
+    let args: Vec<String> =
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+    let templates: Vec<&str> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--child-env-template")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    // The agent's environment: the wrapper's own setting, else this process's.
+    let effective = |key: &str| -> Option<String> {
+        match cmd.as_std().get_envs().find(|(env_key, _)| *env_key == key) {
+            Some((_, value)) => value.map(|value| value.to_string_lossy().into_owned()),
+            None => std::env::var(key).ok(),
+        }
+    };
+    let effective_codex_home = effective("CODEX_HOME").map(PathBuf::from);
+    let effective_key = effective("OPENAI_API_KEY");
+    let capabilities: serde_json::Value = serde_json::from_str(
+        &effective("AH_MONITORING_CAPABILITIES").expect("monitoring capabilities exported"),
+    )
+    .expect("monitoring capabilities JSON");
+    writeln!(
+        std::fs::OpenOptions::new().append(true).open(log_path).expect("open test log"),
+        "case={name}\nwrapped={wrapped}\nprogram={:?}\ntemplates={templates:?}\n\
+         CODEX_HOME={effective_codex_home:?}\ncapabilities={capabilities}\n",
+        cmd.as_std().get_program(),
+    )
+    .expect("append test log");
+
+    assert!(wrapped, "{name}: the capture wrapper is built");
+    assert_eq!(cmd.as_std().get_program(), placeholder_file.as_os_str());
+    assert_eq!(
+        capabilities["llm_request_capture"], true,
+        "{name}: a wrapped agent is told that its requests are captured"
+    );
+    assert!(
+        templates.contains(&"HTTPS_PROXY=http://{mitm_addr}"),
+        "{name}: Codex always reaches its provider through the MITM proxy interface"
+    );
+    let capture_home_marker = std::path::Component::Normal("request-capture-codex-homes".as_ref());
+    let in_capture_home = effective_codex_home
+        .as_deref()
+        .is_some_and(|path| path.components().any(|part| part == capture_home_marker));
+    let overriding_templates: Vec<&str> = templates
+        .iter()
+        .copied()
+        .filter(|template| {
+            [
+                "OPENAI_API_KEY=",
+                "CODEX_API_KEY=",
+                "OPENAI_BASE_URL=",
+                "OPENAI_API_BASE=",
+                "CODEX_API_BASE=",
+            ]
+            .iter()
+            .any(|prefix| template.starts_with(prefix))
+        })
+        .collect();
+
+    match case.expected {
+        ExpectedCodexCaptureAuth::Native => {
+            assert!(
+                overriding_templates.is_empty(),
+                "{name}: the wrapper must not replace Codex's key or provider origin: \
+                 {overriding_templates:?}"
+            );
+            assert!(
+                !in_capture_home,
+                "{name}: capture must not move Codex to an empty CODEX_HOME: \
+                 {effective_codex_home:?}"
+            );
+            assert_eq!(
+                effective_key.as_deref(),
+                case.exported_api_key,
+                "{name}: the agent's key is exactly the caller's (none, or the exported one)"
+            );
+            assert_eq!(
+                std::env::var("OPENAI_BASE_URL").ok(),
+                None,
+                "{name}: capture must not export a provider origin into this process"
+            );
+            match (case.home_isolation, case.explicit_codex_home_auth) {
+                ("isolated", _) => {
+                    let session_codex_home =
+                        effective_codex_home.as_ref().expect("isolated launch sets CODEX_HOME");
+                    assert!(
+                        session_codex_home.starts_with(&ah_home),
+                        "{name}: an isolated launch reads its AH-owned home: \
+                         {session_codex_home:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read(session_codex_home.join("auth.json"))
+                            .expect("session auth.json"),
+                        auth_before[0],
+                        "{name}: the AH-owned home holds the caller's own login"
+                    );
+                }
+                (_, Some(_)) => assert_eq!(
+                    effective_codex_home.as_deref(),
+                    Some(explicit_codex_home.as_path()),
+                    "{name}: the caller's CODEX_HOME is kept"
+                ),
+                // Unset: Codex reads `$HOME/.codex`, the caller's home.
+                (_, None) => assert_eq!(
+                    effective_codex_home, None,
+                    "{name}: Codex keeps reading the caller's $HOME/.codex"
+                ),
+            }
+        }
+        ExpectedCodexCaptureAuth::Placeholder => {
+            let key = request_capture_codex_api_key();
+            assert!(
+                overriding_templates.contains(&format!("OPENAI_API_KEY={key}").as_str()),
+                "{name}: the placeholder route pins the scenario/placeholder key: \
+                 {overriding_templates:?}"
+            );
+            assert!(
+                in_capture_home,
+                "{name}: the placeholder route reads a fresh AH-owned Codex home: \
+                 {effective_codex_home:?}"
+            );
+        }
+    }
+    for (path, before) in auth_files.iter().zip(&auth_before) {
+        assert_eq!(
+            &std::fs::read(path).expect("re-read auth.json"),
+            before,
+            "{name}: {} must be left byte-identical",
+            path.display()
+        );
+    }
+    if in_capture_home {
+        if let Some(path) = effective_codex_home {
+            // The fresh home may fall back to this crate's `target/`.
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
 }
 
 /// An agent launched into its AH-managed home gets the launcher's cache

@@ -1320,6 +1320,36 @@ impl Vault {
         Ok(self.read_wrapped()?.ed25519_public)
     }
 
+    // --- Chat history bundles (HBR4) -----------------------------------------
+    //
+    // `ah chat-history export` / `import` move history between devices of one
+    // vault as an `AHH1` bundle whose data key is wrapped to this vault's
+    // identity X25519 key and which is signed with its identity Ed25519 key
+    // (`specs/Encrypted-Chat-History-Database.md` § "Moving history between
+    // devices"). These two facades keep the identity private keys inside the
+    // vault session, as `unwrap_team_key_as_identity` does for Team Keys.
+
+    /// Sign the SHA-256 `digest` of a chat history bundle with this vault's
+    /// identity Ed25519 key, under the bundle signature domain
+    /// ([`ah_vault_crypto::sign::ProvenanceSigner::sign_chat_history_bundle`]).
+    /// Requires an unlocked session ([`VaultError::Locked`] otherwise).
+    pub fn sign_chat_history_bundle(&mut self, digest: &[u8; 32]) -> Result<[u8; 64]> {
+        let unlocked = self.unlocked()?;
+        Ok(unlocked.ed25519.sign_chat_history_bundle(digest))
+    }
+
+    /// Unwrap a key that was wrapped to this vault's identity X25519 public key
+    /// with [`ah_vault_crypto::wrap::wrap_to_recipient`]. Fails with a crypto
+    /// error for a key wrapped to any other recipient or a tampered blob.
+    /// Requires an unlocked session ([`VaultError::Locked`] otherwise).
+    pub fn unwrap_with_identity(&mut self, wrapped: &[u8]) -> Result<SymmetricKey> {
+        let unlocked = self.unlocked()?;
+        Ok(ah_vault_crypto::wrap::unwrap_with_recipient(
+            &unlocked.x25519,
+            wrapped,
+        )?)
+    }
+
     /// Designate the team-wide **authorized refresher** (M7): the member id +
     /// their published Ed25519 public key authorized to write/refresh the team's
     /// shared secrets. Persists the updated team state.

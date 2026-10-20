@@ -60,6 +60,13 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{AnyPool, Row};
 
+mod structured;
+pub use structured::{
+    ChatHistoryFacetValue, ChatHistoryFacets, ChatHistoryFilter, ChatHistoryHasFeature,
+    ChatHistoryScopedFacetValue, ChatModelFacetCache, ChatOriginKind, ChatSessionRowDecryptor,
+    ChatStructuredSearchHit, EncryptedSessionRow,
+};
+
 use crate::chat_history_keys::{
     ChatHistoryKeySource, ChatHistoryKeyStorage, ChatHistoryMasterKeyLoader,
 };
@@ -3048,6 +3055,15 @@ fn extract_snippet(text: &str, needle_lower: &str, window_chars: usize) -> Strin
     }
     snippet
 }
+
+// `AHH1` export/import bundles (HBR4), kept in their own file.
+mod bundle;
+pub use bundle::{
+    BUNDLE_FORMAT_VERSION, BUNDLE_MAGIC, BundleBuilder, BundleEntry, BundleError,
+    BundleExportFilter, BundleHeader, BundleLayout, BundleTrust, ExportedBundle, ImportAction,
+    ImportReport, ImportedSession, MAX_BUNDLE_BYTES, MAX_DEVICE_LABEL_BYTES, ParsedBundle,
+    SkipReason, VerifiedBundle,
+};
 
 // ===========================================================================
 // 8. Unit Tests

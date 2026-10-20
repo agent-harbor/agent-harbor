@@ -188,6 +188,39 @@ The production-grade path is transparent capture:
    model's turn in every later request before it is forwarded
    ([Agent-Notification-Channel.md § Active Proxy delivery](Agent-Notification-Channel.md#active-proxy-delivery-proxy-inject)).
 
+#### Codex keeps its own authentication
+
+Capture must not replace the credential an agent uses. Codex is the one agent
+whose capture route used to change it, so its rule is stated here.
+
+Codex's own provider transport is statically linked, so the shim cannot
+redirect it. The wrapper reaches it through the MITM's explicit HTTP proxy
+interface instead (`HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` child environment)
+and trusts the MITM CA with `--inject-codex-ca`. Both of Codex's provider
+origins are capture routes: `api.openai.com` (API-key authentication) and
+`chatgpt.com` (a ChatGPT login, served from `chatgpt.com/backend-api/codex`).
+
+- **The launch has a credential of its own.** That is an API key configured
+  for the launch or exported by the operator (`OPENAI_API_KEY`/`CODEX_API_KEY`),
+  or an `auth.json` with a ChatGPT login or a key in the Codex home the launch
+  reads: the explicit `CODEX_HOME`, else `$HOME/.codex` for a host-home launch,
+  or the AH-owned session home and the sources it is seeded from for an
+  isolated one. In this case capture adds only the proxy environment and the CA.
+  `CODEX_HOME`, the key and the provider origin stay as Codex would have them.
+  No base URL is set, because Codex's base-URL override also moves a ChatGPT
+  login off `chatgpt.com`
+  ([`ModelProviderInfo::to_api_provider`](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs)).
+- **There is nothing to keep, or a hermetic test chose a scenario key with
+  `AH_REQUEST_CAPTURE_CODEX_API_KEY`.** Codex is pinned to the OpenAI API
+  origin with that key, or with the non-secret `ah-mock-api-key` placeholder,
+  and given a fresh AH-owned `CODEX_HOME`. A broken redirect is then rejected
+  by the real provider instead of reaching it with a user's token.
+
+Placeholder keys, and an `auth.json` holding only placeholder key material, are
+not credentials and select the second case. Capture never writes the credential
+files themselves
+([Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)).
+
 #### Egress capture guard
 
 Redirecting a single literal provider IP is not sufficient to _guarantee_ capture:
@@ -555,6 +588,46 @@ to bypass capture, the session downgrades to `degraded`. A `third_party_no_store
 grant treats any such downgrade as fail-closed — the grant fails rather than
 recording `full` monitoring over a capture gap.
 
+Monitoring enabled without request capture (the degraded profile):
+
+```json
+{
+  "monitoring": {
+    "enabled": true,
+    "transport": "command-trace/session-hooks",
+    "llm_request_capture": false,
+    "token_usage_source": "session-file-if-available",
+    "tool_boundary_source": "session-file-or-command-trace",
+    "snapshot_indicators": true,
+    "event_fusion": "degraded",
+    "notification_socket": false,
+    "secret_shielding": "off"
+  }
+}
+```
+
+`event_fusion` is `full` in this profile when the recorder fuses the agent's
+native session files, which is a fusion source of its own
+([AHR-Event-Fusion.md](AHR-Event-Fusion.md)).
+
+`llm_request_capture: true` is claimed only when a capture wrapper actually
+runs around the agent. A launch asks for capture before anyone knows whether a
+wrapper can be built: the launcher hands the session a notification socket
+whenever monitoring is on, and the wrapper may then find no proxy, no redirect
+shim, or no production route for the agent (amp: `ampcode.com` speaks amp's
+own wire and has no production route). The recorder therefore checks the
+evidence when the session ends. Only a capture proxy binds the notification
+socket, so a recorder that never connected to it and recorded no `LlmRequest`
+event knows that no wrapper ran. It then writes a second capability event with
+the degraded profile, with `secret_shielding: "off"` because no proxy was in
+the traffic path. The same session-end event reports a runtime shielding
+degrade. **The last capability event in an AHR is the authoritative one**;
+consumers must not read the first.
+
+The agent itself is told the same through `AH_MONITORING_CAPABILITIES`: `ah
+agent start` gives it the uncaptured profile, and replaces it with the captured
+one only on the command of a wrapper it has built.
+
 Monitoring disabled:
 
 ```json
@@ -629,7 +702,10 @@ The first production integration is in place:
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, a trusted
   session still launches and the AHR capability profile records the degraded
-  monitoring mode. For a **`third_party_no_store` grant this is fail-closed**: a
+  monitoring mode (see [Monitoring Capability Model](#monitoring-capability-model)
+  for how the recorder knows). An explicitly configured `AH_LLM_API_PROXY_BIN`
+  that does not exist counts as unresolved; it is never replaced by another
+  binary. For a **`third_party_no_store` grant this is fail-closed**: a
   missing shim/route/origin, an unscannable body, a capture-guard bypass, or any
   `degraded` monitoring/shielding event MUST **fail the launch or block the request**
   with a typed error (`third_party_monitoring_required` / `residency_egress_denied`
