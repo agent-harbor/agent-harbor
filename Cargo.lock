@@ -2158,6 +2158,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-foreign-sqlite"
+version = "0.6.14"
+dependencies = [
+ "libsqlite3-sys",
+ "rusqlite",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "ah-fs-snapshots"
 version = "0.6.14"
 dependencies = [
@@ -2463,6 +2476,7 @@ dependencies = [
  "ah-credentials",
  "ah-db-migrations",
  "ah-domain-types",
+ "ah-foreign-sqlite",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-vault",

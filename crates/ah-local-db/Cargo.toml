@@ -21,6 +21,9 @@ ah-activation-store = { workspace = true }
 # and its `MigrationConfig` (see `src/migrations.rs`).
 ah-db-migrations = { workspace = true }
 ah-domain-types = { workspace = true }
+# SDS2: keying a history connection declares the process the history-key
+# holder, which the foreign-database tripwire then enforces (`sqlcipher.rs`).
+ah-foreign-sqlite = { workspace = true }
 # M8c: envelope-encrypted + key-committing-AEAD-checksummed executor spool
 # segments reuse the vault's AEAD/seal/open layer rather than rolling new crypto.
 ah-vault = { workspace = true }
