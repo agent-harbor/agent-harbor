@@ -2951,3 +2951,131 @@ async fn a_merge_that_cannot_reach_the_tasks_executor_waits_and_survives_a_resta
     );
     cell.finish().await;
 }
+
+/// Write a session recording, as an executor's recorder keeps it, holding
+/// `turns` as the user's messages with a reply after each.
+fn write_recording(path: &Path, session_id: &str, turns: &[&str]) {
+    use ah_recorder::format::RecAgentEvent;
+    use ah_recorder::{AhrWriter, Record, WriterConfig};
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut writer = AhrWriter::create(path, WriterConfig::default()).expect("create a recording");
+    let mut events = vec![ah_core::ObservedEventKind::SessionInfo {
+        session_id: session_id.to_string(),
+        cwd: String::new(),
+        metadata: json!({}),
+    }];
+    for turn in turns {
+        events.push(ah_core::ObservedEventKind::UserMessage {
+            content: (*turn).to_string(),
+        });
+        events.push(ah_core::ObservedEventKind::AgentMessage {
+            content: format!("a reply to {turn}"),
+            is_thinking: false,
+        });
+    }
+    for (index, event) in events.iter().enumerate() {
+        writer
+            .append_record_sync(Record::AgentEvent(RecAgentEvent::new(
+                1_000_000 * (index as u64 + 1),
+                index as u32,
+                0,
+                serde_json::to_vec(event).unwrap(),
+            )))
+            .expect("append a recorded event");
+    }
+    drop(writer);
+}
+
+/// Batch E2 (`specs/Hosted-Tenant-Isolation.md` §"Branches"): a hosted branch's
+/// child carries its parent's conversation, read from the parent's executor's
+/// own recording of the parent's run: it is launched with the parent's user
+/// turns and then the injected message replayed as its prompt, and the branch
+/// says it was reconstructed by replay. A parent its executor recorded nothing
+/// for leaves the child unseeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_hosted_branch_carries_its_parents_conversation() {
+    let cell = Cell::new("branch-conversation").await;
+    let a = &cell.a;
+    let workspace = shared_workspace_path("conversation");
+    let a_workspace = a.on_disk(&workspace);
+    put_file(&a_workspace.join("state.txt"), "at the snapshot\n");
+    let (_task, parent) = cell.create_task(a, &workspace, json!({})).await;
+    write_recording(
+        &a.disk
+            .path()
+            .join(DAEMON_STATE_DIR)
+            .join("recordings")
+            .join(&parent)
+            .join("events.ahr"),
+        &parent,
+        &["e2 first user turn", "e2 second user turn"],
+    );
+    let snapshot = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "e2 snapshot"}),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+    let snapshot_id = snapshot.body["id"].as_str().unwrap().to_string();
+
+    let branch = cell
+        .post(
+            &format!("/api/v1/sessions/{parent}/branch"),
+            Auth::Member(a),
+            json!({"snapshotId": snapshot_id, "injectedMessage": "e2 injected message"}),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.text);
+    assert_eq!(
+        branch.body["contextReconstruction"], "replay",
+        "{}",
+        branch.text
+    );
+    assert!(
+        branch.body["contextReconstructionWarning"]
+            .as_str()
+            .is_some_and(|warning| warning.contains("prompt replay")),
+        "{}",
+        branch.text
+    );
+    let child = branch.body["id"].as_str().unwrap().to_string();
+    let run = cell.wait_run(a, &child).await;
+    assert_eq!(
+        run.prompt.as_deref(),
+        Some("e2 first user turn\n\ne2 second user turn\n\ne2 injected message"),
+        "the child replays its parent's turns, then its own message"
+    );
+
+    // A parent with no recording on its executor: the child starts fresh.
+    let (_task, bare) = cell.create_task(a, &workspace, json!({})).await;
+    let snapshot = cell
+        .post(
+            &format!("/api/v1/sessions/{bare}/fs-snapshots"),
+            Auth::Member(a),
+            json!({"label": "bare"}),
+        )
+        .await;
+    assert_eq!(snapshot.status, StatusCode::CREATED, "{}", snapshot.text);
+    let branch = cell
+        .post(
+            &format!("/api/v1/sessions/{bare}/branch"),
+            Auth::Member(a),
+            json!({
+                "snapshotId": snapshot.body["id"].as_str().unwrap(),
+                "injectedMessage": "only this"
+            }),
+        )
+        .await;
+    assert_eq!(branch.status, StatusCode::CREATED, "{}", branch.text);
+    assert!(
+        branch.body["contextReconstruction"].is_null(),
+        "{}",
+        branch.text
+    );
+    let run = cell.wait_run(a, branch.body["id"].as_str().unwrap()).await;
+    assert_eq!(run.prompt.as_deref(), Some("only this"));
+    cell.assert_server_disk_untouched(&[&workspace], "e2 first user turn");
+    cell.finish().await;
+}

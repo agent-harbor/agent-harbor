@@ -4613,6 +4613,12 @@ async fn create_hosted_session_branch(
         .clone()
         .or_else(|| request.moment_id.as_ref().map(|moment| format!("branch-{moment}")))
         .unwrap_or_else(|| format!("branch-{}", &child_session_id[..8]));
+    // The parent's conversation, from the parent's executor's own recording of
+    // its run, read before anything is forked: a branch whose conversation
+    // cannot be read is refused having created nothing.
+    let conversation: RecordedConversation = workspace
+        .call_json(ah_executor_control_proto::WorkspaceOp::SessionConversation {})
+        .await?;
     let forked: MaterializedSnapshot = workspace
         .call_json(
             ah_executor_control_proto::WorkspaceOp::SnapshotMaterialize {
@@ -4641,16 +4647,35 @@ async fn create_hosted_session_branch(
         .injected_message
         .as_ref()
         .map(|_| format!("msg-{}", uuid::Uuid::new_v4()));
-    let prompt = request
-        .injected_message
-        .clone()
-        .unwrap_or_else(|| parent.session.task.prompt.clone());
     let child_labels = envelope.map(|envelope| envelope.labels.clone()).unwrap_or_else(|| {
         crate::sub_session_workspace::inherited_by_branch(&parent.session.task.labels)
     });
     let child_agent = envelope
         .map(|envelope| envelope.agent.clone())
         .unwrap_or_else(|| parent.session.agent.clone());
+    // The child carries the parent's conversation by prompt replay: its
+    // executor's `ExecuteAgent` launch takes no native resume arguments
+    // (`specs/Hosted-Tenant-Isolation.md` §"Branches").
+    let own_prompt = request
+        .injected_message
+        .clone()
+        .unwrap_or_else(|| parent.session.task.prompt.clone());
+    let replay = hosted_branch_replay(&conversation, &own_prompt, &child_agent);
+    let (prompt, context_reconstruction_warning) = match replay {
+        Some((prompt, warning)) => (prompt, Some(warning)),
+        None => (own_prompt, None),
+    };
+    let context_reconstruction = context_reconstruction_warning
+        .as_ref()
+        .map(|_| ah_core::RestoreMethod::Replay.as_str().to_string());
+    let context_reconstruction_events = match context_reconstruction_warning.as_deref() {
+        Some(warning) => crate::resume_machinery::context_reconstruction_events(
+            ah_core::RestoreMethod::Replay,
+            Some(warning),
+            now.timestamp_millis() as u64,
+        ),
+        None => Vec::new(),
+    };
 
     let child_session = Session {
         id: child_session_id.clone(),
@@ -4691,17 +4716,23 @@ async fn create_hosted_session_branch(
         starting_point_selection: None,
         starting_point_fallback_reason: None,
         head_snapshot: Some(head_snapshot.clone()),
-        activity: Default::default(),
+        activity: ah_rest_api_contract::types::SessionActivity {
+            context_reconstruction: context_reconstruction.clone(),
+            context_reconstruction_warning: context_reconstruction_warning.clone(),
+            ..Default::default()
+        },
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
     };
+    let mut child_events = vec![status_event];
+    child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
         session: child_session,
         logs: vec![],
-        events: vec![status_event],
+        events: child_events,
         observed_timeline: None,
         output: None,
         fleet_assignment: None,
@@ -4787,13 +4818,56 @@ async fn create_hosted_session_branch(
         workspace_mount,
         status: SessionStatus::Queued,
         injected_message_id,
-        // A hosted branch does not seed its parent's agent conversation yet
-        // (it starts fresh on the fork), so no context is reconstructed.
-        context_reconstruction: None,
-        context_reconstruction_warning: None,
+        context_reconstruction,
+        context_reconstruction_warning,
     })
 }
 
+/// What a hosted parent's executor recorded of its conversation
+/// (`WorkspaceOp::SessionConversation`).
+#[derive(Debug, Default, Deserialize)]
+struct RecordedConversation {
+    /// The user turns, oldest first.
+    #[serde(default)]
+    turns: Vec<String>,
+    /// Older turns were left out to keep the answer bounded.
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// The prompt a hosted branch's child replays its parent's conversation with,
+/// and the warning that says so; `None` when the parent's executor recorded no
+/// user turn (the child starts from `own_prompt` alone, as a local branch of a
+/// parent with no observed timeline does).
+///
+/// The turns, then `own_prompt`, joined as a local branch's replay prompt is
+/// (`ah_core::replay_turns`).
+fn hosted_branch_replay(
+    conversation: &RecordedConversation,
+    own_prompt: &str,
+    agent: &AgentChoice,
+) -> Option<(String, String)> {
+    if conversation.turns.is_empty() {
+        return None;
+    }
+    let mut turns = conversation.turns.clone();
+    turns.push(own_prompt.to_string());
+    let agent = native_fork_agent_type(agent)
+        .map(|agent| agent.display_name().to_string())
+        .unwrap_or_else(|| agent.agent.software.to_string());
+    let mut warning = format!(
+        "{agent} runs on an executor whose launch cannot resume a restored native session; \
+         falling back to prompt replay, which reconstructs the conversation context only \
+         approximately"
+    );
+    if conversation.truncated {
+        warning.push_str(
+            "; the oldest turns of the parent's conversation were left out to keep the replay \
+             bounded",
+        );
+    }
+    Some((turns.join("\n\n"), warning))
+}
 async fn create_session_branch_from_request(
     state: &AppState,
     tenant_ctx: &TenantContext,
