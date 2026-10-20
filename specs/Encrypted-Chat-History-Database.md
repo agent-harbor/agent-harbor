@@ -1198,9 +1198,10 @@ reveal how much history exists and when it changes, not what it says.
 > completion popup only closes it; the task page's own Esc shortcut (back to
 > the dashboard) does not also fire. The browser tests stub the history
 > endpoints and assert the exact parameters the sidebar sends; the server's
-> filtering is covered by the HSF2 tests against a real store. HSF2 stays
-> open until the full `ah-rest-server` and `ah-local-db` package suites have
-> run (the milestone's `next_steps`).
+> filtering is covered by the HSF2 tests against a real store. The full
+> `ah-rest-server` and `ah-local-db` package suites ran on 2026-10-20 with
+> AgentHarborFS snapshots and an ephemeral Postgres; the only failures were
+> pre-existing ones outside chat history (recorded in the milestone).
 
 The sidebar's `All | Coding | Chat` toggle filters on one dimension only.
 Browsing the history of a single account or provider needs filters on the

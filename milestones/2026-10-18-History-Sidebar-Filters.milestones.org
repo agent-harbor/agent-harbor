@@ -2,11 +2,11 @@
 
 * Document
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :last_updated: 2026-10-20
-:current_milestone: HSF2
-:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser done; HSF2 REST filters and facets implemented, its verification tests passing 2026-10-20. HSF3 sidebar search box, completion, advanced-search panel and toggle removal done 2026-10-20. HSF1 narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
-:next_steps: Close HSF2: run `just test-rust-package ah-rest-server` and `just test-rust-package ah-local-db` once this worktree's ah-fs-snapshots daemon is running (on 2026-10-20 it could not start without operator sudo, so the full ah-rest-server suite has not run: only its library tests outside the snapshot, branch, AgentHarborFS, VM, Postgres, executor and sessions-handler modules ran, 778 passed, plus 20 tests of six integration binaries; ah-local-db ran without Postgres, 506 passed and its 56 Postgres-only tests refused a vacuous pass), then mark HSF2 completed. HSF3 is completed (WebUI only; its browser tests pass against stubbed REST responses, so it does not depend on the snapshot daemon).
+:current_milestone: HSF3 (HSF1-HSF3 completed)
+:executive_summary: Replace the history sidebar's All/Coding/Chat toggle with a key:value filter language typed into the search box (with key and value completion), an advanced-search panel editing the same query text, tag clicks that add filters, and a facets endpoint that feeds completion without returning content. HSF1 parser, HSF2 REST filters and facets, and HSF3 sidebar search box, completion, advanced-search panel and toggle removal are all done (2026-10-20). HSF1 narrows the spec (negation only on provider, one date per bound, no commas in values), recorded in the spec.
+:next_steps: None for this campaign. The six pre-existing ah-rest-server failures seen in HSF2's full-suite run are tracked in issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org. Deploying the WebUI change to the operator's macOS Electron app is the operator's step.
 :END:
 
 * Introduction
@@ -69,7 +69,7 @@ the operator's step, not part of this campaign.
 
 ** HSF2: Structured REST filters and the facets endpoint
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: HSF1
 :complexity: medium
 :END:
@@ -83,6 +83,8 @@ the operator's step, not part of this campaign.
 - [x] Update =specs/Encrypted-Chat-History-Database.md= §7.1 to document the parameters and the endpoint.
 
 Decisions, recorded in the spec (§7.1 and the server notes under "Filter language and advanced search in the history sidebar"): =kind=chat= without =origin= still lists human chats only (backward compatibility), so the query =kind:chat= hides agent consultations unless =origin:= is given; =origin= now applies to coding sessions too (they are =human=); case-insensitive matching folds ASCII only, and =model= prefixes are case-insensitive; =has:attachments= means an =*Attachment: …*= line or a =file= citation; the profile facet counts chat sessions only (coding sessions carry the synthetic profile =coding=); unknown enumerated values return 400 where an unknown =kind= used to mean =all=. No OpenAPI document or generated client enumerates the chat-history endpoints, so none needed updating.
+
+Full package suites (2026-10-20, arch, HEAD =907060221=, inside the dev shell, with this worktree's AgentHarborFS snapshot daemon and an ephemeral Postgres): =just test-rust-package ah-local-db= ran 595, passed 595, skipped 0. =just test-rust-package ah-rest-server= ran 2588, passed 2582, failed 6, skipped 9 (the nine are =#[ignore]= tests outside chat history), and the five HSF2 tests below passed in it. The six failures (four =session_diff_executor_routing= 404-versus-503 tests, =external_grant_redacts_diff_files_and_content= and the live devcontainer =..._real_ah_target= launch) predate this campaign: each fails the same way with the Rust sources reset to =origin/agents= =84a8406d0=, from which this HEAD differs only in chat-history files. They are recorded in =issues/2026-10-17-ah-rest-server-package-suite-fails-twelve-tests-on-macos.org=. =ah-cli= neither changed nor uses the changed APIs, so its package suite was not required.
 
 *** Verification
 

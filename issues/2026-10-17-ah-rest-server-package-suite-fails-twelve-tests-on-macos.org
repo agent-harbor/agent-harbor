@@ -132,6 +132,27 @@
   (=1 test run: 1 passed=). A one-second bound inside a full-suite run is not a result; it is
   the host. Counted here only so the next reader does not chase it.
 
+** Observed again on Linux (2026-10-20), plus one new failure
+
+  The full package suite on Linux (arch, =history-filters= @ =907060221=, worktree
+  AgentHarborFS snapshot daemon and ephemeral Postgres) gave
+  =2588 tests run: 2582 passed (1 slow), 6 failed, 9 skipped=. Five of the six are the
+  ones above, so families 2 and 3 are not macOS-specific: the four
+  =session_diff_executor_routing= tests (=left: 404=, =right: 503=) and
+  =session_sharing_redaction_honesty::external_grant_redacts_diff_files_and_content=
+  (=left: 404=, =right: 200=, at =session_sharing_redaction_honesty.rs:904=).
+
+  The sixth is new here:
+  =devcontainer_image_task_launch_live::devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target=
+  fails at =devcontainer_image_task_launch_live.rs:611= with =left: Failed=,
+  =right: Completed=: the in-container =ah= session goes from =Queued= to =Failed= and the
+  test log carries no failure reason (=failure_reason: None=). Its sibling
+  =..._cleans_retained_container_after_remote_terminal= passes in the same run.
+
+  All six fail the same way, run alone, both on that HEAD and with the Rust sources reset
+  to =origin/agents= @ =84a8406d0= (the HEAD differs from it only in chat-history files), so
+  none comes from the history-sidebar-filters work.
+
 * Not caused by the RAR5 work on this branch
 
   =f72b57268a feat(rar): wake a terminal-owned parked session in place, not twice= added
