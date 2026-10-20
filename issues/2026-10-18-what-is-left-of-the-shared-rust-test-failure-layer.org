@@ -187,3 +187,26 @@
   =agentharborfs-core windows_links= (3, both platforms, owner's intent),
   =agentharborfs-daemon= (1, same Windows-semantics family), =ah-cli= (3, one already tracked),
   =ah-background fetches_the_tray_feedback_list= (1, =Connection reset by peer=).
+
+* 2026-10-20 (later): the 25 above is already stale, and why
+
+  Two of the groups listed as "new" are accounted for:
+
+  - *=ah-background-proc= (5) is fixed, by someone else.* I diagnosed
+    =spawn the perl tree: Os { code: 2, kind: NotFound }= as `perl` missing from the dev
+    shell -- the sixth instance this campaign of a host tool the tests assume and the
+    sandboxed environment lacks, after =dirname=, =sleep=, =/bin/true=, =setsid= and =ip=.
+    The fix had already landed as =7f06a3b0d build(devshell): the perl the takeover tests
+    already assume is there=, AFTER the run those 25 were counted from. So the current head
+    should read about 13 on Linux: 25 less those 5, less the 7 guarded here. Do not re-fix it.
+  - =ah-agents= (2), =command_trace_bridge::live_anti_halting=: fails on "the taken-over tree
+    keeps running", i.e. the tree was not alive. Siblings of the =perl= group -- both are
+    process-takeover tests -- so they may share that cause, but nothing proves it and no
+    =perl= reference exists in that crate. The next run settles it either way.
+
+** A trap when reading a CI log against a checkout
+
+   The line numbers in a failure (=live_anti_halting.rs:5389=) are the commit CI RAN, not
+   whatever is checked out now. On a branch this busy they drift within hours, and following
+   them lands in an unrelated helper -- which is how a confident wrong reading gets written
+   down. Check out the run's own revision before chasing a line, or read the message alone.
