@@ -28,6 +28,9 @@ KOKORO_IMAGE="${KOKORO_IMAGE:-ghcr.io/remsky/kokoro-fastapi-gpu:v0.9.0-cu128}"
 STT_MODEL="${STT_MODEL:-deepdml/faster-whisper-large-v3-turbo-ct2}"
 STT_MODELS_EXTRA="${STT_MODELS_EXTRA:-Systran/faster-whisper-large-v3}"
 SPEACHES_TTS_MODEL="${SPEACHES_TTS_MODEL:-speaches-ai/Kokoro-82M-v1.0-ONNX}"
+# The host also runs CI builds (load ~45 on 24 cores); a higher CPU weight
+# (default 1024) keeps request handling responsive. Affects only these containers.
+CPU_SHARES="${CPU_SHARES:-8192}"
 
 remote() { ssh -o ConnectTimeout=10 "$HOST" "$@"; }
 
@@ -69,7 +72,7 @@ docker volume create voice-stt-hf >/dev/null
 # Speaches: models stay loaded (TTL -1), no Gradio UI, VAD filter off (the
 # conductor sends whole utterances; OpenAI's API has no VAD filter either).
 docker run -d --name voice-stt --restart unless-stopped \
-  --device $GPU \
+  --device $GPU --cpu-shares $CPU_SHARES \
   -p 0.0.0.0:$STT_PORT:8000 \
   -v voice-stt-hf:/home/ubuntu/.cache/huggingface/hub \
   -e STT_MODEL_TTL=-1 -e TTS_MODEL_TTL=-1 \
@@ -79,7 +82,7 @@ docker run -d --name voice-stt --restart unless-stopped \
   -e 'PRELOAD_MODELS=["$STT_MODEL","$STT_MODELS_EXTRA","$SPEACHES_TTS_MODEL"]' \
   $SPEACHES_IMAGE
 docker run -d --name voice-tts --restart unless-stopped \
-  --device $GPU \
+  --device $GPU --cpu-shares $CPU_SHARES \
   -p 0.0.0.0:$TTS_PORT:8880 \
   -e API_LOG_LEVEL=INFO \
   $KOKORO_IMAGE

@@ -4,8 +4,9 @@
 
   python bench.py http://127.0.0.1:8771/v1                       local (run.sh)
   python bench.py http://gpu-server-002.local:8771/v1 --tts-url http://gpu-server-002.local:8772/v1
-  python bench.py gpu            named backend from backends.json (local, gpu, gpu-speaches-tts,
-                                 openai, groq, gemini); cloud ones need their API key env var
+  python bench.py gpu            named backend from backends.json (local, local-pocket, gpu,
+                                 gpu-large-v3, gpu-speaches-tts, openai, openai-mini, groq);
+                                 cloud ones need their API key env var and are skipped without it
   python bench.py all            every backend in backends.json (cloud ones skip without keys)
 
 (a) STT: transcribes generated WAVs (macOS `say -o`, 16 kHz, files only), reports
@@ -160,7 +161,7 @@ def bench_tts(client: httpx.Client, b: dict, headers, out: Path) -> list[dict]:
         if len(pcm) % 2:
             pcm = pcm[:-1]
         audio_s = len(pcm) / 2 / rate
-        p = out / f"{b['name']}-{name}.wav"
+        p = out / f"{re.sub(r'[^A-Za-z0-9._-]+', '_', b['name']).strip('_')}-{name}.wav"
         with wave.open(str(p), "wb") as w:
             w.setnchannels(1), w.setsampwidth(2), w.setframerate(rate), w.writeframes(bytes(pcm))
         rows.append(dict(case=name, first_byte_s=round(first or total, 3), total_s=round(total, 3),
