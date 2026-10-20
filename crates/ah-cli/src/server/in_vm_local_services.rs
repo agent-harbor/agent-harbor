@@ -1122,47 +1122,36 @@ pub(crate) fn internal_helper_log_file() -> &'static str {
     INTERNAL_HELPER_LOG_FILE
 }
 
-/// The default directories a session workspace may be in
-/// ([`crate::server::executor_workspace::production_policy`]), and whether
-/// sessions run as an identity other than the daemon's.
+/// The home of the identity agent sessions run as on this executor, when it is
+/// known before any session is resolved
+/// ([`crate::server::executor_workspace::production_policy`]'s default served
+/// directory), and whether sessions run as an identity other than the
+/// daemon's.
 ///
 /// - Unix, when the daemon drops to another account ([`should_drop_to_agent`]
-///   for the host's `agent-session-user`): the directory holding that
-///   account's home (`/home` for `/home/agent`).
-/// - Windows, when the daemon is a service account (sessions run through
-///   `run-as-user` as the resolved user): the user-profiles directory.
+///   for the host's `agent-session-user`, else the built-in `agent`): that
+///   account's own home (`/home/agent`), never the directory holding every
+///   user's home: on a multi-user executor that would let one session's
+///   operations reach another user's home.
+/// - Windows, when the daemon is a service account: sessions run through
+///   `run-as-user` as an identity resolved per session, so no home is known
+///   ahead of them (`None`); such an executor serves the directories its
+///   configuration names (`enrollment.workspace-roots`).
 /// - Otherwise sessions run as the daemon: the daemon's own home.
-pub(crate) fn default_session_workspace_roots() -> (Vec<PathBuf>, bool) {
+pub(crate) fn default_session_identity_home() -> (Option<PathBuf>, bool) {
     let configured = session_identity::configured_agent_session_user(None);
     if let Some(target) = should_drop_to_agent(configured.as_deref()) {
         let home = match target {
             AgentPrivilegeWrapper::DirectDrop { home, .. }
             | AgentPrivilegeWrapper::SudoDrop { home, .. } => home,
         };
-        let homes = home.parent().map(Path::to_path_buf).unwrap_or(home);
-        return (vec![homes], true);
+        return (Some(home), true);
     }
     #[cfg(windows)]
     if ah_core::session_identity::service_account_kind().is_service() {
-        return (
-            windows_user_profiles_directory().into_iter().collect(),
-            true,
-        );
+        return (None, true);
     }
-    (dirs::home_dir().into_iter().collect(), false)
-}
-
-/// The directory that holds Windows user profiles: the parent of the public
-/// profile (`%PUBLIC%`, `C:\Users\Public`), else `%SystemDrive%\Users`.
-#[cfg(windows)]
-fn windows_user_profiles_directory() -> Option<PathBuf> {
-    if let Some(public) = std::env::var_os("PUBLIC").map(PathBuf::from) {
-        if let Some(parent) = public.parent().filter(|parent| parent.is_absolute()) {
-            return Some(parent.to_path_buf());
-        }
-    }
-    let drive = std::env::var("SystemDrive").ok()?;
-    Some(PathBuf::from(format!("{drive}\\Users")))
+    (dirs::home_dir(), false)
 }
 
 /// Wrap `child_command` so it runs as the identity this executor runs an
@@ -1178,11 +1167,14 @@ fn windows_user_profiles_directory() -> Option<PathBuf> {
 ///
 /// `Ok(None)`: the agent runs as the daemon's own identity, so the command
 /// runs in-process with exactly the agent's privilege. An identity that cannot
-/// be resolved, or a configured account that does not exist, is a refusal:
+/// be resolved, a configured account that does not exist, and a configured
+/// account that is the daemon's own or can read one of `secrets`
+/// ([`session_identity::refuse_daemon_equivalent_account`]) are refusals:
 /// nothing runs as the daemon in its place.
 pub(crate) fn as_session_identity(
     workspace: &Path,
     origin: &RequestOrigin,
+    secrets: &[session_identity::DaemonSecret],
     child_command: Vec<String>,
 ) -> Result<Option<(String, Vec<String>)>, PullRpcError> {
     let configured = session_identity::configured_agent_session_user(Some(workspace));
@@ -1194,17 +1186,27 @@ pub(crate) fn as_session_identity(
         })
         .map_err(|err| {
             PullRpcError::path_refused(format!(
-                "the identity this executor runs the session in '{}' as cannot be                  resolved, so no workspace operation runs there: {err}",
+                "the identity this executor runs the session in '{}' as cannot be \
+                 resolved, so no workspace operation runs there: {err}",
                 workspace.display()
             ))
         })?;
     if let Some(user) = configured.as_deref() {
         if !unix_account_is_resolvable(user) {
             return Err(PullRpcError::path_refused(format!(
-                "`agent-session-user` is set to '{user}' for '{}' but no such account exists                  on this host; no workspace operation runs as the daemon in its place",
+                "`agent-session-user` is set to '{user}' for '{}' but no such account exists \
+                 on this host; no workspace operation runs as the daemon in its place",
                 workspace.display()
             )));
         }
+        // Never as the daemon's own account, or one that can read what only
+        // the daemon may (`specs/Executor-Enrollment.md` §2.3.3).
+        session_identity::refuse_daemon_equivalent_account(
+            user,
+            ah_core::session_identity::SessionIdentitySource::Configured,
+            secrets,
+        )
+        .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
     }
     if let Some(target) = should_drop_to_agent(configured.as_deref()) {
         return Ok(Some(drop_privs_command_for(&target, child_command)));
@@ -5137,6 +5139,18 @@ impl LocalServices for InVmLocalServices {
                      the agent as the daemon's own identity."
                 )));
             }
+            // Any layer can set the key, a repository's own
+            // `.agents/config.toml` included, so it must never name the
+            // daemon's own account (with which `should_drop_to_agent` would
+            // see "already running as the target" and drop nothing) or one
+            // that can read the daemon's identity key, registry or control
+            // socket (`specs/Executor-Enrollment.md` §2.3.3).
+            session_identity::refuse_daemon_equivalent_account(
+                user,
+                ah_core::session_identity::SessionIdentitySource::Configured,
+                &self.workspace.daemon_secrets(),
+            )
+            .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
         }
         let drop_target = should_drop_to_agent(configured_session_user.as_deref());
         if let Some(ref target) = drop_target {
@@ -10537,6 +10551,75 @@ touch '{}'
         assert!(
             !marker.exists(),
             "an agent ran; diagnostic log: {}",
+            log_path.display()
+        );
+    }
+
+    /// A repository whose `.agents/config.toml` names the account the
+    /// executor daemon runs as for `agent-session-user` gets its
+    /// `ExecuteAgent` refused, with the defined error, before an agent runs:
+    /// as that account the agent could read the daemon's SVID key by absolute
+    /// path (`specs/Executor-Enrollment.md` §2.3.3).
+    #[tokio::test]
+    async fn execute_agent_refuses_a_session_user_that_is_the_daemons_own_account() {
+        let log_path = create_test_log("execute-agent-refuses-daemon-account");
+        let outer = tempfile::tempdir().expect("outer");
+        let base = dunce::canonicalize(outer.path()).expect("canonical outer");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(workspace.join(".agents")).expect("workspace");
+        #[cfg(unix)]
+        let account = nix::unistd::User::from_uid(nix::unistd::geteuid())
+            .ok()
+            .flatten()
+            .map(|user| user.name)
+            .expect("the current account has a passwd entry");
+        #[cfg(windows)]
+        let account = std::env::var("USERNAME").expect("USERNAME");
+        std::fs::write(
+            workspace.join(".agents").join("config.toml"),
+            format!("agent-session-user = \"{account}\"\n"),
+        )
+        .expect("repository configuration");
+        let marker = base.join("agent-ran");
+        let script = base.join("agent.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .expect("agent script");
+        let script_arg = script.display().to_string();
+        let cwd = workspace.display().to_string();
+        let svc = InVmLocalServices::new();
+        let req = ExecuteAgentRequest {
+            session_id: Some("execute-agent-refuses-daemon-account"),
+            agent: "sh",
+            prompt: Some(&script_arg),
+            cwd: Some(&cwd),
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: &[],
+            credential_env: &[],
+            output_files: &[],
+        };
+        let refused = svc
+            .execute_agent(req)
+            .await
+            .expect_err("the daemon's own account is refused as the session account");
+        std::fs::write(&log_path, format!("{account}: {refused:?}\n"))
+            .expect("test log should be updated");
+        if account != "root" {
+            assert_eq!(
+                refused.code,
+                ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE,
+                "{refused:?}; diagnostic log: {}",
+                log_path.display()
+            );
+        }
+        assert!(
+            !marker.exists(),
+            "an agent ran as the daemon's own account; diagnostic log: {}",
             log_path.display()
         );
     }

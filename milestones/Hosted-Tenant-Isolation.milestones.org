@@ -999,9 +999,10 @@
       in flight: before, one running agent held up every command behind it on
       the gateway, workspace operations and sub-session launches included.
     - [X] The executor serves only workspace roots its sessions may use
-      (review of Batch E1;
-      [[file:../issues/2026-10-16-an-executor-serves-any-workspace-root-the-server-names.org][issue]],
-      fixed): a root, or an =ExecuteAgent= =cwd=, must be inside the
+      (the first review of Batch E1 found the executor served any root the
+      server named, with the daemon's own privilege, so a member could read
+      the executor's SVID key through a session snapshot; fixed): a root, or an
+      =ExecuteAgent= =cwd=, must be inside the
       directories the executor serves session workspaces from and never be,
       be inside, or contain one of the daemon's own directories (its state
       and SVID key, database, snapshot stores, recordings, configuration),
@@ -1011,10 +1012,22 @@
       configured programs and never writes its index; a seek or fork never
       materializes through a link. The server checks a hosted workspace path
       lexically at creation.
+    - [X] The served directories are narrow by default and configurable (second
+      review of Batch E1): the session identity's own home and the daemon's
+      default agent workspace, never all of =/home= or the user-profiles
+      directory; =enrollment.workspace-roots= in the host's configuration, the
+      NixOS module's =workspaceRoots=, and =AH_EXECUTOR_WORKSPACE_ROOTS= as the
+      override. A repository-configured work tree (=core.worktree=) in the
+      daemon's directory is refused, and an inspection with a git older than
+      2.36 is refused instead of skipping the git-directory check.
+    - [X] A configured =agent-session-user= that is the executor daemon's own
+      account, or one that can read its identity key, bootstrap handoff or
+      registry or connect to its control socket, is refused
+      (=session_identity_refused=) before an agent or a workspace operation
+      runs (second review of Batch E1; closes
+      =issues/2026-10-16-a-repository-can-name-the-executor-daemons-own-account-as-its-session-user.org=).
     - [X] =--log-file NUL= no longer stops every internal helper on Windows
-      (found while running the helper;
-      [[file:../issues/2026-10-16-every-internal-helper-fails-on-windows-with-log-file-nul.org][issue]],
-      fixed).
+      (found while running the helper; fixed).
     - [X] Follow-ups recorded as issues: the task routes' loop-state projections,
       seeding a hosted branch's agent conversation, executor-held snapshots in
       the generic snapshot routes, task state for a sub-session on another
@@ -1068,6 +1081,33 @@
       status: passing
     - test_name: a_hosted_workspace_path_is_checked_lexically_for_any_executor_platform
       description: Unix and Windows absolute paths are accepted on any server; empty, relative, UNC, drive-relative, ..-climbing and control-character paths are refused
+      status: passing
+    - test_name: the_default_served_directory_is_the_session_identitys_own_home
+      description: by default the served directory is the session identity's own home, never the directory holding every home; enrollment.workspace-roots replaces it (relative and non-string entries ignored, an empty list serves nothing); AH_EXECUTOR_WORKSPACE_ROOTS overrides both; a Windows service without a known identity home serves nothing by default
+      status: passing
+    - test_name: no_spelling_of_the_daemons_directory_is_a_workspace_root
+      description: a parent containing the daemon's directory, ./ components, a chain of links, a link to its parent, doubled slashes (Unix), and on Windows letter case, forward slashes, the \\?\ and \\.\ prefixes, the 8.3 short name and ::$INDEX_ALLOCATION are each refused for snapshot, read and list, and as an agent cwd; the SVID key is copied nowhere
+      status: passing
+    - test_name: an_inspection_runs_no_program_any_repository_configuration_names
+      description: clean/smudge/process filters, textconv and diff commands, diff.external, a merge driver, fsmonitor, a custom and the default hooks directory, pagers, editors, ssh/askpass/credential helpers, gitProxy, alternateRefsCommand, packObjectsHook, gpg programs with log.showSignature, include.path, includeIf, config.worktree and .git/info/attributes: no task diff, milestones, resolve-path or linked-worktree inspection runs any of them or writes the index, while a plain git in the same repository does run them
+      status: passing
+    - test_name: a_work_tree_the_repository_moves_into_the_daemons_directory_is_refused
+      description: core.worktree naming the daemon's directory makes the task diff path_refused
+      status: passing
+    - test_name: an_inspection_needs_a_git_that_supports_its_checks
+      description: git 2.36 or later is accepted; older, or none, is refused rather than skipping the git-directory check
+      status: passing
+    - test_name: the_daemons_own_account_is_never_a_session_account
+      description: refuse_daemon_equivalent_account refuses the account the process runs as (by uid on Unix, by SID on Windows) with DaemonEquivalentIdentityRefused; an unknown account is left to the caller
+      status: passing
+    - test_name: an_account_that_can_read_the_daemons_secrets_is_refused
+      description: (Unix) another account that can read a 0644 key in a searchable directory is refused; 0600, or an unsearchable directory, is accepted
+      status: passing
+    - test_name: execute_agent_refuses_a_session_user_that_is_the_daemons_own_account
+      description: a workspace .agents/config.toml naming the daemon's own account gets ExecuteAgent session_identity_refused and nothing runs
+      status: passing
+    - test_name: a_workspace_whose_configuration_names_the_daemons_account_is_refused
+      description: the same configuration gets a hosted workspace operation session_identity_refused
       status: passing
     - test_name: the_windows_null_device_is_a_log_sink
       description: on Windows, --log-file NUL initializes and discards the log instead of failing with Incorrect function

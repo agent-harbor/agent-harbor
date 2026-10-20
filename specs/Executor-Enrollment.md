@@ -386,6 +386,20 @@ fails closed, with a diagnostic naming the user and the path. The full
 rules, the `agent-session-user` key and its scoping are in
 [Configuration.md §Agent session identity](Configuration.md#agent-session-identity).
 
+`agent-session-user` is settable from a repository's own
+`.agents/config.toml`, so no value of it may make the daemon's account, or one
+equivalent to it, the session identity: an agent running as the daemon (or as
+an account that can read its secrets) can read the SVID private key by absolute
+path from any workspace, whatever §6.9's root policy refuses. A configured
+account is therefore refused, before an agent or a hosted workspace operation
+runs, when it is the daemon's own account (by uid on Unix, by SID on Windows),
+the superuser or a machine service account or group (the deny-list), or an
+account that can read an enrollment's identity key or bootstrap handoff or the
+enrollment registry, or connect to the control socket (asked of the operating
+system: mode bits on Unix, an impersonated open on Windows;
+`session_identity::refuse_daemon_equivalent_account`). The refusal is
+`session_identity_refused`, terminal at the gateway.
+
 ### 2.4 Automatic enrollment — the default path for a user's own machine
 
 §2.3 describes how an **operator** enrolls a host they administer. That is the
@@ -2055,13 +2069,20 @@ spelling of the same directory gets past them. A refusal is `path_refused`
 `ExecuteAgent` whose `cwd` fails the same check is refused before anything is
 prepared or spawned in it.
 
-- _Served directories_: those `AH_EXECUTOR_WORKSPACE_ROOTS` names (an OS path
-  list) when it is set; otherwise the directory holding the homes of the
-  accounts sessions run as, when the daemon runs them as another identity
-  (Unix: the parent of the `drop-privs-exec` target's home, `/home` for
-  `/home/agent`; a Windows service: the user-profiles directory), or the
-  daemon's own home when sessions run as the daemon. The daemon's default
-  agent workspace (`pick_in_vm_default_cwd`) is always served.
+- _Served directories_: the host's `enrollment.workspace-roots`
+  ([Configuration.md](Configuration.md), an array of absolute paths; an empty
+  one serves nothing but the default agent workspace), overridden by
+  `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list), which the NixOS module's
+  `services.agent-harbor.enrollment-daemon.workspaceRoots` sets for the unit
+  (and binds each directory into it). Unset, the default is narrow: the home of
+  the session identity itself (Unix: the `drop-privs-exec` target's home,
+  `/home/agent`; the daemon's own home when sessions run as the daemon), never
+  the directory that holds every user's home — on a multi-user executor that
+  would let one session's operations reach another user's home. A Windows
+  service resolves each session's identity per session, so it serves nothing
+  by default but its default agent workspace: its operator names the
+  directories. The daemon's default agent workspace (`pick_in_vm_default_cwd`)
+  is always served.
 - _The daemon's own directories_: the enrollment state directory (where the
   host's configuration puts it and where the default does), the directory of
   the control socket, each enrollment's identity directory (certificate and
@@ -2091,7 +2112,8 @@ identity's own store. The daemon still serializes what must be atomic: the
 per-file write lock behind a compare-and-set, the milestone file, and every
 snapshot operation. An identity that cannot be resolved, or a configured
 account that does not exist, is a refusal; nothing runs as the daemon in its
-place.
+place. Nor does a configured account equivalent to the daemon (§2.3.3): that is
+`session_identity_refused`.
 
 <!-- cspell:words fsmonitor textconv -->
 
@@ -2115,10 +2137,15 @@ same way on every platform (only the null device differs, `/dev/null` or
 - no opportunistic index write (`GIT_OPTIONAL_LOCKS=0`), and the task diff's
   `git add -N` stages into a private copy of the index, never the
   repository's;
-- the repository's git directory and common directory (which a `.git` file
-  or a linked worktree can put anywhere) must not be one of the daemon's own
+- the repository's git directory, its common directory and its work tree
+  (which a `.git` file, a linked worktree or the repository's own
+  `core.worktree` can put anywhere) must not be one of the daemon's own
   directories, and a linked worktree a sub-session would run in is a root
   like any other;
+- git **2.36 or later** (`rev-parse --path-format=absolute`, 2.31, for the
+  check above; `worktree list -z`, 2.36, for a linked worktree): an executor
+  warns at startup when its git is older, and refuses every inspection with an
+  older git rather than skipping the check;
 - git's own ownership check (`safe.directory`) stays in force.
 
 **Operations** (`WorkspaceOp`):

@@ -422,6 +422,11 @@ async fn deliver(
             let class = match err.code.as_str() {
                 "not_implemented" | "bad_request" | "not_found" => ErrorClass::Terminal,
                 code if code == CREDENTIALS_REFUSED_CODE => ErrorClass::Terminal,
+                // A refused session identity is the configuration's answer, not
+                // a transient failure: the same request is refused again.
+                code if code == ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE => {
+                    ErrorClass::Terminal
+                }
                 // A hosted workspace operation's refusals are its answer: the
                 // same request is refused the same way again.
                 code if code == ah_executor_control_proto::workspace::PATH_REFUSED_CODE

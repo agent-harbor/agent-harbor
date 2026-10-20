@@ -15,6 +15,11 @@
 #      `ah-enroll-client`) are declared even though `enable = false`.
 #   5. Default, VM-specific, and non-/var/lib stateDir values produce matching
 #      StateDirectory/ReadWritePaths boundaries without exposing their parent.
+#   6. Served workspace directories (Executor-Enrollment.md §6.9): by default
+#      the unit names none (the daemon serves the session account's own home,
+#      never all of /home); `workspaceRoots` reaches the daemon as
+#      AH_EXECUTOR_WORKSPACE_ROOTS and each root is writable, and bound in
+#      when ProtectHome hides it.
 #
 # Run with:
 #
@@ -118,7 +123,28 @@ let
     ];
   };
 
+  rootsEvalConfig = import (pkgsPath + "/nixos/lib/eval-config.nix") {
+    system = builtins.currentSystem;
+    modules = [
+      ../nix/nixos-modules/ah-enrollment-daemon.nix
+      (
+        { ... }:
+        {
+          system.stateVersion = "24.11";
+          services.agent-harbor.enrollment-daemon = {
+            package = stubAh;
+            workspaceRoots = [
+              "/srv/ah-workspaces"
+              "/home/build/workspaces"
+            ];
+          };
+        }
+      )
+    ];
+  };
+
   unit = evalConfig.config.systemd.services.ah-enrollment-daemon;
+  rootsUnit = rootsEvalConfig.config.systemd.services.ah-enrollment-daemon;
   vmUnit = vmEvalConfig.config.systemd.services.ah-enrollment-daemon;
   customUnit = customEvalConfig.config.systemd.services.ah-enrollment-daemon;
   users = evalConfig.config.users.users;
@@ -214,6 +240,25 @@ let
     else
       throw "M12 assertion failed: StateDirectory must resolve to the configured stateDir and ReadWritePaths must not expose its parent";
 
+  assertWorkspaceRoots =
+    let
+      rw = rootsUnit.serviceConfig.ReadWritePaths;
+      binds = rootsUnit.serviceConfig.BindPaths;
+    in
+    if
+      !(builtins.hasAttr "AH_EXECUTOR_WORKSPACE_ROOTS" unit.environment)
+      && unit.serviceConfig.BindPaths == [ "/home/agent" ]
+      && !(builtins.elem "/home" unit.serviceConfig.ReadWritePaths)
+      && rootsUnit.environment.AH_EXECUTOR_WORKSPACE_ROOTS == "/srv/ah-workspaces:/home/build/workspaces"
+      && builtins.elem "-/srv/ah-workspaces" rw
+      && builtins.elem "-/home/build/workspaces" rw
+      && builtins.elem "-/home/build/workspaces" binds
+      && !(builtins.elem "-/srv/ah-workspaces" binds)
+    then
+      true
+    else
+      throw "E1 assertion failed: workspaceRoots must default to none (the daemon then serves only the session account's home) and, when set, reach the daemon as AH_EXECUTOR_WORKSPACE_ROOTS with each root writable and bound in below /home; got default env ${builtins.toJSON (unit.environment.AH_EXECUTOR_WORKSPACE_ROOTS or null)}, roots env ${builtins.toJSON (rootsUnit.environment.AH_EXECUTOR_WORKSPACE_ROOTS or null)}, ReadWritePaths ${builtins.toJSON rw}, BindPaths ${builtins.toJSON binds}";
+
   assertGroupsDeclared =
     let
       have = name: builtins.hasAttr name groups;
@@ -242,6 +287,7 @@ let
     assertRuntimeDirectory
     assertHardening
     assertStateDirectoryMatchesWritableBoundary
+    assertWorkspaceRoots
     assertGroupsDeclared
     assertServiceUserDeclared
   ];

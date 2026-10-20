@@ -47,6 +47,23 @@ pub const NULL_DEVICE: &str = "NUL";
 #[cfg(not(windows))]
 pub const NULL_DEVICE: &str = "/dev/null";
 
+/// The oldest git a hardened inspection runs with, `(major, minor)`:
+/// `rev-parse --path-format=absolute` (git 2.31), which the executor uses to
+/// check where a repository's git directories are, and `worktree list -z`
+/// (git 2.36), which resolves a sub-session's linked worktree
+/// (`specs/Executor-Enrollment.md` §6.9 "Git").
+pub const MIN_HARDENED_GIT_VERSION: (u32, u32) = (2, 36);
+
+/// `(major, minor)` of a `git --version` line (`git version 2.43.0`,
+/// `git version 2.55.0.windows.5`); `None` when it is not one.
+pub fn parse_git_version(text: &str) -> Option<(u32, u32)> {
+    let version = text.trim().strip_prefix("git version ")?;
+    let mut parts = version.split(|ch: char| !ch.is_ascii_digit());
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    Some((major, minor))
+}
+
 /// Inherited variables a hardened invocation removes: each redirects git to a
 /// repository, an index, a configuration or a program the caller did not
 /// choose (<https://git-scm.com/docs/git#_environment_variables>).
@@ -201,6 +218,27 @@ impl GitInvocation {
         invocation
     }
 
+    /// The version of the `git` this invocation runs, `(major, minor)`;
+    /// `None` when it cannot be run or does not answer `git --version`.
+    pub fn version(&self) -> Option<(u32, u32)> {
+        let mut command = std::process::Command::new(&self.program);
+        command.arg("--version");
+        self.apply(
+            &mut command,
+            |command, name, value| {
+                command.env(name, value);
+            },
+            |command, name| {
+                command.env_remove(name);
+            },
+        );
+        let output = command.output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_git_version(&String::from_utf8_lossy(&output.stdout))
+    }
+
     /// This invocation with `name` set to `value` as well.
     #[must_use]
     pub fn with_env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
@@ -341,6 +379,22 @@ mod tests {
             hardened.diff_args(&["ls-files", "--others"]),
             vec!["ls-files", "--others"]
         );
+    }
+
+    #[test]
+    fn git_versions_are_read_from_every_platforms_spelling() {
+        assert_eq!(parse_git_version("git version 2.43.0\n"), Some((2, 43)));
+        assert_eq!(
+            parse_git_version("git version 2.55.0.windows.5"),
+            Some((2, 55))
+        );
+        assert_eq!(
+            parse_git_version("git version 2.39.5 (Apple Git-154)"),
+            Some((2, 39))
+        );
+        assert_eq!(parse_git_version("git version 2"), None);
+        assert_eq!(parse_git_version("hg version 2.43"), None);
+        assert!((2, 30) < MIN_HARDENED_GIT_VERSION && (2, 36) >= MIN_HARDENED_GIT_VERSION);
     }
 
     #[test]

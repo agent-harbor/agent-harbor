@@ -1527,7 +1527,7 @@ async fn build_executor_epoch_fence()
 /// ([`crate::server::executor_workspace`]): the workspace roots it serves
 /// ([`crate::server::executor_workspace::production_policy`]); its in-process
 /// snapshots are stored beside the executor's durable database.
-fn executor_workspace_state()
+pub(crate) fn executor_workspace_state()
 -> std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState> {
     static STATE: std::sync::OnceLock<
         std::sync::Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
@@ -1541,6 +1541,7 @@ fn executor_workspace_state()
         let policy = crate::server::executor_workspace::production_policy(
             pick_in_vm_default_cwd().as_deref(),
         );
+        crate::server::executor_workspace::warn_unless_git_supports_hardened_inspections();
         std::sync::Arc::new(
             crate::server::executor_workspace::ExecutorWorkspaceState::new(policy)
                 .with_snapshot_root(root),
@@ -1686,6 +1687,20 @@ async fn drive_connection(
     .flatten()
     {
         workspace_state.protect(file.to_path_buf());
+    }
+    // No configured session account may be able to read the key or the
+    // bootstrap handoff (`session_identity::refuse_daemon_equivalent_account`).
+    for secret in [
+        entry.identity_key.as_deref(),
+        entry.bootstrap_source.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        workspace_state.register_secret(
+            secret.to_path_buf(),
+            crate::server::session_identity::DaemonSecretAccess::Read,
+        );
     }
     if let Some(state_dir) = entry
         .bootstrap_source

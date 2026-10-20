@@ -84,13 +84,21 @@ use base64::engine::general_purpose::STANDARD as B64;
 use cap_fs_ext::{DirExt as _, FollowSymlinks, OpenOptionsFollowExt as _};
 use cap_std::fs::{Dir, OpenOptions};
 
-use crate::server::session_identity::RequestOrigin;
+use crate::server::session_identity::{DaemonSecret, DaemonSecretAccess, RequestOrigin};
 
 /// The environment variable that names the directories this executor serves
 /// session workspaces from: an OS path list (`:`-separated on Unix,
-/// `;`-separated on Windows). When set it replaces the defaults
-/// ([`WorkspaceRootPolicy`]).
+/// `;`-separated on Windows). When set it overrides the configuration key
+/// ([`WORKSPACE_ROOTS_POINTER`]) and the defaults ([`production_policy`]); the
+/// NixOS module's `workspaceRoots` option sets it for the daemon's unit.
 pub const WORKSPACE_ROOTS_ENV: &str = "AH_EXECUTOR_WORKSPACE_ROOTS";
+
+/// The configuration key that names the directories this executor serves
+/// session workspaces from (`enrollment.workspace-roots`, an array of absolute
+/// paths; `specs/Configuration.md`), as a JSON pointer into the merged
+/// configuration. Read from the host's own configuration, never from a
+/// workspace's.
+pub const WORKSPACE_ROOTS_POINTER: &str = "/enrollment/workspace-roots";
 
 /// How long one workspace operation run as the session identity may take.
 /// A snapshot copies the whole workspace, so it gets longer.
@@ -270,15 +278,96 @@ impl WorkspaceRootPolicy {
     }
 }
 
+/// Where the served directories of a [`production_policy`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServedDirectoriesSource {
+    /// [`WORKSPACE_ROOTS_ENV`] (the NixOS module's `workspaceRoots`).
+    Environment,
+    /// The `enrollment.workspace-roots` configuration key.
+    Configuration,
+    /// The default: the session identity's own home.
+    Default,
+}
+
+/// The directories an executor serves session workspaces from, before its
+/// default agent workspace is added: [`WORKSPACE_ROOTS_ENV`] when it names
+/// any absolute path; else the `enrollment.workspace-roots` key of the host's
+/// configuration when it is an array (an empty one serves nothing but the
+/// default agent workspace); else `identity_home`, the home of the identity
+/// sessions run as ([`crate::server::in_vm_local_services::default_session_identity_home`]),
+/// and never the directory holding every user's home. A relative entry is
+/// ignored, with a warning.
+pub fn served_directories(
+    environment: Option<&std::ffi::OsStr>,
+    resolved_config: &serde_json::Value,
+    identity_home: Option<&Path>,
+) -> (Vec<PathBuf>, ServedDirectoriesSource) {
+    let absolute = |path: PathBuf, from: &str| {
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            tracing::warn!(
+                component = "executor-workspace",
+                from,
+                path = %path.display(),
+                "a served workspace directory must be an absolute path; ignoring it"
+            );
+            None
+        }
+    };
+    if let Some(value) = environment {
+        let named: Vec<PathBuf> = std::env::split_paths(value)
+            .filter(|path| !path.as_os_str().is_empty())
+            .filter_map(|path| absolute(path, WORKSPACE_ROOTS_ENV))
+            .collect();
+        if !named.is_empty() {
+            return (named, ServedDirectoriesSource::Environment);
+        }
+    }
+    match resolved_config.pointer(WORKSPACE_ROOTS_POINTER) {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(entries)) => {
+            let named = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    serde_json::Value::String(path) if !path.trim().is_empty() => {
+                        absolute(PathBuf::from(path), "enrollment.workspace-roots")
+                    }
+                    other => {
+                        tracing::warn!(
+                            component = "executor-workspace",
+                            value = %other,
+                            "enrollment.workspace-roots entries are non-empty path strings; \
+                             ignoring one"
+                        );
+                        None
+                    }
+                })
+                .collect();
+            return (named, ServedDirectoriesSource::Configuration);
+        }
+        Some(other) => tracing::warn!(
+            component = "executor-workspace",
+            value = %other,
+            "enrollment.workspace-roots is an array of absolute paths; ignoring it and \
+             serving the default"
+        ),
+    }
+    (
+        identity_home.map(Path::to_path_buf).into_iter().collect(),
+        ServedDirectoriesSource::Default,
+    )
+}
+
 /// The policy an enrollment daemon serves hosted workspaces under
 /// (`specs/Executor-Enrollment.md` §6.9, "Workspace roots").
 ///
-/// Roots: the directories [`WORKSPACE_ROOTS_ENV`] names when it is set;
-/// otherwise the directory that holds the homes of the accounts sessions run
-/// as when the daemon runs them as another identity (Unix: the parent of the
-/// `drop-privs-exec` target's home; Windows service: the user-profiles
-/// directory), or the daemon's own home when sessions run as the daemon; and
-/// `default_cwd`, the daemon's default agent workspace.
+/// Roots: [`served_directories`] (the override variable, the
+/// `enrollment.workspace-roots` key, else the session identity's own home:
+/// the `drop-privs-exec` target's home on Unix, the daemon's own home when
+/// sessions run as the daemon, none for a Windows service, whose sessions'
+/// identities are resolved per session), plus `default_cwd`, the daemon's
+/// default agent workspace.
 ///
 /// Protected: the enrollment state directory and the control socket's
 /// directory (the SVID private key and `enrollments.toml` live there), the
@@ -289,19 +378,19 @@ impl WorkspaceRootPolicy {
 /// files are), so the workspaces in it stay servable.
 pub fn production_policy(default_cwd: Option<&Path>) -> WorkspaceRootPolicy {
     let mut policy = WorkspaceRootPolicy::default();
-    let configured: Vec<PathBuf> = std::env::var_os(WORKSPACE_ROOTS_ENV)
-        .map(|value| std::env::split_paths(&value).filter(|path| path.is_absolute()).collect())
-        .unwrap_or_default();
-    let (default_roots, sessions_run_as_another_identity) =
-        crate::server::in_vm_local_services::default_session_workspace_roots();
-    if configured.is_empty() {
-        for root in default_roots {
-            policy.add_root(root);
-        }
-    } else {
-        for root in configured {
-            policy.add_root(root);
-        }
+    let resolved_config = crate::config::load_config(None, None, None)
+        .map(|config| config.resolved_json)
+        .unwrap_or(serde_json::Value::Null);
+    let (identity_home, sessions_run_as_another_identity) =
+        crate::server::in_vm_local_services::default_session_identity_home();
+    let environment = std::env::var_os(WORKSPACE_ROOTS_ENV);
+    let (served, source) = served_directories(
+        environment.as_deref(),
+        &resolved_config,
+        identity_home.as_deref(),
+    );
+    for root in served {
+        policy.add_root(root);
     }
     if let Some(cwd) = default_cwd {
         policy.add_root(cwd.to_path_buf());
@@ -319,10 +408,9 @@ pub fn production_policy(default_cwd: Option<&Path>) -> WorkspaceRootPolicy {
         }
     };
     // The enrollment state directory where the host's configuration puts it
-    // (`[enrollment] state-dir`) and where the default puts it.
-    let resolved_config = crate::config::load_config(None, None, None)
-        .map(|config| config.resolved_json)
-        .unwrap_or(serde_json::Value::Null);
+    // (`[enrollment] state-dir`) and where the default puts it. The directory
+    // a daemon was started with (`--state-dir`) is added when it starts
+    // ([`ExecutorWorkspaceState::protect_enrollment_paths`]).
     for paths in [
         crate::enroll::paths::EnrollmentPaths::resolve_for_host(&resolved_config, None, None),
         crate::enroll::paths::EnrollmentPaths::resolve(None, None),
@@ -345,6 +433,22 @@ pub fn production_policy(default_cwd: Option<&Path>) -> WorkspaceRootPolicy {
         if let Some(home) = home {
             policy.protect(home);
         }
+    }
+    if policy.roots.is_empty() {
+        tracing::warn!(
+            component = "executor-workspace",
+            ?source,
+            "this executor serves no session workspace directory: every hosted workspace \
+             root and agent cwd is refused until `enrollment.workspace-roots` (or \
+             {WORKSPACE_ROOTS_ENV}) names one"
+        );
+    } else {
+        tracing::info!(
+            component = "executor-workspace",
+            ?source,
+            roots = ?policy.roots,
+            "hosted session workspaces are served from these directories"
+        );
     }
     policy
 }
@@ -383,6 +487,10 @@ pub struct ExecutorWorkspaceState {
     /// workspace, and the workspace verb refuses every root.
     policy: StdMutex<Option<WorkspaceRootPolicy>>,
     identity: IdentityMode,
+    /// The daemon's secrets: a configured session account that can read one
+    /// (or connect to one that is a socket) is refused
+    /// ([`crate::server::session_identity::refuse_daemon_equivalent_account`]).
+    secrets: StdMutex<Vec<DaemonSecret>>,
     locks: StdMutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Snapshot operations are serialized: run as the session identity, each
     /// is a separate process opening the same store.
@@ -428,6 +536,36 @@ impl ExecutorWorkspaceState {
         if let Some(policy) = policy.as_mut() {
             policy.protect(path);
         }
+    }
+
+    /// Record one of the daemon's secrets (an enrollment's identity key, its
+    /// bootstrap handoff, the enrollment registry, the control socket). Its
+    /// path is protected as well.
+    pub fn register_secret(&self, path: PathBuf, access: DaemonSecretAccess) {
+        self.protect(path.clone());
+        let mut secrets = self.secrets.lock().unwrap_or_else(|poison| poison.into_inner());
+        let secret = DaemonSecret { path, access };
+        if !secrets.contains(&secret) {
+            secrets.push(secret);
+        }
+    }
+
+    /// Protect the enrollment paths this daemon actually runs with (its
+    /// `--state-dir` and control socket, which may differ from the
+    /// configured and default ones [`production_policy`] knows), and record
+    /// its enrollment registry and control socket as secrets.
+    pub fn protect_enrollment_paths(&self, paths: &crate::enroll::paths::EnrollmentPaths) {
+        self.protect(paths.state_dir.clone());
+        if let Some(dir) = paths.control_socket.parent().filter(|dir| dir.parent().is_some()) {
+            self.protect(dir.to_path_buf());
+        }
+        self.register_secret(paths.registry_path(), DaemonSecretAccess::Read);
+        self.register_secret(paths.control_socket.clone(), DaemonSecretAccess::Connect);
+    }
+
+    /// The daemon's secrets recorded so far ([`Self::register_secret`]).
+    pub fn daemon_secrets(&self) -> Vec<DaemonSecret> {
+        self.secrets.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
     }
 
     /// This state, with in-process snapshots stored below `snapshot_root`.
@@ -612,10 +750,13 @@ pub async fn serve_from(
         _ => policy.check_named_path(root)?,
     }
     // The daemon serializes what must be atomic across every operation it
-    // serves, whichever process performs it.
+    // serves, whichever process performs it. Keyed by the root's canonical
+    // spelling, so two records that spell the same workspace differently
+    // (another case on Windows, a link) share one lock.
+    let lock_root = dunce::canonicalize(lexical).unwrap_or_else(|_| lexical.to_path_buf());
     let lock_key = match &op {
-        WorkspaceOp::Write { path, .. } => Some(lexical.join(path)),
-        WorkspaceOp::AppendMilestoneEntry { .. } => Some(lexical.join(".milestones")),
+        WorkspaceOp::Write { path, .. } => Some(lock_root.join(path)),
+        WorkspaceOp::AppendMilestoneEntry { .. } => Some(lock_root.join(".milestones")),
         _ => None,
     };
     let write_lock = lock_key.map(|key| state.lock_for(key));
@@ -649,8 +790,13 @@ pub async fn serve_from(
                     .to_string(),
             ];
             child.extend(helper_child_args());
-            crate::server::in_vm_local_services::as_session_identity(lexical, origin, child)?
-                .map(|(program, args)| (program, args, None))
+            crate::server::in_vm_local_services::as_session_identity(
+                lexical,
+                origin,
+                &state.daemon_secrets(),
+                child,
+            )?
+            .map(|(program, args)| (program, args, None))
         }
     };
     match helper {
@@ -1395,6 +1541,9 @@ async fn inspect(
 /// anywhere, are known not to be one of the daemon's own.
 fn hardened_git(policy: &WorkspaceRootPolicy, repo: &Path) -> Result<GitInvocation, PullRpcError> {
     let git = GitInvocation::hardened_for(repo);
+    // An older git refuses `--path-format=absolute`, which would read as "not
+    // a repository" below and skip the check: refuse instead (fail closed).
+    require_hardened_git(&git)?;
     let output = git
         .std_command(
             repo,
@@ -1403,23 +1552,72 @@ fn hardened_git(policy: &WorkspaceRootPolicy, repo: &Path) -> Result<GitInvocati
                 "--path-format=absolute",
                 "--git-dir",
                 "--git-common-dir",
+                "--show-toplevel",
             ],
         )
-        .output();
-    if let Ok(output) = output {
-        if output.status.success() {
-            for line in String::from_utf8_lossy(&output.stdout).lines() {
-                let line = line.trim();
-                if line.is_empty() {
-                    continue;
-                }
-                let dir = PathBuf::from(line);
-                let dir = dunce::canonicalize(&dir).unwrap_or(dir);
-                policy.check_not_protected(&dir)?;
+        .output()
+        .map_err(|err| PullRpcError::internal(format!("git cannot be run here: {err}")))?;
+    // A supported git fails here only for a directory that is not (or not
+    // usably: corrupt, or refused by `safe.directory`) a repository, where
+    // every later git fails the same way: there is nothing to protect.
+    if output.status.success() {
+        // The git directory, the common directory, and the work tree
+        // (`core.worktree` in the repository's own configuration can put it
+        // anywhere).
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
             }
+            let dir = PathBuf::from(line);
+            let dir = dunce::canonicalize(&dir).unwrap_or(dir);
+            policy.check_not_protected(&dir)?;
         }
     }
     Ok(git)
+}
+
+/// Refuse to inspect with a git older than
+/// [`ah_rest_server::git_invocation::MIN_HARDENED_GIT_VERSION`] (or one that
+/// cannot be run). Asked once per process.
+fn require_hardened_git(git: &GitInvocation) -> Result<(), PullRpcError> {
+    static VERSION: std::sync::OnceLock<Option<(u32, u32)>> = std::sync::OnceLock::new();
+    check_hardened_git_version(*VERSION.get_or_init(|| git.version()))
+}
+
+/// [`require_hardened_git`]'s decision for the `(major, minor)` git reported
+/// (`None`: it cannot be run).
+fn check_hardened_git_version(version: Option<(u32, u32)>) -> Result<(), PullRpcError> {
+    let minimum = ah_rest_server::git_invocation::MIN_HARDENED_GIT_VERSION;
+    match version {
+        Some(version) if version >= minimum => Ok(()),
+        Some((major, minor)) => Err(PullRpcError::internal(format!(
+            "this executor's git is {major}.{minor}; a hosted workspace inspection needs \
+             git {}.{} or later",
+            minimum.0, minimum.1
+        ))),
+        None => Err(PullRpcError::internal(
+            "this executor cannot run git, which a hosted workspace inspection needs",
+        )),
+    }
+}
+
+/// Warn, at startup, when this executor's git cannot run hosted workspace
+/// inspections ([`require_hardened_git`]): each one would be refused.
+pub fn warn_unless_git_supports_hardened_inspections() {
+    let minimum = ah_rest_server::git_invocation::MIN_HARDENED_GIT_VERSION;
+    match GitInvocation::plain().version() {
+        Some(version) if version >= minimum => {}
+        found => tracing::warn!(
+            component = "executor-workspace",
+            ?found,
+            "this executor's git cannot run hosted workspace inspections (git {}.{} or \
+             later is needed): every task diff, milestone, resolve-path and linked-worktree \
+             inspection will be refused",
+            minimum.0,
+            minimum.1
+        ),
+    }
 }
 
 /// The snapshot must exist in this executor's service and belong to the
@@ -2851,6 +3049,596 @@ mod tests {
                 std::fs::read(mount.join("state.txt")).expect("seek view"),
                 b"snapshotted"
             );
+        }
+    }
+
+    /// A unique log file for one of the review tests below; printed on failure.
+    fn review_log(test: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "ah-executor-workspace-{test}-{}.log",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&path, format!("{test}\n")).expect("test log");
+        path
+    }
+
+    fn append_log(log: &Path, line: &str) {
+        use std::io::Write as _;
+        if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(log) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+
+    /// The served directories default to the session identity's own home
+    /// (never the directory holding every user's home), the configuration
+    /// key replaces the default, the override variable replaces both, and a
+    /// relative entry is never served.
+    #[test]
+    fn the_default_served_directory_is_the_session_identitys_own_home() {
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\agent")
+        } else {
+            PathBuf::from("/home/agent")
+        };
+        let other = if cfg!(windows) {
+            PathBuf::from(r"D:\ah-workspaces")
+        } else {
+            PathBuf::from("/srv/ah-workspaces")
+        };
+        let none = serde_json::Value::Null;
+        let (roots, source) = served_directories(None, &none, Some(&home));
+        assert_eq!(roots, vec![home.clone()]);
+        assert_eq!(source, ServedDirectoriesSource::Default);
+        assert!(
+            !roots.iter().any(|root| home.starts_with(root) && root != &home),
+            "the default must not serve the directory holding every home: {roots:?}"
+        );
+        // No known identity home (a Windows service): nothing by default.
+        assert!(served_directories(None, &none, None).0.is_empty());
+
+        let configured = serde_json::json!({
+            "enrollment": {"workspace-roots": [other.to_string_lossy(), "relative/dir", 7]}
+        });
+        let (roots, source) = served_directories(None, &configured, Some(&home));
+        assert_eq!(
+            roots,
+            vec![other.clone()],
+            "relative and non-string entries are ignored"
+        );
+        assert_eq!(source, ServedDirectoriesSource::Configuration);
+        let empty = serde_json::json!({"enrollment": {"workspace-roots": []}});
+        assert!(
+            served_directories(None, &empty, Some(&home)).0.is_empty(),
+            "an explicitly empty list serves nothing but the default agent workspace"
+        );
+        let wrong_type = serde_json::json!({"enrollment": {"workspace-roots": "/srv"}});
+        assert_eq!(
+            served_directories(None, &wrong_type, Some(&home)).1,
+            ServedDirectoriesSource::Default
+        );
+
+        let joined =
+            std::env::join_paths([other.clone(), PathBuf::from("relative")]).expect("join paths");
+        let (roots, source) = served_directories(Some(&joined), &configured, Some(&home));
+        assert_eq!(roots, vec![other.clone()]);
+        assert_eq!(source, ServedDirectoriesSource::Environment);
+        // An override that names nothing usable leaves the key in force.
+        let (roots, source) = served_directories(
+            Some(std::ffi::OsStr::new("relative")),
+            &configured,
+            Some(&home),
+        );
+        assert_eq!(
+            (roots, source),
+            (vec![other], ServedDirectoriesSource::Configuration)
+        );
+    }
+
+    /// A git that cannot run the hardened inspection's commands (older than
+    /// 2.36, or none at all) is refused rather than letting the git-directory
+    /// check silently not run.
+    #[test]
+    fn an_inspection_needs_a_git_that_supports_its_checks() {
+        assert!(check_hardened_git_version(Some((2, 36))).is_ok());
+        assert!(check_hardened_git_version(Some((3, 0))).is_ok());
+        for refused in [Some((2, 30)), Some((2, 35)), Some((1, 9)), None] {
+            assert_eq!(
+                check_hardened_git_version(refused).expect_err("refused").code,
+                "internal",
+                "{refused:?}"
+            );
+        }
+    }
+
+    /// Every other spelling of the daemon's own directory, and every way of
+    /// reaching it through a link, is refused as a workspace root and as an
+    /// agent's `cwd`: a parent that contains it, letter case, the `\\?\` and
+    /// `\\.\` prefixes, the 8.3 short name, the `::$INDEX_ALLOCATION` stream
+    /// of the directory, forward slashes, doubled separators and `.`
+    /// components, a chain of links, and a link to its parent.
+    #[tokio::test]
+    async fn no_spelling_of_the_daemons_directory_is_a_workspace_root() {
+        let log = review_log("no-spelling-of-the-daemons-directory");
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let daemon = machine.daemon.to_string_lossy().into_owned();
+        let mut roots: Vec<String> = vec![
+            machine.served.to_string_lossy().into_owned(),
+            format!("{daemon}{}.", std::path::MAIN_SEPARATOR),
+            format!("{daemon}{0}.{0}enrollment", std::path::MAIN_SEPARATOR),
+        ];
+        let first = machine.served.join("link-one");
+        let second = machine.served.join("link-two");
+        link_directory(&machine.daemon, &first);
+        link_directory(&first, &second);
+        roots.push(second.to_string_lossy().into_owned());
+        roots.push(second.join("enrollment").to_string_lossy().into_owned());
+        let to_parent = machine.served.join("link-to-served");
+        link_directory(&machine.served, &to_parent);
+        roots.push(to_parent.join("daemon-state").to_string_lossy().into_owned());
+        #[cfg(unix)]
+        roots.push(daemon.replace('/', "//"));
+        #[cfg(windows)]
+        {
+            roots.push(daemon.to_uppercase());
+            roots.push(daemon.replace('\\', "/"));
+            roots.push(format!(r"\\?\{daemon}"));
+            roots.push(format!(r"\\.\{daemon}"));
+            roots.push(format!("{daemon}::$INDEX_ALLOCATION"));
+            let short = short_path_name(&machine.daemon);
+            append_log(&log, &format!("8.3 name: {short:?}"));
+            if let Some(short) = short {
+                roots.push(short);
+            }
+        }
+        for root in &roots {
+            for op in [
+                WorkspaceOp::SnapshotCreate { name: None },
+                WorkspaceOp::Read {
+                    scope: WorkspaceScope::Workspace,
+                    path: "enrollment/identity.key".to_string(),
+                    max_bytes: MAX_WORKSPACE_READ_BYTES,
+                },
+                WorkspaceOp::List {
+                    scope: WorkspaceScope::Workspace,
+                    path: String::new(),
+                    max_depth: 4,
+                    max_entries: 100,
+                },
+                WorkspaceOp::Read {
+                    scope: WorkspaceScope::Workspace,
+                    path: "identity.key".to_string(),
+                    max_bytes: MAX_WORKSPACE_READ_BYTES,
+                },
+            ] {
+                let name = op.name();
+                let answer = serve(&state, "s", root, op).await;
+                append_log(&log, &format!("{name} {root}: {answer:?}"));
+                assert!(
+                    matches!(&answer, Err(err) if err.code == "path_refused"),
+                    "{name} of {root} was not refused: {answer:?}; log: {}",
+                    log.display()
+                );
+            }
+            assert!(
+                state.check_agent_cwd(root).is_err(),
+                "an agent may start in {root}; log: {}",
+                log.display()
+            );
+        }
+        assert!(
+            !machine.key_was_copied(),
+            "the SVID key was copied; log: {}",
+            log.display()
+        );
+    }
+
+    /// The 8.3 short name of `path`, when the volume generates them and it
+    /// differs from the long name.
+    #[cfg(windows)]
+    fn short_path_name(path: &Path) -> Option<String> {
+        use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buffer = vec![0u16; 1024];
+        // SAFETY: `wide` is NUL-terminated and `buffer` holds `buffer.len()`
+        // UTF-16 units, the size passed.
+        let length = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(
+                wide.as_ptr(),
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+            )
+        } as usize;
+        if length == 0 || length >= buffer.len() {
+            return None;
+        }
+        let short = std::ffi::OsString::from_wide(&buffer[..length]).to_string_lossy().into_owned();
+        (short != path.to_string_lossy()).then_some(short)
+    }
+
+    /// Commit everything in `repo` as the test identity.
+    fn commit_all(repo: &Path, message: &str) {
+        git(repo, &["add", "."]);
+        git(
+            repo,
+            &[
+                "-c",
+                "user.email=e1@example.invalid",
+                "-c",
+                "user.name=e1",
+                "commit",
+                "-qm",
+                message,
+            ],
+        );
+    }
+
+    /// Every program a repository's own configuration can name, by every
+    /// route git reads configuration from (`.git/config`, an `include.path`,
+    /// an `includeIf`, the per-worktree `config.worktree`,
+    /// `.git/info/attributes`, the default hooks directory): none runs during
+    /// any inspection, and the repository's index is never written.
+    #[tokio::test]
+    async fn an_inspection_runs_no_program_any_repository_configuration_names() {
+        let log = review_log("an-inspection-runs-no-program");
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let repo = &machine.workspace;
+        git(repo, &["init", "-q", "."]);
+        std::fs::write(
+            repo.join(".gitattributes"),
+            "a.txt filter=evil diff=evil merge=evil\n\
+             b.txt filter=evilp\n\
+             c.txt filter=inc diff=inc\n\
+             d.txt filter=cond\n\
+             e.txt filter=wt diff=wt\n",
+        )
+        .expect("attributes");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"] {
+            std::fs::write(repo.join(name), "one\n").expect("tracked file");
+        }
+        commit_all(repo, "init");
+        let linked = machine.served.join("linked-tree");
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                &linked.to_string_lossy(),
+            ],
+        );
+        // Every program touches a marker beside the workspace, in the served
+        // directory: `../mark-<vector>`.
+        let mark = |vector: &str| format!("touch ../mark-{vector}; cat");
+        let included = machine.served.join("included.cfg");
+        std::fs::write(
+            &included,
+            format!(
+                "[filter \"inc\"]\n\tclean = {}\n\tsmudge = {}\n[diff \"inc\"]\n\ttextconv = {}\n\
+                 [core]\n\tfsmonitor = touch ../mark-included-fsmonitor; false\n",
+                mark("include-clean"),
+                mark("include-smudge"),
+                mark("include-textconv"),
+            ),
+        )
+        .expect("included configuration");
+        let conditional = machine.served.join("conditional.cfg");
+        std::fs::write(
+            &conditional,
+            format!(
+                "[filter \"cond\"]\n\tclean = {}\n",
+                mark("include-if-clean")
+            ),
+        )
+        .expect("conditional configuration");
+        let hooks = machine.served.join("custom-hooks");
+        std::fs::create_dir_all(&hooks).expect("hooks");
+        let default_hooks = repo.join(".git").join("hooks");
+        std::fs::create_dir_all(&default_hooks).expect("default hooks");
+        for (dir, prefix) in [(&hooks, "custom"), (&default_hooks, "default")] {
+            for hook in [
+                "post-index-change",
+                "pre-commit",
+                "post-checkout",
+                "reference-transaction",
+            ] {
+                let script = dir.join(hook);
+                std::fs::write(
+                    &script,
+                    format!("#!/bin/sh\ntouch ../mark-{prefix}-hook-{hook}\n"),
+                )
+                .expect("hook");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                        .expect("chmod hook");
+                }
+            }
+        }
+        let gitdir_pattern = format!(
+            "includeIf.gitdir:{}/.path",
+            repo.join(".git").to_string_lossy().replace('\\', "/")
+        );
+        let settings: Vec<(String, String)> = vec![
+            ("filter.evil.clean".into(), mark("clean")),
+            ("filter.evil.smudge".into(), mark("smudge")),
+            ("filter.evil.required".into(), "true".into()),
+            (
+                "filter.evilp.process".into(),
+                "touch ../mark-process; false".into(),
+            ),
+            ("diff.evil.textconv".into(), mark("textconv")),
+            (
+                "diff.evil.command".into(),
+                "touch ../mark-diff-command; true".into(),
+            ),
+            (
+                "diff.external".into(),
+                "touch ../mark-diff-external; true".into(),
+            ),
+            (
+                "merge.evil.driver".into(),
+                "touch ../mark-merge-driver; true".into(),
+            ),
+            (
+                "core.fsmonitor".into(),
+                "touch ../mark-fsmonitor; false".into(),
+            ),
+            (
+                "core.hooksPath".into(),
+                hooks.to_string_lossy().replace('\\', "/"),
+            ),
+            ("core.pager".into(), "touch ../mark-core-pager; cat".into()),
+            ("pager.diff".into(), "touch ../mark-pager-diff; cat".into()),
+            (
+                "pager.ls-files".into(),
+                "touch ../mark-pager-ls-files; cat".into(),
+            ),
+            ("core.editor".into(), "touch ../mark-editor; true".into()),
+            (
+                "sequence.editor".into(),
+                "touch ../mark-sequence-editor; true".into(),
+            ),
+            (
+                "core.sshCommand".into(),
+                "touch ../mark-ssh-command; false".into(),
+            ),
+            ("core.askPass".into(), "touch ../mark-askpass; false".into()),
+            (
+                "credential.helper".into(),
+                "!touch ../mark-credential-helper; false".into(),
+            ),
+            (
+                "core.gitProxy".into(),
+                "touch ../mark-git-proxy; false".into(),
+            ),
+            (
+                "core.alternateRefsCommand".into(),
+                "touch ../mark-alternate-refs; true".into(),
+            ),
+            (
+                "uploadpack.packObjectsHook".into(),
+                "touch ../mark-pack-objects-hook; false".into(),
+            ),
+            ("log.showSignature".into(), "true".into()),
+            ("gpg.program".into(), "touch ../mark-gpg; false".into()),
+            (
+                "gpg.ssh.program".into(),
+                "touch ../mark-gpg-ssh; false".into(),
+            ),
+            (
+                "include.path".into(),
+                included.to_string_lossy().replace('\\', "/"),
+            ),
+            (
+                gitdir_pattern,
+                conditional.to_string_lossy().replace('\\', "/"),
+            ),
+            ("extensions.worktreeConfig".into(), "true".into()),
+        ];
+        for (key, value) in &settings {
+            git(repo, &["config", key, value]);
+        }
+        git(
+            repo,
+            &[
+                "config",
+                "--worktree",
+                "filter.wt.clean",
+                &mark("worktree-config-clean"),
+            ],
+        );
+        git(
+            repo,
+            &[
+                "config",
+                "--worktree",
+                "diff.wt.textconv",
+                &mark("worktree-config-textconv"),
+            ],
+        );
+        std::fs::write(
+            repo.join(".git").join("info").join("attributes"),
+            "f.txt filter=evil diff=evil\n",
+        )
+        .or_else(|_| {
+            std::fs::create_dir_all(repo.join(".git").join("info"))?;
+            std::fs::write(
+                repo.join(".git").join("info").join("attributes"),
+                "f.txt filter=evil diff=evil\n",
+            )
+        })
+        .expect("info attributes");
+        // The configuration is in force for a plain git: the clean filter of
+        // a changed file runs (proving the vectors are live, not inert).
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt", "f.txt"] {
+            std::fs::write(repo.join(name), "one\ntwo\n").expect("change");
+        }
+        std::fs::write(repo.join("untracked.txt"), "new\n").expect("untracked");
+        let index = repo.join(".git").join("index");
+        let index_before = std::fs::read(&index).expect("index");
+        let root = repo.to_string_lossy().into_owned();
+        let inspections = [
+            WorkspaceInspection::TaskDiff {
+                task_id: "t".to_string(),
+            },
+            WorkspaceInspection::TaskMilestones {
+                task_id: "t".to_string(),
+                prompt: "p".to_string(),
+            },
+            WorkspaceInspection::ResolvePath {
+                request_json: serde_json::json!({"token": "a.txt"}).to_string(),
+            },
+            WorkspaceInspection::LinkedWorktree {
+                path: linked.to_string_lossy().into_owned(),
+            },
+        ];
+        let mut diff = serde_json::Value::Null;
+        for inspection in inspections {
+            let answer = serve(&state, "s", &root, WorkspaceOp::Inspect { inspection }).await;
+            append_log(&log, &format!("{answer:?}"));
+            if let Ok(WorkspaceResult::Json { body_json }) = &answer {
+                let body: serde_json::Value = serde_json::from_str(body_json).expect("json");
+                if body.get("diff").is_some() {
+                    diff = body;
+                }
+            }
+        }
+        let markers: Vec<String> = std::fs::read_dir(&machine.served)
+            .expect("served")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("mark-"))
+            .collect();
+        assert!(
+            markers.is_empty(),
+            "an inspection ran the repository's configured programs: {markers:?}; log: {}",
+            log.display()
+        );
+        assert_eq!(
+            std::fs::read(&index).expect("index"),
+            index_before,
+            "an inspection wrote the repository's index; log: {}",
+            log.display()
+        );
+        assert!(
+            diff["diff"].as_str().unwrap_or_default().contains("+two"),
+            "the task diff still shows the change: {diff}; log: {}",
+            log.display()
+        );
+        // Control on the fixture: a plain git in the same repository does run
+        // them (the vectors are live).
+        let output = std::process::Command::new("git")
+            .args(["diff", "--stat"])
+            .current_dir(repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                ah_rest_server::git_invocation::NULL_DEVICE,
+            )
+            .output()
+            .expect("plain git diff");
+        append_log(&log, &format!("plain git diff: {output:?}"));
+        assert!(
+            machine.served.join("mark-clean").exists()
+                || machine.served.join("mark-textconv").exists()
+                || machine.served.join("mark-fsmonitor").exists(),
+            "the fixture's programs do not run even for a plain git, so the test proves \
+             nothing; log: {}",
+            log.display()
+        );
+    }
+
+    /// A repository whose own configuration moves its work tree into the
+    /// daemon's directory (`core.worktree`) is refused before any inspection
+    /// lists or diffs the daemon's files.
+    #[tokio::test]
+    async fn a_work_tree_the_repository_moves_into_the_daemons_directory_is_refused() {
+        let log = review_log("a-work-tree-moved-into-the-daemons-directory");
+        let machine = DaemonMachine::new();
+        let state = machine.state();
+        let repo = &machine.workspace;
+        git(repo, &["init", "-q", "."]);
+        std::fs::write(repo.join("a.txt"), "one\n").expect("a");
+        commit_all(repo, "init");
+        git(
+            repo,
+            &[
+                "config",
+                "core.worktree",
+                &machine.daemon.to_string_lossy().replace('\\', "/"),
+            ],
+        );
+        let answer = serve(
+            &state,
+            "s",
+            &repo.to_string_lossy(),
+            WorkspaceOp::Inspect {
+                inspection: WorkspaceInspection::TaskDiff {
+                    task_id: "t".to_string(),
+                },
+            },
+        )
+        .await;
+        append_log(&log, &format!("{answer:?}"));
+        assert!(
+            matches!(&answer, Err(err) if err.code == "path_refused"),
+            "an inspection of a work tree in the daemon's directory was not refused: \
+             {answer:?}; log: {}",
+            log.display()
+        );
+    }
+
+    /// A repository's own `.agents/config.toml` naming the account this
+    /// daemon runs as is refused for a workspace operation: run as the
+    /// session identity, it would run with the daemon's privilege.
+    #[tokio::test]
+    async fn a_workspace_whose_configuration_names_the_daemons_account_is_refused() {
+        let log = review_log("workspace-names-the-daemons-account");
+        let machine = DaemonMachine::new();
+        let state = ExecutorWorkspaceState::new(machine.policy())
+            .with_snapshot_root(machine.served.join("snapshots"));
+        let account = current_account_name();
+        std::fs::create_dir_all(machine.workspace.join(".agents")).expect(".agents");
+        std::fs::write(
+            machine.workspace.join(".agents").join("config.toml"),
+            format!("agent-session-user = \"{account}\"\n"),
+        )
+        .expect("repository configuration");
+        let answer = serve(
+            &state,
+            "s",
+            &machine.workspace.to_string_lossy(),
+            op_read(".ah/x"),
+        )
+        .await;
+        append_log(&log, &format!("{account}: {answer:?}"));
+        let refused = answer.expect_err("the daemon's own account is refused");
+        assert_eq!(
+            refused.code,
+            ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE,
+            "{refused:?}; log: {}",
+            log.display()
+        );
+    }
+
+    /// The account this test process runs as: the daemon's own, here.
+    fn current_account_name() -> String {
+        #[cfg(unix)]
+        {
+            nix::unistd::User::from_uid(nix::unistd::geteuid())
+                .ok()
+                .flatten()
+                .map(|user| user.name)
+                .expect("the current account has a passwd entry")
+        }
+        #[cfg(windows)]
+        {
+            std::env::var("USERNAME").expect("USERNAME")
         }
     }
 }

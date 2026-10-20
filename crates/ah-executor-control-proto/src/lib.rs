@@ -135,6 +135,14 @@ pub const CREDENTIAL_REFERENCE_PREFIX: &str = "ahcr1.";
 /// same, now spent, reference.
 pub const CREDENTIALS_REFUSED_CODE: &str = "credentials_refused";
 
+/// The error code of an `ExecuteAgent`, or a hosted workspace operation, whose
+/// configured session identity (`agent-session-user`) the executor refuses:
+/// the daemon's own account, or one that can read what only the daemon may
+/// (its identity key, its enrollment registry, its control socket;
+/// `specs/Executor-Enrollment.md` §2.3.3). Deterministic, so the gateway treats
+/// it as terminal: a redelivery is refused the same way.
+pub const SESSION_IDENTITY_REFUSED_CODE: &str = "session_identity_refused";
+
 /// The credentials a redeemed `ExecuteAgent` `credential_reference` delivers:
 /// exactly the `credential_env` and `credential_files` the server built the
 /// run with. Their `Debug` renderings redact every value.
@@ -772,6 +780,15 @@ impl PullRpcError {
     pub fn credentials_refused(detail: impl Into<String>) -> Self {
         Self {
             code: CREDENTIALS_REFUSED_CODE.to_string(),
+            message: detail.into(),
+        }
+    }
+
+    /// Build the refused-session-identity envelope
+    /// ([`SESSION_IDENTITY_REFUSED_CODE`]).
+    pub fn session_identity_refused(detail: impl Into<String>) -> Self {
+        Self {
+            code: SESSION_IDENTITY_REFUSED_CODE.to_string(),
             message: detail.into(),
         }
     }

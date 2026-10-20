@@ -283,6 +283,12 @@ impl HostedWorkspace {
                 code if code == PATH_REFUSED_CODE => ServerError::BadRequest(format!(
                     "the executor refused the workspace path: {message}"
                 )),
+                code if code == ah_executor_control_proto::SESSION_IDENTITY_REFUSED_CODE => {
+                    ServerError::BadRequest(format!(
+                        "the executor refused the session identity the workspace's \
+                         configuration names: {message}"
+                    ))
+                }
                 code if code == PRECONDITION_FAILED_CODE => {
                     ServerError::PreconditionFailed(message)
                 }

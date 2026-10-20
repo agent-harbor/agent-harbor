@@ -832,18 +832,21 @@ workspace (`crates/ah-rest-server/src/hosted_workspace.rs`):
   lexically only (absolute on some platform, no `..`, no control character):
   this server does not know which directories an executor serves. The
   executor serves a root only inside the directories it serves session
-  workspaces from, never one of its own directories (its enrollment state
-  and SVID key, its database and snapshot stores, its recordings, its
-  configuration) nor a directory containing one, checked canonically, and the
-  same for an `ExecuteAgent` `cwd`. It runs every operation as the identity it
-  runs that session's agent as, so an operation can never read or write what
-  the session's own agent could not; its `git` ignores the repository's
-  configured programs; and a seek or a fork never writes through a link
+  workspaces from (by default only the session identity's own home and its
+  default agent workspace; its operator names more), never one of its own
+  directories (its enrollment state and SVID key, its database and snapshot
+  stores, its recordings, its configuration) nor a directory containing one,
+  checked canonically, and the same for an `ExecuteAgent` `cwd`. It runs every
+  operation as the identity it runs that session's agent as, so an operation
+  can never read or write what the session's own agent could not, and it
+  refuses a configured session identity equivalent to the daemon itself
+  ([Executor-Enrollment.md §2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as));
+  its `git` ignores the repository's configured programs; and a seek or a
+  fork never writes through a link
   ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations)).
   Before this, naming the daemon's state directory as a workspace handed its
-  SVID private key to a snapshot's blobs (read from the code at E1 review;
-  `issues/2026-10-16-an-executor-serves-any-workspace-root-the-server-names.org`,
-  closed).
+  SVID private key to a snapshot's blobs (read from the code at the first E1
+  review, fixed before E1 landed).
 
 The routes:
 
