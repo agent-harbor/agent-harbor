@@ -87,8 +87,13 @@ pub const FIXTURE_NAMES: &[&str] = &[
 
 /// Returns the path to a fixture binary.
 ///
-/// This function looks for the fixture binary in the cargo target directory.
-/// The binary is expected to be built with `cargo build -p ah-hang-diag-fixtures`.
+/// The binary is expected to be built with `cargo build -p ah-hang-diag-fixtures`
+/// (part of `just build-rust-test-binaries`). It is resolved the way every
+/// workspace test resolves a sibling package's binary
+/// ([`ah_test_paths::find_executable`]): `CARGO_BIN_EXE_<name>` when it names
+/// an executable, else `<target-dir>/debug/<name>`, then
+/// `<target-dir>/release/<name>`, where the target directory honors
+/// `CARGO_TARGET_DIR`.
 ///
 /// # Arguments
 ///
@@ -98,47 +103,17 @@ pub const FIXTURE_NAMES: &[&str] = &[
 ///
 /// The path to the fixture binary, or `None` if it doesn't exist.
 pub fn fixture_binary_path(name: &str) -> Option<PathBuf> {
-    // Try to find the binary in common cargo target locations
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    ah_test_paths::find_executable(name)
+}
 
-    // Highest priority: honor CARGO_TARGET_DIR so a relocated build directory
-    // (relative values resolve against the workspace root) is searched first.
-    let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
-        let target_dir = {
-            let path = PathBuf::from(dir);
-            if path.is_absolute() {
-                path
-            } else {
-                workspace_root.join(path)
-            }
-        };
-        candidates.push(target_dir.join("debug").join(name));
-        candidates.push(target_dir.join("release").join(name));
-    }
-
-    candidates.extend([
-        // Debug build in workspace root target dir
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug").join(name),
-        // Release build in workspace root target dir
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release")
-            .join(name),
-        // Local target dir (if building this crate directly)
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug").join(name),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release").join(name),
-    ]);
-
-    for candidate in &candidates {
-        // Canonicalize to resolve the .. components
-        if let Ok(path) = candidate.canonicalize() {
-            if path.exists() {
-                return Some(path);
-            }
-        }
-    }
-
-    None
+/// Where [`fixture_binary_path`] looked for `name`, for a not-found error.
+pub(crate) fn fixture_binary_locations(name: &str) -> String {
+    let file = ah_test_paths::executable_file_name(name);
+    format!(
+        "{} or {} (run `just build-rust-test-binaries`)",
+        ah_test_paths::profile_dir("debug").join(&file).display(),
+        ah_test_paths::profile_dir("release").join(&file).display(),
+    )
 }
 
 /// Spawns a fixture binary by name.
@@ -197,7 +172,7 @@ where
 {
     let path = fixture_binary_path(name).ok_or_else(|| FixtureError::BinaryNotFound {
         name: name.to_string(),
-        path: format!("target/debug/{name} or target/release/{name}"),
+        path: fixture_binary_locations(name),
     })?;
 
     let child = Command::new(&path)

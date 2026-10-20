@@ -2320,6 +2320,7 @@ dependencies = [
 name = "ah-hang-diag-fixtures"
 version = "0.6.14"
 dependencies = [
+ "ah-test-paths",
  "libc",
  "tempfile",
 ]
