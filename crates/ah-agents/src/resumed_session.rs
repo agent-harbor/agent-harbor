@@ -441,19 +441,25 @@ const SQLITE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// column it requires is supplied. Other sessions are not touched, and a
 /// session already in the store (carried on an earlier launch of the same
 /// record, and perhaps continued since) is kept as it is.
+///
+/// Both files were written by an agent, so both are opened with the
+/// untrusted-database hardening (`ah-foreign-sqlite`): the seed read-only, the
+/// store read-write with `quick_check` before the import writes anything. The
+/// hardened store connection cannot `ATTACH` the seed, so the rows are read
+/// from the seed's connection and inserted with bound parameters. The store is
+/// opened as it is, honouring its locks and its `-wal` file, so a store a
+/// running goose keeps in WAL mode is written consistently with it.
 pub fn carry_goose_session(source_db: &Path, sessions_db: &Path) -> AgentResult<String> {
-    use rusqlite::{Connection, OptionalExtension};
+    use ah_foreign_sqlite::{
+        ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite,
+        open_foreign_sqlite_read_write,
+    };
+    use rusqlite::OptionalExtension;
 
     let sqlite_error = |what: &str, error: rusqlite::Error| {
         carry_error(format!("{what} (goose session store): {error}"))
     };
-    // The seeded store was written by the agent: open it with the
-    // untrusted-database hardening (`ah-foreign-sqlite`).
-    let source = ah_foreign_sqlite::open_foreign_sqlite(
-        source_db,
-        ah_foreign_sqlite::ForeignOpenOptions::new(),
-    )
-    .map_err(|error| {
+    let source = open_foreign_sqlite(source_db, ForeignOpenOptions::new()).map_err(|error| {
         carry_error(format!(
             "opening the seeded session (goose session store): {error}"
         ))
@@ -465,7 +471,6 @@ pub fn carry_goose_session(source_db: &Path, sessions_db: &Path) -> AgentResult<
             |row| row.get(0),
         )
         .map_err(|error| sqlite_error("reading the seeded session", error))?;
-    drop(source);
 
     let parent = sessions_db
         .parent()
@@ -486,76 +491,82 @@ pub fn carry_goose_session(source_db: &Path, sessions_db: &Path) -> AgentResult<
         }
     }
 
-    let mut store =
-        Connection::open(sessions_db).map_err(|error| sqlite_error("opening", error))?;
-    store
-        .busy_timeout(SQLITE_BUSY_TIMEOUT)
-        .map_err(|error| sqlite_error("configuring", error))?;
-    store
-        .execute(
-            "ATTACH DATABASE ?1 AS seeded",
-            [source_db.to_string_lossy()],
+    let mut store = open_foreign_sqlite_read_write(
+        sessions_db,
+        ForeignWriteOptions::new().busy_timeout(SQLITE_BUSY_TIMEOUT),
+    )
+    .map_err(|error| carry_error(format!("opening the goose session store: {error}")))?;
+    let tx = store
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| sqlite_error("locking", error))?;
+    let present = tx
+        .query_row(
+            "SELECT 1 FROM main.sessions WHERE id = ?1",
+            [&session_id],
+            |_| Ok(()),
         )
-        .map_err(|error| sqlite_error("attaching the seeded session", error))?;
-    let outcome = (|| {
-        let tx = store
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| sqlite_error("locking", error))?;
-        let present = tx
-            .query_row(
-                "SELECT 1 FROM main.sessions WHERE id = ?1",
-                [&session_id],
-                |_| Ok(()),
-            )
-            .optional()
-            .map_err(|error| sqlite_error("looking the session up", error))?
-            .is_some();
-        if !present {
-            for (table, skip) in [("sessions", None), ("messages", Some("id"))] {
-                let columns = shared_columns(&tx, table, skip)?;
-                let list = columns
-                    .iter()
-                    .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let order = if table == "messages" {
-                    " ORDER BY id"
-                } else {
-                    ""
-                };
-                let key = if table == "sessions" {
-                    "id"
-                } else {
-                    "session_id"
-                };
-                tx.execute(
-                    &format!(
-                        "INSERT INTO main.{table} ({list}) SELECT {list} FROM seeded.{table} \
-                         WHERE {key} = ?1{order}"
-                    ),
-                    [&session_id],
-                )
+        .optional()
+        .map_err(|error| sqlite_error("looking the session up", error))?
+        .is_some();
+    if !present {
+        // (table, column the store assigns itself, key selecting the
+        // session's rows, order of the rows)
+        for (table, skip, key, order) in [
+            ("sessions", None, "id", ""),
+            ("messages", Some("id"), "session_id", " ORDER BY id"),
+        ] {
+            let columns = shared_columns(&tx, &source, table, skip)?;
+            let list = columns
+                .iter()
+                .map(|column| format!("\"{}\"", column.replace('"', "\"\"")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut select = source
+                .prepare(&format!(
+                    "SELECT {list} FROM main.{table} WHERE {key} = ?1{order}"
+                ))
+                .map_err(|error| sqlite_error(&format!("reading the seeded {table}"), error))?;
+            let rows = select
+                .query_map([&session_id], |row| {
+                    (0..columns.len())
+                        .map(|index| row.get::<_, rusqlite::types::Value>(index))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(|error| sqlite_error(&format!("reading the seeded {table}"), error))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| sqlite_error(&format!("reading the seeded {table}"), error))?;
+            let placeholders = (1..=columns.len())
+                .map(|index| format!("?{index}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut insert = tx
+                .prepare(&format!(
+                    "INSERT INTO main.{table} ({list}) VALUES ({placeholders})"
+                ))
                 .map_err(|error| sqlite_error(&format!("importing {table}"), error))?;
+            for row in &rows {
+                insert
+                    .execute(rusqlite::params_from_iter(row.iter()))
+                    .map_err(|error| sqlite_error(&format!("importing {table}"), error))?;
             }
         }
-        tx.commit().map_err(|error| sqlite_error("committing", error))
-    })();
-    let _ = store.execute("DETACH DATABASE seeded", []);
-    outcome?;
+    }
+    tx.commit().map_err(|error| sqlite_error("committing", error))?;
     Ok(session_id)
 }
 
-/// The columns of `table` that the store (`main`) and the seeded session
-/// (`seeded`) both have, minus `skip`; an error when the store requires a
-/// column (NOT NULL, no default) the seeded session cannot supply.
+/// The columns of `table` that the store and the seeded session both have,
+/// minus `skip`; an error when the store requires a column (NOT NULL, no
+/// default) the seeded session cannot supply.
 fn shared_columns(
-    conn: &rusqlite::Connection,
+    store: &rusqlite::Connection,
+    seeded: &rusqlite::Connection,
     table: &str,
     skip: Option<&str>,
 ) -> AgentResult<Vec<String>> {
-    let columns = |schema: &str| -> AgentResult<Vec<(String, bool)>> {
+    let columns = |conn: &rusqlite::Connection| -> AgentResult<Vec<(String, bool)>> {
         let mut statement = conn
-            .prepare(&format!("PRAGMA {schema}.table_info({table})"))
+            .prepare(&format!("PRAGMA main.table_info({table})"))
             .map_err(|error| carry_error(format!("reading the {table} columns: {error}")))?;
         let rows = statement
             .query_map([], |row| {
@@ -569,9 +580,9 @@ fn shared_columns(
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| carry_error(format!("reading the {table} columns: {error}")))
     };
-    let store = columns("main")?;
+    let store = columns(store)?;
     let seeded: std::collections::HashSet<String> =
-        columns("seeded")?.into_iter().map(|(name, _)| name).collect();
+        columns(seeded)?.into_iter().map(|(name, _)| name).collect();
     if store.is_empty() {
         return Err(carry_error(format!(
             "the goose session store has no {table} table"
@@ -1050,6 +1061,97 @@ mod tests {
         assert_eq!(
             goose_messages(&store, "20261018_1000000001"),
             ["a", "b", "c"]
+        );
+    }
+
+    /// SDS2: the store goose runs with is in WAL use by a running goose (its
+    /// own connection open, a session it wrote still in the WAL, not
+    /// checkpointed). The carry, through the hardened read-write open, sees
+    /// that session, imports the seeded one beside it, and goose's open
+    /// connection sees the import.
+    #[test]
+    fn goose_session_is_imported_into_a_store_in_wal_use() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let seeded = temp.path().join("seeded.db");
+        goose_store(&seeded, &[("20261020_1000000001", &["a", "b"])]);
+        let store = temp.path().join("store/sessions.db");
+        std::fs::create_dir_all(store.parent().expect("parent")).expect("dirs");
+        goose_store(&store, &[]);
+
+        let goose = rusqlite::Connection::open(&store).expect("goose's connection");
+        let mode: String =
+            goose.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).expect("WAL");
+        assert_eq!(mode, "wal");
+        goose
+            .query_row("PRAGMA wal_autocheckpoint = 0", [], |_| Ok(()))
+            .expect("keep goose's frames in the WAL");
+        goose
+            .execute_batch(
+                "INSERT INTO sessions (id, working_dir) VALUES ('20261020_1', '/ws');
+                 INSERT INTO messages (session_id, role, content_json, created_timestamp)
+                     VALUES ('20261020_1', 'user', 'mine', 0);",
+            )
+            .expect("goose writes into the WAL");
+        let wal = temp.path().join("store/sessions.db-wal");
+        assert!(
+            std::fs::metadata(&wal).expect("goose's WAL").len() > 0,
+            "goose's session is in the WAL"
+        );
+
+        carry_goose_session(&seeded, &store).expect("imported into a store in WAL use");
+
+        let in_goose = |id: &str| -> Vec<String> {
+            let mut statement = goose
+                .prepare("SELECT content_json FROM messages WHERE session_id = ?1 ORDER BY id")
+                .expect("prepare");
+            statement
+                .query_map([id], |row| row.get(0))
+                .expect("query")
+                .collect::<Result<Vec<String>, _>>()
+                .expect("rows")
+        };
+        assert_eq!(in_goose("20261020_1"), ["mine"]);
+        assert_eq!(in_goose("20261020_1000000001"), ["a", "b"]);
+    }
+
+    /// SDS2: the carry writes into the store through the hardened read-write
+    /// open. A planted trigger on the store's `sessions` that calls
+    /// `sqlcipher_export()` is refused under `trusted_schema = OFF` and nothing
+    /// is imported; a plain open would fire it (see
+    /// [`crate::test_support::plant_unsafe_trigger`]). A store that is not a
+    /// database is refused by `quick_check` and left unchanged.
+    #[test]
+    fn goose_carry_writes_the_store_through_hardened_open() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let seeded = temp.path().join("seeded.db");
+        goose_store(&seeded, &[("20261020_1000000001", &["a"])]);
+
+        let store = temp.path().join("planted/sessions.db");
+        std::fs::create_dir_all(store.parent().expect("parent")).expect("dirs");
+        goose_store(&store, &[]);
+        crate::test_support::plant_unsafe_trigger(&store, "sessions", "INSERT");
+        let refused = carry_goose_session(&seeded, &store);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains("unsafe use of sqlcipher_export")),
+            "{refused:?}"
+        );
+        assert!(goose_messages(&store, "20261020_1000000001").is_empty());
+
+        let not_a_database = temp.path().join("not-a-database/sessions.db");
+        std::fs::create_dir_all(not_a_database.parent().expect("parent")).expect("dirs");
+        let bytes = b"invented non-database bytes ".repeat(300);
+        std::fs::write(&not_a_database, &bytes).expect("write");
+        let refused = carry_goose_session(&seeded, &not_a_database);
+        assert!(
+            refused.as_ref().is_err_and(|error| error.to_string().contains("quick_check")),
+            "{refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(&not_a_database).expect("read"),
+            bytes,
+            "a refused store is left unchanged"
         );
     }
 

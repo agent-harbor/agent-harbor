@@ -1287,9 +1287,19 @@ impl CursorAgent {
         // the untrusted-database hardening (`ah-foreign-sqlite`). A
         // read-write open would also have created an empty database at a
         // missing path.
+        //
+        // The lookup reads only `ItemTable`, while a long-used profile's
+        // store is hundreds of megabytes of `cursorDiskKV` chat state. The
+        // scan is therefore bounded to `ItemTable` (`quick_check` of the
+        // schema table and of `ItemTable`, which must be a plain table):
+        // every page this connection parses is checked, and the rest of the
+        // file is never read. The whole-file scan cost ~75 ms on a synthetic
+        // 200 MB store with a warm cache, the bounded one ~0.1 ms (spec
+        // § "SDS2 spike results", `examples/quick_check_cost.rs` in
+        // `ah-foreign-sqlite`).
         let conn = ah_foreign_sqlite::open_foreign_sqlite(
             db_path,
-            ah_foreign_sqlite::ForeignOpenOptions::new(),
+            ah_foreign_sqlite::ForeignOpenOptions::new().checking_tables(&["ItemTable"]),
         )
         .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open Cursor database: {}", e)))?;
 
@@ -1322,11 +1332,17 @@ impl CursorAgent {
         db_path: &Path,
         credentials: &std::collections::HashMap<String, String>,
     ) -> AgentResult<()> {
-        use rusqlite::Connection;
-
-        let conn = Connection::open(db_path).map_err(|e| {
-            AgentError::Other(anyhow::anyhow!("Failed to open target database: {}", e))
-        })?;
+        // The target is a copy of the template in the agent's home, a
+        // directory the agent itself writes, so it is treated as foreign:
+        // opened read-write with the untrusted-database hardening, which runs
+        // `quick_check` before the first insert and refuses a planted trigger
+        // on `ItemTable` that would call a function that is not innocuous
+        // with the credentials in hand. It does not create a missing file.
+        let conn = ah_foreign_sqlite::open_foreign_sqlite_read_write(
+            db_path,
+            ah_foreign_sqlite::ForeignWriteOptions::new(),
+        )
+        .map_err(|e| AgentError::Other(anyhow::anyhow!("Failed to open target database: {}", e)))?;
 
         let mut stmt = conn
             .prepare("INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)")
@@ -2270,6 +2286,85 @@ mod tests {
         let error = CursorAgent::extract_all_cursor_auth_data(&invalid)
             .expect_err("a non-database store must be refused");
         assert!(error.to_string().contains("quick_check"), "{error}");
+
+        // The scan is bounded to `ItemTable`, so an `ItemTable` that is a
+        // view over another (unchecked) table must be refused rather than
+        // read: a view's own `quick_check` checks nothing.
+        let view = temp.path().join("view.vscdb");
+        rusqlite::Connection::open(&view)
+            .and_then(|conn| {
+                conn.execute_batch(
+                    "CREATE TABLE cursorDiskKV (key TEXT, value TEXT);
+                     INSERT INTO cursorDiskKV VALUES ('cursorAuth/fixtureKey', 'invented');
+                     CREATE VIEW ItemTable AS SELECT key, value FROM cursorDiskKV;",
+                )
+            })
+            .expect("create view fixture");
+        let error = CursorAgent::extract_all_cursor_auth_data(&view)
+            .expect_err("an ItemTable view must be refused");
+        assert!(
+            error.to_string().contains("no table named ItemTable"),
+            "{error}"
+        );
+    }
+
+    /// SDS2: the credential copy writes into the target `state.vscdb` through
+    /// the hardened read-write open. A valid target receives the rows; a
+    /// target whose `ItemTable` carries a planted trigger that calls
+    /// `sqlcipher_export()` is refused before any credential is written,
+    /// which a plain open would not do (see
+    /// [`crate::test_support::plant_unsafe_trigger`]); a missing target is an
+    /// error and is not created.
+    #[test]
+    fn test_populate_database_with_credentials_uses_hardened_read_write_open() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let schema = "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT)";
+        let credentials: std::collections::HashMap<String, String> = [(
+            "cursorAuth/fixtureKey".to_string(),
+            "invented-value".to_string(),
+        )]
+        .into_iter()
+        .collect();
+        let item_count = |path: &Path| -> i64 {
+            rusqlite::Connection::open(path)
+                .expect("open")
+                .query_row("SELECT count(*) FROM ItemTable", [], |row| row.get(0))
+                .expect("count")
+        };
+
+        let valid = temp.path().join("valid.vscdb");
+        rusqlite::Connection::open(&valid)
+            .and_then(|conn| conn.execute_batch(schema))
+            .expect("create fixture");
+        CursorAgent::populate_database_with_credentials(&valid, &credentials)
+            .expect("a valid target is written");
+        let value: String = rusqlite::Connection::open(&valid)
+            .expect("open")
+            .query_row(
+                "SELECT value FROM ItemTable WHERE key = 'cursorAuth/fixtureKey'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("read the written row");
+        assert_eq!(value, "invented-value");
+
+        let planted = temp.path().join("planted.vscdb");
+        rusqlite::Connection::open(&planted)
+            .and_then(|conn| conn.execute_batch(schema))
+            .expect("create planted fixture");
+        crate::test_support::plant_unsafe_trigger(&planted, "ItemTable", "INSERT");
+        let error = CursorAgent::populate_database_with_credentials(&planted, &credentials)
+            .expect_err("the planted trigger must be refused");
+        assert!(
+            error.to_string().contains("unsafe use of sqlcipher_export"),
+            "{error}"
+        );
+        assert_eq!(item_count(&planted), 0, "no credential was written");
+
+        let missing = temp.path().join("missing.vscdb");
+        CursorAgent::populate_database_with_credentials(&missing, &credentials)
+            .expect_err("a missing target must be an error");
+        assert!(!missing.exists(), "a missing target must not be created");
     }
 
     /// Verifies successful status with session token from database.

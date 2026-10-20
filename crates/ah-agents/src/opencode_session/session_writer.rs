@@ -70,6 +70,9 @@ use ah_core::{
     AgentSessionWriter, AgentType, ObservedEventKind, ObservedEventTimeline, Result as AhResult,
     SessionFileContent, SessionMetadata,
 };
+use ah_foreign_sqlite::{
+    ForeignOpenOptions, ForeignWriteOptions, open_foreign_sqlite, open_foreign_sqlite_read_write,
+};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -655,15 +658,24 @@ impl OpenCodeSessionWriter {
         })?;
         let db_path = temp_dir.path().join("opencode.db");
 
-        if let Some(template) = &self.schema_template {
+        let conn = if let Some(template) = &self.schema_template {
             std::fs::write(&db_path, template).map_err(|e| {
                 ah_core::Error::generic(format!("Failed to stage opencode schema template: {e}"))
             })?;
-        }
+            // The template is an opencode store (the agent's own, or a copy of
+            // one), a foreign file, and the rows below are written into it:
+            // open the staged copy read-write with the untrusted-database
+            // hardening, so it passes `quick_check` before the first write and
+            // its triggers cannot call a function that is not innocuous.
+            open_foreign_sqlite_read_write(&db_path, ForeignWriteOptions::new())
+                .map_err(|e| ah_core::Error::generic(format!("Failed to open opencode.db: {e}")))?
+        } else {
+            // A fresh database this function creates: not foreign.
+            Connection::open(&db_path)
+                .map_err(|e| ah_core::Error::generic(format!("Failed to open opencode.db: {e}")))?
+        };
 
         {
-            let conn = Connection::open(&db_path)
-                .map_err(|e| ah_core::Error::generic(format!("Failed to open opencode.db: {e}")))?;
             conn.pragma_update(None, "foreign_keys", true).map_err(|e| {
                 ah_core::Error::generic(format!("Failed to enable opencode FKs: {e}"))
             })?;
@@ -691,6 +703,7 @@ impl OpenCodeSessionWriter {
             // file the harness can drop in place.
             let _ = conn.pragma_update(None, "wal_checkpoint", "TRUNCATE");
         }
+        drop(conn);
 
         std::fs::read(&db_path).map_err(|e| {
             ah_core::Error::generic(format!("Failed to read synthesized opencode.db: {e}"))
@@ -716,9 +729,14 @@ impl OpenCodeSessionWriter {
             ah_core::Error::generic(format!("Failed to stage opencode db for read: {e}"))
         })?;
 
-        let conn = Connection::open(&db_path).map_err(|e| {
-            ah_core::Error::generic(format!("Failed to open opencode.db for read: {e}"))
-        })?;
+        // The bytes are an opencode store (or a copy of one), a foreign file:
+        // open the private staged copy with the untrusted-database hardening.
+        // Only reads follow, so it is opened read-only, and `immutable` because
+        // nothing else writes the staged copy (it has no `-wal` to honour).
+        let conn =
+            open_foreign_sqlite(&db_path, ForeignOpenOptions::new().immutable()).map_err(|e| {
+                ah_core::Error::generic(format!("Failed to open opencode.db for read: {e}"))
+            })?;
 
         let (session_id, directory, version): (String, String, String) = conn
             .query_row(
@@ -1390,6 +1408,58 @@ mod tests {
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].0, "user");
         assert!(trimmed.verify_checksum());
+    }
+
+    /// SDS2: trimming rebuilds from a stored opencode database, a foreign
+    /// file, through the hardened opens. Reading it (`read_database`) refuses a
+    /// non-database file in `quick_check`, where a plain open would fail later
+    /// with "file is not a database". Writing into it as the schema template
+    /// (`build_database`) refuses a planted trigger on `part` that calls
+    /// `sqlcipher_export()`, which a plain open would fire (see
+    /// [`crate::test_support::plant_unsafe_trigger`]). A store left in WAL mode
+    /// by the agent (its header says WAL; no `-wal` file travels with the
+    /// bytes) still trims.
+    #[test]
+    fn test_trim_uses_hardened_opens_for_the_stored_database() {
+        let writer = OpenCodeSessionWriter::new();
+        let timeline = create_test_timeline();
+        let full = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("generate full");
+        let temp = tempfile::tempdir().unwrap();
+
+        let not_a_database = temp.path().join("not-a-database.db");
+        std::fs::write(&not_a_database, b"invented non-database bytes ".repeat(300)).unwrap();
+        let error = writer
+            .trim_session_file(&not_a_database, 1, &timeline)
+            .expect_err("a non-database store must be refused");
+        assert!(error.to_string().contains("quick_check"), "{error}");
+
+        let planted = temp.path().join("planted.db");
+        std::fs::write(&planted, &full.bytes).unwrap();
+        crate::test_support::plant_unsafe_trigger(&planted, "part", "INSERT");
+        let error = writer
+            .trim_session_file(&planted, 1, &timeline)
+            .expect_err("the planted trigger must be refused");
+        assert!(
+            error.to_string().contains("unsafe use of sqlcipher_export"),
+            "{error}"
+        );
+
+        let wal = temp.path().join("wal.db");
+        std::fs::write(&wal, &full.bytes).unwrap();
+        {
+            let conn = Connection::open(&wal).unwrap();
+            let mode: String =
+                conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0)).unwrap();
+            assert_eq!(mode, "wal");
+        }
+        let wal_bytes = std::fs::read(&wal).unwrap();
+        // https://www.sqlite.org/fileformat.html#file_format_version_numbers
+        assert_eq!(wal_bytes[18..20], [2, 2], "the header says WAL mode");
+        let trimmed = writer.trim_session_file(&wal, 1, &timeline).expect("trim a WAL-mode store");
+        let (_, msgs) = read_back(&trimmed.bytes);
+        assert_eq!(msgs.len(), 1);
     }
 
     #[test]
