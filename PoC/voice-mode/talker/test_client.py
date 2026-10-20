@@ -103,7 +103,9 @@ class Client:
         """Read one response until response.done; optionally cancel it
         `cancel_after` seconds after its first audio delta."""
         r = {"first_text": None, "first_audio": None, "done": None, "transcript": "", "audio_s": 0.0,
-             "status": None, "cancel_to_done": None, "audio_after_cancel_s": 0.0}
+             "status": None, "cancel_to_done": None, "audio_after_cancel_s": 0.0,
+             "stalls": 0, "stall_s": 0.0}
+        play_end = None  # when a player started at the first delta would run dry
         audio = []
         t_cancel = None
         cancel_task = None
@@ -117,6 +119,13 @@ class Client:
                 r["first_audio"] = r["first_audio"] if r["first_audio"] is not None else t
                 pcm = np.frombuffer(base64.b64decode(ev["delta"]), dtype="<i2")
                 audio.append(pcm)
+                # Simulated playback: a gap means the speaker would go silent.
+                if play_end is None or t > play_end + 0.02:
+                    if play_end is not None and t_cancel is None:
+                        r["stalls"] += 1
+                        r["stall_s"] += t - play_end
+                    play_end = t
+                play_end += len(pcm) / SR
                 r["audio_s"] += len(pcm) / SR
                 if t_cancel is not None:
                     r["audio_after_cancel_s"] += len(pcm) / SR
@@ -144,9 +153,9 @@ def fmt(v):
 
 
 def report(name: str, r: dict, since: str) -> None:
-    extra = ""
+    extra = f" | stalls {r['stalls']} ({r['stall_s']:.2f}s)"
     if r["cancel_to_done"] is not None:
-        extra = f" | cancel->done {r['cancel_to_done']:.2f}s, audio after cancel {r['audio_after_cancel_s']:.2f}s"
+        extra += f" | cancel->done {r['cancel_to_done']:.2f}s, audio after cancel {r['audio_after_cancel_s']:.2f}s"
     print(f"[{name}] {since} -> text {fmt(r['first_text'])}  audio {fmt(r['first_audio'])}  done {fmt(r['done'])}"
           f"  ({r['audio_s']:.1f}s audio, {r['status']}){extra}")
     print(f"    said: {r['transcript']!r}", flush=True)

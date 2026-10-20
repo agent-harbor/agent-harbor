@@ -44,6 +44,10 @@ class MiniCpmTalker:
         # The host's CPUs are often busy (CI, nix builds); a few threads avoid
         # oversubscription in the CPU-side feature extraction.
         torch.set_num_threads(int(os.environ.get("TALKER_TORCH_THREADS", "4")))
+        # The token2wav flow/vocoder run in fp32: TF32 matmuls/convs on Ampere.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
         t0 = time.monotonic()
         path = model_id if os.path.isdir(model_id) else snapshot_download(model_id, allow_patterns=None)
         model = AutoModel.from_pretrained(
@@ -57,9 +61,10 @@ class MiniCpmTalker:
         )
         model.eval().cuda()
         # Token2wav (flow matching + HiFT vocoder) settings: fp16 and fewer
-        # flow steps trade a little audio quality for decoding speed.
-        model.init_tts(enable_float16=os.environ.get("TALKER_TTS_FP16", "1") == "1",
-                       n_timesteps=int(os.environ.get("TALKER_FLOW_STEPS", "10")))
+        # flow steps trade a little audio quality for decoding speed. fp16 breaks
+        # MiniCPM's own prompt-cache setup (Float vs Half in flow.setup_cache).
+        model.init_tts(enable_float16=os.environ.get("TALKER_TTS_FP16", "0") == "1",
+                       n_timesteps=int(os.environ.get("TALKER_FLOW_STEPS", "5")))
         self.model = model
         # Barge-in: the generator only yields once per second of audio, so a
         # cancel is checked before every LLM and TTS forward step instead.
