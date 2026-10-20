@@ -10,8 +10,8 @@
 pub mod io_trait;
 
 use ah_command_trace_proto::{
-    CommandChunk, CommandEnd, CommandStart, FileWrite, HandshakeMessage, Request, Response,
-    decode_ssz, encode_ssz,
+    CommandChunk, CommandEnd, CommandStart, ExecCheckRequest, ExecCheckResponse, FileWrite,
+    HandshakeMessage, Request, Response, decode_ssz, encode_ssz,
 };
 use anyhow::{Context, Result, anyhow};
 use io_trait::{SocketHandle, SocketIO};
@@ -275,6 +275,48 @@ impl<IO: SocketIO> CommandTraceClient<IO> {
             .context("failed to send command trace request")?;
 
         Ok(())
+    }
+
+    /// Send a request and read the one response it expects.
+    ///
+    /// Unlike [`send_request`](Self::send_request) this blocks until the
+    /// server answers, bounded by the socket's read timeout
+    /// ([`ClientConfigBuilder::read_timeout`]). Every error — a short write, a
+    /// timeout, a closed connection, an unexpected variant — is returned, so a
+    /// caller that must fail closed can.
+    pub fn request_response(&mut self, request: Request) -> Result<Response> {
+        let request_bytes = encode_ssz(&request);
+        let request_len = request_bytes.len() as u32;
+        self.io
+            .write_all(self.fd, &request_len.to_le_bytes())
+            .and_then(|_| self.io.write_all(self.fd, &request_bytes))
+            .context("failed to send command trace request")?;
+
+        let mut len_buf = [0u8; 4];
+        self.io
+            .read_exact(self.fd, &mut len_buf)
+            .context("failed to read the response length")?;
+        let response_len = u32::from_le_bytes(len_buf) as usize;
+        let mut response_buf = vec![0u8; response_len];
+        self.io
+            .read_exact(self.fd, &mut response_buf)
+            .context("failed to read the response payload")?;
+        decode_ssz(&response_buf).map_err(|e| anyhow!("failed to decode SSZ response: {:?}", e))
+    }
+
+    /// Ask the exec-time veto whether this already-expanded command may run.
+    ///
+    /// The caller is inside an exec hook and must **not** exec on an error:
+    /// an `Err` here means no verdict arrived, which the shim treats as a
+    /// denial. @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
+    pub fn exec_check(&mut self, request: ExecCheckRequest) -> Result<ExecCheckResponse> {
+        match self.request_response(Request::ExecCheck(request))? {
+            Response::ExecCheck(response) => Ok(response),
+            other => Err(anyhow!(
+                "unexpected response to an exec check: {:?}",
+                std::mem::discriminant(&other)
+            )),
+        }
     }
 
     /// Send a CommandStart notification.
