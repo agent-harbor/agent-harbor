@@ -1,4 +1,4 @@
-<!-- cspell:words screenpipe Recall's ukg Rewind's SSIM keyframes keyframe denylist VBS ScreenCaptureKit DXGI ddagrab pipewire wlr screencopy -->
+<!-- cspell:words screenpipe Recall's ukg Rewind's SSIM keyframes keyframe denylist VBS ScreenCaptureKit DXGI ddagrab pipewire wlr screencopy guiassert -->
 
 # Screen Activity Archive
 
@@ -165,9 +165,10 @@ These extend what `ah desktop` already has
   (GuiAssert's `vision_windows.nim`) for surfaces with no accessibility data
   (remote desktops, games, canvas apps, recorded video).
 
-GuiAssert is Nim and Agent Harbor is Rust. Whether to call GuiAssert as a
-subprocess, port the algorithms, or share a native library is an open
-question.
+GuiAssert is Nim and Agent Harbor is Rust. Agent Harbor calls GuiAssert as a
+separate program over its fixed JSON contract (one process per verb, or the
+`guiassert serve` daemon); the vision verbs this archive needs are mapped in
+[Computer-Use/GuiAssert-Substrate.md](Computer-Use/GuiAssert-Substrate.md).
 
 ### Layer 2: the capture tool
 
@@ -276,8 +277,10 @@ Rewind's capture no longer runs.
 
 ## Open Questions
 
-- **GuiAssert integration.** Subprocess, port to Rust, or a shared native
-  library? It decides latency and packaging.
+- **GuiAssert integration.** Decided: a subprocess over GuiAssert's contract,
+  with `guiassert serve` for latency and a Nix-pinned binary for packaging
+  ([Computer-Use/GuiAssert-Substrate.md](Computer-Use/GuiAssert-Substrate.md)).
+  What remains open is the archive's own capture cost (below).
 - **Capture cost.** CPU, GPU, battery and disk per hour for the
   accessibility-first pipeline versus continuous video. To be measured before
   any default is chosen (milestone SDS14).
