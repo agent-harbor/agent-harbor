@@ -983,7 +983,8 @@ reach the state only through the SDK routes). The implementation is
   for as long as it takes. A merge is never dropped: the first failed attempt,
   and each later one whose reason differs, is logged on the session, and so
   is the merge that lands. A merge-back never copies: with no base (below)
-  every difference is a merge or a conflict.
+  it removes nothing, a file only one side has is carried to the other, and
+  a file both sides hold differently is a conflict.
 - **The base.** Each replica has a base: the content both sides agreed on at
   its last reconcile. It is kept on the task's executor, out of the
   session's reach, below `.ah/sync/replicas/<key>/` (`<key>` is the BLAKE3 of
@@ -1248,8 +1249,9 @@ in it, leaves the child unseeded (no `contextReconstruction`), as a local
 parent with no observed timeline does.
 
 A fork is the child's alone until the child's session row exists. When a later
-step of the branch fails before that (the placement, or the request being
-dropped), the server asks the executor to discard the fork
+step of the branch fails before that (the fork's own answer lost to a timeout
+or a dropped connection, the placement, or the request being dropped), the
+server asks the executor to discard the fork
 (`WorkspaceOp::ForkDiscard`: the AgentHarborFS branch registered for it, then
 its directory, without following a link), as a local branch removes its
 materialized copy; the parent's snapshot is kept. Once the row exists, the

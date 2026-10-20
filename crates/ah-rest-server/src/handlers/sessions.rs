@@ -4755,6 +4755,13 @@ async fn create_hosted_session_branch(
     let conversation: RecordedConversation = workspace
         .call_json(ah_executor_control_proto::WorkspaceOp::SessionConversation {})
         .await?;
+    // Until the child's row exists the fork is the child's alone, and is
+    // discarded on the executor when the branch fails (or the request is
+    // dropped) before that. Armed before the fork is asked for: a fork the
+    // executor made although its answer never arrived (a timeout, a dropped
+    // connection) is discarded too, and discarding one that was never made
+    // is no error.
+    let rollback = HostedForkRollback::new(tenant_ctx, &workspace, &child_session_id);
     let forked: MaterializedSnapshot = workspace
         .call_json(
             ah_executor_control_proto::WorkspaceOp::SnapshotMaterialize {
@@ -4766,10 +4773,6 @@ async fn create_hosted_session_branch(
             },
         )
         .await?;
-    // Until the child's row exists the fork is the child's alone, and is
-    // discarded on the executor when the branch fails (or the request is
-    // dropped) before that.
-    let rollback = HostedForkRollback::new(tenant_ctx, &workspace, &child_session_id);
     let executor_branch = forked.branch.ok_or_else(|| {
         ServerError::Internal(format!(
             "executor {} forked snapshot '{}' without a branch",
