@@ -17188,6 +17188,7 @@ mod tests {
 
     /// Verifies PTY backlog and live updates are recorded and broadcast to subscribers.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn pty_stream_backlog_and_live_updates_are_recorded() -> anyhow::Result<()> {
         use tokio::time::Duration;
 
@@ -17594,6 +17595,7 @@ mod tests {
 
     /// Verifies inject_bytes writes raw bytes without appending newline.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn inject_bytes_writes_raw_without_newline() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -17637,6 +17639,7 @@ mod tests {
 
     /// Verifies CommandTraceBridge is instantiated when command tracing is enabled.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn command_trace_bridge_starts_when_enabled() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -17872,6 +17875,7 @@ mod tests {
 
     /// Verifies ShimEventAdapter is created when command trace bridge starts.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn shim_event_adapter_is_created_with_bridge() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -18111,6 +18115,7 @@ mod tests {
 
     /// Verifies timeline is persisted to session store on cleanup.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn timeline_persisted_on_cleanup() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -18342,6 +18347,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn a_codex_executor_recording_carries_codex_and_its_version() -> anyhow::Result<()> {
         executor_recording_is_branchable_without_the_agent(
             AgentSoftware::Codex,
@@ -18356,6 +18362,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn a_claude_executor_recording_carries_claude_code_and_its_version() -> anyhow::Result<()>
     {
         executor_recording_is_branchable_without_the_agent(
@@ -18440,6 +18447,7 @@ mod tests {
     /// binary, and its recording carries that binary's version.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn a_launch_that_runs_its_agent_in_a_container_or_vm_records_no_version()
     -> anyhow::Result<()> {
         let socket_dir = tempfile::tempdir()?;
@@ -18597,12 +18605,14 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn stopping_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
         tearing_down_a_session_does_not_wait_for_its_version_probe(false).await
     }
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn cancelling_a_session_does_not_wait_for_its_version_probe() -> anyhow::Result<()> {
         tearing_down_a_session_does_not_wait_for_its_version_probe(true).await
     }
@@ -18636,6 +18646,7 @@ mod tests {
     /// Verifies FilteredSnapshotPolicy is instantiated when both command tracing
     /// and filtered snapshot policy are enabled.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn filtered_snapshot_policy_instantiated_when_enabled() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -18703,6 +18714,7 @@ mod tests {
 
     /// Verifies FilteredSnapshotPolicy is NOT instantiated when disabled.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn filtered_snapshot_policy_not_instantiated_when_disabled() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -18761,6 +18773,7 @@ mod tests {
 
     /// Verifies that adding expected events to the policy works correctly.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn add_expected_event_to_policy() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -18825,6 +18838,7 @@ mod tests {
 
     /// Verifies that check_filtered_snapshot returns correct decisions.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn check_filtered_snapshot_decision() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
@@ -18913,6 +18927,7 @@ mod tests {
 
     /// Verifies that observed events NOT in expected timeline don't trigger snapshots.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn spurious_events_filtered_out() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
