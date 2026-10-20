@@ -596,7 +596,7 @@ impl MaterializedBranchSnapshotProvider {
     }
 }
 
-fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
+pub(crate) fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
     match choice.agent.software {
         AgentSoftware::Claude => Some(CoreAgentType::ClaudeCode),
         AgentSoftware::Codex => Some(CoreAgentType::Codex),
@@ -614,9 +614,9 @@ fn native_fork_agent_type(choice: &AgentChoice) -> Option<CoreAgentType> {
 
 /// The native session the forker seeded for a branched session.
 #[derive(Debug)]
-struct SeededBranchSession {
+pub(crate) struct SeededBranchSession {
     /// The written session file.
-    session_file_path: PathBuf,
+    pub(crate) session_file_path: PathBuf,
     /// How the child's agent context is restored.
     restore_method: ah_core::RestoreMethod,
     /// The warning a replay fallback raises.
@@ -639,7 +639,7 @@ struct SeededBranchSession {
 /// that cannot resume, or one launched through an ACP adapter (whose launch
 /// has no native resume arguments), is launched fresh with the parent's user
 /// turns and then the injected message replayed as its prompt.
-async fn seed_native_session_for_branch(
+pub(crate) async fn seed_native_session_for_branch(
     parent: &InternalSession,
     child_agent: &AgentChoice,
     snapshot: &SnapshotMetadata,
@@ -717,9 +717,10 @@ async fn seed_native_session_for_branch(
 /// none, and the child's agent is not installed or does not report one:
 /// `ah_core::Error::AgentVersionUnknown`) is a predictable condition of this
 /// server, cleared by installing the agent, so it is a 503 that says so
-/// rather than an opaque internal error. The REST executor's own recordings
-/// carry no agent version, so on a server without the child's agent every
-/// Codex or Claude Code branch ends here.
+/// rather than an opaque internal error. The REST executor's recordings carry
+/// the version the launched agent reported, so a branch ends here only when
+/// that was unknown (an agent launched through an ACP command, or one that
+/// did not answer `--version`) and the child's agent is not installed.
 fn branch_seed_error(err: ah_core::ForkError) -> ServerError {
     match err {
         ah_core::ForkError::SessionWriter(ah_core::Error::AgentVersionUnknown { message }) => {
