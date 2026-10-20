@@ -210,6 +210,8 @@ sandbox-devices = { workspace = true }
 security-framework = "2.9"
 
 [target.'cfg(unix)'.dependencies]
+# The `auto_background` takeover transport (`command_trace_bridge::relay_takeover`).
+ah-command-relay = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

@@ -22,6 +22,9 @@ nix = { workspace = true, features = ["signal", "process"] }
 # Serialization
 serde.workspace = true
 serde_json.workspace = true
+# Guest artifact archives (`--collect-artifact`) are unpacked with
+# `Entry::unpack_in`, which refuses entries escaping the destination.
+tar.workspace = true
 
 # Temporary directories for test artifacts
 tempfile.workspace = true
@@ -35,6 +38,8 @@ tokio = { workspace = true, features = [
   "signal",
   "macros",
 ] }
+# Per-run safety nonce (`--safety-nonce`, safety-prompt test layer 1).
+uuid.workspace = true
 
 # Logging and tracing
 tracing.workspace = true
@@ -53,6 +58,8 @@ ah-domain-types.workspace = true
 ah-recorder.workspace = true
 ah-remote-exec.workspace = true
 ah-remote-session.workspace = true
+# The guest safety-marker constants must equal the ones the safety harness reads.
+ah-safety-harness.workspace = true
 assert_cmd = "2.0"
 # `tests/test_in_vm_cli.rs` hands the repository root to `bash` and `just`;
 # `dunce::canonicalize` keeps that root out of Windows `\\?\` verbatim form,

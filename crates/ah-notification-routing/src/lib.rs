@@ -31,6 +31,7 @@ pub mod agent_admission;
 pub mod agent_event;
 pub mod agent_event_pointer;
 pub mod agent_event_queue;
+pub mod agent_injection;
 pub mod agent_session_anti_halting;
 pub mod agent_session_inbound;
 pub mod agent_session_presence;
@@ -63,6 +64,10 @@ pub use agent_event_pointer::{
 pub use agent_event_queue::{
     AgentEventQueue, BatchClaim, ClaimOutcome, Drained, QueueError, RETRACTED_REPLACED,
     RETRACTION_SOURCE, ReaderPeek, Retraction, Supersession,
+};
+pub use agent_injection::{
+    InjectionClaim, InjectionClaimer, InjectionReader, InjectionRoute, PeekFailure, PeekedBatch,
+    SessionQueueError, SessionQueueLookup, open_session_queue,
 };
 pub use agent_session_anti_halting::{
     AntiHaltingChannel, EVIDENCE_SHOW_COMMAND, LadderOutcome, PROCESS_TIMEOUT, ReminderPublished,

@@ -331,46 +331,109 @@ fn resolve_services(raw: &str) -> Result<Vec<ChatService>> {
     Ok(services)
 }
 
-fn resolve_profiles(raw: &str) -> Result<Vec<(String, std::path::PathBuf)>> {
+/// A directory under the browser profiles base dir that `--browser-profile
+/// all` did not sweep, and why. Reported like the profiles `ah credentials
+/// push` skips, so a sweep never drops a directory without saying so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkippedProfileDir {
+    /// The directory name as found (lossily decoded when it is not UTF-8).
+    pub profile_name: String,
+    pub reason: String,
+}
+
+/// The profiles a `--browser-profile` selection resolved to.
+#[derive(Debug, Default)]
+struct ResolvedProfiles {
+    /// `(name, directory)` of each profile to sweep, `default` first.
+    profiles: Vec<(String, std::path::PathBuf)>,
+    /// Directories `all` found but cannot sweep. Always empty for an explicit
+    /// list of names, which fails on the first invalid one instead.
+    skipped: Vec<SkippedProfileDir>,
+}
+
+/// List the profile directories under `base_dir` for `--browser-profile all`.
+///
+/// Every subdirectory ends up in exactly one bucket: swept, when its name
+/// passes [`validate_profile_name`] (the grammar profile creation enforces),
+/// or skipped with the reason. A missing `base_dir` means no profiles.
+fn scan_profiles_dir(base_dir: &Path) -> Result<ResolvedProfiles> {
+    let mut resolved = ResolvedProfiles::default();
+    if !base_dir.exists() {
+        return Ok(resolved);
+    }
+    let entries = std::fs::read_dir(base_dir)
+        .with_context(|| format!("read browser profiles dir {}", base_dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.with_context(|| format!("read browser profiles dir {}", base_dir.display()))?;
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            resolved.skipped.push(SkippedProfileDir {
+                profile_name: file_name.to_string_lossy().into_owned(),
+                reason: "the directory name is not valid UTF-8".to_string(),
+            });
+            continue;
+        };
+        match validate_profile_name(name) {
+            Ok(()) => resolved.profiles.push((name.to_string(), path)),
+            Err(e) => resolved.skipped.push(SkippedProfileDir {
+                profile_name: name.to_string(),
+                reason: e.to_string(),
+            }),
+        }
+    }
+    resolved.profiles.sort_by(|a, b| {
+        if a.0 == "default" {
+            std::cmp::Ordering::Less
+        } else if b.0 == "default" {
+            std::cmp::Ordering::Greater
+        } else {
+            a.0.cmp(&b.0)
+        }
+    });
+    resolved.skipped.sort_by(|a, b| a.profile_name.cmp(&b.profile_name));
+    Ok(resolved)
+}
+
+fn resolve_profiles(raw: &str) -> Result<ResolvedProfiles> {
     let trimmed = raw.trim();
     if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
         let base_dir = resolve_base_dir()
             .map_err(|e| anyhow::anyhow!("Failed to resolve browser profiles base dir: {e}"))?;
-        let mut profiles: Vec<(String, std::path::PathBuf)> = Vec::new();
-        if base_dir.exists() {
-            for entry in std::fs::read_dir(&base_dir)? {
-                let entry = entry?;
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if validate_profile_name(name).is_ok() {
-                    profiles.push((name.to_string(), path));
-                }
-            }
-        }
-        profiles.sort_by(|a, b| {
-            if a.0 == "default" {
-                std::cmp::Ordering::Less
-            } else if b.0 == "default" {
-                std::cmp::Ordering::Greater
-            } else {
-                a.0.cmp(&b.0)
-            }
-        });
-        return Ok(profiles);
+        return scan_profiles_dir(&base_dir);
     }
 
-    let mut out = Vec::new();
+    let mut out = ResolvedProfiles::default();
     for part in trimmed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         let dir = resolve_profile_dir(Some(part))
             .map_err(|e| anyhow::anyhow!("Failed to resolve browser profile '{}': {e}", part))?;
-        out.push((part.to_string(), dir));
+        out.profiles.push((part.to_string(), dir));
     }
     Ok(out)
+}
+
+/// Fail a backfill that left profile directories unswept, naming each one and
+/// its reason, as `ah credentials push` does for the profiles it cannot push.
+/// The report has already been printed and every valid profile was swept; the
+/// non-zero exit tells scripts that the history of those directories is not
+/// in the store.
+fn ensure_no_skipped_profile_dirs(skipped: &[SkippedProfileDir]) -> Result<()> {
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> =
+        skipped.iter().map(|s| format!("{}: {}", s.profile_name, s.reason)).collect();
+    anyhow::bail!(
+        "{} browser profile director{} were not backfilled:\n  {}",
+        skipped.len(),
+        if skipped.len() == 1 { "y" } else { "ies" },
+        lines.join("\n  ")
+    )
 }
 
 /// Read the configured account email for `(profile_path, provider)` from
@@ -678,7 +741,18 @@ fn build_chat_turns(
 #[allow(clippy::disallowed_methods)]
 pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
     let services = resolve_services(&args.service)?;
-    let profiles = resolve_profiles(&args.browser_profile)?;
+    let ResolvedProfiles {
+        profiles,
+        skipped: skipped_profile_dirs,
+    } = resolve_profiles(&args.browser_profile)?;
+    if !args.json {
+        for skipped in &skipped_profile_dirs {
+            eprintln!(
+                "[chat-history] Skipping browser profile directory '{}': {}",
+                skipped.profile_name, skipped.reason
+            );
+        }
+    }
     let is_multi_sweep = services.len() > 1 || profiles.len() > 1;
 
     let store = EncryptedChatHistoryStore::open_default_daemon(history_key_source())
@@ -990,6 +1064,7 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
             "totalSynced": total_synced,
             "ftsSnapshotDocuments": fts_docs,
             "sweeps": reports,
+            "skippedProfiles": skipped_profile_dirs,
         });
         println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
@@ -999,7 +1074,7 @@ pub async fn execute_backfill(args: ChatHistoryBackfillArgs) -> Result<()> {
         );
     }
 
-    Ok(())
+    ensure_no_skipped_profile_dirs(&skipped_profile_dirs)
 }
 
 #[derive(Serialize)]
@@ -1617,5 +1692,59 @@ mod tests {
         assert_eq!(next_chunk_size(1000, 1200), None);
         assert_eq!(next_chunk_size(7, 0), Some(7));
         assert_eq!(next_chunk_size(0, 0), None);
+    }
+
+    /// `--browser-profile all` sweeps every valid directory and names every
+    /// other one with its reason; plain files are not profiles at all.
+    #[test]
+    fn scan_profiles_dir_reports_every_invalid_directory() {
+        let base = tempfile::tempdir().expect("tempdir");
+        for dir in ["work", "default", "alice@example.test", "Bad Name", "-dash"] {
+            std::fs::create_dir(base.path().join(dir)).expect("mkdir");
+        }
+        std::fs::write(base.path().join("notes.txt"), "not a profile").expect("write file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = std::ffi::OsStr::from_bytes(b"latin1-\xe9");
+            std::fs::create_dir(base.path().join(raw)).expect("mkdir non-utf8");
+        }
+
+        let resolved = scan_profiles_dir(base.path()).expect("scan");
+        let swept: Vec<&str> = resolved.profiles.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(swept, ["default", "alice@example.test", "work"]);
+
+        let mut expected = vec!["-dash", "Bad Name"];
+        if cfg!(unix) {
+            expected.push("latin1-\u{fffd}");
+        }
+        let skipped: Vec<&str> = resolved.skipped.iter().map(|s| s.profile_name.as_str()).collect();
+        assert_eq!(skipped, expected);
+        for skipped in &resolved.skipped {
+            if skipped.profile_name.starts_with("latin1-") {
+                assert_eq!(skipped.reason, "the directory name is not valid UTF-8");
+            } else {
+                assert!(
+                    skipped.reason.contains("invalid profile name"),
+                    "{skipped:?}"
+                );
+            }
+        }
+
+        let err = ensure_no_skipped_profile_dirs(&resolved.skipped).expect_err("must fail");
+        let headline = format!(
+            "{} browser profile directories were not backfilled",
+            expected.len()
+        );
+        assert!(err.to_string().contains(&headline), "{err}");
+        assert!(ensure_no_skipped_profile_dirs(&[]).is_ok());
+    }
+
+    /// A missing profiles dir is no profiles, not an error.
+    #[test]
+    fn scan_profiles_dir_without_base_dir_is_empty() {
+        let base = tempfile::tempdir().expect("tempdir");
+        let resolved = scan_profiles_dir(&base.path().join("absent")).expect("scan");
+        assert!(resolved.profiles.is_empty() && resolved.skipped.is_empty());
     }
 }

@@ -1,0 +1,17 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-safety-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Fail-closed defence layers for tests that drive destructive-shaped commands (specs/Agent-Safety-Prompts.md § Testing)"
+publish = false
+
+[dependencies]
+libc = { workspace = true }
+tempfile = { workspace = true }
+uuid = { workspace = true }

@@ -69,6 +69,21 @@ struct Args {
     #[arg(long)]
     blacklist: Vec<String>,
 
+    /// Bind SRC read-only over DEST inside the sandbox, like
+    /// `bwrap --ro-bind` (can be specified multiple times).
+    ///
+    /// DEST must already exist and be a canonical path (no symbolic link in
+    /// any component); SRC and DEST must both be files or both directories.
+    /// The bind is never writable, even when DEST lies inside `--rw-dir`, and
+    /// any failure to attach it aborts the launch.
+    #[arg(
+        long = "ro-bind",
+        num_args = 2,
+        value_names = ["SRC", "DEST"],
+        action = clap::ArgAction::Append
+    )]
+    ro_bind: Vec<String>,
+
     /// Enable seccomp dynamic filesystem access control
     #[arg(long)]
     seccomp: bool,
@@ -184,6 +199,12 @@ async fn main() -> anyhow::Result<()> {
     fs_config.static_mode = args.static_mode;
     fs_config.overlay_paths = args.overlay.clone();
     fs_config.blacklist_paths = args.blacklist.clone();
+    // clap guarantees `--ro-bind` always takes exactly two values.
+    fs_config.readonly_bind_mounts = args
+        .ro_bind
+        .chunks_exact(2)
+        .map(|pair| (pair[0].clone(), pair[1].clone()))
+        .collect();
 
     if args.cgroup_root.is_none()
         && (args.pids_max.is_some()

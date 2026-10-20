@@ -1549,6 +1549,25 @@ impl ProcessManager {
             prepared.syscall_filter = Some(Self::compile_syscall_filter()?);
         }
 
+        // A read-only bind is asked for to replace what the workload sees at a
+        // path (a recording stub over `/usr/bin/rm`, see
+        // specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
+        // namespace there is nowhere to attach it, and the workload would
+        // reach the real file instead: refuse the launch rather than run it
+        // with the protection silently absent.
+        if self
+            .filesystem_config
+            .as_ref()
+            .is_some_and(|fs| !fs.readonly_bind_mounts.is_empty())
+            && !self.namespace_config.as_ref().is_some_and(|c| c.mount_ns)
+        {
+            return Err(Error::Config(
+                "read-only bind mounts need a mount namespace to attach to; without one the \
+                 workload would see the original files"
+                    .to_string(),
+            ));
+        }
+
         // A pinned bind replaces how one configured bind of a directory onto
         // itself is made; anything else is a caller error, refused rather
         // than ignored (which would mount the path unverified).
@@ -3376,7 +3395,59 @@ impl ProcessManager {
             }
         }
 
+        self.setup_readonly_bind_mounts(fs_config)?;
+
         debug!("Filesystem bind mount setup complete");
+        Ok(())
+    }
+
+    /// Attach the configured read-only bind mounts
+    /// ([`sandbox_fs::FilesystemConfig::readonly_bind_mounts`]).
+    ///
+    /// Unlike the read-write binds above, every failure here aborts the
+    /// launch: a caller asks for a read-only bind to replace what the
+    /// workload sees at a path (a recording stub over `/usr/bin/rm`), and a
+    /// silently missing one would leave the real file in its place. The
+    /// target must already exist and be canonical, so nothing is created on
+    /// the host filesystem (this runs before the tree is sealed) and no
+    /// symbolic link redirects the mount onto another file.
+    fn setup_readonly_bind_mounts(&self, fs_config: &sandbox_fs::FilesystemConfig) -> Result<()> {
+        use std::path::Path;
+
+        for (source, target) in &fs_config.readonly_bind_mounts {
+            let source_path = Path::new(source);
+            let target_path = Path::new(target);
+            let fail = |why: String| {
+                Error::Execution(format!("read-only bind {source} -> {target}: {why}"))
+            };
+            if !sandbox_fs::policy::is_normalized_absolute(target_path)
+                || target_path == Path::new("/")
+            {
+                return Err(fail(
+                    "the target must be an absolute, normalized path other than /".to_string(),
+                ));
+            }
+            let source_meta = std::fs::metadata(source_path)
+                .map_err(|e| fail(format!("source not accessible: {e}")))?;
+            let target_meta = std::fs::metadata(target_path)
+                .map_err(|e| fail(format!("target not accessible: {e}")))?;
+            if source_meta.is_dir() != target_meta.is_dir() {
+                return Err(fail(
+                    "source and target must both be directories or both be files".to_string(),
+                ));
+            }
+            let canonical = std::fs::canonicalize(target_path)
+                .map_err(|e| fail(format!("cannot resolve the target: {e}")))?;
+            if canonical != target_path {
+                return Err(fail(format!(
+                    "the target is not canonical (it resolves to {})",
+                    canonical.display()
+                )));
+            }
+            sandbox_fs::mount_api::bind_readonly(source_path, target_path)
+                .map_err(|e| fail(e.to_string()))?;
+            info!("Created read-only bind mount: {} -> {}", source, target);
+        }
         Ok(())
     }
 
@@ -4086,6 +4157,7 @@ mod tests {
             session_state_dir: None,
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
+            readonly_bind_mounts: Vec::new(),
         };
         let refused = |manager: ProcessManager| matches!(manager.prepare_launch(), Err(Error::Config(m)) if m.contains("pinned bind"));
         assert!(refused(with_ns().with_pinned_bind(&pinned)));
@@ -4103,6 +4175,36 @@ mod tests {
             with_ns()
                 .with_filesystem_config(fs(vec![(path_str.clone(), path_str)]))
                 .with_pinned_bind(&pinned)
+                .prepare_launch()
+                .is_ok()
+        );
+    }
+
+    /// A read-only bind is a guarantee about what the workload sees at a path
+    /// (specs/Agent-Safety-Prompts.md § Testing, layer 4). Without a mount
+    /// namespace it cannot be attached at all, so the launch is refused before
+    /// forking instead of running with the original file still in place.
+    #[test]
+    fn readonly_binds_need_a_mount_namespace() {
+        let fs = sandbox_fs::FilesystemConfig {
+            readonly_bind_mounts: vec![("/stub".to_string(), "/usr/bin/rm".to_string())],
+            ..sandbox_fs::FilesystemConfig::default()
+        };
+        let without_ns = ProcessManager::new().with_filesystem_config(fs.clone());
+        assert!(
+            matches!(without_ns.prepare_launch(), Err(Error::Config(m)) if m.contains("read-only bind mounts need a mount namespace")),
+            "a read-only bind without a mount namespace was accepted"
+        );
+        // The same configuration with a mount namespace passes validation
+        // (the bind itself is attached and checked later, in the child).
+        assert!(
+            ProcessManager::new()
+                .with_namespace_config(NamespaceConfig {
+                    user_ns: true,
+                    mount_ns: true,
+                    ..NamespaceConfig::default()
+                })
+                .with_filesystem_config(fs)
                 .prepare_launch()
                 .is_ok()
         );

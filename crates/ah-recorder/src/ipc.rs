@@ -30,6 +30,9 @@ use tracing::{debug, error, info};
 #[cfg(unix)]
 static IPC_SOCKET_BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
 
+/// The largest request the IPC server reads.
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
+
 /// IPC request messages (SSZ union enum)
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 #[ssz(enum_behaviour = "union")]
@@ -42,6 +45,11 @@ pub enum Request {
     SnapshotWithToolUseId(SnapshotWithToolUseIdPayload),
     /// Explicit native hook boundary: true = turn ended, false = prompt resumed.
     Activity(bool),
+    /// The TUI-injection decision of the launch this recorder wraps (Agent
+    /// Notification Channel M6): one serialized
+    /// `ah_domain_types::tui_inject::TuiInjectDecision`. The recorder accepts
+    /// one per recording.
+    TuiInjection(Vec<u8>),
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -146,6 +154,12 @@ pub enum IpcCommand {
     /// Forward a native hook boundary to the recorder's lifecycle stream.
     Activity {
         awaiting_input: bool,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// The launch's TUI-injection decision, still serialized; the recorder
+    /// validates it.
+    TuiInjection {
+        decision: Vec<u8>,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -329,6 +343,15 @@ async fn handle_connection(
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let request_len = u32::from_le_bytes(len_buf) as usize;
+    // Every request is small (a snapshot label, a hook boundary, a decision of
+    // at most a few KiB). The peer may be the recorded agent, so a length it
+    // announces is not trusted with an allocation of that size.
+    if request_len > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("IPC request of {request_len} bytes exceeds {MAX_REQUEST_BYTES}"),
+        ));
+    }
 
     // Read raw SSZ request bytes
     let mut request_bytes = vec![0u8; request_len];
@@ -358,6 +381,10 @@ async fn handle_connection(
         },
         Request::Activity(awaiting_input) => IpcCommand::Activity {
             awaiting_input,
+            response_tx,
+        },
+        Request::TuiInjection(decision) => IpcCommand::TuiInjection {
+            decision,
             response_tx,
         },
     };
@@ -401,6 +428,12 @@ impl IpcClient {
     /// Send a native turn-boundary hook without creating a filesystem snapshot.
     pub async fn notify_activity(&self, awaiting_input: bool) -> io::Result<Response> {
         self.send_request(Request::Activity(awaiting_input)).await
+    }
+
+    /// Hand the recorder the launch's TUI-injection decision (a serialized
+    /// `ah_domain_types::tui_inject::TuiInjectDecision`).
+    pub async fn notify_tui_injection(&self, decision: Vec<u8>) -> io::Result<Response> {
+        self.send_request(Request::TuiInjection(decision)).await
     }
 
     async fn send_request(&self, request: Request) -> io::Result<Response> {

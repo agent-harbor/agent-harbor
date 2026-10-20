@@ -2,11 +2,11 @@
 
 * Document
 :PROPERTIES:
-:status: planned
-:last_updated: 2026-10-18
-:current_milestone: HBR1
-:executive_summary: Make chat-history backfill complete and honest on any enrolled device: accept every managed profile name, report signed-out and stale sessions instead of empty successes, pace provider reads to stay under rate limits and resume, never let a degraded scrape pass as a capture, and move the resulting history to the device where it is browsed with a sealed export and import.
-:next_steps: Execute HBR1 through HBR4 in order, then the end-to-end run HBR5.
+:status: in_progress
+:last_updated: 2026-10-19
+:current_milestone: HBR2
+:executive_summary: HBR1 done: email-named profiles work end to end, and credentials push and the backfill's =all= sweep name every profile they skip and fail. Next: report signed-out and stale sessions instead of empty successes, pace and resume provider reads, never pass a degraded scrape as a capture, and move history between devices with a sealed export and import.
+:next_steps: Execute HBR2 (signed-out and stale sessions), then HBR3 and HBR4, then the end-to-end run HBR5.
 :END:
 
 * Introduction
@@ -39,25 +39,69 @@ operator's step.
 
 ** HBR1: Every managed profile name works end to end
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :complexity: low
 :END:
 
 *** Deliverables
 
-- [ ] =ah browser-profiles import-cookies=, backfill and every other profile-taking command accept the same name grammar as profile creation, including names derived from email addresses.
-- [ ] =reconcile_browser_profiles_into_vault= reports every profile it cannot push (name and reason) instead of skipping it, and =ah credentials push= exits non-zero when any profile was skipped.
+- [x] =ah browser-profiles import-cookies=, backfill and every other profile-taking command accept the same name grammar as profile creation, including names derived from email addresses.
+- [x] =reconcile_browser_profiles_into_vault= reports every profile it cannot push (name and reason) instead of skipping it, and =ah credentials push= exits non-zero when any profile was skipped.
+- [x] =ah chat-history backfill --browser-profile all= reports every profile directory whose name it rejects (name and reason) instead of ignoring it, and exits non-zero once the valid profiles have been swept.
 
 *** Verification
 
 - test_name: browser_profile_email_names_accepted_everywhere
+  file: crates/ah-cli/tests/browser_profile_email_names_e2e.rs
   description: A profile named like an email address can be created, imported into, pushed to a test vault, pulled on a second test device, and backfilled.
-  status: pending
+  status: passing 2026-10-18
+  vacuity_guard: Asserts the import wrote the session cookie, the push uploaded the profile's object id, device B holds the exact cookie value and lists ChatGPT as signed in, and the backfill stored the conversation under the email name (the stand-in automation host exits unless profilePath names the email-named directory).
+  falsifying_mutation: Looking up an unchanged object's profile directory by the id's spelling (the pre-HBR1 pull code) re-materializes the stale vault copy over device B's refreshed session, failing the re-pull assertion (verified 2026-10-18).
+  allowed_mocks: The vault relay (the real blind store is in the commercial platform workspace) and the Electron automation host (real provider accounts are unreachable from tests); both speak the production wire protocols. Header comment of the test file.
 - test_name: credentials_push_reports_skipped_profiles
+  file: crates/ah-cli/tests/browser_profile_email_names_e2e.rs
   description: A profile that cannot be reconciled is named in the output, and the command exits non-zero.
-  status: pending
-  falsifying_mutation: Restoring the silent continue makes the command exit zero.
+  status: passing 2026-10-18
+  falsifying_mutation: Restoring the silent continue makes the command exit zero. Verified 2026-10-18: with the reconcile loop's skip arm turned back into a silent continue, the push exits 0 and the test fails.
+  negative_control: A push with a healthy profile and a profile with no cookies exits 0; the empty profile is only a "nothing to push" warning.
+  allowed_mocks: The vault relay, as above.
+- test_name: backfill_all_reports_invalid_profile_dirs
+  file: crates/ah-cli/tests/browser_profile_email_names_e2e.rs
+  description: With two valid profiles and two directories whose names the grammar rejects, =--browser-profile all= sweeps the valid two, names both rejected directories with their reasons (=skippedProfiles= in JSON, stderr in text mode), and exits non-zero.
+  status: passing 2026-10-18
+  vacuity_guard: Asserts both valid profiles were swept, the exact list of skipped names, a reason naming each, and the stderr headline.
+  negative_control: The same sweep with only valid directories exits 0 with an empty =skippedProfiles=.
+  falsifying_mutation: Turning the scan's invalid-name arm back into a silent skip fails this test and =scan_profiles_dir_reports_every_invalid_directory= (verified 2026-10-18).
+  allowed_mocks: None. Neither valid profile holds ChatGPT cookies, so the multi-profile sweep settles both without starting the automation host.
+- test_name: scan_profiles_dir_reports_every_invalid_directory
+  file: crates/ah-cli/src/chat_history_cmd.rs
+  description: The directory scan puts every subdirectory in exactly one bucket (swept, or skipped with its reason), including a non-UTF-8 name, and ignores plain files.
+  status: passing 2026-10-18
+
+*** Implementation Details
+
+- The creation grammar has one owner: =PROFILE_NAME_PATTERN= (now public) and =validate_profile_name= in =crates/agent-browser-profiles=. Every Rust command that takes a profile name already validated through it (directly or via =resolve_profile_dir=); the pattern accepting =@= and =.= landed in 7a7413c3ea, so =create=, =import-cookies=, =copy-cookies=, =login=, =ah browser=, =ah ask=, =ah chat-history backfill= and =credentials reauth|verify|refresh= all accept email names. The two TypeScript copies (=electron-app/src/main/automation-rpc.ts=, which re-checks the backfill's =profilePath=, and =scripts/agent-browser-profiles.ts=) are kept identical by =typescript_profile_name_checks_match_the_rust_grammar=. The =ah ask= error message and the specs (=Agent-Browser-Profiles.md=, =CLI/browser.md=) described the old grammar and were corrected.
+- Remaining email-name defect fixed: on pull, =sync.rs= recovered an unchanged browser-profile object's directory from the sanitized object id (=@= becomes =_=), so for an email-named profile it never found the directory and re-materialized the vault copy over a session refreshed on that device at every pull. =vault_bridge::browser_profile_missing_locally= now reads the name from the sealed envelope.
+- =reconcile_browser_profiles_into_vault= puts every managed profile in exactly one bucket: sealed, unchanged, a "nothing to push" warning (no cookie database or an empty one), or skipped with =<name>/browser-profile: <reason>=. Skip reasons: unreadable or invalid metadata, =metadata.json= naming another profile than its directory, an unreadable cookie database, a vault object id already claimed by another profile name (ids map =@= and =_= alike), an existing object this device cannot open, a sealing failure. =from_profile_dir= returns a typed =BrowserProfilePayloadError= so the no-cookies case can be told apart.
+- =ah credentials push= / =sync= (push direction): a failure to resolve or list the profiles directory, previously ignored, is now a skip; the objects that could be sealed are still uploaded, the report is printed, then the command fails naming each skipped profile. Specified in =specs/CLI/credentials.md=.
+- The in-process vault relay of =vault_sync_e2e.rs= moved to =crates/ah-cli/tests/common/mock_vault_relay.rs= so both suites share it; =vault_sync_e2e.rs= now also pins =AGENT_BROWSER_PROFILES_DIR= so a push never reads the runner's own profiles.
+- =ah chat-history backfill --browser-profile all=: =scan_profiles_dir= (=chat_history_cmd.rs=) returns the profiles to sweep and a =SkippedProfileDir= (name, reason) for every directory whose name fails =validate_profile_name= or is not UTF-8. Each one is printed on stderr as the run starts and listed under =skippedProfiles= in =--json= output. After the sweep and the report, =ensure_no_skipped_profile_dirs= fails the command and names each one, as =credentials push= does. Specified in =specs/Encrypted-Chat-History-Database.md= §6.4 and =specs/Agent-Browsers/Agent-Browser-Profiles.md=.
+- Real-host check (gpu-server-002, 2026-10-18): the installed =ah= skipped all 23 =acct_*_browser-profile= objects as "not a registry credential envelope" only because it is a stale build. The dotfiles flake pins agent-harbor at 16026c935b, which does not contain abb357f3e8 (browser-profile sync), and the binary holds none of that commit's strings. A build of this tree, pulling from the real vault into a scratch =AH_HOME= and profiles dir, materialized all 23 profiles (each with =metadata.json= and a non-empty cookie database), =ah browser-profiles list= showed all 23, and a second pull left them unchanged. The same result held after first running the stale binary's pull, which is the state the host is in. The vault's profile names contain no =@=, so the pre-HBR1 pull lookup would also have found them. No code defect was involved. The host needs a dotfiles flake bump to an agent-harbor revision containing abb357f3e8.
+
+*** Key Source Files
+
+- crates/agent-browser-profiles/src/lib.rs - =PROFILE_NAME_PATTERN= / =validate_profile_name=, the single owner of the name grammar, and the TypeScript drift guard
+- crates/ah-cli/src/credentials/vault_bridge.rs - =reconcile_browser_profiles_into_vault= per-profile outcomes, =browser_profile_missing_locally=
+- crates/ah-cli/src/credentials/sync.rs - skipped profiles fail the push; pull-side profile lookup
+- crates/ah-cli/tests/browser_profile_email_names_e2e.rs - the three HBR1 end-to-end verification tests
+- crates/ah-cli/tests/common/mock_vault_relay.rs - shared vault relay stand-in
+- crates/ah-cli/src/chat_history_cmd.rs - =scan_profiles_dir= / =ensure_no_skipped_profile_dirs=: the backfill's =all= sweep reports rejected directories
+
+*** Gates
+
+Run 2026-10-19 on edc404951b with the HBR1 change set: =cargo clippy -D warnings= for =agent-browser-profiles= (all targets) and =ah-cli= (lib, bins, both HBR1 suites), =cargo fmt --check=, and =prek run --files= over every changed and untracked file all pass. =just test-rust-package-focused= passes for all of =agent-browser-profiles= and for =ah-cli='s =browser_profile_email_names_e2e=, =vault_sync_e2e= and the =scan_profiles_dir= unit tests. Not part of this change and failing on =origin/agents= without it: clippy on =tests/enabled_practices_ep1.rs=, and the =ah-cli= tests =test_list_models_for_grok=, =test_codex_stored_account_api_key_preserves_auth_mode_and_explicit_precedence=, =test_the_review_registrar_delegates_to_the_shared_spawn_path=, =integration_test_dirty_starting_point_preserves_staged_changes= and =production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=.
+
 
 ** HBR2: Signed-out and stale sessions are reported, not empty
 :PROPERTIES:

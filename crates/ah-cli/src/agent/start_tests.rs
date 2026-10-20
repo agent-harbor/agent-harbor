@@ -12626,3 +12626,419 @@ fn test_attach_flag_rules_are_enforced() {
     AgentStartArgs::validate_attach_flags(true, None, true).expect("--attach with a server");
     AgentStartArgs::validate_attach_flags(false, None, false).expect("neither flag");
 }
+
+/// A shared-scope credential must not be displaced by a fresher host file.
+///
+/// `CredentialKind::LongLivedIssuedToken` is a `claude setup-token` and its
+/// peers: minted once, reused for months, and documented as "exempt from
+/// per-executor lineage and refresh orchestration; shareable until expiry".
+/// The host's own `~/.claude/.credentials.json` is normally a
+/// `RotatingToken`, which the same enum documents as "must never be shared
+/// live: each executor owns its own lineage".
+///
+/// Before this guard existed, `read_external_host_credentials_if_fresher`
+/// compared only FRESHNESS, so the rotating host credential won whenever it
+/// had been refreshed more recently — which is always, because refreshing is
+/// what rotating tokens do. The imported token was then projected into every
+/// AH-managed home, so one agent's refresh invalidated the token every other
+/// agent was holding. Measured on this workstation: eleven concurrent Claude
+/// Code processes resolved to one credentials file (inode 19028914), and that
+/// file rotated roughly every five minutes.
+///
+/// `an_unclassified_account_still_imports_a_fresher_host_credential` below is
+/// this test's POSITIVE CONTROL: it uses the same fixture and only drops the
+/// recorded kind, and it must IMPORT. Without it, this test would pass if the
+/// fixture failed any of the four earlier filters (shape compatibility,
+/// account attribution, freshness, or byte-equality) and would prove nothing.
+#[tokio::test]
+#[serial_test::serial(review_credential_env)]
+async fn a_setup_token_account_ignores_a_fresher_host_credential() {
+    let fixture = host_credential_precedence_fixture("setup-token-account").await;
+    let account = fixture
+        .account
+        .clone()
+        .with_credential_kind(ah_credentials::kind::CredentialKind::LongLivedIssuedToken);
+
+    let imported = fixture
+        .args
+        .read_external_host_credentials_if_fresher(&fixture.config, &account, &fixture.current)
+        .await
+        .expect("host credential probe must not error");
+
+    assert!(
+        imported.is_none(),
+        "a long-lived issued token must stay authoritative over a fresher host \
+         rotating credential, but the host file was imported: {:?}",
+        imported.map(|material| material.credential_path)
+    );
+}
+
+/// The positive control for the test above, and the compatibility guarantee.
+///
+/// An account with NO recorded `credential_kind` keeps the previous
+/// freshness-only behaviour: the guard must not silently suppress an import
+/// the operator may still depend on. This also proves the fixture can reach
+/// the import at all, so the sibling test's `is_none()` is attributable to
+/// the recorded kind rather than to a fixture that never qualified.
+#[tokio::test]
+#[serial_test::serial(review_credential_env)]
+async fn an_unclassified_account_still_imports_a_fresher_host_credential() {
+    let fixture = host_credential_precedence_fixture("unclassified-account").await;
+    assert!(
+        fixture.account.credential_kind.is_none(),
+        "the control's account must carry no recorded kind"
+    );
+
+    let imported = fixture
+        .args
+        .read_external_host_credentials_if_fresher(
+            &fixture.config,
+            &fixture.account,
+            &fixture.current,
+        )
+        .await
+        .expect("host credential probe must not error");
+
+    let imported = imported.expect(
+        "an unclassified account must still import a fresher host credential; if this is None \
+         the fixture never qualified and the sibling test proves nothing",
+    );
+    assert_eq!(
+        imported.credentials["claudeAiOauth"]["accessToken"],
+        serde_json::json!("host-rotating-marker"),
+        "the imported credential must be the host file's"
+    );
+}
+
+struct HostCredentialPrecedenceFixture {
+    args: AgentStartArgs,
+    config: ah_credentials::CredentialsConfig,
+    account: ah_credentials::Account,
+    current: StoredAccountCredentialMaterial,
+    _real_home: tempfile::TempDir,
+    _config_root: tempfile::TempDir,
+    _no_storage_override: EnvVarGuard,
+    _test_home: EnvVarGuard,
+}
+
+/// One registry account plus a host credential that is newer by the field the
+/// code actually compares.
+///
+/// Freshness is expressed through `claudeAiOauth.expiresAt`, which
+/// `credential_logical_freshness` consults BEFORE falling back to file mtime,
+/// so the ordering is deterministic rather than a race between two writes.
+///
+/// `_AH_INTERNAL_CREDENTIALS_STORAGE_PATH` is REMOVED rather than set empty:
+/// the early-out tests `var_os(..).is_some()`, so an empty value would
+/// short-circuit before the credential-kind guard and make every test here
+/// vacuous.
+async fn host_credential_precedence_fixture(name: &str) -> HostCredentialPrecedenceFixture {
+    let real_home = tempfile::tempdir().expect("fake real home");
+    let host_claude = real_home.path().join(".claude");
+    std::fs::create_dir_all(&host_claude).expect("host .claude dir");
+    std::fs::write(
+        host_claude.join(".credentials.json"),
+        br#"{"claudeAiOauth":{"accessToken":"host-rotating-marker","refreshToken":"host-refresh","expiresAt":9000000000000}}"#,
+    )
+    .expect("write host credential");
+
+    let config_root = tempfile::tempdir().expect("config root");
+    let config = ah_credentials::CredentialsConfig::default()
+        .with_base_config_dir(config_root.path().to_path_buf());
+
+    let account = ah_credentials::Account::new(name.to_string(), AgentSoftware::Claude);
+    let mut registry = ah_credentials::types::AccountRegistry::new();
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("save registry");
+    ah_credentials::storage::write_credential_file(
+        &config,
+        &account.name,
+        &account.agent,
+        account.encrypted,
+        br#"{"claudeAiOauth":{"accessToken":"vault-setup-token","expiresAt":1000000000000}}"#,
+    )
+    .await
+    .expect("write registry credential");
+
+    let current = StoredAccountCredentialMaterial {
+        credentials: serde_json::json!({
+            "claudeAiOauth": {"accessToken": "vault-setup-token", "expiresAt": 1000000000000i64}
+        }),
+        origin: StoredAccountCredentialOrigin::Registry,
+        credential_path: ah_credentials::storage::credential_file_path(
+            &config,
+            &account.name,
+            &account.agent,
+            account.encrypted,
+        )
+        .expect("registry credential path"),
+    };
+
+    let no_storage_override = EnvVarGuard::remove(CREDENTIALS_STORAGE_OVERRIDE_ENV);
+    let test_home = EnvVarGuard::set_path(ah_core::user_home::AH_TEST_HOME_ENV, real_home.path());
+
+    let mut args = vm_orch_test_args("local", "auto", "auto");
+    args.account = Some(account.name.clone());
+    args.non_interactive = true;
+
+    HostCredentialPrecedenceFixture {
+        args,
+        config,
+        account,
+        current,
+        _real_home: real_home,
+        _config_root: config_root,
+        _no_storage_override: no_storage_override,
+        _test_home: test_home,
+    }
+}
+
+/// Agent Notification Channel M6: `tui_inject_for_launch` arms TUI injection
+/// only for a session whose traffic passes no proxy and that no native tier
+/// reaches — Claude Code 2.1.272 next-turn, Codex 0.154.0 (its hook
+/// unverified) steering — and declines, with a reason, a proxied session, a
+/// verified hook (Codex 0.162.1), a non-interactive launch, an unverified or
+/// unreported version and an agent with no TUI row (which is not probed). A
+/// decline is still a decision for the session, so the recorder never takes
+/// one from the agent; only a launch without a session binding has none.
+#[tokio::test]
+async fn the_tui_injection_decision_serves_only_sessions_nothing_else_reaches() {
+    use ah_domain_types::tui_inject::InjectionBoundary;
+    let binding = notification_hook_binding(
+        Some("ses_m6"),
+        Ok(PathBuf::from("/var/lib/ah/daemon.sqlite")),
+        "org_a",
+    )
+    .expect("bindable");
+    let binding = &binding;
+    async fn decide(
+        agent: AgentSoftware,
+        probe: &VersionProbeAgent,
+        binding: &ah_agents::notification_capability::HookBinding,
+        proxied: bool,
+        interactive: bool,
+    ) -> ah_domain_types::tui_inject::TuiInjectDecision {
+        tui_inject_for_launch(
+            agent,
+            probe,
+            Some(binding),
+            proxied,
+            interactive,
+            true,
+            None,
+        )
+        .await
+        .expect("a launch with a session binding always gets a decision")
+    }
+
+    let claude = VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272"));
+    let decision = decide(AgentSoftware::Claude, &claude, binding, false, true).await;
+    assert_eq!(decision.boundary, Some(InjectionBoundary::NextTurn));
+    assert_eq!(decision.session_id, "ses_m6");
+    assert_eq!(decision.agent, "claude_code");
+    assert_eq!(decision.agent_version.as_deref(), Some("2.1.272"));
+    assert_eq!(decision.validate(), Ok(()));
+
+    let codex = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.154.0"));
+    assert_eq!(
+        decide(AgentSoftware::Codex, &codex, binding, false, true).await.boundary,
+        Some(InjectionBoundary::MidTurnSteer),
+        "Codex outside its hook range steers"
+    );
+
+    for (label, agent, probe, proxied, interactive) in [
+        (
+            "proxied",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272")),
+            true,
+            true,
+        ),
+        (
+            "hooked",
+            AgentSoftware::Codex,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1")),
+            false,
+            true,
+        ),
+        (
+            "non-interactive",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.272")),
+            false,
+            false,
+        ),
+        (
+            "unverified",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Reports("2.1.139")),
+            false,
+            true,
+        ),
+        (
+            "unreported",
+            AgentSoftware::Claude,
+            VersionProbeAgent::new(VersionProbeBehaviour::Fails),
+            false,
+            true,
+        ),
+    ] {
+        let decision = decide(agent, &probe, binding, proxied, interactive).await;
+        assert_eq!(decision.boundary, None, "{label}: declined");
+        assert!(
+            decision.reason.as_deref().is_some_and(|reason| !reason.is_empty()),
+            "{label}: the decline says why"
+        );
+    }
+
+    let amp = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.0.1792022479"));
+    assert_eq!(
+        decide(AgentSoftware::Amp, &amp, binding, false, true).await.boundary,
+        None
+    );
+    assert_eq!(amp.probes(), 0, "an agent with no TUI row is not probed");
+
+    // A hook-signalled agent (Goose 1.50.1) is armed only in a managed home:
+    // its turn hooks are never written into the operator's own.
+    let goose = VersionProbeAgent::new(VersionProbeBehaviour::Reports("1.50.1"));
+    assert_eq!(
+        decide(AgentSoftware::Goose, &goose, binding, false, true).await.boundary,
+        Some(InjectionBoundary::NextTurn)
+    );
+    let host_home = tui_inject_for_launch(
+        AgentSoftware::Goose,
+        &goose,
+        Some(binding),
+        false,
+        true,
+        false,
+        None,
+    )
+    .await
+    .expect("a decision");
+    assert_eq!(
+        host_home.boundary, None,
+        "no hooks on the operator's home, no injection"
+    );
+    assert!(
+        host_home
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("managed home"))
+    );
+    let claude_host_home = tui_inject_for_launch(
+        AgentSoftware::Claude,
+        &claude,
+        Some(binding),
+        false,
+        true,
+        false,
+        None,
+    )
+    .await
+    .expect("a decision");
+    assert_eq!(
+        claude_host_home.boundary,
+        Some(InjectionBoundary::NextTurn),
+        "Claude Code's hooks reach its process through --settings on any home"
+    );
+
+    let reused = VersionProbeAgent::new(VersionProbeBehaviour::Reports("0.162.1"));
+    assert_eq!(
+        tui_inject_for_launch(
+            AgentSoftware::Codex,
+            &reused,
+            Some(binding),
+            false,
+            true,
+            true,
+            Some(Some("0.154.0".to_string()))
+        )
+        .await
+        .expect("a decision")
+        .boundary,
+        Some(InjectionBoundary::MidTurnSteer),
+        "an already-probed version decides the tier"
+    );
+    assert_eq!(reused.probes(), 0, "and is not probed again");
+
+    assert!(
+        tui_inject_for_launch(
+            AgentSoftware::Claude,
+            &claude,
+            None,
+            false,
+            true,
+            true,
+            None
+        )
+        .await
+        .is_none(),
+        "without a session binding there is no session to decide for"
+    );
+}
+
+/// The decision reaches the recorder over its IPC socket: a real
+/// `ah_recorder::ipc::IpcServer` receives exactly the serialized decision,
+/// and `send_tui_inject_decision` reports the recorder's answer; with no
+/// recorder socket nothing is sent.
+#[tokio::test]
+async fn the_tui_injection_decision_is_handed_to_the_recorder_over_its_ipc_socket() {
+    use ah_domain_types::tui_inject::{DECISION_PROTOCOL, InjectionBoundary, TuiInjectDecision};
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let socket = scratch.path().join("recorder.sock");
+    let (_server, mut commands) = ah_recorder::ipc::IpcServer::start(
+        ah_recorder::ipc::IpcServerConfig {
+            socket_path: socket.clone(),
+        },
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    )
+    .await
+    .expect("start the recorder IPC server");
+    let decision = TuiInjectDecision {
+        protocol: DECISION_PROTOCOL,
+        session_id: "ses_m6".into(),
+        agent: "claude_code".into(),
+        agent_version: Some("2.1.272".into()),
+        boundary: Some(InjectionBoundary::NextTurn),
+        reason: None,
+    };
+    let recorder = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for answer in [true, false] {
+            match commands.recv().await {
+                Some(ah_recorder::ipc::IpcCommand::TuiInjection {
+                    decision,
+                    response_tx,
+                }) => {
+                    seen.push(decision);
+                    let _ = response_tx.send(if answer {
+                        ah_recorder::ipc::Response::success(0, 0, 0)
+                    } else {
+                        ah_recorder::ipc::Response::error("already decided".into())
+                    });
+                }
+                other => panic!("expected a TUI injection decision, got {other:?}"),
+            }
+        }
+        seen
+    });
+    assert!(send_tui_inject_decision(&decision, Some(socket.clone())).await);
+    assert!(
+        !send_tui_inject_decision(&decision, Some(socket.clone())).await,
+        "a refusal is reported"
+    );
+    let seen = recorder.await.expect("join");
+    assert_eq!(
+        seen.iter()
+            .map(|bytes| TuiInjectDecision::from_bytes(bytes).expect("a decision"))
+            .collect::<Vec<_>>(),
+        vec![decision.clone(), decision.clone()]
+    );
+    assert!(
+        !send_tui_inject_decision(&decision, None).await,
+        "with no recorder nothing is sent"
+    );
+}

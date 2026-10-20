@@ -166,10 +166,20 @@ async fn test_unverified_agent_version_degrades_rather_than_assuming() {
                 NotificationTier::ProxyInject,
                 "a proxied session falls back to proxy-inject"
             );
+            // Unproxied, the fallback is TUI injection where the agent's TUI
+            // contract is verified for that version (M6: Codex 0.162.0 steers
+            // into a running turn; Gemini CLI 0.63.99 is typed into at its next
+            // prompt), and human sinks only otherwise.
+            let tui_fallback = match (key, version.as_deref()) {
+                ("codex", Some("0.162.0")) => Some(NotificationTier::InjectMidTurn),
+                ("gemini", Some("0.63.99")) => Some(NotificationTier::InjectNextTurn),
+                _ => None,
+            };
             assert_eq!(
                 degraded.delivery_tier(false),
-                NotificationTier::None,
-                "an unproxied session falls back to human sinks only"
+                tui_fallback.unwrap_or(NotificationTier::None),
+                "{key} {version:?}: an unproxied session falls back to TUI injection where its \
+                 TUI contract is verified, and to human sinks only otherwise"
             );
         }
     }

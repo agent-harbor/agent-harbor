@@ -45,7 +45,18 @@ pub const DEFAULT_PROFILE_NAME: &str = "default";
 /// Metadata file name stored inside each profile directory.
 pub const METADATA_FILE_NAME: &str = "metadata.json";
 
-const PROFILE_NAME_PATTERN: &str = r"^[a-z0-9][a-z0-9-_@.]{0,62}$";
+/// The grammar every Agent Harbor browser profile name follows: a lowercase
+/// slug of 1-63 characters that may contain `@` and `.`, so a profile can be
+/// named after the account's email address (`alice.example@example.test`).
+/// [`validate_profile_name`] additionally rejects `..`, so a name is always a
+/// single, non-traversing path component.
+///
+/// This is the single source of truth for the grammar. `ah browser-profiles
+/// create` and every command that takes a profile name validate through
+/// [`validate_profile_name`] (directly or via [`resolve_profile_dir`]); the
+/// Electron automation host re-checks the profile directory it is handed with
+/// the same literal, which a test in this crate keeps identical.
+pub const PROFILE_NAME_PATTERN: &str = r"^[a-z0-9][a-z0-9-_@.]{0,62}$";
 
 #[derive(Debug, Error)]
 /// Errors that can occur while resolving or loading agent browser profiles.
@@ -801,6 +812,32 @@ mod tests {
         assert!(validate_profile_name("UPPER").is_err());
         assert!(validate_profile_name("has space").is_err());
         assert!(validate_profile_name("a..b").is_err());
+    }
+
+    /// The TypeScript code that re-checks profile names must use exactly the
+    /// grammar of [`PROFILE_NAME_PATTERN`]: when the Electron host's copy drifts,
+    /// `ah chat-history backfill` and `ah ask` reject profiles that `ah
+    /// browser-profiles create` accepted.
+    #[test]
+    fn typescript_profile_name_checks_match_the_rust_grammar() {
+        let _log_path = write_log("typescript_profile_name_checks_match_the_rust_grammar");
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let literal = format!("/{PROFILE_NAME_PATTERN}/");
+        for relative in [
+            "electron-app/src/main/automation-rpc.ts",
+            "scripts/agent-browser-profiles.ts",
+        ] {
+            let source = fs::read_to_string(repo_root.join(relative))
+                .unwrap_or_else(|e| panic!("read {relative}: {e}"));
+            assert!(
+                source.contains(&literal),
+                "{relative} must check profile names with {literal}"
+            );
+            assert!(
+                source.contains(".includes('..')"),
+                "{relative} must also reject '..' in profile names"
+            );
+        }
     }
 
     /// Verifies that AH_DEFAULT_PROFILE env var overrides default profile name.

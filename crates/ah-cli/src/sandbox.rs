@@ -2015,6 +2015,7 @@ impl SandboxRunArgs {
                 key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_PROXY_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_MONITOR_SOCKET
+                    && key != crate::notification_drain::ENV_NOTIFICATION_TUI_DRAIN_SOCKET
                     && key != crate::notification_drain::ENV_NOTIFICATION_DRAIN_SESSION_ID
                     && key != crate::notification_drain::ENV_SANDBOX_SESSION_ID
             });
@@ -4725,6 +4726,7 @@ fn bind_sandbox_drain_endpoints(
         DrainReader::Hook,
         DrainReader::ProxyInject,
         DrainReader::Monitor,
+        DrainReader::TuiInject,
     ] {
         let scope = scope.with_reader(reader);
         let session_id = scope.session_id.clone();
@@ -9297,7 +9299,7 @@ mod tests {
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
         use crate::notification_drain::{
             DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_MONITOR_SOCKET,
-            ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
+            ENV_NOTIFICATION_PROXY_DRAIN_SOCKET, ENV_NOTIFICATION_TUI_DRAIN_SOCKET,
         };
         let scratch = tempfile::tempdir().expect("tempdir");
         let database = scratch.path().join("daemon.sqlite");
@@ -9309,7 +9311,8 @@ mod tests {
             [
                 DrainReader::Hook,
                 DrainReader::ProxyInject,
-                DrainReader::Monitor
+                DrainReader::Monitor,
+                DrainReader::TuiInject
             ]
         );
         let variables: Vec<_> =
@@ -9319,12 +9322,13 @@ mod tests {
             [
                 ENV_NOTIFICATION_DRAIN_SOCKET,
                 ENV_NOTIFICATION_PROXY_DRAIN_SOCKET,
-                ENV_NOTIFICATION_MONITOR_SOCKET
+                ENV_NOTIFICATION_MONITOR_SOCKET,
+                ENV_NOTIFICATION_TUI_DRAIN_SOCKET
             ]
         );
         let sockets: std::collections::BTreeSet<_> =
             endpoints.iter().map(|endpoint| endpoint.socket_path().to_path_buf()).collect();
-        assert_eq!(sockets.len(), 3, "each reader has its own socket");
+        assert_eq!(sockets.len(), 4, "each reader has its own socket");
         assert!(
             bind_sandbox_drain_endpoints(None, Some("org_a"), Some(&database)).is_empty(),
             "no declared session, no endpoint"

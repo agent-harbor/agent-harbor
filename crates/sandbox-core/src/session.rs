@@ -484,6 +484,7 @@ impl SessionSandbox {
                 .iter()
                 .map(|p| path_to_string(p))
                 .collect::<Result<Vec<_>>>()?,
+            readonly_bind_mounts: Vec::new(),
         };
 
         // Identity map written directly by the parent: no setuid helper.

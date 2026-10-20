@@ -1,0 +1,36 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-command-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "The auto_background takeover transport: a per-command relay interposed between an agent and the command it runs, and the recorder-side takeover server"
+
+# The library is the relay/keeper logic and the recorder's takeover server;
+# the `ah-command-relay` binary (src/main.rs) is what the command-trace shim
+# rewrites an agent's command spawn to run. Keep the dependency set small: the
+# binary starts once per command the agent runs.
+[dependencies]
+ah-command-trace-proto = { workspace = true }
+# The inherited signal state must be captured before the Rust runtime sets
+# SIGPIPE to SIG_IGN, i.e. in a global constructor (see src/signals.rs).
+ctor = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# Identity-pinned process checks (a pid the kernel reused is never signalled).
+ah-proc-contain = { workspace = true }
+libc = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+ah-test-process-tree = { workspace = true }

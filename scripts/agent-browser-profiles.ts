@@ -198,7 +198,10 @@ export function findProfilesForOrigin(origin: string, username?: string): string
 /**
  * Validate profile name according to spec
  *
- * Profile names must be lowercase slugs: [a-z0-9][a-z0-9-_]{0,62}
+ * Profile names are lowercase slugs that may contain `@` and `.`, so a profile
+ * can be named after an account email (`alice.example@example.test`), and never
+ * contain `..`. The grammar is owned by `PROFILE_NAME_PATTERN` in
+ * crates/agent-browser-profiles/src/lib.rs; a test there keeps this copy equal.
  *
  * @param name - Profile name to validate
  * @returns True if valid, false otherwise

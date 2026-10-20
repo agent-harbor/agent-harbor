@@ -37,6 +37,7 @@ pub mod model_defaults;
 pub mod monitor_bootstrap;
 pub mod multi_os;
 pub mod notification_notice;
+pub mod notification_readers;
 pub mod proxy_note;
 pub mod remote_view;
 pub mod repository;
@@ -51,6 +52,7 @@ pub mod session_supervision;
 pub mod speech_events;
 pub mod starting_point;
 pub mod task;
+pub mod tui_inject;
 pub mod workspace;
 
 // Re-export commonly used types
