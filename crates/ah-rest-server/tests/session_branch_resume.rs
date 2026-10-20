@@ -216,7 +216,8 @@ fn recorded_version(agent_type: &AgentType) -> Option<&'static str> {
 /// (`specs/Native-Session-Migration.md` R5). The history records one (as the
 /// Codex rollout hook does from `session_meta.cli_version`), so the branch
 /// does not depend on whichever agents the machine happens to have
-/// installed.
+/// installed; a history that records none is
+/// `a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause`.
 fn history(agent_type: AgentType, cwd: &Path) -> ObservedEventTimeline {
     let mut metadata = SessionMetadata::new(Uuid::new_v4().to_string(), cwd.to_path_buf());
     if let Some(version) = recorded_version(&agent_type) {
@@ -533,6 +534,82 @@ async fn the_resume_record_is_neither_inherited_nor_caller_writable() -> anyhow:
     let refused = client.create_task(&task_request(&workspace, "forged", forged)).await;
     log.record(format!("forged: {refused:?}"));
     assert!(refused.is_err(), "a caller cannot write the resume record");
+
+    server.stop().await;
+    Ok(())
+}
+
+/// A Codex branch of a session that records no agent version, on a server
+/// whose Codex does not report one, cannot be stamped
+/// (`specs/Native-Session-Migration.md` R5). That is a condition of the
+/// server, cleared by installing the agent, so the branch is refused with a
+/// 503 that names the cause instead of an opaque internal error, and no child
+/// session is created.
+#[tokio::test]
+async fn a_branch_whose_agent_version_is_unknown_is_refused_with_the_cause() -> anyhow::Result<()> {
+    let mut log = TestLog::new("version-unknown");
+    let temp = tempfile::tempdir()?;
+    // The Codex a fork launches is AH_CODEX_BINARY when set: point it at a
+    // binary that does not exist, so its version cannot be probed whatever
+    // the host has installed.
+    let missing_codex = temp.path().join("no-such-codex");
+    // SAFETY: set before the server or any other thread reads the
+    // environment; nextest runs each test in its own process.
+    unsafe { std::env::set_var("AH_CODEX_BINARY", &missing_codex) };
+    let (server, store) = start_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+
+    let workspace = temp.path().join("workspace-unversioned");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+    let task = client
+        .create_task(&task_request(
+            &workspace,
+            "unversioned parent",
+            HashMap::new(),
+        ))
+        .await?;
+    let parent_id = task.session_ids.first().expect("parent session id").clone();
+    let mut unversioned = history(AgentType::Codex, &workspace);
+    unversioned.session.agent_version = None;
+    stage(&store, &parent_id, AgentSoftware::Codex, Some(unversioned)).await;
+    let sessions_before = store.list_sessions(&Default::default()).await?.len();
+
+    let snapshot = client
+        .create_session_fs_snapshot(
+            &parent_id,
+            &CreateSessionFsSnapshotRequest {
+                label: Some("fork point".to_string()),
+                description: None,
+            },
+        )
+        .await?;
+    let refused = client
+        .branch_session(
+            &parent_id,
+            &SessionBranchRequest {
+                snapshot_id: Some(snapshot.id.clone()),
+                name: Some("unversioned-child".to_string()),
+                injected_message: Some(INJECTED.to_string()),
+                ..SessionBranchRequest::default()
+            },
+        )
+        .await;
+    log.record(format!("branch: {refused:?}"));
+    let Err(ah_rest_client::RestClientError::ServerError { status, details }) = refused else {
+        panic!("the branch is refused with a server error status: {refused:?}");
+    };
+    assert_eq!(status.as_u16(), 503, "{details:?}");
+    assert!(
+        details.detail.contains("records none")
+            && details.detail.contains(&missing_codex.display().to_string()),
+        "the refusal names the missing version and the Codex probed: {details:?}"
+    );
+    assert_eq!(
+        store.list_sessions(&Default::default()).await?.len(),
+        sessions_before,
+        "a refused branch creates no child session"
+    );
 
     server.stop().await;
     Ok(())

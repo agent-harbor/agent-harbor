@@ -23,6 +23,14 @@ pub enum Error {
 
     #[error("Generic error: {0}")]
     Generic(String),
+
+    /// A session writer cannot stamp the agent version the session it
+    /// generates must carry: the source session records none and the
+    /// installed agent's version is unknown. No placeholder is ever stamped
+    /// (`specs/Native-Session-Migration.md` R5). Installing the agent clears
+    /// it, which is why callers report it apart from internal failures.
+    #[error("{message}")]
+    AgentVersionUnknown { message: String },
 }
 
 impl Error {
@@ -36,6 +44,13 @@ impl Error {
     /// Create a new session-related error.
     pub fn session<S: Into<String>>(message: S) -> Self {
         Self::Session {
+            message: message.into(),
+        }
+    }
+
+    /// Create an [`Error::AgentVersionUnknown`].
+    pub fn agent_version_unknown<S: Into<String>>(message: S) -> Self {
+        Self::AgentVersionUnknown {
             message: message.into(),
         }
     }

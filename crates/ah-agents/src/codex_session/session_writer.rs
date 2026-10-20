@@ -522,7 +522,7 @@ impl VersionStamp {
                     return Ok(recorded.to_string());
                 }
                 installed.get().map_err(|cause| {
-                    ah_core::Error::generic(format!(
+                    ah_core::Error::agent_version_unknown(format!(
                         "cannot stamp a Codex cli_version on the forked session: the session \
                          being forked records none, and the installed Codex version is unknown \
                          ({cause})"
@@ -1869,6 +1869,10 @@ mod tests {
         let err = writer
             .generate_session_file(&timeline, timeline.len(), &timeline.session)
             .expect_err("no version to stamp");
+        assert!(
+            matches!(err, ah_core::Error::AgentVersionUnknown { .. }),
+            "the refusal is typed, so callers can report it: {err:?}"
+        );
         let message = err.to_string();
         assert!(message.contains("records none"), "{message}");
         assert!(message.contains("not found on PATH"), "{message}");
