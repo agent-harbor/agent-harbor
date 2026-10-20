@@ -77,6 +77,13 @@ const MAX_RESTARTS: usize = 5;
 /// The version of `base.json` this server writes and reads.
 const BASE_VERSION: u32 = 1;
 
+/// The longest one side's line diff of a three-way merge may take. A diff
+/// that runs out of time is still a correct diff, only not a minimal one (the
+/// rest of the file is one change), so the merge is at worst a conflict: the
+/// bound keeps two large, unrelated edits from holding a worker for as long as
+/// a Myers diff of them takes (quadratic in the lines changed).
+const MERGE_DIFF_BUDGET: Duration = Duration::from_secs(1);
+
 /// Whether `path` (relative to the workspace, `/`-separated) is task state the
 /// sync carries: below one of [`SYNCED_SUBTREES`], or a regular file directly
 /// in `.ah/` that is not a `*.toml` (the checkout's own recipes and
@@ -252,7 +259,10 @@ struct Hunk<'a> {
 fn hunks<'a>(base: &[&'a str], side: &[&'a str]) -> Vec<Hunk<'a>> {
     use similar::DiffOp;
     let mut hunks: Vec<Hunk<'a>> = Vec::new();
-    for op in similar::capture_diff_slices(similar::Algorithm::Myers, base, side) {
+    let deadline = std::time::Instant::now() + MERGE_DIFF_BUDGET;
+    for op in
+        similar::capture_diff_slices_deadline(similar::Algorithm::Myers, base, side, Some(deadline))
+    {
         let (start, end, lines) = match op {
             DiffOp::Equal { .. } => continue,
             DiffOp::Delete {
@@ -421,7 +431,9 @@ impl Outcome {
 pub enum Mode {
     /// Copy the task's state in when the replica has no base yet.
     CopyIn,
-    /// Never copy: with no base every difference is merged or a conflict.
+    /// Never copy: with no base nothing is removed, a file only one side has
+    /// is carried to the other, and a file both hold differently is a
+    /// conflict.
     MergeBack,
 }
 
@@ -772,13 +784,23 @@ impl SyncedSession {
         let task_bytes = read_expected(&sides.task, path, t).await?;
         let replica_bytes = read_expected(&sides.replica, path, x).await?;
         let (Ok(base_text), Ok(task_text), Ok(replica_text)) = (
-            std::str::from_utf8(&base_file.bytes),
-            std::str::from_utf8(&task_bytes),
-            std::str::from_utf8(&replica_bytes),
+            String::from_utf8(base_file.bytes),
+            String::from_utf8(task_bytes),
+            String::from_utf8(replica_bytes),
         ) else {
             return Ok(None);
         };
-        let Some(merged) = merge3(base_text, task_text, replica_text) else {
+        // The diffs are CPU work bounded by MERGE_DIFF_BUDGET each, kept off
+        // the async workers.
+        let merged =
+            tokio::task::spawn_blocking(move || merge3(&base_text, &task_text, &replica_text))
+                .await
+                .map_err(|err| {
+                    Stop::Failed(ServerError::Internal(format!(
+                        "the three-way merge of {path} did not finish: {err}"
+                    )))
+                })?;
+        let Some(merged) = merged else {
             return Ok(None);
         };
         let merged = merged.into_bytes();
@@ -1242,6 +1264,53 @@ mod tests {
             merge3("a\nb\nc\nd\n", "A\nb\nc\nd\n", "a\nb\nc\nd").as_deref(),
             Some("A\nb\nc\nd"),
             "a removed final newline merges with a change far away"
+        );
+    }
+
+    /// One side unchanged takes the other's version exactly, whatever its line
+    /// endings or final newline; CRLF lines merge as lines; and two large,
+    /// unrelated rewrites end as a conflict within the diff budget instead of
+    /// a Myers diff quadratic in their size.
+    #[test]
+    fn a_three_way_merge_keeps_either_side_whole_and_is_bounded() {
+        let base = "a\r\nb\r\nc\r\nd\r\n";
+        for side in ["A\r\nb\r\nc\r\nd\r\n", "a\nb\nc\nd", "", "x", "a\r\nb\r\n"] {
+            assert_eq!(
+                merge3(base, side, base).as_deref(),
+                Some(side),
+                "ours {side:?}"
+            );
+            assert_eq!(
+                merge3(base, base, side).as_deref(),
+                Some(side),
+                "theirs {side:?}"
+            );
+            assert_eq!(
+                merge3(base, side, side).as_deref(),
+                Some(side),
+                "both {side:?}"
+            );
+        }
+        assert_eq!(
+            merge3(base, "A\r\nb\r\nc\r\nd\r\n", "a\r\nb\r\nc\r\nD\r\n").as_deref(),
+            Some("A\r\nb\r\nc\r\nD\r\n"),
+            "CRLF lines far apart merge, their endings kept"
+        );
+
+        let lines = |prefix: &str| -> String {
+            (0..100_000).map(|index| format!("{prefix}{index}\n")).collect()
+        };
+        let (base, ours, theirs) = (lines("b"), lines("o"), lines("t"));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            merge3(&base, &ours, &theirs),
+            None,
+            "unrelated rewrites conflict"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the merge took {:?}: its diffs are not bounded",
+            started.elapsed()
         );
     }
 
