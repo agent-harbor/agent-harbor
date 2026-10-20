@@ -558,10 +558,14 @@ mod tests {
     /// directory is owned by this process, `/` is root-owned and unwritable,
     /// and `/tmp` is root-owned and mode `1777` — the configuration a mode-bit
     /// check classifies as resistant and which is not.
-    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
-    // the crate implements only the Linux Nix-store measurement (no Windows
-    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
-    #[cfg(unix)]
+    // Linux only, and not merely "unix": the `OwnedByThisUser` arm turns on
+    // `current_uid`, which reads `/proc/self/status` and deliberately answers
+    // `u32::MAX` where `/proc` is absent so the comparison fails closed rather
+    // than plausibly. macOS has no `/proc`, so `classify` cannot reach that arm
+    // there and the test has no subject -- that is the crate's documented Linux
+    // scope, not a defect to assert around. Windows has neither `/proc` nor
+    // numeric uids.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_resistance_predicate_classifies_all_three_real_cases() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -694,10 +698,12 @@ mod tests {
     /// was accepted and only the content was not. Without this case, "the
     /// location check refuses" is equally consistent with a check that refuses
     /// everything.
-    // Unix only: it asserts uid ownership, `/proc` or `/nix/store` facts, and
-    // the crate implements only the Linux Nix-store measurement (no Windows
-    // Authenticode/WDAC arm; see the crate docs), so on Windows it has no subject.
-    #[cfg(unix)]
+    // Linux only: the external anchor this drives IS `/proc/version`. macOS has
+    // no `/proc`, and no path there is root-owned, unwritable and readable in
+    // the same way to stand in for it; the crate implements only the Linux
+    // Nix-store measurement anyway (no macOS codesign or Windows
+    // Authenticode/WDAC arm; see the crate docs).
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_externally_owned_policy_path_passes_the_location_check() {
         let external = Path::new("/proc/version");
