@@ -4419,7 +4419,8 @@ mod tests {
         );
         assert!(
             refused.message.contains("refusing to run an agent session as"),
-            "the workspace owner (the daemon's own account) was not refused as such:              {refused:?}; log: {}",
+            "the workspace owner (the daemon's own account) was not refused as such: \
+             {refused:?}; log: {}",
             log.display()
         );
         // Control: the same daemon, as the user's own, serves the operation.

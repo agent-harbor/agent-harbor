@@ -35,6 +35,14 @@
   executor carries the session into the agent's home with the privilege-aware
   writer it uses for credential files; replay stays the fallback.
 
+* Evidence
+
+  Read from the code, not measured against a resuming agent:
+  =PullRpcRequest::ExecuteAgent= carries no resume field, and
+  =build_agent_arg_plan= has no resume arm. The replay itself is what
+  =a_hosted_branch_carries_its_parents_conversation=
+  (=crates/ah-cli/tests/hosted_executor_workspace.rs=) asserts.
+
 * Related
 
   =specs/Agent-Time-Travel.md= ("Session resume with trim");

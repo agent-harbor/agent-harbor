@@ -1924,7 +1924,9 @@ async fn executor_snapshot_registry_entries_are_listed_and_deleted_per_org() {
     let after_b = refs(store_b.list_by_provider("agentharborfs-executor").await.unwrap());
     let local_kept = store_a.find_by_ref("agentharborfs", "a-local").await.unwrap().is_some();
     log.record(format_args!(
-        "listed_a={listed_a:?} listed_b={listed_b:?} b_deletes_a={b_deletes_a}          unsigned={unsigned:?} a_deletes_own={a_deletes_own} after_a={after_a:?}          after_b={after_b:?} local_kept={local_kept}"
+        "listed_a={listed_a:?} listed_b={listed_b:?} b_deletes_a={b_deletes_a} \
+         unsigned={unsigned:?} a_deletes_own={a_deletes_own} after_a={after_a:?} \
+         after_b={after_b:?} local_kept={local_kept}"
     ));
     assert_eq!(
         listed_a,
