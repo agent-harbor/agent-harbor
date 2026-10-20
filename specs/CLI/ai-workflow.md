@@ -384,6 +384,14 @@ OPTIONS (refine / consolidate)
   --deep-research | --deep-think | --instant  Query modality per review
                              (default: deep-think — it matches the proven manual review flow, and
                              deep research is much slower). Orthogonal to reviewer identity.
+                             The structuring triage of each review always runs at
+                             instant depth: the primed evaluator judges the findings.
+  --browser-profile <NAME>   Browser profile the browser reviewers run in
+                             (default: `[ask] browser-profile`); it decides which
+                             subscription — and so which modalities — a reviewer has
+  --timeout <SECONDS>        Per-review timeout (default: `[research] timeout`,
+                             else 3600). Always forwarded to the fixed loops: the
+                             `ah ask` default of 120s ends every deep-think review
   --loop <MODE>              agentic (default, a supervising agent drives every step,
                              and ends its own turn) | smart (the fixed round, with a
                              mostly-stateless Manager deciding between rounds:
@@ -414,10 +422,23 @@ OPTIONS (refine / consolidate)
                              campaigns: the branch becomes
                              `spec-refine/<project>-<suffix>`.
 
+  In the agentic loop the supervisor dispatches the reviews, so the review knobs
+  (`--reviewers`, modality, `--browser`, `--browser-profile`, `--timeout`,
+  `--rounds`, `--delivery`) reach it as a "Campaign parameters" section of its
+  prompt that spells out the exact `--review-only` command to run, including the
+  top-level `ah --repo <path>` when the campaign was started with one (bundles
+  declared in repository-scope configuration are visible only then).
+  `--review-only` and `--apply-findings` are sub-tools and run the same way under
+  every `--loop`.
+
 OUTPUT FILES
   specs/<Project>/*.md                 Generated / refined spec suite
   specs/<Project>/Spec-Index.md        Index of all produced spec files
   .spec-refinement/<project>.milestones.org   Durable refinement ledger, milestone-file format (refine)
+  .spec-refinement/reviews/<bundle>/round-<n>/ Raw reviewer answers of round n, kept per round
+  .spec-refinement/findings/<bundle>.round-<n>.findings.org
+                                       Round n's findings; the supervisor records its
+                                       verdict and rationale on every finding here
 
 CONFIGURATION
   [spec]

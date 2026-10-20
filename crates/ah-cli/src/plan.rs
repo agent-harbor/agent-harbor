@@ -1055,6 +1055,8 @@ impl PlanRefineArgs {
             project_name,
             // Plan refine reviewers use the Electron default browser.
             browser: None,
+            browser_profile: None,
+            timeout: None,
             guidance: self.guidance,
             reviewers: self.reviewers,
             with_agents: self.with_agents,
@@ -1068,6 +1070,7 @@ impl PlanRefineArgs {
             apply_findings: None,
             auto_answer: self.auto_answer,
             domain: crate::spec::RefinementDomain::Plan,
+            repo_flag: None,
         }
     }
 

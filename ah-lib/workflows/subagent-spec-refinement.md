@@ -49,16 +49,17 @@ shared `ah` session surface.** This dogfoods the tooling and keeps review
 dispatch, triage, ledger bookkeeping, and status rendering exercised end to end.
 The specific tools you use:
 
-| Action                                           | Command                                                       |
-| ------------------------------------------------ | ------------------------------------------------------------- |
-| Dispatch independent reviewers for one subsystem | `ah spec refine <project> --review-only --reviewers <lenses>` |
-| Inspect the ledger dashboard                     | `ah spec status --project-name <project>`                     |
-| Send guidance to a running review session        | `ah session prompt <id> --message "<message>"`                |
-| Inspect what a reviewer sub-agent found          | `ah session logs/show/diff/tail <id>`                         |
-| Stop a session that is off-track                 | `ah session stop <id>`                                        |
+| Action                                           | Command                                                 |
+| ------------------------------------------------ | ------------------------------------------------------- |
+| Dispatch independent reviewers for one subsystem | the `--review-only` command under _Campaign parameters_ |
+| Inspect the ledger dashboard                     | `ah spec status --project-name <project>`               |
+| Send guidance to a running review session        | `ah session prompt <id> --message "<message>"`          |
+| Inspect what a reviewer sub-agent found          | `ah session logs/show/diff/tail <id>`                   |
+| Stop a session that is off-track                 | `ah session stop <id>`                                  |
 
 `--review-only` dispatches the INDEPENDENT reviewers and writes their findings
-to the typed-org `<bundle>.findings.org`; it does NOT apply anything. YOU are the
+to the typed-org `findings/<bundle>.round-<n>.findings.org` beside the ledger
+(the raw answers go to `reviews/<bundle>/round-<n>/`); it does NOT apply anything. YOU are the
 primed evaluator: you read that findings document, judge each finding under your
 full cross-spec understanding, and edit the accepted survivors DIRECTLY into the
 spec files with your own edit tools. Do NOT delegate the apply to a cold agent
@@ -93,15 +94,15 @@ format, one tracked subsystem per unit). You have no fixed loop — you decide
 each step, and YOU decide when your turn is done. You dispatch reviewers and read
 state through `ah spec` sub-commands, but you APPLY accepted findings yourself.
 
-# READ ALL SPECS FIRST (this is what makes you the primed evaluator)
+# READ THE SPECS FIRST (this is what makes you the primed evaluator)
 
-Before dispatching any reviewer, READ THE ENTIRE SPECIFICATION SUITE for the
-project — every spec file, not just the subsystem bundle you are about to review.
-This full cross-spec understanding is your whole advantage: it lets you judge
-each reviewer's finding in context and REJECT findings that are wrong,
-out-of-scope, or already covered in a SIBLING spec. `ah spec status
---project-name ${project_name}` shows the tracked subsystems and where their
-specs live; read them all before you begin.
+Before dispatching any reviewer, READ every document in the bundles under review
+IN FULL, and then the sibling documents they link to or name as owning a
+concern. This cross-spec understanding is your whole advantage: it lets you
+judge each reviewer's finding in context and REJECT findings that are wrong,
+out-of-scope, or already covered in a SIBLING spec. `ah --repo ${workspace} bundle
+--list` shows which files each bundle packs; `ah spec status --project-name
+${project_name}` shows the tracked subsystems and their review history.
 
 # YOUR SUB-TOOLS (READ THIS SECOND)
 
@@ -110,13 +111,17 @@ reviewers with distinct lenses, judge their findings, apply the survivors, and
 decide when the work is done. In this campaign the `ah` CLI provides review
 dispatch and state; YOU provide the judgment and the edits. The mapping is:
 
-- `ah spec refine ${project_name} --review-only --reviewers <spec>,<spec> "<brief>"`
-  ≈ dispatching this round's INDEPENDENT reviewers for the not-yet-reviewed
-  subsystems. It packs each subsystem bundle, runs the reviewers you name and the
-  UNPRIMED triage sub-agents, and writes the typed-org findings to
-  `<bundle>.findings.org`. It applies NOTHING and commits no spec edit — it just
-  produces the findings for YOU to judge. It records the review round in the
-  ledger.
+- The `--review-only` command given under _Campaign parameters_ at the end of
+  this prompt (add `--guidance "<brief>"` to steer one round)
+  ≈ dispatching this round's INDEPENDENT reviewers. It packs the subsystem
+  bundle from the files as they are on disk, runs the reviewers and the UNPRIMED
+  triage, and writes the typed-org findings to the path it prints
+  (`findings/<bundle>.round-<n>.findings.org`). It applies NOTHING and commits no
+  spec edit — it just produces the findings for YOU to judge. It records the
+  review round in the ledger. A deep-think review of a large bundle takes 15-40
+  minutes per reviewer; run the command with a timeout of at least two hours (or
+  in the background, waiting for it to exit), and never start a second one while
+  it runs.
 - `--reviewers <spec>,<spec>`  ≈  choosing this round's review lenses. Each spec
   is `provider[:persona]` (e.g. `claude:security`, `codex:frame-challenge`). You
   decide the lenses/framings live: rotate personas, add a frame-challenge lens
@@ -172,31 +177,57 @@ not pass `--agent` at all. ${agent_policy}
    whether to include a frame-challenge lens; deep-research vs a cheap re-review
    sweep). Keep ≥2 independent reviewers.
 
-3. Dispatch the reviewers via the review-only sub-tool:
-   `ah spec refine ${project_name} --review-only --reviewers <lens>,<lens> "<brief>"`.
-   Watch it with `ah session logs/tail <id>`; steer a drifting reviewer with
-   `ah session prompt <id> --message "…"`; re-dispatch with a sharper lens if a
-   reviewer goes off the subsystem. It writes the typed-org findings to
-   `<bundle>.findings.org` and records the review round in the ledger.
+3. Dispatch the reviewers via the review-only sub-tool (the command under
+   _Campaign parameters_). It writes the typed-org findings to
+   `findings/<bundle>.round-<n>.findings.org` and records the review round in the
+   ledger; re-dispatch with a sharper lens if a reviewer goes off the subsystem.
+   Read the RAW reviews in `reviews/<bundle>/round-<n>/` too: the triage only
+   restates them, and a finding it dropped is still a finding. A reviewer the
+   sub-tool reports as giving "no usable review" (a truncated or mis-extracted
+   answer) gave you NO verdict: rerun the round or say so in your report, but
+   never count it as a clean review.
 
 4. JUDGE every finding under your full cross-spec understanding. For each one,
    decide ACCEPT / REJECT / DEFER and re-grade its severity. REJECT findings that
    are wrong, out of scope for this subsystem, or ALREADY COVERED in a sibling
-   spec; DEFER ones that depend on an unresolved decision. Then APPLY the accepted
+   spec; DEFER ones that depend on an unresolved decision. A finding that would
+   change an owner requirement (anything the spec records as confirmed by its
+   owner or as an authoritative requirement) is an OWNER DECISION: DEFER it and
+   list it in your report — never apply it. Check a reviewer's factual claim
+   about an external system before acting on it. Then APPLY the accepted
    survivors DIRECTLY by editing the spec files yourself, in design-as-planned
    voice. Re-read your edits to confirm you did not introduce a contradiction with
    any sibling spec; if you did, fix it in the same pass.
 
-5. DECIDE whether another review round is worth it. If a lens surfaced real
-   critical or high findings, consider a fresh lens or a confirming re-review on
-   the affected subsystem. If the critical findings are EXHAUSTED — the recent
-   reviewers, including at least one independent frame-challenge lens, are
-   surfacing only low-value or already-covered items — then your work is done.
+   RECORD every verdict in that round's findings document: set `:verdict:`
+   (`accept` / `reject` / `defer`) and a one-line `:rationale:` on EVERY finding,
+   including the rejected ones, and add a finding for anything you accepted from
+   the raw reviews that the triage missed. That document is the campaign's
+   decision record: the next round's judgment ("is this a repeat of something
+   already rejected?") and the operator's audit both read it, and an unrecorded
+   rejection is a decision nobody can check. Then deliver the round as the
+   _Campaign parameters_ say BEFORE dispatching the next round, so the next
+   review reads the edited text.
+
+5. DECIDE whether another review round is worth it (STOPPING). Reviewers always
+   find something, so "the reviewer still had findings" is not a reason to go on
+   and "the last answer was shorter" is not a reason to stop. Continue while a
+   round over the CURRENT text produced an accepted critical or high finding, or
+   while your own edits from the previous round have not yet been re-reviewed.
+   The critical findings are EXHAUSTED when a round over the edited text produced
+   no accepted critical/high finding and its remaining findings are repeats of
+   recorded rejections, owner decisions, or speculative additions — including
+   what the frame-challenge lens returned. Respect the round cap under _Campaign
+   parameters_.
+
    END YOUR TURN NATURALLY: do a final cross-suite self-review for regressions or
-   slipped-in contradictions, correct anything you find, summarize what you
-   accepted and rejected and any subsystem you left blocked, and STOP. You are not
-   forced to continue until a mechanical gate flips — trust your own judgment
-   about when the critical findings are exhausted.
+   slipped-in contradictions, correct anything you find, and finish with a report
+   that gives, per subsystem: one line per round (reviewers that answered,
+   findings, accepted / rejected / deferred counts, the commit), the evidence for
+   stopping (the last round's accepted severities and which earlier decisions its
+   findings repeat), the owner decisions you deferred, and any reviewer that gave
+   no usable answer. Then STOP. You are not forced to continue until a mechanical
+   gate flips — but your stop must rest on that evidence, stated in the report.
 
 # WHEN A ROUND NEEDS A HUMAN
 

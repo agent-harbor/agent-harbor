@@ -87,6 +87,15 @@ pub enum SpecCommand {
 }
 
 impl SpecArgs {
+    /// Carry the top-level `ah --repo` into the refinement subcommand, which
+    /// repeats it on the review sub-tool command it hands its supervisor.
+    pub fn with_repo_flag(mut self, repo: Option<String>) -> Self {
+        if let Some(SpecCommand::Refine(args)) = &mut self.command {
+            args.repo_flag = repo;
+        }
+        self
+    }
+
     /// Execute the `ah spec` command.
     pub async fn run(self, config: &Config, ah_lib: &AhLib, json: bool) -> Result<()> {
         match self.command {
@@ -316,6 +325,19 @@ pub struct SpecRefineArgs {
     #[arg(long, value_name = "NAME_OR_PATH")]
     pub browser: Option<String>,
 
+    /// Browser profile the browser reviewers run in (overrides `[ask]
+    /// browser-profile`). Mirrors `ah ask --browser-profile`: the profile decides
+    /// which subscription a reviewer gets, and a deep-think review needs one
+    /// that carries it.
+    #[arg(long, value_name = "NAME")]
+    pub browser_profile: Option<String>,
+
+    /// Per-review timeout in seconds (default: `[research] timeout`, else 3600).
+    /// A deep-think review of a large bundle routinely takes 15-40 minutes, so
+    /// the `ah ask` default of 120 seconds would cut every one of them off.
+    #[arg(long, value_name = "SECONDS")]
+    pub timeout: Option<u64>,
+
     /// Optional operator steering guidance interpolated into the campaign.
     ///
     /// Agentic mode threads it into the driver prompt (as `${guidance}` or an
@@ -365,12 +387,13 @@ pub struct SpecRefineArgs {
     pub rounds: Option<usize>,
 
     /// Review-only: run the reviewers, aggregate their findings into a typed
-    /// org-mode findings document (`<bundle>.findings.org` under the ledger
-    /// dir), record the review in the ledger, and STOP before triage/apply.
+    /// org-mode findings document (`findings/<bundle>.round-<n>.findings.org`
+    /// beside the ledger; raw answers under `reviews/<bundle>/round-<n>/`),
+    /// record the review in the ledger, and STOP before apply.
     /// This is the first half of the primed-evaluator flow: the supervising
     /// agent (which has read ALL specs) then judges the findings and writes
     /// verdicts back, and a follow-up `--apply-findings` applies only the
-    /// accepted ones. Rigid-loop only.
+    /// accepted ones. A sub-tool: it runs the same way under every `--loop`.
     #[arg(long, conflicts_with = "apply_findings")]
     pub review_only: bool,
 
@@ -378,7 +401,8 @@ pub struct SpecRefineArgs {
     /// findings from a primed-evaluation org document (as produced by
     /// `--review-only` then judged by the supervisor). Runs the same guarded
     /// agent-apply (voice-repair + gutting-floor), consolidation, commit, and
-    /// ledger recording as a normal round. Rigid-loop only.
+    /// ledger recording as a normal round. A sub-tool: it runs the same way under
+    /// every `--loop`.
     #[arg(long, value_name = "EVALUATION_ORG")]
     pub apply_findings: Option<PathBuf>,
 
@@ -399,6 +423,15 @@ pub struct SpecRefineArgs {
     /// [`RefinementDomain`].
     #[arg(skip)]
     pub(crate) domain: RefinementDomain,
+
+    /// The top-level `ah --repo <path>` the operator ran this command with.
+    ///
+    /// Repository-scope configuration — where `[bundles.*]` normally lives — is
+    /// merged only when `--repo` names the repository, so a sub-command that
+    /// must resolve the SAME bundles has to be given the same flag. Not a flag of
+    /// this subcommand; set by [`SpecArgs::with_repo_flag`].
+    #[arg(skip)]
+    pub(crate) repo_flag: Option<String>,
 }
 
 impl SpecRefineArgs {
@@ -411,6 +444,177 @@ impl SpecRefineArgs {
     /// The effective auto-answer set after applying the engine-derived default.
     pub fn resolved_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
         crate::auto_answer::resolve_auto_answer(self.auto_answer.clone(), self.effective_engine())
+    }
+
+    /// The per-review timeout: `--timeout`, else `[research] timeout`, else the
+    /// spec default. The `ah ask` default (120s) is never the answer here — it
+    /// cuts a deep-think review of a real bundle off long before it finishes.
+    fn review_timeout_secs(
+        &self,
+        research_config: &ah_config_types::research::ResearchConfig,
+    ) -> u64 {
+        self.timeout.or(research_config.timeout).unwrap_or(SpecNewArgs::SPEC_TIMEOUT)
+    }
+
+    /// The browser profile browser reviewers run in: `--browser-profile`, else
+    /// `[ask] browser-profile`.
+    fn review_browser_profile<'a>(
+        &'a self,
+        ask_config: &'a ah_config_types::ask::AskConfig,
+    ) -> Option<&'a str> {
+        self.browser_profile.as_deref().or(ask_config.browser_profile.as_deref())
+    }
+
+    /// The provider knobs a routed fixed-loop campaign's reviews run under.
+    ///
+    /// The timeout is ALWAYS forwarded: left unset, every review the loop
+    /// dispatches runs under the `ah ask` default of 120 seconds, which no
+    /// deep-think review of a real bundle finishes inside.
+    fn review_dispatch_args(
+        &self,
+        ask_config: &ah_config_types::ask::AskConfig,
+        research_config: &ah_config_types::research::ResearchConfig,
+    ) -> Vec<String> {
+        let mut args = vec![format!(
+            "--timeout={}",
+            self.review_timeout_secs(research_config)
+        )];
+        if let Some(profile) = self.review_browser_profile(ask_config) {
+            args.push(format!("--browser-profile={profile}"));
+        }
+        args
+    }
+
+    /// The exact `ah spec refine --review-only` invocation the supervising agent
+    /// runs for one review round, carrying every reviewer knob the operator set.
+    ///
+    /// The supervisor used to be shown `ah spec refine <project> --review-only`,
+    /// which passes the project name where the BUNDLE selector goes and omits
+    /// `--project-name` and `--output-dir`, so the first round it dispatched
+    /// failed, and the operator's `--reviewers`, modality, profile and timeout
+    /// never reached any review. The command is spelled here, from the parsed
+    /// arguments, so it cannot drift from the flags it has to repeat.
+    fn review_only_command(&self, project_name: &str) -> String {
+        let output_dir = self.output_dir.canonicalize().unwrap_or_else(|_| self.output_dir.clone());
+        let mut parts = vec!["ah".to_string()];
+        if let Some(repo) = &self.repo_flag {
+            let repo = Path::new(repo).canonicalize().unwrap_or_else(|_| PathBuf::from(repo));
+            parts.push(format!(
+                "--repo {}",
+                shell_words::quote(&repo.to_string_lossy())
+            ));
+        }
+        parts.push("spec refine".to_string());
+        if let Some(glob) = &self.bundle_glob {
+            parts.push(shell_words::quote(glob).into_owned());
+        }
+        parts.push(format!(
+            "--project-name {}",
+            shell_words::quote(project_name)
+        ));
+        parts.push(format!(
+            "--output-dir {}",
+            shell_words::quote(&output_dir.to_string_lossy())
+        ));
+        parts.push("--review-only".to_string());
+        if let Some(reviewers) = self.reviewers.as_ref().filter(|r| !r.is_empty()) {
+            parts.push(format!(
+                "--reviewers {}",
+                shell_words::quote(&reviewers.join(","))
+            ));
+        } else {
+            parts.push("--reviewers <lens>,<lens>".to_string());
+        }
+        let modality = self.resolve_review_modality();
+        parts.push(modality.ask_flag().to_string());
+        if self.with_agents {
+            parts.push("--with-agents".to_string());
+        }
+        if self.only_agents {
+            parts.push("--only-agents".to_string());
+        }
+        if let Some(browser) = &self.browser {
+            parts.push(format!("--browser {}", shell_words::quote(browser)));
+        }
+        if let Some(profile) = &self.browser_profile {
+            parts.push(format!("--browser-profile {}", shell_words::quote(profile)));
+        }
+        if let Some(timeout) = self.timeout {
+            parts.push(format!("--timeout {timeout}"));
+        }
+        parts.join(" ")
+    }
+
+    /// The operator's campaign parameters, rendered for the supervising agent.
+    ///
+    /// The agentic hand-off forwards launch knobs (agent, isolation, ledger) as
+    /// flags, but the REVIEW knobs — roster, modality, round cap, delivery — are
+    /// things the supervisor must act on in its own commands, so they reach it
+    /// as instructions. Without this section `ah spec refine --reviewers chatgpt
+    /// --rounds 3 --delivery no-commit` launched a supervisor that knew none of
+    /// the three.
+    fn supervisor_campaign_brief(&self, project_name: &str) -> String {
+        let mut brief = String::from("## Campaign parameters (set by the operator)\n\n");
+        brief.push_str(&format!(
+            "- Dispatch every review round with exactly this command (add `--guidance \"<brief>\"` \
+             to steer a round):\n\n  ```sh\n  {}\n  ```\n",
+            self.review_only_command(project_name)
+        ));
+        match self.reviewers.as_ref().filter(|r| !r.is_empty()) {
+            Some(reviewers) => brief.push_str(&format!(
+                "- Reviewer roster: `{}`. Use these lenses; change them only if one is \
+                 unavailable, and say so in your report.\n",
+                reviewers.join(",")
+            )),
+            None => brief.push_str(
+                "- Reviewer roster: not fixed by the operator. Choose at least two distinct \
+                 lenses per round and replace `<lens>,<lens>` above.\n",
+            ),
+        }
+        match self.rounds {
+            Some(rounds) => brief.push_str(&format!(
+                "- Round cap: at most {rounds} review round(s) per subsystem in this campaign, \
+                 counting the rounds already in the ledger. When the cap is reached, stop and \
+                 report the subsystem as not converged if the evidence does not support it.\n"
+            )),
+            None => brief.push_str(
+                "- Round cap: none. Stop on the evidence described under STOPPING (step 5 of the workflow).\n",
+            ),
+        }
+        let delivery = match self.delivery {
+            DeliveryMode::Commit => "commit each round's applied edits on the current branch as \
+                 ONE commit (spec edits, the ledger and that round's judged findings document) \
+                 before dispatching the next round"
+                .to_string(),
+            DeliveryMode::NoCommit => "leave every edit UNCOMMITTED in the working copy for the \
+                 operator to review; do not run `git commit`"
+                .to_string(),
+            DeliveryMode::Branch | DeliveryMode::Pr => format!(
+                "commit each round's applied edits as ONE commit on branch `{}` (create it from \
+                 the current HEAD if absent){}",
+                self.delivery_branch_name(),
+                if matches!(self.delivery, DeliveryMode::Pr) {
+                    "; prepare a pull request at the end"
+                } else {
+                    ""
+                }
+            ),
+        };
+        brief.push_str(&format!(
+            "- Delivery (`--delivery {}`): {delivery}.\n",
+            self.delivery.label()
+        ));
+        brief
+    }
+
+    /// The guidance the supervising agent receives: the campaign parameters,
+    /// then the operator's own steering text.
+    fn supervisor_guidance(&self, project_name: &str) -> String {
+        let mut guidance = self.supervisor_campaign_brief(project_name);
+        if let Some(operator) = self.guidance.as_deref().map(str::trim).filter(|g| !g.is_empty()) {
+            guidance.push_str(&format!("\n### Operator steering\n\n{operator}\n"));
+        }
+        guidance
     }
 
     /// The dedicated refinement branch name used by `--delivery branch|pr`.
@@ -571,6 +775,8 @@ impl SpecConsolidateArgs {
             output_dir: self.output_dir.clone(),
             project_name: Some(project_name.to_string()),
             browser: None,
+            browser_profile: None,
+            timeout: None,
             guidance: None,
             reviewers: self.reviewers.clone(),
             with_agents: self.with_agents,
@@ -584,6 +790,7 @@ impl SpecConsolidateArgs {
             apply_findings: None,
             auto_answer: None,
             domain: self.domain,
+            repo_flag: None,
         }
     }
 }
@@ -1135,6 +1342,13 @@ impl SpecRefineArgs {
     /// Spelled as one predicate rather than inline so the routing decision has a
     /// single home and can be asserted for every domain without a daemon, a node
     /// interpreter or a provider.
+    /// Whether this invocation is one of the supervisor's mechanical sub-tools
+    /// (`--review-only`, `--apply-findings`) rather than a campaign. A sub-tool's
+    /// body does not depend on `--loop`.
+    fn runs_as_sub_tool(&self) -> bool {
+        self.review_only || self.apply_findings.is_some()
+    }
+
     fn refine_routes_through_the_engine(&self) -> bool {
         !self.dry_run && !self.review_only && self.apply_findings.is_none()
     }
@@ -1168,6 +1382,15 @@ impl SpecRefineArgs {
                     self.run_fixed_loop_via_engine(config, ah_lib, &project_dir, &ledger_path).await
                 }
             };
+        }
+
+        // `--review-only` and `--apply-findings` are single mechanical sub-tools,
+        // not campaigns, so the loop mode does not choose their body. Before this
+        // arm existed a `--review-only` that did not also say `--loop rigid` fell
+        // into the agentic arm below and launched a whole supervising-agent
+        // campaign — from inside the supervisor that had asked for one review.
+        if self.runs_as_sub_tool() {
+            return self.run_rigid_round(config, &project_dir, &ledger_path).await;
         }
 
         match self.loop_mode {
@@ -1244,7 +1467,11 @@ impl SpecRefineArgs {
     ) -> Result<()> {
         let roster = self.resolve_forwarded_reviewer_roster("`ah spec refine`", config).await?;
         let delivery_branch = self.prepare_delivery(project_dir)?;
-        let (repo_root, args) = self.fixed_loop_exec_args(project_dir, ledger_path, &roster)?;
+        let (repo_root, mut args) = self.fixed_loop_exec_args(project_dir, ledger_path, &roster)?;
+        args.extend(self.review_dispatch_args(
+            &config.ask().cloned().unwrap_or_default(),
+            &config.research().cloned().unwrap_or_default(),
+        ));
         let result = crate::exec_cmd::ExecArgs::for_workflow(self.domain.workflow(), args)
             .run(&repo_root, config, ah_lib)
             .await;
@@ -1279,7 +1506,7 @@ impl SpecRefineArgs {
 
         let ask_config = config.ask().cloned().unwrap_or_default();
         let chat_services =
-            provider_discovery::discover_chat_services(ask_config.browser_profile.as_deref());
+            provider_discovery::discover_chat_services(self.review_browser_profile(&ask_config));
         let agents = if self.with_agents || self.only_agents {
             provider_discovery::discover_agents(
                 provider_discovery::AgentAuthPolicy::RequireLocalCredentials,
@@ -1386,6 +1613,7 @@ impl SpecRefineArgs {
         if self.until_converged {
             args.push("--until-converged".to_string());
         }
+
         if let Some(guidance) = &self.guidance {
             args.push(format!("--guidance={guidance}"));
         }
@@ -1450,9 +1678,12 @@ impl SpecRefineArgs {
                 args.push(format!("--auto-answer={joined}"));
             }
         }
-        if let Some(guidance) = &self.guidance {
-            args.push(format!("--guidance={guidance}"));
-        }
+        // The review knobs reach the supervisor as instructions, not flags: it
+        // is the supervisor that dispatches the reviews (`supervisor_guidance`).
+        args.push(format!(
+            "--guidance={}",
+            self.supervisor_guidance(&project_name)
+        ));
         if let Some(glob) = &self.bundle_glob {
             args.push(glob.clone());
         }
@@ -1506,7 +1737,7 @@ impl SpecRefineArgs {
             &self.agent,
             self.pin_agent,
             self.domain,
-            self.guidance.as_deref(),
+            Some(&self.supervisor_guidance(&project_name)),
         )?;
 
         if self.dry_run {
@@ -1719,7 +1950,7 @@ impl SpecRefineArgs {
 
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
-        let browser_profile = ask_config.browser_profile.as_deref();
+        let browser_profile = self.review_browser_profile(&ask_config);
         let chat_services = provider_discovery::discover_chat_services(browser_profile);
         let agents = if self.with_agents || self.only_agents {
             provider_discovery::discover_agents(
@@ -1742,7 +1973,7 @@ impl SpecRefineArgs {
 
         let modality = self.resolve_review_modality();
         let query_config = QueryConfig {
-            timeout_secs: research_config.timeout.unwrap_or(SpecNewArgs::SPEC_TIMEOUT),
+            timeout_secs: self.review_timeout_secs(&research_config),
             stream: research_config.stream_enabled(),
             deep_research: modality.deep_research(),
             thinking_level: modality.thinking_level(),
@@ -1905,19 +2136,45 @@ impl SpecRefineArgs {
         F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
         Fut: Future<Output = Vec<ProviderResult>>,
     {
+        // A named bundle with no bundle configuration would fall back to packing
+        // the whole project directory UNDER THAT NAME, and the review — and the
+        // ledger round it records — would be about a different set of documents
+        // than the subsystem it is filed under.
+        if matches!(self.domain, RefinementDomain::Spec) && bundles.is_empty() {
+            if let Some(glob) = &self.bundle_glob {
+                anyhow::bail!(
+                    "no [bundles.*] configuration is visible, so bundle {glob:?} cannot be \
+                     resolved. Repository-scope configuration is read only when the command \
+                     runs as `ah --repo <path> spec refine ...`."
+                );
+            }
+        }
         let selected_bundles =
             resolve_refinement_bundles(self.bundle_glob.as_deref(), &bundles, project_dir)?;
         let artifact_root = ledger_path.parent().unwrap_or_else(|| Path::new("."));
-        let review_dir = artifact_root.join("reviews");
         let findings_dir = artifact_root.join("findings");
-        std::fs::create_dir_all(&review_dir)?;
         std::fs::create_dir_all(&findings_dir)?;
+        // The structuring triage runs at instant depth: it only turns a review's
+        // prose into finding blocks, and the primed evaluator — not this pass —
+        // judges them. At the review's own depth it doubled the cost of every
+        // round (a second 15-40 minute deep-think answer per reviewer) for a
+        // judgment the round then discards.
+        let mut triage_config = query_config.clone();
+        triage_config.deep_research = false;
+        triage_config.thinking_level = RefineReviewModality::Instant.thinking_level();
 
         let mut written = Vec::new();
         for (bundle_name, bundle_content) in &selected_bundles {
             if subsystem_is_converged(ledger_path, bundle_name)? {
                 continue;
             }
+            // Every round keeps its own raw answers. Writing them to one fixed
+            // name per reviewer meant round N+1 erased round N's reviews and
+            // findings — the only record of what was rejected, and of whether a
+            // finding is a repeat of one judged before.
+            let round = next_round_number(ledger_path, bundle_name)?;
+            let review_dir = round_artifact_dir(artifact_root, bundle_name, round);
+            std::fs::create_dir_all(&review_dir)?;
             let topic = bundle_topic(bundle_name, bundle_content);
             let mut findings = Vec::new();
             let mut clean_reviewers = BTreeSet::new();
@@ -1948,7 +2205,7 @@ impl SpecRefineArgs {
 
             let mut counter = 0usize;
             for reviewer in providers {
-                let review = query_reviewer_with_retry(
+                let review = match query_reviewer_with_retry(
                     bundle_name,
                     bundle_content,
                     &topic,
@@ -1959,7 +2216,22 @@ impl SpecRefineArgs {
                     self.domain,
                     self.guidance.as_deref(),
                 )
-                .await?;
+                .await?
+                {
+                    ReviewOutcome::Accepted(review) => review,
+                    // A stub is not a clean review. Sent to triage it reads as
+                    // "nothing to report" and becomes a vote for convergence.
+                    ReviewOutcome::Unsubstantial { reason } => {
+                        warn!(
+                            reviewer = %reviewer.distinct_perspective_key,
+                            bundle = %bundle_name,
+                            "{reason}; this reviewer is recorded as unreadable"
+                        );
+                        unreadable_reviewers
+                            .push((reviewer.distinct_perspective_key.clone(), reason));
+                        continue;
+                    }
+                };
                 // The triage pass here is used only to turn the freeform review
                 // into structured findings; the accept/reject judgment is the
                 // primed evaluator's job, not this unprimed pass's.
@@ -1967,7 +2239,7 @@ impl SpecRefineArgs {
                 let triage_results = query(
                     &triage_prompt,
                     std::slice::from_ref(&reviewer.provider),
-                    query_config,
+                    &triage_config,
                 )
                 .await;
                 let triage = first_successful_result(&triage_results)?;
@@ -2045,14 +2317,23 @@ impl SpecRefineArgs {
             );
             record_round_in_ledger(ledger_path, bundle_name, bundle_content, &ledger_record)?;
 
-            let doc = emit_findings_org(bundle_name, 0, &findings);
-            let path = findings_dir.join(format!("{bundle_name}.findings.org"));
+            let doc = emit_findings_org(bundle_name, round, &findings);
+            let path = findings_dir.join(format!("{bundle_name}.round-{round}.findings.org"));
             std::fs::write(&path, doc)?;
-            written.push((path, findings.len()));
+            written.push((
+                path,
+                findings.len(),
+                review_dir.clone(),
+                unreadable_reviewers,
+            ));
         }
 
-        for (path, count) in &written {
+        for (path, count, review_dir, unreadable) in &written {
             println!("Wrote {count} finding(s) → {}", path.display());
+            println!("  raw reviews → {}", review_dir.display());
+            for (reviewer, reason) in unreadable {
+                println!("  !! {reviewer}: no usable review ({reason})");
+            }
         }
         println!(
             "Review-only: no edits applied. A primed evaluator (having read ALL specs) should set \
@@ -2407,7 +2688,7 @@ impl SpecRefineArgs {
     ) -> DryRunDispatchContext {
         let ask_config = config.ask().cloned().unwrap_or_default();
         let research_config = config.research().cloned().unwrap_or_default();
-        let browser_profile = ask_config.browser_profile.as_deref();
+        let browser_profile = self.review_browser_profile(&ask_config);
         let chat_services = provider_discovery::discover_chat_services(browser_profile);
         let agents = if self.with_agents || self.only_agents {
             provider_discovery::discover_agents(
@@ -2420,7 +2701,7 @@ impl SpecRefineArgs {
 
         let modality = self.resolve_review_modality();
         let query_config = QueryConfig {
-            timeout_secs: research_config.timeout.unwrap_or(SpecNewArgs::SPEC_TIMEOUT),
+            timeout_secs: self.review_timeout_secs(&research_config),
             stream: research_config.stream_enabled(),
             deep_research: modality.deep_research(),
             thinking_level: modality.thinking_level(),
@@ -3206,18 +3487,29 @@ where
     Fut: Future<Output = Vec<ProviderResult>>,
 {
     let frame_prompt = render_frame_challenge_prompt(bundle_content);
-    let frame_results = query(&frame_prompt, providers, query_config).await;
-    let count = match first_successful_result(&frame_results) {
-        Ok(answer) => {
+    // One lens, one answer: the providers are asked IN TURN until one answers,
+    // not all at once. A parallel fan-out kept only the first answer anyway, but
+    // paid a deep-think answer from every reviewer and waited for the slowest —
+    // a provider that hangs until its timeout held the whole round that long.
+    let mut answer = None;
+    for provider in providers {
+        let results = query(&frame_prompt, std::slice::from_ref(provider), query_config).await;
+        if let Ok(result) = first_successful_result(&results) {
+            answer = Some(result.content.clone());
+            break;
+        }
+    }
+    let count = match answer {
+        Some(content) => {
             std::fs::write(
                 artifact_dir.join(format!("{bundle_name}--frame-challenge.txt")),
-                &answer.content,
+                &content,
             )?;
-            frame_challenge_open_count(&answer.content)
+            frame_challenge_open_count(&content)
         }
         // Nobody answered the lens at all. Same rule: silence is not the frame
         // surviving scrutiny.
-        Err(_) => 1,
+        None => 1,
     };
     if count > 0 {
         warn!(
@@ -3577,7 +3869,7 @@ async fn query_reviewer_with_retry<F, Fut>(
     review_dir: &Path,
     domain: RefinementDomain,
     guidance: Option<&str>,
-) -> Result<AcceptedReview>
+) -> Result<ReviewOutcome>
 where
     F: Fn(&str, &[provider_discovery::Provider], &QueryConfig) -> Fut,
     Fut: Future<Output = Vec<ProviderResult>>,
@@ -3585,6 +3877,7 @@ where
     let review_prompt = render_review_prompt(bundle_content, reviewer, domain, guidance);
     let mut review_query_config = query_config.clone();
     review_query_config.incognito = true;
+    let mut stub_reason = None;
     for attempt in 1..=2 {
         let review_results = query(
             &review_prompt,
@@ -3602,10 +3895,14 @@ where
             ))
         };
         std::fs::write(&review_path, &review.content)?;
+        if let Some(reason) = review_substance_shortfall(&review.content) {
+            stub_reason = Some(reason);
+            continue;
+        }
         if review_is_on_topic(&review.content, bundle_topic) {
-            return Ok(AcceptedReview {
+            return Ok(ReviewOutcome::Accepted(AcceptedReview {
                 content: review.content.clone(),
-            });
+            }));
         }
         let rejected_path = review_dir.join(format!(
             "{bundle_name}--{}.attempt-{attempt}.rejected.md",
@@ -3614,11 +3911,58 @@ where
         std::fs::write(&rejected_path, &review.content)?;
     }
 
+    if let Some(reason) = stub_reason {
+        return Ok(ReviewOutcome::Unsubstantial { reason });
+    }
     anyhow::bail!(
         "reviewer {} produced off-topic output for bundle {} twice",
         reviewer.distinct_perspective_key,
         bundle_name
     )
+}
+
+/// The shortest answer that can be a design review.
+///
+/// The review prompt asks for findings with five labelled fields each plus a
+/// mandatory closing section, so even a clean review is several hundred
+/// characters. Chat automation has returned exit-0 answers of `(1)` (a citation
+/// chip), `ZITADEL` (one inline code span) and a single truncated line; each of
+/// those, sent on to triage, reads as "no findings".
+const MIN_REVIEW_CHARS: usize = 400;
+
+/// Why `review` cannot be a review, or `None` when it is long enough to be one.
+fn review_substance_shortfall(review: &str) -> Option<String> {
+    let chars = review.trim().chars().count();
+    (chars < MIN_REVIEW_CHARS).then(|| {
+        format!(
+            "the answer is {chars} characters, shorter than the {MIN_REVIEW_CHARS} a review \
+             with its mandatory sections needs — most likely a truncated or mis-extracted answer"
+        )
+    })
+}
+
+/// What one reviewer dispatch produced.
+enum ReviewOutcome {
+    /// An on-topic review with substance.
+    Accepted(AcceptedReview),
+    /// Every attempt came back too short to be a review. Not a clean verdict:
+    /// the reviewer is recorded as unreadable.
+    Unsubstantial { reason: String },
+}
+
+/// The round number the next review of `bundle_name` will be recorded as.
+fn next_round_number(ledger_path: &Path, bundle_name: &str) -> Result<usize> {
+    let ledger = std::fs::read_to_string(ledger_path)
+        .with_context(|| format!("failed to read {}", ledger_path.display()))?;
+    Ok(find_subsystem_section(&ledger, bundle_name)
+        .map(|(_, start, end)| count_rounds(&ledger[start..end]))
+        .unwrap_or(0)
+        + 1)
+}
+
+/// Where round `round` of `bundle_name` keeps its raw reviewer answers.
+fn round_artifact_dir(artifact_root: &Path, bundle_name: &str, round: usize) -> PathBuf {
+    artifact_root.join("reviews").join(bundle_name).join(format!("round-{round}"))
 }
 
 fn resolve_refinement_bundles(
@@ -3636,12 +3980,30 @@ fn resolve_refinement_bundles(
         return selected
             .into_iter()
             .map(|(name, cfg)| {
+                // A pattern that matches nothing is a document the reviewers
+                // silently never see — a renamed spec, a typo — and the review
+                // then certifies a bundle that is not the one declared.
+                let unmatched = crate::bundle::unmatched_patterns(cfg, &repo_root)?;
+                if !unmatched.is_empty() {
+                    anyhow::bail!(
+                        "bundle {name:?} declares patterns that match no file under {}: {}",
+                        repo_root.display(),
+                        unmatched.join(", ")
+                    );
+                }
                 let content = crate::bundle::pack_bundle(&name, cfg, &repo_root, None, None)?;
                 Ok((name, content))
             })
             .collect();
     }
 
+    eprintln!(
+        "  No [bundles.*] are configured; packing every .md file in {} as bundle {:?}. \
+         Repository-scope configuration (.agents/config.toml, .agents/config.user.toml) is \
+         read only when the command runs as `ah --repo <path> ...`.",
+        project_dir.display(),
+        bundle_glob.unwrap_or("full-spec")
+    );
     Ok(vec![(
         bundle_glob.unwrap_or("full-spec").to_string(),
         synthesize_project_bundle(project_dir)?,
@@ -6577,6 +6939,22 @@ mod tests {
     ///
     /// This lets the higher-layer campaign run REAL bundle→review→triage→apply→
     /// consolidate rounds with only the model text mocked.
+    /// A review double with the body a real review has: the finding's failure
+    /// scenario and fix, and the mandatory closing section. Without it a double
+    /// is shorter than [`MIN_REVIEW_CHARS`] and reads as a truncated answer.
+    fn padded_review(finding: impl Into<String>) -> String {
+        let mut review = finding.into();
+        review.push_str(
+            "Failure scenario: a dependency stalls during a rollout, every caller retries \
+             immediately and without a budget, and the retries multiply the load on the \
+             component that is already failing until the incident widens.\n\
+             Fix: state a per-call retry budget with exponential backoff and jitter, and the \
+             error the caller surfaces once the budget is spent.\n\n\
+             ## External dependencies I could not verify\n\nNone.\n",
+        );
+        review
+    }
+
     #[allow(clippy::type_complexity)]
     fn agentic_campaign_mock(
         security_findings_rounds: usize,
@@ -6606,21 +6984,21 @@ mod tests {
                         let mut n = security_reviews.lock().unwrap();
                         *n += 1;
                         if *n <= security_findings_rounds {
-                            "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
-                             Problem: Architecture.md omits bounded retries.\n\
-                             External dependencies I could not verify: none.\n"
-                                .to_string()
+                            padded_review(
+                                "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+                                 Problem: Architecture.md omits bounded retries.\n",
+                            )
                         } else {
-                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                             Problem: No additional issues found in Architecture.md.\n\
-                             External dependencies I could not verify: none.\n"
-                                .to_string()
+                            padded_review(
+                                "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                                 Problem: No additional issues found in Architecture.md.\n",
+                            )
                         }
                     } else {
-                        "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                         Problem: No additional issues found in Architecture.md.\n\
-                         External dependencies I could not verify: none.\n"
-                            .to_string()
+                        padded_review(
+                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                             Problem: No additional issues found in Architecture.md.\n",
+                        )
                     }
                 } else if prompt.contains("# Un-primed Triage") {
                     // Triage: ACCEPT a HIGH review, else ALREADY_PRESENT. The review
@@ -7739,6 +8117,437 @@ write-off transition.\n";
         );
     }
 
+    /// A review that came back as a stub — chat automation has returned exit-0
+    /// answers of `(1)` and `ZITADEL` for 30 KB reviews — is not a clean review.
+    /// Sent on to triage it reads as "nothing to report"; it must instead be
+    /// retried, then recorded as unreadable, and never named in `:reviewers:`.
+    #[tokio::test]
+    async fn a_stub_review_is_recorded_unreadable_not_clean() {
+        let log = write_spec_test_log("a_stub_review_is_recorded_unreadable_not_clean", "");
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let security_dispatches = Arc::new(Mutex::new(0usize));
+        let counter = Arc::clone(&security_dispatches);
+        let query = move |prompt: &str,
+                          _providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let prompt = prompt.to_string();
+            let counter = Arc::clone(&counter);
+            async move {
+                let response = if prompt.starts_with("# Frame Challenge") {
+                    FRAME_CHALLENGE_CLEAN.to_string()
+                } else if prompt.contains("# External Design Review") {
+                    if prompt.contains("security") {
+                        *counter.lock().unwrap() += 1;
+                        "(1)".to_string()
+                    } else {
+                        padded_review(
+                            "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                             Problem: No additional issues found in Architecture.md.\n",
+                        )
+                    }
+                } else {
+                    "- STATUS: NO_FINDINGS\n".to_string()
+                };
+                vec![mock_result(response)]
+            }
+        };
+
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &query,
+        )
+        .await
+        .unwrap();
+
+        let hint = spec_test_log_hint(&log);
+        assert_eq!(
+            *security_dispatches.lock().unwrap(),
+            2,
+            "a stub is re-asked once; {hint}"
+        );
+        let ledger = read_refinement_ledger(&ledger_path).unwrap();
+        let subsystem = ledger
+            .subsystems
+            .iter()
+            .find(|subsystem| subsystem.bundle_name == "full-spec")
+            .expect("the round is still recorded as evidence");
+        assert_eq!(
+            subsystem.rounds[0].reviewers,
+            vec!["mock:sre".to_string()],
+            "the stub reviewer certified nothing and must not be named; {hint}"
+        );
+        assert!(!subsystem_has_converged(subsystem), "{hint}");
+        let round_dir = round_artifact_dir(&ledger_root, "full-spec", 1);
+        let stub = std::fs::read_to_string(round_dir.join("full-spec--mock-security.md")).unwrap();
+        assert_eq!(
+            stub, "(1)",
+            "the raw stub is archived for the audit; {hint}"
+        );
+    }
+
+    /// Round N+1 must not erase round N. The raw reviews and the findings
+    /// document are the campaign's only record of what was rejected and why, and
+    /// the next round's judge needs them to tell a repeat from a new finding.
+    #[tokio::test]
+    async fn review_only_keeps_every_rounds_reviews_and_findings() {
+        let log = write_spec_test_log("review_only_keeps_every_rounds_reviews_and_findings", "");
+        let hint = spec_test_log_hint(&log);
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        // Round 1 raises one finding; round 2 is clean.
+        let mock = agentic_campaign_mock(1);
+        for _ in 0..2 {
+            args.run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &mock,
+            )
+            .await
+            .unwrap();
+        }
+
+        for round in 1..=2 {
+            let dir = round_artifact_dir(&ledger_root, "full-spec", round);
+            for file in ["full-spec--mock-security.md", "full-spec--mock-sre.md"] {
+                assert!(
+                    dir.join(file).is_file(),
+                    "round {round} kept {file}; {hint}"
+                );
+            }
+        }
+        let round_1 = round_artifact_dir(&ledger_root, "full-spec", 1);
+        assert!(
+            std::fs::read_to_string(round_1.join("full-spec--mock-security.md"))
+                .unwrap()
+                .contains("SEVERITY: HIGH"),
+            "round 1's dirty review survives round 2's clean one; {hint}"
+        );
+        let findings = ledger_root.join("findings");
+        let first =
+            std::fs::read_to_string(findings.join("full-spec.round-1.findings.org")).unwrap();
+        let second =
+            std::fs::read_to_string(findings.join("full-spec.round-2.findings.org")).unwrap();
+        assert!(first.contains("Define retry budgets"), "{hint}");
+        assert!(!second.contains("Define retry budgets"), "{hint}");
+    }
+
+    /// The frame-challenge lens asks its providers one at a time and stops at
+    /// the first answer. Fanned out to every reviewer it paid N deep-think
+    /// answers for the one it kept, and a provider that hung held the round
+    /// until its timeout.
+    #[tokio::test]
+    async fn the_frame_challenge_asks_providers_in_turn_until_one_answers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let providers: Vec<provider_discovery::Provider> =
+            test_reviewers(&["mock:security", "mock:sre", "mock:cost"])
+                .into_iter()
+                .map(|reviewer| reviewer.provider)
+                .collect();
+        let calls = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let record = Arc::clone(&calls);
+        let query = move |_prompt: &str,
+                          providers: &[provider_discovery::Provider],
+                          _config: &QueryConfig| {
+            let mut calls = record.lock().unwrap();
+            calls.push(providers.len());
+            // The first provider fails; the second answers.
+            let result = if calls.len() == 1 {
+                ProviderResult {
+                    error: Some("timed out".to_string()),
+                    ..mock_result(String::new())
+                }
+            } else {
+                mock_result(FRAME_CHALLENGE_CLEAN.to_string())
+            };
+            async move { vec![result] }
+        };
+
+        let measured = measure_frame_challenge(
+            "demo",
+            "bundle body",
+            &providers,
+            &test_query_config(),
+            &query,
+            tmp.path(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![1, 1],
+            "one provider per ask, stop at the answer"
+        );
+        assert_eq!(measured.0, 0);
+        assert!(tmp.path().join("demo--frame-challenge.txt").is_file());
+    }
+
+    /// The structuring triage runs at instant depth while the review keeps the
+    /// campaign's modality: the primed evaluator judges the findings, so a
+    /// second deep-think answer per reviewer bought nothing but time.
+    #[tokio::test]
+    async fn review_only_triages_at_instant_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<(&'static str, ThinkingLevel, bool)>::new()));
+        let record = Arc::clone(&seen);
+        let inner = agentic_campaign_mock(1);
+        let query = move |prompt: &str,
+                          providers: &[provider_discovery::Provider],
+                          config: &QueryConfig| {
+            let kind = if prompt.contains("# Un-primed Triage") {
+                "triage"
+            } else if prompt.contains("# External Design Review") {
+                "review"
+            } else {
+                "other"
+            };
+            record.lock().unwrap().push((kind, config.thinking_level, config.deep_research));
+            inner(prompt, providers, config)
+        };
+
+        args.run_review_only_with_query(
+            &project_dir,
+            &ledger_path,
+            BundlesConfig::new(),
+            &test_reviewers(&["mock:security", "mock:sre"]),
+            &test_query_config(),
+            &query,
+        )
+        .await
+        .unwrap();
+
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|(kind, ..)| *kind == "triage"), "{seen:?}");
+        for (kind, level, deep_research) in seen.iter() {
+            match *kind {
+                "triage" => assert!(
+                    *level == ThinkingLevel::Instant && !deep_research,
+                    "triage must run at instant depth: {seen:?}"
+                ),
+                "review" => assert!(
+                    *level == ThinkingLevel::DeepThink && *deep_research,
+                    "reviews keep the campaign's modality: {seen:?}"
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    /// A named bundle with no visible bundle configuration used to pack every
+    /// `.md` of the project directory under that name. The supervisor's review
+    /// sub-tool always names a bundle, and repository-scope configuration is only
+    /// read with `ah --repo`, so the omission produced a review of the wrong
+    /// documents filed under the right subsystem.
+    #[tokio::test]
+    async fn a_named_bundle_without_bundle_configuration_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let ledger_root = tmp.path().join(".spec-refinement");
+
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        args.review_only = true;
+        args.bundle_glob = Some("shared-vpn".to_string());
+        let ledger_path =
+            args.bootstrap_refinement(&project_dir, Some(&ledger_root)).await.unwrap();
+
+        let err = args
+            .run_review_only_with_query(
+                &project_dir,
+                &ledger_path,
+                BundlesConfig::new(),
+                &test_reviewers(&["mock:security", "mock:sre"]),
+                &test_query_config(),
+                &agentic_campaign_mock(0),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("shared-vpn") && err.contains("--repo"),
+            "{err}"
+        );
+        assert!(
+            !ledger_root.join("reviews").exists(),
+            "nothing was dispatched for the unresolvable bundle"
+        );
+    }
+
+    /// The manual review loop verified that every declared pattern matched a
+    /// file, because a packer that drops an unmatched pattern silently ships a
+    /// bundle without the document a reviewer was meant to read.
+    #[test]
+    fn a_bundle_pattern_that_matches_nothing_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        let project_dir = seed_refine_project(tmp.path());
+        let mut bundles = BundlesConfig::new();
+        bundles.insert(
+            "demo".to_string(),
+            ah_config_types::bundles::BundleConfig {
+                include: vec![
+                    "specs/demo/*.md".to_string(),
+                    "specs/demo/Renamed-Away.md".to_string(),
+                ],
+                ..Default::default()
+            },
+        );
+        let err = resolve_refinement_bundles(Some("demo"), &bundles, &project_dir)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("specs/demo/Renamed-Away.md"), "{err}");
+        assert!(
+            !err.contains("specs/demo/*.md"),
+            "the matching glob is not named: {err}"
+        );
+    }
+
+    /// The supervising agent dispatches every review itself, so the operator's
+    /// review knobs reach it as the exact command to run. It used to be shown
+    /// `ah spec refine <project> --review-only`: the project in the bundle slot,
+    /// no `--project-name`, no `--output-dir`, no `--repo`, and none of the
+    /// roster, modality, profile, timeout, round cap or delivery the operator set.
+    #[test]
+    fn the_supervisor_is_given_the_operators_review_command_and_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        seed_refine_project(tmp.path());
+
+        let mut args = test_refine_args(tmp.path(), vec!["chatgpt", "gemini:security"]);
+        args.bundle_glob = Some("shared-vpn".to_string());
+        args.browser_profile = Some("profile-1".to_string());
+        args.timeout = Some(7200);
+        args.rounds = Some(3);
+        args.delivery = DeliveryMode::NoCommit;
+        args.repo_flag = Some(tmp.path().to_string_lossy().to_string());
+        args.guidance = Some("focus on the storage seam".to_string());
+        args.deep_research = false;
+        args.instant = false;
+        args.deep_think = true;
+
+        let ledger_path = tmp.path().join("specs/.spec-refinement/demo.milestones.org");
+        std::fs::create_dir_all(ledger_path.parent().unwrap()).unwrap();
+        std::fs::write(&ledger_path, "#+TITLE: ledger\n").unwrap();
+        let (_repo_root, exec_args) = args.supervisor_campaign_exec_args(&ledger_path).unwrap();
+        let guidance = exec_args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--guidance="))
+            .expect("the campaign parameters travel as the supervisor's guidance");
+
+        let repo = tmp.path().canonicalize().unwrap();
+        let output_dir = tmp.path().join("specs").canonicalize().unwrap();
+        let command = format!(
+            "ah --repo {} spec refine shared-vpn --project-name demo --output-dir {} \
+             --review-only --reviewers chatgpt,gemini:security --deep-think \
+             --browser-profile profile-1 --timeout 7200",
+            repo.display(),
+            output_dir.display()
+        );
+        assert!(
+            guidance.contains(&command),
+            "missing `{command}` in:\n{guidance}"
+        );
+        assert!(guidance.contains("at most 3 review round(s)"), "{guidance}");
+        assert!(guidance.contains("UNCOMMITTED"), "{guidance}");
+        assert!(guidance.contains("focus on the storage seam"), "{guidance}");
+    }
+
+    /// Every review a routed fixed loop dispatches runs under the timeout this
+    /// side forwards; with none, the server's `ah ask` default of 120 seconds
+    /// cut off every deep-think review.
+    #[test]
+    fn a_fixed_loop_always_forwards_a_review_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
+        let ask = ah_config_types::ask::AskConfig::default();
+        let research = ah_config_types::research::ResearchConfig::default();
+        assert_eq!(
+            args.review_dispatch_args(&ask, &research),
+            vec![format!("--timeout={}", SpecNewArgs::SPEC_TIMEOUT)]
+        );
+        args.timeout = Some(5400);
+        args.browser_profile = Some("profile-1".to_string());
+        assert_eq!(
+            args.review_dispatch_args(&ask, &research),
+            vec![
+                "--timeout=5400".to_string(),
+                "--browser-profile=profile-1".to_string()
+            ]
+        );
+
+        // The same precedence governs the native review path: the flag, then
+        // `[ask] browser-profile`; the flag, then `[research] timeout`.
+        let ask = ah_config_types::ask::AskConfig {
+            browser_profile: Some("configured".to_string()),
+            ..Default::default()
+        };
+        let research = ah_config_types::research::ResearchConfig {
+            timeout: Some(1800),
+            ..Default::default()
+        };
+        assert_eq!(args.review_browser_profile(&ask), Some("profile-1"));
+        assert_eq!(args.review_timeout_secs(&research), 5400);
+        args.browser_profile = None;
+        args.timeout = None;
+        assert_eq!(args.review_browser_profile(&ask), Some("configured"));
+        assert_eq!(args.review_timeout_secs(&research), 1800);
+    }
+
+    /// `--review-only` is a sub-tool. Under the default `--loop agentic` it used
+    /// to fall into the campaign arm and launch a whole supervising-agent
+    /// campaign — from inside the supervisor that had asked for one review. The
+    /// dry run tells the two apart without a provider: the review sub-tool
+    /// previews its dispatches, the campaign renders a driver prompt.
+    #[tokio::test]
+    async fn review_only_under_the_default_loop_is_the_review_sub_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_git_repo(tmp.path());
+        seed_refine_project(tmp.path());
+        let mut args = test_refine_args(tmp.path(), vec!["claude:security", "claude:sre"]);
+        args.loop_mode = SpecRefineLoopMode::Agentic;
+        args.review_only = true;
+        args.dry_run = true;
+        args.with_agents = true;
+        assert!(args.runs_as_sub_tool());
+        args.review_only = false;
+        assert!(!args.runs_as_sub_tool());
+        args.apply_findings = Some(tmp.path().join("evaluation.org"));
+        assert!(args.runs_as_sub_tool());
+    }
+
     /// M4: the `SpecConsolidateArgs` default `--loop smart` must not bail. The
     /// consolidate command does NOT dispatch on the loop mode at all — it routes
     /// to the `spec-consolidate` ah-lib loop regardless of `loop_mode` — so the
@@ -7903,8 +8712,12 @@ write-off transition.\n";
             exec_args.contains(&"--auto-answer=questions".to_string()),
             "{exec_args:?}"
         );
+        // The operator's steering travels inside the supervisor's guidance, after
+        // the campaign parameters the supervisor needs to dispatch reviews.
         assert!(
-            exec_args.contains(&"--guidance=focus on the storage seam".to_string()),
+            exec_args.iter().any(|arg| arg.starts_with("--guidance=")
+                && arg.contains("## Campaign parameters")
+                && arg.contains("focus on the storage seam")),
             "{exec_args:?}"
         );
         // The ledger this side already created travels explicitly, so the two
@@ -7968,6 +8781,8 @@ write-off transition.\n";
             output_dir: root.join("specs"),
             project_name: Some("demo".to_string()),
             browser: None,
+            browser_profile: None,
+            timeout: None,
             guidance: None,
             reviewers: Some(reviewers.into_iter().map(str::to_string).collect()),
             with_agents: false,
@@ -7981,6 +8796,7 @@ write-off transition.\n";
             apply_findings: None,
             auto_answer: None,
             domain: RefinementDomain::Spec,
+            repo_flag: None,
         }
     }
 
@@ -8385,10 +9201,10 @@ write-off transition.\n";
                 let response = if prompt.starts_with("# Frame Challenge") {
                     r#"{ "openChallenges": ["is this the right problem to solve?"] }"#.to_string()
                 } else if prompt.contains("# External Design Review") {
-                    "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
-                     Problem: No additional issues found in Architecture.md.\n\
-                     External dependencies I could not verify: none.\n"
-                        .to_string()
+                    padded_review(
+                        "SEVERITY: LOW\nLocation: Architecture.md / Reliability\n\
+                         Problem: No additional issues found in Architecture.md.\n",
+                    )
                 } else {
                     "- STATUS: ALREADY_PRESENT\n  LOCATION: Architecture.md\n  \
                      SECTION: Reliability\n  SUMMARY: No new findings.\n  INSTRUCTION: None.\n"
@@ -8720,11 +9536,10 @@ write-off transition.\n";
                         } else {
                             "LOW"
                         };
-                        format!(
+                        padded_review(format!(
                             "SEVERITY: {severity}\nLocation: Architecture.md / Reliability\n\
-                         Problem: Architecture.md omits bounded retries.\n\
-                         External dependencies I could not verify: none.\n"
-                        )
+                         Problem: Architecture.md omits bounded retries.\n"
+                        ))
                     } else if prompt.contains("SEVERITY: HIGH") {
                         // Half-legible triage: one complete block, one truncated.
                         "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: Architecture.md\n  \
