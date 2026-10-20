@@ -5393,9 +5393,10 @@ mod tests {
                 &mut slave_fd,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                // `&mut`: macOS declares the size `*mut`, Linux `*const`, and a
-                // `&mut` coerces to either.
-                &mut size,
+                // A raw `*mut`: macOS declares the size `*mut`, Linux `*const`,
+                // and a `*mut` coerces to either. A `&mut` reference compiled on
+                // both but trips Linux clippy's `unnecessary_mut_passed`.
+                &raw mut size,
             )
         };
         assert_eq!(opened, 0, "openpty: {}", std::io::Error::last_os_error());
