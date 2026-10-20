@@ -3984,8 +3984,11 @@ fn reusable_frame_challenge(
 ///
 /// Reuse is held to exactly the checks a fresh answer must pass — substance and
 /// on-topic — so a stub or an off-topic answer left behind by a failed round is
-/// dispatched anew rather than recorded. Only the first attempt's file is
-/// considered: a `.attempt-2` file means the first was rejected.
+/// dispatched anew rather than recorded. The retry's `.attempt-2` file is
+/// considered before the first attempt's: a round that died AFTER the retry
+/// answered (a failed triage, a crash) left its substantive review in that
+/// file, and dispatching the reviewer a third time is a deep-think answer paid
+/// for nothing. Rejected copies (`.attempt-N.rejected.md`) are never reused.
 fn reusable_review(
     bundle_name: &str,
     bundle_content: &str,
@@ -3995,31 +3998,42 @@ fn reusable_review(
     domain: RefinementDomain,
     guidance: Option<&str>,
 ) -> Option<AcceptedReview> {
-    let path = review_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug));
-    let content = std::fs::read_to_string(&path).ok()?;
     let review_prompt = render_review_prompt(bundle_content, reviewer, domain, guidance);
-    if let Some(reason) = review_substance_shortfall(&content, &review_prompt) {
-        warn!(
+    let candidates = [
+        review_dir.join(format!(
+            "{bundle_name}--{}.attempt-2.md",
+            reviewer.artifact_slug
+        )),
+        review_dir.join(format!("{bundle_name}--{}.md", reviewer.artifact_slug)),
+    ];
+    for path in candidates {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(reason) = review_substance_shortfall(&content, &review_prompt) {
+            warn!(
+                reviewer = %reviewer.distinct_perspective_key,
+                path = %path.display(),
+                "not reusing the review on disk: {reason}"
+            );
+            continue;
+        }
+        if !review_is_on_topic(&content, bundle_topic) {
+            warn!(
+                reviewer = %reviewer.distinct_perspective_key,
+                path = %path.display(),
+                "not reusing the review on disk: it reviews a different subsystem"
+            );
+            continue;
+        }
+        info!(
             reviewer = %reviewer.distinct_perspective_key,
             path = %path.display(),
-            "not reusing the review on disk: {reason}"
+            "reusing the review already on disk for this round"
         );
-        return None;
+        return Some(AcceptedReview { content });
     }
-    if !review_is_on_topic(&content, bundle_topic) {
-        warn!(
-            reviewer = %reviewer.distinct_perspective_key,
-            path = %path.display(),
-            "not reusing the review on disk: it reviews a different subsystem"
-        );
-        return None;
-    }
-    info!(
-        reviewer = %reviewer.distinct_perspective_key,
-        path = %path.display(),
-        "reusing the review already on disk for this round"
-    );
-    Some(AcceptedReview { content })
+    None
 }
 
 async fn query_reviewer_with_retry<F, Fut>(
@@ -10158,6 +10172,59 @@ write-off transition.\n";
              SUMMARY: s\n  INSTRUCTION: i\n",
             &prompt
         ));
+    }
+
+    /// A round that died after the reviewer's RETRY answered left a stub in the
+    /// first-attempt file and the substantive review in `.attempt-2.md`.
+    /// `--reuse-reviews` must stand on the retry's answer, not dispatch the
+    /// reviewer a third time because the first attempt was a stub.
+    ///
+    /// DISCRIMINATING: with only the first-attempt file considered, the stub
+    /// fails the substance check and nothing is reused.
+    #[test]
+    fn reuse_prefers_the_retry_answer_over_a_stub_first_attempt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bundle_content = "# File: Architecture.md\n\nReliability section.\n";
+        let topic = bundle_topic("full-spec", bundle_content);
+        let reviewer = test_reviewers(&["mock:security"]).remove(0);
+        std::fs::write(
+            tmp.path().join("full-spec--mock-security.md"),
+            "External Design Review",
+        )
+        .unwrap();
+        assert!(
+            reusable_review(
+                "full-spec",
+                bundle_content,
+                &topic,
+                &reviewer,
+                tmp.path(),
+                RefinementDomain::Spec,
+                None,
+            )
+            .is_none(),
+            "a stub alone is not reusable"
+        );
+        let retry = padded_review(
+            "SEVERITY: HIGH\nLocation: Architecture.md / Reliability\n\
+             Problem: Architecture.md omits bounded retries.\n",
+        );
+        std::fs::write(
+            tmp.path().join("full-spec--mock-security.attempt-2.md"),
+            &retry,
+        )
+        .unwrap();
+        let reused = reusable_review(
+            "full-spec",
+            bundle_content,
+            &topic,
+            &reviewer,
+            tmp.path(),
+            RefinementDomain::Spec,
+            None,
+        )
+        .expect("the retry's substantive answer is reused");
+        assert_eq!(reused.content, retry);
     }
 
     /// `--reuse-reviews` resumes a round from the raw answers already on disk:
