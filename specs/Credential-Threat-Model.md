@@ -58,6 +58,15 @@ can read every file the user can, regardless of disk encryption.
      so access prompts become routine.
   4. **After release:** a token placed in an agent's environment or a projected
      file is readable by any same-user process that can read those.
+- **T4c screen capture:** malware running as the user can capture the screen
+  and OCR it. On Windows and X11 this needs no permission; on macOS it needs
+  the Screen Recording permission, and on Wayland a portal consent, which
+  malware can obtain by social engineering. Anything Agent Harbor displays is
+  therefore extractable. Defense is not secrecy of the display but cost:
+  display charged to read budgets, per-item short-lived unmasking with its own
+  budget, audit of reveals and clipboard copies, and capture exclusion of
+  secret-revealing windows as friction
+  ([Sensitive-Data-Sources.md § Display is disclosure](Sensitive-Data-Sources.md#display-is-disclosure)).
 
 ### T5 — Autonomous agents with the user's privileges
 
@@ -115,3 +124,9 @@ rotating it everywhere.
     executor can therefore append to the recordings of its own sessions, but
     reaches no other route and no other session, and copying its token
     elsewhere is worth at most an hour of that (T4, T6, T7).
+11. **Display is disclosure.** The UIs charge displayed content to the read
+    budget, reveal secrets one at a time with a short timeout and a separate
+    unmask budget, audit reveals and clipboard copies, and exclude
+    secret-revealing windows from screen capture where the OS supports it
+    (T4c). The screen activity archive excludes Agent Harbor windows by default
+    so it cannot carry their content past these controls.

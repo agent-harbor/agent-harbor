@@ -6,13 +6,13 @@
 :last_updated: 2026-10-20
 :current_milestone: SDS2
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
-:next_steps: SDS2 is in progress. The Linux part is done and verified on 2026-10-20: =just test-sqlcipher-compat= passes 10/10 (including the key-never-logged test), lint is clean, the SQLite-using crates fail only Postgres-gated and pre-existing tests, and a native and a static Nix package build. Remaining SDS2 work: (1) get the macOS and Windows CI runs of the probe pull request #660 (branch =sds2-sqlcipher-ci=, against =dev=, not for merging) to pass =just test-sqlcipher-compat= and the Rust suites, plus the complete Linux suite with Postgres and AgentHarborFS, which this host could not run (no usable sudo for the snapshot daemon). This also exercises the new Windows perl action for the first time (x64 and, in a release run, arm64 under emulation). That makes the decision final on macOS and Windows. The run in progress on #660 predates the foreign-database hardening, so a later CI run on macOS and Windows must also cover the =ah-foreign-sqlite= tests and the call-site regressions. (2) Done: the platform workspace consumes =ah-local-db=, which now depends on =ah-foreign-sqlite=, so its lock gained =ah-foreign-sqlite=, =rusqlite= and the crates =rusqlite= pulls in; that refresh landed on platform =agents= and the gitlink moved with its pin followers. The foreign-database hardening the spec's SDS2 security note requires before SDS3 was done on Linux on 2026-10-20 (deliverable below). Still open: harden the opens that write into a third-party agent's live store (the Goose and OpenCode session writers, the carried Goose session import, the Cursor credential copy). SDS3 must also keep the history key out of every process that reads foreign databases, which the =ah_foreign_sqlite::isolation= tripwire now enforces.
+:next_steps: SDS2 is in progress. The Linux part is done and verified on 2026-10-20: =just test-sqlcipher-compat= passes 10/10 (including the key-never-logged test), lint is clean, the SQLite-using crates fail only Postgres-gated and pre-existing tests, and a native and a static Nix package build. Remaining SDS2 work: (1) get the macOS and Windows CI runs of the probe pull request #660 (branch =sds2-sqlcipher-ci=, against =dev=, not for merging) to pass =just test-sqlcipher-compat= and the Rust suites, plus the complete Linux suite with Postgres and AgentHarborFS, which this host could not run (no usable sudo for the snapshot daemon). This also exercises the new Windows perl action for the first time (x64 and, in a release run, arm64 under emulation). That makes the decision final on macOS and Windows. The run in progress on #660 predates the foreign-database hardening, so a later CI run on macOS and Windows must also cover the =ah-foreign-sqlite= tests and the call-site regressions. (2) Done: the platform workspace consumes =ah-local-db=, which now depends on =ah-foreign-sqlite=, so its lock gained =ah-foreign-sqlite=, =rusqlite= and the crates =rusqlite= pulls in; that refresh landed on platform =agents= and the gitlink moved with its pin followers. The foreign-database hardening the spec's SDS2 security note requires before SDS3 was done on Linux on 2026-10-20 (deliverable below). Still open: harden the opens that write into a third-party agent's live store (the Goose and OpenCode session writers, the carried Goose session import, the Cursor credential copy). SDS3 must also keep the history key out of every process that reads foreign databases, which the =ah_foreign_sqlite::isolation= tripwire now enforces. SDS13–SDS27 were added on 2026-10-20 from specs/Screen-Activity-Archive.md and specs/Sensitive-Store-Key-Custody.md (both Proposed, approved for planning) and the display-is-disclosure requirement SDS-AREQ12; SDS13 and SDS14 are research and proofs of concept whose findings update those specs.
 :END:
 
 * Introduction
 :PROPERTIES:
 :initiative_goals: Model sensitive resources as communication-history sources or directories (SDS-AREQ9, SDS-AREQ10), or authenticated endpoints (SDS-AREQ11). Defend the history store against same-user malware with balanced friction (SDS-AREQ1); make each data source a resource a session either has or not (SDS-AREQ2), restricted to providers, accounts or self-hosted models (SDS-AREQ3), enforced jointly by grants, LLM routing and the sandbox (SDS-AREQ4); daemon-issued scoped credentials, read budgets with step-up, masking on every surface, and an optional password on every human path (SDS-AREQ5..8).
-:related_specs: specs/Sensitive-Data-Sources.md, specs/Encrypted-Chat-History-Database.md, specs/Credentials-Management.md, specs/Execution-Profiles.md, specs/Sandbox-Profiles.md, specs/Sandboxing/Local-Sandboxing-on-macOS.md, specs/Sandboxing/Local-Sandboxing-on-Linux.md, specs/Credential-Threat-Model.md, specs/Outbound-Secret-Shielding.md
+:related_specs: specs/Sensitive-Data-Sources.md, specs/Encrypted-Chat-History-Database.md, specs/Credentials-Management.md, specs/Execution-Profiles.md, specs/Sandbox-Profiles.md, specs/Sandboxing/Local-Sandboxing-on-macOS.md, specs/Sandboxing/Local-Sandboxing-on-Linux.md, specs/Credential-Threat-Model.md, specs/Outbound-Secret-Shielding.md, specs/Screen-Activity-Archive.md, specs/Sensitive-Store-Key-Custody.md; external prerequisites: apple-endpoint-security-entitlement (the Apple Endpoint Security client entitlement, SDS25), windows-ev-certificate (an EV code-signing certificate, SDS26), windows-driver-attestation-signing (Microsoft attestation signing for the driver, SDS26)
 :END:
 
 The chat-history store shipped on 2026-10-16 encrypts rows but keeps its key in a
@@ -404,3 +404,371 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
   description: The import of a directory of recordings adds each session once and is idempotent.
   status: pending
 
+** SDS13: Per-OS app-binding proof of concept for read keys
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: medium
+:END:
+
+Research milestone for [[file:../specs/Sensitive-Store-Key-Custody.md][Sensitive-Store-Key-Custody.md]] KC-AREQ1.
+Its findings update that spec's per-OS table and Open Questions.
+
+*** Deliverables
+
+- [ ] macOS: a signed test helper and an unsigned one request the same app-bound Keychain item and a Secure Enclave key; record which succeed silently and which prompt.
+- [ ] Windows: the same experiment for DPAPI, Credential Manager, a VBS-enclave-held key (on hardware that supports it) and a separate-account broker service that checks the caller's Authenticode signature.
+- [ ] Linux: a separate-uid broker on a Unix socket that identifies its peer by =SO_PEERCRED= and pidfd and serves only a root-owned =/nix/store= executable, with Yama =ptrace_scope= checked; the same experiment against the Secret Service.
+- [ ] The spec's per-OS table and comparison table are updated with the measured results, and the Windows choice open question is answered.
+
+*** Verification
+
+- test_name: test_unsigned_same_user_process_cannot_read_app_bound_key
+  description: On each platform's chosen mechanism, a same-user process that is not an Agent Harbor binary fails to obtain the key or triggers a visible prompt; the Agent Harbor binary obtains it.
+  status: pending
+  negative_control: The same process reads a DPAPI- or Secret-Service-protected item silently, proving the test can observe a leak.
+- test_name: test_linux_broker_refuses_non_store_executable
+  description: The broker serves a request from the pinned /nix/store executable and refuses a copy of it at a user-writable path and a ptrace-attached instance.
+  status: pending
+
+** SDS14: Screen capture cost benchmark
+:PROPERTIES:
+:status: planned
+:depends_on:
+:complexity: small
+:requires: desktop.automation
+:END:
+
+*** Deliverables
+
+- [ ] A benchmark that runs a scripted hour of desktop activity in an agent desktop session on each platform and measures CPU, GPU, memory, battery (laptops) and bytes per hour for: accessibility snapshots on change, SSIM-gated keyframes plus diffs, and continuous video.
+- [ ] A decision on the GuiAssert integration (subprocess, Rust port, or native library), recorded in [[file:../specs/Screen-Activity-Archive.md][Screen-Activity-Archive.md]].
+- [ ] Default sampling parameters chosen from the measurements and written into the spec.
+
+*** Verification
+
+- test_name: just bench-screen-capture
+  description: Produces a per-platform report with the measured cost of each pipeline, run on a recorded fixture session so results are comparable.
+  status: pending
+
+** SDS15: Capture building blocks
+:PROPERTIES:
+:status: planned
+:depends_on: SDS14
+:complexity: large
+:requires: desktop.automation
+:END:
+
+*** Deliverables
+
+- [ ] Accessibility snapshot of the focused window (text, roles, bounds, app id, title, browser URL) on Linux, macOS and Windows, exposed as =ah desktop snapshot=.
+- [ ] SSIM change detection and pixel-only window detection available to Agent Harbor (per the SDS14 decision).
+- [ ] Exclusions applied before data leaves the building block: secure text fields, private/incognito windows, capture-protected surfaces, a deny list of apps and URL patterns, and pause.
+
+*** Verification
+
+- test_name: test_snapshot_uses_accessibility_text_before_ocr
+  description: An accessible fixture app yields its text from the accessibility tree with no OCR call; an inaccessible fixture yields OCR text.
+  status: pending
+- test_name: test_exclusions_remove_password_and_private_window
+  description: A capture with a password typed into a secure field, a private browser window and a deny-listed app contains none of them as text or pixels.
+  status: pending
+  negative_control: The same scene captured with exclusions disabled contains all three.
+
+** SDS16: Screen activity archive store
+:PROPERTIES:
+:status: planned
+:depends_on: SDS4 SDS15
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] The =screen-activity= data-source kind, with per-trust-mode archives (=personal=, =agent-session=, =org-monitored=), each with its own X25519 key pair.
+- [ ] The capture tool writes append-only sealed chunks (fresh data key per chunk, sealed to the archive public key) with a chained header; it holds no private key.
+- [ ] Ingest after unlock into a page-encrypted index (FTS5), reusing the SDS4 spool; retention by age and size.
+
+*** Verification
+
+- test_name: test_capture_process_cannot_decrypt_own_chunks
+  description: The capture process, holding only the public key, fails to decrypt a chunk it wrote; the daemon after unlock decrypts it.
+  status: pending
+  falsifying_mutation: Handing the private key to the capture process makes the test fail.
+- test_name: test_chunk_deletion_and_reordering_detected
+  description: Removing or swapping a chunk file is reported on ingest and nothing after the gap is silently accepted.
+  status: pending
+- test_name: test_retention_removes_chunks_and_index_rows
+  description: Entries past the age or size limit are gone from disk and from search after a sweep.
+  status: pending
+
+** SDS17: Search and agent delivery for screen activity
+:PROPERTIES:
+:status: planned
+:depends_on: SDS8 SDS16
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] =ah history search --source screen-activity= and the MCP tools return entries filtered by time, app, window, URL and session, with masking, budgets and audit.
+- [ ] Images are returned only when the grant allows them.
+- [ ] Optional semantic search through the semantic index, stored inside the encrypted index.
+
+*** Verification
+
+- test_name: test_screen_activity_requires_grant
+  description: A session without a screen-activity grant gets no result on any path; a granted session finds a fixture entry by a word from its text.
+  status: pending
+
+** SDS18: Agent desktop session archives
+:PROPERTIES:
+:status: planned
+:depends_on: SDS17
+:complexity: medium
+:requires: desktop.automation
+:END:
+
+*** Deliverables
+
+- [ ] An agent desktop session can be archived (opt-in per launch or profile) into an =agent-session= archive encrypted to the launching user, with each entry linked to the preceding agent action.
+- [ ] The task view shows the archive as a reviewable timeline.
+
+*** Verification
+
+- test_name: test_agent_session_archive_links_actions_to_changes
+  description: A scripted agent session produces entries whose preceding-action field matches the automation log.
+  status: pending
+
+** SDS19: Organization-monitored mode
+:PROPERTIES:
+:status: planned
+:depends_on: SDS16
+:complexity: medium
+:END:
+
+*** Deliverables
+
+- [ ] Organization policy enables =org-monitored= capture; the archive is encrypted to an organization key the vendor never holds.
+- [ ] A persistent indicator on every display, and the policy visible to the monitored user; capture stops if the indicator is removed.
+- [ ] Personal archives on the same machine stay unreadable by the organization, and vice versa.
+
+*** Verification
+
+- test_name: test_org_monitoring_indicator_required
+  description: With monitoring on, the indicator is present on every display; killing the indicator process stops capture.
+  status: pending
+- test_name: test_org_and_personal_archives_are_mutually_unreadable
+  description: The organization key cannot open the personal archive and the user's key cannot open the organization archive.
+  status: pending
+
+** SDS20: Remote key holders
+:PROPERTIES:
+:status: planned
+:depends_on: SDS13 SDS16
+:complexity: large
+:END:
+
+*** Deliverables
+
+- [ ] Pairing of a client device-bound key with a remote holder (second laptop first; phone later), confirmed by a short code on both screens.
+- [ ] Split read keys (one share local and app-bound, one on the holder).
+- [ ] Hardware-token unwrap of an archive's private key (FIDO2 PRF), requiring a touch per search session.
+- [ ] Design and proof of concept of an AgentHarborOS confidential-VM holder: client-side attestation verification against a published measurement log; the client refuses an unlisted measurement.
+
+*** Verification
+
+- test_name: test_holder_refuses_unpaired_client
+  description: The holder serves a request signed by the paired client key and refuses one from an unpaired key and a replayed request.
+  status: pending
+- test_name: test_split_key_neither_share_alone_decrypts
+  description: Neither the local share nor the holder share alone opens the archive; both together do.
+  status: pending
+- test_name: test_client_rejects_unlisted_measurement
+  description: Against a mock attestation backend, the client releases its share for a listed measurement and refuses an unlisted one.
+  status: pending
+  allowed_mocks: The ReproOS mock attestation backend stands in for SEV-SNP/TDX hardware, which CI does not have.
+
+** SDS21: Tier 1 key-custody service on Linux
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5 SDS13
+:complexity: large
+:requires: os.linux
+:END:
+
+*** Deliverables
+
+- [ ] The key-custody service runs as its own system uid (installed by the elevated installer and the NixOS module), holds the read keys, never releases them, and answers only budgeted, masked queries.
+- [ ] Peer verification: =SO_PEERCRED= plus a pidfd, executable must be a root-owned =/nix/store= file of a known Agent Harbor build.
+- [ ] Step-up on Linux uses a hardware-token touch when one is enrolled; otherwise it counts as weaker evidence with smaller budget increments, as the spec states.
+- [ ] Electron fuses (=RunAsNode= off, inspector off, asar integrity on) in the Linux GUI build.
+- [ ] The protection level appears in =ah health=, and budgets tighten when only Tier 1 is active.
+
+*** Verification
+
+- test_name: test_custody_service_refuses_unverified_peer
+  description: A same-user client whose executable is outside /nix/store, or a copy of the AH binary at a user-writable path, is refused; the store binary is served.
+  status: pending
+  negative_control: The real AH binary from /nix/store gets results on the same socket.
+- test_name: test_custody_service_never_returns_key_material
+  description: No request type, including malformed and debug ones, returns key bytes; responses are masked and charged to the budget.
+  status: pending
+- test_name: test_electron_run_as_node_disabled
+  description: Launching the packaged GUI with ELECTRON_RUN_AS_NODE=1 or --inspect does not yield a Node REPL or inspector.
+  status: pending
+
+** SDS22: Tier 1 key custody on macOS
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5 SDS13
+:complexity: medium
+:requires: os.macos
+:END:
+
+*** Deliverables
+
+- [ ] Keys held by the signed daemon in app-bound Keychain items (Secure Enclave keys where the key type allows); the daemon never releases them.
+- [ ] Peer verification by audit token and code signature (team id and designated requirement) on every connection.
+- [ ] Step-up through =LocalAuthentication= (Touch ID or the login password) and hardware-token touch.
+- [ ] Release builds: hardened runtime, library validation, no =get-task-allow=; Electron fuses as on Linux.
+
+*** Verification
+
+- test_name: test_unsigned_peer_refused_by_daemon_on_macos
+  description: An ad-hoc-signed copy of the CLI is refused; the release-signed CLI is served.
+  status: pending
+- test_name: test_release_build_entitlements_hardened
+  description: codesign inspection of every shipped binary shows hardened runtime and library validation and no get-task-allow.
+  status: pending
+
+** SDS23: Tier 1 key-custody service on Windows
+:PROPERTIES:
+:status: planned
+:depends_on: SDS5 SDS13
+:complexity: large
+:requires: os.windows
+:END:
+
+*** Deliverables
+
+- [ ] The key-custody service runs as a Windows service under its own account and never releases keys.
+- [ ] Peer verification: named-pipe client process id (=GetNamedPipeClientProcessId=), its image's Authenticode signature, and the MSIX package identity for packaged builds.
+- [ ] Step-up through Windows Hello on the secure desktop and hardware-token touch.
+- [ ] Client processes enable the signed-DLL-only mitigation policy; Electron fuses as on Linux.
+
+*** Verification
+
+- test_name: test_custody_service_refuses_unsigned_pipe_client
+  description: An unsigned or differently signed client on the service's named pipe is refused; the signed AH CLI is served.
+  status: pending
+- test_name: test_unsigned_dll_injection_blocked_in_client
+  description: Loading an unsigned DLL into a running AH client process fails under the mitigation policy.
+  status: pending
+
+** SDS24: Tier 2 on Linux: BPF LSM policy installed by the installer
+:PROPERTIES:
+:status: planned
+:depends_on: SDS21
+:complexity: large
+:requires: os.linux
+:END:
+
+*** Deliverables
+
+- [ ] A BPF LSM program, loaded by the elevated installer and the NixOS module (which also sets =lsm=bpf=), that denies ptrace and =/proc/<pid>/mem= access to AH processes except from root, lets only allowlisted =/nix/store= executables (by inode and content hash) open archive and history files and connect to the custody service socket, and refuses to exec an AH binary with =LD_PRELOAD= in its environment.
+- [ ] AppArmor (or SELinux) profiles as the fallback where BPF LSM is unavailable; IMA or fs-verity integrity for the allowlisted binaries where supported.
+- [ ] =ah health= reports Tier 2 active, degraded (fallback) or absent; budgets tighten when it is not active.
+
+*** Verification
+
+- test_name: test_bpf_lsm_denies_same_user_ptrace_of_ah_process
+  description: A same-user process cannot ptrace or read /proc/<pid>/mem of the AH daemon or GUI; root can.
+  status: pending
+  negative_control: With the policy unloaded, the same attach succeeds.
+- test_name: test_bpf_lsm_denies_non_allowlisted_open_of_archive
+  description: cat on an archive or history file as the user is denied; the allowlisted AH binary opens it.
+  status: pending
+- test_name: test_bpf_lsm_refuses_ld_preload_exec
+  description: exec of an AH binary with LD_PRELOAD set fails.
+  status: pending
+
+** SDS25: Tier 2 on macOS: Endpoint Security system extension
+:PROPERTIES:
+:status: planned
+:depends_on: SDS22
+:external_prereqs: apple-endpoint-security-entitlement
+:complexity: large
+:requires: os.macos
+:END:
+
+*** Deliverables
+
+- [ ] Request the Endpoint Security client entitlement from Apple (external; the milestone cannot complete without it).
+- [ ] A system extension, installed by the installer and approved once by the user, that handles =AUTH_OPEN= for AH data files and =AUTH_GET_TASK= for AH processes, allowing only AH's signed binaries.
+- [ ] =ah health= and the GUI report the extension's state; budgets tighten when it is not active.
+
+*** Verification
+
+- test_name: test_es_extension_denies_foreign_open_of_history
+  description: A same-user non-AH process is denied opening history.sqlite while the extension runs; the signed daemon opens it.
+  status: pending
+- test_name: test_es_extension_denies_get_task_for_ah_processes
+  description: task_for_pid on the AH daemon from a same-user process is denied.
+  status: pending
+
+** SDS26: Tier 2 on Windows: minifilter and handle-rights callbacks
+:PROPERTIES:
+:status: planned
+:depends_on: SDS23
+:external_prereqs: windows-ev-certificate windows-driver-attestation-signing
+:complexity: large
+:requires: os.windows
+:END:
+
+*** Deliverables
+
+- [ ] Obtain an EV code-signing certificate and Microsoft attestation signing for the driver (external; the milestone cannot complete without them).
+- [ ] A file-system minifilter guarding AH data files, and =ObRegisterCallbacks= that strip VM-write and other dangerous rights from handles to AH processes, installed by the installer.
+- [ ] A kill switch that disables the driver's enforcement without a reboot, and a crash-safe default (no enforcement on load failure, reported in =ah health=); budgets tighten when it is not active.
+
+*** Verification
+
+- test_name: test_minifilter_denies_foreign_open_of_history
+  description: A same-user non-AH process is denied opening the history database; the signed service opens it.
+  status: pending
+- test_name: test_handle_callbacks_strip_vm_write
+  description: OpenProcess with PROCESS_VM_WRITE on an AH process returns a handle without that right; WriteProcessMemory fails.
+  status: pending
+- test_name: test_kill_switch_disables_enforcement
+  description: Toggling the kill switch makes the previous two tests' operations succeed, and toggling back restores denial.
+  status: pending
+
+** SDS27: Display is disclosure
+:PROPERTIES:
+:status: planned
+:depends_on: SDS6
+:complexity: medium
+:END:
+
+Implements SDS-AREQ12 ([[file:../specs/Sensitive-Data-Sources.md][Sensitive-Data-Sources.md]] § Display is disclosure).
+
+*** Deliverables
+
+- [ ] Content displayed in the GUI, WebUI and TUI (lists with snippets, previews, conversations) is charged to the principal's read budget like the equivalent fetch.
+- [ ] Per-item unmasking: step-up reveals one value, re-masks it after a timeout and when the view changes; unmask grants have their own budget; reveals and clipboard copies are audited; the clipboard is cleared after a timeout where the OS allows it.
+- [ ] Secret-revealing windows set =WDA_EXCLUDEFROMCAPTURE= on Windows and =setContentProtection(true)= on macOS.
+- [ ] =ah health= reports the platform's screen-capture gate (TCC, Wayland portal, none).
+- [ ] The screen activity archive excludes AH windows by default (SAA-AREQ9).
+
+*** Verification
+
+- test_name: test_ui_paging_exhausts_budget_like_api
+  description: A scripted browser paging through history in the WebUI hits step-up-required after the same content volume as the API loop.
+  status: pending
+  negative_control: Paging titles-only views (no content) does not consume the content budget.
+- test_name: test_unmask_is_per_item_and_budgeted
+  description: One step-up reveals one value, it re-masks after the timeout, the eleventh reveal in an hour is refused by default, and each reveal and clipboard copy is in the audit log.
+  status: pending
+- test_name: test_secret_window_excluded_from_capture_on_windows
+  description: A Desktop Duplication capture of a window showing a revealed secret yields a blank region.
+  status: pending
