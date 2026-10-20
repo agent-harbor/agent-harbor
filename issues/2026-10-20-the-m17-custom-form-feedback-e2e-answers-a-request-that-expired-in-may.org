@@ -1,0 +1,112 @@
+#+TITLE: The M17 custom-form feedback e2e answers a request that expired in May, and the server now refuses the answer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-20
+  :observed_in: agent-harbor @ dd54fdf96 (`agents`); failure seen on the `agents` tip, cause established by reading source at dd54fdf96
+  :area: `webui/e2e-tests/tests/complete-rest-m17-custom-form-feedback.spec.ts` (test =e2e_complete_rest_m17_custom_form_feedback=)
+  :END:
+
+* Observed
+
+  The browser test =e2e_complete_rest_m17_custom_form_feedback= fails on
+  the current =agents= tip with no local change applied. Its fixture creates
+  the feedback request with a fixed absolute deadline:
+
+  #+begin_example
+  timeout: '30m',
+  expiresAt: '2026-05-14T12:30:00Z',
+  #+end_example
+
+  That instant is five months in the past. It is the only test in the file
+  that passes =expiresAt=; the three other tests in the same file create
+  requests with no deadline.
+
+  The date was already in the past when the test was written. It did no
+  harm until eddac6358 (2026-10-17, "feat(workflows): script, workflow,
+  integration and wait ops (GW2)") began enforcing =expiresAt= on answers.
+  That commit added both of these:
+
+  - =respond_to_feedback= (=crates/ah-rest-server/src/handlers/feedback.rs=)
+    returns =409 Conflict= ("Cannot respond to feedback request {id}: it
+    expired at {expires_at}") when =existing.is_pending()= and
+    =crate::feedback_channels::is_past_expiry(&existing)=.
+    =is_past_expiry= compares the parsed =expires_at= with
+    =chrono::Utc::now()=.
+  - =FeedbackRequestStore::respond= (=crates/ah-local-db/src/models.rs=)
+    refuses the write with =AND (expires_at IS NULL OR expires_at > now)=.
+    It is covered by
+    =test_feedback_request_records_answered_at_and_refuses_an_expired_answer=.
+
+  Inferred from source, not traced in a run: the request is stored as
+  =pending=. Production code never calls the =expire_overdue= sweep, and
+  the GET path does not apply =is_past_expiry=. So the WebUI still lists the
+  request under "Pending Feedback" (=pendingFeedbackItems= filters on
+  =status === 'pending'=) and renders the iframe. The =#init= assertion
+  passes. When the form's =Submit deployment= button posts the answer, the
+  server refuses it with 409, and =submitThroughForm= times out after 15 s
+  while it polls =GET /tasks/{id}/feedback/{fid}= for =answered=, because
+  the status stays =pending=.
+
+  So the test fails because of eddac6358 combined with a stale fixture. The
+  passing of time on its own did not break it.
+
+* Expected
+
+  The server behaviour is correct. =specs/REST-Service/API.md= §"Create a
+  feedback request" says: "After expiry the server moves the request to
+  `expired`". §"List / get / respond / withdraw" says: "Responding to a
+  request that is already `answered`, `expired`, or `withdrawn` returns
+  `409 Conflict`". =specs/Agent-Feedback.md= §"Feedback lifecycle" says the
+  same. The defect is in the test: a test that is meant to exercise a
+  *pending* custom-form request must create one that is still pending when
+  it is answered, on any date it runs.
+  =milestones/Complete-REST-API.milestones.org= M17 lists this test as the
+  verification of the custom-form round trip, so the fixture must not stop
+  working on a date.
+
+* Evidence
+
+  Read at dd54fdf96:
+
+  - the fixture in =e2e_complete_rest_m17_custom_form_feedback=
+    (=expiresAt: '2026-05-14T12:30:00Z'=);
+  - =respond_to_feedback= and =record_answer= in
+    =crates/ah-rest-server/src/handlers/feedback.rs=;
+  - =is_past_expiry= in =crates/ah-rest-server/src/feedback_channels.rs=;
+  - =FeedbackRequestStore::respond= in =crates/ah-local-db/src/models.rs=;
+  - =git log -S'is_past_expiry' -- crates/ah-rest-server/src= names only
+    eddac6358.
+
+  To confirm by running:
+  =cd webui/e2e-tests && ./start-servers.sh complete-rest-m17-custom-form-feedback.spec.ts --project=browser-tests=.
+  Expect a timeout in =submitThroughForm= ("expected 'answered'") and a
+  409 "it expired at 2026-05-14T12:30:00Z" in the mock server log.
+
+* Suggested direction
+
+  There are two options:
+
+  - Compute the deadline from the current time, e.g.
+    =expiresAt: new Date(Date.now() + 30 * 60_000).toISOString()=. Or drop
+    =expiresAt= and keep =timeout: '30m'=. This is the smallest change. The
+    test still sends both fields, so it still covers the round trip of the
+    deadline metadata.
+  - Pin a clock. Playwright's =page.clock= only fixes the browser's clock,
+    and the deadline is checked by the REST server's =Utc::now()=. Pinning
+    the browser clock would therefore not fix this. A pinned clock would
+    need a server-side test-clock hook, and none exists today.
+
+  If expiry should also be covered end to end, add a separate case that
+  creates a request with a deadline a few seconds ahead. It should assert
+  that the answer is refused once the deadline passes. That case should
+  not change the happy-path test.
+
+* Related
+
+  - eddac6358, which began enforcing =expiresAt= on answers.
+  - Not filed here: the GET and list paths report a past-deadline request as
+    =pending= until something sweeps it. The spec says "the server moves the
+    request to `expired`". That may be a separate gap, and it was not
+    investigated further.
