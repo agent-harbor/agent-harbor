@@ -1853,6 +1853,16 @@ jobs:
       # under test. v0.2.7 is the first tag whose portable roots include the
       # recipe's repository; v0.2.7-v0.2.9 were never published, and this
       # must name a PUBLISHED release.
+      #
+      # v0.2.10 cannot pass across runners: it lacks reprobuild 11e79544 (a
+      # directory listing above an action's outputs is the graph's view, not
+      # the checkout's), so two checkout paths derive different keys.
+      # v0.2.11 and v0.2.12 cannot run the build at all: they check `uses`
+      # ranges (b5eda6c0c) against stdlib npm records that declared no
+      # version, so `npm >=10` is refused before any action runs. Move this
+      # to the first published release containing reprobuild a49608e63
+      # (which also contains 11e79544), and expect one failing, publishing
+      # run after the move.
       CACHE_CHECK_REPRO_VERSION: v0.2.10
       # The package built from the empty store, and the catalog revision it is
       # built at. gemini-cli is the proven case (Cache-Scope P3.4c served all six
